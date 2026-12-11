@@ -3,6 +3,28 @@
  */
 import type { EngineId, SecondaryIndexMode } from "@/bench/protocol";
 import { relationalTotalRows } from "@/bench/benchmark";
+import librarySizes from "./library-sizes.json";
+
+function formatBinaryDownload(bytes: number): string {
+  const mib = 1024 * 1024;
+  if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MiB`;
+  return `${String(Math.round(bytes / 1024))} KiB`;
+}
+
+function measuredSize(id: string): { version?: string; download?: string; rawDownload?: string } {
+  const entry = librarySizes.engines.find((candidate) => candidate.id === id);
+  if (entry === undefined) return {};
+  return {
+    version: `v${entry.version}`,
+    download: formatBinaryDownload(entry.totalGzipBytes),
+    rawDownload: formatBinaryDownload(entry.totalBytes),
+  };
+}
+
+const minnowSize = measuredSize("minnow");
+const sqliteSize = measuredSize("sqlite");
+const pgliteSize = measuredSize("pglite");
+const duckdbSize = measuredSize("duckdb");
 
 /**
  * A column in the results, which is not quite the same thing as an engine: Minnow appears twice
@@ -20,12 +42,22 @@ export interface EngineChoice {
    * Which of the engine's read measurements the column shows. Absent is plain execution.
    */
   variant?: "cached";
-  /** Roughly what the browser downloads to run it, from scripts/measure-library-sizes.mts. */
+  /** Exact package version measured in library-sizes.json. */
+  version?: string;
+  /** Roughly what the browser downloads (gzip) to run it, from scripts/measure-library-sizes.mts. */
   download?: string;
+  /** Uncompressed browser payload (JS + Wasm/data), from scripts/measure-library-sizes.mts. */
+  rawDownload?: string;
 }
 
 export type ColumnId =
-  "minnow" | "minnow-cached" | "minnow-opfs" | "minnow-opfs-cached" | "sqlite" | "pglite";
+  | "minnow"
+  | "minnow-cached"
+  | "minnow-opfs"
+  | "minnow-opfs-cached"
+  | "sqlite"
+  | "pglite"
+  | "duckdb";
 
 export const DEFAULT_COLUMNS: readonly ColumnId[] = ["minnow", "minnow-opfs", "sqlite"];
 export const DEFAULT_SECONDARY_INDEXES: SecondaryIndexMode = "none";
@@ -37,7 +69,7 @@ export const ENGINES: readonly EngineChoice[] = [
     engine: "minnow",
     label: "Minnow",
     note: "This engine. Columnar blocks on IndexedDB, plain JavaScript.",
-    download: "438 KiB",
+    ...minnowSize,
   },
   {
     id: "minnow-cached",
@@ -45,12 +77,14 @@ export const ENGINES: readonly EngineChoice[] = [
     variant: "cached",
     label: "Minnow (cached)",
     note: "The same statement repeated with the probe-validated result memo left on, which is the default an application gets. It measures the cache, not execution.",
+    ...(minnowSize.version === undefined ? {} : { version: minnowSize.version }),
   },
   {
     id: "minnow-opfs",
     engine: "minnow-opfs",
     label: "Minnow (OPFS)",
     note: "The same engine over the Origin Private File System: a leader tab holds the file handles and commits through a write-ahead log at synchronous-I/O speed. Same download as Minnow.",
+    ...(minnowSize.version === undefined ? {} : { version: minnowSize.version }),
   },
   {
     id: "minnow-opfs-cached",
@@ -58,22 +92,38 @@ export const ENGINES: readonly EngineChoice[] = [
     variant: "cached",
     label: "Minnow (OPFS, cached)",
     note: "The OPFS store's repeat with the probe-validated result memo left on, which is the default an application gets. It measures the cache, not execution.",
+    ...(minnowSize.version === undefined ? {} : { version: minnowSize.version }),
   },
   {
     id: "sqlite",
     engine: "sqlite",
     label: "SQLite Wasm",
     note: "The official build, persisting through an OPFS VFS.",
-    download: "457 KiB",
+    ...sqliteSize,
   },
   {
     id: "pglite",
     engine: "pglite",
     label: "PGlite",
     note: "Postgres compiled to WebAssembly, persisting through IndexedDB.",
-    download: "5.5 MiB",
+    ...pgliteSize,
+  },
+  {
+    id: "duckdb",
+    engine: "duckdb",
+    label: "DuckDB-Wasm",
+    note: "DuckDB compiled to WebAssembly, persisting strictly to an OPFS database file (opfs://, CHECKPOINT verified across close/reopen; no in-memory fallback).",
+    ...duckdbSize,
   },
 ];
+
+/** Compact version + download summary shown in result tables. */
+export function engineMetaLabel(choice: EngineChoice): string | null {
+  const parts = [choice.version, choice.download].filter(
+    (part): part is string => part !== undefined && part.length > 0,
+  );
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
 
 /** The engines that have to be materialized and run for a set of chosen columns. */
 export function enginesForColumns(columns: readonly ColumnId[]): EngineId[] {
@@ -111,6 +161,8 @@ export function storageLabel(choice: EngineChoice, observed?: string): string {
       return "OPFS";
     case "pglite":
       return "IndexedDB VFS";
+    case "duckdb":
+      return "OPFS · persistent DuckDB file";
   }
 }
 
@@ -171,6 +223,7 @@ const BASE_BYTES_PER_ROW: Record<EngineId, number> = {
   "minnow-opfs": 20,
   sqlite: 60,
   pglite: 150,
+  duckdb: 35,
 };
 
 const INDEX_BYTES_PER_ROW: Record<EngineId, number> = {
@@ -178,6 +231,7 @@ const INDEX_BYTES_PER_ROW: Record<EngineId, number> = {
   "minnow-opfs": 20,
   sqlite: 25,
   pglite: 20,
+  duckdb: 30,
 };
 
 export function estimateBytes(

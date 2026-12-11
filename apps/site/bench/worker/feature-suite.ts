@@ -8,7 +8,7 @@
  * about where other engines' surfaces differ.
  */
 import sqlFeatureMatrix from "@minnowdb/core/sql-feature-matrix.json";
-import { loadPglite, loadSqlite } from "../engines/vendored";
+import { loadDuckdb, loadPglite, loadSqlite } from "../engines/vendored";
 import { bindPlanParameters, compileQuery, executeQuery } from "@minnowdb/core/query";
 import { MinnowDatabase, type DatabaseRow } from "@minnowdb/core";
 import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
@@ -198,6 +198,8 @@ async function createRunner(engine: EngineId): Promise<FeatureRunner> {
       return sqliteRunner();
     case "pglite":
       return pgliteRunner();
+    case "duckdb":
+      return duckdbRunner();
   }
 }
 
@@ -300,6 +302,58 @@ async function pgliteRunner(): Promise<FeatureRunner> {
     },
     async close() {
       if (!database.closed) await database.close();
+    },
+  };
+}
+
+async function duckdbRunner(): Promise<FeatureRunner> {
+  const { duckdb, bundles } = await loadDuckdb();
+  const bundle = await duckdb.selectBundle(bundles);
+  if (bundle.mainWorker === null || bundle.mainWorker.length === 0) {
+    throw new Error("DuckDB-Wasm vendored worker URL is missing");
+  }
+  const worker = new Worker(bundle.mainWorker);
+  const database = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
+  let connection: Awaited<ReturnType<typeof database.connect>> | undefined;
+  try {
+    await database.instantiate(bundle.mainModule);
+    await database.open({});
+    connection = await database.connect();
+    // Keep the feature survey 100% local/offline; never fetch extensions from extensions.duckdb.org.
+    await connection.query("SET autoload_known_extensions = false");
+    await connection.query("SET autoinstall_known_extensions = false");
+    await connection.query("SET enable_external_access = false");
+  } catch (error) {
+    await database.terminate().catch(() => undefined);
+    worker.terminate();
+    throw error;
+  }
+  const activeConnection = connection;
+  return {
+    async execute(feature) {
+      // Clear any transaction left open or aborted by a previous statement in the survey.
+      await activeConnection.query("ROLLBACK").catch(() => undefined);
+      for (const sql of fixtureTeardown) await activeConnection.query(sql);
+      for (const sql of fixtureDdl) await activeConnection.query(sql);
+      for (const sql of feature.setup ?? []) await activeConnection.query(sql);
+      if (feature.params === undefined) {
+        await activeConnection.query(feature.example);
+      } else {
+        const statement = await activeConnection.prepare(feature.example);
+        try {
+          await statement.query(...feature.params);
+        } finally {
+          await statement.close();
+        }
+      }
+    },
+    async close() {
+      try {
+        await activeConnection.close().catch(() => undefined);
+        await database.terminate().catch(() => undefined);
+      } finally {
+        worker.terminate();
+      }
     },
   };
 }

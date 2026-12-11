@@ -226,8 +226,20 @@ export function BenchRunner() {
                 <span>
                   {engine.label}
                   {engine.download === undefined ? null : (
-                    <span className="ml-1.5 text-xs text-fd-muted-foreground">
+                    <span
+                      className="ml-1.5 text-xs text-fd-muted-foreground"
+                      title={
+                        engine.rawDownload === undefined
+                          ? undefined
+                          : `${engine.download} gzip (${engine.rawDownload} raw)`
+                      }
+                    >
                       {engine.download}
+                    </span>
+                  )}
+                  {engine.version === undefined ? null : (
+                    <span className="ml-1.5 text-xs text-fd-muted-foreground">
+                      {engine.version}
                     </span>
                   )}
                   <span className="block text-xs text-fd-muted-foreground">

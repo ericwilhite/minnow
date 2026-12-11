@@ -150,8 +150,8 @@ async function cleanupPartial(record: DatasetRecord, engine: EngineId): Promise<
       storageName:
         engine === "sqlite"
           ? `/mdb-dataset-${record.id}.sqlite3`
-          : engine === "pglite"
-            ? `mdb-dataset-${record.id}`
+          : engine === "duckdb"
+            ? `mdb-dataset-${record.id}.duckdb`
             : `mdb-dataset-${record.id}`,
       version: "",
       persistence: "",

@@ -221,7 +221,7 @@ it("fails when a declared live engine loses its subscription driver", async () =
   });
 });
 
-it.each(["sqlite", "pglite"] as const)(
+it.each(["sqlite", "pglite", "duckdb"] as const)(
   "declares %s live queries unsupported without attempting to load a driver",
   async (engine) => {
     vi.stubGlobal("self", { postMessage: vi.fn() });

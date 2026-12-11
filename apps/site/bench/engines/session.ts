@@ -159,5 +159,7 @@ export async function loadDriver(engine: EngineId): Promise<EngineDriver> {
       return (await import("./sqlite")).sqliteDriver;
     case "pglite":
       return (await import("./pglite")).pgliteDriver;
+    case "duckdb":
+      return (await import("./duckdb")).duckdbDriver;
   }
 }
