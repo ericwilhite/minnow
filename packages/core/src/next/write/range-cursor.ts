@@ -443,11 +443,15 @@ export class StreamingRangeCursor implements IndexCursor {
   }
   *#fill(limit: number, out: Float64Array | null): Generator<Promise<unknown>, number, unknown> {
     if (this.#grant === null) yield* this.#open();
-    let count = 0;
+    let count = 0,
+      checked = 0;
+    const unique = this.index.def.unique;
     while (!this.#stopped() && this.#size > 0 && count < limit) {
-      this.index.table.snapshot.checkRead();
-      if (taskClock.due()) yield yieldTask();
-      if (this.#stopped()) break;
+      if ((checked++ & 63) === 0) {
+        this.index.table.snapshot.checkRead();
+        if (taskClock.due()) yield yieldTask();
+        if (this.#stopped()) break;
+      }
       if (out === null) {
         const skipped = yield* this.#skipAhead(limit - count);
         if (skipped >= 0) {
@@ -468,7 +472,37 @@ export class StreamingRangeCursor implements IndexCursor {
         if (ready) this.#push(head);
         continue;
       }
-      const first = need(this.#heap[0]),
+      if (this.#size === 1 && head instanceof RunRangeInput) {
+        const key = head.bytes(),
+          start = head.keyStart(),
+          length = head.keyEnd() - start,
+          row = head.rowId,
+          dead = head.tombstone;
+        if (!dead) {
+          if (unique) {
+            if (
+              this.#previousLength === length &&
+              compareBytes(key, start, start + length, this.#previous, 0, length) === 0 &&
+              this.#previousRow !== row
+            )
+              throw new IndexCorruptionError("A unique index has two live rows for one key");
+            for (let i = 0; i < length; i++) this.#previous[i] = key[start + i] ?? 0;
+          }
+          this.#previousLength = length;
+          this.#previousRow = row;
+          if (out !== null) out[count] = this.index.table.locator(row);
+          count++;
+        }
+        let ready = head.advance();
+        if (ready instanceof Promise) {
+          ready = (yield ready) as boolean;
+          checked = 0;
+        }
+        if (this.#stopped()) return count;
+        if (!ready) this.#size = 0;
+        continue;
+      }
+      const first = head,
         key = first.bytes(),
         start = first.keyStart(),
         length = first.keyEnd() - start,
@@ -493,14 +527,13 @@ export class StreamingRangeCursor implements IndexCursor {
       }
       if (!put || dead) continue;
       if (
-        this.index.def.unique &&
+        unique &&
         this.#previousLength === length &&
         compareBytes(this.#pair, 0, length, this.#previous, 0, length) === 0 &&
         this.#previousRow !== row
       )
         throw new IndexCorruptionError("A unique index has two live rows for one key");
-      if (this.index.def.unique)
-        for (let i = 0; i < length; i++) this.#previous[i] = this.#pair[i] ?? 0;
+      if (unique) for (let i = 0; i < length; i++) this.#previous[i] = this.#pair[i] ?? 0;
       this.#previousLength = length;
       this.#previousRow = row;
       if (out !== null) out[count] = this.index.table.locator(row);

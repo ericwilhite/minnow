@@ -241,4 +241,81 @@ export class RangeDirectory {
         : this.#at(this.#block);
     return next instanceof Promise ? next.then(() => true) : true;
   }
+  /**
+   * Forward fixed-width skip over a resident entries directory: one `space.peek` and zero
+   * intermediate `BlobRef`/`ByteReader` allocations. Returns `null` if the directory is not
+   * cached or `direction <= 0` (caller uses the ordinary `step()` loop).
+   */
+  skipFixedPages(
+    max: number,
+    entryBytes: number,
+  ): { readonly skipped: number; readonly leadingSkip: number; readonly blocks: number } | null {
+    if (this.direction <= 0 || this.current === null) return null;
+    this.signal.throwIfAborted();
+    const bytes = this.space.peek(this.ref.entries);
+    if (bytes === null) return null;
+    let skipped = 0,
+      blocks = 0,
+      curLength = this.current.length,
+      curOffset = this.current.offset,
+      curChecksum = this.current.checksum,
+      moved = false;
+    const r = new ByteReader(bytes, this.#end);
+    const maxOffset = this.ref.entries.offset;
+    while (skipped < max) {
+      const count = (curLength - 2) / entryBytes;
+      if (!Number.isSafeInteger(count) || count < 1)
+        throw new StoreCorruptionError("Invalid fixed-width index block length");
+      const n = Math.min(count, max - skipped);
+      skipped += n;
+      if (n < count) {
+        if (moved)
+          this.current = {
+            extent: this.ref.entries.extent,
+            offset: curOffset,
+            length: curLength,
+            checksum: curChecksum,
+          };
+        return { skipped, leadingSkip: n, blocks };
+      }
+      this.#block++;
+      if (this.#block >= this.#count) {
+        if (this.#end !== this.ref.entries.length)
+          throw new StoreCorruptionError("A run index has trailing records");
+        this.current = null;
+        return { skipped, leadingSkip: 0, blocks };
+      }
+      r.offset = this.#end;
+      curOffset = r.varuint();
+      curLength = r.varuint();
+      curChecksum = r.u32();
+      if (curLength < 2 || curLength > 4096 || curOffset + curLength > maxOffset)
+        throw new StoreCorruptionError("Invalid run block bounds");
+      this.#end = r.offset;
+      if (this.#block === this.#count - 1 && this.#end !== bytes.length)
+        throw new StoreCorruptionError("A run index has trailing records");
+      moved = true;
+      blocks++;
+      if ((blocks & 127) === 0) {
+        this.signal.throwIfAborted();
+        if (taskClock.due()) {
+          this.current = {
+            extent: this.ref.entries.extent,
+            offset: curOffset,
+            length: curLength,
+            checksum: curChecksum,
+          };
+          return { skipped, leadingSkip: 0, blocks };
+        }
+      }
+    }
+    if (moved)
+      this.current = {
+        extent: this.ref.entries.extent,
+        offset: curOffset,
+        length: curLength,
+        checksum: curChecksum,
+      };
+    return { skipped, leadingSkip: 0, blocks };
+  }
 }

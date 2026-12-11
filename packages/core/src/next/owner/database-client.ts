@@ -119,7 +119,12 @@ class ClientSql implements SqlExecutor {
         params,
         queryOnly,
         ...(this.session === 0 ? {} : { scopedTransaction: true }),
-        result: { windowBytes: DEFAULT_RESULT_WINDOW_BYTES, frameRows: null, wantRows: true },
+        result: {
+          windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
+          frameRows: null,
+          wantRows: true,
+          buffered: true,
+        },
       },
       options,
     );
@@ -223,7 +228,12 @@ class ClientSql implements SqlExecutor {
         ...writeColumns(rows),
         returning: options.returning ?? null,
         ignoreConflicts: options.ignoreConflicts ?? false,
-        result: { windowBytes: DEFAULT_RESULT_WINDOW_BYTES, frameRows: null, wantRows: true },
+        result: {
+          windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
+          frameRows: null,
+          wantRows: true,
+          buffered: true,
+        },
       },
       options,
     );

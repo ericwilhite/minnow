@@ -66,7 +66,10 @@ export type WireInputColumn =
  */
 export class StreamDictionaries {
   readonly #dictionaries = new Map<number, { size: number; readonly parts: WireFlat[] }>();
-  #nextSequence = 0;
+  #nextSequence: number;
+  constructor(nextSequence = 0) {
+    this.#nextSequence = nextSequence;
+  }
 
   /** Applies `payload.dictionaries`. Call once per frame, in sequence order, before reading it. */
   apply(payload: FramePayload, ownDeltas = false): void {
@@ -128,12 +131,29 @@ export class StreamDictionaries {
  * more than noise.
  */
 export const TRANSFER_MIN_BYTES = 1024;
+/**
+ * Below this average size per buffer, transferring every tiny ArrayBuffer individually costs
+ * more in postMessage handle setup than cloning them (e.g., a 200-column 1-row point read has
+ * ~287 tiny buffers totaling ~4 KiB). Only individual buffers of at least
+ * `TRANSFER_MIN_SINGLE_BYTES` are transferred in that case.
+ */
+export const TRANSFER_MIN_AVG_BYTES = 256;
+const TRANSFER_MIN_SINGLE_BYTES = 512;
 
 /** The transfer list for frames whose buffers add up to `bytes`: empty below the threshold. */
 export function transferFor(buffers: readonly ArrayBuffer[]): ArrayBuffer[] {
+  const count = buffers.length;
+  if (count === 0) return [];
   let bytes = 0;
-  for (const buffer of buffers) bytes += buffer.byteLength;
-  return bytes < TRANSFER_MIN_BYTES ? [] : [...buffers];
+  for (let i = 0; i < count; i++) bytes += buffers[i]?.byteLength ?? 0;
+  if (bytes < TRANSFER_MIN_BYTES) return [];
+  if (bytes >= count * TRANSFER_MIN_AVG_BYTES) return [...buffers];
+  const out: ArrayBuffer[] = [];
+  for (let i = 0; i < count; i++) {
+    const buffer = buffers[i];
+    if (buffer !== undefined && buffer.byteLength >= TRANSFER_MIN_SINGLE_BYTES) out.push(buffer);
+  }
+  return out;
 }
 
 /** Bytes a payload's typed arrays occupy (the client's estimate for release pacing). */

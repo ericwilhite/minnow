@@ -350,6 +350,12 @@ export interface ResultRequest {
   /** Explicit columnar export: return buffers only when its consumer relinquishes a frame. */
   readonly recycle?: boolean;
   /**
+   * Caller buffers every frame and resolves only on `done` (`query()` / `execute()`, never a
+   * cursor): the owner may coalesce frames below half the window with the terminal `done` reply
+   * so single-frame queries cross the port in one message instead of `rows` + `done`.
+   */
+  readonly buffered?: boolean;
+  /**
    * Unreleased frame bytes the stream may hold before the executor pauses (the executor's
    * `resultWindowBytes`). `DEFAULT_RESULT_WINDOW_BYTES` unless the caller asked for more prefetch.
    */
@@ -656,6 +662,12 @@ export interface Done {
   readonly t: "done";
   readonly seq: number;
   readonly columns: readonly WireColumnMeta[] | null;
+  /**
+   * Present when the catalog version the statement was planned at differs from
+   * `summary.catalogVersion` (e.g. concurrent DDL while a cursor stayed open), so clients do not
+   * cache the older plan's column metadata under the newer summary version.
+   */
+  readonly columnsCatalogVersion?: number;
   /** The last frames, inline (often the only one: a small result is this one message). */
   readonly frames: readonly FramePayload[];
   readonly bufferIds?: ReadonlyArray<readonly number[]>;

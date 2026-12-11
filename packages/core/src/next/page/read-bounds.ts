@@ -4,15 +4,17 @@ type ReadJob<T> = Generator<Promise<void>, T, void>;
 import type { ByteBudget, ExtentReader as SpaceReader, BlobRef } from "../storage/extents.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import { ReadDeniedError } from "../storage/extents.js";
-import { MetadataReader } from "../format/metadata-reader.js";
+import { MetadataReader, metadataCachesFor } from "../format/metadata-reader.js";
 import type { QueryRoots, ScanRootFacts } from "./query-roots.js";
 import { directoryCacheFor } from "./directory-cache.js";
+import { checkDirectoryWithin, pageIndexOf } from "./directory.js";
+import { chunkTagOf } from "./format.js";
 import { parseCharge, ParseBudgetError } from "../format/manifest-codec.js";
-import { PageEncoding } from "../format/manifest.js";
+import { PageEncoding, type PageEntry } from "../format/manifest.js";
 import type { Grant, MemoryGovernor } from "../memory/governor.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
-import { ChunkReader, PageBudgetError } from "../page/reader.js";
+import { ChunkReader, DECODE_MEMO_BYTES, PageBudgetError } from "../page/reader.js";
 import { MAX_VALUE_BYTES } from "./large-value.js";
 import { MAX_BLOB_BYTES, MAX_READ_BYTES } from "../storage/extents.js";
 import { BATCH_ROWS, dataBytes } from "../vector/vector.js";
@@ -271,11 +273,15 @@ export function boundSource(
             read: (refs, options) => view.pages.read(refs, { ...options, ...retention }),
           }
         : view.pages;
-    const metadata = new MetadataReader({
-      peek: (ref, options) => sizingPages.peek(ref, options),
-      read: (refs, options) =>
-        sizingPages.read(refs, { ...options, ...retention, signal, reuseBuffers: false }),
-    });
+    const sharedMetadata = retention.retain === false ? undefined : metadataCachesFor(view.pages);
+    const metadata = new MetadataReader(
+      {
+        peek: (ref, options) => sizingPages.peek(ref, options),
+        read: (refs, options) =>
+          sizingPages.read(refs, { ...options, ...retention, signal, reuseBuffers: false }),
+      },
+      sharedMetadata,
+    );
     const task = { clock: clockFor(), signal };
     let maximum = 0,
       io = 0,
@@ -507,7 +513,13 @@ export function boundSource(
         // Progress: each retry sizes with a larger capacity.
         guard.round(capacity);
         signal.throwIfAborted();
-        const preferred = Math.max(capacity, caches?.sizingBytes(segment.group.root.length) ?? 0);
+        const preferred = Math.max(
+          capacity,
+          caches?.sizingBytes(segment.group.root.length) ??
+            (sharedMetadata?.validatedRoots === true
+              ? 2 * parseCharge(segment.group.root.length) + 2 * segment.group.root.length + 4096
+              : 0),
+        );
         // Optional recipe construction must never wait, jump FIFO or raise the ordinary
         // source-sizing minimum. Pressure and a queued admission use the old path unchanged.
         const immediate =
@@ -563,11 +575,13 @@ export function boundSource(
           if (source.domainColumn !== undefined && segment.liveRowCount !== 0)
             certificate.stored(segment.rowCount, findChunk(source.domainColumn, 0));
           let stored = 0;
-          for (let c = 0; c < source.columns.length; c++) {
-            const colId = source.columns[c];
-            if (colId === undefined) continue;
-            const ch = findChunk(colId, c);
-            if (ch !== undefined) stored += ch.data.length;
+          if (!source.selectedRow && windowBytes !== 0) {
+            for (let c = 0; c < source.columns.length; c++) {
+              const colId = source.columns[c];
+              if (colId === undefined) continue;
+              const ch = findChunk(colId, c);
+              if (ch !== undefined) stored += ch.data.length;
+            }
           }
           // Named selected rows (a lookup's locators): only their pages and their values are read.
           const picked =
@@ -594,10 +608,17 @@ export function boundSource(
             dictionaries = 0,
             largestOpen = segment.group.root.length;
           // Encoded reads and parsed holders stay within this admitted sizing attempt.
-          // On release, only the owner cache may fund idle retention.
+          // On release, only the owner cache may fund idle retention. Peeked pages are
+          // charged to `budget` by `ChunkReader.#loadCached` before installation, so
+          // resident dictionaries and pages stay synchronous without relaxing admission.
+          const peekOptions = retention.retain === false ? { once: true as const } : undefined;
           const pages: SpaceReader = {
             ...(view.pages.dataLength === undefined ? {} : { dataLength: view.pages.dataLength }),
-            peek: () => null,
+            peek: (ref, options) =>
+              view.pages.peek(
+                ref,
+                peekOptions === undefined ? options : { ...options, once: true },
+              ),
             parsed: (ref) => view.pages.parsed?.(ref) ?? null,
             attach: (ref, parsed, bytes, of) =>
               view.pages.attach?.(ref, parsed, bytes, of) ?? false,
@@ -610,6 +631,10 @@ export function boundSource(
                 signal,
               }),
           };
+          const dirPinning =
+            directoryCache === undefined || retention.retain === false
+              ? ({ once: true } as const)
+              : undefined;
           try {
             for (let c = 0; c < source.columns.length; c++) {
               const column = source.columns[c],
@@ -618,6 +643,154 @@ export function boundSource(
                 throw new TypeError("read bound column");
               const chunk = findChunk(column, c);
               if (!chunk) continue;
+              const isVarlenKind =
+                type.kind === "text" ||
+                type.kind === "bytes" ||
+                type.kind === "json" ||
+                type.kind === "array" ||
+                type.kind === "enum";
+              const singleVarlen = single && isVarlenKind;
+              const isWide64 =
+                type.kind === "int64" || type.kind === "timestamp" || type.kind === "time";
+              // Fast path: a cached directory whose dictionary (if any) is non-gzip and already
+              // resident+validated in the page cache, and whose visited pages need no decode
+              // (no largeRegion, gzip, or singleVarlen), needs no ChunkReader instance at all.
+              if (directoryCache !== undefined && !singleVarlen) {
+                const hit = directoryCache.pin(chunk.directory, dirPinning);
+                if (hit !== null) {
+                  let handled = false;
+                  try {
+                    const dir = hit.value;
+                    if (dir.tag === chunkTagOf(chunk.type)) {
+                      const dictionary = dir.dictionary;
+                      let dictFast = dictionary === null;
+                      if (
+                        !dictFast &&
+                        dictionary !== null &&
+                        !single &&
+                        (dictionary.encoding & PageEncoding.gzip) === 0
+                      ) {
+                        const dictRef: BlobRef = {
+                          extent: chunk.data.extent,
+                          offset: chunk.data.offset + dictionary.offset,
+                          length: dictionary.length,
+                          checksum: dictionary.checksum,
+                        };
+                        dictFast =
+                          view.pages.peek(dictRef, peekOptions) !== null &&
+                          (view.pages.parsed?.(dictRef) ?? null) !== null;
+                      }
+                      if (dictFast) {
+                        const dirPages = dir.pages;
+                        const singlePicked =
+                          pickedRows !== null && pickedRows.length === 1
+                            ? pageIndexOf(dirPages, pickedRows[0] ?? 0)
+                            : -1;
+                        const fastPicked =
+                          pickedRows !== null && singlePicked < 0
+                            ? pagesForPickedRows(dirPages, pickedRows)
+                            : null;
+                        const fastCount =
+                          picked !== null
+                            ? singlePicked >= 0
+                              ? 1
+                              : fastPicked === null
+                                ? 0
+                                : fastPicked.length
+                            : dirPages.length;
+                        let needsLoad = false;
+                        for (let pi = 0; pi < fastCount; pi++) {
+                          const pageIndex =
+                            singlePicked >= 0
+                              ? singlePicked
+                              : fastPicked !== null
+                                ? (fastPicked[pi] ?? pi)
+                                : pi;
+                          const page = dirPages[pageIndex];
+                          if (page === undefined || page.firstRow >= rows) break;
+                          if (
+                            page.largeRegion != null ||
+                            (page.encoding & PageEncoding.gzip) !== 0
+                          ) {
+                            needsLoad = true;
+                            break;
+                          }
+                        }
+                        if (!needsLoad) {
+                          checkDirectoryWithin(dir, chunk.data.length);
+                          const dirSize = hit.size + DECODE_MEMO_BYTES;
+                          const peakSize = dirSize + (dictionary !== null ? dictionary.length : 0);
+                          if (!budget.allocate(peakSize)) throw new PageBudgetError(peakSize);
+                          try {
+                            directories += dirSize;
+                            largestOpen = Math.max(largestOpen, chunk.directory.length);
+                            io = Math.max(io, Math.min(MAX_READ_BYTES, chunk.directory.length));
+                            if (dictionary !== null) {
+                              const dictionaryBytes =
+                                2 * dictionary.length + 4 * dictionary.rowCount + 1024;
+                              dictionaries += dictionaryBytes;
+                              valueBytes = Math.max(valueBytes, dictionaryBytes);
+                              io = Math.max(io, Math.min(MAX_READ_BYTES, dictionary.length));
+                            }
+                            let selectedHeld = 0,
+                              selectedEncoded = 0;
+                            for (let pi = 0; pi < fastCount; pi++) {
+                              const pageIndex =
+                                singlePicked >= 0
+                                  ? singlePicked
+                                  : fastPicked !== null
+                                    ? (fastPicked[pi] ?? pi)
+                                    : pi;
+                              const page = dirPages[pageIndex];
+                              if (page === undefined || page.firstRow >= rows) break;
+                              const encoded = page.length;
+                              const lane = isWide64 ? 8 * page.rowCount : 0;
+                              io = Math.max(io, Math.min(MAX_READ_BYTES, encoded));
+                              valueBytes = Math.max(valueBytes, encoded);
+                              if (source.selectedRow) {
+                                selectedHeld = Math.max(
+                                  selectedHeld,
+                                  encoded + encoded + lane + 1024,
+                                );
+                                selectedEncoded = Math.max(selectedEncoded, encoded);
+                              } else {
+                                const first = Math.floor(page.firstRow / span),
+                                  last = Math.floor(
+                                    (Math.min(rows, page.firstRow + page.rowCount) - 1) / span,
+                                  );
+                                for (let w = first; w <= last; w++) {
+                                  held[w] = (held[w] ?? 0) + encoded + encoded + lane + 1024;
+                                  encodedBytes[w] = (encodedBytes[w] ?? 0) + encoded;
+                                }
+                              }
+                              if ((pi & 63) === 0 && pi > 0) {
+                                const pause = pauseIfDue(task);
+                                if (pause) yield pause;
+                              }
+                            }
+                            if (source.selectedRow) {
+                              held[0] = (held[0] ?? 0) + selectedHeld;
+                              encodedBytes[0] = (encodedBytes[0] ?? 0) + selectedEncoded;
+                            }
+                          } finally {
+                            budget.free(peakSize);
+                          }
+                          handled = true;
+                        }
+                      }
+                    }
+                  } finally {
+                    directoryCache.unpin(chunk.directory, dirPinning);
+                  }
+                  if (handled) {
+                    if ((c & 15) === 15) {
+                      const pause = pauseIfDue(task);
+                      if (pause) yield pause;
+                    }
+                    continue;
+                  }
+                }
+              }
               const before = budget.allocated;
               const reader = yield* readValue(
                 ChunkReader.open(pages, chunk, {
@@ -668,13 +841,6 @@ export function boundSource(
                 selectedEncoded = 0,
                 selectedValues = 0;
               const dirPages = reader.directory.pages;
-              const isVarlenKind =
-                type.kind === "text" ||
-                type.kind === "bytes" ||
-                type.kind === "json" ||
-                type.kind === "array" ||
-                type.kind === "enum";
-              const singleVarlen = single && isVarlenKind;
               const pickedIndices = pickedRows !== null ? reader.pagesForRows(pickedRows) : null;
               const pageCount =
                 picked !== null
@@ -841,6 +1007,21 @@ export function boundSource(
       ...(source.selectedRow === true ? { stepCovered: true as const } : {}),
     };
   }
+}
+
+/** Distinct page indices holding ascending `rows` (mirrors `ChunkReader.pagesForRows`). */
+function pagesForPickedRows(pages: readonly PageEntry[], rows: Uint32Array): number[] {
+  const out: number[] = [];
+  let page = -1,
+    pageEnd = 0;
+  for (const row of rows) {
+    if (page >= 0 && row < pageEnd) continue;
+    page = pageIndexOf(pages, row);
+    const entry = pages[page];
+    pageEnd = entry === undefined ? 0 : entry.firstRow + entry.rowCount;
+    if (out[out.length - 1] !== page) out.push(page);
+  }
+  return out;
 }
 
 /** The positions within segment `index` of the ascending `locators`. */

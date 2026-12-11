@@ -250,10 +250,17 @@ export class PreparationGovernor implements MemoryGovernor {
     if (!this.#preparing) return this.governor.tryAdmit(options);
     // Holder growth served from the credit is checked as the governor checks it (#71 r7 P3).
     this.governor.checkHolderGrowth(options);
-    if (options.minimumBytes > this.usableCapacity(false)) return null;
-    const room = this.#room();
-    if (this.#credit !== null && room > 0 && room >= options.minimumBytes)
-      return this.#carve(this.#credit, options.label, options.spillable, options.minimumBytes);
+    if (this.#credit === null && options.minimumBytes === 0) {
+      const grant = this.governor.tryAdmit(options);
+      return grant === null ? null : this.#took(grant);
+    }
+    if (this.#credit !== null) {
+      if (options.minimumBytes > this.usableCapacity(false)) return null;
+      const room = this.#room();
+      if (room > 0 && room >= options.minimumBytes)
+        return this.#carve(this.#credit, options.label, options.spillable, options.minimumBytes);
+    }
+    if (options.minimumBytes > this.governor.capBytes - this.governor.reserveBytes) return null;
     const grant = this.governor.tryAdmit(options);
     return grant === null ? null : this.#took(grant);
   }
@@ -331,15 +338,12 @@ export class PreparationGovernor implements MemoryGovernor {
       options.signal?.throwIfAborted();
       const progress = options.includesProgress === true;
       if (progress) this.#progress = true;
-      const usable = this.usableCapacity(progress);
-      if (total > usable) throw new MemoryAdmissionError(options.label, total, usable);
-      // All or nothing: from the credit (grown at once by an immediate whole if it is short);
-      // before any restart, from one immediate whole split into the parts.
+      // Fast path before any restart: when an uncontended whole fits in ordinary capacity
+      // (`usedBytes + total <= cap - reserve`), permanent holdings are already inside `usedBytes`,
+      // so `tryAdmit` proves `total <= usableCapacity(false) <= usableCapacity(progress)` without
+      // walking registered lifetime holdings.
       const credit = this.#credit;
-      if (credit !== null) {
-        if (this.#growCredit(credit, options.label, total - this.#room()))
-          return Promise.resolve(this.#split(credit, options.grants));
-      } else if (total <= this.usableCapacity(false)) {
+      if (credit === null && total <= this.governor.capBytes - this.governor.reserveBytes) {
         const whole = this.governor.tryAdmit({
           label: options.label,
           minimumBytes: total,
@@ -352,6 +356,13 @@ export class PreparationGovernor implements MemoryGovernor {
             whole.close();
           }
         }
+      }
+      const usable = this.usableCapacity(progress);
+      if (total > usable) throw new MemoryAdmissionError(options.label, total, usable);
+      // All or nothing: from the credit (grown at once by an immediate whole if it is short).
+      if (credit !== null) {
+        if (this.#growCredit(credit, options.label, total - this.#room()))
+          return Promise.resolve(this.#split(credit, options.grants));
       }
       // Else the governor's own group, when it serves that group at once (a private-progress
       // group may use the reserve), or an ordinary wait when the attempt holds nothing.

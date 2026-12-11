@@ -102,6 +102,9 @@ import {
 } from "./sequence.js";
 import { recyclingFrame } from "./recycling-frame.js";
 
+/** Maximum SQL text length eligible for the client's idle session-0 column-metadata cache. */
+const MAX_CACHED_TEXT_SQL_LENGTH = 4096;
+
 /** Dedicated views remain valid until release(), including across cancellation/reconnect.
  * release() is idempotent and detaches the frame's typed views permanently. Dictionaries have
  * independent compact storage, shared by this stream's handles, and are not relinquished here.
@@ -262,6 +265,10 @@ interface Pending {
   readonly control: boolean;
   readonly session: number | null;
   columns: readonly WireColumnMeta[] | null;
+  /** True once the server sent `columns` for this request (vs pre-populated from local cache). */
+  columnsFromServer: boolean;
+  /** Catalog version attached as `knownColumnsVersion` on the last post (-1 if none). */
+  sentKnownColumnsVersion: number;
   readonly frames: FramePayload[];
   /** Reset when the request is resent: a resent stream starts again at frame 0. */
   dictionaries: StreamDictionaries;
@@ -447,6 +454,12 @@ export class ProtocolClient {
   #prepared = 0;
   /** Prepared id → its statement kind, as the owner's front end classified it (`Prepared`). */
   readonly #preparedKinds = new Map<number, PreparedStatementKind>();
+  /** Exact-text output columns for idle session-0 queries at `#textColumnsCatalog` (LRU, capped). */
+  readonly #textColumns = new Map<
+    string,
+    { readonly catalogVersion: number; readonly columns: readonly WireColumnMeta[] }
+  >();
+  #textColumnsCatalog = -1;
   /** Releases waiting for a request to ride on, by target. */
   readonly #releases = new Map<number, { through: number; bytes: number }>();
   #releaseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -640,6 +653,8 @@ export class ProtocolClient {
       pending.dictionaries = new StreamDictionaries();
       if (pending.cursor !== null) pending.cursor.dictionaries = pending.dictionaries;
       pending.columns = null;
+      pending.columnsFromServer = false;
+      pending.sentKnownColumnsVersion = -1;
       outbox.push({ pending, retry: pending.sent });
     }
     // Everything not yet on this connection, in issue order; nothing went before it.
@@ -674,6 +689,8 @@ export class ProtocolClient {
           pending.abandoned = true;
           pending.frames.length = 0; // Buffered frames already returned their owner credit.
           pending.columns = null;
+          pending.columnsFromServer = false;
+          pending.sentKnownColumnsVersion = -1;
           pending.dictionaries = new StreamDictionaries();
           // Formatted, with its cause: a kept rejection otherwise keeps this client (#84 round 9
           // review, P3: 24 of 24 closed clients reachable while their callers kept the errors).
@@ -993,6 +1010,7 @@ export class ProtocolClient {
           windowBytes: options.windowBytes ?? DEFAULT_RESULT_WINDOW_BYTES,
           frameRows: null,
           wantRows: options.wantRows ?? true,
+          buffered: true,
         },
       },
       null,
@@ -1081,7 +1099,12 @@ export class ProtocolClient {
         prepared: id,
         knownColumnsVersion,
         params,
-        result: { windowBytes: DEFAULT_RESULT_WINDOW_BYTES, frameRows: null, wantRows: true },
+        result: {
+          windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
+          frameRows: null,
+          wantRows: true,
+          buffered: true,
+        },
       },
       null,
       options,
@@ -1505,6 +1528,8 @@ export class ProtocolClient {
       control,
       session,
       columns: null,
+      columnsFromServer: false,
+      sentKnownColumnsVersion: -1,
       frames: [],
       dictionaries: new StreamDictionaries(),
       handedOut: false,
@@ -1599,8 +1624,27 @@ export class ProtocolClient {
     pending.sent = true;
     pending.sentOn = this.#generation;
     const releases = this.#takeReleases();
+    let body = pending.body;
+    pending.sentKnownColumnsVersion = -1;
+    if (
+      !retry &&
+      pending.columns === null &&
+      body.t === "statement" &&
+      body.text !== null &&
+      body.text.length <= MAX_CACHED_TEXT_SQL_LENGTH &&
+      body.prepared === null &&
+      body.session === 0 &&
+      body.knownColumnsVersion === -1
+    ) {
+      const cached = this.#textColumns.get(body.text);
+      if (cached?.catalogVersion === this.#textColumnsCatalog) {
+        pending.columns = cached.columns;
+        pending.sentKnownColumnsVersion = cached.catalogVersion;
+        body = { ...body, knownColumnsVersion: cached.catalogVersion };
+      }
+    }
     port.postMessage({
-      ...pending.body,
+      ...body,
       ...(releases === null ? {} : { releases }),
       seq: pending.seq,
       sentAtMs: pending.sentAtMs,
@@ -1831,6 +1875,8 @@ export class ProtocolClient {
         this.#ownerId = message.ownerId;
         this.#ownerLockHolder = message.lockHolder;
         this.#ownerEpoch = message.epoch;
+        this.#textColumns.clear();
+        this.#textColumnsCatalog = -1;
         const welcome = this.#welcome;
         this.#welcome = null;
         // Before any resend or new request: the owner watches the lock only once announced.
@@ -1897,7 +1943,10 @@ export class ProtocolClient {
           }
           return;
         }
-        if (message.columns !== null) pending.columns = message.columns;
+        if (message.columns !== null) {
+          pending.columns = message.columns;
+          pending.columnsFromServer = true;
+        }
         try {
           if (pending.cursor instanceof ExportQueue) {
             const queue = pending.cursor;
@@ -1956,6 +2005,37 @@ export class ProtocolClient {
           // ledger, a ROLLBACK that succeeded): the loss causes before it are discharged, not the
           // ones after it. Never on send.
           this.#acceptSummary(pending, message.summary);
+          if (message.summary.catalogVersion !== this.#textColumnsCatalog) {
+            this.#textColumns.clear();
+            this.#textColumnsCatalog = message.summary.catalogVersion;
+          }
+          if (
+            !message.summary.replayed &&
+            !message.summary.closedEarly &&
+            pending.body.t === "statement" &&
+            pending.body.text !== null &&
+            pending.body.text.length <= MAX_CACHED_TEXT_SQL_LENGTH &&
+            pending.body.prepared === null &&
+            pending.body.session === 0 &&
+            message.summary.transaction === "idle" &&
+            pending.columns !== null &&
+            pending.columns.length > 0 &&
+            (pending.columnsFromServer ||
+              pending.sentKnownColumnsVersion === message.summary.catalogVersion) &&
+            (message.columnsCatalogVersion === undefined ||
+              message.columnsCatalogVersion === message.summary.catalogVersion)
+          ) {
+            const text = pending.body.text;
+            if (this.#textColumns.has(text)) this.#textColumns.delete(text);
+            else if (this.#textColumns.size >= 64) {
+              const oldest = this.#textColumns.keys().next();
+              if (oldest.done !== true) this.#textColumns.delete(oldest.value);
+            }
+            this.#textColumns.set(text, {
+              catalogVersion: message.summary.catalogVersion,
+              columns: pending.columns,
+            });
+          }
           this.#settle(message.seq);
           const result = makeResult(
             pending.columns ?? [],

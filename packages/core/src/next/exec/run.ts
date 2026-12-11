@@ -423,6 +423,7 @@ export class QueryRuntime {
   #readBounds = new Map<number, ReadBound>();
   #nonRetainingReads = false;
   #queryRoots: QueryRoots | undefined;
+  #sharedRoots: QueryRoots | undefined;
 
   /** Query-local selected facts may borrow owner validation; no sizing lease survives admission. */
   metadataCaches(retain = true, sources?: readonly RootColumns[]): QueryRoots | undefined {
@@ -703,6 +704,10 @@ export class QueryRuntime {
   }
 
   table(id: number, budget: ByteBudget): MaybePromise<TableSnapshot> {
+    const caches = this.#nonRetainingReads
+      ? undefined
+      : (this.metadataCaches(true) ??
+        (this.#sharedRoots ??= QueryRoots.forReader(this.governor, [], this.view.pages)));
     const wrap = (table: TableSnapshot) =>
       readTable(
         table,
@@ -712,7 +717,7 @@ export class QueryRuntime {
           this.signal.throwIfAborted();
           if (this.view.released) throw new SnapshotReleasedError();
         },
-        this.metadataCaches(!this.#nonRetainingReads),
+        caches,
       );
     const table = this.#sourceRecipes.get(id)?.table ?? this.view.table(id, { budget });
     return table instanceof Promise ? table.then(wrap) : wrap(table);
@@ -1657,16 +1662,16 @@ export class QueryRuntime {
       }
       operatorGrants.push(grant);
     }
+    const grants = this.#grants;
     const observe = () => {
-      this.#peak = Math.max(
-        this.#peak,
-        this.#grants.reduce((sum, g) => sum + g.held, 0),
-      );
-      if (profile !== undefined && operatorGrants !== undefined)
-        profile.peakHeldBytes = Math.max(
-          profile.peakHeldBytes,
-          operatorGrants.reduce((sum, held) => sum + held.held, 0),
-        );
+      let total = 0;
+      for (const g of grants) total += g.held;
+      if (total > this.#peak) this.#peak = total;
+      if (profile !== undefined && operatorGrants !== undefined) {
+        let opTotal = 0;
+        for (const g of operatorGrants) opTotal += g.held;
+        if (opTotal > profile.peakHeldBytes) profile.peakHeldBytes = opTotal;
+      }
     };
     const allocate = grant.allocate.bind(grant),
       grow = grant.tryGrow.bind(grant),
@@ -1679,14 +1684,16 @@ export class QueryRuntime {
         bytes > Math.max(0, grant.held - grant.allocated) + this.#growthRoom()
       )
         return false;
+      const before = grant.held;
       const ok = allocate(bytes);
-      observe();
+      if (grant.held !== before) observe();
       return ok;
     };
     grant.tryGrow = (bytes) => {
       if (optionalGrowth && this.#growthSlack > 0 && bytes > this.#growthRoom()) return false;
+      const before = grant.held;
       const ok = grow(bytes);
-      observe();
+      if (grant.held !== before) observe();
       return ok;
     };
     if (optionalGrowth && grant.reclaimRoom !== undefined) {

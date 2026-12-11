@@ -462,7 +462,20 @@ class ComposedEngine implements CatalogOwnerEngine {
   /** Public lowering results/markers use normalized keys; raw constants use full text only. */
   plan(text: string, catalog: CatalogView = this.#options.writePath.catalog): PlannedStatement {
     const context = this.#context(catalog);
-    const prefix = `${String(catalog.version)}\u0000${JSON.stringify(context.parameterTypes ?? [])}\u0000`;
+    const paramTypes =
+      context.parameterTypes === undefined ? "[]" : JSON.stringify(context.parameterTypes);
+    const prefix = `${String(catalog.version)}\u0000${paramTypes}\u0000`;
+    // Fast path for non-parameterizable / literal-free SQL (already cached under its exact text):
+    // skips lexing in `parameterize(text)` on warm hits.
+    const textKey = `${prefix}text\u0000${text}`;
+    const exact = this.#plans.get(textKey);
+    if (
+      exact !== undefined &&
+      exact.kind !== "parameterized" &&
+      exact.kind !== "notParameterizable" &&
+      !this.#drifted(exact.lowered)
+    )
+      return exact;
     const parameterized = this.#options.planner.parameterize(text);
     if (parameterized !== null) {
       const key = `${prefix}normalized\u0000${parameterized.key}`;
@@ -493,18 +506,9 @@ class ComposedEngine implements CatalogOwnerEngine {
           parameterization: { template: cached.template, text: parameterized },
         };
     }
-    const key = `${prefix}text\u0000${text}`;
-    const cached = this.#plans.get(key);
-    if (
-      cached !== undefined &&
-      cached.kind !== "parameterized" &&
-      cached.kind !== "notParameterizable" &&
-      !this.#drifted(cached.lowered)
-    )
-      return cached;
-    if (cached !== undefined) this.#plans.delete(key);
+    if (exact !== undefined) this.#plans.delete(textKey);
     const planned = toPlanned(this.#options.planner.lower(text, context));
-    this.#plans.set(key, planned);
+    this.#plans.set(textKey, planned);
     return planned;
   }
 
@@ -1028,7 +1032,7 @@ class ComposedSession implements EngineSession {
       throw refused;
     }
     // READ ONLY may follow earlier writes. Their transaction view preserves the prefix;
-    // that path cannot use a standalone snapshot or the synchronous point-read shortcut.
+    // that path cannot use a standalone snapshot or the synchronous shortcut.
     if (this.#tx !== null) return null;
     const inReadOnly = this.#state === "open" && this.#modes.readOnly;
     if (this.#state !== "idle" && !inReadOnly) return null;
@@ -1068,15 +1072,26 @@ class ComposedSession implements EngineSession {
         outcome: { command: lowered.command, rowCount: summary.rowCount, counts: null, lsn: null },
       };
     }
-    const run = makeRun(execution.results, false);
-    const done = execution.executed.then((result) => ({
-      command: lowered.command,
-      rowCount: result.rowCount,
-      counts: null,
-      lsn: null,
-    }));
-    run.done = (inReadOnly ? this.#abortOnFailure(done) : done).finally(releasePin);
-    return { continued: run };
+    const done = execution.executed
+      .then((result) => ({
+        command: lowered.command,
+        rowCount: result.rowCount,
+        counts: null,
+        lsn: null,
+      }))
+      .finally(releasePin);
+    const guarded = inReadOnly ? this.#abortOnFailure(done) : done;
+    guarded.catch(() => undefined);
+    const continued: Run = {
+      results: execution.results,
+      get cleaned() {
+        return execution.settled?.() ?? execution.delivered;
+      },
+      done: guarded,
+      reachedCommit: false,
+      commits: false,
+    };
+    return { continued };
   }
 
   run(statement: PlannedStatement, params: readonly WireValue[], context: RunContext): Run {
