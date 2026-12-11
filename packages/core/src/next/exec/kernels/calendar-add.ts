@@ -13,6 +13,7 @@ import {
   DATE_NEG_INFINITY,
   DATE_POS_INFINITY,
   DATE_MIN,
+  DATE_MAX,
 } from "../../temporal.js";
 import { isInfiniteInterval } from "../../temporal-text.js";
 import { DatetimeOverflowError, UnsupportedPlanError } from "../errors.js";
@@ -132,6 +133,52 @@ class CalendarAdd implements Compiled {
     return this.#output;
   }
 }
+class DateIntAdd implements Compiled {
+  readonly #output: FlatVector;
+  readonly #validity: Uint32Array;
+  readonly #values: Int32Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly dateExpr: Compiled,
+    readonly intExpr: Compiled,
+    readonly subtract: boolean,
+    arena: OutputArena,
+  ) {
+    const out = arena.flat(type);
+    this.#output = out.vector;
+    this.#validity = out.validity;
+    this.#values = (out.vector.data as { values: Int32Array }).values;
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const dv = this.dateExpr.evaluate(batch, rows);
+    const iv = this.intExpr.evaluate(batch, rows);
+    const dd = flatOf(dv).data;
+    const id = flatOf(iv).data;
+    if (dd.layout !== "i32" || id.layout !== "i32")
+      throw new TypeError("date + integer needs date and int4");
+    this.#validity.fill(0);
+    const indexes = rowsIn(rows);
+    const count = countIn(rows, batch.length);
+    for (let k = 0; k < count; k++) {
+      const row = indexes[k] ?? 0;
+      if (!isValidSlot(dv, row) || !isValidSlot(iv, row)) continue;
+      const d = dd.values[slotIndex(dv, row)] ?? 0;
+      const delta = id.values[slotIndex(iv, row)] ?? 0;
+      if (d === DATE_POS_INFINITY || d === DATE_NEG_INFINITY) {
+        this.#values[row] = d;
+      } else {
+        const res = this.subtract ? d - delta : d + delta;
+        if (res < DATE_MIN || res > DATE_MAX) throw new DatetimeOverflowError("date out of range");
+        this.#values[row] = res;
+      }
+      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#output.length = batch.length;
+    this.#output.validity = this.#validity;
+    return this.#output;
+  }
+}
+
 export function compileCalendarAdd(
   type: PhysicalType,
   fn: string,
@@ -139,12 +186,20 @@ export function compileCalendarAdd(
   right: Compiled,
   arena: OutputArena,
 ): Compiled {
+  if (type.kind === "date") {
+    if (fn === "add" && left.type.kind === "date" && right.type.kind === "int32")
+      return new DateIntAdd(type, left, right, false, arena);
+    if (fn === "add" && left.type.kind === "int32" && right.type.kind === "date")
+      return new DateIntAdd(type, right, left, false, arena);
+    if (fn === "sub" && left.type.kind === "date" && right.type.kind === "int32")
+      return new DateIntAdd(type, left, right, true, arena);
+  }
   if (
     type.kind !== "timestamp" ||
     (left.type.kind !== "date" && left.type.kind !== "timestamp") ||
     right.type.kind !== "interval" ||
     (fn !== "add" && fn !== "sub")
   )
-    throw new TypeError("Calendar arithmetic needs date/timestamp and interval");
+    throw new TypeError("Calendar arithmetic needs date/timestamp and interval or date and int4");
   return new CalendarAdd(type, fn, left, right, arena);
 }

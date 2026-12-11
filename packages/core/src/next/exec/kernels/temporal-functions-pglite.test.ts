@@ -1,0 +1,248 @@
+/**
+ * Differential tests for 1.0 temporal/calendar kernels against PGlite (UTC session):
+ * EXTRACT/DATE_PART (date, time, timestamp, timestamptz, interval), date ± int4,
+ * MAKE_DATE, MAKE_TIMESTAMP, AGE, DATE_TRUNC(text, interval), TO_CHAR, TO_DATE, TO_TIMESTAMP.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { seedsFor } from "../../../testing/seeds.js";
+import { MinnowDatabase } from "../../owner/database.js";
+import { MemoryBackend } from "../../storage/memory-store.js";
+
+function sqlStateOf(error: unknown): string | null {
+  if (typeof error === "object" && error !== null) {
+    if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
+    if ("code" in error && typeof error.code === "string") return error.code;
+  }
+  return null;
+}
+
+function asText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean")
+    return String(value);
+  return JSON.stringify(value);
+}
+
+describe("1.0 temporal & calendar kernels vs PGlite", () => {
+  let pg: PGlite;
+  let db: MinnowDatabase;
+
+  beforeAll(async () => {
+    pg = new PGlite();
+    await pg.exec("SET TIME ZONE 'UTC'");
+    db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: 64 * 1024 * 1024,
+    });
+    const ddl = `
+      CREATE TABLE events (
+        id INTEGER PRIMARY KEY,
+        d DATE,
+        t TIME,
+        ts TIMESTAMP,
+        tstz TIMESTAMPTZ,
+        iv INTERVAL
+      )
+    `;
+    await pg.exec(ddl);
+    await db.execute(ddl);
+    const ins = `
+      INSERT INTO events (id, d, t, ts, tstz, iv) VALUES
+        (1, DATE '2026-01-02', TIME '13:45:12.345678', TIMESTAMP '2026-01-02 13:45:12.345678', CAST('2026-01-02 13:45:12.345678+00' AS TIMESTAMPTZ), INTERVAL '1 year 5 months 3 days 4 hours 50 minutes'),
+        (2, DATE '2024-02-29', TIME '00:00:00', TIMESTAMP '2024-02-29 00:00:00', CAST('2024-02-29 00:00:00+00' AS TIMESTAMPTZ), INTERVAL '-2 days -3 hours -40 minutes'),
+        (3, DATE '2000-01-01', TIME '23:59:59.5', TIMESTAMP '1999-12-31 23:59:59.5', CAST('1999-12-31 23:59:59.5+00' AS TIMESTAMPTZ), INTERVAL '0 seconds'),
+        (4, NULL, NULL, NULL, NULL, NULL)
+    `;
+    await pg.exec(ins);
+    await db.execute(ins);
+  });
+
+  afterAll(async () => {
+    await db.close();
+    await pg.close();
+  });
+
+  async function expectSameText(sql: string): Promise<void> {
+    const [pgRes, mRes] = await Promise.all([pg.query(sql), db.query(sql)]);
+    const mRows = mRes.rows();
+    expect(mRows.length).toBe(pgRes.rows.length);
+    for (let i = 0; i < mRows.length; i++) {
+      const mRow = mRows[i] as Record<string, unknown>;
+      const pRow = pgRes.rows[i] as Record<string, unknown>;
+      for (const key of Object.keys(pRow)) {
+        const mv = mRow[key];
+        const pv = pRow[key];
+        if (pv === null) expect(mv, `${sql} row ${String(i)} col ${key}`).toBeNull();
+        else expect(asText(mv), `${sql} row ${String(i)} col ${key}`).toBe(asText(pv));
+      }
+    }
+  }
+
+  async function expectSameSqlState(sql: string, expectedState: string): Promise<void> {
+    let pgCode: string | null = null;
+    try {
+      await pg.query(sql);
+    } catch (e) {
+      pgCode = sqlStateOf(e);
+    }
+    let mCode: string | null = null;
+    try {
+      await db.query(sql);
+    } catch (e) {
+      mCode = sqlStateOf(e);
+    }
+    expect(pgCode, `PGlite SQLSTATE for: ${sql}`).toBe(expectedState);
+    expect(mCode, `Minnow SQLSTATE for: ${sql}`).toBe(expectedState);
+  }
+
+  it("matches PostgreSQL on EXTRACT and DATE_PART over date, time, timestamp, timestamptz", async () => {
+    await expectSameText(`
+      SELECT
+        id,
+        CAST(EXTRACT(YEAR FROM d) AS TEXT) AS dy,
+        CAST(EXTRACT(MONTH FROM d) AS TEXT) AS dmo,
+        CAST(EXTRACT(DAY FROM d) AS TEXT) AS dd,
+        CAST(EXTRACT(DOW FROM d) AS TEXT) AS ddow,
+        CAST(EXTRACT(ISODOW FROM d) AS TEXT) AS disodow,
+        CAST(EXTRACT(DOY FROM d) AS TEXT) AS ddoy,
+        CAST(EXTRACT(WEEK FROM d) AS TEXT) AS dwk,
+        CAST(EXTRACT(ISOYEAR FROM d) AS TEXT) AS disoy,
+        CAST(EXTRACT(QUARTER FROM d) AS TEXT) AS dq,
+        CAST(EXTRACT(DECADE FROM d) AS TEXT) AS ddec,
+        CAST(EXTRACT(CENTURY FROM d) AS TEXT) AS dcen,
+        CAST(EXTRACT(MILLENNIUM FROM d) AS TEXT) AS dmil,
+        CAST(EXTRACT(EPOCH FROM d) AS TEXT) AS dep,
+        CAST(EXTRACT(JULIAN FROM d) AS TEXT) AS djul,
+        CAST(EXTRACT(HOUR FROM t) AS TEXT) AS th,
+        CAST(EXTRACT(MINUTE FROM t) AS TEXT) AS tmi,
+        CAST(EXTRACT(SECOND FROM t) AS TEXT) AS ts_sec,
+        CAST(EXTRACT(MILLISECONDS FROM t) AS TEXT) AS tms,
+        CAST(EXTRACT(MICROSECONDS FROM t) AS TEXT) AS tus,
+        CAST(EXTRACT(EPOCH FROM t) AS TEXT) AS tep,
+        CAST(EXTRACT(YEAR FROM ts) AS TEXT) AS tsy,
+        CAST(EXTRACT(EPOCH FROM ts) AS TEXT) AS tsep,
+        CAST(EXTRACT(TIMEZONE FROM tstz) AS TEXT) AS tz,
+        CAST(DATE_PART('year', tstz) AS TEXT) AS dpy,
+        CAST(DATE_PART('doy', tstz) AS TEXT) AS dpdoy,
+        CAST(DATE_PART('hour', t) AS TEXT) AS dph
+      FROM events ORDER BY id
+    `);
+
+    // BC and infinity EXTRACT parity
+    await expectSameText(`
+      SELECT
+        CAST(EXTRACT(YEAR FROM CAST('0001-01-01 BC' AS DATE)) AS TEXT) AS bc_y,
+        CAST(EXTRACT(CENTURY FROM DATE '2000-01-01') AS TEXT) AS c2000,
+        CAST(EXTRACT(CENTURY FROM DATE '2001-01-01') AS TEXT) AS c2001,
+        CAST(EXTRACT(YEAR FROM CAST('infinity' AS TIMESTAMP)) AS TEXT) AS inf_y,
+        CAST(EXTRACT(MONTH FROM CAST('infinity' AS TIMESTAMP)) AS TEXT) AS inf_m,
+        CAST(EXTRACT(EPOCH FROM CAST('-infinity' AS TIMESTAMPTZ)) AS TEXT) AS ninf_ep
+    `);
+  });
+
+  it("matches PostgreSQL on date ± int4, date - date, MAKE_DATE, MAKE_TIMESTAMP, AGE, DATE_TRUNC(interval)", async () => {
+    await expectSameText(`
+      SELECT
+        id,
+        CAST(d + 30 AS TEXT) AS d_plus,
+        CAST(10 + d AS TEXT) AS i_plus_d,
+        CAST(d - 1 AS TEXT) AS d_minus,
+        CAST(d - DATE '2024-01-01' AS TEXT) AS d_diff,
+        CAST(AGE(TIMESTAMP '2026-03-15 12:00:00', ts) AS TEXT) AS age_ts,
+        CAST(AGE(CAST('2026-03-15 12:00:00+00' AS TIMESTAMPTZ), tstz) AS TEXT) AS age_tstz,
+        CAST(DATE_TRUNC('hour', iv) AS TEXT) AS dt_hr,
+        CAST(DATE_TRUNC('day', iv) AS TEXT) AS dt_day,
+        CAST(DATE_TRUNC('month', iv) AS TEXT) AS dt_mon,
+        CAST(DATE_TRUNC('quarter', iv) AS TEXT) AS dt_qtr,
+        CAST(DATE_TRUNC('year', iv) AS TEXT) AS dt_yr
+      FROM events ORDER BY id
+    `);
+
+    await expectSameText(`
+      SELECT
+        CAST(MAKE_DATE(2026, 1, 2) AS TEXT) AS md1,
+        CAST(MAKE_DATE(2024, 2, 29) AS TEXT) AS md_leap,
+        CAST(MAKE_DATE(-44, 3, 15) AS TEXT) AS md_bc,
+        CAST(MAKE_TIMESTAMP(2026, 1, 2, 3, 4, 5.5) AS TEXT) AS mts,
+        CAST(AGE(TIMESTAMP '2026-03-01 00:00:00', TIMESTAMP '2026-01-31 00:00:00') AS TEXT) AS age_borrow1,
+        CAST(AGE(TIMESTAMP '2024-03-01 00:00:00', TIMESTAMP '2024-02-28 00:00:00') AS TEXT) AS age_borrow_leap,
+        CAST(AGE(TIMESTAMP '2026-01-02 00:00:00', TIMESTAMP '2026-03-15 12:00:00') AS TEXT) AS age_neg,
+        AGE(TIMESTAMP '2026-01-01 00:00:00') IS NOT NULL AS age_one_arg
+    `);
+  });
+
+  it("matches PostgreSQL on TO_CHAR (datetime & numeric), TO_DATE, and TO_TIMESTAMP", async () => {
+    await expectSameText(`
+      SELECT
+        TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'YYYY-MM-DD HH24:MI:SS') AS iso,
+        TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'FMDay, DD FMMonth YYYY') AS spoken,
+        TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'HH12:MI AM') AS clock,
+        TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'IW DDD Q') AS cal,
+        TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'YYYY-MM-DD TZ') AS with_tz,
+        TO_CHAR(TIMESTAMP '2026-01-02 00:00:00', 'YYYY-MM-DD TZ') AS no_tz,
+        TO_CHAR(10::DOUBLE PRECISION, '999.99') AS padded,
+        TO_CHAR(10::DOUBLE PRECISION, 'FM999.00') AS trimmed,
+        TO_CHAR(-10::DOUBLE PRECISION, '9999.9') AS neg,
+        TO_CHAR(10::DOUBLE PRECISION, '00009') AS zeros,
+        TO_CHAR(10000::DOUBLE PRECISION, '9,999,999.99') AS grouped,
+        TO_CHAR(10::DOUBLE PRECISION, 'S999.99') AS signed,
+        CAST(TO_DATE('02/01/2026', 'DD/MM/YYYY') AS TEXT) AS td,
+        CAST(TO_TIMESTAMP('2026-01-02 03:04 PM', 'YYYY-MM-DD HH12:MI AM') AS TEXT) AS tts,
+        CAST(TO_TIMESTAMP(1767322800) AS TEXT) AS tep
+    `);
+  });
+
+  it("matches PostgreSQL error SQLSTATEs for invalid temporal arguments", async () => {
+    await expectSameSqlState("SELECT EXTRACT(HOUR FROM DATE '2026-01-01')", "0A000");
+    await expectSameSqlState("SELECT EXTRACT(YEAR FROM TIME '12:00:00')", "0A000");
+    await expectSameSqlState(
+      "SELECT EXTRACT(TIMEZONE FROM TIMESTAMP '2026-01-01 00:00:00')",
+      "0A000",
+    );
+    await expectSameSqlState("SELECT DATE_PART('nonsense', DATE '2026-01-01')", "22023");
+    await expectSameSqlState("SELECT DATE_TRUNC('week', INTERVAL '10 days')", "0A000");
+    await expectSameSqlState(
+      "SELECT DATE_TRUNC(CAST('bogus' AS TEXT), INTERVAL '10 days')",
+      "22023",
+    );
+    await expectSameSqlState("SELECT MAKE_DATE(2026, 2, 29)", "22008");
+    await expectSameSqlState("SELECT MAKE_DATE(0, 1, 1)", "22008");
+    await expectSameSqlState("SELECT MAKE_TIMESTAMP(2026, 1, 1, 25, 0, 0)", "22008");
+  });
+
+  it.each(seedsFor("temporal-functions-pglite", [74129]))(
+    "matches PGlite over randomized calendar operations (seed %i)",
+    async (seed) => {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 1900, max: 2150 }),
+          fc.integer({ min: 1, max: 12 }),
+          fc.integer({ min: 1, max: 28 }),
+          fc.integer({ min: -500, max: 500 }),
+          async (y, mo, d, delta) => {
+            const ys = String(y);
+            const mos = String(mo);
+            const ds = String(d);
+            const deltas = String(delta);
+            const md = `MAKE_DATE(${ys}, ${mos}, ${ds})`;
+            const sql = `
+              SELECT
+                CAST(${md} + ${deltas} AS TEXT) AS shifted,
+                CAST(EXTRACT(YEAR FROM ${md}) AS TEXT) AS ey,
+                CAST(EXTRACT(DOY FROM ${md}) AS TEXT) AS edoy,
+                CAST(EXTRACT(ISODOW FROM ${md}) AS TEXT) AS edow,
+                CAST(EXTRACT(WEEK FROM ${md}) AS TEXT) AS ewk,
+                CAST(EXTRACT(ISOYEAR FROM ${md}) AS TEXT) AS eiy,
+                CAST(EXTRACT(EPOCH FROM ${md}) AS TEXT) AS eep,
+                CAST(AGE(TIMESTAMP '2026-06-15 12:30:00', CAST(${md} AS TIMESTAMP)) AS TEXT) AS ag
+            `;
+            await expectSameText(sql);
+          },
+        ),
+        { seed, numRuns: 20 },
+      );
+    },
+  );
+});

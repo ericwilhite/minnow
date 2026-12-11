@@ -1,0 +1,1333 @@
+/**
+ * Temporal and calendar scalar kernels matching PostgreSQL's semantics and SQLSTATEs:
+ * - EXTRACT / DATE_PART over date, time, timestamp, timestamptz
+ * - MAKE_DATE, MAKE_TIMESTAMP
+ * - AGE(timestamp[tz], timestamp[tz])
+ * - TO_CHAR (datetime and numeric templates)
+ * - TO_DATE, TO_TIMESTAMP (template and Unix epoch)
+ */
+import type { PhysicalType } from "../../types.js";
+import { roundDecimalCoefficient } from "../../types.js";
+import { int64At } from "../../vector/int64.js";
+import { setInt128 } from "../../vector/int128.js";
+import type { Batch, FlatVector, Selection, Vector, VectorData } from "../../vector/vector.js";
+import {
+  DATE_MAX,
+  DATE_MIN,
+  DATE_NEG_INFINITY,
+  DATE_POS_INFINITY,
+  MICROS_PER_DAY_BIG,
+  PG_EPOCH_UNIX_DAYS,
+  PG_EPOCH_UNIX_MICROS,
+  TIMESTAMP_END,
+  TIMESTAMP_MIN,
+  TIMESTAMP_NEG_INFINITY,
+  TIMESTAMP_POS_INFINITY,
+  civilFromDays,
+  daysFromCivil,
+} from "../../temporal.js";
+import { DatetimeOverflowError, ExecutionError } from "../errors.js";
+import { bigAt, coefficientAt, scaleAt, specialAt } from "./numeric.js";
+import { VarlenTextOut } from "./text.js";
+import {
+  countIn,
+  flatOf,
+  isValidSlot,
+  rowsIn,
+  slotIndex,
+  slotOf,
+  type Compiled,
+  type OutputArena,
+} from "./vectors.js";
+
+const UTF8_DECODER = new TextDecoder();
+type VarlenData = Extract<VectorData, { layout: "varlen" }>;
+
+const PG_EPOCH_JULIAN_DAY = 2_451_545; // Julian day of 2000-01-01
+
+function readText(vector: Vector, row: number): string {
+  const [flat, slot] = slotOf(vector, row);
+  const d = flat.data as VarlenData;
+  const s = d.offsets[slot] ?? 0;
+  const e = d.offsets[slot + 1] ?? 0;
+  return s === e ? "" : UTF8_DECODER.decode(d.bytes.subarray(s, e));
+}
+
+function readInt32(vector: Vector, row: number): number {
+  const [flat, slot] = slotOf(vector, row);
+  return (flat.data as { values: Int32Array }).values[slot] ?? 0;
+}
+
+function daysInMonth(astroYear: number, month: number): number {
+  const first = daysFromCivil(astroYear, month, 1);
+  const next =
+    month === 12 ? daysFromCivil(astroYear + 1, 1, 1) : daysFromCivil(astroYear, month + 1, 1);
+  return next - first;
+}
+
+/** Splits timestamp µs since 2000-01-01 into integer days and time-of-day µs in [0, 86400e6). */
+function splitTimestamp(micros: bigint): readonly [number, bigint] {
+  let days = micros / MICROS_PER_DAY_BIG;
+  let rem = micros % MICROS_PER_DAY_BIG;
+  if (rem < 0n) {
+    rem += MICROS_PER_DAY_BIG;
+    days -= 1n;
+  }
+  return [Number(days), rem];
+}
+
+/** 2000-01-01 was Saturday (dow=6, isodow=6). */
+function dowFromDays(days: number): number {
+  return (((days + 6) % 7) + 7) % 7; // 0 = Sunday .. 6 = Saturday
+}
+
+function isoDowFromDays(days: number): number {
+  const dow = dowFromDays(days);
+  return dow === 0 ? 7 : dow; // 1 = Monday .. 7 = Sunday
+}
+
+function doyFromDays(days: number, astroYear: number): number {
+  return days - daysFromCivil(astroYear, 1, 1) + 1;
+}
+
+/** Returns [isoAstroYear, isoWeek (1..53)]. */
+function isoWeekAndYear(days: number): readonly [number, number] {
+  const isoDow = isoDowFromDays(days);
+  const thursdayDays = days + (4 - isoDow);
+  const [isoAstroYear] = civilFromDays(thursdayDays);
+  const jan1 = daysFromCivil(isoAstroYear, 1, 1);
+  const week = Math.floor((thursdayDays - jan1) / 7) + 1;
+  return [isoAstroYear, week];
+}
+
+/** Astronomical year (0 = 1 BC, -1 = 2 BC) -> PostgreSQL EXTRACT year (-1 = 1 BC, -2 = 2 BC). */
+function pgYearFromAstro(astroYear: number): number {
+  return astroYear <= 0 ? astroYear - 1 : astroYear;
+}
+
+function pgCentury(pgYear: number): number {
+  return pgYear > 0 ? Math.floor((pgYear - 1) / 100) + 1 : Math.floor((pgYear + 1) / 100) - 1;
+}
+
+function pgMillennium(pgYear: number): number {
+  return pgYear > 0 ? Math.floor((pgYear - 1) / 1000) + 1 : Math.floor((pgYear + 1) / 1000) - 1;
+}
+
+// --- EXTRACT / DATE_PART over date, time, timestamp, timestamptz -------------------------
+
+type TemporalField =
+  | "epoch"
+  | "year"
+  | "month"
+  | "day"
+  | "hour"
+  | "minute"
+  | "second"
+  | "milliseconds"
+  | "microseconds"
+  | "dow"
+  | "isodow"
+  | "doy"
+  | "week"
+  | "isoyear"
+  | "quarter"
+  | "decade"
+  | "century"
+  | "millennium"
+  | "julian"
+  | "timezone"
+  | "timezone_hour"
+  | "timezone_minute";
+
+const EXTRACT_TOKENS: ReadonlyMap<string, TemporalField> = new Map(
+  (
+    [
+      ["epoch", ["epoch"]],
+      ["year", ["year", "years", "y", "yr", "yrs"]],
+      ["month", ["month", "months", "mon", "mons"]],
+      ["day", ["day", "days", "d"]],
+      ["hour", ["hour", "hours", "h", "hr", "hrs"]],
+      ["minute", ["minute", "minutes", "m", "min", "mins"]],
+      ["second", ["second", "seconds", "s", "sec", "secs"]],
+      ["milliseconds", ["millisecon", "ms", "msec", "msecond", "mseconds", "msecs"]],
+      ["microseconds", ["microsecon", "us", "usec", "useconds", "usecs"]],
+      ["dow", ["dow"]],
+      ["isodow", ["isodow"]],
+      ["doy", ["doy"]],
+      ["week", ["week", "weeks", "w"]],
+      ["isoyear", ["isoyear"]],
+      ["quarter", ["quarter", "qtr"]],
+      ["decade", ["decade", "decades", "dec", "decs"]],
+      ["century", ["century", "centuries", "cent", "c"]],
+      ["millennium", ["millennium", "millennia", "mil", "mils"]],
+      ["julian", ["julian"]],
+      ["timezone", ["timezone"]],
+      ["timezone_hour", ["timezone_h"]],
+      ["timezone_minute", ["timezone_m"]],
+    ] satisfies Array<[TemporalField, readonly string[]]>
+  ).flatMap(([field, names]) => names.map((name) => [name, field] as const)),
+);
+
+const MONOTONIC_FIELDS: ReadonlySet<TemporalField> = new Set([
+  "epoch",
+  "year",
+  "decade",
+  "century",
+  "millennium",
+  "isoyear",
+  "julian",
+]);
+
+const TIME_ONLY_FIELDS: ReadonlySet<TemporalField> = new Set([
+  "hour",
+  "minute",
+  "second",
+  "milliseconds",
+  "microseconds",
+  "epoch",
+]);
+
+const TZ_FIELDS: ReadonlySet<TemporalField> = new Set([
+  "timezone",
+  "timezone_hour",
+  "timezone_minute",
+]);
+
+function parseExtractField(data: VarlenData, slot: number, inputType: PhysicalType): TemporalField {
+  const start = data.offsets[slot] ?? 0;
+  const end = Math.min(data.offsets[slot + 1] ?? 0, start + 10);
+  let token = "";
+  for (let at = start; at < end; at++) {
+    const b = data.bytes[at] ?? 0;
+    if (b === 0) break;
+    token += String.fromCharCode(b >= 65 && b <= 90 ? b + 32 : b);
+  }
+  const field = EXTRACT_TOKENS.get(token);
+  const typeLabel =
+    inputType.kind === "date"
+      ? "date"
+      : inputType.kind === "time"
+        ? "time without time zone"
+        : inputType.kind === "timestamp" && inputType.zoned
+          ? "timestamp with time zone"
+          : "timestamp without time zone";
+  if (field === undefined)
+    throw new ExecutionError(
+      `unit "${token}" not recognized for type ${typeLabel}`,
+      "MINNOW_DATETIME_UNIT",
+      "22023",
+    );
+  const supported =
+    inputType.kind === "date"
+      ? !TZ_FIELDS.has(field) &&
+        field !== "hour" &&
+        field !== "minute" &&
+        field !== "second" &&
+        field !== "milliseconds" &&
+        field !== "microseconds"
+      : inputType.kind === "time"
+        ? TIME_ONLY_FIELDS.has(field)
+        : inputType.kind === "timestamp" && !inputType.zoned
+          ? !TZ_FIELDS.has(field)
+          : true;
+  if (!supported)
+    throw new ExecutionError(
+      `unit "${token}" not supported for type ${typeLabel}`,
+      "MINNOW_DATETIME_UNIT",
+      "0A000",
+    );
+  return field;
+}
+
+/** Returns `[coefficient, scale, special]` (special: 0 finite, 2 +Inf, 3 -Inf) or null (PG NULL). */
+function extractCalendarField(
+  field: TemporalField,
+  inputType: PhysicalType,
+  rawDays: number,
+  rawMicros: bigint,
+): readonly [bigint, number, number] | null {
+  if (inputType.kind === "date") {
+    if (rawDays === DATE_POS_INFINITY || rawDays === DATE_NEG_INFINITY) {
+      if (MONOTONIC_FIELDS.has(field)) return [0n, 0, rawDays === DATE_POS_INFINITY ? 2 : 3];
+      return null;
+    }
+    const [astroYear, month, day] = civilFromDays(rawDays);
+    const pgYear = pgYearFromAstro(astroYear);
+    switch (field) {
+      case "year":
+        return [BigInt(pgYear), 0, 0];
+      case "month":
+        return [BigInt(month), 0, 0];
+      case "day":
+        return [BigInt(day), 0, 0];
+      case "dow":
+        return [BigInt(dowFromDays(rawDays)), 0, 0];
+      case "isodow":
+        return [BigInt(isoDowFromDays(rawDays)), 0, 0];
+      case "doy":
+        return [BigInt(doyFromDays(rawDays, astroYear)), 0, 0];
+      case "week":
+        return [BigInt(isoWeekAndYear(rawDays)[1]), 0, 0];
+      case "isoyear":
+        return [BigInt(pgYearFromAstro(isoWeekAndYear(rawDays)[0])), 0, 0];
+      case "quarter":
+        return [BigInt(Math.floor((month - 1) / 3) + 1), 0, 0];
+      case "decade":
+        return [BigInt(Math.trunc(pgYear / 10)), 0, 0];
+      case "century":
+        return [BigInt(pgCentury(pgYear)), 0, 0];
+      case "millennium":
+        return [BigInt(pgMillennium(pgYear)), 0, 0];
+      case "epoch":
+        return [BigInt(rawDays + PG_EPOCH_UNIX_DAYS) * 86400n, 0, 0];
+      case "julian":
+        return [BigInt(rawDays + PG_EPOCH_JULIAN_DAY), 0, 0];
+      default:
+        throw new Error(`Unsupported date field ${field}`);
+    }
+  }
+  if (inputType.kind === "time") {
+    const totalSec = rawMicros / 1_000_000n;
+    const hour = totalSec / 3600n;
+    const minute = (totalSec % 3600n) / 60n;
+    const secMicros = rawMicros % 60_000_000n;
+    switch (field) {
+      case "hour":
+        return [hour, 0, 0];
+      case "minute":
+        return [minute, 0, 0];
+      case "second":
+        return [secMicros, 6, 0];
+      case "milliseconds":
+        return [secMicros, 3, 0];
+      case "microseconds":
+        return [secMicros, 0, 0];
+      case "epoch":
+        return [rawMicros, 6, 0];
+      default:
+        throw new Error(`Unsupported time field ${field}`);
+    }
+  }
+  // timestamp / timestamptz
+  if (rawMicros === TIMESTAMP_POS_INFINITY || rawMicros === TIMESTAMP_NEG_INFINITY) {
+    if (TZ_FIELDS.has(field)) return [0n, 0, 0];
+    if (MONOTONIC_FIELDS.has(field)) return [0n, 0, rawMicros === TIMESTAMP_POS_INFINITY ? 2 : 3];
+    return null;
+  }
+  const [days, timeMicros] = splitTimestamp(rawMicros);
+  const [astroYear, month, day] = civilFromDays(days);
+  const pgYear = pgYearFromAstro(astroYear);
+  const totalSec = timeMicros / 1_000_000n;
+  const hour = totalSec / 3600n;
+  const minute = (totalSec % 3600n) / 60n;
+  const secMicros = timeMicros % 60_000_000n;
+  switch (field) {
+    case "year":
+      return [BigInt(pgYear), 0, 0];
+    case "month":
+      return [BigInt(month), 0, 0];
+    case "day":
+      return [BigInt(day), 0, 0];
+    case "hour":
+      return [hour, 0, 0];
+    case "minute":
+      return [minute, 0, 0];
+    case "second":
+      return [secMicros, 6, 0];
+    case "milliseconds":
+      return [secMicros, 3, 0];
+    case "microseconds":
+      return [secMicros, 0, 0];
+    case "dow":
+      return [BigInt(dowFromDays(days)), 0, 0];
+    case "isodow":
+      return [BigInt(isoDowFromDays(days)), 0, 0];
+    case "doy":
+      return [BigInt(doyFromDays(days, astroYear)), 0, 0];
+    case "week":
+      return [BigInt(isoWeekAndYear(days)[1]), 0, 0];
+    case "isoyear":
+      return [BigInt(pgYearFromAstro(isoWeekAndYear(days)[0])), 0, 0];
+    case "quarter":
+      return [BigInt(Math.floor((month - 1) / 3) + 1), 0, 0];
+    case "decade":
+      return [BigInt(Math.trunc(pgYear / 10)), 0, 0];
+    case "century":
+      return [BigInt(pgCentury(pgYear)), 0, 0];
+    case "millennium":
+      return [BigInt(pgMillennium(pgYear)), 0, 0];
+    case "epoch":
+      return [rawMicros + PG_EPOCH_UNIX_MICROS, 6, 0];
+    case "julian": {
+      // PG julian for timestamp: julian_day + time_of_day / 86400s (scaled to 15 or exact? PG uses numeric_div!)
+      // Exact rational: (days + PG_EPOCH_JULIAN_DAY) + timeMicros / 86_400_000_000
+      if (timeMicros === 0n) return [BigInt(days + PG_EPOCH_JULIAN_DAY), 0, 0];
+      const julianDay = BigInt(days + PG_EPOCH_JULIAN_DAY);
+      const scale = 20;
+      const frac =
+        (timeMicros * 10n ** BigInt(scale) + MICROS_PER_DAY_BIG / 2n) / MICROS_PER_DAY_BIG;
+      return [julianDay * 10n ** BigInt(scale) + frac, scale, 0];
+    }
+    case "timezone":
+    case "timezone_hour":
+    case "timezone_minute":
+      return [0n, 0, 0];
+  }
+}
+
+class TemporalExtract implements Compiled {
+  readonly #output: FlatVector;
+  readonly #limbs: Uint32Array | null;
+  readonly #scales: Uint16Array | null;
+  readonly #specials: Uint8Array | null;
+  readonly #floats: Float64Array | null;
+  readonly #validity: Uint32Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly field: Compiled,
+    readonly input: Compiled,
+    arena: OutputArena,
+  ) {
+    const floating = type.kind === "float64";
+    arena.take(arena.capacity * (floating ? 8 : 19) + 4096);
+    const limbs = floating ? null : new Uint32Array(arena.capacity * 4);
+    const scales = floating ? null : new Uint16Array(arena.capacity);
+    const specials = floating ? null : new Uint8Array(arena.capacity);
+    const floats = floating ? new Float64Array(arena.capacity) : null;
+    this.#limbs = limbs;
+    this.#scales = scales;
+    this.#specials = specials;
+    this.#floats = floats;
+    this.#validity = arena.validity();
+    this.#output = {
+      form: "flat",
+      type,
+      length: 0,
+      validity: this.#validity,
+      data:
+        floats !== null
+          ? { layout: "f64", values: floats }
+          : {
+              layout: "decimal",
+              scale: null,
+              scales: scales ?? new Uint16Array(0),
+              coefficients: { repr: "int128", limbs: limbs ?? new Uint32Array(0) },
+              specials: specials ?? new Uint8Array(0),
+            },
+    };
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const fieldV = this.field.evaluate(batch, rows);
+    const inputV = this.input.evaluate(batch, rows);
+    const fd = flatOf(fieldV).data as VarlenData;
+    const id = flatOf(inputV).data;
+    this.#validity.fill(0);
+    if (this.#specials !== null) this.#specials.fill(0);
+    const active = rowsIn(rows);
+    const count = countIn(rows, batch.length);
+    const inputType = this.input.type;
+    for (let k = 0; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (!isValidSlot(fieldV, row) || !isValidSlot(inputV, row)) continue;
+      const unit = parseExtractField(fd, slotIndex(fieldV, row), inputType);
+      const ii = slotIndex(inputV, row);
+      const rawDays = id.layout === "i32" ? (id.values[ii] ?? 0) : 0;
+      const rawMicros = id.layout === "int64" ? int64At(id.values, ii) : 0n;
+      const extracted = extractCalendarField(unit, inputType, rawDays, rawMicros);
+      if (extracted === null) continue;
+      const [coeff, scale, special] = extracted;
+      if (this.#floats !== null) {
+        if (special === 2) this.#floats[row] = Infinity;
+        else if (special === 3) this.#floats[row] = -Infinity;
+        else if (scale === 0) this.#floats[row] = Number(coeff);
+        else this.#floats[row] = Number(coeff) / 10 ** scale;
+      } else if (this.#specials !== null && this.#limbs !== null && this.#scales !== null) {
+        this.#specials[row] = special;
+        if (special === 0) {
+          setInt128(this.#limbs, row, coeff);
+          this.#scales[row] = scale;
+        } else {
+          setInt128(this.#limbs, row, 0n);
+          this.#scales[row] = 0;
+        }
+      }
+      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#output.length = batch.length;
+    return this.#output;
+  }
+}
+
+// --- MAKE_DATE / MAKE_TIMESTAMP ----------------------------------------------------------
+
+function validateMakeDate(year: number, month: number, day: number): number {
+  if (year === 0 || month < 1 || month > 12 || day < 1)
+    throw new DatetimeOverflowError(
+      `date field value out of range: ${String(year)}-${String(month)}-${String(day)}`,
+    );
+  const astroYear = year < 0 ? year + 1 : year;
+  const days = daysFromCivil(astroYear, month, day);
+  const civil = civilFromDays(days);
+  if (
+    civil[0] !== astroYear ||
+    civil[1] !== month ||
+    civil[2] !== day ||
+    days < DATE_MIN ||
+    days > DATE_MAX
+  )
+    throw new DatetimeOverflowError(
+      `date field value out of range: ${String(year)}-${String(month)}-${String(day)}`,
+    );
+  return days;
+}
+
+class MakeDateNode implements Compiled {
+  readonly #out: FlatVector;
+  readonly #validity: Uint32Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly args: readonly Compiled[],
+    arena: OutputArena,
+  ) {
+    const out = arena.flat(type);
+    this.#out = out.vector;
+    this.#validity = out.validity;
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const vecs = this.args.map((a) => a.evaluate(batch, rows));
+    const [yv, mv, dv] = vecs;
+    if (!yv || !mv || !dv) throw new TypeError("MAKE_DATE takes three arguments");
+    const out = (this.#out.data as { values: Int32Array }).values;
+    const active = rowsIn(rows);
+    const count = countIn(rows, batch.length);
+    this.#validity.fill(0);
+    for (let k = 0; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (!isValidSlot(yv, row) || !isValidSlot(mv, row) || !isValidSlot(dv, row)) continue;
+      out[row] = validateMakeDate(readInt32(yv, row), readInt32(mv, row), readInt32(dv, row));
+      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#out.length = batch.length;
+    this.#out.validity = this.#validity;
+    return this.#out;
+  }
+}
+
+class MakeTimestampNode implements Compiled {
+  readonly #out: FlatVector;
+  readonly #validity: Uint32Array;
+  readonly #values: BigInt64Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly args: readonly Compiled[],
+    arena: OutputArena,
+  ) {
+    arena.take(8 * arena.capacity);
+    this.#values = new BigInt64Array(arena.capacity);
+    this.#validity = arena.validity();
+    this.#out = {
+      form: "flat",
+      type,
+      length: 0,
+      validity: this.#validity,
+      data: { layout: "int64", values: { repr: "int64", values: this.#values } },
+    };
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const vecs = this.args.map((a) => a.evaluate(batch, rows));
+    const [yv, mv, dv, hv, miv, sv] = vecs;
+    if (!yv || !mv || !dv || !hv || !miv || !sv)
+      throw new TypeError("MAKE_TIMESTAMP takes six arguments");
+    const sd = flatOf(sv).data as { values: Float64Array };
+    const active = rowsIn(rows);
+    const count = countIn(rows, batch.length);
+    this.#validity.fill(0);
+    for (let k = 0; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (vecs.some((v) => !isValidSlot(v, row))) continue;
+      const days = validateMakeDate(readInt32(yv, row), readInt32(mv, row), readInt32(dv, row));
+      const hour = readInt32(hv, row);
+      const min = readInt32(miv, row);
+      const sec = sd.values[slotIndex(sv, row)] ?? 0;
+      if (
+        !Number.isFinite(sec) ||
+        hour < 0 ||
+        hour > 24 ||
+        min < 0 ||
+        min > 59 ||
+        sec < 0 ||
+        sec > 60 ||
+        (hour === 24 && (min !== 0 || sec !== 0))
+      )
+        throw new DatetimeOverflowError("time field value out of range");
+      const secMicros = BigInt(Math.round(sec * 1_000_000));
+      const micros =
+        BigInt(days) * MICROS_PER_DAY_BIG + BigInt(hour * 3600 + min * 60) * 1_000_000n + secMicros;
+      if (micros < TIMESTAMP_MIN || micros >= TIMESTAMP_END)
+        throw new DatetimeOverflowError("timestamp out of range");
+      this.#values[row] = micros;
+      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#out.length = batch.length;
+    return this.#out;
+  }
+}
+
+// --- AGE(timestamp[tz], timestamp[tz]) ---------------------------------------------------
+
+function computeAge(aMicros: bigint, bMicros: bigint): readonly [number, number, bigint] {
+  if (
+    aMicros === TIMESTAMP_POS_INFINITY ||
+    aMicros === TIMESTAMP_NEG_INFINITY ||
+    bMicros === TIMESTAMP_POS_INFINITY ||
+    bMicros === TIMESTAMP_NEG_INFINITY
+  )
+    throw new DatetimeOverflowError("interval out of range");
+  let sign = 1;
+  let hi = aMicros;
+  let lo = bMicros;
+  if (hi < lo) {
+    sign = -1;
+    [hi, lo] = [lo, hi];
+  }
+  const [hiDays, hiTime] = splitTimestamp(hi);
+  const [loDays, loTime] = splitTimestamp(lo);
+  const [hiY, hiM, hiD] = civilFromDays(hiDays);
+  const [loY, loM, loD] = civilFromDays(loDays);
+  let micros = hiTime - loTime;
+  let days = hiD - loD;
+  let months = (hiY - loY) * 12 + (hiM - loM);
+  if (micros < 0n) {
+    micros += MICROS_PER_DAY_BIG;
+    days -= 1;
+  }
+  if (days < 0) {
+    // PostgreSQL timestamp_age borrows the length of the earlier timestamp's month.
+    days += daysInMonth(loY, loM);
+    months -= 1;
+  }
+  return [
+    months === 0 ? 0 : sign * months,
+    days === 0 ? 0 : sign * days,
+    micros === 0n ? 0n : BigInt(sign) * micros,
+  ];
+}
+
+class AgeNode implements Compiled {
+  readonly #out: FlatVector;
+  readonly #validity: Uint32Array;
+  readonly #months: Int32Array;
+  readonly #days: Int32Array;
+  readonly #micros: BigInt64Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly left: Compiled,
+    readonly right: Compiled,
+    arena: OutputArena,
+  ) {
+    arena.take(16 * arena.capacity + 4096);
+    this.#months = new Int32Array(arena.capacity);
+    this.#days = new Int32Array(arena.capacity);
+    this.#micros = new BigInt64Array(arena.capacity);
+    this.#validity = arena.validity();
+    this.#out = {
+      form: "flat",
+      type,
+      length: 0,
+      validity: this.#validity,
+      data: {
+        layout: "interval",
+        months: this.#months,
+        days: this.#days,
+        micros: { repr: "int64", values: this.#micros },
+      },
+    };
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const l = this.left.evaluate(batch, rows);
+    const r = this.right.evaluate(batch, rows);
+    const ld = flatOf(l).data;
+    const rd = flatOf(r).data;
+    if (ld.layout !== "int64" || rd.layout !== "int64")
+      throw new TypeError("AGE expects timestamp inputs");
+    const active = rowsIn(rows);
+    const count = countIn(rows, batch.length);
+    this.#validity.fill(0);
+    for (let k = 0; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (!isValidSlot(l, row) || !isValidSlot(r, row)) continue;
+      const [m, d, us] = computeAge(
+        int64At(ld.values, slotIndex(l, row)),
+        int64At(rd.values, slotIndex(r, row)),
+      );
+      this.#months[row] = m;
+      this.#days[row] = d;
+      this.#micros[row] = us;
+      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#out.length = batch.length;
+    return this.#out;
+  }
+}
+
+// --- TO_CHAR / TO_DATE / TO_TIMESTAMP ----------------------------------------------------
+
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+const DATE_TOKENS = [
+  "HH24",
+  "HH12",
+  "YYYY",
+  "IYYY",
+  "MONTH",
+  "Month",
+  "month",
+  "DDD",
+  "DAY",
+  "Day",
+  "day",
+  "MON",
+  "Mon",
+  "mon",
+  "DY",
+  "Dy",
+  "dy",
+  "IW",
+  "ID",
+  "MS",
+  "US",
+  "TZ",
+  "HH",
+  "MI",
+  "SS",
+  "YY",
+  "MM",
+  "DD",
+  "AM",
+  "PM",
+  "am",
+  "pm",
+  "A.M.",
+  "P.M.",
+  "Q",
+  "D",
+  "J",
+] as const;
+
+interface TemplateItem {
+  readonly token?: string;
+  readonly literal?: string;
+  readonly fill: boolean;
+}
+
+function parseDateTemplate(template: string): TemplateItem[] {
+  const items: TemplateItem[] = [];
+  let index = 0;
+  let fill = false;
+  while (index < template.length) {
+    if (template[index] === '"') {
+      const close = template.indexOf('"', index + 1);
+      const end = close === -1 ? template.length : close;
+      items.push({ literal: template.slice(index + 1, end), fill: false });
+      index = end + 1;
+      continue;
+    }
+    if (template.startsWith("FM", index) || template.startsWith("fm", index)) {
+      fill = true;
+      index += 2;
+      continue;
+    }
+    const token = DATE_TOKENS.find((c) => template.startsWith(c, index));
+    if (token !== undefined) {
+      items.push({ token, fill });
+      fill = false;
+      index += token.length;
+      continue;
+    }
+    items.push({ literal: template[index] ?? "", fill: false });
+    index++;
+  }
+  return items;
+}
+
+function padNum(val: number, width: number, fill: boolean): string {
+  return fill ? String(val) : String(val).padStart(width, "0");
+}
+
+function caseWord(word: string, token: string): string {
+  if (token === token.toUpperCase()) return word.toUpperCase();
+  if (token === token.toLowerCase()) return word.toLowerCase();
+  return word;
+}
+
+function formatDatetimeTemplate(micros: bigint, zoned: boolean, template: string): string {
+  if (micros === TIMESTAMP_POS_INFINITY) return "infinity";
+  if (micros === TIMESTAMP_NEG_INFINITY) return "-infinity";
+  const [days, timeMicros] = splitTimestamp(micros);
+  const [astroYear, month, day] = civilFromDays(days);
+  const displayYear = astroYear <= 0 ? 1 - astroYear : astroYear;
+  const totalSec = Number(timeMicros / 1_000_000n);
+  const fracMicros = Number(timeMicros % 1_000_000n);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const dow = dowFromDays(days);
+  const [isoAstroYear, isoW] = isoWeekAndYear(days);
+  const parts: string[] = [];
+  for (const item of parseDateTemplate(template)) {
+    if (item.literal !== undefined) {
+      parts.push(item.literal);
+      continue;
+    }
+    const token = item.token ?? "";
+    const fill = item.fill;
+    switch (token) {
+      case "YYYY":
+        parts.push(padNum(displayYear, 4, fill));
+        break;
+      case "IYYY":
+        parts.push(padNum(isoAstroYear <= 0 ? 1 - isoAstroYear : isoAstroYear, 4, fill));
+        break;
+      case "YY":
+        parts.push(padNum(displayYear % 100, 2, fill));
+        break;
+      case "MM":
+        parts.push(padNum(month, 2, fill));
+        break;
+      case "DD":
+        parts.push(padNum(day, 2, fill));
+        break;
+      case "DDD":
+        parts.push(padNum(doyFromDays(days, astroYear), 3, fill));
+        break;
+      case "D":
+        parts.push(String(dow + 1));
+        break;
+      case "ID":
+        parts.push(String(dow === 0 ? 7 : dow));
+        break;
+      case "Q":
+        parts.push(String(Math.floor((month - 1) / 3) + 1));
+        break;
+      case "IW":
+        parts.push(padNum(isoW, 2, fill));
+        break;
+      case "J":
+        parts.push(String(days + PG_EPOCH_JULIAN_DAY));
+        break;
+      case "HH24":
+        parts.push(padNum(hours, 2, fill));
+        break;
+      case "HH12":
+      case "HH":
+        parts.push(padNum(hours % 12 === 0 ? 12 : hours % 12, 2, fill));
+        break;
+      case "MI":
+        parts.push(padNum(minutes, 2, fill));
+        break;
+      case "SS":
+        parts.push(padNum(seconds, 2, fill));
+        break;
+      case "MS":
+        parts.push(String(Math.floor(fracMicros / 1000)).padStart(3, "0"));
+        break;
+      case "US":
+        parts.push(String(fracMicros).padStart(6, "0"));
+        break;
+      case "TZ":
+        if (zoned) parts.push("UTC");
+        break;
+      case "AM":
+      case "PM":
+      case "am":
+      case "pm":
+        parts.push(caseWord(hours < 12 ? "AM" : "PM", token));
+        break;
+      case "A.M.":
+      case "P.M.":
+        parts.push(hours < 12 ? "A.M." : "P.M.");
+        break;
+      case "MONTH":
+      case "Month":
+      case "month": {
+        const w = caseWord(MONTHS[month - 1] ?? "", token);
+        parts.push(fill ? w : w.padEnd(9, " "));
+        break;
+      }
+      case "MON":
+      case "Mon":
+      case "mon":
+        parts.push(caseWord((MONTHS[month - 1] ?? "").slice(0, 3), token));
+        break;
+      case "DAY":
+      case "Day":
+      case "day": {
+        const w = caseWord(DAYS[dow] ?? "", token);
+        parts.push(fill ? w : w.padEnd(9, " "));
+        break;
+      }
+      case "DY":
+      case "Dy":
+      case "dy":
+        parts.push(caseWord((DAYS[dow] ?? "").slice(0, 3), token));
+        break;
+      default:
+        parts.push(token);
+    }
+  }
+  return parts.join("");
+}
+
+/** Rounds a decimal `(coeff, scale)` half-away-from-zero to `fracDigits` fractional digits. */
+function roundNumericToString(coeff: bigint, scale: number, fracDigits: number): [string, boolean] {
+  const neg = coeff < 0n;
+  const abs = neg ? -coeff : coeff;
+  let scaled: bigint;
+  if (fracDigits >= scale) scaled = abs * 10n ** BigInt(fracDigits - scale);
+  else scaled = roundDecimalCoefficient(abs, scale, fracDigits);
+  const digits = scaled.toString();
+  if (fracDigits === 0) return [digits, neg];
+  const padded = digits.length <= fracDigits ? digits.padStart(fracDigits + 1, "0") : digits;
+  const cut = padded.length - fracDigits;
+  return [`${padded.slice(0, cut)}.${padded.slice(cut)}`, neg];
+}
+
+/** Formats a numeric/float/int value using PostgreSQL numeric TO_CHAR template. */
+function formatNumberTemplate(rounded: string, negative: boolean, template: string): string {
+  const fill = template.includes("FM") || template.includes("fm");
+  const body = template.replace(/FM|fm/g, "");
+  const unsupported = /[^90.,SMI\s]/.exec(body);
+  if (unsupported !== null)
+    throw new ExecutionError(
+      `TO_CHAR does not support the "${unsupported[0]}" numeric template element`,
+      "MINNOW_INVALID_PARAMETER",
+      "22023",
+    );
+  const signStyle = body.includes("S") ? "S" : body.includes("MI") ? "MI" : "default";
+  const pattern = body.replace(/S|MI/g, "");
+  const [integerPattern = "", fractionPattern = ""] = pattern.split(".");
+  const fractionDigits = (fractionPattern.match(/[90]/g) ?? []).length;
+  const integerSlots = (integerPattern.match(/[90]/g) ?? []).length;
+  const [wholeText = "0", fractionText = ""] = rounded.split(".");
+  if (wholeText.length > integerSlots && !(wholeText === "0" && integerSlots === 0))
+    return "#".repeat(pattern.length + (signStyle === "default" ? 1 : 0));
+  const digits = wholeText === "0" && fractionDigits > 0 ? [] : Array.from(wholeText);
+  const output: string[] = [];
+  let index = digits.length - 1;
+  let forced = false;
+  for (const symbol of Array.from(integerPattern).reverse()) {
+    if (symbol === "9" || symbol === "0") {
+      if (index >= 0) {
+        output.unshift(digits[index] ?? "0");
+        index--;
+      } else if (symbol === "0" || forced) {
+        output.unshift("0");
+        forced = true;
+      } else if (!fill) {
+        output.unshift(" ");
+      }
+    } else if (symbol === ",") {
+      if (index >= 0 || forced) output.unshift(",");
+      else if (!fill) output.unshift(" ");
+    } else if (symbol !== " ") {
+      output.unshift(symbol);
+    }
+  }
+  let text = output.join("");
+  if (integerPattern.includes("0")) {
+    const firstZero = Array.from(integerPattern).findIndex((c) => c === "0");
+    const slotsFromFirstZero = (integerPattern.slice(firstZero).match(/[90]/g) ?? []).length;
+    const rendered = text.replace(/ /g, "");
+    if (rendered.replace(/,/g, "").length < slotsFromFirstZero) {
+      const needed = slotsFromFirstZero - rendered.replace(/,/g, "").length;
+      text =
+        (fill ? "" : " ".repeat(Math.max(integerSlots - slotsFromFirstZero, 0))) +
+        "0".repeat(needed) +
+        rendered;
+    }
+  }
+  if (fractionDigits > 0) text += `.${fractionText.padEnd(fractionDigits, "0")}`;
+  if (signStyle === "MI") {
+    const result = text + (negative ? "-" : fill ? "" : " ");
+    return fill ? result.trim() : result;
+  }
+  const leading = text.length - text.trimStart().length;
+  const sign = negative ? "-" : signStyle === "S" ? "+" : fill ? "" : " ";
+  const result = " ".repeat(leading) + sign + text.trimStart();
+  return fill ? result.trim() : result;
+}
+
+function roundFloatForTemplate(value: number, fractionDigits: number): string {
+  const magnitude = Math.abs(value);
+  const expansion = magnitude.toFixed(Math.min(fractionDigits + 30, 100));
+  const cut = expansion.indexOf(".") + 1 + fractionDigits;
+  const tie = /^50*$/.test(expansion.slice(cut));
+  let rounded = magnitude.toFixed(fractionDigits);
+  if (tie) {
+    const kept = expansion.slice(0, cut).replace(/\.$/, "");
+    const lastDigit = Number(kept.at(-1) ?? "0");
+    rounded =
+      lastDigit % 2 === 0
+        ? Number(kept).toFixed(fractionDigits)
+        : (Number(kept) + 10 ** -fractionDigits).toFixed(fractionDigits);
+  }
+  return rounded;
+}
+
+function parseTemplateDatetime(
+  fn: string,
+  input: string,
+  template: string,
+): { readonly days: number; readonly micros: bigint } {
+  let year = 1;
+  let month = 1;
+  let day = 1;
+  let hours = 0;
+  let minutes = 0;
+  let seconds = 0;
+  let fracMicros = 0;
+  let pm: boolean | undefined;
+  let cursor = 0;
+  const digits = (width: number, label: string): number => {
+    const m = /^\d+/.exec(input.slice(cursor, cursor + width));
+    if (m === null)
+      throw new ExecutionError(
+        `${fn} could not read ${label} at position ${String(cursor + 1)}`,
+        "MINNOW_DATETIME_SYNTAX",
+        "22007",
+      );
+    cursor += m[0].length;
+    return Number(m[0]);
+  };
+  const word = (options: readonly string[], label: string): number => {
+    const rest = input.slice(cursor).toLowerCase();
+    const found = options.findIndex((o) => rest.startsWith(o.toLowerCase()));
+    if (found === -1)
+      throw new ExecutionError(
+        `${fn} could not read ${label} at position ${String(cursor + 1)}`,
+        "MINNOW_DATETIME_SYNTAX",
+        "22007",
+      );
+    cursor += options[found]?.length ?? 0;
+    return found;
+  };
+  for (const item of parseDateTemplate(template)) {
+    if (item.literal !== undefined) {
+      if (cursor < input.length && !/\d/.test(input[cursor] ?? "")) cursor += item.literal.length;
+      continue;
+    }
+    switch (item.token) {
+      case "YYYY":
+        year = digits(4, "year");
+        break;
+      case "YY":
+        year = 2000 + digits(2, "year");
+        break;
+      case "MM":
+        month = digits(2, "month");
+        break;
+      case "MONTH":
+      case "Month":
+      case "month":
+        month = word(MONTHS, "month name") + 1;
+        break;
+      case "MON":
+      case "Mon":
+      case "mon":
+        month =
+          word(
+            MONTHS.map((m) => m.slice(0, 3)),
+            "month name",
+          ) + 1;
+        break;
+      case "DD":
+        day = digits(2, "day");
+        break;
+      case "DDD": {
+        const ordinal = digits(3, "day of year");
+        const d = daysFromCivil(year, 1, 1) + ordinal - 1;
+        const [, mm, dd] = civilFromDays(d);
+        month = mm;
+        day = dd;
+        break;
+      }
+      case "HH24":
+      case "HH12":
+      case "HH":
+        hours = digits(2, "hour");
+        break;
+      case "MI":
+        minutes = digits(2, "minute");
+        break;
+      case "SS":
+        seconds = digits(2, "second");
+        break;
+      case "MS":
+        fracMicros = digits(3, "milliseconds") * 1000;
+        break;
+      case "US":
+        fracMicros = digits(6, "microseconds");
+        break;
+      case "AM":
+      case "PM":
+      case "am":
+      case "pm":
+        pm = word(["am", "pm"], "meridiem") === 1;
+        break;
+      case "A.M.":
+      case "P.M.":
+        pm = word(["a.m.", "p.m."], "meridiem") === 1;
+        break;
+      case "DAY":
+      case "Day":
+      case "day":
+        word(DAYS, "day name");
+        break;
+      case "DY":
+      case "Dy":
+      case "dy":
+        word(
+          DAYS.map((d) => d.slice(0, 3)),
+          "day name",
+        );
+        break;
+      case "TZ":
+        cursor = input.length;
+        break;
+      default:
+        throw new ExecutionError(
+          `${fn} does not support template field ${item.token ?? ""}`,
+          "MINNOW_DATETIME_SYNTAX",
+          "22007",
+        );
+    }
+  }
+  if (pm !== undefined) hours = pm ? (hours % 12) + 12 : hours % 12;
+  if (hours > 23 || minutes > 59 || seconds > 59)
+    throw new DatetimeOverflowError(`date/time field value out of range: "${input}"`);
+  const days = validateMakeDate(year, month, day);
+  const micros =
+    BigInt(days) * MICROS_PER_DAY_BIG +
+    BigInt(hours * 3600 + minutes * 60 + seconds) * 1_000_000n +
+    BigInt(fracMicros);
+  if (micros < TIMESTAMP_MIN || micros >= TIMESTAMP_END)
+    throw new DatetimeOverflowError(`timestamp out of range: "${input}"`);
+  return { days, micros };
+}
+
+class ToCharNode implements Compiled {
+  readonly #out: VarlenTextOut;
+  constructor(
+    readonly type: PhysicalType,
+    readonly value: Compiled,
+    readonly template: Compiled,
+    arena: OutputArena,
+  ) {
+    this.#out = new VarlenTextOut(type, arena);
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const valV = this.value.evaluate(batch, rows);
+    const tplV = this.template.evaluate(batch, rows);
+    const vd = flatOf(valV).data;
+    const valType = this.value.type;
+    return this.#out.build(batch.length, rows, "to_char", (row) => {
+      if (!isValidSlot(valV, row) || !isValidSlot(tplV, row)) return null;
+      const tpl = readText(tplV, row);
+      const slot = slotIndex(valV, row);
+      if (valType.kind === "timestamp" && vd.layout === "int64") {
+        return formatDatetimeTemplate(int64At(vd.values, slot), valType.zoned, tpl);
+      }
+      const body = tpl.replace(/FM|fm|S|MI/g, "");
+      const fractionDigits = ((body.split(".")[1] ?? "").match(/[90]/g) ?? []).length;
+      if (vd.layout === "decimal") {
+        const sp = specialAt(vd, slot);
+        if (sp === 1) return "NaN";
+        if (sp === 2) return "Infinity";
+        if (sp === 3) return "-Infinity";
+        const [rounded, neg] = roundNumericToString(
+          coefficientAt(vd, slot),
+          scaleAt(vd, slot),
+          fractionDigits,
+        );
+        return formatNumberTemplate(rounded, neg, tpl);
+      }
+      if (vd.layout === "int64") {
+        const v = bigAt(vd.values, slot);
+        const [rounded, neg] = roundNumericToString(v, 0, fractionDigits);
+        return formatNumberTemplate(rounded, neg, tpl);
+      }
+      if (vd.layout === "i32") {
+        const v = vd.values[slot] ?? 0;
+        const [rounded, neg] = roundNumericToString(BigInt(v), 0, fractionDigits);
+        return formatNumberTemplate(rounded, neg, tpl);
+      }
+      if (vd.layout === "f32" || vd.layout === "f64") {
+        const v = vd.values[slot] ?? 0;
+        if (Number.isNaN(v)) return "NaN";
+        if (!Number.isFinite(v)) return v < 0 ? "-Infinity" : "Infinity";
+        const neg = v < 0 || Object.is(v, -0);
+        return formatNumberTemplate(roundFloatForTemplate(v, fractionDigits), neg, tpl);
+      }
+      throw new TypeError(`Unsupported TO_CHAR value layout ${vd.layout}`);
+    });
+  }
+}
+
+class ToDateNode implements Compiled {
+  readonly #out: FlatVector;
+  readonly #validity: Uint32Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly input: Compiled,
+    readonly template: Compiled,
+    arena: OutputArena,
+  ) {
+    const out = arena.flat(type);
+    this.#out = out.vector;
+    this.#validity = out.validity;
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const inV = this.input.evaluate(batch, rows);
+    const tplV = this.template.evaluate(batch, rows);
+    const out = (this.#out.data as { values: Int32Array }).values;
+    const active = rowsIn(rows);
+    const count = countIn(rows, batch.length);
+    this.#validity.fill(0);
+    for (let k = 0; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (!isValidSlot(inV, row) || !isValidSlot(tplV, row)) continue;
+      out[row] = parseTemplateDatetime("TO_DATE", readText(inV, row), readText(tplV, row)).days;
+      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#out.length = batch.length;
+    this.#out.validity = this.#validity;
+    return this.#out;
+  }
+}
+
+class ToTimestampNode implements Compiled {
+  readonly #out: FlatVector;
+  readonly #validity: Uint32Array;
+  readonly #values: BigInt64Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly args: readonly Compiled[],
+    arena: OutputArena,
+  ) {
+    arena.take(8 * arena.capacity);
+    this.#values = new BigInt64Array(arena.capacity);
+    this.#validity = arena.validity();
+    this.#out = {
+      form: "flat",
+      type,
+      length: 0,
+      validity: this.#validity,
+      data: { layout: "int64", values: { repr: "int64", values: this.#values } },
+    };
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const active = rowsIn(rows);
+    const count = countIn(rows, batch.length);
+    this.#validity.fill(0);
+    if (this.args.length === 1) {
+      const arg0 = this.args[0];
+      if (!arg0) throw new TypeError("TO_TIMESTAMP missing argument");
+      const epV = arg0.evaluate(batch, rows);
+      const ed = flatOf(epV).data as { values: Float64Array };
+      for (let k = 0; k < count; k++) {
+        const row = active[k] ?? 0;
+        if (!isValidSlot(epV, row)) continue;
+        const secs = ed.values[slotIndex(epV, row)] ?? 0;
+        if (Number.isNaN(secs)) throw new DatetimeOverflowError("timestamp cannot be NaN");
+        if (secs === Infinity) {
+          this.#values[row] = TIMESTAMP_POS_INFINITY;
+        } else if (secs === -Infinity) {
+          this.#values[row] = TIMESTAMP_NEG_INFINITY;
+        } else {
+          // Convert seconds since Unix epoch (1970-01-01) to µs since PG epoch (2000-01-01).
+          const wholeSecs = Math.trunc(secs);
+          const fracMicros = Math.round((secs - wholeSecs) * 1_000_000);
+          const micros = BigInt(wholeSecs) * 1_000_000n + BigInt(fracMicros) - PG_EPOCH_UNIX_MICROS;
+          if (micros < TIMESTAMP_MIN || micros >= TIMESTAMP_END)
+            throw new DatetimeOverflowError("timestamp out of range");
+          this.#values[row] = micros;
+        }
+        this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      }
+      this.#out.length = batch.length;
+      return this.#out;
+    }
+    const [arg0, arg1] = this.args;
+    if (!arg0 || !arg1) throw new TypeError("TO_TIMESTAMP takes two arguments");
+    const inV = arg0.evaluate(batch, rows);
+    const tplV = arg1.evaluate(batch, rows);
+    for (let k = 0; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (!isValidSlot(inV, row) || !isValidSlot(tplV, row)) continue;
+      this.#values[row] = parseTemplateDatetime(
+        "TO_TIMESTAMP",
+        readText(inV, row),
+        readText(tplV, row),
+      ).micros;
+      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#out.length = batch.length;
+    return this.#out;
+  }
+}
+
+export function compileTemporalExtract(
+  type: PhysicalType,
+  field: Compiled,
+  input: Compiled,
+  arena: OutputArena,
+): Compiled {
+  return new TemporalExtract(type, field, input, arena);
+}
+
+export function compileTemporalFunction(
+  fn: string,
+  type: PhysicalType,
+  args: readonly Compiled[],
+  arena: OutputArena,
+): Compiled {
+  switch (fn) {
+    case "make_date":
+      return new MakeDateNode(type, args, arena);
+    case "make_timestamp":
+      return new MakeTimestampNode(type, args, arena);
+    case "age": {
+      const [l, r] = args;
+      if (!l || !r) throw new TypeError("AGE takes two timestamp arguments");
+      return new AgeNode(type, l, r, arena);
+    }
+    case "to_char": {
+      const [val, tpl] = args;
+      if (!val || !tpl) throw new TypeError("TO_CHAR takes two arguments");
+      return new ToCharNode(type, val, tpl, arena);
+    }
+    case "to_date": {
+      const [str, tpl] = args;
+      if (!str || !tpl) throw new TypeError("TO_DATE takes two arguments");
+      return new ToDateNode(type, str, tpl, arena);
+    }
+    case "to_timestamp":
+      return new ToTimestampNode(type, args, arena);
+    default:
+      throw new TypeError(`Unknown temporal function ${fn}`);
+  }
+}

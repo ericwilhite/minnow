@@ -1,4 +1,4 @@
-/** PostgreSQL numeric_round/round_var: exact decimal rounding and PostgreSQL display scale. */
+/** PostgreSQL numeric_round/numeric_trunc: exact decimal rounding/truncation and display scale. */
 import type { PhysicalType } from "../../types.js";
 import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import { MAX_SAFE } from "../../vector/int64.js";
@@ -28,7 +28,7 @@ function digitsOf(value: bigint): number {
 }
 
 /** Exact safe-coefficient path: every retained integer operation stays inside the safe range. */
-function safeRound(value: number, from: number, to: number): number | null {
+function safeRound(value: number, from: number, to: number, trunc: boolean): number | null {
   if (value === 0) return 0;
   if (to >= from) {
     if (to - from > 15) return null;
@@ -40,7 +40,9 @@ function safeRound(value: number, from: number, to: number): number | null {
   const divisor = 10 ** removed;
   const whole = Math.trunc(value / divisor);
   const remainder = value - whole * divisor;
-  const rounded = whole + (Math.abs(remainder) * 2 >= divisor ? (value < 0 ? -1 : 1) : 0);
+  const rounded = trunc
+    ? whole
+    : whole + (Math.abs(remainder) * 2 >= divisor ? (value < 0 ? -1 : 1) : 0);
   const out = to < 0 ? rounded * 10 ** -to : rounded;
   return Number.isSafeInteger(out) ? out + 0 : null;
 }
@@ -59,8 +61,9 @@ class NumericRound implements Compiled {
   constructor(
     readonly type: PhysicalType,
     readonly input: Compiled,
-    readonly digits: Compiled,
+    readonly digits: Compiled | null,
     readonly arena: OutputArena,
+    readonly trunc: boolean,
   ) {
     const n = arena.capacity;
     // The wide array's references and small BigInts are fixed; larger coefficients charge
@@ -91,11 +94,11 @@ class NumericRound implements Compiled {
   }
   evaluate(batch: Batch, selection: Selection | null): Vector {
     const input = this.input.evaluate(batch, selection),
-      digits = this.digits.evaluate(batch, selection);
+      digits = this.digits === null ? null : this.digits.evaluate(batch, selection);
     const values = flatOf(input).data,
-      scales = flatOf(digits).data;
-    if (values.layout !== "decimal" || scales.layout !== "i32")
-      throw new TypeError("ROUND needs numeric and int4");
+      scales = digits === null ? null : flatOf(digits).data;
+    if (values.layout !== "decimal" || (scales !== null && scales.layout !== "i32"))
+      throw new TypeError("ROUND/TRUNC needs numeric and optional int4");
     if (this.#wideDirty) {
       this.#wide.fill(0n);
       this.#wideSlots.fill(0);
@@ -111,14 +114,16 @@ class NumericRound implements Compiled {
       input.validity === null &&
       values.coefficients.repr === "safe" &&
       values.specials === null &&
-      digits.form === "constant" &&
-      (digits.value.validity === null || ((digits.value.validity[0] ?? 0) & 1) !== 0)
+      (digits === null ||
+        (digits.form === "constant" &&
+          (digits.value.validity === null || ((digits.value.validity[0] ?? 0) & 1) !== 0)))
     ) {
       if (this.#specialsDirty) {
         this.#specials.fill(0);
         this.#specialsDirty = false;
       }
-      const to = Math.max(MIN_ROUND_SCALE, Math.min(MAX_SCALE, scales.values[0] ?? 0));
+      const rawScale = scales === null ? 0 : (scales.values[0] ?? 0);
+      const to = Math.max(MIN_ROUND_SCALE, Math.min(MAX_SCALE, rawScale));
       const display = Math.max(0, to);
       const inVals = values.coefficients.values;
       const uniform = values.scale;
@@ -129,7 +134,7 @@ class NumericRound implements Compiled {
       for (let row = 0; row < len; row++) {
         const from = uniform ?? inScales?.[row] ?? 0;
         if (from > MAX_SCALE) throw new NumericOutOfRangeError("value overflows numeric format");
-        const result = safeRound(inVals[row] ?? 0, from, to);
+        const result = safeRound(inVals[row] ?? 0, from, to, this.trunc);
         if (result === null) {
           allSafe = false;
           break;
@@ -154,10 +159,10 @@ class NumericRound implements Compiled {
       this.#safe[row] = 0;
       this.#scales[row] = 0;
       this.#specials[row] = 0;
-      if (!isValidSlot(input, row) || !isValidSlot(digits, row)) continue;
+      if (!isValidSlot(input, row) || (digits !== null && !isValidSlot(digits, row))) continue;
       this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
       const index = slotIndex(input, row),
-        scaleIndex = slotIndex(digits, row);
+        scaleIndex = digits === null ? 0 : slotIndex(digits, row);
       const special = specialAt(values, index);
       if (special !== 0) {
         this.#specials[row] = special;
@@ -166,11 +171,12 @@ class NumericRound implements Compiled {
       }
       const from = scaleAt(values, index);
       if (from > MAX_SCALE) throw new NumericOutOfRangeError("value overflows numeric format");
-      const to = Math.max(MIN_ROUND_SCALE, Math.min(MAX_SCALE, scales.values[scaleIndex] ?? 0));
+      const rawScale = scales === null ? 0 : (scales.values[scaleIndex] ?? 0);
+      const to = Math.max(MIN_ROUND_SCALE, Math.min(MAX_SCALE, rawScale));
       const display = Math.max(0, to);
       this.#scales[row] = display;
       if (values.coefficients.repr === "safe") {
-        const result = safeRound(values.coefficients.values[index] ?? 0, from, to);
+        const result = safeRound(values.coefficients.values[index] ?? 0, from, to, this.trunc);
         if (result !== null) {
           this.#safe[row] = result;
           continue;
@@ -193,13 +199,14 @@ class NumericRound implements Compiled {
         const divisor = 10n ** BigInt(from - to);
         const whole = coefficient / divisor;
         const remainder = coefficient % divisor;
-        result =
-          whole +
-          ((remainder < 0n ? -remainder : remainder) * 2n >= divisor
-            ? coefficient < 0n
-              ? -1n
-              : 1n
-            : 0n);
+        result = this.trunc
+          ? whole
+          : whole +
+            ((remainder < 0n ? -remainder : remainder) * 2n >= divisor
+              ? coefficient < 0n
+                ? -1n
+                : 1n
+              : 0n);
         if (to < 0 && result !== 0n) result *= 10n ** BigInt(-to);
       }
       if (digitsOf(result) - display > MAX_INTEGER_DIGITS) {
@@ -240,10 +247,15 @@ class NumericRound implements Compiled {
 export function compileNumericRound(
   type: PhysicalType,
   input: Compiled,
-  digits: Compiled,
+  digits: Compiled | null,
   arena: OutputArena,
+  trunc = false,
 ): Compiled {
-  if (type.kind !== "decimal" || input.type.kind !== "decimal" || digits.type.kind !== "int32")
-    throw new TypeError("ROUND needs numeric and int4");
-  return new NumericRound(type, input, digits, arena);
+  if (
+    type.kind !== "decimal" ||
+    input.type.kind !== "decimal" ||
+    (digits !== null && digits.type.kind !== "int32")
+  )
+    throw new TypeError("ROUND/TRUNC needs numeric and optional int4");
+  return new NumericRound(type, input, digits, arena, trunc);
 }

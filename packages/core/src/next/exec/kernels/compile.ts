@@ -33,7 +33,10 @@ import { compileCase, compileCoalesce } from "./case.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
 import { compileJson } from "./json.js";
+import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
+import { compileTemporalExtract, compileTemporalFunction } from "./temporal-functions.js";
+import { compileExtremum, compileText } from "./text.js";
 import { compileCast } from "./cast.js";
 import { compileCompare, compileDistinctFrom } from "./compare.js";
 import { compileInList, compileJunction, compileNot, compileTest } from "./logic.js";
@@ -235,6 +238,20 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
         throw new TypeError("EXTRACT takes two arguments");
       return compileIntervalExtract(expr.type, field, input, arena);
     }
+    case "temporalExtract": {
+      const [field, input] = args;
+      if (field === undefined || input === undefined)
+        throw new TypeError("EXTRACT takes two arguments");
+      return compileTemporalExtract(expr.type, field, input, arena);
+    }
+    case "temporalFn":
+      return compileTemporalFunction(expr.fn, expr.type, args, arena);
+    case "math":
+      return compileMath(expr.fn, expr.type, args, arena);
+    case "text":
+      return compileText(expr.fn, expr.type, args, arena);
+    case "extremum":
+      return compileExtremum(expr.fn as "greatest" | "least", expr.type, args, arena);
     case "calendarAdd": {
       const [left, right] = args;
       if (left === undefined || right === undefined)
@@ -255,9 +272,8 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
     }
     case "numericRound": {
       const [input, digits] = args;
-      if (input === undefined || digits === undefined)
-        throw new TypeError("numeric ROUND takes two arguments");
-      return compileNumericRound(expr.type, input, digits, arena);
+      if (input === undefined) throw new TypeError("numeric ROUND/TRUNC needs an input");
+      return compileNumericRound(expr.type, input, digits ?? null, arena, expr.fn === "trunc");
     }
     case "coalesce":
       return compileCoalesce(expr.type, args, arena);

@@ -13,6 +13,25 @@ import {
   type OutputArena,
 } from "./vectors.js";
 import type { CompareOp } from "./compare.js";
+export function intervalSlotOrder(l: FlatVector, i: number, r: FlatVector, j: number): number {
+  const ld = l.data;
+  const rd = r.data;
+  if (ld.layout !== "interval" || rd.layout !== "interval")
+    throw new TypeError("Expected interval");
+  const lm = ld.months[i] ?? 0,
+    ldays = ld.days[i] ?? 0,
+    lmicros = int64At(ld.micros, i);
+  const rm = rd.months[j] ?? 0,
+    rdays = rd.days[j] ?? 0,
+    rmicros = int64At(rd.micros, j);
+  const [ai, x] = isInfiniteInterval(lm, ldays, lmicros)
+    ? [lm < 0 ? -1 : 1, 0n]
+    : [0, (BigInt(lm) * 30n + BigInt(ldays)) * 86400000000n + lmicros];
+  const [bi, y] = isInfiniteInterval(rm, rdays, rmicros)
+    ? [rm < 0 ? -1 : 1, 0n]
+    : [0, (BigInt(rm) * 30n + BigInt(rdays)) * 86400000000n + rmicros];
+  return ai !== bi ? (ai < bi ? -1 : 1) : x < y ? -1 : x > y ? 1 : 0;
+}
 function value(vector: Vector, row: number): readonly [number, bigint] {
   const data = flatOf(vector).data;
   if (data.layout !== "interval") throw new TypeError("Expected interval");

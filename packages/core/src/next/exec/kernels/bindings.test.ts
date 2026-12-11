@@ -182,13 +182,42 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
         const compiled = compileFor(callOf(fn, overload, types), types);
         const output = compiled.evaluate(
           batchOf(
-            types.map((type, index) =>
-              fn === "date_trunc" && index === 0
-                ? texts(["month", "day"])
-                : (fn === "extract" || fn === "date_part") && index === 0
-                  ? texts(["epoch", "day"])
-                  : sample(type),
-            ),
+            types.map((type, index) => {
+              if (fn === "date_trunc" && index === 0) return texts(["month", "day"]);
+              if ((fn === "extract" || fn === "date_part") && index === 0) {
+                const target = types[1]?.kind;
+                return target === "time" ? texts(["hour", "minute"]) : texts(["epoch", "day"]);
+              }
+              if ((fn === "asin" || fn === "acos") && type.kind === "float64")
+                return numbers(type, [0.5, -0.5]);
+              if (fn === "width_bucket" && index === 1)
+                return type.kind === "decimal"
+                  ? decimals(type, [
+                      [0n, 0],
+                      [0n, 0],
+                    ])
+                  : numbers(type, [0, 0]);
+              if (fn === "width_bucket" && index === 2)
+                return type.kind === "decimal"
+                  ? decimals(type, [
+                      [10n, 0],
+                      [10n, 0],
+                    ])
+                  : numbers(type, [10, 10]);
+              if (fn === "to_char" && index === 1)
+                return types[0]?.kind === "timestamp"
+                  ? texts(["YYYY-MM-DD", "HH24:MI:SS"])
+                  : texts(["999.99", "00009"]);
+              if ((fn === "to_date" || fn === "to_timestamp") && types.length === 2)
+                return index === 0
+                  ? texts(["2026-01-02", "2026-03-04"])
+                  : texts(["YYYY-MM-DD", "YYYY-MM-DD"]);
+              if ((fn === "make_date" || fn === "make_timestamp") && index === 0)
+                return numbers(type, [2026, 2024]);
+              if ((fn === "make_date" || fn === "make_timestamp") && (index === 1 || index === 2))
+                return numbers(type, [1, 2]);
+              return sample(type);
+            }),
           ),
           null,
         );
@@ -222,8 +251,32 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
     ),
   )("cast %s: a kernel that evaluates, or a refusal", (_name, from, to) => {
     const input =
-      from === "text" && (to === "json" || to === "jsonb")
-        ? texts(["{}", "null"])
+      from === "text"
+        ? to === "json" || to === "jsonb"
+          ? texts(["{}", "null"])
+          : to === "bool"
+            ? texts(["true", "false"])
+            : to === "int2" ||
+                to === "int4" ||
+                to === "int8" ||
+                to === "float4" ||
+                to === "float8" ||
+                to === "numeric"
+              ? texts(["42", "0"])
+              : to === "date"
+                ? texts(["2026-01-02", "2025-12-31"])
+                : to === "time"
+                  ? texts(["12:34:56", "00:00:00.5"])
+                  : to === "timestamp" || to === "timestamptz"
+                    ? texts(["2026-01-02 03:04:05", "2025-12-31 23:59:59+00"])
+                    : to === "interval"
+                      ? texts(["1 day 2 hours", "3 mons"])
+                      : to === "uuid"
+                        ? texts([
+                            "550e8400-e29b-41d4-a716-446655440000",
+                            "00000000-0000-0000-0000-000000000000",
+                          ])
+                        : sample(physicalTypeOfSql(from))
         : sample(physicalTypeOfSql(from));
     const run = () => {
       const compiled = compileFor(
