@@ -200,12 +200,16 @@ test("F9 a hung owner worker stalls the other tab; its read then fails with no e
   const write = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
   record("F9-owner-hung", { read, write, status: await call(b, "status") });
   void a;
-  // No tab can take over while the hung owner holds the host and fence locks, so the read waits
-  // (about 45 s today; bounding it is separate work). It then fails knowing it changed nothing:
-  // query() cannot change the database.
-  expect(read.ms).toBeGreaterThan(20_000);
+  // No tab can take over while the remote hung owner holds the host and fence locks, so the read
+  // waits through bounded silence probing (~10.5 s) plus one short dead-owner handshake probe
+  // (~3 s), then fails promptly (~13.5 s, bounded inside 10-15 s instead of ~45.5 s) knowing it
+  // changed nothing: query() cannot change the database.
+  expect(read.ms).toBeGreaterThan(9_500);
+  expect(read.ms).toBeLessThan(18_000);
   expect(read).toMatchObject({ ok: false, error: "OwnerUnreachableError", effect: "none" });
   expect(read.message).toMatch(/read outside any transaction and changed nothing/u);
+  expect(write).toMatchObject({ ok: false, error: "OwnerUnreachableError", effect: "none" });
+  expect(write.ms).toBeLessThan(1_000);
 });
 
 test("F10 a healthy owner running a long query keeps answering well inside 12 s", async ({
@@ -280,4 +284,94 @@ test("F8 a closed owner's next open in the same page (OPFS_OWNER_OPEN_UNREACHABL
     expect(opened.ok, JSON.stringify(opened)).toBe(true);
   }
   record("F8-close-reopen", { broker, results });
+});
+
+test("F11 self-hosted hung owner worker is terminated by its hosting tab so all tabs recover", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("self-hung");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  await call(b, "query", "SELECT 1");
+  // Hang Tab A's own hosted worker for 40 s.
+  await call(a, "hangOwner", 40_000);
+  await a.waitForTimeout(100);
+  // Tab A has a request in flight against its own hung worker: on SILENT_PROBES_LIMIT (~10.5 s),
+  // Tab A terminates the hung worker immediately, releasing hostLock + OPFS handles so a fresh
+  // owner is elected well inside the 40 s hang.
+  const [readA, writeB] = await Promise.all([
+    call(a, "query", "SELECT n FROM t WHERE id = 1"),
+    call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1"),
+  ]);
+  const writeA = await call(a, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
+  const readB = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  const [statusA, statusB] = await Promise.all([call(a, "status"), call(b, "status")]);
+  record("F11-self-hosted-hung-recovery", { readA, writeB, writeA, readB, statusA, statusB });
+  expect(readA.ok, JSON.stringify(readA)).toBe(true);
+  expect(writeB.ok, JSON.stringify(writeB)).toBe(true);
+  expect(writeA.ok, JSON.stringify(writeA)).toBe(true);
+  expect(readB).toMatchObject({ ok: true, rows: [{ n: 2 }] });
+  expect(readA.ms).toBeLessThan(22_000);
+  expect(writeB.ms).toBeLessThan(22_000);
+  expect(statusA.hosted + statusB.hosted).toBeGreaterThanOrEqual(2);
+});
+
+test("F12 3+ tab failover storm converges promptly without missed-wakeup stalls", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("storm");
+  const a = await seeded(page, name, true);
+  const [b, c, d] = await Promise.all([
+    context.newPage().then(tab),
+    context.newPage().then(tab),
+    context.newPage().then(tab),
+  ]);
+  await Promise.all([
+    call(b, "open", name, { store, broker: true }),
+    call(c, "open", name, { store, broker: true }),
+    call(d, "open", name, { store, broker: true }),
+  ]);
+  await Promise.all([
+    call(b, "query", "SELECT 1"),
+    call(c, "query", "SELECT 1"),
+    call(d, "query", "SELECT 1"),
+  ]);
+  // Hold the writer slot on Tab A so Tabs B, C, D all have active writes queued in flight.
+  expect(
+    await call(a, "holdTransaction", "tx", ["UPDATE t SET n = 99 WHERE id = 1"]),
+  ).toMatchObject({ ok: true });
+  await Promise.all([
+    call(b, "send", "w", "UPDATE t SET n = n + 1 WHERE id = 1"),
+    call(c, "send", "w", "UPDATE t SET n = n + 1 WHERE id = 1"),
+    call(d, "send", "w", "UPDATE t SET n = n + 1 WHERE id = 1"),
+  ]);
+  await b.waitForTimeout(200);
+  // Close Tab A: one survivor wins hostLock and the other two receive `unreachable` while it
+  // starts up; they must wake immediately on `registered` without sleeping 1.2 s.
+  const closedAt = Date.now();
+  await a.close();
+  const [wB, wC, wD] = await Promise.all([
+    call(b, "settle", "w"),
+    call(c, "settle", "w"),
+    call(d, "settle", "w"),
+  ]);
+  const [rB, rC, rD] = await Promise.all([
+    call(b, "query", "SELECT n FROM t WHERE id = 1"),
+    call(c, "query", "SELECT n FROM t WHERE id = 1"),
+    call(d, "query", "SELECT n FROM t WHERE id = 1"),
+  ]);
+  const convergeMs = Date.now() - closedAt;
+  const statuses = await Promise.all([call(b, "status"), call(c, "status"), call(d, "status")]);
+  record("F12-failover-storm", { convergeMs, wB, wC, wD, rB, rC, rD, statuses });
+  expect(wB.ok, JSON.stringify(wB)).toBe(true);
+  expect(wC.ok, JSON.stringify(wC)).toBe(true);
+  expect(wD.ok, JSON.stringify(wD)).toBe(true);
+  expect(rB).toMatchObject({ ok: true, rows: [{ n: 3 }] });
+  expect(rC).toMatchObject({ ok: true, rows: [{ n: 3 }] });
+  expect(rD).toMatchObject({ ok: true, rows: [{ n: 3 }] });
+  expect(convergeMs).toBeLessThan(3_000);
+  expect(statuses.reduce((sum, s) => sum + s.hosted, 0)).toBe(1);
 });

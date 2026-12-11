@@ -86,7 +86,9 @@ export class StatementWithoutResultError extends Error {
  *   and collects the terminal reply in the background, so the ledger stays exact.
  * - `expired`: no owner answered within the retry window (format/ledger.ts
  *   `CLIENT_RETRY_WINDOW_MS`), so the ledger can no longer say.
- * Reads never get this error; they keep their reachability error.
+ * `queryOnly` requests (`query()`, `cursor()`) never get this error; they keep their reachability
+ * error. Any `execute()` statement (`queryOnly: false`) may write and receives this error on
+ * `giveUp()`, retaining its wire seq for late terminal collection.
  */
 export class OutcomeUnknownError extends Error {
   readonly code = "MINNOW_OUTCOME_UNKNOWN";
