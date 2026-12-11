@@ -63,3 +63,16 @@ export class LegacyDataError extends Error {
     this.location = location;
   }
 }
+
+/** The database exists in a store other than the one this context would open. */
+export class StoreConflictError extends Error {
+  readonly code = "MINNOW_STORE_CONFLICT";
+  override readonly name = "StoreConflictError";
+  readonly location: string;
+  constructor(location: string) {
+    super(
+      `This context would open OPFS, but the database exists in IndexedDB ("${location}"); refusing to open an empty store over it`,
+    );
+    this.location = location;
+  }
+}

@@ -1,9 +1,10 @@
 /**
  * Verifies that non-retryable storage/format startup refusals (`LegacyDataError`,
- * `StoreCorruptionError`, `LogCorruptionError`, `ManifestCorruptionError`, `DurableFormatError`)
- * rehydrate with exact class identity across `workerOwner`'s `minnow:failed` wire channel and
- * reject `OwnerConnector.start()` immediately without retrying for the discovery bound or wrapping
- * the refusal in `OwnerUnreachableError`.
+ * `StoreCorruptionError`, `StoreConflictError`, `LogCorruptionError`, `ManifestCorruptionError`,
+ * `DurableFormatError`) rehydrate with exact class identity across `workerOwner`'s `minnow:failed`
+ * wire channel, reject `OwnerConnector.start()` immediately without retrying for the discovery
+ * bound or wrapping the refusal in `OwnerUnreachableError`, and immediately fail queued client
+ * requests via `ProtocolClient.giveUp()` instead of waiting for `unresponsiveAfterMs`.
  */
 import { describe, expect, it } from "vitest";
 import { FakeLockRegistry } from "./fake-locks.js";
@@ -16,9 +17,12 @@ import {
   LogCorruptionError,
   ManifestCorruptionError,
   OwnerUnreachableError,
+  StoreConflictError,
   StoreCorruptionError,
   toWireError,
 } from "../owner/errors.js";
+import { StoreConflictError as StorageStoreConflictError } from "../storage/select.js";
+import { StoreConflictError as AutoStoreConflictError } from "../owner/entries/storage/auto.js";
 import type { OwnerHostInit, OwnerHostStatus } from "../owner/host.js";
 
 class FakeWorker {
@@ -86,6 +90,18 @@ describe("terminal owner startup error propagation", () => {
       code: "MINNOW_STORE_CORRUPT",
     },
     {
+      label: "StoreConflictError (wire)",
+      make: () => new StoreConflictError("minnow-core:conflict-app"),
+      ctor: StoreConflictError,
+      code: "MINNOW_STORE_CONFLICT",
+    },
+    {
+      label: "StoreConflictError (storage/select)",
+      make: () => new StorageStoreConflictError("minnow-core:conflict-storage"),
+      ctor: StoreConflictError,
+      code: "MINNOW_STORE_CONFLICT",
+    },
+    {
       label: "LogCorruptionError",
       make: () => new LogCorruptionError("Corrupt log header"),
       ctor: LogCorruptionError,
@@ -126,6 +142,13 @@ describe("terminal owner startup error propagation", () => {
         expect(caught.store).toBe(original.store);
         expect(caught.location).toBe(original.location);
       }
+      if (caught instanceof StoreConflictError) {
+        expect(StoreConflictError).toBe(StorageStoreConflictError);
+        expect(StoreConflictError).toBe(AutoStoreConflictError);
+        expect(caught).toBeInstanceOf(StorageStoreConflictError);
+        expect(caught).toBeInstanceOf(AutoStoreConflictError);
+        expect(caught.location).toBe((original as { location?: string }).location);
+      }
       expect(worker.terminated).toBe(true);
       expect(await handle.stopped).toBe("closing");
       close();
@@ -156,7 +179,7 @@ describe("terminal owner startup error propagation", () => {
     close();
   });
 
-  it("OwnerConnector.start() surfaces LegacyDataError and StoreCorruptionError on first failure without retrying or leaking hostLock", async () => {
+  it("OwnerConnector.start() surfaces LegacyDataError, StoreCorruptionError, and StoreConflictError on first failure without retrying or leaking hostLock", async () => {
     for (const [db, errorFactory, expectedClass] of [
       [
         "legacy-fast-fail",
@@ -167,6 +190,11 @@ describe("terminal owner startup error propagation", () => {
         "corrupt-fast-fail",
         () => new StoreCorruptionError("Both root slots are corrupt"),
         StoreCorruptionError,
+      ],
+      [
+        "conflict-fast-fail",
+        () => new StorageStoreConflictError("minnow-core:conflict-fast-fail"),
+        StoreConflictError,
       ],
     ] as const) {
       const registry = new FakeLockRegistry();
@@ -277,6 +305,95 @@ describe("terminal owner startup error propagation", () => {
       }
       expect(caught).toBeInstanceOf(OwnerUnreachableError);
       expect(spawns).toBeGreaterThanOrEqual(2);
+    } finally {
+      connector.close();
+      client.close();
+    }
+  });
+
+  it("fails a client request queued without awaiting connector.start() immediately on LegacyDataError instead of waiting for unresponsiveAfterMs", async () => {
+    const registry = new FakeLockRegistry();
+    const client = new ProtocolClient();
+    const legacy = new LegacyDataError("indexeddb", "legacy-queued-request");
+    let spawns = 0;
+    let unreachableCalls = 0;
+
+    const connector = new OwnerConnector({
+      database: "legacy-queued-request",
+      client,
+      locks: registry.context(),
+      openBroker: null,
+      brokerBoundMs: 5_000,
+      unresponsiveAfterMs: 2_000,
+      announcements: false,
+      context: () => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+      onUnreachable: () => {
+        unreachableCalls++;
+      },
+      startOwner: (init) => {
+        spawns++;
+        const worker = new FakeWorker();
+        const handle: OwnerHandle = workerOwner(() => worker as unknown as Worker, {
+          mobile: false,
+        })(init);
+        queueMicrotask(() => {
+          worker.emitStatus({
+            t: "minnow:failed",
+            error: structuredClone(toWireError(legacy)),
+          });
+        });
+        return handle;
+      },
+    });
+
+    try {
+      const startedAt = Date.now();
+      // Queue read and mutation requests on the client without awaiting connector.start().
+      const queuedRead = client.query("SELECT 1");
+      const queuedWrite = client.query("INSERT INTO t VALUES (1)", [], { mutation: true });
+      const startPromise = connector.start();
+
+      const [readOutcome, writeOutcome, startOutcome] = await Promise.allSettled([
+        queuedRead,
+        queuedWrite,
+        startPromise,
+      ]);
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(elapsedMs).toBeLessThan(1_000);
+      expect(startOutcome.status).toBe("rejected");
+      if (startOutcome.status === "rejected") {
+        expect(startOutcome.reason).toBeInstanceOf(LegacyDataError);
+      }
+
+      expect(readOutcome.status).toBe("rejected");
+      if (readOutcome.status === "rejected") {
+        expect(readOutcome.reason).toBeInstanceOf(OwnerUnreachableError);
+        const err = readOutcome.reason as OwnerUnreachableError;
+        expect(err.detail).toBe(legacy.message);
+        expect(err.effect).toBe("none");
+      }
+
+      expect(writeOutcome.status).toBe("rejected");
+      if (writeOutcome.status === "rejected") {
+        expect(writeOutcome.reason).toBeInstanceOf(OwnerUnreachableError);
+        const err = writeOutcome.reason as OwnerUnreachableError;
+        expect(err.detail).toBe(legacy.message);
+        expect(err.effect).toBe("none");
+      }
+
+      // Follow-up requests after terminal failure must fail immediately without respawning the worker.
+      await expect(client.query("SELECT 2")).rejects.toBeInstanceOf(OwnerUnreachableError);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(client.gaveUp).toBe(true);
+      expect(spawns).toBe(1);
+      expect(unreachableCalls).toBe(1);
+      expect(registry.held(hostLockName("legacy-queued-request"))).toBe(false);
     } finally {
       connector.close();
       client.close();
