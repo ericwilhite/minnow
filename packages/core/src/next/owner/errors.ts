@@ -31,6 +31,7 @@ import {
   SpillQuotaError,
   StoreCorruptionError,
   LegacyDataError,
+  StoreConflictError,
 } from "../storage-errors.js";
 import {
   OwnerUnresponsiveError,
@@ -60,6 +61,7 @@ export {
   SpillQuotaError,
   StoreCorruptionError,
   LegacyDataError,
+  StoreConflictError,
 };
 
 export type WireError = SerializedError;
@@ -435,6 +437,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["StoreQuotaError", StoreQuotaError],
   ["SpillQuotaError", SpillQuotaError],
   ["StoreCorruptionError", StoreCorruptionError],
+  ["StoreConflictError", StoreConflictError],
   ["LogCorruptionError", LogCorruptionError],
   ["ManifestCorruptionError", ManifestCorruptionError],
   ["DurableFormatError", DurableFormatError],

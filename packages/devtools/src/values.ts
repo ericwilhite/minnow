@@ -52,19 +52,79 @@ export function parseInput(
   }
 }
 
+const hexDigits = "0123456789abcdef";
+
+/** PostgreSQL hex-format representation for BYTEA values (`\x...`). */
+export function byteaHex(value: Uint8Array): string {
+  let text = "\\x";
+  for (const byte of value) {
+    text += (hexDigits[byte >> 4] ?? "") + (hexDigits[byte & 15] ?? "");
+  }
+  return text;
+}
+
+function safeJsonFallback(value: unknown): string {
+  const encoded = JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === "bigint") return item.toString();
+    if (item instanceof Uint8Array) return byteaHex(item);
+    return item;
+  }) as string | undefined;
+  return encoded ?? "null";
+}
+
+function arrayElementText(value: unknown, active: Set<object>): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? (Object.is(value, -0) ? "-0" : String(value)) : "null";
+  }
+  if (value instanceof Date) {
+    return Number.isFinite(dateMilliseconds(value)) ? JSON.stringify(dateIsoString(value)) : "null";
+  }
+  if (value instanceof Uint8Array) return JSON.stringify(byteaHex(value));
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return formatArrayValue(value, active);
+  return safeJsonFallback(value);
+}
+
+/** Compact JSON-style array text preserving exact bigint digits and `\x` BYTEA strings. */
+export function formatArrayValue(value: readonly unknown[], active = new Set<object>()): string {
+  if (active.has(value)) throw new TypeError("Cannot format a cyclic SQL array");
+  active.add(value);
+  try {
+    return `[${value.map((item) => arrayElementText(item, active)).join(",")}]`;
+  } finally {
+    active.delete(value);
+  }
+}
+
 /** The text an editor starts with for an existing value; the inverse of `parseInput`. */
 export function formatForInput(value: QueryValue): string {
-  if (value === null) return "";
-  if (value instanceof Date) return dateIsoString(value);
-  return String(value);
+  const raw: unknown = value;
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "boolean") return raw ? "true" : "false";
+  if (typeof raw === "number") return Object.is(raw, -0) ? "-0" : String(raw);
+  if (typeof raw === "bigint") return raw.toString();
+  if (raw instanceof Date) return dateIsoString(raw);
+  if (raw instanceof Uint8Array) return byteaHex(raw);
+  if (Array.isArray(raw)) return formatArrayValue(raw);
+  return safeJsonFallback(raw);
 }
 
 /** How a value reads inside a confirmation, where NULL has to be distinguishable from "NULL". */
 export function describeValue(value: QueryValue): string {
-  if (value === null) return "NULL";
-  if (value instanceof Date) return dateIsoString(value);
-  if (typeof value === "string") return `'${value}'`;
-  return String(value);
+  const raw: unknown = value;
+  if (raw === null || raw === undefined) return "NULL";
+  if (typeof raw === "string") return `'${raw}'`;
+  if (typeof raw === "boolean") return raw ? "true" : "false";
+  if (typeof raw === "number") return Object.is(raw, -0) ? "-0" : String(raw);
+  if (typeof raw === "bigint") return raw.toString();
+  if (raw instanceof Date) return dateIsoString(raw);
+  if (raw instanceof Uint8Array) return byteaHex(raw);
+  if (Array.isArray(raw)) return formatArrayValue(raw);
+  return safeJsonFallback(raw);
 }
 
 /** Placeholder text that shows the accepted shape rather than repeating the column name. */

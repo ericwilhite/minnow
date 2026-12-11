@@ -188,4 +188,80 @@ describe("streaming exports", () => {
     );
     expect(opened).toBe(false);
   });
+
+  it("serializes 1.0 bigint, Uint8Array (BYTEA), and nested array values in CSV and NDJSON", async () => {
+    const bigPositive = 9007199254740993n; // 2^53 + 1
+    const bigNegative = -9223372036854775808n; // INT64_MIN
+    const bytes = new Uint8Array([0x00, 0x0f, 0xde, 0xad, 0xbe, 0xef]);
+    const emptyBytes = new Uint8Array(0);
+    const nested = [
+      [1n, bigPositive],
+      [null, bytes],
+      [new Date("2026-08-25T12:34:56.789Z"), "a,b"],
+    ];
+    const row = {
+      big: bigPositive,
+      neg: bigNegative,
+      bin: bytes,
+      emptyBin: emptyBytes,
+      arr: nested,
+    } as unknown as QueryResult["rows"][number];
+    const source: QueryCursorSource = {
+      async *queryCursor() {
+        yield {
+          columns: ["big", "neg", "bin", "emptyBin", "arr"],
+          columnDomains: [null, null, null, null, null],
+          rows: [row],
+        };
+        return undefined;
+      },
+    };
+
+    const csv = await text(streamCsv(source, "SELECT"));
+    expect(csv).toBe(
+      'big,neg,bin,emptyBin,arr\r\n9007199254740993,-9223372036854775808,\\x000fdeadbeef,\\x,"[[1,9007199254740993],[null,""\\\\x000fdeadbeef""],[""2026-08-25T12:34:56.789Z"",""a,b""]]"\r\n',
+    );
+
+    // NDJSON emits exact RFC 8259 / PostgreSQL to_json integer tokens for bigint (no Number loss),
+    // PostgreSQL hex strings ("\\x...") for BYTEA, and recursive JSON arrays.
+    const ndjson = await text(streamNdjson(source, "SELECT"));
+    expect(ndjson).toBe(
+      '{"big":9007199254740993,"neg":-9223372036854775808,"bin":"\\\\x000fdeadbeef","emptyBin":"\\\\x","arr":[[1,9007199254740993],[null,"\\\\x000fdeadbeef"],["2026-08-25T12:34:56.789Z","a,b"]]}\n',
+    );
+    const parsed = JSON.parse(ndjson) as Record<string, unknown>;
+    expect(parsed.bin).toBe("\\x000fdeadbeef");
+    expect(parsed.emptyBin).toBe("\\x");
+  });
+
+  it("rejects cyclic arrays and non-finite array elements during export", async () => {
+    const cyclic: unknown[] = [];
+    cyclic.push(cyclic);
+    const cyclicSource: QueryCursorSource = {
+      async *queryCursor() {
+        yield {
+          columns: ["arr"],
+          columnDomains: [null],
+          rows: [{ arr: cyclic } as unknown as QueryResult["rows"][number]],
+        };
+        return undefined;
+      },
+    };
+    await expect(text(streamNdjson(cyclicSource, "SELECT"))).rejects.toThrow("cyclic");
+    await expect(text(streamCsv(cyclicSource, "SELECT"))).rejects.toThrow("cyclic");
+
+    const nanArraySource: QueryCursorSource = {
+      async *queryCursor() {
+        yield {
+          columns: ["arr"],
+          columnDomains: [null],
+          rows: [{ arr: [1n, Number.NaN] } as unknown as QueryResult["rows"][number]],
+        };
+        return undefined;
+      },
+    };
+    await expect(text(streamNdjson(nanArraySource, "SELECT"))).rejects.toThrow(
+      "NDJSON cannot represent NaN",
+    );
+    expect(await text(streamCsv(nanArraySource, "SELECT"))).toBe('arr\r\n"[1,""NaN""]"\r\n');
+  });
 });

@@ -93,6 +93,7 @@ import {
   ManifestCorruptionError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
+  StoreConflictError,
   StoreCorruptionError,
   fromWireError,
   ownerErrorRegistry,
@@ -117,6 +118,7 @@ function isTerminalStartupError(error: unknown): error is Error {
   return (
     error instanceof LegacyDataError ||
     error instanceof StoreCorruptionError ||
+    error instanceof StoreConflictError ||
     error instanceof LogCorruptionError ||
     error instanceof ManifestCorruptionError ||
     error instanceof DurableFormatError
@@ -288,6 +290,8 @@ export class OwnerConnector {
   #startupFailure: string | null = null;
   /** Whether the last failed #attach saw the owner's host lock released (the owner is gone). */
   #attachOwnerGone = false;
+  /** Non-retryable startup refusal hit on the latest attempt: suppress automatic retries. */
+  #terminalStartup = false;
   #everConnected = false;
   #watch: { readonly gone: AbortSignal; stop(): void } | null = null;
   #watchIdle: ReturnType<typeof setTimeout> | null = null;
@@ -352,6 +356,7 @@ export class OwnerConnector {
     const ms = this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS;
     this.#attemptBudget = { remaining: ms, armedAt: null };
     this.#startupFailure = null;
+    this.#terminalStartup = false;
     this.#resumeAttemptClock();
     const previousHosting = this.#hosting;
     this.#connecting = this.#connect()
@@ -373,8 +378,10 @@ export class OwnerConnector {
           if (isTerminalStartupError(error)) {
             const detail = new OwnerUnreachableError(error.message);
             this.#status = "unreachable";
+            this.#terminalStartup = true;
+            this.#disarmUnresponsive();
             this.#lastFailure = detail;
-            this.#armUnresponsive();
+            this.#client.giveUp(error.message, error);
             this.#options.onUnreachable?.(detail);
             throw error;
           }
@@ -1146,8 +1153,9 @@ export class OwnerConnector {
   }
 
   #activity(): void {
-    // A new request while connecting had given up: try again (bounded, as always).
-    this.#retryIfUnreachable();
+    // A new request while connecting had given up: try again (bounded, as always), except after a
+    // non-retryable terminal startup refusal where respawning on every request would thrash.
+    if (!this.#terminalStartup) this.#retryIfUnreachable();
     this.#updateWatch();
     this.#updateLiveness();
     this.#updateSilence();

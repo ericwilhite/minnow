@@ -33,16 +33,32 @@ function sameColumns(left: readonly string[], right: readonly string[]): boolean
   return left.length === right.length && left.every((name, index) => name === right[index]);
 }
 
+const hexDigits = "0123456789abcdef";
+
+function byteaHex(value: Uint8Array): string {
+  let text = "\\x";
+  for (const byte of value) {
+    text += (hexDigits[byte >> 4] ?? "") + (hexDigits[byte & 15] ?? "");
+  }
+  return text;
+}
+
 function csvScalar(value: QueryValue, nullValue: string): string {
-  if (value === null) return nullValue;
-  if (value instanceof Date) {
-    if (!Number.isFinite(dateMilliseconds(value))) {
+  const raw: unknown = value;
+  if (raw === null || raw === undefined) return nullValue;
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "boolean") return raw ? "true" : "false";
+  if (typeof raw === "number") return Object.is(raw, -0) ? "-0" : String(raw);
+  if (typeof raw === "bigint") return raw.toString();
+  if (raw instanceof Date) {
+    if (!Number.isFinite(dateMilliseconds(raw))) {
       throw new RangeError("Cannot export an invalid Date");
     }
-    return dateIsoString(value);
+    return dateIsoString(raw);
   }
-  if (typeof value === "number" && Object.is(value, -0)) return "-0";
-  return String(value);
+  if (raw instanceof Uint8Array) return byteaHex(raw);
+  if (Array.isArray(raw)) return jsonValue(raw, new Set(), true);
+  return jsonValue(raw, new Set(), true);
 }
 
 function csvField(value: string, delimiter: string): string {
@@ -54,11 +70,18 @@ function csvField(value: string, delimiter: string): string {
     : value;
 }
 
-function jsonScalar(value: QueryValue): string {
-  if (value === null) return "null";
+/** JSON number tokens keep bigint's exact decimal text; no intermediate Number conversion. */
+function jsonValue(
+  value: unknown,
+  active: Set<readonly unknown[]>,
+  allowNonFinite = false,
+): string {
+  if (value === null || value === undefined) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "bigint") return value.toString();
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
+      if (allowNonFinite) return JSON.stringify(String(value));
       throw new RangeError("NDJSON cannot represent NaN or an infinite number");
     }
     return Object.is(value, -0) ? "-0" : String(value);
@@ -69,7 +92,21 @@ function jsonScalar(value: QueryValue): string {
     }
     return JSON.stringify(dateIsoString(value));
   }
+  if (value instanceof Uint8Array) return JSON.stringify(byteaHex(value));
+  if (Array.isArray(value)) {
+    if (active.has(value)) throw new TypeError("Cannot export a cyclic SQL array");
+    active.add(value);
+    try {
+      return `[${value.map((item) => jsonValue(item ?? null, active, allowNonFinite)).join(",")}]`;
+    } finally {
+      active.delete(value);
+    }
+  }
   return JSON.stringify(value);
+}
+
+function jsonScalar(value: QueryValue): string {
+  return jsonValue(value, new Set());
 }
 
 function jsonRow(columns: readonly string[], row: QueryRow): string {

@@ -1,3 +1,4 @@
+import { StoreConflictError } from "../storage-errors.js";
 import { validateStoreName, encodeStoreName } from "../store-name.js";
 /**
  * Which backend a database gets (the ownership track calls this in the owner worker).
@@ -31,6 +32,7 @@ import { MemoryBackend } from "./memory-store.js";
 import { createOpfsBackend, webLocks, type OpfsDirectoryLike } from "./opfs.js";
 
 export { LegacyDataError } from "./legacy-data.js";
+export { StoreConflictError };
 
 export const OPFS_NAMESPACE = "minnow-core";
 export const INDEXEDDB_PREFIX = "minnow-core:";
@@ -42,17 +44,6 @@ export const REFUSALS: ReadonlySet<string> = new Set([
   "UnknownError",
   "NotSupportedError",
 ]);
-
-/** The database exists in a store other than the one this context would open. */
-export class StoreConflictError extends Error {
-  readonly code = "MINNOW_STORE_CONFLICT";
-  constructor(readonly location: string) {
-    super(
-      `This context would open OPFS, but the database exists in IndexedDB ("${location}"); refusing to open an empty store over it`,
-    );
-    this.name = "StoreConflictError";
-  }
-}
 
 interface DirectoryHandleLike {
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryHandleLike>;
