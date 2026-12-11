@@ -257,8 +257,9 @@ export class SnapshotConnection {
       let waiting = deferred<IteratorResult<Uint8Array>>(),
         consumed = deferred<undefined>();
       const ready = deferred<undefined>();
-      let ended = false,
-        payloadHeld = true;
+      const inputState = { ended: false, abandoned: false };
+      const isAbandoned = (): boolean => inputState.abandoned;
+      let payloadHeld = true;
       const inputEnded = () => {
         if (!payloadHeld) return;
         payloadHeld = false;
@@ -274,7 +275,7 @@ export class SnapshotConnection {
         next: () => {
           ready.resolve(undefined);
           consumed.resolve(undefined);
-          if (ended) {
+          if (inputState.ended) {
             inputEnded();
             return Promise.resolve({ done: true, value: undefined });
           }
@@ -285,7 +286,8 @@ export class SnapshotConnection {
           });
         },
         return: () => {
-          ended = true;
+          inputState.ended = true;
+          inputState.abandoned = true;
           // Abandoned (an import that failed before reading it): its payload is held no more.
           inputEnded();
           consumed.resolve(undefined);
@@ -317,13 +319,21 @@ export class SnapshotConnection {
         grant,
         done,
         async write(bytes) {
-          if (ended) throw new SnapshotHandleError("Snapshot input already ended");
+          if (isAbandoned()) {
+            await done;
+            throw new SnapshotHandleError("Snapshot input already ended");
+          }
+          if (inputState.ended) throw new SnapshotHandleError("Snapshot input already ended");
           consumed = deferred<undefined>();
           waiting.resolve({ done: false, value: bytes });
           await consumed.promise;
+          if (isAbandoned()) {
+            await done;
+            throw new SnapshotHandleError("Snapshot input already ended");
+          }
         },
         finish() {
-          ended = true;
+          inputState.ended = true;
           waiting.resolve({ done: true, value: undefined });
         },
       };

@@ -38,6 +38,10 @@
  *   writes in flight with `OutcomeUnknownError { reason: "unresponsive" }`: they may still commit.
  */
 import type { SnapshotApi } from "./snapshot-api.js";
+import type { WritePathStats } from "../access/write-path.js";
+import type { AnyTable, SchemaDefinition } from "../../engine/schema.js";
+import type { WireMigrationStep } from "../../engine/schema-wire.js";
+import type { MigrationOptions } from "./catalog-migration.js";
 import type { PhysicalType } from "../types.js";
 import type { Int128Values, Int64Values, WideCoefficients } from "../vector/vector.js";
 import type { Broker } from "./election.js";
@@ -354,6 +358,13 @@ export interface MinnowClient extends SqlExecutor, SnapshotApi {
   live<TRow = Row>(sql: string, params?: readonly Param[]): LiveQuery<TRow>;
   /** The catalog (tables, columns, indexes, views) for Kysely introspection and devtools. */
   catalog(options?: CallOptions): Promise<unknown>;
+  /** Applies a declarative schema migration atomically on the owner. */
+  migrate?(
+    definition: SchemaDefinition<readonly AnyTable[]>,
+    options?: MigrationOptions,
+  ): Promise<{ readonly steps: readonly WireMigrationStep[] }>;
+  /** Reports write-path and storage accounting statistics from the owner. */
+  storageStats?(options?: CallOptions): Promise<WritePathStats>;
   /** Waits for in-flight calls, then says `bye`; steps this page down if it hosts. */
   close(): Promise<void>;
 }

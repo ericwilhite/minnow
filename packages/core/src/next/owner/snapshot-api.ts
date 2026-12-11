@@ -2,10 +2,12 @@
  * One acknowledged chunk at a time; owner handles belong to one connection generation.
  */
 import { ownedSignal, ownedOrNone } from "../signals.js";
+import { readSnapshotSummary, type SnapshotSummary } from "../format/snapshot.js";
 import type { SnapshotExportOptions, SnapshotImportOptions } from "../../engine/database.js";
 import type { WireValue } from "./protocol.js";
 
-export type { SnapshotExportOptions, SnapshotImportOptions };
+export { readSnapshotSummary };
+export type { SnapshotExportOptions, SnapshotImportOptions, SnapshotSummary };
 export const SNAPSHOT_TRANSFER_BYTES = 1 << 20;
 export type SnapshotOp =
   | "snapshotExportOpen"

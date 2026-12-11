@@ -832,7 +832,9 @@ checks future roots leave native epoch/log/root/metadata images unchanged with z
     release and an eviction hash the blob again and throw `CachedBytesWrittenError` if a consumer
     wrote into it. Off, it is one branch on a module constant.
 - **The in-memory backend** (`memory-store.ts`) is the file store over growable in-memory files:
-  the store of an in-memory database and of the end-to-end suites. It has no scratch space.
+  the store of an in-memory database and of the end-to-end suites. It provides no persistent
+  scratch space (so `native-boot.ts` pairs it with `MemorySpillService` and a governor-charged,
+  fixed-page in-memory snapshot spool).
 - **The OPFS backend** (`opfs.ts`: `createOpfsBackend`, `webLocks`) is the file store over real
   sync access handles: the Web Lock, then every handle with bounded retry; a lost lock closes them
   at once; quota signals become `StoreQuotaError` by name, as does a write the platform reports
@@ -5490,10 +5492,11 @@ tests use real native owner boot, continued writes after restart and blocked sta
 The cap is explicit until B4b supplies the reviewed public default/minimum. The base native
 write-owner minimum does not fit a 16 MiB cap; boot surfaces its typed 53200 refusal and releases
 the fence. Generated ordinary open/reopen tests cover memory and native IndexedDB at fitting
-32/64 MiB caps, continued writes, exact values and zero native charges after close. Memory alone
-uses MemorySpillService, as the native spill contract allows; durable backends use charged
-ScratchSpillService. This Node evidence is not a new supported Node product or real-browser
-qualification. Snapshot replacement, public DTO/CRUD wiring and B8's live binding remain separate.
+32/64 MiB caps, continued writes, exact values and zero native charges after close. Memory alone uses `MemorySpillService` and a governor-charged fixed-page in-memory snapshot spool,
+as the native spill contract allows; durable backends use charged `ScratchSpillService`. This Node
+evidence is not a new supported Node product or real-browser qualification. Snapshot replacement
+(with `readSnapshotSummary`, `migrate()`, and `storageStats()` on `MinnowDatabaseClient`) is wired
+through `native-boot.ts` and `compose.ts`; public 1.0 package cutover remains separate.
 
 ### Internal facade callback lifetime
 

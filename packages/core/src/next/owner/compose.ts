@@ -48,6 +48,12 @@ import { ftsValue, FTS_WORKSPACE_BYTES } from "../exec/fts-value.js";
 import { ftsSemantics } from "../fts-config.js";
 import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
 import type { AnyTable, SchemaDefinition, MigrationPlan } from "../../engine/schema.js";
+import {
+  deserializeSchema,
+  serializeMigrationSteps,
+  type WireMigrationStep,
+  type WireSchema,
+} from "../../engine/schema-wire.js";
 import { migrateCatalog, type MigrationOptions } from "./catalog-migration.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
 import type { Statement, TableRules } from "../access/modify.js";
@@ -342,6 +348,91 @@ export interface MemoryStats {
     readonly admissions: number;
     readonly turnstile: number;
   };
+}
+
+/** Structured-clone-safe migration result crossing the worker/owner wire boundary. */
+export interface WireMigrationPlan {
+  readonly steps: readonly WireMigrationStep[];
+}
+
+const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
+
+function decodeMigrateLiteral(value: unknown, literals: readonly WireValue[]): unknown {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.hasOwn(value, MIGRATE_LITERAL_REF_KEY)
+  ) {
+    const keys = Object.keys(value);
+    const rawIndex = (value as Record<string, unknown>)[MIGRATE_LITERAL_REF_KEY];
+    if (
+      keys.length === 1 &&
+      typeof rawIndex === "number" &&
+      Number.isSafeInteger(rawIndex) &&
+      rawIndex >= 0 &&
+      rawIndex < literals.length
+    ) {
+      return literals[rawIndex];
+    }
+    throw new TypeError("Invalid migrate schema literal reference");
+  }
+  return value;
+}
+
+function decodeWireColumnLiterals(columns: unknown, literals: readonly WireValue[]): void {
+  if (typeof columns !== "object" || columns === null || Array.isArray(columns)) return;
+  for (const rawColumn of Object.values(columns as Record<string, unknown>)) {
+    if (typeof rawColumn !== "object" || rawColumn === null || Array.isArray(rawColumn)) continue;
+    const column = rawColumn as Record<string, unknown>;
+    const defaultSpec = column.defaultSpec;
+    if (
+      typeof defaultSpec === "object" &&
+      defaultSpec !== null &&
+      !Array.isArray(defaultSpec) &&
+      (defaultSpec as { kind?: unknown }).kind === "literal" &&
+      Object.hasOwn(defaultSpec, "value")
+    ) {
+      (defaultSpec as { value: unknown }).value = decodeMigrateLiteral(
+        (defaultSpec as { value: unknown }).value,
+        literals,
+      );
+    }
+    if (Object.hasOwn(column, "backfillValue")) {
+      column.backfillValue = decodeMigrateLiteral(column.backfillValue, literals);
+    }
+  }
+}
+
+function decodeWireSchema(schemaJson: string, literals: readonly WireValue[]): WireSchema {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(schemaJson);
+  } catch (error) {
+    throw new TypeError("Invalid migrate schema payload", { cause: error });
+  }
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    !Array.isArray((parsed as { tables?: unknown }).tables) ||
+    ((parsed as { views?: unknown }).views !== undefined &&
+      !Array.isArray((parsed as { views?: unknown }).views))
+  )
+    throw new TypeError("Invalid migrate schema structure");
+  for (const table of (parsed as { tables: unknown[] }).tables) {
+    if (typeof table === "object" && table !== null && !Array.isArray(table)) {
+      decodeWireColumnLiterals((table as { columns?: unknown }).columns, literals);
+    }
+  }
+  const views = (parsed as { views?: unknown[] }).views;
+  if (views !== undefined) {
+    for (const view of views) {
+      if (typeof view === "object" && view !== null && !Array.isArray(view)) {
+        decodeWireColumnLiterals((view as { columns?: unknown }).columns, literals);
+      }
+    }
+  }
+  return parsed as WireSchema;
 }
 
 /** Owner-local schema entry point; the transport client remains a separate composition. */
@@ -682,7 +773,10 @@ class ComposedEngine implements CatalogOwnerEngine {
     }
     if (op === "catalog")
       return Promise.resolve(structuredClone(inspectCatalog(this.#options.writePath.catalog)));
-    if (op === "storageStats") return Promise.resolve({ ...this.#options.writePath.stats() });
+    if (op === "storageStats") {
+      if (args.length !== 0) return Promise.reject(new TypeError("Invalid storageStats arguments"));
+      return Promise.resolve({ ...this.#options.writePath.stats() });
+    }
     if (op === "memoryStats") {
       if (args.length !== 0) return Promise.reject(new TypeError("Invalid memoryStats arguments"));
       const governor = this.#options.governor;
@@ -777,6 +871,33 @@ class ComposedEngine implements CatalogOwnerEngine {
           if (report.changedTableIds.length > 0) this.committed(report.changedTableIds);
           return report;
         });
+    }
+    if (op === "migrate") {
+      if (args.length !== 5) return Promise.reject(new TypeError("Invalid migrate arguments"));
+      const [schemaJson, rawLiterals, allowDestructive, schemaOwnsDatabase, expectedVersion] = args;
+      if (
+        typeof schemaJson !== "string" ||
+        !Array.isArray(rawLiterals) ||
+        typeof allowDestructive !== "boolean" ||
+        typeof schemaOwnsDatabase !== "boolean" ||
+        (expectedVersion !== null &&
+          (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion)))
+      )
+        return Promise.reject(new TypeError("Invalid migrate arguments"));
+      let definition: SchemaDefinition<readonly AnyTable[]>;
+      try {
+        definition = deserializeSchema(
+          decodeWireSchema(schemaJson, rawLiterals as readonly WireValue[]),
+        );
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new TypeError(String(error)));
+      }
+      return this.migrate(definition, {
+        allowDestructive,
+        schemaOwnsDatabase,
+        ...(expectedVersion === null ? {} : { expectedVersion }),
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+      }).then((plan): WireMigrationPlan => ({ steps: serializeMigrationSteps(plan.steps) }));
     }
     return Promise.reject(new TypeError(`Admin operation ${op} is not available yet`));
   }
