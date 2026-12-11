@@ -51,10 +51,21 @@ function fixture(version: string) {
   );
   return root;
 }
-function check(root: string) {
+/** Strip inherited hook GIT_* variables so fixture repos never touch a parent repository. */
+function cleanGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (key.startsWith("GIT_") || value === undefined) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
+function check(root: string, env: NodeJS.ProcessEnv = process.env) {
   return spawnSync(process.execPath, [join(root, "scripts/version.mts"), "check"], {
     cwd: root,
     encoding: "utf8",
+    env: cleanGitEnv(env),
   });
 }
 it("keeps 0.x releasable without R6 acceptance", () => {
@@ -70,6 +81,9 @@ it("refuses 1.0 and later versions without a committed R6 acceptance record", ()
 });
 
 function git(root: string, ...args: string[]) {
+  return gitWithEnv(root, process.env, ...args);
+}
+function gitWithEnv(root: string, env: NodeJS.ProcessEnv, ...args: string[]) {
   const result = spawnSync(
     "git",
     [
@@ -83,7 +97,7 @@ function git(root: string, ...args: string[]) {
       "core.hooksPath=/dev/null",
       ...args,
     ],
-    { cwd: root, encoding: "utf8" },
+    { cwd: root, encoding: "utf8", env: cleanGitEnv(env) },
   );
   expect(result.status, result.stderr).toBe(0);
   return result.stdout.trim();
@@ -123,6 +137,37 @@ it("requires the exact acceptance bytes in HEAD, not merely an untracked or stag
   git(root, "add", ".");
   git(root, "commit", "-qm", "incomplete evidence");
   expect(check(root).stderr).toContain("all three browsers");
+});
+
+it("isolates fixture git commands from inherited hook GIT_* variables", () => {
+  const canary = mkdtempSync(join(tmpdir(), "minnow-r6-canary-"));
+  fixtures.push(canary);
+  writeFileSync(join(canary, "keep.txt"), "intact\n");
+  git(canary, "init", "--quiet");
+  git(canary, "add", ".");
+  git(canary, "commit", "-qm", "canary");
+  const beforeHead = git(canary, "rev-parse", "HEAD");
+  const poisonedEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_DIR: join(canary, ".git"),
+    GIT_WORK_TREE: canary,
+    GIT_INDEX_FILE: join(canary, ".git/index"),
+    GIT_COMMON_DIR: join(canary, ".git"),
+  };
+
+  const root = fixture("1.0.0");
+  gitWithEnv(root, poisonedEnv, "init", "--quiet");
+  gitWithEnv(root, poisonedEnv, "add", ".");
+  gitWithEnv(root, poisonedEnv, "commit", "-qm", "fixture");
+  const record = { ...validRecord(), commit: gitWithEnv(root, poisonedEnv, "rev-parse", "HEAD") };
+  writeFileSync(join(root, "packages/core/r6-acceptance.json"), JSON.stringify(record));
+  gitWithEnv(root, poisonedEnv, "add", "packages/core/r6-acceptance.json");
+  gitWithEnv(root, poisonedEnv, "commit", "-qm", "qualified acceptance");
+  expect(check(root, poisonedEnv).status).toBe(0);
+
+  expect(git(canary, "rev-parse", "HEAD")).toBe(beforeHead);
+  expect(git(canary, "status", "--porcelain")).toBe("");
+  expect(existsSync(join(canary, "keep.txt"))).toBe(true);
 });
 
 import fc from "fast-check";
