@@ -19,7 +19,7 @@
               "name": "AnyTable",
               "kind": "type",
               "declarations": [
-                "export interface AnyTable {\n    readonly kind: \"table\";\n    readonly name: string;\n    readonly columns: Record<string, AnyColumn>;\n    readonly primaryKey: readonly string[];\n    readonly foreignKeys: readonly TableForeignKey[];\n    readonly checks: readonly TableCheck[];\n    readonly \"~standard\": {\n        readonly version: 1;\n        readonly vendor: \"minnow\";\n        validate(value: unknown): {\n            value: Record<string, unknown>;\n        } | {\n            issues: Array<{\n                message: string;\n                path: Array<string | number>;\n            }>;\n        };\n    };\n}"
+                "export interface AnyTable {\n    readonly kind: \"table\";\n    readonly name: string;\n    readonly columns: Record<string, AnyColumn>;\n    readonly primaryKey: readonly string[];\n    readonly foreignKeys: readonly TableForeignKey[];\n    readonly checks: readonly TableCheck[];\n    readonly indexes?: readonly TableIndex[];\n    readonly \"~standard\": {\n        readonly version: 1;\n        readonly vendor: \"minnow\";\n        validate(value: unknown): {\n            value: Record<string, unknown>;\n        } | {\n            issues: Array<{\n                message: string;\n                path: Array<string | number>;\n            }>;\n        };\n    };\n}"
               ]
             },
             {
@@ -68,7 +68,7 @@
               "name": "BatchConflictWhere",
               "kind": "type",
               "declarations": [
-                "export type BatchConflictWhere<TTable extends AnyTable> = {\n    [K in keyof TTable[\"columns\"] & string]: {\n        readonly column: K;\n        readonly operator: ComparisonOperator;\n        readonly value: ColumnInputValue<TTable[\"columns\"][K]>;\n    };\n}[keyof TTable[\"columns\"] & string];"
+                "export type BatchConflictWhere<TTable extends AnyTable> = {\n    [K in keyof TTable[\"columns\"] & string]: {\n        readonly column: K;\n        readonly operator: ComparisonOperator;\n        readonly value: BatchColumnInputValue<TTable[\"columns\"][K]>;\n    };\n}[keyof TTable[\"columns\"] & string];"
               ]
             },
             {
@@ -82,14 +82,14 @@
               "name": "BatchInsertInput",
               "kind": "type",
               "declarations": [
-                "export type BatchInsertInput<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? InsertBatchInput : ReadonlyArray<InferInsertRow<TableOf<TSchema, TName>>> | ColumnarInsertBatch<TableOf<TSchema, TName>>;"
+                "export type BatchInsertInput<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? InsertBatchInput : ReadonlyArray<LegacyBatchInsertRow<TableOf<TSchema, TName>>> | ColumnarInsertBatch<TableOf<TSchema, TName>>;"
               ]
             },
             {
               "name": "BatchInsertRow",
               "kind": "type",
               "declarations": [
-                "export type BatchInsertRow<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? BatchRow : InferInsertRow<TableOf<TSchema, TName>>;"
+                "export type BatchInsertRow<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? BatchRow : LegacyBatchInsertRow<TableOf<TSchema, TName>>;"
               ]
             },
             {
@@ -110,7 +110,7 @@
               "name": "BatchReadRow",
               "kind": "type",
               "declarations": [
-                "export type BatchReadRow<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? DatabaseRow : InferRow<TableOf<TSchema, TName>>;"
+                "export type BatchReadRow<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? DatabaseRow : LegacyBatchReadRow<TableOf<TSchema, TName>>;"
               ]
             },
             {
@@ -124,14 +124,14 @@
               "name": "BatchUpdateChanges",
               "kind": "type",
               "declarations": [
-                "export type BatchUpdateChanges<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? Readonly<Record<string, BatchValue>> : InferUpdateChanges<TableOf<TSchema, TName>>;"
+                "export type BatchUpdateChanges<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? Readonly<Record<string, BatchValue>> : LegacyBatchUpdateChanges<TableOf<TSchema, TName>>;"
               ]
             },
             {
               "name": "BatchUpdateInput",
               "kind": "type",
               "declarations": [
-                "export type BatchUpdateInput<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? UpdateBatchInput : {\n    readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>>;\n    readonly changes: {\n        readonly [K in keyof InferUpdateChanges<TableOf<TSchema, TName>>]?: ReadonlyArray<Exclude<InferUpdateChanges<TableOf<TSchema, TName>>[K], undefined>>;\n    };\n};"
+                "export type BatchUpdateInput<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? UpdateBatchInput : {\n    readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>>;\n    readonly changes: {\n        readonly [K in keyof LegacyBatchUpdateChanges<TableOf<TSchema, TName>>]?: ReadonlyArray<Exclude<LegacyBatchUpdateChanges<TableOf<TSchema, TName>>[K], undefined>>;\n    };\n};"
               ]
             },
             {
@@ -271,7 +271,7 @@
               "name": "column",
               "kind": "type-and-value",
               "declarations": [
-                "column: {\n    boolean: () => ColumnBuilder<boolean, false, false, false, boolean, undefined, false>;\n    number: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    integer: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    string: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    datetime: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamp: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    numeric: (options?: {\n        precision?: number;\n        scale?: number;\n    }) => ColumnBuilder<string, false, false, false, string | number, \"numeric\", false>;\n    json: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"json\", false>;\n    jsonb: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"jsonb\", false>;\n    uuid: () => ColumnBuilder<string, false, false, false, string, \"uuid\", false>;\n    date: () => ColumnBuilder<string, false, false, false, string, \"date\", false>;\n    time: () => ColumnBuilder<string, false, false, false, string, \"time\", false>;\n    interval: () => ColumnBuilder<string, false, false, false, string, \"interval\", false>;\n    array: (element: string) => ColumnBuilder<string, false, false, false, string, \"array\", false>;\n    sqlEnum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(name: string, values: TValues) => ColumnBuilder<TValues[number], false, false, false, TValues[number], \"enum\">;\n    enum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(values: TValues) => ColumnBuilder<TValues[number], false>;\n}"
+                "column: {\n    boolean: () => ColumnBuilder<boolean, false, false, false, boolean, undefined, false>;\n    number: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    double: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    real: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    smallint: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    integer: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    bigint: () => ColumnBuilder<bigint, false, false, false, number | bigint, undefined, false>;\n    string: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    text: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    bytea: () => ColumnBuilder<Uint8Array<ArrayBufferLike>, false, false, false, Uint8Array<ArrayBufferLike>, undefined, false>;\n    datetime: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamptz: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamp: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    numeric: (options?: {\n        precision?: number;\n        scale?: number;\n    }) => ColumnBuilder<string, false, false, false, string | number, \"numeric\", false>;\n    json: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"json\", false>;\n    jsonb: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"jsonb\", false>;\n    uuid: () => ColumnBuilder<string, false, false, false, string, \"uuid\", false>;\n    date: () => ColumnBuilder<string, false, false, false, string, \"date\", false>;\n    time: () => ColumnBuilder<string, false, false, false, string, \"time\", false>;\n    interval: () => ColumnBuilder<string, false, false, false, string, \"interval\", false>;\n    array: (element: string) => ColumnBuilder<string, false, false, false, string, \"array\", false>;\n    sqlEnum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(name: string, values: TValues) => ColumnBuilder<TValues[number], false, false, false, TValues[number], \"enum\">;\n    enum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(values: TValues) => ColumnBuilder<TValues[number], false>;\n}"
               ]
             },
             {
@@ -285,14 +285,14 @@
               "name": "ColumnarInsertBatch",
               "kind": "type",
               "declarations": [
-                "export interface ColumnarInsertBatch<TTable extends AnyTable> {\n    readonly columns: {\n        readonly [K in RequiredInsertKeys<TTable>]: ReadonlyArray<ColumnInputValue<TTable[\"columns\"][K]>>;\n    } & {\n        readonly [K in OptionalInsertKeys<TTable>]?: ReadonlyArray<ColumnInputValue<TTable[\"columns\"][K]>>;\n    };\n    readonly omitted?: Partial<Readonly<Record<OptionalInsertKeys<TTable>, readonly boolean[]>>>;\n    readonly rowCount?: number;\n}"
+                "export interface ColumnarInsertBatch<TTable extends AnyTable> {\n    readonly columns: {\n        readonly [K in RequiredInsertKeys<TTable>]: ReadonlyArray<BatchColumnInputValue<TTable[\"columns\"][K]>>;\n    } & {\n        readonly [K in OptionalInsertKeys<TTable>]?: ReadonlyArray<BatchColumnInputValue<TTable[\"columns\"][K]>>;\n    };\n    readonly omitted?: Partial<Readonly<Record<OptionalInsertKeys<TTable>, readonly boolean[]>>>;\n    readonly rowCount?: number;\n}"
               ]
             },
             {
               "name": "ColumnBuilder",
               "kind": "type",
               "declarations": [
-                "export interface ColumnBuilder<TValue extends SchemaValue, TNullable extends boolean, TUnique extends boolean = false, THasDefault extends boolean = false, TInput extends SchemaValue = TValue, TDomain extends SqlDomain[\"kind\"] | undefined = undefined, TGenerated extends boolean = false> {\n    readonly kind: \"column\";\n    readonly type: SchemaColumnType;\n    readonly isNullable: TNullable;\n    readonly isUnique: TUnique;\n    readonly hasDefault: THasDefault;\n    readonly isGenerated: TGenerated;\n    readonly \"~types\"?: {\n        readonly select: TValue;\n        readonly input: TInput;\n        readonly domain: TDomain;\n        readonly generated: TGenerated;\n    };\n    readonly integer: boolean;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly generatedSpec?: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: TInput | (() => TInput);\n    readonly renamedFromName?: string;\n    readonly reference?: ColumnReferenceSpec;\n    nullable(): ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    unique(this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>): ColumnBuilder<TValue, TNullable, true, THasDefault, TInput, TDomain, TGenerated>;\n    renamedFrom(name: string): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    backfill(this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>, value: TInput | (() => TInput)): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    references(this: ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>, table: string, column: string, options?: {\n        onDelete?: Exclude<ReferentialAction, \"set null\">;\n        enforced?: true;\n    } | {\n        enforced: false;\n        onDelete?: never;\n    }): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    references(this: ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>, table: string, column: string, options: {\n        onDelete: \"set null\";\n        enforced?: true;\n    }): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    default(value: TInput): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;\n    defaultSql(sql: string): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;\n    generatedSql(sql: string): ColumnBuilder<TValue, TNullable, TUnique, false, TInput, TDomain, true>;\n    autoIncrement: TValue extends number ? (this: ColumnBuilder<TValue, false, true, THasDefault, TInput, TDomain, TGenerated>) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated> : never;\n}"
+                "export interface ColumnBuilder<TValue extends SchemaValue, TNullable extends boolean, TUnique extends boolean = false, THasDefault extends boolean = false, TInput extends SchemaValue = TValue, TDomain extends SqlDomain[\"kind\"] | undefined = undefined, TGenerated extends boolean = false> {\n    readonly kind: \"column\";\n    readonly type: SchemaColumnType;\n    readonly isNullable: TNullable;\n    readonly isUnique: TUnique;\n    readonly hasDefault: THasDefault;\n    readonly isGenerated: TGenerated;\n    readonly \"~types\"?: {\n        readonly select: TValue;\n        readonly input: TInput;\n        readonly domain: TDomain;\n        readonly generated: TGenerated;\n    };\n    readonly integer: boolean;\n    readonly declaredTypeName?: SchemaDeclaredType;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly nativeDefaultValue?: bigint | Uint8Array;\n    readonly generatedSpec?: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: Extract<TInput, LegacySchemaValue> | (() => Extract<TInput, LegacySchemaValue>);\n    readonly nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);\n    readonly renamedFromName?: string;\n    readonly reference?: ColumnReferenceSpec;\n    nullable(): ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    unique(this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>): ColumnBuilder<TValue, TNullable, true, THasDefault, TInput, TDomain, TGenerated>;\n    renamedFrom(name: string): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    backfill(this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>, value: TInput | (() => TInput)): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    references(this: ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>, table: string, column: string, options?: {\n        onDelete?: Exclude<ReferentialAction, \"set null\">;\n        enforced?: true;\n    } | {\n        enforced: false;\n        onDelete?: never;\n    }): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    references(this: ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>, table: string, column: string, options: {\n        onDelete: \"set null\";\n        enforced?: true;\n    }): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    default(value: TInput): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;\n    defaultSql(sql: string): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;\n    generatedSql(sql: string): ColumnBuilder<TValue, TNullable, TUnique, false, TInput, TDomain, true>;\n    autoIncrement: TValue extends number | bigint ? (this: ColumnBuilder<TValue, false, true, THasDefault, TInput, TDomain, TGenerated>) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated> : never;\n}"
               ]
             },
             {
@@ -306,7 +306,7 @@
               "name": "columnFromState",
               "kind": "type",
               "declarations": [
-                "export declare function columnFromState(state: Pick<AnyColumn, \"type\" | \"isNullable\" | \"isUnique\"> & Partial<Pick<AnyColumn, \"integer\" | \"sqlDomain\" | \"withoutTimeZone\" | \"renamedFromName\" | \"reference\" | \"defaultSpec\" | \"generatedSpec\" | \"enumValues\" | \"backfillValue\">>): AnyColumn;"
+                "export declare function columnFromState(state: Pick<AnyColumn, \"type\" | \"isNullable\" | \"isUnique\"> & Partial<Pick<AnyColumn, \"integer\" | \"declaredTypeName\" | \"sqlDomain\" | \"withoutTimeZone\" | \"renamedFromName\" | \"reference\" | \"defaultSpec\" | \"nativeDefaultValue\" | \"generatedSpec\" | \"enumValues\" | \"backfillValue\" | \"nativeBackfillValue\">>): AnyColumn;"
               ]
             },
             {
@@ -775,7 +775,7 @@
               "name": "MigrationStep",
               "kind": "type",
               "declarations": [
-                "export type MigrationStep = {\n    kind: \"create-table\";\n    table: AnyTable;\n} | {\n    kind: \"add-column\";\n    tableName: string;\n    columnName: string;\n    definition: AnyColumn;\n    backfill?: boolean | number | string | Date;\n} | {\n    kind: \"rename-column\";\n    tableName: string;\n    from: string;\n    to: string;\n} | {\n    kind: \"widen-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"tighten-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"set-auto-increment\";\n    tableName: string;\n    columnName: string;\n    enabled: boolean;\n} | {\n    kind: \"widen-enum\";\n    tableName: string;\n    columnName: string;\n    enumValues: string[] | null;\n} | {\n    kind: \"alter-default\";\n    tableName: string;\n    columnName: string;\n    defaultValue: ColumnDefault | null;\n} | {\n    kind: \"alter-generated\";\n    tableName: string;\n    columnName: string;\n    generatedValue: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    } | null;\n} | {\n    kind: \"alter-foreign-keys\";\n    tableName: string;\n    foreignKeys: ReturnType<typeof declaredForeignKeys>;\n} | {\n    kind: \"drop-column\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-table\";\n    tableName: string;\n} | {\n    kind: \"replace-view\";\n    view: AnyView;\n} | {\n    kind: \"drop-view\";\n    viewName: string;\n};"
+                "export type MigrationStep = {\n    kind: \"create-table\";\n    table: AnyTable;\n} | {\n    kind: \"add-column\";\n    tableName: string;\n    columnName: string;\n    definition: AnyColumn;\n    backfill?: boolean | number | string | Date;\n    nativeBackfill?: bigint | Uint8Array;\n} | {\n    kind: \"rename-column\";\n    tableName: string;\n    from: string;\n    to: string;\n} | {\n    kind: \"widen-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"tighten-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"set-auto-increment\";\n    tableName: string;\n    columnName: string;\n    enabled: boolean;\n} | {\n    kind: \"widen-enum\";\n    tableName: string;\n    columnName: string;\n    enumValues: string[] | null;\n} | {\n    kind: \"alter-default\";\n    tableName: string;\n    columnName: string;\n    defaultValue: ColumnDefault | null;\n    nativeDefaultValue?: bigint | Uint8Array | null;\n} | {\n    kind: \"alter-generated\";\n    tableName: string;\n    columnName: string;\n    generatedValue: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    } | null;\n} | {\n    kind: \"alter-foreign-keys\";\n    tableName: string;\n    foreignKeys: ReturnType<typeof declaredForeignKeys>;\n} | {\n    kind: \"create-index\";\n    tableName: string;\n    index: NormalizedTableIndex;\n} | {\n    kind: \"drop-index\";\n    tableName: string;\n    indexName: string;\n} | {\n    kind: \"drop-column\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-table\";\n    tableName: string;\n} | {\n    kind: \"replace-view\";\n    view: AnyView;\n} | {\n    kind: \"drop-view\";\n    viewName: string;\n};"
               ]
             },
             {
@@ -811,6 +811,20 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class MissingKeyError extends Error {\n    readonly tableName: string;\n    readonly columnName: string;\n    readonly value: ErrorValue;\n    readonly name = \"MissingKeyError\";\n    constructor(tableName: string, columnName: string, value: ErrorValue);\n}"
+              ]
+            },
+            {
+              "name": "NormalizedTableIndex",
+              "kind": "type",
+              "declarations": [
+                "export interface NormalizedTableIndex {\n    readonly name: string;\n    readonly columns: readonly NormalizedTableIndexColumn[];\n    readonly unique: boolean;\n}"
+              ]
+            },
+            {
+              "name": "NormalizedTableIndexColumn",
+              "kind": "type",
+              "declarations": [
+                "export interface NormalizedTableIndexColumn {\n    readonly name: string;\n    readonly direction: \"asc\" | \"desc\";\n    readonly nulls?: \"first\" | \"last\";\n}"
               ]
             },
             {
@@ -1003,6 +1017,13 @@
               ]
             },
             {
+              "name": "SchemaDeclaredType",
+              "kind": "type",
+              "declarations": [
+                "export type SchemaDeclaredType = \"smallint\" | \"bigint\" | \"real\" | \"bytea\";"
+              ]
+            },
+            {
               "name": "SchemaDefinition",
               "kind": "type",
               "declarations": [
@@ -1109,6 +1130,20 @@
               ]
             },
             {
+              "name": "TableIndex",
+              "kind": "type",
+              "declarations": [
+                "export interface TableIndex<TColumnName extends string = string> {\n    readonly name: string;\n    readonly columns: ReadonlyArray<TableIndexColumn<TColumnName>>;\n    readonly unique?: boolean;\n}"
+              ]
+            },
+            {
+              "name": "TableIndexColumn",
+              "kind": "type",
+              "declarations": [
+                "export type TableIndexColumn<TColumnName extends string = string> = TColumnName | {\n    readonly column: TColumnName;\n    readonly direction?: \"asc\" | \"desc\";\n    readonly nulls?: \"first\" | \"last\";\n};"
+              ]
+            },
+            {
               "name": "TableInUseError",
               "kind": "type-and-value",
               "declarations": [
@@ -1133,14 +1168,14 @@
               "name": "TableOptions",
               "kind": "type",
               "declarations": [
-                "export interface TableOptions<TColumns extends Record<string, AnyColumn> = Record<string, AnyColumn>, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> {\n    readonly primaryKey?: TPrimaryKey;\n    readonly foreignKeys?: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks?: readonly TableCheck[];\n}"
+                "export interface TableOptions<TColumns extends Record<string, AnyColumn> = Record<string, AnyColumn>, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> {\n    readonly primaryKey?: TPrimaryKey;\n    readonly foreignKeys?: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks?: readonly TableCheck[];\n    readonly indexes?: ReadonlyArray<TableIndex<keyof TColumns & string>>;\n}"
               ]
             },
             {
               "name": "TableSchema",
               "kind": "type",
               "declarations": [
-                "export interface TableSchema<TColumns extends Record<string, AnyColumn>, TName extends string = string, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> extends AnyTable {\n    readonly name: TName;\n    readonly columns: TColumns;\n    readonly primaryKey: TPrimaryKey;\n    readonly foreignKeys: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks: readonly TableCheck[];\n}"
+                "export interface TableSchema<TColumns extends Record<string, AnyColumn>, TName extends string = string, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> extends AnyTable {\n    readonly name: TName;\n    readonly columns: TColumns;\n    readonly primaryKey: TPrimaryKey;\n    readonly foreignKeys: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks: readonly TableCheck[];\n    readonly indexes: ReadonlyArray<TableIndex<keyof TColumns & string>>;\n}"
               ]
             },
             {
@@ -2568,7 +2603,7 @@
               "name": "AnyTable",
               "kind": "type",
               "declarations": [
-                "export interface AnyTable {\n    readonly kind: \"table\";\n    readonly name: string;\n    readonly columns: Record<string, AnyColumn>;\n    readonly primaryKey: readonly string[];\n    readonly foreignKeys: readonly TableForeignKey[];\n    readonly checks: readonly TableCheck[];\n    readonly \"~standard\": {\n        readonly version: 1;\n        readonly vendor: \"minnow\";\n        validate(value: unknown): {\n            value: Record<string, unknown>;\n        } | {\n            issues: Array<{\n                message: string;\n                path: Array<string | number>;\n            }>;\n        };\n    };\n}"
+                "export interface AnyTable {\n    readonly kind: \"table\";\n    readonly name: string;\n    readonly columns: Record<string, AnyColumn>;\n    readonly primaryKey: readonly string[];\n    readonly foreignKeys: readonly TableForeignKey[];\n    readonly checks: readonly TableCheck[];\n    readonly indexes?: readonly TableIndex[];\n    readonly \"~standard\": {\n        readonly version: 1;\n        readonly vendor: \"minnow\";\n        validate(value: unknown): {\n            value: Record<string, unknown>;\n        } | {\n            issues: Array<{\n                message: string;\n                path: Array<string | number>;\n            }>;\n        };\n    };\n}"
               ]
             },
             {
@@ -2603,7 +2638,7 @@
               "name": "BatchConflictWhere",
               "kind": "type",
               "declarations": [
-                "export type BatchConflictWhere<TTable extends AnyTable> = {\n    [K in keyof TTable[\"columns\"] & string]: {\n        readonly column: K;\n        readonly operator: ComparisonOperator;\n        readonly value: ColumnInputValue<TTable[\"columns\"][K]>;\n    };\n}[keyof TTable[\"columns\"] & string];"
+                "export type BatchConflictWhere<TTable extends AnyTable> = {\n    [K in keyof TTable[\"columns\"] & string]: {\n        readonly column: K;\n        readonly operator: ComparisonOperator;\n        readonly value: BatchColumnInputValue<TTable[\"columns\"][K]>;\n    };\n}[keyof TTable[\"columns\"] & string];"
               ]
             },
             {
@@ -2617,14 +2652,14 @@
               "name": "BatchInsertInput",
               "kind": "type",
               "declarations": [
-                "export type BatchInsertInput<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? InsertBatchInput : ReadonlyArray<InferInsertRow<TableOf<TSchema, TName>>> | ColumnarInsertBatch<TableOf<TSchema, TName>>;"
+                "export type BatchInsertInput<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? InsertBatchInput : ReadonlyArray<LegacyBatchInsertRow<TableOf<TSchema, TName>>> | ColumnarInsertBatch<TableOf<TSchema, TName>>;"
               ]
             },
             {
               "name": "BatchInsertRow",
               "kind": "type",
               "declarations": [
-                "export type BatchInsertRow<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? BatchRow : InferInsertRow<TableOf<TSchema, TName>>;"
+                "export type BatchInsertRow<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? BatchRow : LegacyBatchInsertRow<TableOf<TSchema, TName>>;"
               ]
             },
             {
@@ -2645,21 +2680,21 @@
               "name": "BatchReadRow",
               "kind": "type",
               "declarations": [
-                "export type BatchReadRow<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? DatabaseRow : InferRow<TableOf<TSchema, TName>>;"
+                "export type BatchReadRow<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? DatabaseRow : LegacyBatchReadRow<TableOf<TSchema, TName>>;"
               ]
             },
             {
               "name": "BatchUpdateChanges",
               "kind": "type",
               "declarations": [
-                "export type BatchUpdateChanges<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? Readonly<Record<string, BatchValue>> : InferUpdateChanges<TableOf<TSchema, TName>>;"
+                "export type BatchUpdateChanges<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? Readonly<Record<string, BatchValue>> : LegacyBatchUpdateChanges<TableOf<TSchema, TName>>;"
               ]
             },
             {
               "name": "BatchUpdateInput",
               "kind": "type",
               "declarations": [
-                "export type BatchUpdateInput<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? UpdateBatchInput : {\n    readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>>;\n    readonly changes: {\n        readonly [K in keyof InferUpdateChanges<TableOf<TSchema, TName>>]?: ReadonlyArray<Exclude<InferUpdateChanges<TableOf<TSchema, TName>>[K], undefined>>;\n    };\n};"
+                "export type BatchUpdateInput<TSchema extends AnySchema, TName extends TableName<TSchema>> = ErasedSchema<TSchema> extends true ? UpdateBatchInput : {\n    readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>>;\n    readonly changes: {\n        readonly [K in keyof LegacyBatchUpdateChanges<TableOf<TSchema, TName>>]?: ReadonlyArray<Exclude<LegacyBatchUpdateChanges<TableOf<TSchema, TName>>[K], undefined>>;\n    };\n};"
               ]
             },
             {
@@ -2673,28 +2708,28 @@
               "name": "column",
               "kind": "value",
               "declarations": [
-                "column: {\n    boolean: () => ColumnBuilder<boolean, false, false, false, boolean, undefined, false>;\n    number: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    integer: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    string: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    datetime: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamp: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    numeric: (options?: {\n        precision?: number;\n        scale?: number;\n    }) => ColumnBuilder<string, false, false, false, string | number, \"numeric\", false>;\n    json: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"json\", false>;\n    jsonb: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"jsonb\", false>;\n    uuid: () => ColumnBuilder<string, false, false, false, string, \"uuid\", false>;\n    date: () => ColumnBuilder<string, false, false, false, string, \"date\", false>;\n    time: () => ColumnBuilder<string, false, false, false, string, \"time\", false>;\n    interval: () => ColumnBuilder<string, false, false, false, string, \"interval\", false>;\n    array: (element: string) => ColumnBuilder<string, false, false, false, string, \"array\", false>;\n    sqlEnum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(name: string, values: TValues) => ColumnBuilder<TValues[number], false, false, false, TValues[number], \"enum\">;\n    enum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(values: TValues) => ColumnBuilder<TValues[number], false>;\n}"
+                "column: {\n    boolean: () => ColumnBuilder<boolean, false, false, false, boolean, undefined, false>;\n    number: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    double: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    real: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    smallint: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    integer: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    bigint: () => ColumnBuilder<bigint, false, false, false, number | bigint, undefined, false>;\n    string: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    text: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    bytea: () => ColumnBuilder<Uint8Array<ArrayBufferLike>, false, false, false, Uint8Array<ArrayBufferLike>, undefined, false>;\n    datetime: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamptz: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamp: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    numeric: (options?: {\n        precision?: number;\n        scale?: number;\n    }) => ColumnBuilder<string, false, false, false, string | number, \"numeric\", false>;\n    json: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"json\", false>;\n    jsonb: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"jsonb\", false>;\n    uuid: () => ColumnBuilder<string, false, false, false, string, \"uuid\", false>;\n    date: () => ColumnBuilder<string, false, false, false, string, \"date\", false>;\n    time: () => ColumnBuilder<string, false, false, false, string, \"time\", false>;\n    interval: () => ColumnBuilder<string, false, false, false, string, \"interval\", false>;\n    array: (element: string) => ColumnBuilder<string, false, false, false, string, \"array\", false>;\n    sqlEnum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(name: string, values: TValues) => ColumnBuilder<TValues[number], false, false, false, TValues[number], \"enum\">;\n    enum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(values: TValues) => ColumnBuilder<TValues[number], false>;\n}"
               ]
             },
             {
               "name": "ColumnarInsertBatch",
               "kind": "type",
               "declarations": [
-                "export interface ColumnarInsertBatch<TTable extends AnyTable> {\n    readonly columns: {\n        readonly [K in RequiredInsertKeys<TTable>]: ReadonlyArray<ColumnInputValue<TTable[\"columns\"][K]>>;\n    } & {\n        readonly [K in OptionalInsertKeys<TTable>]?: ReadonlyArray<ColumnInputValue<TTable[\"columns\"][K]>>;\n    };\n    readonly omitted?: Partial<Readonly<Record<OptionalInsertKeys<TTable>, readonly boolean[]>>>;\n    readonly rowCount?: number;\n}"
+                "export interface ColumnarInsertBatch<TTable extends AnyTable> {\n    readonly columns: {\n        readonly [K in RequiredInsertKeys<TTable>]: ReadonlyArray<BatchColumnInputValue<TTable[\"columns\"][K]>>;\n    } & {\n        readonly [K in OptionalInsertKeys<TTable>]?: ReadonlyArray<BatchColumnInputValue<TTable[\"columns\"][K]>>;\n    };\n    readonly omitted?: Partial<Readonly<Record<OptionalInsertKeys<TTable>, readonly boolean[]>>>;\n    readonly rowCount?: number;\n}"
               ]
             },
             {
               "name": "ColumnBuilder",
               "kind": "type",
               "declarations": [
-                "export interface ColumnBuilder<TValue extends SchemaValue, TNullable extends boolean, TUnique extends boolean = false, THasDefault extends boolean = false, TInput extends SchemaValue = TValue, TDomain extends SqlDomain[\"kind\"] | undefined = undefined, TGenerated extends boolean = false> {\n    readonly kind: \"column\";\n    readonly type: SchemaColumnType;\n    readonly isNullable: TNullable;\n    readonly isUnique: TUnique;\n    readonly hasDefault: THasDefault;\n    readonly isGenerated: TGenerated;\n    readonly \"~types\"?: {\n        readonly select: TValue;\n        readonly input: TInput;\n        readonly domain: TDomain;\n        readonly generated: TGenerated;\n    };\n    readonly integer: boolean;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly generatedSpec?: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: TInput | (() => TInput);\n    readonly renamedFromName?: string;\n    readonly reference?: ColumnReferenceSpec;\n    nullable(): ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    unique(this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>): ColumnBuilder<TValue, TNullable, true, THasDefault, TInput, TDomain, TGenerated>;\n    renamedFrom(name: string): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    backfill(this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>, value: TInput | (() => TInput)): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    references(this: ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>, table: string, column: string, options?: {\n        onDelete?: Exclude<ReferentialAction, \"set null\">;\n        enforced?: true;\n    } | {\n        enforced: false;\n        onDelete?: never;\n    }): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    references(this: ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>, table: string, column: string, options: {\n        onDelete: \"set null\";\n        enforced?: true;\n    }): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    default(value: TInput): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;\n    defaultSql(sql: string): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;\n    generatedSql(sql: string): ColumnBuilder<TValue, TNullable, TUnique, false, TInput, TDomain, true>;\n    autoIncrement: TValue extends number ? (this: ColumnBuilder<TValue, false, true, THasDefault, TInput, TDomain, TGenerated>) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated> : never;\n}"
+                "export interface ColumnBuilder<TValue extends SchemaValue, TNullable extends boolean, TUnique extends boolean = false, THasDefault extends boolean = false, TInput extends SchemaValue = TValue, TDomain extends SqlDomain[\"kind\"] | undefined = undefined, TGenerated extends boolean = false> {\n    readonly kind: \"column\";\n    readonly type: SchemaColumnType;\n    readonly isNullable: TNullable;\n    readonly isUnique: TUnique;\n    readonly hasDefault: THasDefault;\n    readonly isGenerated: TGenerated;\n    readonly \"~types\"?: {\n        readonly select: TValue;\n        readonly input: TInput;\n        readonly domain: TDomain;\n        readonly generated: TGenerated;\n    };\n    readonly integer: boolean;\n    readonly declaredTypeName?: SchemaDeclaredType;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly nativeDefaultValue?: bigint | Uint8Array;\n    readonly generatedSpec?: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: Extract<TInput, LegacySchemaValue> | (() => Extract<TInput, LegacySchemaValue>);\n    readonly nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);\n    readonly renamedFromName?: string;\n    readonly reference?: ColumnReferenceSpec;\n    nullable(): ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    unique(this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>): ColumnBuilder<TValue, TNullable, true, THasDefault, TInput, TDomain, TGenerated>;\n    renamedFrom(name: string): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    backfill(this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>, value: TInput | (() => TInput)): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    references(this: ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>, table: string, column: string, options?: {\n        onDelete?: Exclude<ReferentialAction, \"set null\">;\n        enforced?: true;\n    } | {\n        enforced: false;\n        onDelete?: never;\n    }): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    references(this: ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>, table: string, column: string, options: {\n        onDelete: \"set null\";\n        enforced?: true;\n    }): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;\n    default(value: TInput): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;\n    defaultSql(sql: string): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;\n    generatedSql(sql: string): ColumnBuilder<TValue, TNullable, TUnique, false, TInput, TDomain, true>;\n    autoIncrement: TValue extends number | bigint ? (this: ColumnBuilder<TValue, false, true, THasDefault, TInput, TDomain, TGenerated>) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated> : never;\n}"
               ]
             },
             {
               "name": "columnFromState",
               "kind": "value",
               "declarations": [
-                "export declare function columnFromState(state: Pick<AnyColumn, \"type\" | \"isNullable\" | \"isUnique\"> & Partial<Pick<AnyColumn, \"integer\" | \"sqlDomain\" | \"withoutTimeZone\" | \"renamedFromName\" | \"reference\" | \"defaultSpec\" | \"generatedSpec\" | \"enumValues\" | \"backfillValue\">>): AnyColumn;"
+                "export declare function columnFromState(state: Pick<AnyColumn, \"type\" | \"isNullable\" | \"isUnique\"> & Partial<Pick<AnyColumn, \"integer\" | \"declaredTypeName\" | \"sqlDomain\" | \"withoutTimeZone\" | \"renamedFromName\" | \"reference\" | \"defaultSpec\" | \"nativeDefaultValue\" | \"generatedSpec\" | \"enumValues\" | \"backfillValue\" | \"nativeBackfillValue\">>): AnyColumn;"
               ]
             },
             {
@@ -2771,7 +2806,21 @@
               "name": "MigrationStep",
               "kind": "type",
               "declarations": [
-                "export type MigrationStep = {\n    kind: \"create-table\";\n    table: AnyTable;\n} | {\n    kind: \"add-column\";\n    tableName: string;\n    columnName: string;\n    definition: AnyColumn;\n    backfill?: boolean | number | string | Date;\n} | {\n    kind: \"rename-column\";\n    tableName: string;\n    from: string;\n    to: string;\n} | {\n    kind: \"widen-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"tighten-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"set-auto-increment\";\n    tableName: string;\n    columnName: string;\n    enabled: boolean;\n} | {\n    kind: \"widen-enum\";\n    tableName: string;\n    columnName: string;\n    enumValues: string[] | null;\n} | {\n    kind: \"alter-default\";\n    tableName: string;\n    columnName: string;\n    defaultValue: ColumnDefault | null;\n} | {\n    kind: \"alter-generated\";\n    tableName: string;\n    columnName: string;\n    generatedValue: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    } | null;\n} | {\n    kind: \"alter-foreign-keys\";\n    tableName: string;\n    foreignKeys: ReturnType<typeof declaredForeignKeys>;\n} | {\n    kind: \"drop-column\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-table\";\n    tableName: string;\n} | {\n    kind: \"replace-view\";\n    view: AnyView;\n} | {\n    kind: \"drop-view\";\n    viewName: string;\n};"
+                "export type MigrationStep = {\n    kind: \"create-table\";\n    table: AnyTable;\n} | {\n    kind: \"add-column\";\n    tableName: string;\n    columnName: string;\n    definition: AnyColumn;\n    backfill?: boolean | number | string | Date;\n    nativeBackfill?: bigint | Uint8Array;\n} | {\n    kind: \"rename-column\";\n    tableName: string;\n    from: string;\n    to: string;\n} | {\n    kind: \"widen-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"tighten-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"set-auto-increment\";\n    tableName: string;\n    columnName: string;\n    enabled: boolean;\n} | {\n    kind: \"widen-enum\";\n    tableName: string;\n    columnName: string;\n    enumValues: string[] | null;\n} | {\n    kind: \"alter-default\";\n    tableName: string;\n    columnName: string;\n    defaultValue: ColumnDefault | null;\n    nativeDefaultValue?: bigint | Uint8Array | null;\n} | {\n    kind: \"alter-generated\";\n    tableName: string;\n    columnName: string;\n    generatedValue: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    } | null;\n} | {\n    kind: \"alter-foreign-keys\";\n    tableName: string;\n    foreignKeys: ReturnType<typeof declaredForeignKeys>;\n} | {\n    kind: \"create-index\";\n    tableName: string;\n    index: NormalizedTableIndex;\n} | {\n    kind: \"drop-index\";\n    tableName: string;\n    indexName: string;\n} | {\n    kind: \"drop-column\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-table\";\n    tableName: string;\n} | {\n    kind: \"replace-view\";\n    view: AnyView;\n} | {\n    kind: \"drop-view\";\n    viewName: string;\n};"
+              ]
+            },
+            {
+              "name": "NormalizedTableIndex",
+              "kind": "type",
+              "declarations": [
+                "export interface NormalizedTableIndex {\n    readonly name: string;\n    readonly columns: readonly NormalizedTableIndexColumn[];\n    readonly unique: boolean;\n}"
+              ]
+            },
+            {
+              "name": "NormalizedTableIndexColumn",
+              "kind": "type",
+              "declarations": [
+                "export interface NormalizedTableIndexColumn {\n    readonly name: string;\n    readonly direction: \"asc\" | \"desc\";\n    readonly nulls?: \"first\" | \"last\";\n}"
               ]
             },
             {
@@ -2824,6 +2873,13 @@
               ]
             },
             {
+              "name": "SchemaDeclaredType",
+              "kind": "type",
+              "declarations": [
+                "export type SchemaDeclaredType = \"smallint\" | \"bigint\" | \"real\" | \"bytea\";"
+              ]
+            },
+            {
               "name": "SchemaDefinition",
               "kind": "type",
               "declarations": [
@@ -2853,6 +2909,20 @@
               ]
             },
             {
+              "name": "TableIndex",
+              "kind": "type",
+              "declarations": [
+                "export interface TableIndex<TColumnName extends string = string> {\n    readonly name: string;\n    readonly columns: ReadonlyArray<TableIndexColumn<TColumnName>>;\n    readonly unique?: boolean;\n}"
+              ]
+            },
+            {
+              "name": "TableIndexColumn",
+              "kind": "type",
+              "declarations": [
+                "export type TableIndexColumn<TColumnName extends string = string> = TColumnName | {\n    readonly column: TColumnName;\n    readonly direction?: \"asc\" | \"desc\";\n    readonly nulls?: \"first\" | \"last\";\n};"
+              ]
+            },
+            {
               "name": "TableName",
               "kind": "type",
               "declarations": [
@@ -2870,14 +2940,14 @@
               "name": "TableOptions",
               "kind": "type",
               "declarations": [
-                "export interface TableOptions<TColumns extends Record<string, AnyColumn> = Record<string, AnyColumn>, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> {\n    readonly primaryKey?: TPrimaryKey;\n    readonly foreignKeys?: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks?: readonly TableCheck[];\n}"
+                "export interface TableOptions<TColumns extends Record<string, AnyColumn> = Record<string, AnyColumn>, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> {\n    readonly primaryKey?: TPrimaryKey;\n    readonly foreignKeys?: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks?: readonly TableCheck[];\n    readonly indexes?: ReadonlyArray<TableIndex<keyof TColumns & string>>;\n}"
               ]
             },
             {
               "name": "TableSchema",
               "kind": "type",
               "declarations": [
-                "export interface TableSchema<TColumns extends Record<string, AnyColumn>, TName extends string = string, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> extends AnyTable {\n    readonly name: TName;\n    readonly columns: TColumns;\n    readonly primaryKey: TPrimaryKey;\n    readonly foreignKeys: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks: readonly TableCheck[];\n}"
+                "export interface TableSchema<TColumns extends Record<string, AnyColumn>, TName extends string = string, TPrimaryKey extends ReadonlyArray<keyof TColumns & string> = readonly [\n]> extends AnyTable {\n    readonly name: TName;\n    readonly columns: TColumns;\n    readonly primaryKey: TPrimaryKey;\n    readonly foreignKeys: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;\n    readonly checks: readonly TableCheck[];\n    readonly indexes: ReadonlyArray<TableIndex<keyof TColumns & string>>;\n}"
               ]
             },
             {
@@ -2939,14 +3009,14 @@
               "name": "WireColumn",
               "kind": "type",
               "declarations": [
-                "export interface WireColumn {\n    readonly type: SchemaColumnType;\n    readonly isNullable: boolean;\n    readonly isUnique: boolean;\n    readonly integer?: true;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly generatedSpec?: ColumnGenerated;\n    readonly renamedFromName?: string;\n    readonly reference?: {\n        table: string;\n        column: string;\n        onDelete: ReferentialAction;\n        enforced?: boolean;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: boolean | number | string | Date;\n}"
+                "export interface WireColumn {\n    readonly type: SchemaColumnType;\n    readonly isNullable: boolean;\n    readonly isUnique: boolean;\n    readonly integer?: true;\n    readonly declaredTypeName?: SchemaDeclaredType;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly nativeDefaultValue?: bigint | Uint8Array;\n    readonly generatedSpec?: ColumnGenerated;\n    readonly renamedFromName?: string;\n    readonly reference?: {\n        table: string;\n        column: string;\n        onDelete: ReferentialAction;\n        enforced?: boolean;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: boolean | number | string | Date;\n    readonly nativeBackfillValue?: bigint | Uint8Array;\n}"
               ]
             },
             {
               "name": "WireMigrationStep",
               "kind": "type",
               "declarations": [
-                "export type WireMigrationStep = {\n    kind: \"create-table\";\n    table: WireTable;\n} | {\n    kind: \"add-column\";\n    tableName: string;\n    columnName: string;\n    definition: WireColumn;\n} | {\n    kind: \"rename-column\";\n    tableName: string;\n    from: string;\n    to: string;\n} | {\n    kind: \"widen-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"tighten-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-column\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-table\";\n    tableName: string;\n} | {\n    kind: \"set-auto-increment\";\n    tableName: string;\n    columnName: string;\n    enabled: boolean;\n} | {\n    kind: \"widen-enum\";\n    tableName: string;\n    columnName: string;\n    enumValues: string[] | null;\n} | {\n    kind: \"alter-default\";\n    tableName: string;\n    columnName: string;\n    defaultValue: ColumnDefault | null;\n} | {\n    kind: \"alter-generated\";\n    tableName: string;\n    columnName: string;\n    generatedValue: ColumnGenerated | null;\n} | {\n    kind: \"alter-foreign-keys\";\n    tableName: string;\n    foreignKeys: Extract<MigrationStep, {\n        kind: \"alter-foreign-keys\";\n    }>[\"foreignKeys\"];\n} | {\n    kind: \"replace-view\";\n    view: WireView;\n} | {\n    kind: \"drop-view\";\n    viewName: string;\n};"
+                "export type WireMigrationStep = {\n    kind: \"create-table\";\n    table: WireTable;\n} | {\n    kind: \"add-column\";\n    tableName: string;\n    columnName: string;\n    definition: WireColumn;\n} | {\n    kind: \"rename-column\";\n    tableName: string;\n    from: string;\n    to: string;\n} | {\n    kind: \"widen-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"tighten-nullable\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-column\";\n    tableName: string;\n    columnName: string;\n} | {\n    kind: \"drop-table\";\n    tableName: string;\n} | {\n    kind: \"set-auto-increment\";\n    tableName: string;\n    columnName: string;\n    enabled: boolean;\n} | {\n    kind: \"widen-enum\";\n    tableName: string;\n    columnName: string;\n    enumValues: string[] | null;\n} | {\n    kind: \"alter-default\";\n    tableName: string;\n    columnName: string;\n    defaultValue: ColumnDefault | null;\n    nativeDefaultValue?: bigint | Uint8Array | null;\n} | {\n    kind: \"alter-generated\";\n    tableName: string;\n    columnName: string;\n    generatedValue: ColumnGenerated | null;\n} | {\n    kind: \"alter-foreign-keys\";\n    tableName: string;\n    foreignKeys: Extract<MigrationStep, {\n        kind: \"alter-foreign-keys\";\n    }>[\"foreignKeys\"];\n} | {\n    kind: \"create-index\";\n    tableName: string;\n    index: NormalizedTableIndex;\n} | {\n    kind: \"drop-index\";\n    tableName: string;\n    indexName: string;\n} | {\n    kind: \"replace-view\";\n    view: WireView;\n} | {\n    kind: \"drop-view\";\n    viewName: string;\n};"
               ]
             },
             {
@@ -2960,7 +3030,7 @@
               "name": "WireTable",
               "kind": "type",
               "declarations": [
-                "export interface WireTable {\n    readonly name: string;\n    readonly columns: Record<string, WireColumn>;\n    readonly primaryKey?: readonly string[];\n    readonly foreignKeys?: readonly TableForeignKey[];\n    readonly checks?: readonly TableCheck[];\n}"
+                "export interface WireTable {\n    readonly name: string;\n    readonly columns: Record<string, WireColumn>;\n    readonly primaryKey?: readonly string[];\n    readonly foreignKeys?: readonly TableForeignKey[];\n    readonly checks?: readonly TableCheck[];\n    readonly indexes?: readonly TableIndex[];\n}"
               ]
             },
             {
@@ -5487,7 +5557,7 @@
               "name": "validateColumnDefault",
               "kind": "value",
               "declarations": [
-                "export declare function validateColumnDefault(column: {\n    name: string;\n    type: SimpleDataType;\n    integer?: true;\n    sqlDomain?: SqlDomain;\n    nullable: boolean;\n    isUniqueKey: boolean;\n    enumValues?: readonly string[];\n}, defaultValue: ColumnDefault): void;"
+                "export declare function validateColumnDefault(column: {\n    name: string;\n    type: SimpleDataType;\n    integer?: true;\n    sqlDomain?: SqlDomain;\n    declaredTypeName?: string;\n    nullable: boolean;\n    isUniqueKey: boolean;\n    enumValues?: readonly string[];\n}, defaultValue: ColumnDefault): void;"
               ]
             },
             {
@@ -7880,7 +7950,7 @@
               "name": "validateColumnDefault",
               "kind": "value",
               "declarations": [
-                "export declare function validateColumnDefault(column: {\n    name: string;\n    type: SimpleDataType;\n    integer?: true;\n    sqlDomain?: SqlDomain;\n    nullable: boolean;\n    isUniqueKey: boolean;\n    enumValues?: readonly string[];\n}, defaultValue: ColumnDefault): void;"
+                "export declare function validateColumnDefault(column: {\n    name: string;\n    type: SimpleDataType;\n    integer?: true;\n    sqlDomain?: SqlDomain;\n    declaredTypeName?: string;\n    nullable: boolean;\n    isUniqueKey: boolean;\n    enumValues?: readonly string[];\n}, defaultValue: ColumnDefault): void;"
               ]
             },
             {

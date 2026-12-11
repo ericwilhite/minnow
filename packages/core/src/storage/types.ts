@@ -458,6 +458,7 @@ export function validateColumnDefault(
     type: SimpleDataType;
     integer?: true;
     sqlDomain?: SqlDomain;
+    declaredTypeName?: string;
     nullable: boolean;
     isUniqueKey: boolean;
     enumValues?: readonly string[];
@@ -468,6 +469,9 @@ export function validateColumnDefault(
     case "autoincrement":
       if (column.type !== "number") {
         throw new TypeError(`Auto-increment requires a number column: ${column.name}`);
+      }
+      if (column.declaredTypeName === "real") {
+        throw new TypeError(`Auto-increment cannot be used on a REAL column: ${column.name}`);
       }
       if (!column.isUniqueKey) {
         throw new TypeError(`Auto-increment requires the unique key column: ${column.name}`);
@@ -499,6 +503,20 @@ export function validateColumnDefault(
       }
       if (column.integer === true && !Number.isSafeInteger(value)) {
         throw new TypeError(`Default literal must be a safe integer: ${column.name}`);
+      }
+      if (
+        column.declaredTypeName === "smallint" &&
+        (typeof value !== "number" || value < -32_768 || value > 32_767)
+      ) {
+        throw new TypeError(
+          `Default literal is out of SMALLINT range (-32768..32767): ${column.name}`,
+        );
+      }
+      if (
+        column.declaredTypeName === "real" &&
+        (typeof value !== "number" || !Number.isFinite(Math.fround(value)))
+      ) {
+        throw new TypeError(`Default literal overflows REAL: ${column.name}`);
       }
       if (
         column.enumValues !== undefined &&

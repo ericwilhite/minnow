@@ -65,15 +65,17 @@ import { NativeLiveStore, type NativeLiveOptions } from "./live-store.js";
 const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
 
 function encodeMigrateLiteral(
-  value: boolean | number | string | Date,
+  value: boolean | number | bigint | string | Date | Uint8Array,
   literals: WireValue[],
 ): boolean | number | string | { readonly [MIGRATE_LITERAL_REF_KEY]: number } {
   if (
     value instanceof Date ||
+    typeof value === "bigint" ||
+    value instanceof Uint8Array ||
     (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0)))
   ) {
     const index = literals.length;
-    literals.push(value);
+    literals.push(value instanceof Uint8Array ? new Uint8Array(value) : value);
     return { [MIGRATE_LITERAL_REF_KEY]: index };
   }
   return value;
@@ -87,6 +89,10 @@ function encodeColumnForWire(
     typeof definition.backfillValue === "function"
       ? definition.backfillValue()
       : definition.backfillValue;
+  const rawNativeBackfill =
+    typeof definition.nativeBackfillValue === "function"
+      ? definition.nativeBackfillValue()
+      : definition.nativeBackfillValue;
   const defaultSpec =
     definition.defaultSpec === undefined
       ? undefined
@@ -101,11 +107,17 @@ function encodeColumnForWire(
     isNullable: definition.isNullable,
     isUnique: definition.isUnique,
     ...(definition.integer ? { integer: true } : {}),
+    ...(definition.declaredTypeName === undefined
+      ? {}
+      : { declaredTypeName: definition.declaredTypeName }),
     ...(definition.sqlDomain === undefined
       ? {}
       : { sqlDomain: structuredClone(definition.sqlDomain) }),
     ...(definition.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
     ...(defaultSpec === undefined ? {} : { defaultSpec }),
+    ...(definition.nativeDefaultValue === undefined
+      ? {}
+      : { nativeDefaultValue: encodeMigrateLiteral(definition.nativeDefaultValue, literals) }),
     ...(definition.generatedSpec === undefined
       ? {}
       : { generatedSpec: { ...definition.generatedSpec } }),
@@ -117,10 +129,14 @@ function encodeColumnForWire(
     ...(rawBackfill === undefined
       ? {}
       : { backfillValue: encodeMigrateLiteral(rawBackfill, literals) }),
+    ...(rawNativeBackfill === undefined
+      ? {}
+      : { nativeBackfillValue: encodeMigrateLiteral(rawNativeBackfill, literals) }),
   };
 }
 
 function encodeTableForWire(definition: AnyTable, literals: WireValue[]): Record<string, unknown> {
+  const indexes = definition.indexes ?? [];
   return {
     name: definition.name,
     columns: Object.fromEntries(
@@ -136,6 +152,17 @@ function encodeTableForWire(definition: AnyTable, literals: WireValue[]): Record
     ...(definition.checks.length === 0
       ? {}
       : { checks: definition.checks.map((check) => ({ ...check })) }),
+    ...(indexes.length === 0
+      ? {}
+      : {
+          indexes: indexes.map((index) => ({
+            name: index.name,
+            columns: index.columns.map((entry) =>
+              typeof entry === "string" ? entry : { ...entry },
+            ),
+            ...(index.unique === undefined ? {} : { unique: index.unique }),
+          })),
+        }),
   };
 }
 

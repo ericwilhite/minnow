@@ -398,8 +398,14 @@ function decodeWireColumnLiterals(columns: unknown, literals: readonly WireValue
         literals,
       );
     }
+    if (Object.hasOwn(column, "nativeDefaultValue")) {
+      column.nativeDefaultValue = decodeMigrateLiteral(column.nativeDefaultValue, literals);
+    }
     if (Object.hasOwn(column, "backfillValue")) {
       column.backfillValue = decodeMigrateLiteral(column.backfillValue, literals);
+    }
+    if (Object.hasOwn(column, "nativeBackfillValue")) {
+      column.nativeBackfillValue = decodeMigrateLiteral(column.nativeBackfillValue, literals);
     }
   }
 }
