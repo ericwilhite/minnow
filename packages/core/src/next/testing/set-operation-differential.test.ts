@@ -11,9 +11,12 @@ import { seedsFor } from "../../testing/seeds.js";
 import { createReach, SET_OPERATION_REACH } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
-import { listedGap } from "./next-parity-gaps.js";
 
-type State = (typeof SET_OPERATION_REACH)[number];
+const REACH = [
+  ...SET_OPERATION_REACH.filter((s) => s !== "phase arm refused under UNION ALL"),
+  "phase arm under UNION ALL",
+] as const;
+type State = (typeof REACH)[number];
 const normal = (value: unknown): unknown =>
   typeof value === "bigint" ? Number(value) : value instanceof Date ? value.toISOString() : value;
 const rowsOf = (rows: ReadonlyArray<Record<string, unknown>>) =>
@@ -88,7 +91,7 @@ const wrap = fc.constantFrom(
 
 for (const seed of seedsFor("next-set-operations", [0x5e71, 0x5e72]))
   it(`set operations match PostgreSQL (seed ${String(seed)})`, async () => {
-    const reach = createReach("set operations", SET_OPERATION_REACH);
+    const reach = createReach("set operations", REACH);
     const core = await new StorageCore(32).open(),
       pg = new PGlite();
     await pg.waitReady;
@@ -176,24 +179,14 @@ for (const seed of seedsFor("next-set-operations", [0x5e71, 0x5e72]))
               reach.reach("refused like PostgreSQL");
               return;
             }
-            let result: Awaited<ReturnType<typeof core.execute>>;
-            try {
-              result = await core.execute(sql);
-            } catch (error) {
-              // The one documented refusal PostgreSQL does not share: an expression evaluated in
-              // producer phases inside a UNION ALL arm (README "Set operations"). ROLLUP, CUBE and
-              // GROUPING SETS run as UNION ALL arms over the whole chain.
-              const unionAllPhase =
-                (used.includes("UNION ALL") ||
-                  how === "rollup" ||
-                  how === "cube" ||
-                  how === "grouping sets") &&
-                arms.some((a) => a.kind === "concat") &&
-                listedGap(error)?.id === "union-all-phase-arm";
-              if (!unionAllPhase) throw error;
-              reach.reach("phase arm refused under UNION ALL");
-              return;
-            }
+            const result = await core.execute(sql);
+            const unionAllPhase =
+              (used.includes("UNION ALL") ||
+                how === "rollup" ||
+                how === "cube" ||
+                how === "grouping sets") &&
+              arms.some((a) => a.kind === "concat");
+            if (unionAllPhase) reach.reach("phase arm under UNION ALL");
             if (how === "insert") {
               if ("rowCount" in result) expect(result.rowCount, sql).toBe(expected.affectedRows);
               const check = "SELECT k, v FROM dst ORDER BY k NULLS LAST, v NULLS LAST";
@@ -204,7 +197,7 @@ for (const seed of seedsFor("next-set-operations", [0x5e71, 0x5e72]))
               );
               return;
             }
-            if (arms.some((x) => x.kind === "concat"))
+            if (arms.some((x) => x.kind === "concat") && !unionAllPhase)
               reach.reach("phase arm in a hash-count set operation");
             if (!("batches" in result)) throw new Error(`no rows: ${sql}`);
             const actual = rowsOf(oracleRows(result));

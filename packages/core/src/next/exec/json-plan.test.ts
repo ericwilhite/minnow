@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import type { Rel } from "../ir/ir.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, JSONB_PARENT_REACH, RETAINING_GRAPH_REACH } from "../../testing/reach.js";
-import { phaseRetainingParents } from "./json-plan.js";
+import { jsonInputsBounded, phaseRetainingParents } from "./json-plan.js";
 it.each(seedsFor("next-jsonb-parent-path", [0xb68e, 0xb68f]))(
   "isolates retaining ancestors (seed %i)",
   (seed) => {
@@ -70,6 +70,83 @@ it.each(seedsFor("next-jsonb-parent-path", [0xb68e, 0xb68f]))(
     reach.assertReached();
   },
 );
+
+it("tracks UNION ALL ancestors in phaseRetainingParents without capturing descendants or siblings", () => {
+  let id = 0;
+  const leaf = (): Rel => ({ id: id++, op: "values", rows: [], output: [] });
+  const unionAll = (inputs: Rel[]): Rel => ({
+    id: id++,
+    op: "setOp",
+    kind: "union",
+    all: true,
+    inputs,
+    output: [],
+  });
+  const descendant = unionAll([leaf(), leaf()]);
+  const target: Rel = { id: id++, op: "project", input: descendant, exprs: [], output: [] };
+  const sibling = unionAll([leaf(), leaf()]);
+  const inner = unionAll([sibling, target]);
+  const outer = unionAll([leaf(), inner]);
+  const parents = phaseRetainingParents(outer);
+  expect(parents.supported.has(target.id)).toBe(true);
+  expect(parents.unions.get(target.id)).toEqual(new Set([inner.id, outer.id]));
+  expect(parents.excepts.get(target.id)).toEqual(new Set());
+});
+
+it("accepts bound parameter documents in jsonInputsBounded and collects only document slots", () => {
+  const textType = { kind: "text" as const };
+  const jsonType = { kind: "json" as const, binary: false };
+  const jsonbType = { kind: "json" as const, binary: true };
+  const param0 = { op: "param" as const, slot: 0, type: textType };
+  const param1 = { op: "param" as const, slot: 1, type: textType };
+  const param2 = { op: "param" as const, slot: 2, type: textType };
+  const valuesRel: Rel = {
+    id: 1,
+    op: "values",
+    rows: [[param0]],
+    output: [{ name: "v", type: textType, nullable: true }],
+  };
+  const projectRel: Rel = {
+    id: 2,
+    op: "project",
+    input: valuesRel,
+    exprs: [{ op: "cast", input: { op: "column", index: 0, type: textType }, type: jsonType }],
+    output: [{ name: "j", type: jsonType, nullable: true }],
+  };
+  // Selector key param2 must not be collected as a document parameter.
+  const slots = new Set<number>();
+  const getExpr = {
+    op: "call" as const,
+    fn: "json_get_text",
+    args: [{ op: "column" as const, index: 0, type: jsonType }, param2],
+    type: textType,
+  };
+  expect(jsonInputsBounded(getExpr, projectRel, slots)).toBe(true);
+  expect(slots).toEqual(new Set([0]));
+
+  // COALESCE / NULLIF / CASE over two parameters collects both document slots.
+  const multiSlots = new Set<number>();
+  const coalesceCast = {
+    op: "cast" as const,
+    input: {
+      op: "call" as const,
+      fn: "coalesce",
+      args: [{ op: "call" as const, fn: "nullif", args: [param0, param2], type: textType }, param1],
+      type: textType,
+    },
+    type: jsonbType,
+  };
+  expect(jsonInputsBounded(coalesceCast, valuesRel, multiSlots)).toBe(true);
+  expect(multiSlots).toEqual(new Set([0, 1]));
+
+  // Unbounded textcat remains refused.
+  const concatCast = {
+    op: "cast" as const,
+    input: { op: "call" as const, fn: "textcat", args: [param0, param1], type: textType },
+    type: jsonType,
+  };
+  expect(jsonInputsBounded(concatCast, valuesRel)).toBe(false);
+});
 
 it.each(seedsFor("next-retaining-producer-graph", [0xb6a8, 0xb6a9]))(
   "keeps native retention on each producer's ancestor path (seed %i)",
@@ -175,3 +252,80 @@ it.each(seedsFor("next-retaining-producer-graph", [0xb6a8, 0xb6a9]))(
     reach.assertReached();
   },
 );
+
+it("tracks UNION ALL ancestors in phaseRetainingParents without capturing descendants or siblings", () => {
+  let id = 0;
+  const leaf = (): Rel => ({ id: id++, op: "values", rows: [], output: [] });
+  const unionAll = (inputs: Rel[]): Rel => ({
+    id: id++,
+    op: "setOp",
+    kind: "union",
+    all: true,
+    inputs,
+    output: [],
+  });
+  const descendant = unionAll([leaf(), leaf()]);
+  const target: Rel = { id: id++, op: "project", input: descendant, exprs: [], output: [] };
+  const sibling = unionAll([leaf(), leaf()]);
+  const inner = unionAll([sibling, target]);
+  const outer = unionAll([leaf(), inner]);
+  const parents = phaseRetainingParents(outer);
+  expect(parents.supported.has(target.id)).toBe(true);
+  expect(parents.unions.get(target.id)).toEqual(new Set([inner.id, outer.id]));
+  expect(parents.excepts.get(target.id)).toEqual(new Set());
+});
+
+it("accepts bound parameter documents in jsonInputsBounded and collects only document slots", () => {
+  const textType = { kind: "text" as const };
+  const jsonType = { kind: "json" as const, binary: false };
+  const jsonbType = { kind: "json" as const, binary: true };
+  const param0 = { op: "param" as const, slot: 0, type: textType };
+  const param1 = { op: "param" as const, slot: 1, type: textType };
+  const param2 = { op: "param" as const, slot: 2, type: textType };
+  const valuesRel: Rel = {
+    id: 1,
+    op: "values",
+    rows: [[param0]],
+    output: [{ name: "v", type: textType, nullable: true }],
+  };
+  const projectRel: Rel = {
+    id: 2,
+    op: "project",
+    input: valuesRel,
+    exprs: [{ op: "cast", input: { op: "column", index: 0, type: textType }, type: jsonType }],
+    output: [{ name: "j", type: jsonType, nullable: true }],
+  };
+  // Selector key param2 must not be collected as a document parameter.
+  const slots = new Set<number>();
+  const getExpr = {
+    op: "call" as const,
+    fn: "json_get_text",
+    args: [{ op: "column" as const, index: 0, type: jsonType }, param2],
+    type: textType,
+  };
+  expect(jsonInputsBounded(getExpr, projectRel, slots)).toBe(true);
+  expect(slots).toEqual(new Set([0]));
+
+  // COALESCE / NULLIF / CASE over two parameters collects both document slots.
+  const multiSlots = new Set<number>();
+  const coalesceCast = {
+    op: "cast" as const,
+    input: {
+      op: "call" as const,
+      fn: "coalesce",
+      args: [{ op: "call" as const, fn: "nullif", args: [param0, param2], type: textType }, param1],
+      type: textType,
+    },
+    type: jsonbType,
+  };
+  expect(jsonInputsBounded(coalesceCast, valuesRel, multiSlots)).toBe(true);
+  expect(multiSlots).toEqual(new Set([0, 1]));
+
+  // Unbounded textcat remains refused.
+  const concatCast = {
+    op: "cast" as const,
+    input: { op: "call" as const, fn: "textcat", args: [param0, param1], type: textType },
+    type: jsonType,
+  };
+  expect(jsonInputsBounded(concatCast, valuesRel)).toBe(false);
+});

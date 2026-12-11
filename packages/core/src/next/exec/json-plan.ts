@@ -34,9 +34,14 @@ export function jsonLiteralBytes(value: unknown): number {
 }
 
 /** Follow documents through relational projections before promising an input-sized workspace.
- * Document parameters, init plans and foreign expanding producers remain outside the
- * accepted source forms. Selector keys are deliberately outside this provenance check. */
-export function jsonInputsBounded(expr: ScalarExpr, input: Rel): boolean {
+ * Bound parameters are accepted (their bound byte size enters the workspace envelope); init
+ * plans and foreign expanding producers remain outside the accepted source forms. Selector keys
+ * are deliberately outside this provenance check. */
+export function jsonInputsBounded(
+  expr: ScalarExpr,
+  input: Rel,
+  parameterSlots?: Set<number>,
+): boolean {
   const column = (rel: Rel, index: number): boolean => {
     switch (rel.op) {
       case "scan":
@@ -75,6 +80,10 @@ export function jsonInputsBounded(expr: ScalarExpr, input: Rel): boolean {
   };
   const origin = (source: ScalarExpr, rel: Rel): boolean => {
     if (source.op === "literal") return true;
+    if (source.op === "param") {
+      parameterSlots?.add(source.slot);
+      return true;
+    }
     if (source.op === "column") return column(rel, source.index);
     if (source.op === "cast")
       return (
@@ -103,7 +112,7 @@ export function jsonInputsBounded(expr: ScalarExpr, input: Rel): boolean {
           "to_jsonb",
         ].includes(source.fn)
       )
-        return source.args.every((arg) => jsonInputsBounded(arg, rel));
+        return source.args.every((arg) => jsonInputsBounded(arg, rel, parameterSlots));
       if (source.fn === "json_get" || source.fn === "json_get_text" || source.fn === "nullif")
         return source.args[0] !== undefined && origin(source.args[0], rel);
       if (source.fn === "coalesce") return source.args.every((arg) => origin(arg, rel));
@@ -114,7 +123,7 @@ export function jsonInputsBounded(expr: ScalarExpr, input: Rel): boolean {
     return (
       expr.args[0] !== undefined &&
       origin(expr.args[0], input) &&
-      expr.args.every((arg) => jsonInputsBounded(arg, input))
+      expr.args.every((arg) => jsonInputsBounded(arg, input, parameterSlots))
     );
   if (
     expr.op === "cast" &&
@@ -122,18 +131,19 @@ export function jsonInputsBounded(expr: ScalarExpr, input: Rel): boolean {
     expr.input.type.kind === "json" &&
     expr.input.type.binary
   )
-    return origin(expr.input, input) && jsonInputsBounded(expr.input, input);
+    return origin(expr.input, input) && jsonInputsBounded(expr.input, input, parameterSlots);
   if (expr.op === "cast" && expr.type.kind === "json" && expr.input.type.kind === "text")
-    return origin(expr.input, input) && jsonInputsBounded(expr.input, input);
+    return origin(expr.input, input) && jsonInputsBounded(expr.input, input, parameterSlots);
   for (const value of Object.values(expr)) {
     if (value === null || typeof value !== "object") continue;
     for (const item of Array.isArray(value) ? value : [value]) {
       if (item === null || typeof item !== "object") continue;
-      if ("op" in item && !jsonInputsBounded(item as ScalarExpr, input)) return false;
+      if ("op" in item && !jsonInputsBounded(item as ScalarExpr, input, parameterSlots))
+        return false;
       if (
         "then" in item &&
-        (!jsonInputsBounded((item as { then: ScalarExpr }).then, input) ||
-          !jsonInputsBounded((item as { when: ScalarExpr }).when, input))
+        (!jsonInputsBounded((item as { then: ScalarExpr }).then, input, parameterSlots) ||
+          !jsonInputsBounded((item as { when: ScalarExpr }).when, input, parameterSlots))
       )
         return false;
     }
@@ -148,23 +158,27 @@ export function phaseRetainingParents(root: Rel): {
   readonly excepts: ReadonlyMap<number, ReadonlySet<number>>;
   readonly joins: ReadonlyMap<number, ReadonlySet<number>>;
   readonly windows: ReadonlyMap<number, ReadonlySet<number>>;
+  readonly unions: ReadonlyMap<number, ReadonlySet<number>>;
 } {
   const supported = new Set<number>(),
     excepts = new Map<number, ReadonlySet<number>>(),
     joins = new Map<number, ReadonlySet<number>>(),
-    windows = new Map<number, ReadonlySet<number>>();
+    windows = new Map<number, ReadonlySet<number>>(),
+    unions = new Map<number, ReadonlySet<number>>();
   const visit = (
     rel: Rel,
     allowed: boolean,
     ancestors: readonly number[],
     joinIds: readonly number[],
     windowIds: readonly number[],
+    unionIds: readonly number[],
   ): void => {
     if (allowed) {
       supported.add(rel.id);
       excepts.set(rel.id, new Set(ancestors));
       joins.set(rel.id, new Set(joinIds));
       windows.set(rel.id, new Set(windowIds));
+      unions.set(rel.id, new Set(unionIds));
     }
     if ("input" in rel)
       visit(
@@ -173,22 +187,26 @@ export function phaseRetainingParents(root: Rel): {
         ancestors,
         joinIds,
         rel.op === "window" ? [...windowIds, rel.id] : windowIds,
+        unionIds,
       );
     if ("left" in rel && "right" in rel) {
-      visit(rel.left, allowed, ancestors, [...joinIds, rel.id], windowIds);
-      visit(rel.right, allowed, ancestors, [...joinIds, rel.id], windowIds);
+      visit(rel.left, allowed, ancestors, [...joinIds, rel.id], windowIds, unionIds);
+      visit(rel.right, allowed, ancestors, [...joinIds, rel.id], windowIds, unionIds);
     }
-    if ("inputs" in rel)
+    if ("inputs" in rel) {
+      const unionAll = rel.kind === "union" && rel.all;
       for (const input of rel.inputs)
-        // Hash-count set operations checkpoint like EXCEPT; UNION ALL arms stream through.
+        // Hash-count set operations checkpoint as EXCEPT; UNION ALL checkpoints arm progress.
         visit(
           input,
-          allowed && !(rel.kind === "union" && rel.all),
-          [...ancestors, rel.id],
+          allowed,
+          unionAll ? ancestors : [...ancestors, rel.id],
           joinIds,
           windowIds,
+          unionAll ? [...unionIds, rel.id] : unionIds,
         );
+    }
   };
-  visit(root, true, [], [], []);
-  return { supported, excepts, joins, windows };
+  visit(root, true, [], [], [], []);
+  return { supported, excepts, joins, windows, unions };
 }
