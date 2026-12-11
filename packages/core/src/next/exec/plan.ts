@@ -21,6 +21,14 @@ import {
   upsertWorkspace,
 } from "./modify-upsert.js";
 import {
+  MergeWriter,
+  MergeExpressions,
+  mergeMetadata,
+  mergeWorkspace,
+  mergeHooksFor,
+} from "./modify-merge.js";
+import { runTruncate } from "./modify-truncate.js";
+import {
   ReturningWriter,
   returningShape,
   returningMetadata,
@@ -180,7 +188,7 @@ import { nullParameter, integerParameterBytes } from "./parameters.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
-import type { QueryRuntime, Program, OperatorIdentity } from "./run.js";
+import { runInitPlan, type QueryRuntime, type Program, type OperatorIdentity } from "./run.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
@@ -425,10 +433,14 @@ function instantiate<T>(
 function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "modify" }>): void {
   const statement = runtime.request.statement;
   if (!statement) return;
+  if (rel.kind === "truncate") return;
   const rules = runtime.request.rowRules;
   const reach =
     rules === undefined ? statementRuleReach(statement.catalog, rel.tableId, rel) : null;
-  if (rules?.requiresTriggers ?? reach?.triggers ?? false)
+  if (
+    (rules?.requiresTriggers ?? reach?.triggers ?? false) &&
+    !(rel.kind === "merge" && mergeHooksFor(statement) !== undefined)
+  )
     throw new UnsupportedPlanError("trigger firing requires its admitted native runtime");
   if (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false)
     throw new UnsupportedPlanError("referential action requires its admitted native runtime");
@@ -838,8 +850,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   };
   const compilation = { parameters: plan.parameters, resolveCall };
 
-  if (plan.initPlans.length !== 0)
-    throw new UnsupportedPlanError("init plans", { construct: "initPlan" });
+  const compiledInitPlans = plan.initPlans.map((entry) => {
+    const subPlan: PhysicalPlan = {
+      root: entry.plan,
+      columns: entry.plan.output,
+      parameters: plan.parameters,
+      placeholderCount: plan.placeholderCount,
+      clockSlot: plan.clockSlot,
+      initPlans: [],
+      catalogVersion: plan.catalogVersion,
+      volatile: plan.volatile,
+    };
+    return { slot: entry.slot, plan: subPlan, program: compilePlan(subPlan, options) };
+  });
   const admissions: Array<{
     rel: OperatorIdentity;
     minimum: number | ((cap: number, runtime: QueryRuntime) => number);
@@ -1229,13 +1252,21 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     ids.add(rel.id);
     switch (rel.op) {
       case "modify": {
-        if (!["insert", "update", "delete", "upsert"].includes(rel.kind))
+        if (!["insert", "update", "delete", "upsert", "merge", "truncate"].includes(rel.kind))
           throw new UnsupportedPlanError("modify kind or RETURNING", { construct: "modify" });
+        if (rel.kind === "truncate") {
+          if (rel.returning !== null)
+            throw new UnsupportedPlanError("modify kind or RETURNING", { construct: "modify" });
+          if (inputOnly && rel === plan.root) return prepare(rel.input);
+          return (runtime, downstream) =>
+            then(runTruncate(runtime, rel), () => downstream.finish());
+        }
         const child = prepare(rel.input);
         if (inputOnly && rel === plan.root) return child;
         if (
           rel.returning !== null ||
           rel.kind === "upsert" ||
+          rel.kind === "merge" ||
           rel.usesRules ||
           (rel.onRepeat === "first" && !rel.uniqueTargets)
         ) {
@@ -1246,12 +1277,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             !rel.oldRow
           )
             throw new UnsupportedPlanError("RETURNING needs the original statement row");
-          const shape = returningShape(rel);
+          const shape =
+            rel.kind === "merge"
+              ? { start: 0, width: rel.input.output.length, types: types(rel.input) }
+              : returningShape(rel);
           const exprs = rel.returning ?? [];
           const compiler =
             (rel.kind === "upsert"
               ? upsertMetadata(rel) + upsertWorkspace(rel)
-              : returningMetadata(rel)) +
+              : rel.kind === "merge"
+                ? mergeMetadata(rel) + mergeWorkspace(rel)
+                : returningMetadata(rel)) +
             measureCompilerBuffers(
               compilation,
               shape.types,
@@ -1261,6 +1297,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 if (rel.kind === "upsert") {
                   context.arena.flat({ kind: "locator", tableId: rel.tableId });
                   new UpsertExpressions(rel, { ...context, input: upsertTypes(rel) });
+                } else if (rel.kind === "merge") {
+                  context.arena.flat({ kind: "locator", tableId: rel.tableId });
+                  new MergeExpressions(rel, context);
                 }
                 return new ProjectOperator(exprs, context, DISCARD);
               },
@@ -1347,7 +1386,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   params: { slots: [] },
                   resolveCall,
                 };
-                let writer: UpsertWriter | ReturningWriter;
+                let writer: UpsertWriter | ReturningWriter | MergeWriter;
                 try {
                   runtime.request.rowRules?.bind(
                     pool,
@@ -1372,20 +1411,34 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                           runtime.request.rowRules,
                           rowHost,
                         )
-                      : new ReturningWriter(
-                          rel,
-                          statement,
-                          table,
-                          context,
-                          rel.returning === null ? _downstream : returned,
-                          runtime.signal,
-                          runtime.counts,
-                          runtime.request.rowRules,
-                          pool,
-                          grant,
-                          rel.uniqueTargets === true,
-                          rowHost,
-                        );
+                      : rel.kind === "merge"
+                        ? new MergeWriter(
+                            rel,
+                            statement,
+                            table,
+                            context,
+                            _downstream,
+                            pool,
+                            grant,
+                            runtime.signal,
+                            runtime.counts,
+                            runtime.request.rowRules,
+                            rowHost,
+                          )
+                        : new ReturningWriter(
+                            rel,
+                            statement,
+                            table,
+                            context,
+                            rel.returning === null ? _downstream : returned,
+                            runtime.signal,
+                            runtime.counts,
+                            runtime.request.rowRules,
+                            pool,
+                            grant,
+                            rel.uniqueTargets === true,
+                            rowHost,
+                          );
                 } catch (error) {
                   return (async () => {
                     try {
@@ -5125,7 +5178,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             // the facade (a native body's prepaid shares) the source is sized whole.
             const lookup = lookupSizing.get(source.id);
             const found =
-              lookup === undefined || !holdsAcrossAdmission(runtime.governor)
+              lookup === undefined ||
+              !holdsAcrossAdmission(runtime.governor) ||
+              compiledInitPlans.length > 0
                 ? null
                 : yield* readValue(
                     lookupSegments(runtime, plan, lookup.rel, lookup.keyMinimum(runtime)),
@@ -5446,13 +5501,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     };
     return runSliced(sizeSources(), new Slice(Infinity), () => undefined);
   };
-  const program: Program = (runtime, sink) => {
+  const runOuter: Program = (runtime, sink) => {
     // Logical aliases own independent client buffers. Keep the admitted key-order
     // specialization on its existing unique-payload recipe; variable fanout uses
     // the generic compact sort plus complete result-copy sizing below.
     runtime.resultCopies(resultCopies);
     runtime.resolveCall = resolveCall;
-    if (resultCopies > 1) return genericProgram(runtime, sink);
+    if (resultCopies > 1 || compiledInitPlans.length > 0) return genericProgram(runtime, sink);
     if (ordered === null) return genericProgram(runtime, sink);
     const { rel, scan, project } = ordered;
     const table = runtime.view.catalog.table(scan.tableId);
@@ -5617,6 +5672,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       return runSliced(size(), new Slice(Infinity), () => undefined);
     });
   };
+  const program: Program =
+    compiledInitPlans.length === 0
+      ? runOuter
+      : (runtime, sink) =>
+          (async () => {
+            for (const init of compiledInitPlans)
+              await runInitPlan(runtime, init.plan, init.program, init.slot);
+            await runOuter(runtime, sink);
+          })();
   return fts.wrap(program, () => nextPhysicalId++);
 }
 

@@ -23,7 +23,7 @@ import { descriptorOf, lowerDdl, tableInput } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
-import { parseAny, parseQuery, prepareQuery } from "./frontend.js";
+import { parseAny, parseQuery, parseStatement, prepareQuery } from "./frontend.js";
 import {
   captureCatalogDeclarations,
   catalogDeclarations,
@@ -310,7 +310,9 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
   const ctasData = ctasDataClause(text);
   const source = ctasData === null ? text : text.slice(0, ctasData.index);
   const noData = ctasData?.noData ?? false;
-  const parsed = parseAny(source);
+  const parsed = /^\s*WITH\b/iu.test(source)
+    ? { statement: parseStatement(source) }
+    : parseAny(source);
   // Candidate matching deliberately preserves the legacy header grammar. Only the
   // parsed statement kind distinguishes CTAS from AS inside ordinary DDL names/defaults.
   if (ctasData !== null && ("query" in parsed || parsed.statement.kind !== "create-table-as"))

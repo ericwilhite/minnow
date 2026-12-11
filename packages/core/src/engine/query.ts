@@ -1748,7 +1748,17 @@ export type CompiledStatement =
       parameterCount?: number;
     }
   | { kind: "create-enum"; name: string; values: string[]; parameterCount?: number }
-  | { kind: "create-sequence"; name: string; parameterCount?: number }
+  | {
+      kind: "create-sequence";
+      name: string;
+      ifNotExists?: boolean;
+      start?: bigint;
+      increment?: bigint;
+      minValue?: bigint;
+      maxValue?: bigint;
+      cycle?: boolean;
+      parameterCount?: number;
+    }
   | {
       kind: "create-index";
       index: string;
@@ -1774,7 +1784,13 @@ export type CompiledStatement =
       };
       parameterCount?: number;
     }
-  | { kind: "drop-trigger"; name: string; parameterCount?: number }
+  | {
+      kind: "drop-trigger";
+      name: string;
+      ifExists?: boolean;
+      table?: string;
+      parameterCount?: number;
+    }
   | {
       kind: "create-table-as";
       table: string;
@@ -2391,6 +2407,189 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
   return { kind: "create-trigger", table, trigger: { name, event, timing, statements } };
 }
 
+/** Rebuild-only MERGE DO NOTHING marker, outside the shipped MergeBranch union. */
+const mergeNothingActions = new WeakSet();
+export function isMergeNothingAction(action: object): boolean {
+  return mergeNothingActions.has(action);
+}
+
+/** Rebuild-only IDENTITY sequence options attached to autoincrement ColumnDefault objects. */
+export interface IdentitySequenceOptions {
+  readonly start?: bigint;
+  readonly increment?: bigint;
+}
+const identityOptionsMap = new WeakMap<object, IdentitySequenceOptions>();
+export function identitySequenceOptions(
+  defaultValue: object | undefined,
+): IdentitySequenceOptions | undefined {
+  return defaultValue === undefined ? undefined : identityOptionsMap.get(defaultValue);
+}
+
+/** Rebuild-only ALTER TABLE ... ALTER COLUMN action provenance. */
+export type AlterColumnAction =
+  | { readonly kind: "set-default"; readonly defaultValue: ColumnDefault }
+  | { readonly kind: "drop-default" }
+  | { readonly kind: "set-not-null" }
+  | { readonly kind: "drop-not-null" };
+const alterColumnActions = new WeakMap<object, AlterColumnAction>();
+export function alterColumnAction(statement: object): AlterColumnAction | undefined {
+  return alterColumnActions.get(statement);
+}
+
+function parseSequenceInt64(
+  tokens: readonly Token[],
+  start: number,
+): { value: bigint; next: number } {
+  let index = start;
+  let negative = false;
+  const first = tokens[index];
+  if (first?.kind === "operator" && (first.text === "-" || first.text === "+")) {
+    negative = first.text === "-";
+    index += 1;
+  }
+  const num = tokens[index];
+  if (num?.kind !== "number" || !/^\d+$/.test(num.text)) {
+    throw new TypeError("Expected an integer value");
+  }
+  const raw = BigInt(num.text);
+  const value = negative ? -raw : raw;
+  return { value, next: index + 1 };
+}
+
+function parseCreateSequenceTyped(tokens: readonly Token[]): CompiledStatement {
+  const kw = (at: number, word: string): boolean => {
+    const t = tokens[at];
+    return t?.kind === "identifier" && t.quoted !== true && t.text.toUpperCase() === word;
+  };
+  let index = 2;
+  let ifNotExists = false;
+  if (kw(index, "IF")) {
+    if (!kw(index + 1, "NOT") || !kw(index + 2, "EXISTS")) {
+      throw new TypeError("Expected NOT EXISTS after IF");
+    }
+    ifNotExists = true;
+    index += 3;
+  }
+  const nameToken = tokens[index];
+  if (nameToken?.kind !== "identifier") throw new TypeError("CREATE SEQUENCE needs a name");
+  const name = nameToken.quoted === true ? nameToken.text : nameToken.text.toLowerCase();
+  index += 1;
+  let start: bigint | undefined;
+  let increment: bigint | undefined;
+  let minValue: bigint | undefined;
+  let maxValue: bigint | undefined;
+  let noMin = false;
+  let noMax = false;
+  let cycle: boolean | undefined;
+  while (tokens[index]?.kind !== "eof") {
+    if (kw(index, "START")) {
+      if (start !== undefined) throw new TypeError("Duplicate sequence option: START");
+      index += 1;
+      if (kw(index, "WITH")) index += 1;
+      const parsed = parseSequenceInt64(tokens, index);
+      start = parsed.value;
+      index = parsed.next;
+      continue;
+    }
+    if (kw(index, "INCREMENT")) {
+      if (increment !== undefined) throw new TypeError("Duplicate sequence option: INCREMENT");
+      index += 1;
+      if (kw(index, "BY")) index += 1;
+      const parsed = parseSequenceInt64(tokens, index);
+      increment = parsed.value;
+      index = parsed.next;
+      continue;
+    }
+    if (kw(index, "MINVALUE")) {
+      if (minValue !== undefined || noMin)
+        throw new TypeError("Duplicate sequence option: MINVALUE");
+      const parsed = parseSequenceInt64(tokens, index + 1);
+      minValue = parsed.value;
+      index = parsed.next;
+      continue;
+    }
+    if (kw(index, "MAXVALUE")) {
+      if (maxValue !== undefined || noMax)
+        throw new TypeError("Duplicate sequence option: MAXVALUE");
+      const parsed = parseSequenceInt64(tokens, index + 1);
+      maxValue = parsed.value;
+      index = parsed.next;
+      continue;
+    }
+    if (kw(index, "CYCLE")) {
+      if (cycle !== undefined) throw new TypeError("Duplicate sequence option: CYCLE");
+      cycle = true;
+      index += 1;
+      continue;
+    }
+    if (kw(index, "NO")) {
+      if (kw(index + 1, "MINVALUE")) {
+        if (minValue !== undefined || noMin)
+          throw new TypeError("Duplicate sequence option: MINVALUE");
+        noMin = true;
+        index += 2;
+        continue;
+      }
+      if (kw(index + 1, "MAXVALUE")) {
+        if (maxValue !== undefined || noMax)
+          throw new TypeError("Duplicate sequence option: MAXVALUE");
+        noMax = true;
+        index += 2;
+        continue;
+      }
+      if (kw(index + 1, "CYCLE")) {
+        if (cycle !== undefined) throw new TypeError("Duplicate sequence option: CYCLE");
+        cycle = false;
+        index += 2;
+        continue;
+      }
+    }
+    throw new TypeError(`Unexpected sequence option: ${tokens[index]?.text ?? ""}`);
+  }
+  return {
+    kind: "create-sequence",
+    name,
+    ...(ifNotExists ? { ifNotExists: true } : {}),
+    ...(start === undefined ? {} : { start }),
+    ...(increment === undefined ? {} : { increment }),
+    ...(minValue === undefined ? {} : { minValue }),
+    ...(maxValue === undefined ? {} : { maxValue }),
+    ...(cycle === undefined ? {} : { cycle }),
+  };
+}
+
+function parseDropTriggerTokens(tokens: readonly Token[]): CompiledStatement | null {
+  const kw = (at: number, word: string): boolean => {
+    const t = tokens[at];
+    return t?.kind === "identifier" && t.quoted !== true && t.text.toUpperCase() === word;
+  };
+  let index = 2;
+  let ifExists = false;
+  if (kw(index, "IF")) {
+    if (!kw(index + 1, "EXISTS")) return null;
+    ifExists = true;
+    index += 2;
+  }
+  const nameToken = tokens[index];
+  if (nameToken?.kind !== "identifier") return null;
+  index += 1;
+  let table: string | undefined;
+  if (kw(index, "ON")) {
+    const tableToken = tokens[index + 1];
+    if (tableToken?.kind !== "identifier") return null;
+    table = tableToken.text;
+    index += 2;
+  }
+  if (kw(index, "RESTRICT")) index += 1;
+  if (tokens[index]?.kind !== "eof") return null;
+  return {
+    kind: "drop-trigger",
+    name: nameToken.text,
+    ...(ifExists ? { ifExists: true } : {}),
+    ...(table === undefined ? {} : { table }),
+  };
+}
+
 /**
  * Routes one SQL statement: SELECT and WITH compile through the read-only query pipeline, while
  * INSERT ... VALUES, UPDATE ... SET, and DELETE FROM parse into mutation statements. Any other
@@ -2498,6 +2697,7 @@ export function compileStatement(sql: string): CompiledStatement {
         };
       }
       if (second?.kind === "identifier" && second.text.toUpperCase() === "SEQUENCE") {
+        if (recordDeclaredTypes) return parseCreateSequenceTyped(tokens);
         const name = tokens[2];
         if (name?.kind !== "identifier") throw new TypeError("CREATE SEQUENCE needs a name");
         if (tokens[3]?.kind !== "eof") {
@@ -2545,9 +2745,9 @@ export function compileStatement(sql: string): CompiledStatement {
         parser = new Parser(tokens);
         return parser.parseDropView();
       }
-      const name = tokens[2];
-      if (isTriggerDdl && name?.kind === "identifier" && tokens[3]?.kind === "eof") {
-        return { kind: "drop-trigger", name: name.text };
+      if (isTriggerDdl) {
+        const dropTrigger = parseDropTriggerTokens(tokens);
+        if (dropTrigger !== null) return dropTrigger;
       }
       if (second?.kind === "identifier" && second.text.toUpperCase() === "TABLE") {
         parser = new Parser(tokens);
@@ -9174,7 +9374,10 @@ class Parser {
               throw new TypeError(`Identity column ${name} must be an integer type`);
             }
             defaultValue = { kind: "autoincrement" };
-            if (recordDeclaredTypes && identity === "always") rememberAlwaysIdentity(defaultValue);
+            if (recordDeclaredTypes && identity.mode === "always")
+              rememberAlwaysIdentity(defaultValue);
+            if (recordDeclaredTypes && identity.options !== undefined)
+              identityOptionsMap.set(defaultValue, identity.options);
             nullable = false;
             continue;
           }
@@ -9523,7 +9726,8 @@ class Parser {
    * Consumes `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` and answers true; leaves the
    * tokens alone and answers false for the stored generated-column form.
    */
-  #identityClause(): false | "always" | "byDefault" {
+  #identityClause():
+    false | { readonly mode: "always" | "byDefault"; readonly options?: IdentitySequenceOptions } {
     const start = this.#index;
     this.#keyword("GENERATED");
     let mode: "always" | "byDefault" | undefined;
@@ -9541,20 +9745,52 @@ class Parser {
         this.#keyword("IDENTITY");
         if (recordDeclaredTypes && mode === undefined)
           throw new TypeError("IDENTITY requires ALWAYS or BY DEFAULT");
-        // Sequence options in parentheses are accepted and ignored; the counter starts at 1.
+        let options: IdentitySequenceOptions | undefined;
+        // Sequence options in parentheses: typed lowering parses START/INCREMENT; 0.x ignores them.
         if (this.#punctuation("(")) {
-          if (recordDeclaredTypes)
-            throw new TypeError("IDENTITY sequence options are not supported");
-          let depth = 1;
-          while (depth > 0) {
-            const token = this.#peek();
-            if (token.kind === "eof") throw new TypeError("Unterminated identity options");
-            this.#index += 1;
-            if (token.kind === "punctuation" && token.text === "(") depth += 1;
-            if (token.kind === "punctuation" && token.text === ")") depth -= 1;
+          if (recordDeclaredTypes) {
+            let optStart: bigint | undefined;
+            let optIncrement: bigint | undefined;
+            while (!this.#punctuation(")")) {
+              if (this.#isKeyword("START")) {
+                if (optStart !== undefined) throw new TypeError("Duplicate sequence option: START");
+                this.#keyword("START");
+                if (this.#isKeyword("WITH")) this.#keyword("WITH");
+                const parsed = parseSequenceInt64(this.tokens, this.#index);
+                optStart = parsed.value;
+                this.#index = parsed.next;
+                continue;
+              }
+              if (this.#isKeyword("INCREMENT")) {
+                if (optIncrement !== undefined)
+                  throw new TypeError("Duplicate sequence option: INCREMENT");
+                this.#keyword("INCREMENT");
+                if (this.#isKeyword("BY")) this.#keyword("BY");
+                const parsed = parseSequenceInt64(this.tokens, this.#index);
+                optIncrement = parsed.value;
+                this.#index = parsed.next;
+                continue;
+              }
+              throw new TypeError("IDENTITY sequence options are not supported");
+            }
+            if (optStart !== undefined || optIncrement !== undefined) {
+              options = {
+                ...(optStart === undefined ? {} : { start: optStart }),
+                ...(optIncrement === undefined ? {} : { increment: optIncrement }),
+              };
+            }
+          } else {
+            let depth = 1;
+            while (depth > 0) {
+              const token = this.#peek();
+              if (token.kind === "eof") throw new TypeError("Unterminated identity options");
+              this.#index += 1;
+              if (token.kind === "punctuation" && token.text === "(") depth += 1;
+              if (token.kind === "punctuation" && token.text === ")") depth -= 1;
+            }
           }
         }
-        return mode ?? "byDefault";
+        return { mode: mode ?? "byDefault", ...(options === undefined ? {} : { options }) };
       }
     }
     this.#index = start;
@@ -9674,6 +9910,43 @@ class Parser {
         column,
         ...(ifExists ? { ifExists: true } : {}),
       };
+    }
+    if (recordDeclaredTypes && this.#isKeyword("ALTER")) {
+      this.#keyword("ALTER");
+      if (this.#isKeyword("COLUMN")) this.#keyword("COLUMN");
+      const column = this.#identifier();
+      let action: AlterColumnAction;
+      if (this.#isKeyword("SET")) {
+        this.#keyword("SET");
+        if (this.#isKeyword("DEFAULT")) {
+          this.#keyword("DEFAULT");
+          action = { kind: "set-default", defaultValue: this.#columnDefault(undefined) };
+        } else if (this.#isKeyword("NOT")) {
+          this.#keyword("NOT");
+          this.#keyword("NULL");
+          action = { kind: "set-not-null" };
+        } else {
+          throw new TypeError("Expected DEFAULT or NOT NULL after SET");
+        }
+      } else if (this.#isKeyword("DROP")) {
+        this.#keyword("DROP");
+        if (this.#isKeyword("DEFAULT")) {
+          this.#keyword("DEFAULT");
+          action = { kind: "drop-default" };
+        } else if (this.#isKeyword("NOT")) {
+          this.#keyword("NOT");
+          this.#keyword("NULL");
+          action = { kind: "drop-not-null" };
+        } else {
+          throw new TypeError("Expected DEFAULT or NOT NULL after DROP");
+        }
+      } else {
+        throw new TypeError("Expected SET or DROP in ALTER COLUMN");
+      }
+      this.#take("eof");
+      const stmt: CompiledStatement = { kind: "rename-column", table, from: column, to: column };
+      alterColumnActions.set(stmt, action);
+      return stmt;
     }
     this.#keyword("ADD");
     if (this.#isKeyword("COLUMN")) this.#keyword("COLUMN");
@@ -10344,6 +10617,32 @@ class Parser {
         condition = this.#expression();
       }
       this.#keyword("THEN");
+      if (recordDeclaredTypes && this.#isKeyword("DO")) {
+        this.#keyword("DO");
+        this.#keyword("NOTHING");
+        if (matched) {
+          const action = { kind: "delete" as const };
+          mergeNothingActions.add(action);
+          branches.push({
+            when: "matched",
+            ...(condition === undefined ? {} : { condition }),
+            action,
+          });
+        } else {
+          const action = {
+            kind: "insert" as const,
+            columns: [] as string[],
+            values: [] as Expression[],
+          };
+          mergeNothingActions.add(action);
+          branches.push({
+            when: "not-matched",
+            ...(condition === undefined ? {} : { condition }),
+            action,
+          });
+        }
+        continue;
+      }
       if (matched) {
         if (this.#isKeyword("DELETE")) {
           this.#keyword("DELETE");

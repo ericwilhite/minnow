@@ -26,7 +26,12 @@ import {
 } from "./literals.js";
 import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
-import { compileCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
+import {
+  alterColumnAction,
+  compileCheckExpression,
+  compileWithDeclaredTypes,
+  identitySequenceOptions,
+} from "../../engine/query.js";
 import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
 import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-source.js";
 import {
@@ -283,6 +288,39 @@ export function tableInput(
       );
     const namedType = type.kind === "enum" ? catalog.typeByName(type.name) : undefined;
     const defaultSource = defaultSourceOf(front.defaultValue);
+    const idOpts = identitySequenceOptions(front.defaultValue);
+    const idIncrement = idOpts?.increment ?? 1n;
+    const idStart = idOpts?.start ?? (idIncrement > 0n ? 1n : -1n);
+    if (front.defaultValue?.kind === "autoincrement" && idIncrement === 0n)
+      throw new PlanningError("INCREMENT must not be zero", "22023");
+    if (front.defaultValue?.kind === "autoincrement" && idOpts !== undefined) {
+      const INT64_MIN = -(1n << 63n);
+      const INT64_MAX = (1n << 63n) - 1n;
+      if (
+        (idOpts.start !== undefined && (idOpts.start < INT64_MIN || idOpts.start > INT64_MAX)) ||
+        (idOpts.increment !== undefined &&
+          (idOpts.increment < INT64_MIN || idOpts.increment > INT64_MAX))
+      )
+        throw new PlanningError("bigint out of range", "22003");
+      const bounds =
+        type.kind === "int32"
+          ? type.bits === 16
+            ? { min: -32768n, max: 32767n }
+            : { min: -2147483648n, max: 2147483647n }
+          : { min: -(1n << 63n), max: (1n << 63n) - 1n };
+      const min = idIncrement > 0n ? 1n : bounds.min;
+      const max = idIncrement > 0n ? bounds.max : -1n;
+      if (idStart < min)
+        throw new PlanningError(
+          `START value (${String(idStart)}) cannot be less than MINVALUE (${String(min)})`,
+          "22023",
+        );
+      if (idStart > max)
+        throw new PlanningError(
+          `START value (${String(idStart)}) cannot be greater than MAXVALUE (${String(max)})`,
+          "22023",
+        );
+    }
     return {
       name: front.name,
       type,
@@ -295,7 +333,7 @@ export function tableInput(
       missing: missingValue(front, type, catalog),
       ...backfillMetadata(front.backfill, type),
       ...(front.defaultValue?.kind === "autoincrement"
-        ? { identity: { start: 1n, increment: 1n } }
+        ? { identity: { start: idStart, increment: idIncrement } }
         : {}),
       ...(source === "schema" && front.defaultValue?.kind === "autoincrement"
         ? { autoIncrement: true as const }
@@ -811,6 +849,106 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
     }
     case "rename-column": {
       const table = existingTable(catalog, statement.table);
+      const alter = alterColumnAction(statement);
+      if (alter !== undefined) {
+        const target = table.columns.find((column) => column.name === statement.from);
+        if (target === undefined)
+          throw new PlanningError(
+            `column "${statement.from}" of relation "${table.name}" does not exist`,
+            "42703",
+          );
+        const { columns, input } = currentInput(table);
+        if (alter.kind === "set-default") {
+          if (target.generatedSql !== null)
+            throw new PlanningError(
+              `column "${target.name}" of relation "${table.name}" is a generated column`,
+              "42601",
+            );
+          if (target.identitySequence !== null)
+            throw new PlanningError(
+              `column "${target.name}" of relation "${table.name}" is an identity column`,
+              "42601",
+            );
+          const defaultSource = defaultSourceOf(alter.defaultValue);
+          const updated = columns.map((column) => {
+            if (column.id !== target.id) return column;
+            const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
+            void _oldSource;
+            void _oldDeps;
+            return {
+              ...rest,
+              defaultSql: defaultSqlOf(alter.defaultValue, column.name),
+              ...(defaultSource === undefined ? {} : { defaultSource }),
+            };
+          });
+          return {
+            change: {
+              kind: "alterTable",
+              tableId: table.id,
+              table: validateRules({ ...input, columns: updated }, catalog),
+            },
+            followUp: null,
+          };
+        }
+        if (alter.kind === "drop-default") {
+          if (target.generatedSql !== null)
+            throw new PlanningError(
+              `column "${target.name}" of relation "${table.name}" is a generated column`,
+              "42601",
+            );
+          if (target.identitySequence !== null)
+            throw new PlanningError(
+              `column "${target.name}" of relation "${table.name}" is an identity column`,
+              "42601",
+            );
+          const updated = columns.map((column) => {
+            if (column.id !== target.id) return column;
+            const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
+            void _oldSource;
+            void _oldDeps;
+            return { ...rest, defaultSql: null };
+          });
+          return {
+            change: {
+              kind: "alterTable",
+              tableId: table.id,
+              table: validateRules({ ...input, columns: updated }, catalog),
+            },
+            followUp: null,
+          };
+        }
+        if (alter.kind === "set-not-null") {
+          if (!target.nullable) return NO_OP;
+          const updated = columns.map((column) =>
+            column.id === target.id ? { ...column, nullable: false } : column,
+          );
+          return {
+            change: {
+              kind: "alterTable",
+              tableId: table.id,
+              table: { ...input, columns: updated },
+            },
+            followUp: null,
+          };
+        }
+        // drop-not-null
+        const primary = table.indexes.find((index) => index.id === table.primaryKey);
+        if (primary?.columnIds.includes(target.id))
+          throw new PlanningError(`column "${target.name}" is in a primary key`, "42P16");
+        if (target.identitySequence !== null)
+          throw new PlanningError(
+            `column "${target.name}" of relation "${table.name}" is an identity column`,
+            "22023",
+          );
+        if (target.nullable) return NO_OP;
+        const updated = columns.map((column) =>
+          column.id === target.id ? { ...column, nullable: true } : column,
+        );
+        return {
+          change: { kind: "alterTable", tableId: table.id, table: { ...input, columns: updated } },
+          followUp: null,
+        };
+      }
       const { columns, input } = currentInput(table);
       if (!columns.some((column) => column.name === statement.from))
         throw new PlanningError(`column "${statement.from}" does not exist`, "42703");
@@ -941,18 +1079,51 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       return { change: { kind: "dropTable", tableId: table.id }, followUp: null };
     }
     case "create-sequence": {
-      if (relationExists(catalog, statement.name))
+      if (relationExists(catalog, statement.name)) {
+        if (statement.ifNotExists === true) return NO_OP;
         throw new PlanningError(`relation "${statement.name}" already exists`, "42P07");
+      }
+      const INT64_MIN = -(1n << 63n);
+      const INT64_MAX = (1n << 63n) - 1n;
+      const checkInt64 = (v: bigint | undefined): void => {
+        if (v !== undefined && (v < INT64_MIN || v > INT64_MAX))
+          throw new PlanningError("bigint out of range", "22003");
+      };
+      checkInt64(statement.increment);
+      checkInt64(statement.minValue);
+      checkInt64(statement.maxValue);
+      checkInt64(statement.start);
+      const increment = statement.increment ?? 1n;
+      if (increment === 0n) throw new PlanningError("INCREMENT must not be zero", "22023");
+      const ascending = increment > 0n;
+      const min = statement.minValue ?? (ascending ? 1n : -(1n << 63n));
+      const max = statement.maxValue ?? (ascending ? (1n << 63n) - 1n : -1n);
+      if (min >= max)
+        throw new PlanningError(
+          `MINVALUE (${String(min)}) must be less than MAXVALUE (${String(max)})`,
+          "22023",
+        );
+      const start = statement.start ?? (ascending ? min : max);
+      if (start < min)
+        throw new PlanningError(
+          `START value (${String(start)}) cannot be less than MINVALUE (${String(min)})`,
+          "22023",
+        );
+      if (start > max)
+        throw new PlanningError(
+          `START value (${String(start)}) cannot be greater than MAXVALUE (${String(max)})`,
+          "22023",
+        );
       return {
         change: {
           kind: "createSequence",
           sequence: {
             name: statement.name,
-            increment: 1n,
-            min: 1n,
-            max: 2n ** 63n - 1n,
-            start: 1n,
-            cycle: false,
+            increment,
+            min,
+            max,
+            start,
+            cycle: statement.cycle ?? false,
             ownedBy: null,
           },
         },
@@ -1009,8 +1180,29 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         followUp: null,
       };
     case "drop-trigger": {
+      if (statement.table !== undefined) {
+        const table = catalog.tableByName(statement.table);
+        if (!table) {
+          if (statement.ifExists === true) return NO_OP;
+          throw new PlanningError(`relation "${statement.table}" does not exist`, "42P01");
+        }
+        const trigger = catalog.triggers.find(
+          (t) => t.name === statement.name && t.tableId === table.id,
+        );
+        if (!trigger) {
+          if (statement.ifExists === true) return NO_OP;
+          throw new PlanningError(
+            `trigger "${statement.name}" for table "${statement.table}" does not exist`,
+            "42704",
+          );
+        }
+        return { change: { kind: "dropTrigger", triggerId: trigger.id }, followUp: null };
+      }
       const trigger = catalog.triggers.find((t) => t.name === statement.name);
-      if (!trigger) throw new PlanningError(`trigger "${statement.name}" does not exist`, "42704");
+      if (!trigger) {
+        if (statement.ifExists === true) return NO_OP;
+        throw new PlanningError(`trigger "${statement.name}" does not exist`, "42704");
+      }
       return { change: { kind: "dropTrigger", triggerId: trigger.id }, followUp: null };
     }
     case "create-trigger":

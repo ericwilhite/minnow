@@ -7,6 +7,12 @@ import { inspectReply } from "./admin-reply.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
 import { StatementRules } from "../exec/statement-rules.js";
+import { registerMergeHooks, type MergeTriggerHooks } from "../exec/modify-merge.js";
+import { scalarValue } from "./result-values.js";
+import { flatOf, isValidSlot, slotIndex } from "../exec/kernels/vectors.js";
+import type { Batch, FlatVector, Vector } from "../vector/vector.js";
+import type { TriggerDef } from "../access/trigger-def.js";
+import { ExecutionError } from "../exec/errors.js";
 /**
  * The composition root's engine: `OwnerEngine` and `EngineSession` (engine.ts) over the planner
  * port (planner.ts, B6), the executor (exec/executor.ts, B4) and the write path
@@ -1524,18 +1530,28 @@ class ComposedSession implements EngineSession {
     }
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
-      if (lowered.plan.root.op !== "modify") throw new TypeError("Missing modification root");
+      const openRoot = lowered.plan.root;
+      if (openRoot.op !== "modify") throw new TypeError("Missing modification root");
       const rowRules = new StatementRules(
         tx.catalog,
-        lowered.plan.root.tableId,
+        openRoot.tableId,
         this.#rules(() => tx.catalog),
-        lowered.plan.root,
+        openRoot.kind === "merge" ? undefined : openRoot,
       );
       const statement = tx.statement({
         rules: (id) => rowRules.table(id),
         targets: rowRules.targets,
         signal: context.signal,
       });
+      if (
+        openRoot.kind === "merge" &&
+        tx.catalog.triggers.some((t) => t.tableId === openRoot.tableId)
+      ) {
+        registerMergeHooks(
+          statement,
+          this.#mergeTriggerHooks(statement, openRoot.tableId, context),
+        );
+      }
       let execution: Execution;
       try {
         execution = this.#execute(
@@ -1575,9 +1591,10 @@ class ComposedSession implements EngineSession {
           relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
             ? relower(tx.catalog)
             : lowered;
-        if (active.plan.root.op !== "modify") throw new TypeError("Missing modification root");
+        const activeRoot = active.plan.root;
+        if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
         if (nativeTriggerFiringEnabled()) {
-          const reach = statementRuleReach(tx.catalog, active.plan.root.tableId, active.plan.root);
+          const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
           if (reach.triggers || reach.unsupportedReferentialActions)
             return {
               executed: this.#executeNativeOnTx(active, params, context, tx, batchInput),
@@ -1587,15 +1604,24 @@ class ComposedSession implements EngineSession {
         }
         const rowRules = new StatementRules(
           tx.catalog,
-          active.plan.root.tableId,
+          activeRoot.tableId,
           this.#rules(() => tx.catalog),
-          active.plan.root,
+          activeRoot.kind === "merge" ? undefined : activeRoot,
         );
         const statement = tx.statement({
           rules: (id) => rowRules.table(id),
           targets: rowRules.targets,
           signal: context.signal,
         });
+        if (
+          activeRoot.kind === "merge" &&
+          tx.catalog.triggers.some((t) => t.tableId === activeRoot.tableId)
+        ) {
+          registerMergeHooks(
+            statement,
+            this.#mergeTriggerHooks(statement, activeRoot.tableId, context),
+          );
+        }
         let execution: Execution;
         try {
           execution = this.#execute(
@@ -1798,8 +1824,236 @@ class ComposedSession implements EngineSession {
     return run;
   }
 
+  #mergeTriggerHooks(
+    statement: Statement,
+    tableId: number,
+    context: RunContext,
+  ): MergeTriggerHooks {
+    const compareNames = (a: string, b: string): number => {
+      let i = 0;
+      let j = 0;
+      while (i < a.length && j < b.length) {
+        const x = a.codePointAt(i) ?? 0;
+        const y = b.codePointAt(j) ?? 0;
+        if (x !== y) return x - y;
+        i += x > 65535 ? 2 : 1;
+        j += y > 65535 ? 2 : 1;
+      }
+      return a.length - i - (b.length - j);
+    };
+    const triggersFor = (
+      targetTableId: number,
+      event: "insert" | "update" | "delete",
+      timing: "before" | "after",
+    ): TriggerDef[] =>
+      statement.catalog.triggers
+        .filter((t) => t.tableId === targetTableId && t.event === event && t.timing === timing)
+        .sort((a, b) => compareNames(a.name, b.name) || a.id - b.id);
+
+    const readBinding = (
+      table: TableDef,
+      row: readonly Vector[] | null,
+      columnId: number,
+    ): WireValue => {
+      if (row === null) return null;
+      const position = table.columns.findIndex((c) => c.id === columnId);
+      const col = table.columns[position];
+      const vec = row[position];
+      if (!col || !vec) return null;
+      if (!isValidSlot(vec, 0)) return null;
+      const flat = flatOf(vec);
+      const slot = slotIndex(vec, 0);
+      return scalarValue(
+        resultColumn(
+          { name: col.name, type: col.type, nullable: col.nullable },
+          col.type.kind === "int64",
+        ),
+        flat.data,
+        slot,
+      );
+    };
+
+    const runBody = async (
+      body: TriggerDef["statements"][number],
+      values: readonly WireValue[],
+    ): Promise<void> => {
+      context.signal.throwIfAborted();
+      const options = this.#engine.options;
+      const lowered = options.planner.lower(body.sql, {
+        catalog: statement.catalog,
+        statistics: options.statistics ?? { table: () => null },
+        costs: options.costs ?? EXECUTOR_COSTS,
+        parameterTypes: body.bindings.map((b) => b.type),
+      });
+      if (lowered.kind !== "modify" || lowered.plan.root.op !== "modify")
+        throw new TypeError("Trigger body must be a modification");
+      const root = lowered.plan.root;
+      if (root.kind !== "insert" && root.kind !== "update" && root.kind !== "delete")
+        throw new TypeError("Unsupported trigger body kind");
+      const inputPlan: PhysicalPlan = {
+        root: root.input,
+        columns: root.input.output,
+        parameters: lowered.plan.parameters,
+        placeholderCount: lowered.plan.placeholderCount,
+        clockSlot: lowered.plan.clockSlot,
+        initPlans: lowered.plan.initPlans,
+        catalogVersion: lowered.plan.catalogVersion,
+        volatile: lowered.plan.volatile,
+      };
+      const ownView = statement.readOwn();
+      const frames: ResultFrame[] = [];
+      const dictionaries = new Map<number, FlatVector>();
+      try {
+        const exec = this.#execute(
+          inputPlan,
+          values,
+          context,
+          {
+            snapshot: ownView,
+            statement: null,
+            writerHoldings: () => this.#writePath().writerHoldings(),
+          },
+          "atExecuted",
+        );
+        for (;;) {
+          const frame = await exec.results.next();
+          if (frame === null) break;
+          frames.push(frame);
+        }
+        await exec.executed;
+        const writer = statement.table(body.targetTableId, {
+          inputView: ownView,
+          assigned: root.assigned,
+          onRepeat: root.onRepeat,
+        });
+        const types = root.input.output.map((c) => c.type);
+        for (const frame of frames) {
+          context.signal.throwIfAborted();
+          for (const delta of frame.payload.dictionaries) {
+            const existing = dictionaries.get(delta.id);
+            const deltaType = types.find(
+              (_, i) => frame.payload.columns[i]?.form === "dictionary",
+            ) ?? { kind: "text" as const };
+            if (existing === undefined && delta.from === 0) {
+              dictionaries.set(delta.id, {
+                form: "flat",
+                type: deltaType,
+                length: delta.values.length,
+                validity: delta.values.validity,
+                data: delta.values.data,
+              });
+            }
+          }
+          if (frame.payload.rowCount === 0) continue;
+          const columns: Vector[] = frame.payload.columns.map((wire, index): Vector => {
+            const type = types[index];
+            if (!type) throw new TypeError("Missing trigger body input column type");
+            if (wire.form === "flat") {
+              return {
+                form: "flat",
+                type,
+                length: wire.length,
+                validity: wire.validity,
+                data: wire.data,
+              };
+            }
+            if (wire.form === "constant") {
+              return {
+                form: "constant",
+                type,
+                length: wire.length,
+                value: {
+                  form: "flat",
+                  type,
+                  length: wire.value.length,
+                  validity: wire.value.validity,
+                  data: wire.value.data,
+                },
+              };
+            }
+            const dict = dictionaries.get(wire.dictionary);
+            if (!dict) throw new TypeError("Missing trigger body dictionary");
+            return {
+              form: "dictionary",
+              type,
+              length: wire.length,
+              codes: wire.codes,
+              validity: wire.validity,
+              dictionary: { ...dict, type },
+              dictionaryId: wire.dictionary,
+            };
+          });
+          const batch: Batch = {
+            length: frame.payload.rowCount,
+            selection: null,
+            columns,
+          };
+          const count = await writer[root.kind](batch, null);
+          if (count > 0 && root.kind !== "insert")
+            statement.noteFtsMutation(body.targetTableId, root.kind);
+        }
+      } finally {
+        for (const frame of frames) frame.release();
+        ownView.release();
+      }
+    };
+
+    const afterQueue: Array<{
+      readonly body: TriggerDef["statements"][number];
+      readonly values: readonly WireValue[];
+    }> = [];
+    const table = statement.catalog.table(tableId);
+    if (!table) throw new TypeError("Missing MERGE target table");
+    let depth = 0;
+
+    return {
+      before: async (event, oldRow, newRow) => {
+        if (depth > 1)
+          throw new ExecutionError(
+            "Trigger cascade depth exceeded",
+            "MINNOW_TRIGGER_DEPTH",
+            "54001",
+          );
+        depth++;
+        try {
+          for (const trigger of triggersFor(tableId, event, "before")) {
+            for (const body of trigger.statements) {
+              const values = body.bindings.map((binding) =>
+                readBinding(table, binding.source === "old" ? oldRow : newRow, binding.columnId),
+              );
+              await runBody(body, values);
+            }
+          }
+        } finally {
+          depth--;
+        }
+      },
+      after: (event, oldRow, newRow) => {
+        for (const trigger of triggersFor(tableId, event, "after")) {
+          for (const body of trigger.statements) {
+            const values = body.bindings.map((binding) =>
+              readBinding(table, binding.source === "old" ? oldRow : newRow, binding.columnId),
+            );
+            afterQueue.push({ body, values });
+          }
+        }
+        return Promise.resolve();
+      },
+      flushAfter: async () => {
+        while (afterQueue.length > 0) {
+          const entry = afterQueue.shift();
+          if (!entry) break;
+          await runBody(entry.body, entry.values);
+        }
+      },
+      close: () => {
+        afterQueue.length = 0;
+      },
+    };
+  }
+
   #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
-    const apply = async (tx: WriteTransaction): Promise<void> => {
+    const apply = async (tx: WriteTransaction): Promise<readonly number[]> => {
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -1812,7 +2066,7 @@ class ComposedSession implements EngineSession {
         throw error;
       }
       if (lowered.followUp !== null) {
-        const plannedFollowUp = this.plan(lowered.followUp);
+        const plannedFollowUp = this.#engine.lower(lowered.followUp, tx.catalog);
         const followUp = plannedFollowUp.lowered;
         if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
         if (followUp.plan.root.op !== "modify")
@@ -1835,9 +2089,14 @@ class ComposedSession implements EngineSession {
           { snapshot: null, statement: next, rowRules },
           "atExecuted",
         );
-        execution.results.cancel();
-        await execution.executed;
+        try {
+          await execution.executed;
+        } finally {
+          execution.results.cancel();
+        }
+        return [followUp.plan.root.tableId];
       }
+      return [];
     };
     const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
     if (this.#state === "open" && this.#tx !== null) {
@@ -1847,7 +2106,7 @@ class ComposedSession implements EngineSession {
     return this.#autocommit(
       [],
       (tx) => ({
-        executed: apply(tx).then(() => ({ ...outcome, tables: [] })),
+        executed: apply(tx).then((tables) => ({ ...outcome, tables })),
         acknowledge: () => undefined,
         abort: () => undefined,
       }),

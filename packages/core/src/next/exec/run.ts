@@ -3,7 +3,13 @@ import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
 import { ModifySpool, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
 import { sourceValueBytes } from "./input-size-plan.js";
-import type { Operator } from "./pipeline.js";
+import type { Operator, Transfer } from "./pipeline.js";
+import { ColumnStore } from "./column-store.js";
+import { sortRowView } from "./sort-row.js";
+import { Charge, Pool } from "./spill-pool.js";
+import { ensurePoolRoom } from "./row-expr-host.js";
+import { isValidSlot } from "./kernels/vectors.js";
+import type { Batch, FlatVector } from "../vector/vector.js";
 /** One query's admissions, resources and the executed/delivered lifecycle. */
 import type { MaybePromise } from "../access/key-index.js";
 import {
@@ -22,6 +28,7 @@ import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
 import {
+  CardinalityError,
   ExecutionError,
   ParameterBindError,
   PlanStaleError,
@@ -39,6 +46,7 @@ import type {
 } from "./executor.js";
 import {
   integerParameter,
+  nullParameter,
   prepareParameters,
   needsParameterSizing,
   PARAMETER_SIZING_BYTES,
@@ -107,6 +115,11 @@ export interface ProgramSink extends Operator {
 export type Program = ((runtime: QueryRuntime, sink: ProgramSink) => MaybePromise<void>) & {
   readonly atomic?: boolean;
 };
+
+export interface InitPlanSlot {
+  readonly vector: FlatVector;
+  readonly bytes: number;
+}
 
 interface ResourcePhase {
   readonly parent: ResourcePhase | null;
@@ -246,6 +259,23 @@ export class QueryRuntime {
   readonly #reserved = new Map<string, ReservedGrant>();
   readonly #phaseParts = new Map<ReservedGrant, Grant>();
   readonly #bounds = new Map<number, { readonly limit: number | null; readonly offset: number }>();
+  readonly #initPlanSlots = new Map<number, InitPlanSlot>();
+  readonly #initPlanGrants: Grant[] = [];
+  readonly #initPlanCleanups: Array<() => void> = [];
+  initPlanValues(): ReadonlyMap<number, InitPlanSlot> {
+    return this.#initPlanSlots;
+  }
+  setInitPlanValue(slot: number, value: InitPlanSlot, grant?: Grant, cleanup?: () => void): void {
+    this.#initPlanSlots.set(slot, value);
+    if (grant !== undefined) {
+      this.#initPlanGrants.push(grant);
+      this.#grants.push(grant);
+    }
+    if (cleanup !== undefined) this.#initPlanCleanups.push(cleanup);
+  }
+  copyInitPlanValues(source: ReadonlyMap<number, InitPlanSlot>): void {
+    for (const [slot, value] of source) this.#initPlanSlots.set(slot, value);
+  }
   #allocateResult: ResultAllocator | null = null;
   resultAllocator(allocate: ResultAllocator): void {
     this.#allocateResult = allocate;
@@ -316,6 +346,8 @@ export class QueryRuntime {
       this.plan.root.op === "modify" &&
       this.plan.root.returning === null &&
       this.plan.root.kind !== "upsert" &&
+      this.plan.root.kind !== "merge" &&
+      this.plan.root.kind !== "truncate" &&
       !this.plan.root.usesRules &&
       this.plan.root.onRepeat !== "first"
     );
@@ -1085,9 +1117,25 @@ export class QueryRuntime {
     binding: ParameterBinding,
     idleCredit?: Grant,
   ): MaybePromise<void> {
-    this.#parameterSlotBytes = binding.slotBytes;
+    let effectiveSlotBytes = binding.slotBytes;
+    let effectiveLargest = binding.largestSlot;
+    let effectiveLogical = binding.logicalBytes ?? binding.bytes;
+    if (this.#initPlanSlots.size > 0) {
+      const slots = effectiveSlotBytes
+        ? [...effectiveSlotBytes]
+        : Array.from({ length: this.plan.parameters.length }, () => 512);
+      for (const [slot, entry] of this.#initPlanSlots) {
+        const prior = slots[slot] ?? 0;
+        const next = Math.max(prior, entry.bytes);
+        slots[slot] = next;
+        effectiveLogical += next - prior;
+        if (next > effectiveLargest) effectiveLargest = next;
+      }
+      effectiveSlotBytes = slots;
+    }
+    this.#parameterSlotBytes = effectiveSlotBytes;
     const jsonSizing = this.#jsonDocumentSizing;
-    const jsonParams = this.#jsonParameterWidth(binding.slotBytes, binding.largestSlot);
+    const jsonParams = this.#jsonParameterWidth(effectiveSlotBytes, effectiveLargest);
     if (jsonSizing !== null && jsonSizing.paramSlots.size > 0) {
       jsonSizing.onWidth(jsonParams.width);
       if (jsonParams.minProgress > this.#progressBytes)
@@ -1096,12 +1144,7 @@ export class QueryRuntime {
     const atomic = this.#atomicResult !== null;
     const progress = (rel: OperatorIdentity) =>
       atomic
-        ? this.#operatorStepBytes(
-            rel,
-            binding.logicalBytes ?? binding.bytes,
-            binding.largestSlot,
-            binding.slotBytes,
-          )
+        ? this.#operatorStepBytes(rel, effectiveLogical, effectiveLargest, effectiveSlotBytes)
         : 0;
     // A helper slot explicitly declares bounded variable output, including project/filter
     // wrappers. Fund each native borrower together, also after a phase restore. A parent
@@ -1123,11 +1166,7 @@ export class QueryRuntime {
     );
     const { window, progress: resultProgress } =
       atomic && (entries.length > 0 || this.plan.root.op === "modify")
-        ? this.#resultLanes(
-            binding.logicalBytes ?? binding.bytes,
-            binding.largestSlot,
-            binding.slotBytes ?? [],
-          )
+        ? this.#resultLanes(effectiveLogical, effectiveLargest, effectiveSlotBytes ?? [])
         : { window: 0, progress: 0 };
     const prefix = `query#${String(this.request.queryId)}`;
     const parts: Array<{ label: string; minimumBytes: number; spillable: boolean }> = [];
@@ -1295,7 +1334,11 @@ export class QueryRuntime {
       const bound = binding.bind(parameterGrant, this.request.statementTime);
       this.dispose(() => parameterGrant.close());
       const attach = (slots: ParameterSlots) => {
-        this.params.slots = slots.slots;
+        if (this.#initPlanSlots.size > 0) {
+          const merged = [...slots.slots];
+          for (const [slot, entry] of this.#initPlanSlots) merged[slot] = entry.vector;
+          this.params.slots = merged;
+        } else this.params.slots = slots.slots;
         for (const { entry, base, progress: lane, extra, capacity } of operators) {
           const sharedIndex = sharedParts.get(entry.rel.id);
           const share = phase(
@@ -1398,6 +1441,17 @@ export class QueryRuntime {
   /** Reservation pruning needs integer bounds before materializing any vectors. */
   boundParameter(slot: number): number | bigint | null {
     if (this.nativeParameters) return this.nativeParameters.boundParameter(slot);
+    const init = this.#initPlanSlots.get(slot);
+    if (init !== undefined) {
+      if (!isValidSlot(init.vector, 0)) return null;
+      const data = init.vector.data;
+      if (data.layout === "i32") return data.values[0] ?? 0;
+      if (data.layout === "int64")
+        return data.values.repr === "safe"
+          ? (data.values.values[0] ?? 0)
+          : (data.values.values[0] ?? 0n);
+      throw new TypeError("LIMIT/OFFSET is not an integer");
+    }
     const type = this.plan.parameters[slot];
     const value = this.request.parameters[slot];
     if (value === null) return null;
@@ -1605,6 +1659,7 @@ export class QueryRuntime {
           this.#sourceRecipes.delete(tableId);
         }
       for (const grant of this.#recipeGrants) this.#grants.push(grant);
+      for (const grant of this.#initPlanGrants) this.#grants.push(grant);
       this.#operatorGrants.clear();
     } catch (error) {
       target.close();
@@ -1642,23 +1697,37 @@ export class QueryRuntime {
     this.#bounds.clear();
     this.nativeInputTargets = null;
     this.params.slots = [];
-    if (this.#sourceRecipes.size === 0) return this.#releaseResources();
+    const closeInitPlans = () => {
+      for (const cleanup of this.#initPlanCleanups.splice(0).reverse()) cleanup();
+      for (const grant of this.#initPlanGrants.splice(0).reverse()) grant.close();
+      this.#initPlanSlots.clear();
+    };
     const closeSources = () => {
       let first: unknown,
         failed = false;
-      for (const recipe of this.#sourceRecipes.values()) {
-        try {
-          recipe.close();
-        } catch (error) {
-          if (!failed) {
-            first = error;
-            failed = true;
+      try {
+        for (const recipe of this.#sourceRecipes.values()) {
+          try {
+            recipe.close();
+          } catch (error) {
+            if (!failed) {
+              first = error;
+              failed = true;
+            }
           }
         }
+        this.#sourceRecipes.clear();
+      } finally {
+        closeInitPlans();
       }
-      this.#sourceRecipes.clear();
       if (failed) throw first;
     };
+    if (
+      this.#sourceRecipes.size === 0 &&
+      this.#initPlanGrants.length === 0 &&
+      this.#initPlanCleanups.length === 0
+    )
+      return this.#releaseResources();
     const fail = (error: unknown): never => {
       try {
         closeSources();
@@ -2335,4 +2404,248 @@ export class QueryExecution implements Execution {
 /** A known native helper can bound its complete step from its actual columns. */
 function scopedProgress(ordinary: number, scoped: number | { complete: number }): number {
   return typeof scoped === "number" ? Math.max(ordinary, scoped) : scoped.complete;
+}
+
+/**
+ * Evaluates one uncorrelated initPlan scalar subquery before the outer operator starts,
+ * enforcing PostgreSQL cardinality (0 rows -> NULL, 1 row -> value, >= 2 rows -> 21000)
+ * and charging the buffered scalar value to the memory governor with zero leaked bytes.
+ */
+export async function runInitPlan(
+  parent: QueryRuntime,
+  subPlan: PhysicalPlan,
+  subProgram: Program,
+  slot: number,
+): Promise<void> {
+  parent.signal.throwIfAborted();
+  const type = parent.plan.parameters[slot];
+  if (type === undefined) throw new TypeError("Missing initPlan parameter slot type");
+  const {
+    rowRules: _dropRowRules,
+    input: _dropInput,
+    statement: _dropStatement,
+    snapshot: _dropSnapshot,
+    ...baseRequest
+  } = parent.request;
+  void _dropRowRules;
+  void _dropInput;
+  void _dropStatement;
+  void _dropSnapshot;
+  const subRequest: ExecuteRequest = {
+    ...baseRequest,
+    snapshot: parent.view,
+    statement: null,
+    signal: parent.signal,
+  };
+  const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;
+  const preparation = preparationGovernor(parent.request.governor, label);
+  const deferred = new DeferredGrant(`${label}/result`);
+  preparation?.besides(() => {
+    const outer = parent.waitingHoldings();
+    return { ...outer, grants: [...outer.grants, deferred] };
+  });
+
+  const capture: {
+    count: number;
+    bytes: number;
+    pool: Pool | null;
+    store: ColumnStore | null;
+  } = { count: 0, bytes: 512, pool: null, store: null };
+  let pending: Promise<void> = Promise.resolve();
+  const closeCaptured = () => {
+    capture.store?.close();
+    capture.store = null;
+    capture.pool?.close();
+    capture.pool = null;
+  };
+  const sink: ProgramSink = {
+    push(batch: Batch, transfer?: Transfer) {
+      parent.signal.throwIfAborted();
+      const count = batch.selection?.count ?? batch.length;
+      if (count === 0) {
+        transfer?.release();
+        return "ready";
+      }
+      if (capture.count + count > 1) {
+        transfer?.release();
+        throw new CardinalityError();
+      }
+      capture.count = 1;
+      const row = batch.selection?.rows[0] ?? 0;
+      const col = batch.columns[0];
+      if (!col) {
+        transfer?.release();
+        throw new TypeError("initPlan produced no column");
+      }
+      const view = sortRowView(col, row);
+      pending = (async () => {
+        try {
+          const pool = (capture.pool = new Pool(new Charge(deferred), 0));
+          const store = (capture.store = new ColumnStore([type], pool, {
+            chunkRows: 1,
+            targetBytes: 65536,
+          }));
+          const need = Math.max(512, store.appendNeed([view], 0) + 128);
+          capture.bytes = need;
+          await ensurePoolRoom(pool, deferred, need, parent.signal);
+          if (store.append([view], null, 0, 1) !== 1)
+            throw new ExecutionError(
+              "initPlan scalar value exceeded admitted memory",
+              "MINNOW_MEMORY_EXCEEDED",
+              "53200",
+            );
+        } finally {
+          transfer?.release();
+        }
+      })();
+      return "blocked";
+    },
+    ready: () => pending,
+    finish: () => pending,
+    abort() {
+      /* Cleanup happens in finally below. */
+    },
+    async suspendBudget() {
+      await pending;
+    },
+    resumeBudget() {
+      /* No-op: scalar capture holds at most one row. */
+    },
+  };
+
+  let subRuntime: QueryRuntime | null = null;
+  let restartNeed = 0;
+  let restartEpoch = macrotaskEpoch();
+  let restarts = 0;
+  let keepDeferred = false;
+  try {
+    for (;;) {
+      parent.signal.throwIfAborted();
+      subRuntime = new QueryRuntime(
+        subPlan,
+        subRequest,
+        parent.view,
+        parent.signal,
+        null,
+        preparation ?? parent.request.governor,
+      );
+      subRuntime.copyInitPlanValues(parent.initPlanValues());
+      subRuntime.atomicResult(deferred, 0);
+      subRuntime.resultGrant(deferred);
+      try {
+        await subProgram(subRuntime, sink);
+        await pending;
+        break;
+      } catch (error) {
+        if (
+          !(error instanceof PreparationWouldWait) ||
+          preparation === null ||
+          !preparation.preparing ||
+          capture.count > 0
+        )
+          throw error;
+        const epoch = macrotaskEpoch();
+        if (error.needed > restartNeed || epoch !== restartEpoch) {
+          restartNeed = Math.max(restartNeed, error.needed);
+          restartEpoch = epoch;
+          restarts = 0;
+        } else restarts++;
+        checkRetries(`${label} preparation`, restarts);
+        subRuntime.abort(error);
+        await subRuntime.close();
+        subRuntime = null;
+        await sizingSettled(parent.signal);
+        await preparation.regrow(error, parent.signal, () => {
+          const outer = parent.waitingHoldings();
+          return { ...outer, grants: [...outer.grants, deferred] };
+        });
+      }
+    }
+    preparation?.close();
+    await subRuntime.close();
+    subRuntime = null;
+    parent.signal.throwIfAborted();
+
+    if (capture.count === 0) {
+      closeCaptured();
+      deferred.close();
+      const [nullGrant] = await admitWorkingSet(parent.request.governor, {
+        label: `${label}/scalar`,
+        includesProgress: true,
+        signal: parent.signal,
+        holdings: () => parent.waitingHoldings(),
+        grants: [{ label: `${label}/scalar`, minimumBytes: 512, spillable: false }],
+      });
+      if (!nullGrant?.allocate(512)) {
+        nullGrant?.close();
+        throw new ExecutionError(
+          "initPlan scalar value exceeded admitted memory",
+          "MINNOW_MEMORY_EXCEEDED",
+          "53200",
+        );
+      }
+      parent.setInitPlanValue(slot, { vector: nullParameter(type), bytes: 512 }, nullGrant, () => {
+        nullGrant.free(512);
+      });
+      return;
+    }
+
+    const store = capture.store;
+    const vec = store?.vectors()[0];
+    if (!store || !vec) throw new TypeError("Missing captured initPlan scalar value");
+    const exactNeed = Math.max(512, capture.bytes);
+    // Try transferring the single scalar row onto a tight exact-sized grant so the
+    // sub-plan's result progress lane is freed immediately. Under a very tight cap where
+    // two copies cannot coexist, retain the already-admitted deferred grant shrunk to exact use.
+    const tightGrant = parent.request.governor.tryAdmit({
+      label: `${label}/scalar`,
+      minimumBytes: exactNeed,
+      spillable: false,
+    });
+    if (tightGrant !== null) {
+      let tightPool: Pool | null = null;
+      let tightStore: ColumnStore | null = null;
+      try {
+        tightPool = new Pool(new Charge(tightGrant), exactNeed);
+        tightStore = new ColumnStore([type], tightPool, {
+          chunkRows: 1,
+          targetBytes: exactNeed,
+        });
+        if (tightStore.append([vec], null, 0, 1) === 1) {
+          const copied = tightStore.vectors()[0];
+          if (!copied) throw new TypeError("Missing copied initPlan scalar");
+          closeCaptured();
+          deferred.close();
+          const ownedStore = tightStore;
+          const ownedPool = tightPool;
+          parent.setInitPlanValue(slot, { vector: copied, bytes: exactNeed }, tightGrant, () => {
+            ownedStore.close();
+            ownedPool.close();
+          });
+          return;
+        }
+      } catch {
+        // Fall through to retaining the already-admitted deferred grant.
+      }
+      tightStore?.close();
+      tightPool?.close();
+      tightGrant.close();
+    }
+    capture.pool?.trimStep();
+    const idle = deferred.held - deferred.allocated - deferred.loaned;
+    if (idle > 0) deferred.release(idle);
+    keepDeferred = true;
+    parent.setInitPlanValue(slot, { vector: vec, bytes: exactNeed }, deferred, closeCaptured);
+  } catch (error) {
+    preparation?.close();
+    if (subRuntime !== null) {
+      subRuntime.abort(error);
+      await Promise.resolve(subRuntime.close()).catch(() => undefined);
+    }
+    if (!keepDeferred) {
+      closeCaptured();
+      deferred.close();
+    }
+    throw error;
+  }
 }

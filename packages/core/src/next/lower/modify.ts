@@ -14,15 +14,23 @@ import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/co
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import {
+  blockHasSubqueries,
   isDefaultInsertValue,
   isDeferredInsertExpression,
+  isMergeNothingAction,
   isUpdateDefaultAssignment,
   type CompiledStatement,
   type InsertValue,
   type MutationSources,
   type ReturningItem,
 } from "../../engine/query.js";
-import type { Expression, JoinPlan, Predicate, TableSource } from "../../plan/model.js";
+import type {
+  CompiledQuery,
+  Expression,
+  JoinPlan,
+  Predicate,
+  TableSource,
+} from "../../plan/model.js";
 import { crossJoinPlan } from "../../plan/model.js";
 import { coerce, settle, type Typed } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
@@ -421,12 +429,22 @@ function conflictClause(
     },
   };
   const assigned: Array<{ def: ColumnDef; value: Typed }> = [];
+  const keyColumnIds = new Set(
+    table.indexes
+      .filter((index) => index.id === table.primaryKey || arbiters.includes(index.id))
+      .flatMap((index) => index.columnIds),
+  );
   const pairs =
     clause.action === "replace"
-      ? targets.map((def) => ({
-          column: def.name,
-          expression: { kind: "column" as const, reference: `EXCLUDED.${def.name}` },
-        }))
+      ? targets
+          .filter(
+            (def) =>
+              !keyColumnIds.has(def.id) && def.generatedSql === null && def.identityAlways !== true,
+          )
+          .map((def) => ({
+            column: def.name,
+            expression: { kind: "column" as const, reference: `EXCLUDED.${def.name}` },
+          }))
       : (clause.assignments ?? []);
   for (const pair of pairs) {
     const def = columnNamed(table, pair.column);
@@ -481,10 +499,13 @@ function targetRows(
   predicates: readonly Predicate[],
   sources: MutationSources | undefined,
   builder: PlanBuilder,
+  extraJoins: readonly JoinPlan[] = [],
 ): TargetRows {
   const base: TableSource = { table: table.name, alias: alias ?? table.name };
-  const joins: JoinPlan[] =
-    sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
+  const joins: JoinPlan[] = [
+    ...(sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins]),
+    ...extraJoins,
+  ];
   const from = lowerFrom(base, joins, builder, { locators: [0], lowerBlock });
   const read = from.tableRead(0);
   if (read === undefined)
@@ -599,10 +620,61 @@ function returningWithSources(
 
 export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWrite {
   const table = targetTable(statement.table, builder);
-  const target = targetRows(table, statement.alias, statement.predicates, statement.from, builder);
+  let updatePredicates: readonly Predicate[] = statement.predicates;
+  let updateFrom = statement.from;
+  let updateAssignments = statement.assignments;
+  let extraJoins: readonly JoinPlan[] = [];
+  const assignmentSubqueryCheck: CompiledQuery = {
+    sql: "(update)",
+    base: { table: table.name, alias: statement.alias ?? table.name },
+    joins: [],
+    select: statement.assignments.map((assignment, index) => ({
+      expression: isUpdateDefaultAssignment(assignment.expression)
+        ? { kind: "literal", value: null }
+        : assignment.expression,
+      alias: `__update_${String(index)}`,
+    })),
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  };
+  if (blockHasSubqueries(assignmentSubqueryCheck)) {
+    const synthetic: CompiledQuery = {
+      ...assignmentSubqueryCheck,
+      joins:
+        statement.from === undefined
+          ? []
+          : [crossJoinPlan(statement.from.base), ...statement.from.joins],
+      predicates: [...statement.predicates, ...(statement.from?.predicates ?? [])],
+    };
+    const prepared = prepareQuery(synthetic, builder.catalog);
+    const baseJoinCount = synthetic.joins.length;
+    updatePredicates = prepared.predicates;
+    if (updateFrom !== undefined) {
+      updateFrom = { ...updateFrom, predicates: [] };
+    }
+    extraJoins = prepared.joins.slice(baseJoinCount);
+    updateAssignments = statement.assignments.map((assignment, index) =>
+      isUpdateDefaultAssignment(assignment.expression)
+        ? assignment
+        : {
+            column: assignment.column,
+            expression: prepared.select[index]?.expression ?? assignment.expression,
+          },
+    );
+  }
+  const target = targetRows(
+    table,
+    statement.alias,
+    updatePredicates,
+    updateFrom,
+    builder,
+    extraJoins,
+  );
   const scope = target.scope;
   const assigned: Array<{ def: ColumnDef; value: Typed }> = [];
-  for (const assignment of statement.assignments) {
+  for (const assignment of updateAssignments) {
     const def = columnNamed(table, assignment.column);
     if (assigned.some((entry) => entry.def.id === def.id))
       throw new PlanningError(`multiple assignments to same column "${def.name}"`, "42601");
@@ -845,6 +917,13 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
     expression === undefined ? null : asBool(lowerExpression(expression, scope, state), state).expr;
   const typedActions = statement.branches.map((branch) => {
     const when = condition(branch.condition);
+    if (isMergeNothingAction(branch.action)) {
+      return {
+        when: branch.when === "matched" ? ("matched" as const) : ("notMatched" as const),
+        condition: when,
+        action: { kind: "nothing" as const },
+      };
+    }
     if (branch.when === "matched") {
       if (branch.action.kind === "delete")
         return { when: "matched" as const, condition: when, action: { kind: "delete" as const } };
@@ -989,8 +1068,10 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
     ),
     output: inputColumns,
   };
-  const actions = typedActions.map((action) => {
+  const rawActions = typedActions.map((action) => {
     const cond = action.condition === null ? null : asInput(action.condition);
+    if (action.action.kind === "nothing")
+      return { when: action.when, condition: cond, action: { kind: "nothing" as const } };
     if (action.action.kind === "delete")
       return { when: "matched" as const, condition: cond, action: { kind: "delete" as const } };
     const values = action.action.values.map((value) =>
@@ -1008,6 +1089,155 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
           action: { kind: "insert" as const, values },
         };
   });
+  // Snapshot any parameter/clock/initPlan references inside MERGE branch expressions into
+  // trailing columns of the spooled input so MergeWriter needs no producer bindings.
+  const mergeParams: Array<Extract<ScalarExpr, { op: "param" }>> = [];
+  const mergeParamSlots = new Map<number, number>();
+  const collectParams = (expr: ScalarExpr): void => {
+    switch (expr.op) {
+      case "param":
+        if (!mergeParamSlots.has(expr.slot)) {
+          mergeParamSlots.set(expr.slot, mergeParams.length);
+          mergeParams.push(expr);
+        }
+        return;
+      case "literal":
+      case "column":
+        return;
+      case "cast":
+        collectParams(expr.input);
+        return;
+      case "and":
+      case "or":
+      case "call":
+        for (const arg of expr.args) collectParams(arg);
+        return;
+      case "compare":
+      case "distinctFrom":
+        collectParams(expr.left);
+        collectParams(expr.right);
+        return;
+      case "not":
+      case "isNull":
+        collectParams(expr.arg);
+        return;
+      case "case":
+        for (const branch of expr.branches) {
+          collectParams(branch.when);
+          collectParams(branch.then);
+        }
+        if (expr.otherwise !== null) collectParams(expr.otherwise);
+        return;
+      case "inList":
+        collectParams(expr.arg);
+        for (const item of expr.list) collectParams(item);
+        return;
+      case "like":
+        collectParams(expr.arg);
+        collectParams(expr.pattern);
+        return;
+    }
+  };
+  for (const action of rawActions) {
+    if (action.condition !== null) collectParams(action.condition);
+    if (action.action.kind === "update" || action.action.kind === "insert") {
+      for (const value of action.action.values) collectParams(value);
+    }
+  }
+  let finalInput = input;
+  let actions = rawActions;
+  if (mergeParams.length > 0) {
+    const paramShift = mergeParams.length;
+    const rewriteMergeExpr = (expr: ScalarExpr): ScalarExpr => {
+      switch (expr.op) {
+        case "param": {
+          const offset = mergeParamSlots.get(expr.slot) ?? 0;
+          return { op: "column", index: width + offset, type: expr.type };
+        }
+        case "column":
+          return expr.index >= width ? { ...expr, index: expr.index + paramShift } : expr;
+        case "literal":
+          return expr;
+        case "cast":
+          return { ...expr, input: rewriteMergeExpr(expr.input) };
+        case "and":
+        case "or":
+        case "call":
+          return { ...expr, args: expr.args.map(rewriteMergeExpr) };
+        case "compare":
+        case "distinctFrom":
+          return {
+            ...expr,
+            left: rewriteMergeExpr(expr.left),
+            right: rewriteMergeExpr(expr.right),
+          };
+        case "not":
+        case "isNull":
+          return { ...expr, arg: rewriteMergeExpr(expr.arg) };
+        case "case":
+          return {
+            ...expr,
+            branches: expr.branches.map((branch) => ({
+              when: rewriteMergeExpr(branch.when),
+              then: rewriteMergeExpr(branch.then),
+            })),
+            otherwise: expr.otherwise === null ? null : rewriteMergeExpr(expr.otherwise),
+          };
+        case "inList":
+          return {
+            ...expr,
+            arg: rewriteMergeExpr(expr.arg),
+            list: expr.list.map(rewriteMergeExpr),
+          };
+        case "like":
+          return {
+            ...expr,
+            arg: rewriteMergeExpr(expr.arg),
+            pattern: rewriteMergeExpr(expr.pattern),
+          };
+      }
+    };
+    finalInput = {
+      op: "project",
+      id: builder.id(),
+      input,
+      exprs: [
+        ...input.output.map((col, index): ScalarExpr => ({ op: "column", index, type: col.type })),
+        ...mergeParams,
+      ],
+      output: [
+        ...input.output,
+        ...mergeParams.map((expr, index) => ({
+          name: mint("returning parameter", index),
+          type: expr.type,
+          nullable: true,
+        })),
+      ],
+    };
+    actions = rawActions.map((action) => {
+      const cond = action.condition === null ? null : rewriteMergeExpr(action.condition);
+      if (action.action.kind === "nothing" || action.action.kind === "delete")
+        return { ...action, condition: cond };
+      return action.action.kind === "update"
+        ? {
+            when: "matched" as const,
+            condition: cond,
+            action: {
+              kind: "update" as const,
+              assigned: action.action.assigned,
+              values: action.action.values.map(rewriteMergeExpr),
+            },
+          }
+        : {
+            when: "notMatched" as const,
+            condition: cond,
+            action: {
+              kind: "insert" as const,
+              values: action.action.values.map(rewriteMergeExpr),
+            },
+          };
+    });
+  }
   return {
     rel: {
       op: "modify",
@@ -1018,7 +1248,7 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
         (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
       ),
       deferGenerated: table.columns.some((def) => def.generatedSql !== null),
-      input,
+      input: finalInput,
       assigned: [],
       onRepeat: "error",
       onConflict: null,
