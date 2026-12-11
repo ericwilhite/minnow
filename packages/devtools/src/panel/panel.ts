@@ -100,7 +100,10 @@ export function createPanel(deps: PanelDeps): Panel {
     : "permissions.write is off; statements that change data are refused.";
 
   const shown = new Set<string>();
-  const tabs = el("div", { class: "tabs", attrs: { role: "tablist" } });
+  const tabs = el("div", {
+    class: "tabs",
+    attrs: { role: "tablist", "aria-label": "Devtools views" },
+  });
   const buttons = deps.views.map((view) => {
     const tab = el("button", {
       class: "tab",
@@ -284,6 +287,8 @@ export function createPanel(deps: PanelDeps): Panel {
    * while maximized: the window fills the screen, so there is nowhere to drag it to, and the
    * restore control is right there in the title bar.
    */
+  const dragCleanups: Array<() => void> = [];
+
   function gesture(
     handle: HTMLElement,
     apply: (start: Rect, dx: number, dy: number, bounds: Size) => Rect,
@@ -291,24 +296,26 @@ export function createPanel(deps: PanelDeps): Panel {
   ): void {
     let start: Rect | undefined;
     let bounds: Size = { width: 0, height: 0 };
-    draggable(handle, {
-      onStart: () => {
-        if (rect === undefined || maximized) return false;
-        start = rect;
-        bounds = viewport();
-        if (activeClass !== undefined) handle.classList.add(activeClass);
-        return true;
-      },
-      onMove: (dx, dy) => {
-        if (start === undefined) return;
-        rect = apply(start, dx, dy, bounds);
-        schedulePaint();
-      },
-      onEnd: () => {
-        if (activeClass !== undefined) handle.classList.remove(activeClass);
-        if (rect !== undefined) writeStoredRect(options.storageKey, rect);
-      },
-    });
+    dragCleanups.push(
+      draggable(handle, {
+        onStart: () => {
+          if (rect === undefined || maximized) return false;
+          start = rect;
+          bounds = viewport();
+          if (activeClass !== undefined) handle.classList.add(activeClass);
+          return true;
+        },
+        onMove: (dx, dy) => {
+          if (start === undefined) return;
+          rect = apply(start, dx, dy, bounds);
+          schedulePaint();
+        },
+        onEnd: () => {
+          if (activeClass !== undefined) handle.classList.remove(activeClass);
+          if (rect !== undefined) writeStoredRect(options.storageKey, rect);
+        },
+      }),
+    );
   }
 
   if (floating) {
@@ -349,7 +356,10 @@ export function createPanel(deps: PanelDeps): Panel {
     },
     destroy: () => {
       window.removeEventListener("resize", onWindowResize);
+      for (const drop of dragCleanups) drop();
+      dragCleanups.length = 0;
       if (frame !== 0) cancelAnimationFrame(frame);
+      frame = 0;
     },
   };
 }

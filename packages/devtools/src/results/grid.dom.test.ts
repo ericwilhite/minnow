@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createGrid } from "./grid.js";
+import { createGrid, MAX_CELL_PREVIEW_CHARS } from "./grid.js";
 
 const rows = Array.from({ length: 6 }, (_, index) => ({ id: index, name: `row ${String(index)}` }));
 
@@ -297,5 +297,95 @@ describe("copy", () => {
     await Promise.resolve();
     expect(writeText).toHaveBeenLastCalledWith("id\tname\n0\trow 0\n1\trow 1\n2\trow 2\n");
     expect(onCopied).toHaveBeenLastCalledWith("3 rows");
+  });
+
+  it("clips huge cell text in the DOM while copying the full unmodified value", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const huge = "x".repeat(2000);
+    const view = createGrid();
+    document.body.append(view.node);
+    Object.defineProperty(view.node.querySelector(".grid-viewport"), "clientHeight", {
+      value: 400,
+    });
+    view.setColumns([
+      { name: "id", type: "number" },
+      { name: "payload", type: "string" },
+      { name: "big", type: "number" },
+      { name: "raw", type: "string" },
+    ]);
+    view.setRows([
+      {
+        id: 1,
+        payload: huge,
+        big: 9007199254740993n as never,
+        raw: new Uint8Array(100).fill(0xab) as never,
+      },
+    ]);
+    const row = rowNode(0);
+    const payloadCell = row.children[1] as HTMLElement;
+    const bigCell = row.children[2] as HTMLElement;
+    const rawCell = row.children[3] as HTMLElement;
+    expect(payloadCell.textContent.length).toBe(MAX_CELL_PREVIEW_CHARS);
+    expect(payloadCell.textContent.endsWith("…")).toBe(true);
+    expect(bigCell.textContent).toBe("9007199254740993");
+    expect(rawCell.textContent).toContain("(100 B)");
+
+    payloadCell.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "c", metaKey: true, bubbles: true }),
+    );
+    await Promise.resolve();
+    expect(writeText).toHaveBeenLastCalledWith(huge);
+    view.destroy();
+  });
+});
+
+describe("large result-set performance", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("renders 10,000 rows with a bounded DOM pool and survives Shift-selecting all 10,000 rows", () => {
+    const { view, viewport, scrollTo } = tallGrid(10_000, 20);
+    const initialNodes = [...document.querySelectorAll<HTMLElement>(".grid-row")];
+    // Windowed: 20 visible + 2 * 10 overscan + 1 = 41 pooled DOM rows (nowhere near 10,000!)
+    expect(initialNodes.length).toBeLessThan(80);
+    expect(view.rowCount()).toBe(10_000);
+    expect(gaps(viewport)).toEqual([]);
+
+    // Scrolling halfway and all the way to the end never grows the pool unboundedly
+    scrollTo(5000 * 26);
+    expect(gaps(viewport)).toEqual([]);
+    scrollTo(9980 * 26);
+    expect(gaps(viewport)).toEqual([]);
+    expect(document.querySelectorAll(".grid-row").length).toBeLessThan(80);
+
+    // Shift-selecting across all 10,000 rows updates visible nodes in O(pool) with zero stack overflow
+    scrollTo(0);
+    click(0);
+    scrollTo(9980 * 26);
+    click(9999, { shiftKey: true });
+    expect(view.selectedIndexes()).toHaveLength(10_000);
+    expect(rowNode(9999).classList.contains("sel")).toBe(true);
+
+    // Re-sorting reuses the existing pooled DOM row nodes instead of tearing them down
+    const beforeSort = new Set(document.querySelectorAll(".grid-row"));
+    view.setColumns([
+      { name: "id", type: "number", isKey: true, sortable: true, sorted: "desc" },
+      { name: "name", type: "string", sortable: true },
+    ]);
+    view.setRows(
+      Array.from({ length: 10_000 }, (_, i) => ({
+        id: 9999 - i,
+        name: `row ${String(9999 - i)}`,
+      })),
+    );
+    const afterSort = [...document.querySelectorAll(".grid-row")];
+    expect(afterSort.length).toBe(beforeSort.size);
+    expect(afterSort.every((node) => beforeSort.has(node))).toBe(true);
+    view.destroy();
   });
 });

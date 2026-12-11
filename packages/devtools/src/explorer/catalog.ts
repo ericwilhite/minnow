@@ -1,5 +1,6 @@
 import type { Catalog, ColumnDefinition, QueryResult, TableDefinition } from "@minnowdb/core";
 import type { ColumnType } from "../sql/literal.js";
+import type { DevtoolsCatalogDescription } from "../target.js";
 
 export interface ColumnInfo {
   name: string;
@@ -190,6 +191,152 @@ export function toCatalog(
       view: { sql: view.sql },
     }));
   return [...listed, ...unlisted];
+}
+
+function sqlTypeToLogical(sqlType: string): ColumnType {
+  const normalized = sqlType.trim().toLowerCase();
+  if (normalized.endsWith("[]")) return "string";
+  if (normalized === "boolean" || normalized === "bool") return "boolean";
+  if (
+    normalized === "date" ||
+    normalized.startsWith("timestamp") ||
+    normalized.startsWith("time")
+  ) {
+    return "datetime";
+  }
+  if (
+    /^(?:smallint|integer|int|int2|int4|bigint|int8|real|float4|double precision|float8|numeric|decimal|serial|bigserial)\b/.test(
+      normalized,
+    )
+  ) {
+    return "number";
+  }
+  return "string";
+}
+
+function normalizeReferentialAction(action: string): ForeignKeyInfo["onDelete"] {
+  const lowered = action.trim().toLowerCase();
+  if (
+    lowered === "restrict" ||
+    lowered === "cascade" ||
+    lowered === "set null" ||
+    lowered === "no action"
+  ) {
+    return lowered;
+  }
+  return "restrict";
+}
+
+function normalizeUpdateAction(action: string): ForeignKeyInfo["onUpdate"] {
+  const lowered = action.trim().toLowerCase();
+  if (
+    lowered === "follow" ||
+    lowered === "restrict" ||
+    lowered === "cascade" ||
+    lowered === "set null" ||
+    lowered === "no action"
+  ) {
+    return lowered;
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes a 1.0 `CatalogDescription` into the explorer's `TableInfo[]` without needing a
+ * separate `listTables()` call.
+ */
+export function toCatalogFromDescription(description: DevtoolsCatalogDescription): TableInfo[] {
+  const tableById = new Map(description.tables.map((table) => [table.id, table]));
+  const triggersByTable = new Map<number, TriggerInfo[]>();
+  for (const trigger of description.triggers) {
+    const list = triggersByTable.get(trigger.tableId) ?? [];
+    list.push({ name: trigger.name, event: trigger.event, timing: trigger.timing });
+    triggersByTable.set(trigger.tableId, list);
+  }
+
+  const tables = description.tables.map((table): TableInfo => {
+    const columnById = new Map(table.columns.map((column) => [column.id, column.name]));
+    const pkIndex =
+      table.indexes.find((index) => index.id === table.primaryKey) ??
+      table.indexes.find((index) => index.role === "primary");
+    const primaryKey = pkIndex?.columnIds
+      .map((id) => columnById.get(id))
+      .filter((name): name is string => name !== undefined);
+    const singleUnique =
+      primaryKey?.length === 1
+        ? primaryKey[0]
+        : table.indexes
+            .find((index) => index.unique && index.columnIds.length === 1)
+            ?.columnIds.map((id) => columnById.get(id))[0];
+
+    const columns: ColumnInfo[] = table.columns.map((column) => ({
+      name: column.name,
+      type: sqlTypeToLogical(column.sqlType),
+      typeLabel: column.sqlType,
+      nullable: column.nullable,
+      isUniqueKey: column.name === singleUnique,
+      hasDefault: column.defaultSql !== null || column.autoIncrement || column.identity !== null,
+      ...(column.enumValues === null ? {} : { enumValues: [...column.enumValues] }),
+      ...(column.generatedSql === null ? {} : { generated: column.generatedSql }),
+    }));
+
+    const indexes: IndexInfo[] = table.indexes.map((index) => ({
+      name: index.name,
+      columns: index.columnIds.map((id, position) => ({
+        name: columnById.get(id) ?? String(id),
+        direction: index.directions[position] ?? "asc",
+      })),
+      unique: index.unique,
+      state: index.state,
+    }));
+
+    const foreignKeys: ForeignKeyInfo[] = table.foreignKeys.map((fk) => {
+      const parent = tableById.get(fk.parentTableId);
+      const parentCols = new Map(parent?.columns.map((column) => [column.id, column.name]) ?? []);
+      const parentIndex = parent?.indexes.find((index) => index.id === fk.parentIndexId);
+      const parentColumnNames =
+        parentIndex?.columnIds
+          .map((id) => parentCols.get(id))
+          .filter((name): name is string => name !== undefined) ?? [];
+      const onUpdate = normalizeUpdateAction(fk.onUpdate);
+      return {
+        name: fk.name,
+        columns: fk.columnIds.map((id) => columnById.get(id) ?? String(id)),
+        parentTable: fk.parentName ?? parent?.name ?? String(fk.parentTableId),
+        parentColumns: parentColumnNames,
+        onDelete: normalizeReferentialAction(fk.onDelete),
+        ...(onUpdate === undefined ? {} : { onUpdate }),
+        enforced: fk.enforced,
+      };
+    });
+
+    const triggers = triggersByTable.get(table.id) ?? [];
+
+    return {
+      name: table.name,
+      columns,
+      indexes,
+      ...(singleUnique === undefined ? {} : { uniqueKey: singleUnique }),
+      ...(primaryKey === undefined || primaryKey.length === 0 ? {} : { primaryKey }),
+      foreignKeys,
+      checks: table.checks.map((check) => ({ name: check.name, sql: check.sql })),
+      triggers,
+    };
+  });
+
+  const views = description.views.map((view): TableInfo => ({
+    name: view.name,
+    columns: view.columns.map((column) => ({
+      name: column.name,
+      type: sqlTypeToLogical(column.sqlType),
+      typeLabel: column.sqlType,
+      nullable: column.nullable,
+      isUniqueKey: false,
+    })),
+    view: { sql: view.sql },
+  }));
+
+  return [...tables, ...views];
 }
 
 export function findTable(catalog: readonly TableInfo[], name: string): TableInfo | undefined {

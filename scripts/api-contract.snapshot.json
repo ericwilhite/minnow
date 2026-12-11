@@ -9587,7 +9587,7 @@
               "name": "DevtoolsAttachable",
               "kind": "type",
               "declarations": [
-                "export type DevtoolsAttachable = DevtoolsTarget | {\n    readonly driver: unknown;\n};"
+                "export type DevtoolsAttachable = DevtoolsTarget | NativeDevtoolsAttachable | {\n    readonly driver: unknown;\n};"
               ]
             },
             {
@@ -9629,7 +9629,7 @@
               "name": "DevtoolsTarget",
               "kind": "type",
               "declarations": [
-                "export interface DevtoolsTarget {\n    listTables(): Promise<TableDefinition[]>;\n    introspect?(): Promise<Catalog>;\n    query(sql: string, options?: QueryOptions): Promise<QueryResult>;\n    explain(sql: string): Promise<string>;\n    execute(sql: string): Promise<ExecuteResult>;\n}"
+                "export interface DevtoolsTarget {\n    listTables(): Promise<TableDefinition[]>;\n    introspect?(): Promise<Catalog>;\n    describeCatalog?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsCatalogDescription>;\n    query(sql: string, options?: QueryOptions): Promise<QueryResult>;\n    explain(sql: string): Promise<string | DevtoolsExplainDescription>;\n    execute(sql: string): Promise<ExecuteResult>;\n    memoryStats?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsMemoryStats>;\n    storageStats?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<object>;\n    maintenanceStatus?(): Promise<object> | object;\n    checkIntegrity?(options?: never): Promise<object>;\n    reindex?(tableName?: string, indexName?: string, options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsReindexReport>;\n}"
               ]
             },
             {

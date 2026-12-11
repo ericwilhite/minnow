@@ -177,6 +177,15 @@ export function createFilterBar(onChange: () => void): FilterBar {
   columnSelect.addEventListener("change", renderOperators);
   operatorSelect.addEventListener("change", renderValueInputs);
   add.addEventListener("click", submit);
+  editor.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    // Abandons the filter being written from any control in the editor, without closing the panel.
+    event.preventDefault();
+    event.stopPropagation();
+    editor.hidden = true;
+    showError(undefined);
+    open.focus();
+  });
   for (const input of [valueInput, secondInput]) {
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
@@ -184,13 +193,6 @@ export function createFilterBar(onChange: () => void): FilterBar {
         // and opens the editor straight back up.
         event.preventDefault();
         submit();
-      }
-      if (event.key === "Escape") {
-        // Abandons the filter being written, and only that.
-        event.preventDefault();
-        editor.hidden = true;
-        showError(undefined);
-        open.focus();
       }
     });
     input.addEventListener("input", () => {

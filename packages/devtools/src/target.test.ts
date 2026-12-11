@@ -2,11 +2,14 @@ import type { MinnowDatabase } from "@minnowdb/core";
 import type { MinnowDatabaseClient } from "@minnowdb/core/client";
 import { describe, expect, it } from "vitest";
 import {
+  isCursorTarget,
   isEditableTarget,
+  isExplainDescription,
   isSnapshotTarget,
   resolveTarget,
   runsOffMainThread,
   type DevtoolsTarget,
+  type NativeDevtoolsAttachable,
   type SnapshotTarget,
 } from "./target.js";
 
@@ -91,5 +94,102 @@ describe("runsOffMainThread", () => {
       ready: async () => undefined,
     });
     expect(runsOffMainThread(client)).toBe(true);
+  });
+});
+
+describe("1.0 native target adaptation", () => {
+  it("adapts a 1.0 NativeDevtoolsAttachable into a full DevtoolsTarget", async () => {
+    const native: NativeDevtoolsAttachable = {
+      describeCatalog: async () => ({
+        version: 1,
+        catalogVersion: 1,
+        tables: [
+          {
+            id: 1,
+            name: "users",
+            schemaVersion: 1,
+            managed: false,
+            primaryKey: 1,
+            columns: [
+              {
+                id: 1,
+                name: "id",
+                sqlType: "integer",
+                typeId: null,
+                autoIncrement: false,
+                nullable: false,
+                defaultSql: null,
+                generatedSql: null,
+                identity: null,
+                enumValues: null,
+              },
+            ],
+            indexes: [
+              {
+                id: 1,
+                name: "users_pkey",
+                columnIds: [1],
+                directions: ["asc"],
+                unique: true,
+                kind: "ordered",
+                role: "primary",
+                state: "ready",
+              },
+            ],
+            checks: [],
+            foreignKeys: [],
+          },
+        ],
+        views: [],
+        triggers: [],
+      }),
+      query: async () => ({
+        command: "SELECT",
+        columns: [{ name: "id", sqlType: "integer", nullable: false }],
+        rowCount: 1,
+        affectedRows: null,
+        rows: () => [{ id: 7 }],
+      }),
+      execute: async () => ({
+        command: "INSERT",
+        columns: [],
+        rowCount: 0,
+        affectedRows: 1,
+        rows: () => [],
+      }),
+      explain: async () => ({
+        version: 1,
+        catalogVersion: 1,
+        command: "SELECT",
+        kind: "query",
+        text: "Scan(users)",
+        parameters: [],
+        columns: [{ name: "id", sqlType: "integer", nullable: false }],
+      }),
+      cursor: async function* () {
+        yield {
+          command: "SELECT",
+          columns: [{ name: "id", sqlType: "integer", nullable: false }],
+          rowCount: 1,
+          affectedRows: null,
+          rows: () => [{ id: 7 }],
+        };
+      },
+      ready: async () => undefined,
+    };
+
+    const adapted = resolveTarget(native);
+    expect(runsOffMainThread(adapted)).toBe(true);
+    expect(isCursorTarget(adapted)).toBe(true);
+    const tables = await adapted.listTables();
+    expect(tables.map((table) => table.name)).toEqual(["users"]);
+    expect(tables[0]?.uniqueKey).toBe("id");
+    const rows = await adapted.query("SELECT id FROM users");
+    expect(rows.rows).toEqual([{ id: 7 }]);
+    const explained = await adapted.explain("SELECT id FROM users");
+    expect(isExplainDescription(explained)).toBe(true);
+    if (isExplainDescription(explained)) {
+      expect(explained.text).toBe("Scan(users)");
+    }
   });
 });

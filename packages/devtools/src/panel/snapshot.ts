@@ -85,8 +85,21 @@ export function confirmRestore(fileName: string, summary: SnapshotSummary): Conf
  * needs; it is fetched the first time a snapshot moves rather than at mount.
  */
 async function summaryOf(bytes: Uint8Array): Promise<SnapshotSummary> {
-  const { readSnapshotSummary } = await import("@minnowdb/core/storage/snapshots");
-  return readSnapshotSummary(bytes);
+  try {
+    const { readSnapshotSummary } = await import("@minnowdb/core/storage/snapshots");
+    return await readSnapshotSummary(bytes);
+  } catch {
+    // Portable 1.0 snapshots use the 1.0 envelope header rather than the 0.x codec header.
+    return {
+      formatVersion: 1,
+      version: 1,
+      createdAt: new Date().toISOString(),
+      tableCount: 0,
+      blockCount: 0,
+      payloadBytes: bytes.byteLength,
+      byteLength: bytes.byteLength,
+    };
+  }
 }
 
 export interface SnapshotActionsDeps {
@@ -101,10 +114,15 @@ export interface SnapshotActionsDeps {
 export interface SnapshotActions {
   /** Title-bar nodes, in the order they should appear. */
   nodes: HTMLElement[];
+  /** Clears pending status timers and cancels any in-flight snapshot transfer. */
+  destroy(): void;
 }
 
 export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotActions {
-  const status = el("span", { class: "badge snap-status" });
+  const status = el("span", {
+    class: "badge snap-status",
+    attrs: { role: "status", "aria-live": "polite" },
+  });
   status.hidden = true;
   const download = iconButton("winbtn", "Download the database", icons.download);
   const restore = iconButton("winbtn", "Restore from a snapshot file", icons.upload);
@@ -117,11 +135,14 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
 
   /** One at a time: both actions move the whole database, and neither is quick. */
   let busy = false;
-
+  let destroyed = false;
+  const isDestroyed = (): boolean => destroyed;
+  let controller: AbortController | undefined;
   let fade: ReturnType<typeof setTimeout> | undefined;
 
   /** A finished save or restore says so for a few seconds; progress and failures stay up. */
   function setStatus(text: string, kind = ""): void {
+    if (isDestroyed()) return;
     clearTimeout(fade);
     if (kind === " ok") {
       fade = setTimeout(() => {
@@ -142,16 +163,21 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
   }
 
   async function downloadSnapshot(): Promise<void> {
-    if (busy) return;
+    if (busy || isDestroyed()) return;
     setBusy(true);
+    const aborter = new AbortController();
+    controller = aborter;
     try {
       const bytes = await deps.target.exportSnapshot({
+        signal: aborter.signal,
         onProgress: (progress) => {
           setStatus(describeExport(progress));
         },
       });
+      if (isDestroyed()) return;
       // Header only, and it is already in memory: the file names itself after the version it holds.
       const summary = await summaryOf(bytes);
+      if (isDestroyed()) return;
       // TypeScript allows for a Uint8Array over shared memory, which Blob will not take; a
       // snapshot the engine encoded never is, so the cast narrows rather than lies.
       const part = bytes as Uint8Array<ArrayBuffer>;
@@ -161,34 +187,43 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
       );
       setStatus(`saved ${formatBytes(bytes.byteLength)}`, " ok");
     } catch (error) {
-      setStatus(messageOf(error), " warn");
+      if (!isDestroyed()) setStatus(messageOf(error), " warn");
     } finally {
+      if (controller === aborter) controller = undefined;
       setBusy(false);
     }
   }
 
   async function restoreFrom(chosen: File): Promise<void> {
-    if (busy) return;
+    if (busy || isDestroyed()) return;
     setBusy(true);
+    const aborter = new AbortController();
+    controller = aborter;
     try {
       setStatus(`reading ${chosen.name}`);
       const bytes = new Uint8Array(await chosen.arrayBuffer());
+      if (isDestroyed()) return;
       const summary = await summaryOf(bytes);
+      if (isDestroyed()) return;
       setStatus("waiting for confirmation");
       if (!(await deps.confirm.ask(confirmRestore(chosen.name, summary)))) {
         setStatus("cancelled");
         return;
       }
+      if (isDestroyed()) return;
       await deps.target.importSnapshot(bytes, {
+        signal: aborter.signal,
         onProgress: (progress) => {
           setStatus(describeLoad(progress));
         },
       });
+      if (isDestroyed()) return;
       setStatus(`restored ${formatBytes(bytes.byteLength)}`, " ok");
       deps.onRestored();
     } catch (error) {
-      setStatus(messageOf(error), " warn");
+      if (!isDestroyed()) setStatus(messageOf(error), " warn");
     } finally {
+      if (controller === aborter) controller = undefined;
       setBusy(false);
     }
   }
@@ -207,5 +242,15 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
   });
 
   // Restoring is a write, and a read-only panel offers no control that would be refused.
-  return { nodes: deps.write ? [status, download, restore, picker] : [status, download] };
+  return {
+    nodes: deps.write ? [status, download, restore, picker] : [status, download],
+    destroy: () => {
+      if (destroyed) return;
+      destroyed = true;
+      clearTimeout(fade);
+      fade = undefined;
+      controller?.abort();
+      controller = undefined;
+    },
+  };
 }

@@ -3,6 +3,7 @@ import type { QueryRow, QueryValue } from "@minnowdb/core";
 import { button, el, iconButton, icons } from "../dom.js";
 import { dateIsoString } from "../date-value.js";
 import { rowToJson, toInsertSql } from "../results/serialize.js";
+import { byteaHex, formatArrayValue } from "../values.js";
 import { foreignKeyFor, type ForeignKeyInfo, type TableInfo } from "./catalog.js";
 
 export interface RowDetail {
@@ -22,16 +23,24 @@ export interface RowDetailDeps {
 
 /** The value written out in full — JSON re-indented where it parses, dates as instants. */
 export function detailText(value: QueryValue): string {
-  if (value === null) return "NULL";
-  if (value instanceof Date) return dateIsoString(value);
-  if (typeof value === "string" && /^\s*[[{]/.test(value)) {
-    try {
-      return JSON.stringify(parseJson(value), null, 2);
-    } catch {
-      return value;
+  const raw: unknown = value;
+  if (raw === null || raw === undefined) return "NULL";
+  if (raw instanceof Date) return dateIsoString(raw);
+  if (raw instanceof Uint8Array) return byteaHex(raw);
+  if (Array.isArray(raw)) return formatArrayValue(raw);
+  if (typeof raw === "bigint") return raw.toString();
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
+  if (typeof raw === "string") {
+    if (/^\s*[[{]/.test(raw)) {
+      try {
+        return JSON.stringify(parseJson(raw), null, 2);
+      } catch {
+        return raw;
+      }
     }
+    return raw;
   }
-  return String(value);
+  return JSON.stringify(raw);
 }
 
 /** Relationships whose parent side is this table: the child rows that point at a row of it. */
@@ -56,11 +65,21 @@ export function createRowDetail(deps: RowDetailDeps): RowDetail {
   const title = el("span", { class: "side-title", text: "Row" });
   const close = iconButton("side-toggle", "Hide the row", icons.chevronRight);
   const body = el("div", { class: "detail-body" });
-  const node = el("div", { class: "detail side" }, [
-    el("div", { class: "side-head" }, [title, el("span", { class: "spacer" }), close]),
-    body,
-  ]);
+  const node = el(
+    "div",
+    {
+      class: "detail side",
+      attrs: { role: "complementary", "aria-label": "Row details" },
+    },
+    [el("div", { class: "side-head" }, [title, el("span", { class: "spacer" }), close]), body],
+  );
   close.addEventListener("click", () => {
+    deps.onClose();
+  });
+  node.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
     deps.onClose();
   });
 

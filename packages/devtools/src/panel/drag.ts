@@ -20,8 +20,10 @@ export interface DragDeps {
  * sits inside a control — the column resizer on a sortable header, which is a button — still
  * drags: the press was on the handle, not on the control around it.
  */
-export function draggable(handle: HTMLElement, deps: DragDeps): void {
-  handle.addEventListener("pointerdown", (event: PointerEvent) => {
+export function draggable(handle: HTMLElement, deps: DragDeps): () => void {
+  let activeEnd: (() => void) | undefined;
+
+  const onPointerDown = (event: PointerEvent): void => {
     if (event.button !== 0) return;
     if (event.target instanceof Element) {
       const control = event.target.closest("button, input, select, a");
@@ -48,11 +50,25 @@ export function draggable(handle: HTMLElement, deps: DragDeps): void {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", end);
       window.removeEventListener("pointercancel", end);
-      if (captured) handle.releasePointerCapture(pointerId);
+      activeEnd = undefined;
+      if (captured) {
+        try {
+          handle.releasePointerCapture(pointerId);
+        } catch {
+          // Pointer may already be released if the handle was detached mid-drag.
+        }
+      }
       deps.onEnd?.();
     };
+    activeEnd = end;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
-  });
+  };
+
+  handle.addEventListener("pointerdown", onPointerDown);
+  return () => {
+    handle.removeEventListener("pointerdown", onPointerDown);
+    activeEnd?.();
+  };
 }

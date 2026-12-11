@@ -1,0 +1,312 @@
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ConfirmLayer, ConfirmRequest } from "../confirm.js";
+import { el } from "../dom.js";
+import type {
+  DevtoolsIntegrityReport,
+  DevtoolsMemoryStats,
+  DevtoolsReindexReport,
+  DevtoolsStorageStats,
+} from "../target.js";
+import { createStorageView, isStorageTarget, type StorageTarget } from "./storage-view.js";
+
+function sampleMemory(overrides: Partial<DevtoolsMemoryStats> = {}): DevtoolsMemoryStats {
+  return {
+    usedBytes: 24 * 1024 * 1024,
+    capBytes: 64 * 1024 * 1024,
+    peakBytes: 32 * 1024 * 1024,
+    reserveBytes: 4 * 1024 * 1024,
+    permanentBytes: 2 * 1024 * 1024,
+    loanedBytes: 1024 * 1024,
+    waitingRequests: 0,
+    waitingBytes: 0,
+    retainedBytes: 512 * 1024,
+    cacheResidentBytes: 8 * 1024 * 1024,
+    memtableBytes: 6 * 1024 * 1024,
+    frozenMemtableBytes: 2 * 1024 * 1024,
+    borrowedChunkBytes: 64 * 1024,
+    queues: {
+      loans: 0,
+      reads: 2,
+      holders: 1,
+      session: 0,
+      admissions: 0,
+      turnstile: 0,
+    },
+    ...overrides,
+  };
+}
+
+function sampleStorage(overrides: Partial<DevtoolsStorageStats> = {}): DevtoolsStorageStats {
+  return {
+    appliedLsn: 105,
+    durableLsn: 102,
+    logBytes: 4096,
+    memtableBytes: 6 * 1024 * 1024,
+    frozenMemtables: 1,
+    frozenMemtableBytes: 2 * 1024 * 1024,
+    borrowedChunkBytes: 0,
+    repointedReaders: 2,
+    repointPins: 3,
+    levelZeroRuns: 4,
+    garbageBytes: 128 * 1024,
+    pins: 2,
+    oldestPin: { label: "query:orders", ageMs: 2450 },
+    backpressure: true,
+    retainedBytes: 512 * 1024,
+    cacheResidentBytes: 8 * 1024 * 1024,
+    ...overrides,
+  };
+}
+
+function makeTarget(overrides: Partial<StorageTarget> = {}): StorageTarget {
+  return {
+    listTables: async () => [],
+    query: async () => ({ columns: [], columnDomains: [], rows: [] }),
+    explain: async () => "",
+    execute: async () => ({ kind: "rows", result: { columns: [], columnDomains: [], rows: [] } }),
+    ...overrides,
+  };
+}
+
+function makeConfirm(answer: boolean): { confirm: ConfirmLayer; asked: ConfirmRequest[] } {
+  const asked: ConfirmRequest[] = [];
+  return {
+    asked,
+    confirm: {
+      node: el("div"),
+      ask: async (request) => {
+        asked.push(request);
+        return answer;
+      },
+      dismiss: () => undefined,
+    },
+  };
+}
+
+function buttonByText(root: HTMLElement, text: string): HTMLButtonElement {
+  const found = [...root.querySelectorAll("button")].find((button) => button.textContent === text);
+  if (found === undefined) throw new Error(`missing button: ${text}`);
+  return found;
+}
+
+afterEach(() => {
+  document.body.replaceChildren();
+});
+
+describe("isStorageTarget", () => {
+  it("recognizes targets exposing any 0.x or 1.0 diagnostic method", () => {
+    expect(isStorageTarget(makeTarget())).toBe(false);
+    expect(isStorageTarget(makeTarget({ memoryStats: async () => sampleMemory() }))).toBe(true);
+    expect(isStorageTarget(makeTarget({ storageStats: async () => sampleStorage() }))).toBe(true);
+    expect(
+      isStorageTarget(
+        makeTarget({
+          checkIntegrity: async () => ({ ok: true }),
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isStorageTarget(
+        makeTarget({
+          reindex: async () => ({ rebuilt: [], stillInvalid: [], changedTableIds: [] }),
+        }),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("Storage & Diagnostics view", () => {
+  it("renders memoryStats progress bar, breakdown, queue depths, and 1.0 storageStats", async () => {
+    const checkIntegrity = vi.fn(async () => ({
+      ok: true,
+      storageOk: true,
+      storageError: null,
+      invalidIndexes: [],
+      corruptIndexes: [],
+      issues: [],
+      checkedTables: 1,
+      checkedIndexes: 1,
+    }));
+    const target = makeTarget({
+      memoryStats: async () => sampleMemory({ waitingRequests: 3, waitingBytes: 2048 }),
+      storageStats: async () => sampleStorage(),
+      checkIntegrity,
+    });
+    const view = createStorageView(target);
+    document.body.append(view.node);
+
+    await view.refresh();
+
+    // Never auto-runs checkIntegrity on tab open / refresh!
+    expect(checkIntegrity).not.toHaveBeenCalled();
+
+    const meter = view.node.querySelector<HTMLElement>('[role="progressbar"]');
+    expect(meter).not.toBeNull();
+    expect(meter?.getAttribute("aria-valuenow")).toBe(String(24 * 1024 * 1024));
+    expect(meter?.getAttribute("aria-valuemax")).toBe(String(64 * 1024 * 1024));
+    expect(meter?.querySelector<HTMLElement>(".diag-meter-fill")?.style.width).toBe("37.5%");
+    expect(meter?.querySelector<HTMLElement>(".diag-meter-peak")?.style.left).toBe("50.0%");
+
+    const text = view.node.textContent;
+    expect(text).toContain("38% · 24 MB / 64 MB");
+    expect(text).toContain("3 waiting · 2.0 KB");
+    expect(text).toContain("reads");
+    expect(text).toContain("105 / 102 (3 pending)");
+    expect(text).toContain("query:orders (2.5s)");
+    expect(text).toContain("active");
+    expect(text).toContain("128 KB");
+    expect(view.node.querySelectorAll(".diag-queue.active")).toHaveLength(2);
+    view.destroy();
+  });
+
+  it("runs checkIntegrity on explicit click with verifyIndexes toggle and surfaces issues", async () => {
+    const report: DevtoolsIntegrityReport = {
+      ok: false,
+      storageOk: true,
+      storageError: null,
+      checkedTables: 3,
+      checkedIndexes: 5,
+      invalidIndexes: [{ table: "orders", index: "idx_orders_note", tableId: 1, indexId: 7 }],
+      corruptIndexes: [
+        {
+          table: "orders",
+          index: "idx_orders_date",
+          tableId: 1,
+          indexId: 8,
+          missingEntries: 2,
+          orphanEntries: null,
+        },
+      ],
+      issues: ["index orders.idx_orders_note is invalid", "index orders.idx_orders_date mismatch"],
+    };
+    const checkIntegrity = vi.fn(async () => report);
+    const target = makeTarget({
+      checkIntegrity,
+    });
+    const view = createStorageView(target);
+    document.body.append(view.node);
+
+    const checkbox = view.node.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(checkbox?.checked).toBe(true);
+    if (checkbox !== null) checkbox.checked = false;
+
+    buttonByText(view.node, "Check Integrity").click();
+    await vi.waitFor(() => {
+      expect(checkIntegrity).toHaveBeenCalledTimes(1);
+    });
+    expect(checkIntegrity).toHaveBeenCalledWith(expect.objectContaining({ verifyIndexes: false }));
+
+    const text = view.node.textContent;
+    expect(text).toContain("FAIL · Issues found");
+    expect(text).toContain("orders.idx_orders_note");
+    expect(text).toContain("orders.idx_orders_date");
+    expect(text).toContain("missing: 2 · orphan: aborted");
+    expect(text).toContain("index orders.idx_orders_note is invalid");
+    view.destroy();
+  });
+
+  it("gates reindex by write permission and requires confirmation before rebuilding", async () => {
+    const reindexResult: DevtoolsReindexReport = {
+      rebuilt: [{ table: "orders", index: "idx_orders_note", tableId: 1, indexId: 9 }],
+      stillInvalid: [],
+      changedTableIds: [1],
+    };
+    const reindex = vi.fn(async () => reindexResult);
+    const checkIntegrity = vi.fn(async (): Promise<DevtoolsIntegrityReport> => ({
+      ok: false,
+      storageOk: true,
+      storageError: null,
+      checkedTables: 1,
+      checkedIndexes: 1,
+      invalidIndexes: [{ table: "orders", index: "idx_orders_note", tableId: 1, indexId: 7 }],
+      corruptIndexes: [],
+      issues: ["invalid index"],
+    }));
+
+    // 1. Read-only mode disables reindex actions and never calls target.reindex()
+    const readOnlyView = createStorageView(
+      makeTarget({
+        checkIntegrity,
+        reindex,
+      }),
+      { write: false },
+    );
+    document.body.append(readOnlyView.node);
+    const disabledAll = buttonByText(readOnlyView.node, "Reindex all");
+    expect(disabledAll.disabled).toBe(true);
+    disabledAll.click();
+    expect(reindex).not.toHaveBeenCalled();
+
+    buttonByText(readOnlyView.node, "Check Integrity").click();
+    await vi.waitFor(() => {
+      expect(readOnlyView.node.textContent).toContain("orders.idx_orders_note");
+    });
+    const perIndexReadOnly = buttonByText(readOnlyView.node, "Reindex");
+    expect(perIndexReadOnly.disabled).toBe(true);
+    readOnlyView.destroy();
+    document.body.replaceChildren();
+
+    // 2. Write enabled + declined confirmation -> does not call reindex
+    const declined = makeConfirm(false);
+    const declinedView = createStorageView(makeTarget({ reindex }), {
+      confirm: declined.confirm,
+      write: true,
+    });
+    document.body.append(declinedView.node);
+    buttonByText(declinedView.node, "Reindex all").click();
+    await vi.waitFor(() => {
+      expect(declined.asked).toHaveLength(1);
+      expect(declinedView.node.querySelector(".statusbar")?.textContent).toBe("reindex cancelled");
+    });
+    expect(reindex).not.toHaveBeenCalled();
+    declinedView.destroy();
+    document.body.replaceChildren();
+
+    // 3. Write enabled + confirmed per-index rebuild -> calls reindex(table, index) + onCatalogChange
+    const confirmed = makeConfirm(true);
+    const onCatalogChange = vi.fn(async () => undefined);
+    const writeView = createStorageView(
+      makeTarget({
+        checkIntegrity,
+        reindex,
+      }),
+      { confirm: confirmed.confirm, write: true, onCatalogChange },
+    );
+    document.body.append(writeView.node);
+    buttonByText(writeView.node, "Check Integrity").click();
+    await vi.waitFor(() => {
+      expect(writeView.node.textContent).toContain("orders.idx_orders_note");
+    });
+    buttonByText(writeView.node, "Reindex").click();
+    await vi.waitFor(() => {
+      expect(reindex).toHaveBeenCalledWith("orders", "idx_orders_note", expect.anything());
+    });
+    expect(confirmed.asked[0]?.title).toBe("Reindex orders.idx_orders_note");
+    expect(writeView.node.textContent).toContain("1 rebuilt");
+    expect(onCatalogChange).toHaveBeenCalledTimes(1);
+    writeView.destroy();
+  });
+
+  it("aborts in-flight diagnostic calls on destroy without mutating detached DOM", async () => {
+    let seenSignal: AbortSignal | undefined;
+    let resolveStats: ((value: DevtoolsMemoryStats) => void) | undefined;
+    const view = createStorageView(
+      makeTarget({
+        memoryStats: (options) => {
+          seenSignal = options?.signal;
+          return new Promise<DevtoolsMemoryStats>((resolve) => {
+            resolveStats = resolve;
+          });
+        },
+      }),
+    );
+    const pending = view.refresh();
+    expect(seenSignal?.aborted).toBe(false);
+    view.destroy();
+    expect(seenSignal?.aborted).toBe(true);
+    resolveStats?.(sampleMemory());
+    await pending;
+    expect(view.node.querySelector('[role="progressbar"]')).toBeNull();
+  });
+});
