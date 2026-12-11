@@ -1,3 +1,14 @@
 /** Internal native storage entry; no open, worker installation or 0.x fallback on import. */
-export { createOpfsBackend } from "../../../storage/opfs.js";
-export type { OpfsBackendOptions, OpfsDirectoryLike } from "../../../storage/opfs.js";
+export {
+  createOpfsBackend,
+  deleteOpfsDatabase,
+  OPFS_NAMESPACE,
+  DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
+} from "../../../storage/opfs.js";
+export type {
+  DeleteLockManagerLike,
+  DeleteOpfsDatabaseOptions,
+  OpfsBackendOptions,
+  OpfsDirectoryLike,
+  OpfsRootDirectoryLike,
+} from "../../../storage/opfs.js";

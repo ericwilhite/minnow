@@ -56,6 +56,7 @@
  * Missing identifies a fresh store; malformed/exhausted records refuse, never reset.
  */
 import { followAbort } from "../signals.js";
+import { validateStoreName } from "../store-name.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { checkLogHeaderSlots } from "./durable-header.js";
 import {
@@ -82,9 +83,12 @@ import {
 import { type PublicationGate, type LockManagerLike } from "./fence.js";
 import { acquireNative, NativeAuthority } from "./native-fence.js";
 import {
+  DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
   encodeOwnerIdentity,
   storedIdentity,
   requireIdentity,
+  withExclusiveDeleteLock,
+  type DeleteLockManagerLike,
   type OwnerIdentity,
 } from "./owner-identity.js";
 import { ByteStore, inOrder } from "./idb-bytes.js";
@@ -1627,4 +1631,115 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       return new IdbScratch(own(lease));
     },
   };
+}
+
+/** The 1.0 IndexedDB database name prefix; 0.x stores are unprefixed and never touched here. */
+export const INDEXEDDB_PREFIX = "minnow-core:";
+
+/** Default bound to wait if IndexedDB reports `onblocked` during deletion. */
+export const DEFAULT_IDB_DELETE_BLOCKED_MS = 5_000;
+
+export { DEFAULT_DELETE_IN_USE_TIMEOUT_MS, type DeleteLockManagerLike };
+
+export interface DeleteIndexedDbDatabaseOptions {
+  /** IndexedDB factory; defaults to `globalThis.indexedDB`. */
+  readonly indexedDB?: IDBFactory;
+  /** Web Locks manager used to serialize deletions and refuse while an owner lock is held. */
+  readonly locks?: DeleteLockManagerLike;
+  /** How long to wait for a closing owner before refusing (default: `DEFAULT_DELETE_IN_USE_TIMEOUT_MS`). */
+  readonly inUseTimeoutMs?: number;
+  /** Optional abort signal checked before platform access and while deletion is pending. */
+  readonly signal?: AbortSignal;
+  /** How long to wait after `onblocked` before failing (default: `DEFAULT_IDB_DELETE_BLOCKED_MS`). */
+  readonly blockedTimeoutMs?: number;
+}
+
+/** Internal unlocked IndexedDB deletion used by `deleteIndexedDbDatabase` and `select.ts:deleteDatabase`. */
+export async function deleteIndexedDbUnlocked(
+  name: string,
+  factory: IDBFactory,
+  blockedTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const prefixed = `${INDEXEDDB_PREFIX}${name}`;
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let blockedTimer: ReturnType<typeof setTimeout> | undefined;
+    let unwatch: (() => void) | undefined;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (blockedTimer !== undefined) clearTimeout(blockedTimer);
+      unwatch?.();
+      fn();
+    };
+    if (signal !== undefined) {
+      unwatch = followAbort(signal, () => {
+        finish(() => {
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- AbortSignal.reason may be any caller value.
+          reject(signal.reason);
+        });
+      });
+    }
+    const request = factory.deleteDatabase(prefixed);
+    request.onsuccess = () => {
+      finish(resolve);
+    };
+    request.onerror = () => {
+      finish(() => {
+        reject(request.error ?? new Error(`Cannot delete IndexedDB "${prefixed}"`));
+      });
+    };
+    request.onblocked = () => {
+      if (settled || blockedTimer !== undefined) return;
+      const failBlocked = () => {
+        finish(() => {
+          reject(
+            new Error(
+              `IndexedDB "${prefixed}" delete is blocked by an open connection (outcome unknown: the browser delete request cannot be cancelled and will complete once connections close)`,
+            ),
+          );
+        });
+      };
+      if (blockedTimeoutMs === 0) failBlocked();
+      else blockedTimer = setTimeout(failBlocked, blockedTimeoutMs);
+    };
+  });
+}
+
+/**
+ * Deletes a 1.0 IndexedDB database (`minnow-core:<name>`). Validates the name before touching the
+ * platform, coordinates via Web Locks to refuse *before* calling `indexedDB.deleteDatabase` while
+ * an owner or client liveness lock is held, succeeds idempotently when absent, and never touches
+ * unprefixed 0.x databases.
+ *
+ * Limit: owner-elected databases acquire `minnow:<name>:host` before opening IndexedDB, so
+ * deletion always sees them; callers using low-level `createIndexedDbBackend().acquire()` directly
+ * (outside `OwnerHost`) open the IDB connection during `inspect()` before acquiring the fence
+ * lock, and must ensure no concurrent raw `acquire()` is in flight while deleting.
+ */
+export async function deleteIndexedDbDatabase(
+  name: string,
+  options: DeleteIndexedDbDatabaseOptions = {},
+): Promise<void> {
+  validateStoreName(name);
+  const { signal, blockedTimeoutMs = DEFAULT_IDB_DELETE_BLOCKED_MS } = options;
+  if (!Number.isSafeInteger(blockedTimeoutMs) || blockedTimeoutMs < 0)
+    throw new RangeError("blockedTimeoutMs must be a non-negative safe integer");
+  signal?.throwIfAborted();
+  await withExclusiveDeleteLock(
+    name,
+    {
+      ...(options.locks === undefined ? {} : { locks: options.locks }),
+      ...(options.inUseTimeoutMs === undefined ? {} : { inUseTimeoutMs: options.inUseTimeoutMs }),
+      ...(signal === undefined ? {} : { signal }),
+    },
+    async () => {
+      const factory =
+        options.indexedDB ?? (globalThis as { readonly indexedDB?: IDBFactory }).indexedDB;
+      if (factory === undefined) return;
+      await deleteIndexedDbUnlocked(name, factory, blockedTimeoutMs, signal);
+    },
+  );
 }

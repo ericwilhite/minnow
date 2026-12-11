@@ -26,16 +26,32 @@ import { validateStoreName, encodeStoreName } from "../store-name.js";
 import type { StorageBackend } from "./contract.js";
 import type { LockManagerLike } from "./fence.js";
 import { openIndexedDb } from "./idb-like.js";
-import { createIndexedDbBackend, type IndexedDbBackendOptions } from "./indexeddb.js";
+import {
+  createIndexedDbBackend,
+  DEFAULT_IDB_DELETE_BLOCKED_MS,
+  deleteIndexedDbUnlocked,
+  INDEXEDDB_PREFIX,
+  type IndexedDbBackendOptions,
+} from "./indexeddb.js";
 import { indexedDbStores, LegacyDataError, refuseLegacyIndexedDb } from "./legacy-data.js";
 import { MemoryBackend } from "./memory-store.js";
-import { createOpfsBackend, webLocks, type OpfsDirectoryLike } from "./opfs.js";
+import {
+  createOpfsBackend,
+  OPFS_NAMESPACE,
+  removeOpfsDatabaseUnlocked,
+  webLocks,
+  type OpfsDirectoryLike,
+  type OpfsRootDirectoryLike,
+} from "./opfs.js";
+import {
+  DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
+  withExclusiveDeleteLock,
+  type DeleteLockManagerLike,
+} from "./owner-identity.js";
 
 export { LegacyDataError } from "./legacy-data.js";
 export { StoreConflictError };
-
-export const OPFS_NAMESPACE = "minnow-core";
-export const INDEXEDDB_PREFIX = "minnow-core:";
+export { OPFS_NAMESPACE, INDEXEDDB_PREFIX, DEFAULT_DELETE_IN_USE_TIMEOUT_MS };
 /** The pre-reset engine's layout. */
 export const LEGACY_OPFS_NAMESPACE = "minnowdb";
 /** OPFS refusals that mean "this context has no OPFS" (observed in the private modes). */
@@ -168,4 +184,58 @@ export async function chooseBackend(
     backend: new MemoryBackend({ locks, name: `minnow:${name}` }),
     opfsRefused,
   };
+}
+
+export interface DeleteDatabaseOptions {
+  /** Optional abort signal checked before platform access and during deletion. */
+  readonly signal?: AbortSignal;
+  /** How long to wait for a closing owner lock before refusing deletion. */
+  readonly inUseTimeoutMs?: number;
+  /** How long to wait if IndexedDB deletion reports `onblocked`. */
+  readonly blockedTimeoutMs?: number;
+}
+
+/**
+ * Deletes a 1.0 database from all available persistent backends on `platform` (OPFS
+ * `minnow-core/<encoded>` and/or IndexedDB `minnow-core:<name>`). Validates the name first,
+ * coordinates via Web Locks to refuse while an owner is open, succeeds idempotently when absent
+ * or in memory-only contexts, and never touches the 0.x `minnowdb/` namespace or unprefixed 0.x
+ * IndexedDB databases.
+ */
+export async function deleteDatabase(
+  name: string,
+  platform: StoragePlatform = globalThis,
+  options: DeleteDatabaseOptions = {},
+): Promise<void> {
+  const encoded = encodeStoreName(name);
+  const { signal, blockedTimeoutMs = DEFAULT_IDB_DELETE_BLOCKED_MS } = options;
+  if (!Number.isSafeInteger(blockedTimeoutMs) || blockedTimeoutMs < 0)
+    throw new RangeError("blockedTimeoutMs must be a non-negative safe integer");
+  signal?.throwIfAborted();
+  const locks = platform.navigator?.locks as DeleteLockManagerLike | undefined;
+  await withExclusiveDeleteLock(
+    name,
+    {
+      ...(locks === undefined ? {} : { locks }),
+      ...(options.inUseTimeoutMs === undefined ? {} : { inUseTimeoutMs: options.inUseTimeoutMs }),
+      ...(signal === undefined ? {} : { signal }),
+    },
+    async () => {
+      let root: OpfsRootDirectoryLike | null = null;
+      const getDirectory = platform.navigator?.storage?.getDirectory;
+      if (getDirectory !== undefined) {
+        try {
+          root = (await getDirectory.call(platform.navigator?.storage)) as OpfsRootDirectoryLike;
+        } catch (error) {
+          if (!REFUSALS.has(errorName(error))) throw error;
+        }
+      }
+      if (root !== null) {
+        await removeOpfsDatabaseUnlocked(encoded, root, signal);
+      }
+      if (platform.indexedDB !== undefined) {
+        await deleteIndexedDbUnlocked(name, platform.indexedDB, blockedTimeoutMs, signal);
+      }
+    },
+  );
 }

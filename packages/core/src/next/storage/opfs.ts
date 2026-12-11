@@ -42,6 +42,7 @@
  * other opener would block the owner.
  */
 import { followAbort } from "../signals.js";
+import { encodeStoreName } from "../store-name.js";
 import {
   ROOT_SLOT_MAX_BYTES,
   DURABLE_READER_VERSION,
@@ -71,6 +72,7 @@ import {
 } from "./fence.js";
 import { acquireNative, NativeAuthority } from "./native-fence.js";
 import {
+  DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
   EMPTY_IDENTITY,
   OWNER_IDENTITY_BYTES,
   decodeOwnerIdentity,
@@ -78,6 +80,8 @@ import {
   requireIdentity,
   sameIdentity,
   identityFromNames,
+  withExclusiveDeleteLock,
+  type DeleteLockManagerLike,
   type OwnerIdentity,
 } from "./owner-identity.js";
 import { refuseLegacyOpfs } from "./legacy-data.js";
@@ -728,6 +732,91 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
       );
     },
   };
+}
+
+/** The 1.0 OPFS root subdirectory; 0.x stores live under `minnowdb/` and are never touched here. */
+export const OPFS_NAMESPACE = "minnow-core";
+
+/** Minimal OPFS root handle shape used to delete a 1.0 database directory. */
+export interface OpfsRootDirectoryLike {
+  getDirectoryHandle(
+    name: string,
+    options?: { create?: boolean },
+  ): Promise<{
+    removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
+  }>;
+}
+
+export { DEFAULT_DELETE_IN_USE_TIMEOUT_MS, type DeleteLockManagerLike };
+
+export interface DeleteOpfsDatabaseOptions {
+  /** OPFS root directory; defaults to `navigator.storage.getDirectory()`. */
+  readonly root?: OpfsRootDirectoryLike;
+  /** Web Locks manager used to serialize deletions and refuse while an owner lock is held. */
+  readonly locks?: DeleteLockManagerLike;
+  /** How long to wait for a closing owner before refusing (default: `DEFAULT_DELETE_IN_USE_TIMEOUT_MS`). */
+  readonly inUseTimeoutMs?: number;
+  /** Optional abort signal checked before platform access and before deletion. */
+  readonly signal?: AbortSignal;
+}
+
+/** Internal unlocked OPFS removal used by `deleteOpfsDatabase` and `select.ts:deleteDatabase`. */
+export async function removeOpfsDatabaseUnlocked(
+  encoded: string,
+  root: OpfsRootDirectoryLike,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  let namespace: {
+    removeEntry(entryName: string, opts?: { recursive?: boolean }): Promise<void>;
+  };
+  try {
+    namespace = await root.getDirectoryHandle(OPFS_NAMESPACE, { create: false });
+  } catch (error) {
+    if (errorName(error) === "NotFoundError") return;
+    throw error;
+  }
+  signal?.throwIfAborted();
+  try {
+    await namespace.removeEntry(encoded, { recursive: true });
+  } catch (error) {
+    if (errorName(error) === "NotFoundError") return;
+    throw error;
+  }
+}
+
+/**
+ * Deletes a 1.0 OPFS database (`minnow-core/<encoded>`). Validates the name before touching the
+ * platform, coordinates via Web Locks to refuse while an owner is open, succeeds idempotently when
+ * absent, and never touches the 0.x `minnowdb/` namespace.
+ */
+export async function deleteOpfsDatabase(
+  name: string,
+  options: DeleteOpfsDatabaseOptions = {},
+): Promise<void> {
+  const encoded = encodeStoreName(name);
+  options.signal?.throwIfAborted();
+  await withExclusiveDeleteLock(
+    name,
+    {
+      ...(options.locks === undefined ? {} : { locks: options.locks }),
+      ...(options.inUseTimeoutMs === undefined ? {} : { inUseTimeoutMs: options.inUseTimeoutMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
+    async () => {
+      let root: OpfsRootDirectoryLike;
+      if (options.root !== undefined) {
+        root = options.root;
+      } else {
+        const storage = (
+          globalThis as { navigator?: { storage?: { getDirectory?: () => Promise<unknown> } } }
+        ).navigator?.storage;
+        if (typeof storage?.getDirectory !== "function") return;
+        root = (await storage.getDirectory()) as OpfsRootDirectoryLike;
+      }
+      await removeOpfsDatabaseUnlocked(encoded, root, options.signal);
+    },
+  );
 }
 
 /** The slice of `navigator.locks` the adapter uses. */

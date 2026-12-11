@@ -135,3 +135,159 @@ export function identityFromNames(
   if (found !== undefined) requireIdentityCapabilities(found);
   return found;
 }
+
+/** Default wait (ms) for a closing owner to release its locks before deletion refuses. */
+export const DEFAULT_DELETE_IN_USE_TIMEOUT_MS = 1_000;
+
+/** Minimal `navigator.locks` surface used to coordinate database deletion. */
+export interface DeleteLockManagerLike {
+  query?(): Promise<{ held?: ReadonlyArray<{ name?: string }> }>;
+  request(
+    name: string,
+    options: { signal?: AbortSignal; ifAvailable?: boolean },
+    callback: (lock: unknown) => Promise<void>,
+  ): Promise<unknown>;
+}
+
+/** Host election lock name (`owner/election.ts:hostLockName`) acquired exclusively during deletion. */
+export function deleteHostLockName(name: string): string {
+  return `minnow:${name}:host`;
+}
+
+/** Whether any held Web Lock indicates an active storage fence, backend lease, or client liveness lock for `name`. */
+export function isStorageFenceHeld(name: string, heldNames: readonly string[]): boolean {
+  const fencePrefix = `minnow-owner:${String(name.length)}:${name}:`;
+  const gatePrefix = `minnow-gate:${fencePrefix}`;
+  const ownerLock = `minnow:${name}`;
+  const clientPrefix = `minnow:${name}:client:`;
+  for (const held of heldNames) {
+    if (
+      held.startsWith(fencePrefix) ||
+      held.startsWith(gatePrefix) ||
+      held === ownerLock ||
+      held.startsWith(clientPrefix)
+    )
+      return true;
+  }
+  return false;
+}
+
+function inUseDeleteError(name: string): Error {
+  return new Error(
+    `Cannot delete database "${name}" while it is open; close all connections first`,
+  );
+}
+
+async function waitForLockPoll(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- AbortSignal.reason may be any caller value.
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function waitForStorageFencesToClear(
+  name: string,
+  locks: DeleteLockManagerLike,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (typeof locks.query !== "function") return;
+  for (;;) {
+    signal?.throwIfAborted();
+    const snapshot = await locks.query();
+    const heldNames =
+      snapshot.held?.flatMap(({ name: lockName }) => (lockName === undefined ? [] : [lockName])) ??
+      [];
+    if (!isStorageFenceHeld(name, heldNames)) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw inUseDeleteError(name);
+    await waitForLockPoll(Math.min(25, remaining), signal);
+  }
+}
+
+/**
+ * Acquires the database's exclusive host lock (`minnow:<name>:host`) and waits (up to
+ * `inUseTimeoutMs`) for any active storage fence or client liveness locks to clear *before*
+ * touching OPFS or calling `indexedDB.deleteDatabase`. Holding the host lock while `run` executes
+ * also prevents concurrent tabs from electing a new owner mid-deletion. Falls back to
+ * `globalThis.navigator?.locks` whenever `options.locks` is omitted.
+ */
+export async function withExclusiveDeleteLock<T>(
+  name: string,
+  options: {
+    readonly locks?: DeleteLockManagerLike;
+    readonly inUseTimeoutMs?: number;
+    readonly signal?: AbortSignal;
+  },
+  run: () => Promise<T>,
+): Promise<T> {
+  const { signal, inUseTimeoutMs = DEFAULT_DELETE_IN_USE_TIMEOUT_MS } = options;
+  if (!Number.isSafeInteger(inUseTimeoutMs) || inUseTimeoutMs < 0)
+    throw new RangeError("inUseTimeoutMs must be a non-negative safe integer");
+  signal?.throwIfAborted();
+  const locks =
+    options.locks ??
+    (globalThis as { readonly navigator?: { readonly locks?: DeleteLockManagerLike } }).navigator
+      ?.locks;
+  if (locks === undefined || typeof locks.request !== "function") {
+    return run();
+  }
+
+  const hostLock = deleteHostLockName(name);
+  const deadline = Date.now() + inUseTimeoutMs;
+
+  if (inUseTimeoutMs === 0) {
+    let result!: T;
+    await locks.request(hostLock, { ifAvailable: true }, async (lock) => {
+      if (lock === null) throw inUseDeleteError(name);
+      await waitForStorageFencesToClear(name, locks, deadline, signal);
+      signal?.throwIfAborted();
+      result = await run();
+    });
+    return result;
+  }
+
+  const lockAbort = new AbortController();
+  const state = { entered: false, timedOut: false };
+  const onCallerAbort = () => {
+    if (!state.entered) lockAbort.abort(signal?.reason);
+  };
+  signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    if (!state.entered) {
+      state.timedOut = true;
+      lockAbort.abort(inUseDeleteError(name));
+    }
+  }, inUseTimeoutMs);
+
+  try {
+    let result!: T;
+    await locks.request(hostLock, { signal: lockAbort.signal }, async () => {
+      state.entered = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onCallerAbort);
+      await waitForStorageFencesToClear(name, locks, deadline, signal);
+      signal?.throwIfAborted();
+      result = await run();
+    });
+    return result;
+  } catch (error) {
+    if (!state.entered) {
+      if (signal?.aborted) throw signal.reason;
+      if (state.timedOut) throw inUseDeleteError(name);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
