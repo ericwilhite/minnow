@@ -316,6 +316,30 @@ function countMap(from?: Readonly<Record<string, number>>): Record<string, numbe
   return Object.assign(Object.create(null) as Record<string, number>, from);
 }
 
+export interface MemoryStats {
+  readonly usedBytes: number;
+  readonly capBytes: number;
+  readonly peakBytes: number;
+  readonly reserveBytes: number;
+  readonly permanentBytes: number;
+  readonly loanedBytes: number;
+  readonly waitingRequests: number;
+  readonly waitingBytes: number;
+  readonly retainedBytes: number;
+  readonly cacheResidentBytes: number;
+  readonly memtableBytes: number;
+  readonly frozenMemtableBytes: number;
+  readonly borrowedChunkBytes: number;
+  readonly queues: {
+    readonly loans: number;
+    readonly reads: number;
+    readonly holders: number;
+    readonly session: number;
+    readonly admissions: number;
+    readonly turnstile: number;
+  };
+}
+
 /** Owner-local schema entry point; the transport client remains a separate composition. */
 export interface CatalogOwnerEngine extends OwnerEngine {
   /** Exclusive replacement only: no session or execution may survive this swap. */
@@ -655,6 +679,74 @@ class ComposedEngine implements CatalogOwnerEngine {
     if (op === "catalog")
       return Promise.resolve(structuredClone(inspectCatalog(this.#options.writePath.catalog)));
     if (op === "storageStats") return Promise.resolve({ ...this.#options.writePath.stats() });
+    if (op === "memoryStats") {
+      if (args.length !== 0) return Promise.reject(new TypeError("Invalid memoryStats arguments"));
+      const governor = this.#options.governor;
+      const write = this.#options.writePath.stats();
+      const permanentBytes =
+        "permanentBytes" in governor && typeof governor.permanentBytes === "number"
+          ? governor.permanentBytes
+          : 0;
+      const loanedBytes =
+        "loanedBytes" in governor && typeof governor.loanedBytes === "number"
+          ? governor.loanedBytes
+          : 0;
+      const rawQueues =
+        "queueLengths" in governor &&
+        typeof governor.queueLengths === "object" &&
+        governor.queueLengths !== null
+          ? (governor.queueLengths as {
+              readonly loans: number;
+              readonly reads: number;
+              readonly holders: number;
+              readonly session: number;
+              readonly admissions: number;
+            })
+          : { loans: 0, reads: 0, holders: 0, session: 0, admissions: 0 };
+      const turnstile =
+        "turnstileWaiters" in governor && typeof governor.turnstileWaiters === "number"
+          ? governor.turnstileWaiters
+          : 0;
+      const stats: MemoryStats = {
+        usedBytes: governor.usedBytes,
+        capBytes: governor.capBytes,
+        peakBytes: governor.peakBytes,
+        reserveBytes: governor.reserveBytes,
+        permanentBytes,
+        loanedBytes,
+        waitingRequests:
+          rawQueues.loans +
+          rawQueues.reads +
+          rawQueues.holders +
+          rawQueues.session +
+          rawQueues.admissions +
+          turnstile,
+        waitingBytes: write.garbageBytes,
+        retainedBytes: write.retainedBytes ?? 0,
+        cacheResidentBytes: write.cacheResidentBytes ?? 0,
+        memtableBytes: write.memtableBytes,
+        frozenMemtableBytes: write.frozenMemtableBytes,
+        borrowedChunkBytes: write.borrowedChunkBytes,
+        queues: {
+          loans: rawQueues.loans,
+          reads: rawQueues.reads,
+          holders: rawQueues.holders,
+          session: rawQueues.session,
+          admissions: rawQueues.admissions,
+          turnstile,
+        },
+      };
+      return Promise.resolve(stats);
+    }
+    if (op === "checkIntegrity") {
+      if (args.length !== 0)
+        return Promise.reject(new TypeError("Invalid checkIntegrity arguments"));
+      if (this.#options.writePath.checkIntegrity === undefined)
+        return Promise.reject(new TypeError("Integrity check is unavailable on this write path"));
+      return this.#options.writePath.checkIntegrity(
+        context?.signal === undefined ? undefined : { signal: context.signal },
+      );
+    }
     return Promise.reject(new TypeError(`Admin operation ${op} is not available yet`));
   }
 

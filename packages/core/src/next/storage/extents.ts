@@ -311,6 +311,13 @@ export type ReachableExtents = ((
     readonly list: ExtentList;
     release(): void;
   };
+  /**
+   * Whether rolling back a damaged `current` extent-list to `previous` is safe and lossless: both
+   * roots belong to the same log incarnation and `current` introduces no staged table or FTS state
+   * absent from `previous` (whose extents would be truncated before WAL replay). Omitting this
+   * forbids rolling back to `previous`.
+   */
+  readonly canRollback?: (current: Uint8Array, previous: Uint8Array, budget: ByteBudget) => boolean;
 };
 
 export interface OpenSpaceOptions extends TaskWork {

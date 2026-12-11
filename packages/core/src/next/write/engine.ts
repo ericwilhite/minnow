@@ -156,6 +156,8 @@ import {
   type Durability,
   type ExtentDeltaResult,
   type ExtentDeltaSink,
+  type IntegrityReport,
+  type InvalidIndexReport,
   type OpenWritePathInput,
   type PinOptions,
   type TableSummary,
@@ -213,7 +215,8 @@ import { MetadataBudget, MetadataPressure, releaseIdle } from "./budget.js";
 import { nativeGroupOptions } from "./group-options.js";
 import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
-import type { StoreSession } from "../storage/contract.js";
+import { OwnershipLostError, StoreClosedError, type StoreSession } from "../storage/contract.js";
+import { checkLogHeaderSlots } from "../storage/durable-header.js";
 import { ExtentListKeeper, type ExtentList } from "../storage/extent-list.js";
 import { ReadDeniedError, type ExtentWriter } from "../storage/extents.js";
 import { PageBudgetError } from "../page/reader.js";
@@ -930,6 +933,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #idleTimer: ReturnType<typeof setTimeout> | null = null;
   /** An idle publication the timer started and that has not finished. */
   #idleRun: Promise<void> | null = null;
+  /** Set after an idle publish retires unclaimed staging so one more idle publish releases R8 waitingBytes. */
+  #unclaimedReclaimPending = false;
   /** `performance.now()` of the last commit (idleness for R10). */
   #lastCommitAt = 0;
   /** True while maintenance (a log recycle) holds the writer slot. */
@@ -1725,6 +1730,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const staged of table.staged)
         this.#nextStagingId = Math.max(this.#nextStagingId, staged.transaction + 1);
     const headers = await session.readLogHeaders();
+    checkLogHeaderSlots(headers, LogCorruptionError);
     let parts: Uint8Array[] = [];
     let unfunded: ReplayMemoryError | null = null;
     /** Bytes of the commit being read that are charged to the row account (its frames' copies,
@@ -5292,6 +5298,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#ftsMutations?.covered(this.#ftsCoveredLsn);
     }
     this.maintenance.buildsSettled += this.#settles.get(root) ?? 0;
+    this.#unclaimedReclaimPending = false;
     const drained = this.#drainedBy.get(root);
     if (drained !== undefined) {
       const gone = new Set(drained);
@@ -6443,6 +6450,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#scheduleFlush();
     this.#scheduleMerge();
     if (this.#appender.end >= this.#logRecycleBytes) this.#maybeRecycle();
+    if (this.#hasUnclaimedStaging()) this.#armIdlePublish();
   }
 
   /** In-flight state; completed counters alone do not identify startup work. */
@@ -6487,6 +6495,71 @@ export class WritePathImpl implements WritePath, EngineHooks {
       backpressure:
         this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES ||
         (this.#mergeMode === "auto" && this.#levelZeroMax() >= this.#stallRuns),
+      retainedBytes: space.retainedBytes,
+      cacheResidentBytes: space.cache.residentBytes,
+    };
+  }
+
+  async checkIntegrity(options?: { readonly signal?: AbortSignal }): Promise<IntegrityReport> {
+    if (this.#closed) throw new WritePathClosedError();
+    options?.signal?.throwIfAborted();
+    const issues: string[] = [];
+    let storageOk = true;
+    let storageError: string | null = null;
+    if (this.#failure !== null) {
+      storageOk = false;
+      storageError = this.#failure.message;
+      issues.push(storageError);
+    } else if (this.#space.failed !== null) {
+      storageOk = false;
+      storageError = this.#space.failed.message;
+      issues.push(storageError);
+    } else {
+      try {
+        await this.#space.audit();
+      } catch (error) {
+        if (
+          options?.signal?.aborted ||
+          error instanceof OwnershipLostError ||
+          error instanceof StoreClosedError
+        )
+          throw error;
+        storageOk = false;
+        storageError = error instanceof Error ? error.message : String(error);
+        issues.push(storageError);
+      }
+    }
+    options?.signal?.throwIfAborted();
+    const invalidIndexes: InvalidIndexReport[] = [];
+    let checkedTables = 0;
+    let checkedIndexes = 0;
+    for (const table of this.#catalog.tables) {
+      checkedTables++;
+      if (!this.#tables.has(table.id))
+        issues.push(
+          `Missing table state for catalog table "${table.name}" (id ${String(table.id)})`,
+        );
+      for (const index of table.indexes) {
+        checkedIndexes++;
+        if (index.invalid === true) {
+          invalidIndexes.push({
+            table: table.name,
+            index: index.name,
+            tableId: table.id,
+            indexId: index.id,
+          });
+          issues.push(`Invalid index "${index.name}" on table "${table.name}"`);
+        }
+      }
+    }
+    return {
+      ok: storageOk && invalidIndexes.length === 0 && issues.length === 0,
+      storageOk,
+      storageError,
+      invalidIndexes,
+      issues,
+      checkedTables,
+      checkedIndexes,
     };
   }
 
@@ -8300,15 +8373,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return idleGarbageOverBound(this.#space, this.#idleGarbageBytes);
   }
 
+  #hasUnclaimedStaging(): boolean {
+    return this.#unclaimedWalks.length > 0 || this.#ftsUnclaimed || this.#pendingRetire.length > 0;
+  }
+
+  #needsIdlePublish(): boolean {
+    return this.#garbageOverBound() || this.#hasUnclaimedStaging() || this.#unclaimedReclaimPending;
+  }
+
   /**
-   * Arms one idle check `IDLE_FLUSH_MS` from now when retired space waits past its bound; called
-   * when maintenance runs out of work. Nothing is armed otherwise, so an idle database with
-   * little garbage has no timer at all.
+   * Arms one idle check `IDLE_FLUSH_MS` from now when retired space waits past its bound or
+   * unclaimed staging from recovery awaits cleanup; called when maintenance runs out of work
+   * and on idle reopen. Nothing is armed otherwise, so an idle database has no timer at all.
    */
   #armIdlePublish(): void {
     if (this.#idleTimer !== null || this.#closed || this.failure !== null || this.#recovering)
       return;
-    if (!this.#garbageOverBound()) return;
+    if (!this.#needsIdlePublish()) return;
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = null;
       // Kept, so close() waits for a publication the timer already started (review B3-p2b-2 B3).
@@ -8339,20 +8420,27 @@ export class WritePathImpl implements WritePath, EngineHooks {
     );
   }
 
-  /** Publishes one no-change root when the database is idle and garbage is over its bound (R10). */
+  /** Publishes one no-change root when idle and garbage is over bound or unclaimed staging awaits cleanup (R10). */
   async #idlePublish(): Promise<void> {
-    if (this.#closed || this.failure !== null || !this.#garbageOverBound()) return;
+    if (this.#closed || this.failure !== null || !this.#needsIdlePublish()) return;
     // Busy (a writer, maintenance, unflushed commits, or a commit within the interval): look
     // again after the interval. Once the publish is made, nothing is armed until garbage returns.
-    if (!this.#idle() || performance.now() - this.#lastCommitAt < IDLE_FLUSH_MS) {
+    if (
+      !this.#idle() ||
+      (this.#lastCommitAt > 0 && performance.now() - this.#lastCommitAt < IDLE_FLUSH_MS)
+    ) {
       this.#armIdlePublish();
       return;
     }
+    const hadUnclaimed = this.#hasUnclaimedStaging();
     // The lock may wait: closed, or garbage reclaimed by a publish meanwhile.
     if (
-      await this.#publishUnchanged("idle publish", () => !this.closed && this.#garbageOverBound())
-    )
+      await this.#publishUnchanged("idle publish", () => !this.closed && this.#needsIdlePublish())
+    ) {
       this.maintenance.idlePublishes += 1;
+      if (hadUnclaimed && this.#space.stats.waitingBytes > 0) this.#unclaimedReclaimPending = true;
+      if (this.#needsIdlePublish()) this.#armIdlePublish();
+    }
   }
 
   /** Publishes one root with no table changes (its FTS checkpoint and index settlements still

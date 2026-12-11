@@ -3,10 +3,10 @@
  * slot changes. This reconstructible scratch never becomes a recovery authority.
  */
 import { pauseIfDue, type TaskWork } from "../task.js";
-import { DATA_ALIGN, StoreCorruptionError } from "./contract.js";
+import { DATA_ALIGN, METADATA_PAGE_BYTES, StoreCorruptionError } from "./contract.js";
 import type { ByteBudget, ExtentRef } from "./extents.js";
 import type { ExtentList } from "./extent-list.js";
-import { MetadataJournal } from "./metadata-journal.js";
+import { MetadataJournal, type ChainWriter } from "./metadata-journal.js";
 import { ExtentPairWriter, openPairs, sortExtents, spoolExtents } from "./metadata-extents.js";
 import { pairPhase, type MetadataWork } from "./metadata-work.js";
 import {
@@ -200,6 +200,13 @@ export async function reconstructMap(
   return (await reconstructState(journal, cache, current, previous, dataLength, budget, work)).map;
 }
 
+export interface ReconstructedState {
+  readonly map: BoundedFreeSpaceMap;
+  readonly previousOnlyBytes: number;
+  readonly trackedOrphans: number;
+  readonly untrackedOrphans: number;
+}
+
 export async function reconstructState(
   journal: MetadataJournal,
   cache: PageCache,
@@ -208,16 +215,26 @@ export async function reconstructState(
   dataLength: number,
   budget: ByteBudget,
   work?: TaskWork,
-): Promise<{ map: BoundedFreeSpaceMap; previousOnlyBytes: number }> {
-  return reconstructFrom(journal, cache, dataLength, budget, work, async () => {
-    const a = await openPairs(journal, current, 1, true);
-    try {
-      return [a, await openPairs(journal, previous, 2, true)] as const;
-    } catch (error) {
-      await a.close().catch(() => undefined);
-      throw error;
-    }
-  });
+  recordOrphans = false,
+): Promise<ReconstructedState> {
+  return reconstructFrom(
+    journal,
+    cache,
+    dataLength,
+    budget,
+    work,
+    async () => {
+      const a = await openPairs(journal, current, 1, true);
+      try {
+        return [a, await openPairs(journal, previous, 2, true)] as const;
+      } catch (error) {
+        await a.close().catch(() => undefined);
+        throw error;
+      }
+    },
+    "merge",
+    recordOrphans ? 3 : 0,
+  );
 }
 
 /** Startup reads native payloads once; only oversized physical-page directories need disk sort. */
@@ -229,7 +246,8 @@ export async function reconstructNativeState(
   dataLength: number,
   budget: ByteBudget,
   work?: TaskWork,
-): Promise<{ map: BoundedFreeSpaceMap; previousOnlyBytes: number }> {
+  recordOrphans = false,
+): Promise<ReconstructedState> {
   let aPages = 0,
     bPages = 0,
     failed = false;
@@ -261,13 +279,15 @@ export async function reconstructNativeState(
   try {
     aPages = await physical(current);
     bPages = await physical(previous);
+    const borrowBoth = recordOrphans && aPages !== 0 && bPages !== 0;
+    const orphanSlot = !recordOrphans ? 0 : aPages !== 0 && bPages === 0 ? 2 : 1;
     return await reconstructFrom(
       journal,
       cache,
       dataLength,
       budget,
       work,
-      async (slab) => {
+      async (slab, borrowedFirst) => {
         const physicalCursor = (list: ExtentList, handle: number, slot: number, at: number) =>
           handle === 0
             ? NativePhysicalExtents.open(
@@ -281,10 +301,12 @@ export async function reconstructNativeState(
           slab.subarray(0, NATIVE_LIST_WINDOW_BYTES),
           slab.subarray(NATIVE_LIST_WINDOW_BYTES, 2 * NATIVE_LIST_WINDOW_BYTES),
         );
-        const a = await physicalCursor(current, aPages, 1, 640 * 1024);
+        const aSlot = borrowedFirst ?? 1;
+        const bSlot = borrowedFirst !== undefined ? borrowedFirst + 1 : 2;
+        const a = await physicalCursor(current, aPages, aSlot, 640 * 1024);
         let b: ScalarExtents | null = null;
         try {
-          b = await physicalCursor(previous, bPages, 2, 832 * 1024);
+          b = await physicalCursor(previous, bPages, bSlot, 832 * 1024);
           return [
             new NativeRootExtents(
               new NativeExtentList(
@@ -315,6 +337,8 @@ export async function reconstructNativeState(
         }
       },
       "source",
+      orphanSlot,
+      borrowBoth,
     );
   } catch (error) {
     failed = true;
@@ -330,93 +354,212 @@ async function reconstructFrom(
   dataLength: number,
   budget: ByteBudget,
   work: TaskWork | undefined,
-  cursors: (slab: Uint8Array) => Promise<readonly [ScalarExtents, ScalarExtents]>,
+  cursors: (
+    slab: Uint8Array,
+    borrowedFirst?: number,
+  ) => Promise<readonly [ScalarExtents, ScalarExtents]>,
   phase: "merge" | "source" = "merge",
-): Promise<{ map: BoundedFreeSpaceMap; previousOnlyBytes: number }> {
+  orphanSlot = 0,
+  borrowReadFrames = false,
+): Promise<ReconstructedState> {
   const owned = { map: null as BoundedFreeSpaceMap | null };
+  let orphanHandle = 0,
+    trackedOrphans = 0,
+    untrackedOrphans = 0;
   try {
-    return await journal.workspace.run(phase, () =>
+    const previousOnlyBytes = await journal.workspace.run(phase, () =>
       cache.withReadSlab(async (slab) => {
-        const temporary = BoundedFreeSpaceMap.borrow(
-          DATA_ALIGN,
-          slab.subarray(384 * 1024, 384 * 1024 + MAX_RUN_ARENA_BYTES),
-        );
-        temporary.startRebuild(Math.ceil(dataLength / DATA_ALIGN) * DATA_ALIGN);
-        let a: ScalarExtents | null = null,
-          b: ScalarExtents | null = null;
-        let failed = false;
-        try {
-          [a, b] = await cursors(slab);
-          let left = await a.next(work),
-            right = await b.next(work),
-            cursor = 0,
-            gaps = 0,
-            steps = 0,
-            previousOnlyBytes = 0;
-          while (left || right) {
-            if (steps++ % 128 === 0) await check(work);
-            let offset: number, length: number;
-            if (left && (!right || a.offset < b.offset)) {
-              offset = a.offset;
-              length = a.length;
-              {
-                const next = a.next(work);
-                left = typeof next === "boolean" ? next : await next;
-              }
-            } else if (right && (!left || b.offset < a.offset)) {
-              offset = b.offset;
-              length = b.length;
-              previousOnlyBytes += Math.ceil(length / DATA_ALIGN) * DATA_ALIGN;
-              {
-                const next = b.next(work);
-                right = typeof next === "boolean" ? next : await next;
-              }
-            } else {
-              if (a.length !== b.length)
-                throw new StoreCorruptionError(
-                  `The current and previous roots name different extents at ${String(a.offset)}`,
-                );
-              offset = a.offset;
-              length = a.length;
-              {
-                const next = a.next(work);
-                left = typeof next === "boolean" ? next : await next;
-              }
-              {
-                const next = b.next(work);
-                right = typeof next === "boolean" ? next : await next;
-              }
-            }
-            if (offset < cursor || offset + length > dataLength)
-              throw new StoreCorruptionError("Kept roots overlap or extend past data length");
-            if (offset > cursor) {
-              temporary.releaseKnownAllocated(cursor, offset - cursor);
-              gaps++;
-            }
-            cursor = offset + Math.ceil(length / DATA_ALIGN) * DATA_ALIGN;
-          }
-          if (cursor < temporary.end)
-            temporary.releaseKnownAllocated(cursor, temporary.end - cursor);
-          // Startup only: this cache is not exposed yet. Synchronous admission may evict encoded
-          // cache entries, never this fixed slab; no governor/caller wait is permitted here.
-          owned.map = BoundedFreeSpaceMap.create(DATA_ALIGN, runArenaBytes(gaps), budget);
-          await owned.map.copyFrom(temporary, work);
-          await check(work);
-          return { map: owned.map, previousOnlyBytes };
-        } catch (error) {
-          failed = true;
-          throw error;
-        } finally {
+        const runBody = async (borrowedFirst?: number): Promise<number> => {
+          const temporary = BoundedFreeSpaceMap.borrow(
+            DATA_ALIGN,
+            slab.subarray(384 * 1024, 384 * 1024 + MAX_RUN_ARENA_BYTES),
+          );
+          temporary.startRebuild(Math.ceil(dataLength / DATA_ALIGN) * DATA_ALIGN);
+          let a: ScalarExtents | null = null,
+            b: ScalarExtents | null = null,
+            orphanWriter: ChainWriter | null = null,
+            orphanPairs: ExtentPairWriter | null = null;
+          let failed = false;
           try {
-            await closePairs(a, b, failed);
+            [a, b] = await cursors(slab, borrowedFirst);
+            let left = await a.next(work),
+              right = await b.next(work),
+              cursor = 0,
+              gaps = 0,
+              steps = 0,
+              previousOnly = 0;
+            while (left || right) {
+              if (steps++ % 128 === 0) await check(work);
+              let offset: number, length: number;
+              if (left && (!right || a.offset < b.offset)) {
+                offset = a.offset;
+                length = a.length;
+                {
+                  const next = a.next(work);
+                  left = typeof next === "boolean" ? next : await next;
+                }
+              } else if (right && (!left || b.offset < a.offset)) {
+                offset = b.offset;
+                length = b.length;
+                previousOnly += Math.ceil(length / DATA_ALIGN) * DATA_ALIGN;
+                {
+                  const next = b.next(work);
+                  right = typeof next === "boolean" ? next : await next;
+                }
+              } else {
+                if (a.length !== b.length)
+                  throw new StoreCorruptionError(
+                    `The current and previous roots name different extents at ${String(a.offset)}`,
+                  );
+                offset = a.offset;
+                length = a.length;
+                {
+                  const next = a.next(work);
+                  left = typeof next === "boolean" ? next : await next;
+                }
+                {
+                  const next = b.next(work);
+                  right = typeof next === "boolean" ? next : await next;
+                }
+              }
+              if (offset < cursor || offset + length > dataLength)
+                throw new StoreCorruptionError("Kept roots overlap or extend past data length");
+              if (offset > cursor) {
+                const gapLength = offset - cursor;
+                temporary.releaseKnownAllocated(cursor, gapLength);
+                gaps++;
+                if (orphanSlot !== 0) {
+                  if (orphanWriter === null) {
+                    orphanWriter = await journal.writer(orphanSlot);
+                    orphanPairs = new ExtentPairWriter(orphanWriter, true, "refuse");
+                  }
+                  const writing = orphanPairs?.append(cursor, gapLength, work);
+                  if (writing !== undefined) await writing;
+                }
+              }
+              cursor = offset + Math.ceil(length / DATA_ALIGN) * DATA_ALIGN;
+            }
+            if (cursor < temporary.end)
+              temporary.releaseKnownAllocated(cursor, temporary.end - cursor);
+            if (orphanWriter !== null) {
+              orphanHandle = await orphanWriter.finish();
+              orphanWriter = null;
+              orphanPairs = null;
+            }
+            // Startup only: this cache is not exposed yet. Synchronous admission may evict encoded
+            // cache entries, never this fixed slab; no governor/caller wait is permitted here.
+            owned.map = BoundedFreeSpaceMap.create(DATA_ALIGN, runArenaBytes(gaps), budget);
+            await owned.map.copyFrom(temporary, work);
+            await check(work);
+            return previousOnly;
+          } catch (error) {
+            failed = true;
+            await orphanWriter?.abort().catch(() => undefined);
+            throw error;
           } finally {
-            temporary.close();
+            try {
+              await closePairs(a, b, failed);
+            } finally {
+              temporary.close();
+            }
           }
-        }
+        };
+        if (borrowReadFrames)
+          return journal.workspace.withReadFrames(
+            [
+              slab.subarray(640 * 1024, 640 * 1024 + METADATA_PAGE_BYTES),
+              slab.subarray(832 * 1024, 832 * 1024 + METADATA_PAGE_BYTES),
+            ],
+            runBody,
+          );
+        return runBody();
       }),
     );
+    const map = owned.map;
+    if (map === null) throw new Error("Startup free-space map missing");
+    if (orphanHandle !== 0) {
+      if (map.untrackedFreeBytes === 0) {
+        trackedOrphans = orphanHandle;
+        orphanHandle = 0;
+      } else {
+        const split = await splitStartupOrphans(journal, orphanHandle, map, work);
+        trackedOrphans = split.tracked;
+        untrackedOrphans = split.untracked;
+        await disposeSnapshot(journal, orphanHandle);
+        orphanHandle = 0;
+      }
+    }
+    return { map, previousOnlyBytes, trackedOrphans, untrackedOrphans };
   } catch (error) {
     owned.map?.close();
+    await disposeAll(journal, [orphanHandle, trackedOrphans, untrackedOrphans], true);
+    throw error;
+  }
+}
+
+async function splitStartupOrphans(
+  journal: MetadataJournal,
+  orphanHandle: number,
+  map: BoundedFreeSpaceMap,
+  work?: TaskWork,
+): Promise<{ readonly tracked: number; readonly untracked: number }> {
+  let tracked = 0,
+    untracked = 0;
+  try {
+    await journal.workspace.run("merge", async () => {
+      const pairs = await openPairs(journal, orphanHandle, 1, true);
+      let trackedWriter: ChainWriter | null = null,
+        trackedPairs: ExtentPairWriter | null = null,
+        untrackedWriter: ChainWriter | null = null,
+        untrackedPairs: ExtentPairWriter | null = null;
+      try {
+        let mapIndex = 0,
+          steps = 0;
+        const runCount = map.runCount;
+        while (await pairs.next(work)) {
+          if (steps++ % 128 === 0) await check(work);
+          const offset = pairs.offset,
+            length = pairs.length;
+          while (mapIndex < runCount && map.runOffset(mapIndex) < offset) mapIndex++;
+          const isTracked =
+            mapIndex < runCount &&
+            map.runOffset(mapIndex) === offset &&
+            map.runLength(mapIndex) === length;
+          if (isTracked) {
+            if (trackedWriter === null) {
+              trackedWriter = await journal.writer(2);
+              trackedPairs = new ExtentPairWriter(trackedWriter, true, "refuse");
+            }
+            const writing = trackedPairs?.append(offset, length, work);
+            if (writing !== undefined) await writing;
+          } else {
+            if (untrackedWriter === null) {
+              untrackedWriter = await journal.writer(3);
+              untrackedPairs = new ExtentPairWriter(untrackedWriter, true, "refuse");
+            }
+            const writing = untrackedPairs?.append(offset, length, work);
+            if (writing !== undefined) await writing;
+          }
+        }
+        if (trackedWriter !== null) {
+          tracked = await trackedWriter.finish();
+          trackedWriter = null;
+        }
+        if (untrackedWriter !== null) {
+          untracked = await untrackedWriter.finish();
+          untrackedWriter = null;
+        }
+      } catch (error) {
+        await trackedWriter?.abort().catch(() => undefined);
+        await untrackedWriter?.abort().catch(() => undefined);
+        throw error;
+      } finally {
+        await pairs.close();
+      }
+    });
+    return { tracked, untracked };
+  } catch (error) {
+    await disposeAll(journal, [tracked, untracked], true);
     throw error;
   }
 }

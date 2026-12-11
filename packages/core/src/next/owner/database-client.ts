@@ -1,5 +1,8 @@
 import { sharedSignal, sharedSignalCache } from "../signals.js";
+import type { IntegrityReport, InvalidIndexReport } from "../access/write-path.js";
+import type { MemoryStats } from "./compose.js";
 import type { CatalogDescription, ExplainDescription } from "./inspection.js";
+export type { IntegrityReport, InvalidIndexReport, MemoryStats };
 /** Internal 1.0 facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher.
  * Live external-store binding is added on B8's runtime; public barrels are held for cutover. */
 import type {
@@ -406,6 +409,32 @@ export class MinnowDatabaseClient extends ClientSql {
       ),
     );
     return task.value as ExplainDescription;
+  }
+  /** Runs physical/extent-space and catalog/index integrity verification on the owner. */
+  async checkIntegrity(options: CallOptions = {}): Promise<IntegrityReport> {
+    this.check();
+    options.signal?.throwIfAborted();
+    const task = await this.track(
+      callTask(
+        this.shared.protocol,
+        this.shared.protocol.send({ t: "admin", op: "checkIntegrity", args: [] }),
+        options.signal,
+      ),
+    );
+    return task.value as IntegrityReport;
+  }
+  /** Reports governor and write-path memory accounting snapshot from the owner. */
+  async memoryStats(options: CallOptions = {}): Promise<MemoryStats> {
+    this.check();
+    options.signal?.throwIfAborted();
+    const task = await this.track(
+      callTask(
+        this.shared.protocol,
+        this.shared.protocol.send({ t: "admin", op: "memoryStats", args: [] }),
+        options.signal,
+      ),
+    );
+    return task.value as MemoryStats;
   }
   close(): Promise<void> {
     if (this.#close !== null) return this.#close;
