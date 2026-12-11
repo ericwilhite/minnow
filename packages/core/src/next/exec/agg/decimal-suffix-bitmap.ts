@@ -88,7 +88,14 @@ function suffixMemberValue(prefix: Uint8Array | null, id: number, type: Physical
 export class DecimalSuffixBitmap {
   #mode: "unknown" | "bytes" | "bitmap";
   #prefix: Uint8Array | null = null;
+  #pLen = 0;
+  #p0 = 0;
+  #p1 = 0;
+  #p2 = 0;
+  #p3 = 0;
+  #p4 = 0;
   #pages: Array<Uint32Array | undefined> = EMPTY_PAGES;
+  #misses = 0;
   count = 0;
   pages = 0;
   constructor(
@@ -100,6 +107,56 @@ export class DecimalSuffixBitmap {
   }
   get active(): boolean {
     return this.#mode !== "bytes";
+  }
+  get shouldDisable(): boolean {
+    return this.#mode === "bitmap" && this.#misses >= 64 && this.count <= 8;
+  }
+  recordMiss(): void {
+    this.#misses++;
+  }
+  /** Extracts all currently stored entries as raw byte arrays and disables + frees bitmap memory. */
+  drainAndDisable(): Uint8Array[] {
+    const out: Uint8Array[] = [];
+    const prefix = this.#prefix;
+    if (prefix === null || this.#mode !== "bitmap") return out;
+    const pLen = prefix.length;
+    for (let p = 0; p < this.#pages.length; p++) {
+      const page = this.#pages[p];
+      if (page === undefined) continue;
+      for (let w = 0; w < page.length; w++) {
+        let bits = (page[w] ?? 0) >>> 0;
+        while (bits !== 0) {
+          const bit = 31 - Math.clz32(bits & -bits);
+          let value = p * 4096 + w * 32 + bit;
+          let digits = 1;
+          for (let v = value; v >= 10; v = Math.floor(v / 10)) digits++;
+          const buf = new Uint8Array(pLen + digits);
+          buf.set(prefix);
+          let at = buf.length;
+          do {
+            const next = Math.floor(value / 10);
+            buf[--at] = 48 + value - 10 * next;
+            value = next;
+          } while (value !== 0);
+          out.push(buf);
+          bits = (bits & (bits - 1)) >>> 0;
+        }
+      }
+    }
+    const released =
+      this.pages * (4 * PAGE_WORDS + 2 * OBJECT_OVERHEAD_BYTES) +
+      4 * OBJECT_OVERHEAD_BYTES +
+      8 * DIRECTORY +
+      pLen;
+    this.#pages = EMPTY_PAGES;
+    this.#prefix = null;
+    this.#pLen = 0;
+    this.pages = 0;
+    this.count = 0;
+    this.#misses = 0;
+    this.#mode = "bytes";
+    this.memory.give(released);
+    return out;
   }
   /** One demanded row can create at most one page. The complete directory has
    * only 256 pages (128KiB of bits), so this constant-work bound needs no second
@@ -125,6 +182,12 @@ export class DecimalSuffixBitmap {
       for (let i = 0; i < pLen; i++) prefix[i] = bytes[from + i] ?? 0;
       const pages = new Array<Uint32Array | undefined>(DIRECTORY).fill(undefined);
       this.#prefix = prefix;
+      this.#pLen = pLen;
+      this.#p0 = prefix[0] ?? 0;
+      this.#p1 = prefix[1] ?? 0;
+      this.#p2 = prefix[2] ?? 0;
+      this.#p3 = prefix[3] ?? 0;
+      this.#p4 = prefix[4] ?? 0;
       this.#pages = pages;
       this.#mode = "bitmap";
       return true;
@@ -163,6 +226,132 @@ export class DecimalSuffixBitmap {
     page[word] = prev | bit;
     this.count++;
     return true;
+  }
+  /**
+   * Closure-free hot prefix loop over flat varlen input. Processes consecutive rows matching
+   * `<prefix><canonical decimal < LIMIT>`. Returns `count` when all rows matched, `-1` if `#mode`
+   * switched to `"bytes"` on the first valid row, or `k` (`0 <= k < count`) at the first miss.
+   * When `out` is null, operates in count-only mode and returns `count` (or `-(k + 2)` on miss,
+   * wait: caller reads `this.count - before` for new rows when `out === null`).
+   */
+  filterFlatPrefix(
+    bytes: Uint8Array,
+    offsets: Int32Array,
+    validity: Uint32Array | null,
+    rows: Uint16Array | null,
+    count: number,
+    out: Selection | null,
+  ): number {
+    if (this.#mode === "bytes") return -1;
+    let k = 0;
+    if (this.#mode === "unknown") {
+      for (; k < count; k++) {
+        const row = rows === null ? k : (rows[k] ?? 0);
+        if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) continue;
+        const from = offsets[row] ?? 0,
+          to = offsets[row + 1] ?? 0;
+        if (!this.#initFromBytes(bytes, from, to)) return -1;
+        break;
+      }
+      if (k >= count) return count;
+    }
+    const prefix = this.#prefix;
+    if (prefix === null) return -1;
+    const pLen = this.#pLen;
+    const p0 = this.#p0;
+    const p1 = this.#p1;
+    const p2 = this.#p2;
+    const p3 = this.#p3;
+    const p4 = this.#p4;
+    const pages = this.#pages;
+    const outRows = out === null ? null : out.rows;
+    let outCount = out === null ? 0 : out.count;
+    let added = 0;
+    if (rows === null && validity === null) {
+      for (; k < count; k++) {
+        const from = offsets[k] ?? 0,
+          to = offsets[k + 1] ?? 0;
+        const digits = to - from - pLen;
+        if ((digits - 1) >>> 0 >= 7) break;
+        if (pLen > 0) {
+          if (bytes[from] !== p0) break;
+          if (pLen > 1) {
+            if (bytes[from + 1] !== p1) break;
+            if (pLen > 2) {
+              if (bytes[from + 2] !== p2) break;
+              if (pLen > 3) {
+                if (bytes[from + 3] !== p3) break;
+                if (pLen > 4) {
+                  if (bytes[from + 4] !== p4) break;
+                  if (pLen > 5) {
+                    let match = true;
+                    for (let p = 5; p < pLen; p++) {
+                      if (bytes[from + p] !== prefix[p]) {
+                        match = false;
+                        break;
+                      }
+                    }
+                    if (!match) break;
+                  }
+                }
+              }
+            }
+          }
+        }
+        let pos = from + pLen;
+        const first = (bytes[pos] ?? 0) - 48;
+        if (first >>> 0 > 9 || (digits > 1 && first === 0)) break;
+        let value = first;
+        let ok = true;
+        for (pos++; pos < to; pos++) {
+          const d = (bytes[pos] ?? 0) - 48;
+          if (d >>> 0 > 9) {
+            ok = false;
+            break;
+          }
+          value = 10 * value + d;
+        }
+        if (!ok || value >= LIMIT) break;
+        const at = value >>> 12;
+        const page = pages[at] ?? this.#allocPage(at);
+        const word = (value & 4095) >>> 5;
+        const bit = 1 << (value & 31);
+        const prev = page[word] ?? 0;
+        if ((prev & bit) === 0) {
+          page[word] = prev | bit;
+          added++;
+          if (outRows !== null) outRows[outCount++] = k;
+        }
+      }
+    } else {
+      for (; k < count; k++) {
+        const row = rows === null ? k : (rows[k] ?? 0);
+        if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) continue;
+        const from = offsets[row] ?? 0,
+          to = offsets[row + 1] ?? 0;
+        const key = parseDecimalKey(bytes, from, to, prefix);
+        if (key < 0) break;
+        const at = key >>> 12;
+        const page = pages[at] ?? this.#allocPage(at);
+        const word = (key & 4095) >>> 5;
+        const bit = 1 << (key & 31);
+        const prev = page[word] ?? 0;
+        if ((prev & bit) === 0) {
+          page[word] = prev | bit;
+          added++;
+          if (outRows !== null) outRows[outCount++] = row;
+        }
+      }
+    }
+    if (out !== null) out.count = outCount;
+    this.count += added;
+    return k;
+  }
+  /** Fast O(1) pre-filter check before full decimal key parsing in mixed batches. */
+  mayMatch(bytes: Uint8Array, from: number, to: number): boolean {
+    const digits = to - from - this.#pLen;
+    if ((digits - 1) >>> 0 >= 7) return false;
+    return this.#pLen === 0 || bytes[from] === this.#p0;
   }
   /**
    * Batch fast path over a flat varlen vector. Returns the index `k` where the caller should
@@ -317,8 +506,15 @@ export class DecimalSuffixBitmap {
 export class GroupedDecimalSuffixBitmap {
   #mode: "unknown" | "bytes" | "bitmap";
   #prefix: Uint8Array | null = null;
+  #pLen = 0;
+  #p0 = 0;
+  #p1 = 0;
+  #p2 = 0;
+  #p3 = 0;
+  #p4 = 0;
   #groups: Array<Array<Uint32Array | undefined> | undefined> = EMPTY_GROUPS;
   #activeGroups = 0;
+  #misses = 0;
   count = 0;
   pages = 0;
 
@@ -332,6 +528,73 @@ export class GroupedDecimalSuffixBitmap {
 
   get active(): boolean {
     return this.#mode !== "bytes";
+  }
+
+  get shouldDisable(): boolean {
+    return this.#mode === "bitmap" && this.#misses >= 64 && this.count <= 8;
+  }
+
+  recordMiss(): void {
+    this.#misses++;
+  }
+
+  /** Fast O(1) pre-filter check before full decimal key parsing in mixed batches. */
+  mayMatch(group: number, bytes: Uint8Array, from: number, to: number): boolean {
+    if (group < 0 || group >= this.maxGroups) return false;
+    const digits = to - from - this.#pLen;
+    if ((digits - 1) >>> 0 >= 7) return false;
+    return this.#pLen === 0 || bytes[from] === this.#p0;
+  }
+
+  /** Extracts all currently stored (group, bytes) entries and disables + frees bitmap memory. */
+  drainAndDisable(): Array<{ readonly group: number; readonly bytes: Uint8Array }> {
+    const out: Array<{ readonly group: number; readonly bytes: Uint8Array }> = [];
+    const prefix = this.#prefix;
+    if (prefix === null || this.#mode !== "bitmap") return out;
+    const pLen = prefix.length;
+    for (let group = 0; group < this.#groups.length; group++) {
+      const dir = this.#groups[group];
+      if (dir === undefined) continue;
+      for (let p = 0; p < dir.length; p++) {
+        const page = dir[p];
+        if (page === undefined) continue;
+        for (let w = 0; w < page.length; w++) {
+          let bits = (page[w] ?? 0) >>> 0;
+          while (bits !== 0) {
+            const bit = 31 - Math.clz32(bits & -bits);
+            let value = p * 4096 + w * 32 + bit;
+            let digits = 1;
+            for (let v = value; v >= 10; v = Math.floor(v / 10)) digits++;
+            const buf = new Uint8Array(pLen + digits);
+            buf.set(prefix);
+            let at = buf.length;
+            do {
+              const next = Math.floor(value / 10);
+              buf[--at] = 48 + value - 10 * next;
+              value = next;
+            } while (value !== 0);
+            out.push({ group, bytes: buf });
+            bits = (bits & (bits - 1)) >>> 0;
+          }
+        }
+      }
+    }
+    const released =
+      this.#activeGroups * (8 * DIRECTORY + 2 * OBJECT_OVERHEAD_BYTES) +
+      this.pages * (4 * PAGE_WORDS + 2 * OBJECT_OVERHEAD_BYTES) +
+      4 * OBJECT_OVERHEAD_BYTES +
+      8 * this.maxGroups +
+      pLen;
+    this.#groups = EMPTY_GROUPS;
+    this.#prefix = null;
+    this.#pLen = 0;
+    this.#activeGroups = 0;
+    this.pages = 0;
+    this.count = 0;
+    this.#misses = 0;
+    this.#mode = "bytes";
+    this.memory.give(released);
+    return out;
   }
 
   growthBytes(rows: number): number {
@@ -360,6 +623,12 @@ export class GroupedDecimalSuffixBitmap {
         undefined,
       );
       this.#prefix = prefix;
+      this.#pLen = pLen;
+      this.#p0 = prefix[0] ?? 0;
+      this.#p1 = prefix[1] ?? 0;
+      this.#p2 = prefix[2] ?? 0;
+      this.#p3 = prefix[3] ?? 0;
+      this.#p4 = prefix[4] ?? 0;
       this.#groups = groups;
       this.#mode = "bitmap";
       return true;
@@ -450,7 +719,12 @@ export class GroupedDecimalSuffixBitmap {
     }
     const prefix = this.#prefix;
     if (prefix === null) return -1;
-    const pLen = prefix.length;
+    const pLen = this.#pLen;
+    const p0 = this.#p0;
+    const p1 = this.#p1;
+    const p2 = this.#p2;
+    const p3 = this.#p3;
+    const p4 = this.#p4;
     const groups = this.#groups;
     const outRows = out.rows;
     let outCount = out.count;
@@ -462,23 +736,40 @@ export class GroupedDecimalSuffixBitmap {
         const from = offsets[k] ?? 0,
           to = offsets[k + 1] ?? 0;
         const digits = to - from - pLen;
-        if (digits < 1 || digits > 7) break;
-        let match = true;
-        for (let p = 0; p < pLen; p++) {
-          if (bytes[from + p] !== prefix[p]) {
-            match = false;
-            break;
+        if ((digits - 1) >>> 0 >= 7) break;
+        if (pLen > 0) {
+          if (bytes[from] !== p0) break;
+          if (pLen > 1) {
+            if (bytes[from + 1] !== p1) break;
+            if (pLen > 2) {
+              if (bytes[from + 2] !== p2) break;
+              if (pLen > 3) {
+                if (bytes[from + 3] !== p3) break;
+                if (pLen > 4) {
+                  if (bytes[from + 4] !== p4) break;
+                  if (pLen > 5) {
+                    let match = true;
+                    for (let p = 5; p < pLen; p++) {
+                      if (bytes[from + p] !== prefix[p]) {
+                        match = false;
+                        break;
+                      }
+                    }
+                    if (!match) break;
+                  }
+                }
+              }
+            }
           }
         }
-        if (!match) break;
         let pos = from + pLen;
         const first = (bytes[pos] ?? 0) - 48;
-        if (first < 0 || first > 9 || (digits > 1 && first === 0)) break;
+        if (first >>> 0 > 9 || (digits > 1 && first === 0)) break;
         let value = first;
         let ok = true;
         for (pos++; pos < to; pos++) {
           const d = (bytes[pos] ?? 0) - 48;
-          if (d < 0 || d > 9) {
+          if (d >>> 0 > 9) {
             ok = false;
             break;
           }

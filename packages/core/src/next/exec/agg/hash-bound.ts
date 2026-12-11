@@ -27,31 +27,48 @@ const plain = (rel: AggregateRel, input: readonly PhysicalType[]): boolean =>
     );
   });
 
+function scalarCallBytes(
+  call: AggregateRel["aggregates"][number],
+  input: readonly PhysicalType[],
+): number | null {
+  if (call.distinct || call.filter !== null || call.orderBy.length !== 0) return null;
+  if (call.fn === "count_star" && call.args.length === 0) return 8192;
+  const arg = call.args[0],
+    type = arg?.op === "column" ? input[arg.index] : undefined;
+  if (call.args.length !== 1 || !type) return null;
+  if (call.fn === "count" && (fixedNumber(type) || isBytes(type))) return 8192;
+  if (["sum", "avg", "min", "max", "bool_and", "bool_or"].includes(call.fn) && fixedNumber(type))
+    return 8192;
+  if ((call.fn === "sum" || call.fn === "avg") && type.kind === "decimal") {
+    // Bounded-precision NUMERIC (effective precision <= 20) fits 128-bit exact carry with no wide
+    // BigInt offset and a tiny AVG quotient; unbounded NUMERIC is capped by PG's 131072+16383
+    // digit limit (~62 KiB per value across wide offset, prepared AVG, and emitted output).
+    const bounded =
+      type.precision !== null && type.precision + Math.max(0, -(type.scale ?? 0)) <= 20;
+    return bounded ? 16384 : 262144;
+  }
+  return null;
+}
+
 export function scalarHashMinimum(
   rel: AggregateRel,
   input: readonly PhysicalType[],
   compiler: number,
 ): number | null {
-  if (rel.groupBy.length !== 0 || !plain(rel, input)) return null;
+  if (rel.groupBy.length !== 0) return null;
+  let callBytes = 0;
+  for (const call of rel.aggregates) {
+    const bytes = scalarCallBytes(call, input);
+    if (bytes === null) return null;
+    callBytes += bytes;
+  }
   let source = rel.input;
   while (source.op === "project" || source.op === "filter" || source.op === "limit")
     source = source.input;
   if (source.op !== "scan" && source.op !== "values") return null;
-  // Byte MIN/MAX need a source-size certificate; keep this scalar path fixed-width only.
-  if (
-    rel.aggregates.some((call) => {
-      const arg = call.args[0];
-      return (
-        (call.fn === "min" || call.fn === "max") &&
-        arg?.op === "column" &&
-        isBytes(input[arg.index] ?? arg.type)
-      );
-    })
-  )
-    return null;
-  // One scalar slot per accumulator, its growth/output overlap and 128-bit exact integer sum.
+  // One scalar slot per accumulator, its growth/output overlap and exact integer/NUMERIC state.
   // Counts/physical table positions are safe JS integers; sum(int8) needs at most 116 bits.
-  return compiler + 65536 + rel.aggregates.length * 8192;
+  return compiler + 65536 + callBytes;
 }
 
 export interface DictionaryHashShape {

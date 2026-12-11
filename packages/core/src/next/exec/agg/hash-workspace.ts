@@ -64,6 +64,17 @@ export class HashWorkspace implements ByteCharge {
     this.#reserved = bytes;
     return true;
   }
+  /** Synchronous headroom fast path: funds `peak` when it already fits, else returns false. */
+  tryPrepareSync(peak: number, signal?: AbortSignal): boolean {
+    signal?.throwIfAborted();
+    if (this.#closed) return false;
+    if (!Number.isSafeInteger(peak) || peak < 0) throw new RangeError("Invalid hash peak");
+    if (peak <= this.#ceiling && peak <= this.stateCapacity()) {
+      this.#releaseUnused();
+      return this.#fund(peak);
+    }
+    return false;
+  }
   /** Peak total allocation, not a delta. A boundary releases its previous unused
    * credit before any reclaim wait, then atomically charges the next complete
    * transition. Reclaim cannot shrink it between a yield and a synchronous write.

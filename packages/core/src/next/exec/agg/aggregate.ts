@@ -50,7 +50,12 @@ import {
 } from "../pipeline.js";
 import { DistinctSet } from "./distinct.js";
 import { ScalarByteDistinct, supportsScalarByteDistinct } from "./scalar-byte-distinct.js";
-import { GroupTopN, supportsGroupTopN, type GroupTopNSpec } from "./group-top-n.js";
+import {
+  GroupTopN,
+  supportsGroupTopN,
+  type GroupTopNSpec,
+  type RankColumn,
+} from "./group-top-n.js";
 import { GroupTable } from "./groups.js";
 import type { StateRow, StateReader } from "./state-row.js";
 import { PackedAverages } from "./packed-averages.js";
@@ -377,12 +382,12 @@ export class AggregateOperator implements Operator {
             call?.fn === "count_star" ||
             call?.fn === "count" ||
             (kind === "int32" && (call?.fn === "sum" || call?.fn === "avg")) ||
-            (kind === "float64" && call?.fn === "sum");
+            (kind === "float64" && call?.fn === "sum") ||
+            (kind === "decimal" && (call?.fn === "sum" || call?.fn === "avg"));
           return (
             supported &&
             aggregate.filter === null &&
             aggregate.distinct === null &&
-            !aggregate.fusable &&
             call.orderBy.length === 0 &&
             (aggregate.sourceColumn !== null ||
               (call.fn === "count_star" && call.args.length === 0))
@@ -691,8 +696,31 @@ export class AggregateOperator implements Operator {
       }
       // Arguments evaluate over the batch's own (ascending) selection; only the accumulator and
       // the DISTINCT set read the rows in group order.
-      const value = aggregate.argument === null ? null : aggregate.argument.evaluate(batch, rows);
+      const value =
+        aggregate.argument === null
+          ? null
+          : aggregate.sourceColumn !== null
+            ? (batch.columns[aggregate.sourceColumn] ?? aggregate.argument.evaluate(batch, rows))
+            : aggregate.argument.evaluate(batch, rows);
       if (aggregate.filter === null && sorted !== null) rows = sorted;
+      if (
+        scalar &&
+        aggregate.distinct instanceof ScalarByteDistinct &&
+        value !== null &&
+        aggregate.accumulator.addNonNullPageRows !== undefined
+      ) {
+        const added = aggregate.distinct.filter(
+          value,
+          gids,
+          length,
+          rows,
+          true,
+          aggregate.selection,
+          true,
+        ).count;
+        if (added > 0) aggregate.accumulator.addNonNullPageRows(added);
+        continue;
+      }
       if (aggregate.distinct !== null && value !== null)
         rows = aggregate.distinct.filter(value, gids, length, rows, scalar, aggregate.selection);
       aggregate.accumulator.update(value, gids, rowsIn(rows), countIn(rows, length), scalar);
@@ -875,7 +903,11 @@ export class AggregateOperator implements Operator {
     try {
       for (const aggregate of this.#fused) {
         if (aggregate.argument === null) continue;
-        const value = aggregate.argument.evaluate(batch, batch.selection);
+        const value =
+          aggregate.sourceColumn !== null
+            ? (batch.columns[aggregate.sourceColumn] ??
+              aggregate.argument.evaluate(batch, batch.selection))
+            : aggregate.argument.evaluate(batch, batch.selection);
         const values = aggregate.accumulator.fusedValues?.(value, rows, count) ?? null;
         if (values === null) {
           aggregate.accumulator.update(value, this.#gids, rows, count, true);
@@ -921,6 +953,33 @@ export class AggregateOperator implements Operator {
     return peak;
   }
 
+  /** An upper bound of the bytes the output batch of selected single-key group ids allocates. */
+  #outputBytesIds(ids: Int32Array): number {
+    let bytes = 0;
+    const groups = this.#groups;
+    if (groups !== null)
+      for (let c = 0; c < this.#keys.length; c++) bytes += groups.keyBytesAt(c, ids);
+    for (const aggregate of this.#aggregates)
+      bytes += aggregate.accumulator.outputBytes(0, ids.length);
+    return bytes;
+  }
+
+  /** Builds direct read-only ranking sources when every top-N key exposes one. */
+  #rankColumns(top: GroupTopN): RankColumn[] | null {
+    const groups = this.#groups;
+    if (groups === null) return null;
+    const sources: RankColumn[] = [];
+    for (const key of top.spec.keys) {
+      const col =
+        key.column === 0
+          ? groups.rankKey(0)
+          : (this.#aggregates[key.column - 1]?.accumulator.rankColumn?.() ?? null);
+      if (col === null) return null;
+      sources.push(col);
+    }
+    return sources;
+  }
+
   /** Emits every group or the selected winners, charged and paced (see the header). */
   finish(): MaybePromise<void> {
     return this.#emit();
@@ -932,6 +991,7 @@ export class AggregateOperator implements Operator {
       this.#finishedGroups ?? (this.#groups === null ? 1 : this.#groups.groupCount);
     const top = this.#top;
     if (top !== null && !this.#selected) {
+      const directSources = this.#rankColumns(top);
       while (this.#ranked < groupsTotal) {
         if (this.#clock.due(this.#interval))
           return yieldTask().then(() => {
@@ -940,33 +1000,37 @@ export class AggregateOperator implements Operator {
           });
         const first = this.#ranked;
         let n = Math.min(BATCH_ROWS, groupsTotal - first);
-        const needed = () =>
-          top.spec.keys.reduce(
-            (bytes, key) =>
-              bytes +
-              (key.column === 0
-                ? (this.#groups?.keyBytes(0, first, n) ?? 0)
-                : (this.#aggregates[key.column - 1]?.accumulator.outputBytes(first, n) ?? 0)),
-            0,
-          );
-        let bytes = needed();
-        while (!this.#outputCharge.allocate(bytes)) {
-          if (n === 1) throw new RangeError("Aggregate rank output exceeded its grant");
-          n = Math.max(1, n >>> 1);
-          bytes = needed();
-        }
-        try {
-          const columns = top.spec.keys.map((key) => {
-            const vector =
-              key.column === 0
-                ? this.#groups?.emitKey(0, first, n)
-                : this.#aggregates[key.column - 1]?.accumulator.emit(first, n);
-            if (!vector) throw new Error("Aggregate rank column");
-            return vector;
-          });
-          top.offer(columns, first, n);
-        } finally {
-          this.#outputCharge.free(bytes);
+        if (directSources !== null) {
+          top.offerDirect(directSources, first, n);
+        } else {
+          const needed = () =>
+            top.spec.keys.reduce(
+              (bytes, key) =>
+                bytes +
+                (key.column === 0
+                  ? (this.#groups?.keyBytes(0, first, n) ?? 0)
+                  : (this.#aggregates[key.column - 1]?.accumulator.outputBytes(first, n) ?? 0)),
+              0,
+            );
+          let bytes = needed();
+          while (!this.#outputCharge.allocate(bytes)) {
+            if (n === 1) throw new RangeError("Aggregate rank output exceeded its grant");
+            n = Math.max(1, n >>> 1);
+            bytes = needed();
+          }
+          try {
+            const columns = top.spec.keys.map((key) => {
+              const vector =
+                key.column === 0
+                  ? this.#groups?.emitKey(0, first, n)
+                  : this.#aggregates[key.column - 1]?.accumulator.emit(first, n);
+              if (!vector) throw new Error("Aggregate rank column");
+              return vector;
+            });
+            top.offer(columns, first, n);
+          } finally {
+            this.#outputCharge.free(bytes);
+          }
         }
         this.#ranked += n;
         if (this.#isAborted()) throw this.#abortReason;
@@ -976,6 +1040,16 @@ export class AggregateOperator implements Operator {
     const total = top === null ? groupsTotal : top.size;
     // The task's deadline (R23.5): neither `finish` nor a resolved `ready()` starts a slice.
     const expired = (): boolean => this.#closed || this.#clock.due(this.#interval);
+    const batchWinners =
+      top !== null &&
+      this.#keys.length === 1 &&
+      this.#aggregates.every(
+        (a) =>
+          a.reads === "own" &&
+          a.accumulator.emitAt !== undefined &&
+          a.accumulator.prepare === undefined,
+      );
+    const winners = batchWinners ? top.winnerIds() : null;
     while (this.#emitted < total) {
       // A downstream push may abort this operator: check before every batch.
       if (this.#isAborted()) throw this.#abortReason;
@@ -984,6 +1058,53 @@ export class AggregateOperator implements Operator {
           afterYield(this.#clock);
           return this.#emit();
         });
+      if (winners !== null) {
+        let count = Math.min(BATCH_ROWS, total - this.#emitted);
+        let slice = winners.subarray(this.#emitted, this.#emitted + count);
+        let bytes = this.#outputBytesIds(slice);
+        while (count > 1 && bytes > this.#target) {
+          count = Math.max(1, Math.floor(count / 2));
+          slice = winners.subarray(this.#emitted, this.#emitted + count);
+          bytes = this.#outputBytesIds(slice);
+        }
+        while (!this.#outputCharge.allocate(bytes)) {
+          if (count === 1)
+            throw new RangeError(
+              `A ${String(bytes)}-byte aggregate output batch was refused by its grant`,
+            );
+          count = Math.max(1, Math.floor(count / 2));
+          slice = winners.subarray(this.#emitted, this.#emitted + count);
+          bytes = this.#outputBytesIds(slice);
+        }
+        this.#outputHeld = bytes;
+        const columns: FlatVector[] = [];
+        try {
+          const groups = this.#groups;
+          if (groups !== null) columns.push(groups.emitKeyAt(0, slice));
+          for (const aggregate of this.#aggregates) {
+            if (aggregate.accumulator.emitAt === undefined)
+              throw new Error("Missing batch winner emitter");
+            columns.push(aggregate.accumulator.emitAt(slice));
+          }
+        } catch (error) {
+          this.#releaseOutput();
+          throw error;
+        }
+        this.#emitted += count;
+        if (this.downstream.push({ length: count, columns, selection: null }) === "blocked")
+          return this.downstream.ready().then(
+            () => {
+              this.#releaseOutput();
+              return this.#emit();
+            },
+            (error: unknown) => {
+              this.#releaseOutput();
+              throw error;
+            },
+          );
+        this.#releaseOutput();
+        continue;
+      }
       const from = top === null ? this.#emitted : top.group(this.#emitted);
       let count = top === null ? Math.min(BATCH_ROWS, total - this.#emitted) : 1;
       let bytes = this.#outputBytes(from, count);
