@@ -86,7 +86,8 @@ it("still validates capabilities under a sorted zero limit", () => {
       root: {
         id: 2,
         op: "sort",
-        input: { id: 1, op: "input", output: [] },
+        // Malformed setOp (< 2 inputs) stands in for an unsupported child capability under LIMIT 0.
+        input: { id: 1, op: "setOp", kind: "union", all: true, inputs: [], output: [] },
         keys: [],
         limit: { kind: "const", value: 0 },
         offset: null,

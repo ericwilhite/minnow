@@ -1,4 +1,5 @@
 import { MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
+import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./batch-input.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
 import { statementRuleReach } from "./statement-reach.js";
 import {
@@ -908,7 +909,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   // left, and every wrapper completes its child before another producer starts.
   // Replay, recursion, windows and volatile plans retain independent workspaces.
   const serialIndexes = (rel: Rel): boolean => {
-    if (["scan", "values", "keyLookup", "indexRange"].includes(rel.op)) return true;
+    if (["scan", "values", "input", "keyLookup", "indexRange"].includes(rel.op)) return true;
     if (rel.op === "join") return serialIndexes(rel.left) && serialIndexes(rel.right);
     if (rel.op === "setOp")
       return rel.kind === "except" && rel.inputs.length === 2 && rel.inputs.every(serialIndexes);
@@ -1732,6 +1733,45 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               runtime.onAbort((reason) => operator.abort(reason));
               runtime.dispose(() => operator.closed);
               return then(child(runtime, operator, stops), () => undefined);
+            },
+          );
+      }
+      case "input": {
+        const outTypes = types(rel);
+        checkInputTypes(outTypes);
+        const minimum = batchInputMinimumBytes(outTypes);
+        fixed(rel, minimum);
+        return (runtime, downstream, stops) =>
+          instantiate(
+            runtime,
+            rel,
+            [],
+            minimum,
+            1,
+            (_context, grant) => grant,
+            (grant) => {
+              const input = runtime.request.input;
+              if (input === undefined)
+                throw new TypeError("An input relation requires request.input");
+              if (input.columns.length !== outTypes.length)
+                throw new TypeError(
+                  `Batch input column count (${String(input.columns.length)}) does not match plan (${String(outTypes.length)})`,
+                );
+              const source = new BatchInputSource({
+                types: outTypes,
+                input,
+                grant,
+                minimum,
+                sizingBytes: runtime.sizingBytes,
+                capBytes: runtime.governor.capBytes,
+                usedBytes: () => runtime.governor.usedBytes,
+                signal: runtime.signal,
+                stopped: () => stops.some((stop) => stop()),
+              });
+              runtime.onAbort(() => source.abort());
+              runtime.dispose(() => source.release());
+              runtime.pipeline();
+              return drive(source, counted(runtime, rel, downstream), runtime.signal);
             },
           );
       }

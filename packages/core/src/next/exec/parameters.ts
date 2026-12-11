@@ -494,8 +494,8 @@ function text(value: string, type: PhysicalType = TEXT): FlatVector {
 }
 
 /** NUMERIC text its input function refuses (22P02), or out of its range (22003). */
-class NumericInputError extends RangeError {}
-class NumericRangeError extends RangeError {}
+export class NumericInputError extends RangeError {}
+export class NumericRangeError extends RangeError {}
 
 function numeric(value: string): FlatVector {
   const parsed = numericInput(value);
@@ -704,7 +704,7 @@ function binaryFloat(mantissa: bigint, exponent: number, bits: number, least: nu
  * "\"…\" is out of range for type real" (the number without its spaces) when it overflows the
  * type or a nonzero value underflows to zero. A JS -0 keeps its sign (`String(-0)` is "0").
  */
-function floatParameter(
+export function floatParameter(
   type: Extract<PhysicalType, { kind: "float32" | "float64" }>,
   value: Exclude<ParameterValue, null>,
 ): number {

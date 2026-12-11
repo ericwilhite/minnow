@@ -125,6 +125,8 @@ export type RunOutcome = Pick<StatementSummary, "command" | "rowCount" | "counts
 export interface Run {
   /** The executor's stream (B4), pulled by the server. Empty for statements without rows. */
   readonly results: ResultStream;
+  /** Output column metadata when the request was not pre-planned (batch writes with RETURNING). */
+  readonly columns?: readonly WireColumnMeta[];
   /** Owner-facing: the terminal `done` may be sent (see "Completions"). */
   readonly done: Promise<RunOutcome>;
   /** After all frames return, fences result-grant/borrowed-IO cleanup. Live teardown awaits

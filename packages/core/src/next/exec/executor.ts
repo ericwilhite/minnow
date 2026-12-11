@@ -164,6 +164,32 @@ export type ParameterValue =
   null | boolean | number | bigint | string | Date | Uint8Array | readonly ParameterValue[];
 
 /**
+ * Columnar batch-write input supplied to an `input` relation (matches owner/frame.ts
+ * `WireInputColumn` structurally without coupling exec/ to owner/).
+ */
+export type BatchInputColumn =
+  | { readonly kind: "bool"; readonly values: Uint8Array; readonly validity: Uint32Array | null }
+  | { readonly kind: "i32"; readonly values: Int32Array; readonly validity: Uint32Array | null }
+  | { readonly kind: "f64"; readonly values: Float64Array; readonly validity: Uint32Array | null }
+  | {
+      readonly kind: "i64";
+      readonly values: BigInt64Array;
+      readonly validity: Uint32Array | null;
+    }
+  | {
+      readonly kind: "utf8";
+      readonly bytes: Uint8Array;
+      readonly offsets: Int32Array;
+      readonly validity: Uint32Array | null;
+    }
+  | { readonly kind: "values"; readonly values: readonly ParameterValue[] };
+
+export interface BatchInput {
+  readonly columns: readonly BatchInputColumn[];
+  readonly rowCount: number;
+}
+
+/**
  * Execution-owned slots: one length-1 flat vector per `plan.parameters` slot, in slot order.
  * These are internal kernel inputs, produced after admission; execute accepts the raw values.
  * Immutable once bound, with their binding grant alive for their entire use.
@@ -220,6 +246,8 @@ interface ExecuteBase {
   /** Caller-owned values, borrowed until executed/cancellation; do not mutate during execution.
    * The execution admits its input storage before creating any owned vectors or copies. */
   readonly parameters: readonly ParameterValue[];
+  /** Client batch-write rows for an `input` relation (at most one per plan). */
+  readonly input?: BatchInput;
   /** int64 µs since 2000-01-01 (temporal.ts): fills `plan.clockSlot`. */
   readonly statementTime: bigint;
   readonly reads: ChunkReads;

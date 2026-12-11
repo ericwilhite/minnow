@@ -1873,7 +1873,7 @@ class Connection {
     const engine = this.#server.engine;
     run.done.catch(() => undefined);
     const wantRows = "result" in request ? request.result.wantRows : false;
-    const columnsMeta = planned?.columns ?? [];
+    const columnsMeta = planned?.columns ?? run.columns ?? [];
     let columnsSent = false;
     const stream: Stream = {
       results: run.results,
@@ -2163,8 +2163,10 @@ class Connection {
           kind: "statement",
           status: failed ? "failed" : "ok",
           counts: outcome?.counts ?? {},
-          returning: planned?.kind === "modify" && planned.columns.length > 0,
-          command: planned?.lowered.command ?? request.t.toUpperCase(),
+          returning:
+            (planned?.kind === "modify" && planned.columns.length > 0) ||
+            (request.t === "write" && (run?.columns?.length ?? 0) > 0),
+          command: outcome?.command ?? planned?.lowered.command ?? request.t.toUpperCase(),
           ...(failed ? { code: errorCode(error) } : {}),
           recordedAtMs: now,
         });
