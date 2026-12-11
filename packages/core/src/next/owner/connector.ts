@@ -87,8 +87,15 @@ import {
 import {
   ClientClosedError,
   ConnectionRefusedError,
+  DurableFormatError,
+  LegacyDataError,
+  LogCorruptionError,
+  ManifestCorruptionError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
+  StoreCorruptionError,
+  fromWireError,
+  ownerErrorRegistry,
 } from "./errors.js";
 import type { OwnerHostCommand, OwnerHostInit, OwnerHostStatus } from "./host.js";
 import {
@@ -100,6 +107,21 @@ import {
   type StepDown,
 } from "./protocol.js";
 import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
+
+/**
+ * Non-retryable storage/format refusals reported during owner startup: retrying the same legacy,
+ * corrupt, or incompatible store cannot succeed and must surface the typed refusal immediately
+ * instead of retrying for the discovery bound and wrapping it in `OwnerUnreachableError`.
+ */
+function isTerminalStartupError(error: unknown): error is Error {
+  return (
+    error instanceof LegacyDataError ||
+    error instanceof StoreCorruptionError ||
+    error instanceof LogCorruptionError ||
+    error instanceof ManifestCorruptionError ||
+    error instanceof DurableFormatError
+  );
+}
 
 /** A started owner, as the connector controls it. */
 export interface OwnerHandle {
@@ -348,6 +370,14 @@ export class OwnerConnector {
           this.#stepDown(hosting, "closing");
         }
         if (this.#status === "connecting") {
+          if (isTerminalStartupError(error)) {
+            const detail = new OwnerUnreachableError(error.message);
+            this.#status = "unreachable";
+            this.#lastFailure = detail;
+            this.#armUnresponsive();
+            this.#options.onUnreachable?.(detail);
+            throw error;
+          }
           const failure =
             error instanceof OwnerUnreachableError
               ? error
@@ -820,6 +850,16 @@ export class OwnerConnector {
       this.#clearAttemptTimer();
     } catch (error) {
       own.failed();
+      if (isTerminalStartupError(error)) {
+        this.#clearAttemptTimer();
+        if (this.#starting === starting) {
+          this.#starting = null;
+          this.#stepDown({ handle, lock }, "closing");
+        }
+        channel.port1.close();
+        this.#throwIfClosed();
+        throw error;
+      }
       this.#startupFailure = `this page's database owner could not start: ${
         error instanceof Error ? error.message : String(error)
       }`;
@@ -1405,6 +1445,7 @@ export function workerOwner(
     const stopped = new Promise<StepDown["reason"]>((resolve) => {
       resolveStopped = resolve;
     });
+    let isReady = false;
     let finished = false;
     let stepping: Promise<void> | null = null;
     const progressListeners: Array<(phase: string) => void> = [];
@@ -1412,17 +1453,19 @@ export function workerOwner(
       const status = event.data as OwnerHostStatus;
       switch (status.t) {
         case "minnow:ready":
+          isReady = true;
           resolveReady(status.ownerId);
           break;
         case "minnow:progress":
           for (const listener of progressListeners) listener(status.phase);
           break;
         case "minnow:failed":
-          rejectReady(
-            new Error(
-              `The owner worker could not start: ${status.error.name}: ${status.error.message}`,
-            ),
-          );
+          if (!finished && !isReady) {
+            finished = true;
+            rejectReady(fromWireError(status.error, ownerErrorRegistry));
+            resolveStopped("closing");
+            worker.terminate();
+          }
           break;
         case "minnow:stopped":
           if (finished) return;
