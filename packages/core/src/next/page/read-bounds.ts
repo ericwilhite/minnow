@@ -304,6 +304,17 @@ export function boundSource(
     };
     const segmentOf = (index: number) =>
       lazy.segmentAt === undefined ? table.segments[index] : lazy.segmentAt(index);
+    const queryColumns =
+      source.domainColumn === undefined ? source.columns : [...source.columns, source.domainColumn];
+    const cachePages: SpaceReader = {
+      peek: (ref, options) => sizingPages.peek(ref, options),
+      read: (refs, options) => sizingPages.read(refs, { ...options, signal, reuseBuffers: false }),
+    };
+    const peekOptions = retention.retain === false ? ({ once: true } as const) : undefined;
+    const dirPinning =
+      directoryCache === undefined || retention.retain === false
+        ? ({ once: true } as const)
+        : undefined;
     const visits =
       listed === undefined ? (lazy.segmentCount ?? table.segments.length) : listed.length;
     for (let at = 0; at < visits; at++) {
@@ -547,19 +558,7 @@ export function boundSource(
           root = yield* readValue(
             retention.retain === false || caches === undefined
               ? metadata.groupRoot(segment.group.root, budget)
-              : caches.read(
-                  source.tableId,
-                  segment.group.root,
-                  {
-                    peek: (ref, options) => sizingPages.peek(ref, options),
-                    read: (refs, options) =>
-                      sizingPages.read(refs, { ...options, signal, reuseBuffers: false }),
-                  },
-                  budget,
-                  source.domainColumn === undefined
-                    ? source.columns
-                    : [...source.columns, source.domainColumn],
-                ),
+              : caches.read(source.tableId, segment.group.root, cachePages, budget, queryColumns),
           );
           const rootCols = root.value.columns;
           let colMap: Map<number, (typeof rootCols)[number]> | null = null;
@@ -611,7 +610,6 @@ export function boundSource(
           // On release, only the owner cache may fund idle retention. Peeked pages are
           // charged to `budget` by `ChunkReader.#loadCached` before installation, so
           // resident dictionaries and pages stay synchronous without relaxing admission.
-          const peekOptions = retention.retain === false ? { once: true as const } : undefined;
           const pages: SpaceReader = {
             ...(view.pages.dataLength === undefined ? {} : { dataLength: view.pages.dataLength }),
             peek: (ref, options) =>
@@ -631,10 +629,6 @@ export function boundSource(
                 signal,
               }),
           };
-          const dirPinning =
-            directoryCache === undefined || retention.retain === false
-              ? ({ once: true } as const)
-              : undefined;
           try {
             for (let c = 0; c < source.columns.length; c++) {
               const column = source.columns[c],

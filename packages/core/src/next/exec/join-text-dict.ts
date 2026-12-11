@@ -39,6 +39,7 @@ export const MAX_BUILD_DICT_ROWS = 32_768;
 const EMPTY_I32 = new Int32Array(0);
 const EMPTY_U32 = new Uint32Array(0);
 const EMPTY_U8 = new Uint8Array(0);
+const EMPTY_VIEW = new DataView(EMPTY_U8.buffer);
 const VALIDITY_WORDS = BATCH_ROWS >>> 5;
 
 function fnv1a(bytes: Uint8Array, start: number, end: number): number {
@@ -398,6 +399,7 @@ export class ProbeTextDict {
   #slots = EMPTY_I32;
   #offsets = EMPTY_I32;
   #bytes = EMPTY_U8;
+  #dictView = EMPTY_VIEW;
   #tableCharged = 0;
   #size = 0;
   #used = 0;
@@ -435,6 +437,7 @@ export class ProbeTextDict {
     this.#slots = new Int32Array(DICT_SLOTS).fill(-1);
     this.#offsets = new Int32Array(MAX_JOIN_DICT_ENTRIES + 1);
     this.#bytes = new Uint8Array(MAX_JOIN_DICT_BYTES);
+    this.#dictView = new DataView(this.#bytes.buffer);
     return true;
   }
 
@@ -512,8 +515,8 @@ export class ProbeTextDict {
     let anyNull = false;
     let prevRow = -1;
     let prevCode = -1;
-    const srcView = new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
-    const dictView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let srcView: DataView | null = null;
+    const dictView = this.#dictView;
 
     for (let i = 0; i < count; i++) {
       const row = pairProbe[i] ?? 0;
@@ -547,6 +550,7 @@ export class ProbeTextDict {
       let code = -1;
       if (size > 0 && size <= 8) {
         if (vLen >= 4 && vLen <= 8) {
+          srcView ??= new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
           const w0 = srcView.getInt32(from, true);
           const w1 = srcView.getInt32(to - 4, true);
           for (let cand = 0; cand < size; cand++) {
@@ -562,6 +566,7 @@ export class ProbeTextDict {
             }
           }
         } else if (vLen >= 9 && vLen <= 12) {
+          srcView ??= new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
           const w0 = srcView.getInt32(from, true);
           const w1 = srcView.getInt32(from + 4, true);
           const w2 = srcView.getInt32(to - 4, true);
@@ -609,6 +614,7 @@ export class ProbeTextDict {
                 this.#slots = EMPTY_I32;
                 this.#offsets = EMPTY_I32;
                 this.#bytes = EMPTY_U8;
+                this.#dictView = EMPTY_VIEW;
               }
               return null;
             }
@@ -665,6 +671,7 @@ export class ProbeTextDict {
     this.#slots = EMPTY_I32;
     this.#offsets = EMPTY_I32;
     this.#bytes = EMPTY_U8;
+    this.#dictView = EMPTY_VIEW;
     this.#snapshot = null;
     this.#size = 0;
     this.#used = 0;

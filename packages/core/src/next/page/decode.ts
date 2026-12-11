@@ -702,9 +702,120 @@ function forInt32_32(
   for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) | 0;
 }
 
+function deltaInt32Const(
+  checkpoints: Int32Array,
+  base: number,
+  from: number,
+  to: number,
+  out: Int32Array,
+  at: number,
+): void {
+  const first = from - (from % DELTA_BLOCK);
+  let dst = at;
+  let cp = (first / DELTA_BLOCK) * 2;
+  for (let block = first; block < to; block += DELTA_BLOCK, cp += 2) {
+    let value = checkpoints[cp] ?? 0;
+    const end = block + DELTA_BLOCK < to ? block + DELTA_BLOCK : to;
+    let row = block;
+    if (row < from) {
+      value = (value + Math.imul(from - row, base)) | 0;
+      row = from;
+    }
+    out[dst++] = value;
+    for (row++; row < end; row++) {
+      value = (value + base) | 0;
+      out[dst++] = value;
+    }
+  }
+}
+
+function deltaInt32_8(
+  checkpoints: Int32Array,
+  deltas: Uint8Array,
+  base: number,
+  from: number,
+  to: number,
+  out: Int32Array,
+  at: number,
+): void {
+  const first = from - (from % DELTA_BLOCK);
+  let dst = at;
+  let cp = (first / DELTA_BLOCK) * 2;
+  for (let block = first; block < to; block += DELTA_BLOCK, cp += 2) {
+    let value = checkpoints[cp] ?? 0;
+    const end = block + DELTA_BLOCK < to ? block + DELTA_BLOCK : to;
+    let row = block;
+    while (row < from) {
+      row++;
+      value = (value + base + (deltas[row] ?? 0)) | 0;
+    }
+    out[dst++] = value;
+    for (row++; row < end; row++) {
+      value = (value + base + (deltas[row] ?? 0)) | 0;
+      out[dst++] = value;
+    }
+  }
+}
+
+function deltaInt32_16(
+  checkpoints: Int32Array,
+  deltas: Uint16Array,
+  base: number,
+  from: number,
+  to: number,
+  out: Int32Array,
+  at: number,
+): void {
+  const first = from - (from % DELTA_BLOCK);
+  let dst = at;
+  let cp = (first / DELTA_BLOCK) * 2;
+  for (let block = first; block < to; block += DELTA_BLOCK, cp += 2) {
+    let value = checkpoints[cp] ?? 0;
+    const end = block + DELTA_BLOCK < to ? block + DELTA_BLOCK : to;
+    let row = block;
+    while (row < from) {
+      row++;
+      value = (value + base + (deltas[row] ?? 0)) | 0;
+    }
+    out[dst++] = value;
+    for (row++; row < end; row++) {
+      value = (value + base + (deltas[row] ?? 0)) | 0;
+      out[dst++] = value;
+    }
+  }
+}
+
+function deltaInt32_32(
+  checkpoints: Int32Array,
+  deltas: Uint32Array,
+  base: number,
+  from: number,
+  to: number,
+  out: Int32Array,
+  at: number,
+): void {
+  const first = from - (from % DELTA_BLOCK);
+  let dst = at;
+  let cp = (first / DELTA_BLOCK) * 2;
+  for (let block = first; block < to; block += DELTA_BLOCK, cp += 2) {
+    let value = checkpoints[cp] ?? 0;
+    const end = block + DELTA_BLOCK < to ? block + DELTA_BLOCK : to;
+    let row = block;
+    while (row < from) {
+      row++;
+      value = (value + base + (deltas[row] ?? 0)) | 0;
+    }
+    out[dst++] = value;
+    for (row++; row < end; row++) {
+      value = (value + base + (deltas[row] ?? 0)) | 0;
+      out[dst++] = value;
+    }
+  }
+}
+
 function decodeInt32(view: PageView, from: number, to: number, out: Int32Array, at: number): void {
   const count = to - from;
-  if (view.allNull) return;
+  if (count === 0 || view.allNull) return;
   switch (view.kind) {
     case PageEncoding.constant:
       out.fill(
@@ -721,7 +832,8 @@ function decodeInt32(view: PageView, from: number, to: number, out: Int32Array, 
   }
   const base = view.baseLow;
   const deltas = view.unsigned;
-  if (view.checkpoints === null) {
+  const checkpoints = view.checkpoints;
+  if (checkpoints === null) {
     if (deltas === null) return;
     if (base === 0) out.set(deltas.subarray(from, to), at);
     else if (deltas instanceof Uint8Array) forInt32_8(deltas, from, out, at, count, base);
@@ -729,24 +841,11 @@ function decodeInt32(view: PageView, from: number, to: number, out: Int32Array, 
     else forInt32_32(deltas, from, out, at, count, base);
     return;
   }
-  const checkpoints = view.checkpoints;
-  const first = from - (from % DELTA_BLOCK);
-  const steps = deltas === null ? null : widened(deltas, first, to);
-  for (let block = first; block < to; block += DELTA_BLOCK) {
-    let value = checkpoints[(block / DELTA_BLOCK) * 2] ?? 0;
-    const end = Math.min(to, block + DELTA_BLOCK);
-    let row = block;
-    while (row < from) {
-      row++;
-      value = (value + (base + (steps === null ? 0 : (steps[row - first] ?? 0)))) | 0;
-    }
-    out[at + row - from] = value;
-    if (steps === null)
-      for (row++; row < end; row++) out[at + row - from] = value = (value + base) | 0;
-    else
-      for (row++; row < end; row++)
-        out[at + row - from] = value = (value + (base + (steps[row - first] ?? 0))) | 0;
-  }
+  if (deltas === null) deltaInt32Const(checkpoints, base, from, to, out, at);
+  else if (deltas instanceof Uint8Array) deltaInt32_8(checkpoints, deltas, base, from, to, out, at);
+  else if (deltas instanceof Uint16Array)
+    deltaInt32_16(checkpoints, deltas, base, from, to, out, at);
+  else deltaInt32_32(checkpoints, deltas, base, from, to, out, at);
 }
 
 function gatherInt32(

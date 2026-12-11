@@ -56,6 +56,8 @@ export class QueryRoots {
   readonly roots: BlobCache<ScanRootFacts>;
   readonly #unregister: (() => void) | undefined;
   readonly #wantedByTable = new Map<number, Set<number>>();
+  #lastPages: ExtentReader | null = null;
+  #lastMetadata: MetadataReader | null = null;
   #closed = false;
   constructor(
     governor: MemoryGovernor,
@@ -92,10 +94,6 @@ export class QueryRoots {
       ? 2 * parseCharge(length) + 2 * length + 4096
       : parseCharge(length) + length;
   }
-  #wanted(tableId: number, id: number): boolean {
-    return this.#wantedByTable.get(tableId)?.has(id) === true;
-  }
-
   covers(tableId: number, columns: readonly number[]): boolean {
     const set = this.#wantedByTable.get(tableId);
     if (set === undefined) return false;
@@ -109,7 +107,14 @@ export class QueryRoots {
     budget: ByteBudget,
     columns: readonly number[],
   ): MaybePromise<Held<ScanRootFacts>> {
-    const metadata = new MetadataReader(pages, this.shared);
+    let metadata: MetadataReader;
+    if (pages === this.#lastPages && this.#lastMetadata !== null) {
+      metadata = this.#lastMetadata;
+    } else {
+      metadata = new MetadataReader(pages, this.shared);
+      this.#lastPages = pages;
+      this.#lastMetadata = metadata;
+    }
     // Unplanned consumers retain the complete-root behavior; never mistake omitted for missing.
     if (this.#closed || !this.covers(tableId, columns)) return metadata.groupRoot(ref, budget);
     const key: RootKey = { ...ref, [TABLE]: tableId };
@@ -122,44 +127,54 @@ export class QueryRoots {
       const size = hit.size;
       return this.#held(key, hit.value, budget, size);
     }
-    const select = (full: Held<GroupRoot>): MaybePromise<Held<ScanRootFacts>> => {
-      const scratch = 256 + 8 * groupRootColumnCount(full.value);
-      const size = parseCharge(ref.length);
-      // A compact owner view produces NEW refs/stat bounds. Fund those independently of
-      // the owner's possible complete graph before materializing, then hand off that credit.
-      const separate = isValidatedGroupRoot(full.value) ? size : 0;
-      if (this.#closed) return full;
-      if (!optionalParseAllocation(budget, scratch + separate)) {
-        if (separate === 0) return full;
-        full.release();
-        return new MetadataReader(pages).groupRoot(ref, budget);
-      }
-      let transferred = false;
-      try {
-        const facts = {
-          rowCount: full.value.rowCount,
-          // A predicate avoids an unbounded concatenation of IDs from repeated table aliases.
-          columns: selectGroupRootColumns(full.value, (id) => this.#wanted(tableId, id)),
-        };
-        const value = this.roots.admit(key, facts, size);
-        if (separate !== 0) {
-          transferred = true;
-          full.release();
-          return this.#held(key, value, budget, size);
-        }
-        // Move the already acquired full parse charge to the selected hold. The callback
-        // captures only that charge, never the discarded complete parsed graph.
-        const release = full.release.bind(undefined);
-        return this.#held(key, value, budget, size, release);
-      } catch (error) {
-        full.release();
-        throw error;
-      } finally {
-        budget.free(scratch + (transferred ? 0 : separate));
-      }
-    };
     const full = metadata.groupRoot(ref, budget);
-    return full instanceof Promise ? full.then(select) : select(full);
+    return full instanceof Promise
+      ? full.then((loaded) => this.#select(tableId, key, ref, pages, budget, loaded))
+      : this.#select(tableId, key, ref, pages, budget, full);
+  }
+  #select(
+    tableId: number,
+    key: RootKey,
+    ref: BlobRef,
+    pages: ExtentReader,
+    budget: ByteBudget,
+    full: Held<GroupRoot>,
+  ): MaybePromise<Held<ScanRootFacts>> {
+    const scratch = 256 + 8 * groupRootColumnCount(full.value);
+    const size = parseCharge(ref.length);
+    // A compact owner view produces NEW refs/stat bounds. Fund those independently of
+    // the owner's possible complete graph before materializing, then hand off that credit.
+    const separate = isValidatedGroupRoot(full.value) ? size : 0;
+    if (this.#closed) return full;
+    if (!optionalParseAllocation(budget, scratch + separate)) {
+      if (separate === 0) return full;
+      full.release();
+      return new MetadataReader(pages).groupRoot(ref, budget);
+    }
+    let transferred = false;
+    try {
+      const wanted = this.#wantedByTable.get(tableId);
+      const facts = {
+        rowCount: full.value.rowCount,
+        // A predicate avoids an unbounded concatenation of IDs from repeated table aliases.
+        columns: selectGroupRootColumns(full.value, (id) => wanted?.has(id) === true),
+      };
+      const value = this.roots.admit(key, facts, size);
+      if (separate !== 0) {
+        transferred = true;
+        full.release();
+        return this.#held(key, value, budget, size);
+      }
+      // Move the already acquired full parse charge to the selected hold. The callback
+      // captures only that charge, never the discarded complete parsed graph.
+      const release = full.release.bind(undefined);
+      return this.#held(key, value, budget, size, release);
+    } catch (error) {
+      full.release();
+      throw error;
+    } finally {
+      budget.free(scratch + (transferred ? 0 : separate));
+    }
   }
   #held(
     ref: BlobRef,
@@ -182,6 +197,8 @@ export class QueryRoots {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#lastPages = null;
+    this.#lastMetadata = null;
     this.roots.clear();
     this.#unregister?.();
   }

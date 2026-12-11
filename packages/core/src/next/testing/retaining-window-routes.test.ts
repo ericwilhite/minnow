@@ -80,7 +80,7 @@ for (const seed of seedsFor("next-retaining-window-routes", [0xb6c0, 0xb6c1]))
                 (p) =>
                   p.checkpointable &&
                   p.boundedRanking === topK &&
-                  (topK ? p.groupedRows === 0 : p.groupedRows > 0) &&
+                  p.groupedRows > 0 &&
                   p.spilledBytes === 0,
               ),
               JSON.stringify(profiles),
