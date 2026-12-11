@@ -243,6 +243,8 @@ export interface ConflictOutput {
 export interface TableRules {
   /** Optional complete-row validator: physical rows, column NOT NULL/closed sets, named CHECKs. */
   validate?(batch: Batch, columnIds: readonly number[] | null): void;
+  /** Optional cooperative async complete-row validator for variable-expression CHECKs. */
+  validateAsync?(batch: Batch, columnIds: readonly number[] | null): Promise<void>;
   /**
    * CHECK constraints over the active rows: the first failing row (physical) and constraint id,
    * or null when all pass (NULL passes), ordered by physical row then PostgreSQL constraint
@@ -264,6 +266,8 @@ export interface TableRules {
    * throw its typed constraint error from generate(), before a later row's expression error.
    */
   generate(batch: Batch, columnIds: readonly number[]): void;
+  /** Optional cooperative async generator for variable-expression stored generated columns. */
+  generateAsync?(batch: Batch, columnIds: readonly number[]): Promise<void>;
 }
 
 abstract class ConstraintError extends Error {

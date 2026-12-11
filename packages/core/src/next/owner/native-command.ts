@@ -1,14 +1,13 @@
 /** Real native command consumer. Owns funding/bindings through end and graph retirement;
  * caller retains the writer transaction and alone chooses commit/savepoint recovery.
  * Internal owner dispatch only; the public package/default engine is unchanged. */
-import { layoutOf } from "../types.js";
 import { retryGuard } from "../memory/retry-guard.js";
-import type { TableDef } from "../access/catalog.js";
+import type { CatalogView, TableDef } from "../access/catalog.js";
 import type { TableRules } from "../access/modify.js";
 import type { WriteTransaction } from "../access/write-path.js";
 import type { PhysicalPlan, ScalarExpr } from "../ir/ir.js";
 import type { ParameterValue } from "../exec/executor.js";
-import { UnsupportedPlanError } from "../exec/errors.js";
+import { PlanStaleError, UnsupportedPlanError } from "../exec/errors.js";
 import { TriggerBodyRunner } from "../exec/trigger-body.js";
 import { compileTableRules } from "../exec/rules.js";
 import {
@@ -178,6 +177,7 @@ export function lowerBodyMetered(
   const lowered = withCopyMeter(meter, () =>
     request.planner.lower(body.sql, {
       ...request.context,
+      catalog,
       parameterTypes: body.bindings.map((binding) => binding.type),
     }),
   );
@@ -208,11 +208,56 @@ export function learnedEntry(prepared: {
 export function learnedNativePreparation(plan: PhysicalPlan): Readonly<Want> | undefined {
   return learnedWants.get(plan);
 }
+/** Catalog view masking nonunique indexes invalidated mid-command so retried trigger bodies
+ * lower sequential scans instead of referencing indexes that earlier rows will invalidate. */
+function maskInvalidIndexes(catalog: CatalogView, masked: ReadonlySet<number>): CatalogView {
+  if (masked.size === 0) return catalog;
+  const maskTable = (table: TableDef | undefined): TableDef | undefined =>
+    !table?.indexes.some((index) => masked.has(index.id))
+      ? table
+      : {
+          ...table,
+          indexes: table.indexes.map((index) =>
+            masked.has(index.id) ? { ...index, invalid: true as const } : index,
+          ),
+        };
+  const tables = catalog.tables.map((table) => maskTable(table) ?? table);
+  return {
+    version: catalog.version,
+    tables,
+    sequences: catalog.sequences,
+    views: catalog.views,
+    types: catalog.types,
+    fts: catalog.fts,
+    triggers: catalog.triggers,
+    type: (id) => catalog.type(id),
+    typeByName: (name) => catalog.typeByName(name),
+    table: (id) => maskTable(catalog.table(id)),
+    tableByName: (name) => maskTable(catalog.tableByName(name)),
+    sequence: (id) => catalog.sequence(id),
+  };
+}
+
 /** Runs a qualified ordinary-owner modification. Returns the root count and
  * invalidation reach; no child-count approximation is made. */
 export async function executeNativeCommand(
   request: NativeCommandRequest,
 ): Promise<NativeCommandResult> {
+  const maskedInvalid = new Set<number>();
+  for (;;) {
+    const attempt = await executeNativeCommandAttempt(request, maskedInvalid);
+    if ("retryInvalidated" in attempt) {
+      for (const id of attempt.retryInvalidated) maskedInvalid.add(id);
+      continue;
+    }
+    return attempt;
+  }
+}
+
+async function executeNativeCommandAttempt(
+  request: NativeCommandRequest,
+  maskedInvalid: ReadonlySet<number>,
+): Promise<NativeCommandResult | { readonly retryInvalidated: readonly number[] }> {
   const { transaction, signal, plan, governor } = request;
   signal.throwIfAborted();
   checkPlan(plan);
@@ -394,15 +439,6 @@ export async function executeNativeCommand(
           signal.throwIfAborted();
           if (table.columns.some((c) => c.autoIncrement === true))
             refuse("native trigger auto-increment preflight");
-          for (const index of table.indexes)
-            if (
-              index.columnIds.length > 16 ||
-              index.columnIds.some((id) => {
-                const column = table.columns.find((c) => c.id === id);
-                return !column || ["varlen", "decimal"].includes(layoutOf(column.type));
-              })
-            )
-              refuse("native trigger indexed-domain preflight");
           meter.charge(rulePreparationBound(table));
           const expr = withCopyMeter(meter, () => request.planner.lowerTableRules(table, catalog)),
             program = compileTableRules(table, catalog.version, expr);
@@ -420,13 +456,14 @@ export async function executeNativeCommand(
           ruleBytes += bytes;
           for (const row of rows) defaults.push(row);
         }
+        const bodyCatalog = maskInvalidIndexes(catalog, maskedInvalid);
         for (const definition of prepared.triggers) {
           const table = catalog.table(definition.tableId);
           if (!table) throw new TypeError("Missing native trigger table");
           const bodies: TriggerBodyRunner[] = [];
           for (const body of definition.statements) {
             signal.throwIfAborted();
-            const lowered = lowerBodyMetered(request, catalog, body, meter);
+            const lowered = lowerBodyMetered(request, bodyCatalog, body, meter);
             if (lowered.kind !== "modify") refuse("non-modifying native trigger body");
             checkPlan(lowered.plan);
             const runner = new TriggerBodyRunner(table, body, lowered.plan);
@@ -520,6 +557,12 @@ export async function executeNativeCommand(
   } catch (error) {
     cleanup.push(error);
   }
+  let retryInvalidated: number[] | null = null;
+  if (failure && failure.reason instanceof PlanStaleError && cleanup.length === 0) {
+    const fresh: number[] = [];
+    for (const id of statement.nativeInvalidatedIndexes) if (!maskedInvalid.has(id)) fresh.push(id);
+    if (fresh.length > 0) retryInvalidated = fresh;
+  }
   if (failure || cleanup.length) {
     try {
       statement.rollback();
@@ -555,6 +598,7 @@ export async function executeNativeCommand(
       "Native command retirement failed",
       { cause: failure?.reason ?? cleanup[0] },
     );
+  if (retryInvalidated !== null) return { retryInvalidated };
   if (failure) throw failure.reason;
   return result;
 }

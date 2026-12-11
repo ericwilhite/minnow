@@ -39,20 +39,10 @@ interface Prepared {
 function invalid(message: string): never {
   throw new TypeError(`Invalid native primary ${message}`);
 }
-/** Temporary staging restriction, checked for ALL reachable tables before any root writes.
- * Wider indexed domains/auto-increment need their separate key/identity preflight phase. */
+/** Auto-increment still requires a separate identity preflight phase before root writes. */
 function supported(table: TableDef): void {
   if (table.columns.some((column) => column.autoIncrement === true))
     invalid("auto-increment preflight is unavailable");
-  for (const index of table.indexes)
-    if (
-      index.columnIds.length > 16 ||
-      index.columnIds.some((id) => {
-        const type = table.columns.find((column) => column.id === id)?.type;
-        return !type || ["varlen", "decimal"].includes(layoutOf(type));
-      })
-    )
-      invalid("indexed domain preflight is unavailable");
 }
 export class NativePrimaryAdapter {
   readonly #stop = ownedController();
@@ -94,6 +84,17 @@ export class NativePrimaryAdapter {
     });
     this.#pending = pending;
     return pending;
+  }
+  /** Invalidates oversized nonunique indexes before `prepare()`, with no image or row lease held. */
+  invalidateIndexes(command: CommandToken, tableId: number, ids: readonly number[]): Promise<void> {
+    return this.#work(async () => {
+      if (this.#prepared || !this.scope.tables.includes(tableId)) invalid("prepared slot");
+      this.scope.commandBudget(command);
+      if (ids.length === 0) return;
+      await this.scope.statement.invalidateIndexes(tableId, ids);
+      this.#check();
+      this.scope.commandBudget(command);
+    });
   }
   /** Called with no image/producer lease. Widths are byte counts for each NEW varlen cell,
    * zero for other physical layouts; DELETE supplies zeroes. Root retains this paid metadata. */

@@ -8,6 +8,7 @@ import type { FlatVector } from "../vector/vector.js";
 import { samePhysicalType } from "../types.js";
 import { compileExpr } from "../exec/kernels/compile.js";
 import { OutputArena, ExpressionMemoryError, type Compiled } from "../exec/kernels/vectors.js";
+import { RowExpressionHost } from "../exec/row-expr-host.js";
 import { retainedBytes } from "./rule-cache.js";
 import type { RegistryImagePatch } from "./registry-images.js";
 
@@ -30,6 +31,7 @@ function compile(
   arena: OutputArena,
   clock: FlatVector,
 ): Array<Compiled | null> {
+  new RowExpressionHost(arena);
   const context = { arena, params: { slots: [clock] }, input: [] };
   return sources.map((source) => (source.expr === null ? null : compileExpr(source.expr, context)));
 }

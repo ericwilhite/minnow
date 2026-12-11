@@ -20,6 +20,7 @@ import type { NativePrefixImages } from "./prefix-images.js";
 import type { NativeRows } from "./native-rows.js";
 import type { RegistryTargets } from "./registry-targets.js";
 import { PrepaidQueryGovernor, type PrepaidQueryScope } from "./prepaid-query.js";
+import { nativePlanCatalogCompatible } from "./native-input.js";
 import type { NativeBodyPrograms, NativeBodyProgram } from "./body-programs.js";
 const INPUT = 12,
   ROW = 13;
@@ -183,7 +184,7 @@ export class NativeBodyHost implements TriggerBodyHost {
       frame.view !== request.inputView
     )
       invalid();
-    if (this.scope.statement.catalog.version !== request.plan.catalogVersion)
+    if (!nativePlanCatalogCompatible(this.scope.statement, request.plan))
       throw new PlanStaleError(request.plan.catalogVersion, this.scope.statement.catalog.version);
     frame.view.check();
   }
@@ -386,6 +387,7 @@ export class NativeBodyHost implements TriggerBodyHost {
             signal: request.signal,
             metadata: this.scope.charge,
             execution: { ...this.scope.execution, governor: query },
+            allowInvalidatedCatalog: true,
             ...(preTargets
               ? {
                   targets: {

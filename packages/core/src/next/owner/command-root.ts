@@ -325,7 +325,7 @@ export class NativeCommandRoot {
         new NativePrefixImages({
           rootId: scope.rootId,
           statement: scope.statement,
-          tables: ids,
+          tables: scope.checkTableIds,
           images,
           reads: scope.execution.reads,
           charge,

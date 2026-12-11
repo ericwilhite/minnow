@@ -26,8 +26,11 @@ import { ExpressionMemoryError, IDENTITY } from "./kernels/vectors.js";
 import { expressionDataError as dataError } from "./expression-errors.js";
 import { Slice } from "./slices.js";
 import { afterYield, yieldTask, YIELD_INTERVAL_MS } from "./pipeline.js";
+import type { Loan } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Operator, PushResult, Transfer } from "./pipeline.js";
+import type { RowExpressionHost } from "./row-expr-host.js";
 
 /** The conjuncts of `predicate` (nested ANDs flattened), in order. */
 export function conjuncts(predicate: ScalarExpr): ScalarExpr[] {
@@ -181,7 +184,13 @@ export class ProjectOperator implements Operator {
     exprs: readonly ScalarExpr[],
     context: CompileContext,
     readonly downstream: Operator,
-    readonly progress?: { available(): number; readonly signal: AbortSignal },
+    readonly progress?: {
+      available(): number;
+      readonly signal: AbortSignal;
+      readonly host?: RowExpressionHost | null;
+      readonly grow?: (bytes: number) => Promise<Loan | null>;
+      readonly releaseIdle?: () => void;
+    },
   ) {
     this.#step = progress ? projectionStep(exprs, context.params) : null;
     this.#context = context;
@@ -245,12 +254,18 @@ export class ProjectOperator implements Operator {
       cols.length = map.length;
       return this.#deliver(batch, transfer);
     }
+    if (this.progress?.host) this.#context.arena.retireVarlen();
     try {
       this.#evaluate(batch);
     } catch (error) {
-      if (error instanceof ExpressionMemoryError && this.#step && this.progress) {
+      if (
+        error instanceof ExpressionMemoryError &&
+        this.progress &&
+        (this.#step || this.progress.host)
+      ) {
         // Failed attempts delivered nothing. Release their partial payload before sizing;
         // successful ordinary batches never scan widths or consult the preflight recipe.
+        this.progress.host?.consumeDenied();
         this.#context.arena.retireVarlen();
         this.#pending = this.#steps(batch).finally(() => transfer?.release());
       } else if (dataError(error)) {
@@ -306,7 +321,7 @@ export class ProjectOperator implements Operator {
     const n = batch.selection?.count ?? batch.length;
     const progress = this.progress,
       step = this.#step;
-    if (!progress || !step) throw new Error("Missing projection preflight");
+    if (!progress || (!step && !progress.host)) throw new Error("Missing projection preflight");
     const arena = this.#context.arena;
     const borrow = arena.borrowVarlen,
       exact = arena.exactVarlenGrowth;
@@ -316,25 +331,70 @@ export class ProjectOperator implements Operator {
       for (let start = 0; start < n;) {
         this.#check();
         let count = n - start;
-        while (count > 1 && step(batch, start, count) > progress.available())
+        if (step) {
+          while (count > 1 && step(batch, start, count) > progress.available())
+            count = Math.max(1, Math.floor(count / 2));
+        } else if (count > 1) {
           count = Math.max(1, Math.floor(count / 2));
-        const rows = (batch.selection?.rows ?? IDENTITY).subarray(start, start + count);
-        const part = { ...batch, selection: { rows, count } };
-        try {
-          this.#evaluate(part);
-        } catch (error) {
-          if (!dataError(error)) throw error;
-          await this.#precise(part);
-          start += count;
-          continue;
         }
-        if (this.#deliver(part) === "blocked") await this.#hold.ready(this.downstream);
-        // Retire only expired outputs. Otherwise a small pressure arena overlaps a
-        // following full batch's replacement, exceeding the normal fitting peak.
-        this.#columns.length = 0;
-        arena.retireVarlen();
+        const guard = progress.grow ? retryGuard("projection expression") : null;
+        let need = 0;
+        let part: Batch;
+        let preciseDone = false;
+        let loan: Loan | null = null;
+        try {
+          for (;;) {
+            this.#check();
+            const rows = (batch.selection?.rows ?? IDENTITY).subarray(start, start + count);
+            part = { ...batch, selection: { rows, count } };
+            try {
+              if (progress.host && progress.host.nodeCount > 0)
+                await progress.host.evalAsync(() => this.#evaluate(part));
+              else this.#evaluate(part);
+              break;
+            } catch (error) {
+              if (error instanceof ExpressionMemoryError) {
+                const denied = Math.max(error.bytes, progress.host?.consumeDenied() ?? 0);
+                arena.retireVarlen();
+                loan?.repay();
+                loan = null;
+                if (count > 1) {
+                  count = Math.max(1, Math.floor(count / 2));
+                  continue;
+                }
+                if (progress.grow && guard) {
+                  need = Math.max(need + Math.max(65536, denied), denied);
+                  guard.round(need);
+                  const borrowed = await progress.grow(need);
+                  loan = borrowed ?? null;
+                  continue;
+                }
+                throw error;
+              }
+              if (!dataError(error)) throw error;
+              arena.retireVarlen();
+              loan?.repay();
+              loan = null;
+              await this.#precise(part);
+              preciseDone = true;
+              break;
+            }
+          }
+          if (!preciseDone) {
+            if (this.#deliver(part) === "blocked") await this.#hold.ready(this.downstream);
+            // Retire only expired outputs. Otherwise a small pressure arena overlaps a
+            // following full batch's replacement, exceeding the normal fitting peak.
+            this.#columns.length = 0;
+            arena.retireVarlen();
+          }
+        } finally {
+          this.#columns.length = 0;
+          arena.retireVarlen();
+          loan?.repay();
+          progress.releaseIdle?.();
+        }
         start += count;
-        if (this.#slice.due()) {
+        if (!preciseDone && this.#slice.due()) {
           await yieldTask();
           afterYield(this.#slice.clock);
         }

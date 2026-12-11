@@ -1,44 +1,75 @@
 /**
- * Each reviewed parity gap matches the refusal the engine actually raises today, so an entry
- * cannot go stale silently: a reworded refusal, or a gap closed without removing its entry,
- * fails here.
+ * `NEXT_PARITY_GAPS` is now empty (zero parity gaps). This test pins both that the list
+ * remains empty and that every previously refused statement executes and matches PostgreSQL.
  */
+import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
+import { oracleRows } from "./differential-adapter.js";
 import { listedGap, NEXT_PARITY_GAPS } from "./next-parity-gaps.js";
 import { StorageCore } from "./storage-core.js";
 
-const REFUSED: Readonly<Record<string, readonly string[]>> = {
-  "row-site-variable-expression": [
-    "INSERT INTO t VALUES (1, 'a' || 'b')",
-    "INSERT INTO t VALUES (1, 'q') ON CONFLICT (id) DO UPDATE SET v = t.v || '!'",
-    "INSERT INTO t SELECT 2, 'q' RETURNING v || '!'",
-    "INSERT INTO c VALUES (1, 'q')",
-    "INSERT INTO g (id, v) VALUES (1, 'q')",
-  ],
-};
+const PREVIOUSLY_REFUSED: readonly string[] = [
+  "INSERT INTO t VALUES (1, 'a' || 'b')",
+  "INSERT INTO t VALUES (1, 'q') ON CONFLICT (id) DO UPDATE SET v = t.v || '!'",
+  "INSERT INTO t SELECT 2, 'q' RETURNING v || '!'",
+  "INSERT INTO c VALUES (1, 'q')",
+  "INSERT INTO g (id, v) VALUES (1, 'q')",
+];
 
-it("every listed gap names a refusal the engine raises", async () => {
+const valuesOf = (rows: ReadonlyArray<Record<string, unknown>>) =>
+  rows.map((row) => Object.values(row));
+
+it("has zero parity gaps and executes every previously refused statement matching PostgreSQL", async () => {
+  expect(NEXT_PARITY_GAPS).toEqual([]);
+  expect(
+    listedGap({
+      sqlState: "0A000",
+      message:
+        "The executor does not support variable expression outside a resumable projection/filter",
+    }),
+  ).toBeNull();
   const core = await new StorageCore(32).open();
+  const pg = new PGlite();
   try {
-    for (const ddl of [
+    const setup = [
       "CREATE TABLE t(id INT PRIMARY KEY, v TEXT)",
       "CREATE TABLE c(id INT PRIMARY KEY, v TEXT CHECK (v || 'x' <> 'zx'))",
       "CREATE TABLE g(id INT PRIMARY KEY, v TEXT, w TEXT GENERATED ALWAYS AS (v || '!') STORED)",
       "CREATE TABLE j(id INT PRIMARY KEY, d JSONB)",
-    ])
+    ];
+    for (const ddl of setup) {
       await core.execute(ddl);
-    for (const [id, statements] of Object.entries(REFUSED))
-      for (const sql of statements) {
-        const error: unknown = await core.execute(sql, sql.includes("$1") ? ['{"a": 1}'] : []).then(
-          () => undefined,
-          (refusal: unknown) => refusal,
+      await pg.query(ddl);
+    }
+    for (const sql of PREVIOUSLY_REFUSED) {
+      const nextResult = await core.execute(sql);
+      const pgResult = await pg.query(sql);
+      const nextRows =
+        "batches" in nextResult
+          ? valuesOf(oracleRows(nextResult))
+          : "returning" in nextResult
+            ? valuesOf(oracleRows(nextResult.returning))
+            : [];
+      const pgRows = valuesOf(pgResult.rows as Array<Record<string, unknown>>);
+      expect(nextRows, sql).toEqual(pgRows);
+    }
+    for (const query of [
+      "SELECT id, v FROM t ORDER BY id",
+      "SELECT id, v FROM c ORDER BY id",
+      "SELECT id, v, w FROM g ORDER BY id",
+    ]) {
+      const nextResult = await core.execute(query);
+      const pgResult = await pg.query(query);
+      expect("batches" in nextResult).toBe(true);
+      if ("batches" in nextResult) {
+        expect(valuesOf(oracleRows(nextResult)), query).toEqual(
+          valuesOf(pgResult.rows as Array<Record<string, unknown>>),
         );
-        expect(listedGap(error)?.id, sql).toBe(id);
       }
-    // Entries without a pinned statement here are covered by their own suites.
-    const pinned = new Set([...Object.keys(REFUSED), "trigger-indexed-domain-preflight"]);
-    expect(NEXT_PARITY_GAPS.filter((gap) => !pinned.has(gap.id))).toEqual([]);
+    }
   } finally {
+    await pg.close();
     await core.close();
   }
+  expect(core.harness.governor.usedBytes).toBe(0);
 });
