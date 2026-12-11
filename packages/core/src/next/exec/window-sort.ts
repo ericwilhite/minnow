@@ -23,7 +23,13 @@
  */
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { newDictionaryId, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
+import {
+  BATCH_ROWS,
+  newDictionaryId,
+  type Batch,
+  type FlatVector,
+  type Vector,
+} from "../vector/vector.js";
 import { ColumnStore, wordsOf } from "./column-store.js";
 import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
 import { compareRanges, isByteCollation, mergeSortJob, type SortColumn } from "./sort-keys.js";
@@ -98,6 +104,8 @@ export interface GroupedOrder {
   readonly breaks: Uint8Array;
   /** The partition id of each partition, in order (`partitionValue`). */
   readonly groupOf: Int32Array;
+  /** True when every row is its own peer group (`breaks` is all 1s). */
+  readonly allUniquePeers?: boolean;
 }
 
 /** One ORDER BY key's normalized words per row, and its NULL headers once it has a NULL. */
@@ -133,6 +141,13 @@ export class GroupedRows {
   readonly #byteGroup: number[] = [];
   #fallbackOffsets: Int32Array | null = null;
   #fallbackSetOf = new Int32Array(0);
+  /** First-key arrival monotonicity: when true, stable partitioning leaves every partition sorted. */
+  #firstOrdered = true;
+  #firstStrict = true;
+  #hasFirstRow = false;
+  #lastFirstHdr = 0;
+  #lastFirstHi = 0;
+  #lastFirstLo = 0;
 
   /**
    * A text or bytes partition column nothing else reads is not stored (its rows hold a
@@ -247,9 +262,15 @@ export class GroupedRows {
     const base = this.rows;
     if (!this.#reserve(base + count)) return false;
     if (!this.#partitionIds(batch.columns, ids, count, base)) return false;
-    for (const key of this.#heldArrays.keys)
-      if (!this.#normalize(key, columnOf(batch.columns, key.key.column), ids, count, base))
+    const keys = this.#heldArrays.keys;
+    for (let k = 0; k < keys.length; k++) {
+      const key = keys[k];
+      if (
+        key !== undefined &&
+        !this.#normalize(key, columnOf(batch.columns, key.key.column), ids, count, base, k === 0)
+      )
         return false;
+    }
     const columns = this.#skipped
       ? batch.columns.map((vector, c): Vector =>
           c === this.#part
@@ -306,6 +327,24 @@ export class GroupedRows {
       const translation = this.#translated?.value;
       if (translation == null) throw new RangeError("Grouped window dictionary has been released");
       const bits = vector.validity;
+      const codes = vector.codes;
+      if (ids === null && bits === null) {
+        for (let k = 0; k < count; k++) {
+          const code = codes[k] ?? 0;
+          let id = translation[code] ?? 0;
+          if (id < 0) {
+            id = this.#idOf(vector.dictionary, code);
+            if (id < 0) {
+              translation.fill(-1);
+              this.#dictionaryId = -1;
+              return false;
+            }
+            translation[code] = id;
+          }
+          gids[base + k] = id;
+        }
+        return true;
+      }
       for (let k = 0; k < count; k++) {
         const row = ids === null ? k : (ids[k] ?? 0);
         if (bits !== null && ((bits[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
@@ -313,7 +352,7 @@ export class GroupedRows {
           gids[base + k] = id;
           continue;
         }
-        const code = vector.codes[row] ?? 0;
+        const code = codes[row] ?? 0;
         let id = translation[code] ?? -1;
         if (id < 0) {
           id = this.#idOf(vector.dictionary, code);
@@ -397,6 +436,7 @@ export class GroupedRows {
     ids: Uint16Array | null,
     count: number,
     base: number,
+    trackOrder: boolean,
   ): boolean {
     const desc = key.key.direction === "desc";
     const nullHeader = key.key.nulls === "first" ? 0 : 2;
@@ -410,6 +450,95 @@ export class GroupedRows {
     const data = flat.data;
     const hi = key.hi;
     const lo = key.lo;
+    let ordered = trackOrder && this.#firstOrdered;
+    let strict = trackOrder && this.#firstStrict;
+    let hasPrev = this.#hasFirstRow;
+    let prevHdr = this.#lastFirstHdr;
+    let prevHi = this.#lastFirstHi;
+    let prevLo = this.#lastFirstLo;
+    // Fast dense non-null flat paths for common numeric ORDER BY keys.
+    if (vector.form === "flat" && bits === null && ids === null) {
+      if (key.header !== null) key.header.fill(1, base, base + count);
+      if (data.layout === "int64" && data.values.repr === "safe") {
+        const vals = data.values.values;
+        for (let k = 0; k < count; k++) {
+          const value = vals[k] ?? 0;
+          let h: number;
+          let l: number;
+          if (value >= 0 && value < 4_294_967_296) {
+            h = 0x8000_0000;
+            l = value >>> 0;
+          } else {
+            const high = Math.floor(value / 4_294_967_296);
+            h = ((high >>> 0) ^ 0x8000_0000) >>> 0;
+            l = (value - high * 4_294_967_296) >>> 0;
+          }
+          if (desc) {
+            h = ~h >>> 0;
+            l = ~l >>> 0;
+          }
+          hi[base + k] = h;
+          lo[base + k] = l;
+          if (ordered) {
+            if (hasPrev) {
+              if (1 < prevHdr || (1 === prevHdr && (h < prevHi || (h === prevHi && l < prevLo)))) {
+                ordered = false;
+                strict = false;
+              } else if (1 === prevHdr && h === prevHi && l === prevLo) {
+                strict = false;
+              }
+            } else hasPrev = true;
+            prevHdr = 1;
+            prevHi = h;
+            prevLo = l;
+          }
+        }
+        if (trackOrder) {
+          this.#firstOrdered = ordered;
+          this.#firstStrict = strict;
+          this.#hasFirstRow = hasPrev;
+          this.#lastFirstHdr = prevHdr;
+          this.#lastFirstHi = prevHi;
+          this.#lastFirstLo = prevLo;
+        }
+        return true;
+      }
+      if (data.layout === "i32") {
+        const vals = data.values;
+        const hConst = desc ? 0xffff_ffff : 0;
+        for (let k = 0; k < count; k++) {
+          let l = ((vals[k] ?? 0) ^ 0x8000_0000) >>> 0;
+          if (desc) l = ~l >>> 0;
+          hi[base + k] = hConst;
+          lo[base + k] = l;
+          if (ordered) {
+            if (hasPrev) {
+              if (
+                1 < prevHdr ||
+                (1 === prevHdr && (hConst < prevHi || (hConst === prevHi && l < prevLo)))
+              ) {
+                ordered = false;
+                strict = false;
+              } else if (1 === prevHdr && hConst === prevHi && l === prevLo) {
+                strict = false;
+              }
+            } else hasPrev = true;
+            prevHdr = 1;
+            prevHi = hConst;
+            prevLo = l;
+          }
+        }
+        if (trackOrder) {
+          this.#firstOrdered = ordered;
+          this.#firstStrict = strict;
+          this.#hasFirstRow = hasPrev;
+          this.#lastFirstHdr = prevHdr;
+          this.#lastFirstHi = prevHi;
+          this.#lastFirstLo = prevLo;
+        }
+        return true;
+      }
+    }
     for (let k = 0; k < count; k++) {
       const row = ids === null ? k : (ids[k] ?? 0);
       const slot =
@@ -426,6 +555,19 @@ export class GroupedRows {
         headers[at] = nullHeader;
         hi[at] = 0;
         lo[at] = 0;
+        if (ordered) {
+          if (hasPrev) {
+            if (nullHeader < prevHdr) {
+              ordered = false;
+              strict = false;
+            } else if (nullHeader === prevHdr && prevHi === 0 && prevLo === 0) {
+              strict = false;
+            }
+          } else hasPrev = true;
+          prevHdr = nullHeader;
+          prevHi = 0;
+          prevLo = 0;
+        }
         continue;
       }
       if (key.header !== null) key.header[at] = 1;
@@ -473,6 +615,27 @@ export class GroupedRows {
       }
       hi[at] = h;
       lo[at] = l;
+      if (ordered) {
+        if (hasPrev) {
+          if (1 < prevHdr || (1 === prevHdr && (h < prevHi || (h === prevHi && l < prevLo)))) {
+            ordered = false;
+            strict = false;
+          } else if (1 === prevHdr && h === prevHi && l === prevLo) {
+            strict = false;
+          }
+        } else hasPrev = true;
+        prevHdr = 1;
+        prevHi = h;
+        prevLo = l;
+      }
+    }
+    if (trackOrder) {
+      this.#firstOrdered = ordered;
+      this.#firstStrict = strict;
+      this.#hasFirstRow = hasPrev;
+      this.#lastFirstHdr = prevHdr;
+      this.#lastFirstHi = prevHi;
+      this.#lastFirstLo = prevLo;
     }
     return true;
   }
@@ -605,24 +768,34 @@ export class GroupedRows {
     return 0;
   }
 
+  /** Whether `sortJob` can skip the per-partition MSD radix buffers completely. */
+  #needsRadix(): boolean {
+    const keys = this.#heldArrays.keys;
+    if (keys.length === 0) return false;
+    if (this.#firstStrict) return false;
+    if (this.#firstOrdered && keys.length === 1) return false;
+    return true;
+  }
+
   /** Bytes the sort needs on top of the rows (ids, partition starts, radix buffers). */
   sortBytes(): number {
+    const n = this.rows;
+    const groups = this.#groups;
+    const base = 4 * n + n + 4 * (groups + 1) + 8 * groups;
+    if (!this.#needsRadix()) {
+      // Single-pass scatter up to RANK_DIRECT_MAX needs only a counts buffer; multi-pass needs idsB + rankA/B.
+      if (groups <= RANK_DIRECT_MAX) return base + 4 * (groups + 1);
+      return base + 12 * n + 4 * (RANK_DIRECT_MAX + 2);
+    }
     // ids, breaks, starts, the radix buffers (28 bytes a row), counts, the MSD stack, ranks.
-    return (
-      4 * this.rows +
-      this.rows +
-      4 * (this.#groups + 1) +
-      28 * this.rows +
-      2 * (DIGIT_BUCKETS + 1) * 4 +
-      4 * stackWords(this.rows) +
-      8 * this.#groups
-    );
+    return base + 28 * n + 2 * (DIGIT_BUCKETS + 1) * 4 + 4 * stackWords(n);
   }
 
   /** The rows in window order (module comment); null when the grant refuses its arrays. */
   *sortJob(slice: Slice): SlicedJob<GroupedOrder | null> {
     const n = this.rows;
     const groups = this.#groups;
+    const needsRadix = this.#needsRadix();
     const bytes = this.sortBytes();
     if (!this.charge.allocate(bytes)) return null;
     const allocations: object[] = [];
@@ -636,21 +809,33 @@ export class GroupedRows {
     allocations.push(order, rankOf);
     work.own(rankOf);
     if (groups > 1) {
-      order.sort((a, b) => {
-        if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
-        if (set !== null) {
-          const x = set.bytes(values[a] as number);
-          const y = set.bytes(values[b] as number);
-          return compareRanges(x, 0, x.length, y, 0, y.length);
-        }
-        const x = values[a] ?? 0;
-        const y = values[b] ?? 0;
-        return x < y ? -1 : x > y ? 1 : 0;
-      });
+      if (set !== null) {
+        const arena = set.arena;
+        const bStarts = set.starts;
+        const bEnds = set.ends;
+        order.sort((a, b) => {
+          if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
+          const ia = values[a] as number;
+          const ib = values[b] as number;
+          return compareRanges(
+            arena,
+            bStarts[ia] ?? 0,
+            bEnds[ia] ?? 0,
+            arena,
+            bStarts[ib] ?? 0,
+            bEnds[ib] ?? 0,
+          );
+        });
+      } else {
+        order.sort((a, b) => {
+          if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
+          const x = values[a] ?? 0;
+          const y = values[b] ?? 0;
+          return x < y ? -1 : x > y ? 1 : 0;
+        });
+      }
     }
-    order.forEach((g, rank) => {
-      rankOf[g] = rank;
-    });
+    for (let rank = 0; rank < groups; rank++) rankOf[order[rank] ?? 0] = rank;
     // Partition sizes, so partition r is ids[starts[r] … starts[r + 1]).
     const starts = new Int32Array(groups + 1);
     allocations.push(starts);
@@ -658,20 +843,74 @@ export class GroupedRows {
     if (groups === 1) starts[1] = n;
     else {
       const gids = this.#heldArrays.gids;
-      for (let i = 0; i < n; i++) {
-        const r = (rankOf[gids[i] ?? 0] ?? 0) + 1;
-        starts[r] = (starts[r] ?? 0) + 1;
-        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+      for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+        countPartitionsChunk(gids, rankOf, starts, at, Math.min(at + SORT_CHUNK_ROWS, n));
+        if (slice.due()) yield;
       }
       for (let r = 0; r < groups; r++) starts[r + 1] = (starts[r + 1] ?? 0) + (starts[r] ?? 0);
     }
     const ids = new Int32Array(n);
     const breaks = new Uint8Array(n);
+    allocations.push(ids, breaks);
+    work.own(ids, breaks);
+
+    if (!needsRadix) {
+      // Stable partitioning leaves every partition sorted (no ORDER BY, strict key0, or ordered single key).
+      if (groups === 1) {
+        for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+          fillIdentityIds(ids, at, Math.min(at + SORT_CHUNK_ROWS, n));
+          if (slice.due()) yield;
+        }
+      } else if (groups <= RANK_DIRECT_MAX) {
+        const counts = new Int32Array(groups + 1);
+        allocations.push(counts);
+        work.own(counts);
+        counts.set(starts);
+        const gids = this.#heldArrays.gids;
+        for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+          scatterIdsDirectChunk(gids, rankOf, counts, ids, at, Math.min(at + SORT_CHUNK_ROWS, n));
+          if (slice.due()) yield;
+        }
+      } else {
+        const idsB = new Int32Array(n);
+        const rankA = new Uint32Array(n);
+        const rankB = new Uint32Array(n);
+        const counts = new Int32Array(RANK_DIRECT_MAX + 2);
+        allocations.push(idsB, rankA, rankB, counts);
+        work.own(idsB, rankA, rankB, counts);
+        yield* this.#byRankIdsOnly(ids, idsB, rankA, rankB, counts, rankOf, groups, slice);
+      }
+      const keys = this.#heldArrays.keys;
+      let allUniquePeers = false;
+      if (keys.length === 0) {
+        for (let r = 0; r < groups; r++) {
+          const s = starts[r] ?? 0;
+          const e = starts[r + 1] ?? 0;
+          if (e > s) breaks[s] = 1;
+        }
+      } else if (this.#firstStrict) {
+        breaks.fill(1);
+        allUniquePeers = true;
+      } else {
+        const key = keys[0];
+        if (key !== undefined) {
+          for (let r = 0; r < groups; r++) {
+            const s = starts[r] ?? 0;
+            const e = starts[r + 1] ?? 0;
+            if (e > s) markBreaksOrderedKey(ids, breaks, key.lo, key.hi, key.header, s, e);
+            if ((r & 63) === 63 && slice.due()) yield;
+          }
+        }
+      }
+      const groupOf = Int32Array.from(order);
+      allocations.push(groupOf);
+      work.own(groupOf);
+      return { ids, starts, breaks, groupOf, allUniquePeers };
+    }
+
     const radix = new RadixBuffers(n);
-    allocations.push(ids, breaks, radix);
+    allocations.push(radix);
     work.own(
-      ids,
-      breaks,
       radix.idsA,
       radix.idsB,
       radix.loA,
@@ -684,7 +923,7 @@ export class GroupedRows {
       radix.starts,
       radix.stack,
     );
-    yield* this.#byRank(ids, rankOf, groups, radix, slice);
+    yield* this.#byRank(ids, starts, rankOf, groups, radix, slice);
     for (let r = 0; r < groups; r++) {
       yield* this.#sortRange(ids, breaks, starts[r] ?? 0, starts[r + 1] ?? 0, radix, slice);
       if (slice.due()) yield;
@@ -695,15 +934,59 @@ export class GroupedRows {
     return { ids, starts, breaks, groupOf };
   }
 
+  /** Multi-pass stable partition scatter of `ids` only (for `groups > RANK_DIRECT_MAX`). */
+  *#byRankIdsOnly(
+    ids: Int32Array,
+    idsB: Int32Array,
+    rankA: Uint32Array,
+    rankB: Uint32Array,
+    counts: Int32Array,
+    rankOf: Int32Array,
+    groups: number,
+    slice: Slice,
+  ): SlicedJob<void> {
+    const n = this.rows;
+    const gids = this.#heldArrays.gids;
+    const width = Math.max(1, Math.ceil(Math.log2(Math.max(2, groups))));
+    const passes = Math.ceil(width / RANK_BITS);
+    const bits = Math.ceil(width / passes);
+    const mask = (1 << bits) - 1;
+    let srcIds: Int32Array | null = null;
+    let srcRank: Uint32Array | null = null;
+    for (let pass = 0; pass < passes; pass++) {
+      const shift = pass * bits;
+      const toResult = (passes - 1 - pass) % 2 === 0;
+      const dstIds = toResult ? ids : idsB;
+      const dstRank = toResult ? rankA : rankB;
+      counts.fill(0, 0, mask + 2);
+      for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+        const end = Math.min(at + SORT_CHUNK_ROWS, n);
+        if (srcRank === null) countRankPass0(gids, rankOf, counts, shift, mask, at, end);
+        else countRankPassN(srcRank, counts, shift, mask, at, end);
+        if (slice.due()) yield;
+      }
+      for (let d = 0; d <= mask; d++) counts[d + 1] = (counts[d + 1] ?? 0) + (counts[d] ?? 0);
+      for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+        const end = Math.min(at + SORT_CHUNK_ROWS, n);
+        if (srcIds === null || srcRank === null)
+          scatterRankIdsPass0(gids, rankOf, counts, dstIds, dstRank, shift, mask, at, end);
+        else scatterRankIdsPassN(srcIds, srcRank, counts, dstIds, dstRank, shift, mask, at, end);
+        if (slice.due()) yield;
+      }
+      srcIds = dstIds;
+      srcRank = dstRank;
+    }
+  }
+
   /**
-   * Rows into partition order: an LSD radix on the partition rank in digits of at most 7 bits
-   * (one pass up to 128 partitions; each pass writes to at most 128 places per array, so a
-   * thousand partitions do not scatter to three thousand), stable, so a partition keeps arrival
-   * order. The first key's words travel with the ids, so a partition's sort reads them in place
-   * (`radix.loA`, `radix.hiA`) instead of gathering them by row id.
+   * Rows into partition order: an LSD radix on the partition rank in digits of at most 9 bits
+   * (one pass up to 512 partitions, reusing `starts` without recounting), stable, so a partition
+   * keeps arrival order. The first key's words travel with the ids, so a partition's sort reads
+   * them in place (`radix.loA`, `radix.hiA`) instead of gathering them by row id.
    */
   *#byRank(
     ids: Int32Array,
+    starts: Int32Array,
     rankOf: Int32Array,
     groups: number,
     radix: RadixBuffers,
@@ -713,11 +996,9 @@ export class GroupedRows {
     const { gids, keys } = this.#heldArrays;
     const first = keys[0];
     if (groups === 1) {
-      // Stable partitioning is the identity. Move the first key in bounded slices and
-      // leave rankA at its zero initialization, just as the radix pass would.
-      for (let at = 0; at < n; at += SLICE_ROWS) {
-        const end = Math.min(at + SLICE_ROWS, n);
-        for (let i = at; i < end; i++) ids[i] = i;
+      for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+        const end = Math.min(at + SORT_CHUNK_ROWS, n);
+        fillIdentityIds(ids, at, end);
         if (first !== undefined) {
           radix.loA.set(first.lo.subarray(at, end), at);
           radix.hiA.set(first.hi.subarray(at, end), at);
@@ -726,11 +1007,34 @@ export class GroupedRows {
       }
       return;
     }
+    const counts = radix.counts;
+    if (groups <= RANK_DIRECT_MAX && first !== undefined) {
+      counts.set(starts.subarray(0, groups + 1));
+      const fLo = first.lo;
+      const fHi = first.hi;
+      const loA = radix.loA;
+      const hiA = radix.hiA;
+      for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+        scatterIdsAndFirstDirect(
+          gids,
+          rankOf,
+          counts,
+          ids,
+          loA,
+          hiA,
+          fLo,
+          fHi,
+          at,
+          Math.min(at + SORT_CHUNK_ROWS, n),
+        );
+        if (slice.due()) yield;
+      }
+      return;
+    }
     const width = Math.max(1, Math.ceil(Math.log2(Math.max(2, groups))));
     const passes = Math.ceil(width / RANK_BITS);
     const bits = Math.ceil(width / passes);
     const mask = (1 << bits) - 1;
-    const counts = radix.counts;
     // Sets: Y = (ids, loA, hiA, rankA), the result; X = (idsB, loB, hiB, rankB).
     const Y = { ids, lo: radix.loA, hi: radix.hiA, rank: radix.rankA };
     const X = { ids: radix.idsB, lo: radix.loB, hi: radix.hiB, rank: radix.rankB };
@@ -739,38 +1043,51 @@ export class GroupedRows {
       const shift = pass * bits;
       const dest = (passes - 1 - pass) % 2 === 0 ? Y : X;
       counts.fill(0, 0, mask + 2);
-      for (let i = 0; i < n; i++) {
-        const r = source === null ? (rankOf[gids[i] ?? 0] ?? 0) : (source.rank[i] ?? 0);
-        const d = (r >>> shift) & mask;
-        counts[d + 1] = (counts[d + 1] ?? 0) + 1;
+      for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+        const end = Math.min(at + SORT_CHUNK_ROWS, n);
+        if (source === null) countRankPass0(gids, rankOf, counts, shift, mask, at, end);
+        else countRankPassN(source.rank, counts, shift, mask, at, end);
+        if (slice.due()) yield;
       }
       for (let d = 0; d <= mask; d++) counts[d + 1] = (counts[d + 1] ?? 0) + (counts[d] ?? 0);
-      for (let i = 0; i < n; i++) {
-        let id: number;
-        let r: number;
-        let l = 0;
-        let h = 0;
+      for (let at = 0; at < n; at += SORT_CHUNK_ROWS) {
+        const end = Math.min(at + SORT_CHUNK_ROWS, n);
         if (source === null) {
-          id = i;
-          r = rankOf[gids[i] ?? 0] ?? 0;
-          if (first !== undefined) {
-            l = first.lo[i] ?? 0;
-            h = first.hi[i] ?? 0;
-          }
+          if (first !== undefined)
+            scatterRankAllPass0(
+              gids,
+              rankOf,
+              first.lo,
+              first.hi,
+              counts,
+              dest.ids,
+              dest.rank,
+              dest.lo,
+              dest.hi,
+              shift,
+              mask,
+              at,
+              end,
+            );
+          else scatterRankIdsPass0(gids, rankOf, counts, dest.ids, dest.rank, shift, mask, at, end);
         } else {
-          id = source.ids[i] ?? 0;
-          r = source.rank[i] ?? 0;
-          l = source.lo[i] ?? 0;
-          h = source.hi[i] ?? 0;
+          scatterRankAllPassN(
+            source.ids,
+            source.rank,
+            source.lo,
+            source.hi,
+            counts,
+            dest.ids,
+            dest.rank,
+            dest.lo,
+            dest.hi,
+            shift,
+            mask,
+            at,
+            end,
+          );
         }
-        const d = (r >>> shift) & mask;
-        const at = counts[d] ?? 0;
-        counts[d] = at + 1;
-        dest.ids[at] = id;
-        dest.rank[at] = r;
-        dest.lo[at] = l;
-        dest.hi[at] = h;
-        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        if (slice.due()) yield;
       }
       source = dest;
     }
@@ -798,23 +1115,10 @@ export class GroupedRows {
     if (m === 1) return;
     const { idsA: ia, loA: la, hiA: ha } = radix;
     const header = key.header;
-    // The first key's words are in place (sortJob); whether the rows already arrive in order.
-    ia.set(ids.subarray(s, e), s);
-    let sorted = true;
-    for (let i = s + 1; i < e && sorted; i++) {
-      const h = ha[i] ?? 0;
-      const p = ha[i - 1] ?? 0;
-      if (header !== null) {
-        const x = header[ia[i] ?? 0] ?? 1;
-        const y = header[ia[i - 1] ?? 0] ?? 1;
-        if (x !== y) {
-          sorted = x > y;
-          continue;
-        }
-      }
-      if (h < p || (h === p && (la[i] ?? 0) < (la[i - 1] ?? 0))) sorted = false;
-    }
+    // Check directly on ids/la/ha without copying when already in order.
+    const sorted = isSortedRange(ids, la, ha, header, s, e);
     if (!sorted) {
+      ia.set(ids.subarray(s, e), s);
       let from = s;
       if (header !== null) {
         // NULLs first or last: a stable pass on the header, then each segment by its words.
@@ -827,10 +1131,11 @@ export class GroupedRows {
         for (let d = 0; d < 3; d++) counts[d + 1] = (counts[d + 1] ?? 0) + (counts[d] ?? 0);
         const segments = [s + (counts[1] ?? 0), s + (counts[2] ?? 0), e];
         for (let i = s; i < e; i++) {
-          const d = header[ia[i] ?? 0] ?? 1;
+          const id = ia[i] ?? 0;
+          const d = header[id] ?? 0;
           const at = s + (counts[d] ?? 0);
           counts[d] = (counts[d] ?? 0) + 1;
-          radix.idsB[at] = ia[i] ?? 0;
+          radix.idsB[at] = id;
           radix.loB[at] = la[i] ?? 0;
           radix.hiB[at] = ha[i] ?? 0;
         }
@@ -842,8 +1147,12 @@ export class GroupedRows {
           from = end;
         }
       } else yield* msdWords(radix, s, e, slice);
+      ids.set(ia.subarray(s, e), s);
     }
-    ids.set(ia.subarray(s, e), s);
+    if (keys.length === 1) {
+      markBreaksSortedWords(ids, breaks, la, ha, header, s, e);
+      return;
+    }
     // Peer breaks and ties: a run equal on the first key is ordered by the others.
     let start = s;
     for (let i = s + 1; i <= e; i++) {
@@ -857,7 +1166,7 @@ export class GroupedRows {
         continue;
       }
       if (i < e) breaks[i] = 1;
-      if (keys.length > 1 && i - start > 1) {
+      if (i - start > 1) {
         if (i - start > SMALL_RANGE)
           yield* mergeSortJob(
             ids.subarray(start, i),
@@ -894,8 +1203,1569 @@ export class GroupedRows {
   }
 }
 
-/** Bits of a partition-rank digit (`#byRank`). */
-const RANK_BITS = 7;
+/** Bits of a partition-rank digit (`#byRank`): 1 pass up to 512 partitions. */
+const RANK_BITS = 9;
+const RANK_DIRECT_MAX = 1 << RANK_BITS;
+const SORT_CHUNK_ROWS = SLICE_ROWS * 4;
+
+/** Maximum `topK` bound eligible for the streaming per-partition `GroupedTopK` fast path. */
+export const TOP_K_FAST_MAX = 64;
+
+function fillIdentityIds(ids: Int32Array, from: number, to: number): void {
+  for (let i = from; i < to; i++) ids[i] = i;
+}
+
+function countPartitionsChunk(
+  gids: Int32Array,
+  rankOf: Int32Array,
+  starts: Int32Array,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const r = (rankOf[gids[i] ?? 0] ?? 0) + 1;
+    starts[r] = (starts[r] ?? 0) + 1;
+  }
+}
+
+function scatterIdsDirectChunk(
+  gids: Int32Array,
+  rankOf: Int32Array,
+  counts: Int32Array,
+  ids: Int32Array,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const r = rankOf[gids[i] ?? 0] ?? 0;
+    const at = counts[r] ?? 0;
+    counts[r] = at + 1;
+    ids[at] = i;
+  }
+}
+
+function scatterIdsAndFirstDirect(
+  gids: Int32Array,
+  rankOf: Int32Array,
+  counts: Int32Array,
+  ids: Int32Array,
+  loA: Uint32Array,
+  hiA: Uint32Array,
+  fLo: Uint32Array,
+  fHi: Uint32Array,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const r = rankOf[gids[i] ?? 0] ?? 0;
+    const at = counts[r] ?? 0;
+    counts[r] = at + 1;
+    ids[at] = i;
+    loA[at] = fLo[i] ?? 0;
+    hiA[at] = fHi[i] ?? 0;
+  }
+}
+
+function countRankPass0(
+  gids: Int32Array,
+  rankOf: Int32Array,
+  counts: Int32Array,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const d = ((rankOf[gids[i] ?? 0] ?? 0) >>> shift) & mask;
+    counts[d + 1] = (counts[d + 1] ?? 0) + 1;
+  }
+}
+
+function countRankPassN(
+  srcRank: Uint32Array,
+  counts: Int32Array,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const d = ((srcRank[i] ?? 0) >>> shift) & mask;
+    counts[d + 1] = (counts[d + 1] ?? 0) + 1;
+  }
+}
+
+function scatterRankIdsPass0(
+  gids: Int32Array,
+  rankOf: Int32Array,
+  counts: Int32Array,
+  dstIds: Int32Array,
+  dstRank: Uint32Array,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const r = rankOf[gids[i] ?? 0] ?? 0;
+    const d = (r >>> shift) & mask;
+    const at = counts[d] ?? 0;
+    counts[d] = at + 1;
+    dstIds[at] = i;
+    dstRank[at] = r;
+  }
+}
+
+function scatterRankIdsPassN(
+  srcIds: Int32Array,
+  srcRank: Uint32Array,
+  counts: Int32Array,
+  dstIds: Int32Array,
+  dstRank: Uint32Array,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const r = srcRank[i] ?? 0;
+    const d = (r >>> shift) & mask;
+    const at = counts[d] ?? 0;
+    counts[d] = at + 1;
+    dstIds[at] = srcIds[i] ?? 0;
+    dstRank[at] = r;
+  }
+}
+
+function scatterRankAllPass0(
+  gids: Int32Array,
+  rankOf: Int32Array,
+  fLo: Uint32Array,
+  fHi: Uint32Array,
+  counts: Int32Array,
+  dstIds: Int32Array,
+  dstRank: Uint32Array,
+  dstLo: Uint32Array,
+  dstHi: Uint32Array,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const r = rankOf[gids[i] ?? 0] ?? 0;
+    const d = (r >>> shift) & mask;
+    const at = counts[d] ?? 0;
+    counts[d] = at + 1;
+    dstIds[at] = i;
+    dstRank[at] = r;
+    dstLo[at] = fLo[i] ?? 0;
+    dstHi[at] = fHi[i] ?? 0;
+  }
+}
+
+function scatterRankAllPassN(
+  srcIds: Int32Array,
+  srcRank: Uint32Array,
+  srcLo: Uint32Array,
+  srcHi: Uint32Array,
+  counts: Int32Array,
+  dstIds: Int32Array,
+  dstRank: Uint32Array,
+  dstLo: Uint32Array,
+  dstHi: Uint32Array,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    const r = srcRank[i] ?? 0;
+    const d = (r >>> shift) & mask;
+    const at = counts[d] ?? 0;
+    counts[d] = at + 1;
+    dstIds[at] = srcIds[i] ?? 0;
+    dstRank[at] = r;
+    dstLo[at] = srcLo[i] ?? 0;
+    dstHi[at] = srcHi[i] ?? 0;
+  }
+}
+
+function isSortedRange(
+  ids: Int32Array,
+  la: Uint32Array,
+  ha: Uint32Array,
+  header: Uint8Array | null,
+  s: number,
+  e: number,
+): boolean {
+  if (header === null) {
+    for (let i = s + 1; i < e; i++) {
+      const h = ha[i] ?? 0;
+      const p = ha[i - 1] ?? 0;
+      if (h < p || (h === p && (la[i] ?? 0) < (la[i - 1] ?? 0))) return false;
+    }
+    return true;
+  }
+  for (let i = s + 1; i < e; i++) {
+    const x = header[ids[i] ?? 0] ?? 1;
+    const y = header[ids[i - 1] ?? 0] ?? 1;
+    if (x !== y) {
+      if (x < y) return false;
+      continue;
+    }
+    const h = ha[i] ?? 0;
+    const p = ha[i - 1] ?? 0;
+    if (h < p || (h === p && (la[i] ?? 0) < (la[i - 1] ?? 0))) return false;
+  }
+  return true;
+}
+
+function markBreaksSortedWords(
+  ids: Int32Array,
+  breaks: Uint8Array,
+  la: Uint32Array,
+  ha: Uint32Array,
+  header: Uint8Array | null,
+  s: number,
+  e: number,
+): void {
+  if (header === null) {
+    for (let i = s + 1; i < e; i++) {
+      breaks[i] = la[i] === la[i - 1] && ha[i] === ha[i - 1] ? 0 : 1;
+    }
+    return;
+  }
+  for (let i = s + 1; i < e; i++) {
+    breaks[i] =
+      la[i] === la[i - 1] && ha[i] === ha[i - 1] && header[ids[i] ?? 0] === header[ids[i - 1] ?? 0]
+        ? 0
+        : 1;
+  }
+}
+
+function markBreaksOrderedKey(
+  ids: Int32Array,
+  breaks: Uint8Array,
+  lo: Uint32Array,
+  hi: Uint32Array,
+  header: Uint8Array | null,
+  s: number,
+  e: number,
+): void {
+  breaks[s] = 1;
+  const prev = ids[s] ?? 0;
+  if (header === null) {
+    let pLo = lo[prev] ?? 0;
+    let pHi = hi[prev] ?? 0;
+    for (let i = s + 1; i < e; i++) {
+      const cur = ids[i] ?? 0;
+      const cLo = lo[cur] ?? 0;
+      const cHi = hi[cur] ?? 0;
+      breaks[i] = cLo === pLo && cHi === pHi ? 0 : 1;
+      pLo = cLo;
+      pHi = cHi;
+    }
+    return;
+  }
+  let pHdr = header[prev] ?? 0;
+  let pLo = lo[prev] ?? 0;
+  let pHi = hi[prev] ?? 0;
+  for (let i = s + 1; i < e; i++) {
+    const cur = ids[i] ?? 0;
+    const cHdr = header[cur] ?? 0;
+    const cLo = lo[cur] ?? 0;
+    const cHi = hi[cur] ?? 0;
+    breaks[i] = cHdr === pHdr && cLo === pLo && cHi === pHi ? 0 : 1;
+    pHdr = cHdr;
+    pLo = cLo;
+    pHi = cHi;
+  }
+}
+
+/** Normalized words for one ORDER BY key value (ascending order in `(hdr, hi, lo)`). */
+function normalizeOne(
+  vector: Vector,
+  row: number,
+  desc: boolean,
+  nullHeader: number,
+  out: { hdr: number; hi: number; lo: number },
+): void {
+  const flat =
+    vector.form === "flat" ? vector : vector.form === "constant" ? vector.value : vector.dictionary;
+  const slot =
+    vector.form === "flat" ? row : vector.form === "constant" ? 0 : (vector.codes[row] ?? 0);
+  const valid =
+    (vector.form !== "dictionary" ||
+      vector.validity === null ||
+      ((vector.validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) &&
+    (flat.validity === null || ((flat.validity[slot >>> 5] ?? 0) & (1 << (slot & 31))) !== 0);
+  if (!valid) {
+    out.hdr = nullHeader;
+    out.hi = 0;
+    out.lo = 0;
+    return;
+  }
+  const data = flat.data;
+  let h = 0;
+  let l: number;
+  switch (data.layout) {
+    case "i32":
+      l = ((data.values[slot] ?? 0) ^ 0x8000_0000) >>> 0;
+      break;
+    case "bool":
+      l = data.values[slot] ?? 0;
+      break;
+    case "int64": {
+      const values = data.values;
+      if (values.repr === "safe") {
+        const value = values.values[slot] ?? 0;
+        if (value >= 0 && value < 4_294_967_296) {
+          h = 0x8000_0000;
+          l = value >>> 0;
+        } else {
+          const high = Math.floor(value / 4_294_967_296);
+          h = ((high >>> 0) ^ 0x8000_0000) >>> 0;
+          l = (value - high * 4_294_967_296) >>> 0;
+        }
+      } else {
+        const words = wordsOf(values.values);
+        h = ((words[slot * 2 + 1] ?? 0) ^ 0x8000_0000) >>> 0;
+        l = (words[slot * 2] ?? 0) >>> 0;
+      }
+      break;
+    }
+    case "f64":
+    case "f32": {
+      const value = data.values[slot] ?? 0;
+      f64[0] = value !== value ? Number.NaN : value === 0 ? 0 : value;
+      h = f64Words[1] ?? 0;
+      l = f64Words[0] ?? 0;
+      if (h >= 0x8000_0000) {
+        h = ~h >>> 0;
+        l = ~l >>> 0;
+      } else h = (h | 0x8000_0000) >>> 0;
+      break;
+    }
+    default:
+      throw new TypeError(`No grouped top-k key for ${data.layout}`);
+  }
+  if (desc) {
+    h = ~h >>> 0;
+    l = ~l >>> 0;
+  }
+  out.hdr = 1;
+  out.hi = h;
+  out.lo = l;
+}
+
+/** Result of `GroupedTopK.planEmit()`: surviving row ids, their ranks, and partition boundaries. */
+export interface GroupedTopKPlan {
+  readonly ids: Int32Array;
+  readonly ranks: Float64Array;
+  readonly starts: Int32Array;
+  readonly groupOf: Int32Array;
+  readonly totalOut: number;
+}
+
+/**
+ * Streaming per-partition bounded top-K for `ROW_NUMBER() <= k` and `RANK() <= k`.
+ * Maintains each partition's k-th threshold in flat typed arrays so rejected rows never copy
+ * payload columns or allocate key bytes. Everything is charged; on grant refusal `add()` returns
+ * false and the window falls back cleanly to `GroupTopKOperator`.
+ */
+export class GroupedTopK {
+  store: ColumnStore;
+  rowsIn = 0;
+  rejected = 0;
+  compactions = 0;
+  #storedRows = 0;
+  #evicted = 0;
+  #lastCompactAt = 0;
+  #keyCap = 0;
+  #keys: WindowOwner<Array<{ hi: Uint32Array; lo: Uint32Array; hdr: Uint8Array }>>;
+  #groupCap = 0;
+  #groupState: WindowOwner<{
+    /** 0: < k rows; 1: >= k rows, NULL threshold; 2: >= k rows, non-NULL threshold. */
+    full: Uint8Array;
+    threshHdr: Uint8Array;
+    threshHi: Uint32Array;
+    threshLo: Uint32Array;
+    threshI32: Int32Array;
+    threshF64: Float64Array;
+  }>;
+  readonly #pRows: number[][] = [];
+  readonly #part: number | null;
+  readonly #partKind: PartKind | null;
+  readonly #bytes: ByteSet | null;
+  readonly #numbers: WindowOwner<Map<number | bigint, number>> | null;
+  readonly #values: Array<number | bigint> = [];
+  readonly #byteGroup: number[] = [];
+  #groups = 0;
+  #nullGroup = -1;
+  #dictionaryId = -1;
+  #translated: WindowOwner<Int32Array> | null = null;
+  #batchScratch: WindowOwner<{
+    gids: Int32Array;
+    accept: Uint16Array;
+    keep: Uint16Array;
+    keepGids: Int32Array;
+  }>;
+  #emitWork: WindowOwner<object[]> | null = null;
+  #closed = false;
+  #fallbackOffsets: Int32Array | null = null;
+  #fallbackSetOf = new Int32Array(0);
+  readonly #skipped: boolean;
+  readonly #storeCanGrowInChunk: boolean;
+  readonly #storeTypes: readonly PhysicalType[];
+  readonly #placeholder: FlatVector = {
+    form: "flat",
+    type: { kind: "bool" },
+    length: 1,
+    validity: null,
+    data: { layout: "bool", values: new Uint8Array(1) },
+  };
+  readonly #isRank: boolean;
+  readonly #key0Desc: boolean;
+  readonly #key0NullHdr: number;
+  readonly #key0Layout: "i32" | "f64" | "other";
+  readonly #tmpKey = { hdr: 1, hi: 0, lo: 0 };
+  readonly #tmpTuple: Array<{ hdr: number; hi: number; lo: number }>;
+
+  constructor(
+    readonly types: readonly PhysicalType[],
+    partitionBy: readonly number[],
+    readonly orderBy: readonly SortColumn[],
+    readonly k: number,
+    readonly ranking: "rank" | "row_number",
+    readonly charge: ByteCharge,
+    partitionRead = true,
+  ) {
+    this.#part = partitionBy[0] ?? null;
+    const partType = this.#part === null ? undefined : types[this.#part];
+    this.#partKind = partType === undefined ? null : partKind(partType);
+    this.#skipped = this.#partKind === "bytes" && !partitionRead;
+    this.#storeTypes = this.#skipped
+      ? types.map((type, c) => (c === this.#part ? { kind: "bool" } : type))
+      : types;
+    this.#storeCanGrowInChunk = this.#storeTypes.some(
+      (t) =>
+        t.kind !== "bool" &&
+        t.kind !== "int32" &&
+        t.kind !== "date" &&
+        t.kind !== "float32" &&
+        t.kind !== "float64" &&
+        t.kind !== "uuid",
+    );
+    this.#isRank = ranking === "rank";
+    const k0 = orderBy[0];
+    this.#key0Desc = k0?.direction === "desc";
+    this.#key0NullHdr = k0?.nulls === "first" ? 0 : 2;
+    const k0Type = k0 === undefined ? undefined : types[k0.column];
+    this.#key0Layout =
+      k0Type?.kind === "int32" || k0Type?.kind === "date"
+        ? "i32"
+        : k0Type?.kind === "float64"
+          ? "f64"
+          : "other";
+    this.#tmpTuple = orderBy.map(() => ({ hdr: 1, hi: 0, lo: 0 }));
+
+    const scratchBytes = BATCH_ROWS * (4 + 2 + 2 + 4);
+    if (!charge.allocate(scratchBytes)) throw new RangeError("GroupedTopK scratch refused");
+    const gids = new Int32Array(BATCH_ROWS);
+    const accept = new Uint16Array(BATCH_ROWS);
+    const keep = new Uint16Array(BATCH_ROWS);
+    const keepGids = new Int32Array(BATCH_ROWS);
+    this.#batchScratch = new WindowOwner({ gids, accept, keep, keepGids }, charge, scratchBytes);
+    this.#batchScratch.own(gids, accept, keep, keepGids);
+
+    this.store = new ColumnStore(this.#storeTypes, charge);
+    this.#bytes = this.#partKind === "bytes" ? new ByteSet(charge) : null;
+    this.#numbers =
+      this.#partKind === "i32" || this.#partKind === "int64"
+        ? new WindowOwner(new Map<number | bigint, number>(), charge, 0)
+        : null;
+    this.#keys = new WindowOwner(
+      orderBy.map(() => ({
+        hi: new Uint32Array(0),
+        lo: new Uint32Array(0),
+        hdr: new Uint8Array(0),
+      })),
+      charge,
+      0,
+    );
+    this.#groupState = new WindowOwner(
+      {
+        full: new Uint8Array(0),
+        threshHdr: new Uint8Array(0),
+        threshHi: new Uint32Array(0),
+        threshLo: new Uint32Array(0),
+        threshI32: new Int32Array(0),
+        threshF64: new Float64Array(0),
+      },
+      charge,
+      0,
+    );
+    if (this.#part === null) {
+      if (!this.#reserveGroups(1)) {
+        this.close();
+        throw new RangeError("GroupedTopK initial group refused");
+      }
+      this.#groups = 1;
+      this.#pRows.push([]);
+    }
+  }
+
+  get skippedPartition(): boolean {
+    return this.#skipped;
+  }
+
+  #reserveGroups(needed: number): boolean {
+    if (needed <= this.#groupCap) return true;
+    const cap = Math.max(needed, this.#groupCap * 2, 64);
+    // full(1) + threshHdr(1) + threshHi(4) + threshLo(4) + threshI32(4) + threshF64(8) + JS pRows overhead(42) = 64
+    const bytes = cap * 64;
+    if (!this.charge.allocate(bytes)) return false;
+    const old = this.#groupState.value;
+    const full = new Uint8Array(cap);
+    const threshHdr = new Uint8Array(cap);
+    const threshHi = new Uint32Array(cap);
+    const threshLo = new Uint32Array(cap);
+    const threshI32 = new Int32Array(cap);
+    const threshF64 = new Float64Array(cap);
+    if (old !== null && this.#groups > 0) {
+      full.set(old.full.subarray(0, this.#groups));
+      threshHdr.set(old.threshHdr.subarray(0, this.#groups));
+      threshHi.set(old.threshHi.subarray(0, this.#groups));
+      threshLo.set(old.threshLo.subarray(0, this.#groups));
+      threshI32.set(old.threshI32.subarray(0, this.#groups));
+      threshF64.set(old.threshF64.subarray(0, this.#groups));
+    }
+    this.#groupState.release();
+    this.#groupState = new WindowOwner(
+      { full, threshHdr, threshHi, threshLo, threshI32, threshF64 },
+      this.charge,
+      bytes,
+    );
+    this.#groupState.own(full, threshHdr, threshHi, threshLo, threshI32, threshF64);
+    this.#groupCap = cap;
+    return true;
+  }
+
+  #reserveKeys(needed: number): boolean {
+    if (needed <= this.#keyCap) return true;
+    const cap = Math.max(needed, this.#keyCap * 2, 1024);
+    // Per stored row: 9 bytes per order key + 16 bytes candidate array allowance.
+    const bytes = cap * (9 * this.orderBy.length + 16);
+    if (!this.charge.allocate(bytes)) return false;
+    const old = this.#keys.value ?? [];
+    const next = this.orderBy.map((_, idx) => {
+      const prev = old[idx];
+      const hi = new Uint32Array(cap);
+      const lo = new Uint32Array(cap);
+      const hdr = new Uint8Array(cap);
+      if (prev !== undefined && this.#storedRows > 0) {
+        hi.set(prev.hi.subarray(0, this.#storedRows));
+        lo.set(prev.lo.subarray(0, this.#storedRows));
+        hdr.set(prev.hdr.subarray(0, this.#storedRows));
+      }
+      return { hi, lo, hdr };
+    });
+    this.#keys.release();
+    this.#keys = new WindowOwner(next, this.charge, bytes);
+    for (const k of next) this.#keys.own(k.hi, k.lo, k.hdr);
+    this.#keyCap = cap;
+    return true;
+  }
+
+  #nullId(): number {
+    if (this.#nullGroup < 0) {
+      if (!this.#reserveGroups(this.#groups + 1)) return -1;
+      this.#nullGroup = this.#groups++;
+      this.#values.push(0);
+      this.#pRows.push([]);
+    }
+    return this.#nullGroup;
+  }
+
+  #idOf(flat: FlatVector, slot: number): number {
+    const bits = flat.validity;
+    if (bits !== null && ((bits[slot >>> 5] ?? 0) & (1 << (slot & 31))) === 0)
+      return this.#nullId();
+    const data = flat.data;
+    if (this.#bytes !== null && data.layout === "varlen") {
+      const before = this.#bytes.size;
+      const set = this.#bytes.add(data.bytes, data.offsets[slot] ?? 0, data.offsets[slot + 1] ?? 0);
+      if (set < 0) return -1;
+      if (this.#bytes.size > before) {
+        if (!this.#reserveGroups(this.#groups + 1)) return -1;
+        const id = this.#groups++;
+        this.#values[id] = set;
+        this.#byteGroup[set] = id;
+        this.#pRows.push([]);
+        return id;
+      }
+      return this.#byteGroup[set] ?? -1;
+    }
+    const owner = this.#numbers;
+    const numbers = owner?.value;
+    if (owner === null || numbers == null) throw new TypeError("No partition key kind");
+    let value: number | bigint;
+    if (data.layout === "int64") {
+      const values = data.values;
+      if (values.repr === "safe") value = values.values[slot] ?? 0;
+      else {
+        const big = values.values[slot] ?? 0n;
+        const n = Number(big);
+        value = Number.isSafeInteger(n) ? n : big;
+      }
+    } else value = (data as { values: Int32Array | Uint8Array }).values[slot] ?? 0;
+    const known = numbers.get(value);
+    if (known !== undefined) return known;
+    if (!this.#reserveGroups(this.#groups + 1)) return -1;
+    if (!this.charge.allocate(64)) return -1;
+    owner.addCharge(64);
+    const id = this.#groups++;
+    numbers.set(value, id);
+    this.#values.push(value);
+    this.#pRows.push([]);
+    return id;
+  }
+
+  #assignPartitionIds(
+    columns: readonly Vector[],
+    ids: Uint16Array | null,
+    count: number,
+    gids: Int32Array,
+  ): boolean {
+    if (this.#part === null) {
+      gids.fill(0, 0, count);
+      return true;
+    }
+    const vector = columnOf(columns, this.#part);
+    if (vector.form === "constant") {
+      const id = this.#idOf(vector.value, 0);
+      if (id < 0) return false;
+      gids.fill(id, 0, count);
+      return true;
+    }
+    if (vector.form === "dictionary") {
+      if (vector.dictionaryId !== this.#dictionaryId) {
+        const size = vector.dictionary.length;
+        if (this.#translated === null || size > (this.#translated.value?.length ?? 0)) {
+          const bytes = 4 * Math.max(size, 64);
+          if (!this.charge.allocate(bytes)) return false;
+          this.#translated?.release();
+          this.#translated = new WindowOwner(new Int32Array(bytes / 4), this.charge, bytes);
+        }
+        this.#translated.value?.fill(-1, 0, size);
+        this.#dictionaryId = vector.dictionaryId;
+      }
+      const translation = this.#translated?.value;
+      if (translation == null) throw new RangeError("GroupedTopK dictionary released");
+      const bits = vector.validity;
+      const codes = vector.codes;
+      if (ids === null && bits === null) {
+        for (let i = 0; i < count; i++) {
+          const code = codes[i] ?? 0;
+          let id = translation[code] ?? 0;
+          if (id < 0) {
+            id = this.#idOf(vector.dictionary, code);
+            if (id < 0) {
+              translation.fill(-1);
+              this.#dictionaryId = -1;
+              return false;
+            }
+            translation[code] = id;
+          }
+          gids[i] = id;
+        }
+        return true;
+      }
+      for (let i = 0; i < count; i++) {
+        const row = ids === null ? i : (ids[i] ?? 0);
+        if (bits !== null && ((bits[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
+          const id = this.#nullId();
+          if (id < 0) return false;
+          gids[i] = id;
+          continue;
+        }
+        const code = codes[row] ?? 0;
+        let id = translation[code] ?? -1;
+        if (id < 0) {
+          id = this.#idOf(vector.dictionary, code);
+          if (id < 0) {
+            translation.fill(-1);
+            this.#dictionaryId = -1;
+            return false;
+          }
+          translation[code] = id;
+        }
+        gids[i] = id;
+      }
+      return true;
+    }
+    for (let i = 0; i < count; i++) {
+      const id = this.#idOf(vector, ids === null ? i : (ids[i] ?? 0));
+      if (id < 0) return false;
+      gids[i] = id;
+    }
+    return true;
+  }
+
+  /** Compare stored candidate `rowId` against `#tmpTuple` across all ORDER BY keys. */
+  #compareTmpToStored(
+    keys: ReadonlyArray<{ hi: Uint32Array; lo: Uint32Array; hdr: Uint8Array }>,
+    rowId: number,
+  ): number {
+    for (let j = 0; j < keys.length; j++) {
+      const t = this.#tmpTuple[j];
+      const k = keys[j];
+      if (t === undefined || k === undefined) continue;
+      const sh = k.hdr[rowId] ?? 0;
+      if (t.hdr !== sh) return t.hdr < sh ? -1 : 1;
+      const shi = k.hi[rowId] ?? 0;
+      if (t.hi !== shi) return t.hi < shi ? -1 : 1;
+      const slo = k.lo[rowId] ?? 0;
+      if (t.lo !== slo) return t.lo < slo ? -1 : 1;
+    }
+    return 0;
+  }
+
+  /** Compare two stored candidates across all ORDER BY keys. */
+  #compareStored(
+    keys: ReadonlyArray<{ hi: Uint32Array; lo: Uint32Array; hdr: Uint8Array }>,
+    a: number,
+    b: number,
+  ): number {
+    for (const k of keys) {
+      const ah = k.hdr[a] ?? 0;
+      const bh = k.hdr[b] ?? 0;
+      if (ah !== bh) return ah < bh ? -1 : 1;
+      const ahi = k.hi[a] ?? 0;
+      const bhi = k.hi[b] ?? 0;
+      if (ahi !== bhi) return ahi < bhi ? -1 : 1;
+      const alo = k.lo[a] ?? 0;
+      const blo = k.lo[b] ?? 0;
+      if (alo !== blo) return alo < blo ? -1 : 1;
+    }
+    return 0;
+  }
+
+  /** Refresh partition `g`'s fast threshold from its `(k - 1)`-th sorted candidate. */
+  #updateThreshold(
+    g: number,
+    rowId: number,
+    gs: {
+      full: Uint8Array;
+      threshHdr: Uint8Array;
+      threshHi: Uint32Array;
+      threshLo: Uint32Array;
+      threshI32: Int32Array;
+      threshF64: Float64Array;
+    },
+    keys: ReadonlyArray<{ hi: Uint32Array; lo: Uint32Array; hdr: Uint8Array }>,
+  ): void {
+    const k0 = keys[0];
+    if (k0 === undefined) {
+      gs.full[g] = 1;
+      return;
+    }
+    const hdr = k0.hdr[rowId] ?? 0;
+    const hi = k0.hi[rowId] ?? 0;
+    const lo = k0.lo[rowId] ?? 0;
+    gs.threshHdr[g] = hdr;
+    gs.threshHi[g] = hi;
+    gs.threshLo[g] = lo;
+    if (hdr !== 1) {
+      gs.full[g] = 1;
+      return;
+    }
+    gs.full[g] = 2;
+    if (this.#key0Layout === "i32") {
+      const norm = this.#key0Desc ? ~lo >>> 0 : lo;
+      gs.threshI32[g] = (norm ^ 0x8000_0000) | 0;
+    } else if (this.#key0Layout === "f64") {
+      let rh = this.#key0Desc ? ~hi >>> 0 : hi;
+      let rl = this.#key0Desc ? ~lo >>> 0 : lo;
+      if (rh >= 0x8000_0000) {
+        rh = (rh & 0x7fff_ffff) >>> 0;
+      } else {
+        rh = ~rh >>> 0;
+        rl = ~rl >>> 0;
+      }
+      f64Words[1] = rh;
+      f64Words[0] = rl;
+      gs.threshF64[g] = f64[0] ?? 0;
+    }
+  }
+
+  /** Compact dead evicted rows out of `this.store` and `#keys`; false when grant refuses. */
+  #compact(): boolean {
+    let liveCount = 0;
+    for (let g = 0; g < this.#groups; g++) liveCount += this.#pRows[g]?.length ?? 0;
+    if (liveCount === this.#storedRows) {
+      this.#evicted = 0;
+      this.#lastCompactAt = this.rowsIn;
+      return true;
+    }
+    const cap = Math.max(liveCount, 64);
+    const keyBytes = cap * (9 * this.orderBy.length + 16);
+    const liveIdsBytes = Math.max(liveCount, 1) * 4;
+    if (!this.charge.allocate(liveIdsBytes)) return false;
+    const liveIds = new Int32Array(Math.max(liveCount, 1));
+    const liveOwner = new WindowOwner(liveIds, this.charge, liveIdsBytes);
+    try {
+      let pos = 0;
+      for (let g = 0; g < this.#groups; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        for (const id of list) liveIds[pos++] = id;
+      }
+      if (!this.charge.allocate(keyBytes)) return false;
+      const oldKeys = this.#keys.value ?? [];
+      const nextKeys = this.orderBy.map((_, idx) => {
+        const prev = oldKeys[idx];
+        const hi = new Uint32Array(cap);
+        const lo = new Uint32Array(cap);
+        const hdr = new Uint8Array(cap);
+        if (prev !== undefined) {
+          for (let i = 0; i < liveCount; i++) {
+            const oldId = liveIds[i] ?? 0;
+            hi[i] = prev.hi[oldId] ?? 0;
+            lo[i] = prev.lo[oldId] ?? 0;
+            hdr[i] = prev.hdr[oldId] ?? 0;
+          }
+        }
+        return { hi, lo, hdr };
+      });
+      const nextKeysOwner = new WindowOwner(nextKeys, this.charge, keyBytes);
+      for (const k of nextKeys) nextKeysOwner.own(k.hi, k.lo, k.hdr);
+
+      const nextStore = new ColumnStore(this.#storeTypes, this.charge);
+      const cols = this.#storeTypes.map((_, c) => c);
+      let done = 0;
+      while (done < liveCount) {
+        const taken = nextStore.appendFrom(this.store, cols, liveIds, done, liveCount - done);
+        if (taken === 0) {
+          nextStore.close();
+          nextKeysOwner.release();
+          return false;
+        }
+        done += taken;
+      }
+      // Rewrite candidate row ids to dense [0 .. liveCount).
+      pos = 0;
+      for (let g = 0; g < this.#groups; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        for (let j = 0; j < list.length; j++) list[j] = pos++;
+      }
+      this.store.close();
+      this.store = nextStore;
+      this.#keys.release();
+      this.#keys = nextKeysOwner;
+      this.#keyCap = cap;
+      this.#storedRows = liveCount;
+      this.#evicted = 0;
+      this.#lastCompactAt = this.rowsIn;
+      this.compactions++;
+      return true;
+    } finally {
+      liveOwner.release();
+    }
+  }
+
+  /** Filter and retain top-K candidates from `batch`; false (state intact) when grant refuses. */
+  add(batch: Batch): boolean {
+    const count = batch.selection === null ? batch.length : batch.selection.count;
+    if (count === 0) return true;
+    const scratch = this.#batchScratch.value;
+    if (scratch === null) throw new RangeError("GroupedTopK has been closed");
+    const { gids, accept, keep, keepGids } = scratch;
+    const selIds = batch.selection?.rows ?? null;
+    if (!this.#assignPartitionIds(batch.columns, selIds, count, gids)) return false;
+
+    const gs = this.#groupState.value;
+    if (gs === null) throw new RangeError("GroupedTopK group state released");
+    const full = gs.full;
+    const isRank = this.#isRank;
+    const orderBy = this.orderBy;
+    const orderLen = orderBy.length;
+    const singleKey = orderLen === 1;
+    let accepted = 0;
+    let batchRejected = 0;
+
+    // Stage 1: fast per-batch prefilter against current partition thresholds.
+    if (orderLen === 0) {
+      if (isRank) {
+        for (let i = 0; i < count; i++) accept[accepted++] = selIds === null ? i : (selIds[i] ?? 0);
+      } else {
+        for (let i = 0; i < count; i++) {
+          const g = gids[i] ?? 0;
+          if (full[g] !== 0) {
+            batchRejected++;
+            continue;
+          }
+          accept[accepted] = selIds === null ? i : (selIds[i] ?? 0);
+          keepGids[accepted] = g;
+          accepted++;
+        }
+      }
+    } else {
+      const k0 = orderBy[0];
+      if (k0 === undefined) throw new RangeError("Missing GroupedTopK first key");
+      const k0Col = columnOf(batch.columns, k0.column);
+      if (
+        selIds === null &&
+        k0Col.form === "flat" &&
+        k0Col.validity === null &&
+        this.#key0Layout === "i32" &&
+        k0Col.data.layout === "i32"
+      ) {
+        const vals = k0Col.data.values;
+        const thresh = gs.threshI32;
+        if (this.#key0Desc) {
+          if (isRank || !singleKey) {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2 && (vals[i] ?? 0) < (thresh[g] ?? 0)) {
+                batchRejected++;
+                continue;
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2 && (vals[i] ?? 0) <= (thresh[g] ?? 0)) {
+                batchRejected++;
+                continue;
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          }
+        } else {
+          if (isRank || !singleKey) {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2 && (vals[i] ?? 0) > (thresh[g] ?? 0)) {
+                batchRejected++;
+                continue;
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2 && (vals[i] ?? 0) >= (thresh[g] ?? 0)) {
+                batchRejected++;
+                continue;
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          }
+        }
+      } else if (
+        selIds === null &&
+        k0Col.form === "flat" &&
+        k0Col.validity === null &&
+        this.#key0Layout === "f64" &&
+        k0Col.data.layout === "f64"
+      ) {
+        const vals = k0Col.data.values;
+        const thresh = gs.threshF64;
+        if (this.#key0Desc) {
+          if (isRank || !singleKey) {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2) {
+                const v = vals[i] ?? 0;
+                const t = thresh[g] ?? 0;
+                if (v < t || (t !== t && v === v)) {
+                  batchRejected++;
+                  continue;
+                }
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2) {
+                const v = vals[i] ?? 0;
+                const t = thresh[g] ?? 0;
+                if (t !== t || v <= t) {
+                  batchRejected++;
+                  continue;
+                }
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          }
+        } else {
+          if (isRank || !singleKey) {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2) {
+                const v = vals[i] ?? 0;
+                const t = thresh[g] ?? 0;
+                if (t === t && !(v <= t)) {
+                  batchRejected++;
+                  continue;
+                }
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2) {
+                const v = vals[i] ?? 0;
+                const t = thresh[g] ?? 0;
+                if (t === t ? !(v < t) : v !== v) {
+                  batchRejected++;
+                  continue;
+                }
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          }
+        }
+      } else {
+        // General normalized key-0 prefilter (covers int64, f32, bool, nullable, dictionary, selection).
+        const tmp = this.#tmpKey;
+        const thHdr = gs.threshHdr;
+        const thHi = gs.threshHi;
+        const thLo = gs.threshLo;
+        const desc = this.#key0Desc;
+        const nullHdr = this.#key0NullHdr;
+        for (let i = 0; i < count; i++) {
+          const row = selIds === null ? i : (selIds[i] ?? 0);
+          const g = gids[i] ?? 0;
+          if (full[g] !== 0) {
+            normalizeOne(k0Col, row, desc, nullHdr, tmp);
+            const th = thHdr[g] ?? 0;
+            const thi = thHi[g] ?? 0;
+            const tlo = thLo[g] ?? 0;
+            const cmp =
+              tmp.hdr !== th
+                ? tmp.hdr < th
+                  ? -1
+                  : 1
+                : tmp.hi !== thi
+                  ? tmp.hi < thi
+                    ? -1
+                    : 1
+                  : tmp.lo !== tlo
+                    ? tmp.lo < tlo
+                      ? -1
+                      : 1
+                    : 0;
+            if (cmp > 0 || (cmp === 0 && !isRank && singleKey)) {
+              batchRejected++;
+              continue;
+            }
+          }
+          accept[accepted] = row;
+          keepGids[accepted] = g;
+          accepted++;
+        }
+      }
+    }
+
+    if (accepted === 0) {
+      this.rowsIn += count;
+      this.rejected += batchRejected;
+      if (this.#evicted > 0 && this.rowsIn - this.#lastCompactAt >= 65536) this.#compact();
+      return true;
+    }
+
+    // Ensure key capacity for worst-case `accepted` rows before mutating candidate lists.
+    if (!this.#reserveKeys(this.#storedRows + accepted)) {
+      if (this.#evicted > 0 && this.#compact() && this.#reserveKeys(this.#storedRows + accepted)) {
+        // Compaction freed enough room to continue resident.
+      } else {
+        return false;
+      }
+    }
+
+    // Stage 2: exact per-row admission against live partition lists (handles in-batch tightening).
+    const keys = this.#keys.value;
+    if (keys === null) throw new RangeError("GroupedTopK keys released");
+    const kLimit = this.k;
+    const baseRow = this.#storedRows;
+    let kept = 0;
+    const orderCols = orderBy.map((o) => columnOf(batch.columns, o.column));
+    const tuple = this.#tmpTuple;
+    const savedBase = baseRow;
+    // Skip rollback snapshots only when every column is single-tier fixed-width and
+    // the current already-allocated chunk strictly has room for `accepted` more rows.
+    const usedInChunk = this.store.rows % this.store.chunkRows;
+    const canFail =
+      this.#storeCanGrowInChunk ||
+      usedInChunk === 0 ||
+      usedInChunk + accepted > this.store.chunkRows;
+    const mutatedGroups: Array<{ g: number; prev: number[] }> | null = canFail ? [] : null;
+    const seenMutated: Set<number> | null = canFail ? new Set<number>() : null;
+    const savedEvicted = this.#evicted;
+
+    // Fast single-key i32 dense flat Stage 2 (e.g. win_rank: ORDER BY i06 DESC).
+    const k0Vec = orderCols[0];
+    const kd0 = keys[0];
+    const fastI32Stage2 =
+      singleKey &&
+      kd0 !== undefined &&
+      k0Vec?.form === "flat" &&
+      k0Vec.validity === null &&
+      this.#key0Layout === "i32" &&
+      k0Vec.data.layout === "i32";
+
+    if (fastI32Stage2) {
+      const vals = (k0Vec.data as { layout: "i32"; values: Int32Array }).values;
+      const kHdr = kd0.hdr;
+      const kHi = kd0.hi;
+      const kLo = kd0.lo;
+      const desc = this.#key0Desc;
+      const hConst = desc ? 0xffff_ffff : 0;
+      for (let a = 0; a < accepted; a++) {
+        const row = accept[a] ?? 0;
+        const g = keepGids[a] ?? 0;
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        let loWord = ((vals[row] ?? 0) ^ 0x8000_0000) >>> 0;
+        if (desc) loWord = ~loWord >>> 0;
+        if (list.length >= kLimit) {
+          const kthId = list[kLimit - 1] ?? 0;
+          const sh = kHdr[kthId] ?? 0;
+          let cmp: number;
+          if (sh !== 1) cmp = 1 < sh ? -1 : 1;
+          else {
+            const slo = kLo[kthId] ?? 0;
+            cmp = loWord < slo ? -1 : loWord > slo ? 1 : 0;
+          }
+          if (cmp > 0 || (cmp === 0 && !isRank)) {
+            batchRejected++;
+            continue;
+          }
+          const newId = baseRow + kept;
+          keep[kept++] = row;
+          kHdr[newId] = 1;
+          kHi[newId] = hConst;
+          kLo[newId] = loWord;
+          if (seenMutated !== null && mutatedGroups !== null && !seenMutated.has(g)) {
+            seenMutated.add(g);
+            mutatedGroups.push({ g, prev: list.slice() });
+          }
+          if (cmp === 0) {
+            list.push(newId);
+          } else {
+            let pos = kLimit - 1;
+            while (pos > 0) {
+              const prevId = list[pos - 1] ?? 0;
+              const ph = kHdr[prevId] ?? 0;
+              if (ph < 1 || (ph === 1 && (kLo[prevId] ?? 0) <= loWord)) break;
+              pos--;
+            }
+            list.splice(pos, 0, newId);
+            if (!isRank) {
+              list.pop();
+              this.#evicted++;
+              this.#updateThreshold(g, list[kLimit - 1] ?? 0, gs, keys);
+            } else {
+              const newKth = list[kLimit - 1] ?? 0;
+              const nkh = kHdr[newKth] ?? 0;
+              const nkl = kLo[newKth] ?? 0;
+              let end = list.length;
+              while (end > kLimit) {
+                const tailId = list[end - 1] ?? 0;
+                const th = kHdr[tailId] ?? 0;
+                if (th < nkh || (th === nkh && (kLo[tailId] ?? 0) <= nkl)) break;
+                end--;
+              }
+              if (end < list.length) {
+                this.#evicted += list.length - end;
+                list.length = end;
+              }
+              this.#updateThreshold(g, newKth, gs, keys);
+            }
+          }
+        } else {
+          const newId = baseRow + kept;
+          keep[kept++] = row;
+          kHdr[newId] = 1;
+          kHi[newId] = hConst;
+          kLo[newId] = loWord;
+          if (seenMutated !== null && mutatedGroups !== null && !seenMutated.has(g)) {
+            seenMutated.add(g);
+            mutatedGroups.push({ g, prev: list.slice() });
+          }
+          let pos = list.length;
+          while (pos > 0) {
+            const prevId = list[pos - 1] ?? 0;
+            const ph = kHdr[prevId] ?? 0;
+            if (ph < 1 || (ph === 1 && (kLo[prevId] ?? 0) <= loWord)) break;
+            pos--;
+          }
+          list.splice(pos, 0, newId);
+          if (list.length === kLimit) this.#updateThreshold(g, list[kLimit - 1] ?? 0, gs, keys);
+        }
+      }
+    } else {
+      for (let a = 0; a < accepted; a++) {
+        const row = accept[a] ?? 0;
+        const g = orderLen === 0 && isRank ? (gids[a] ?? 0) : (keepGids[a] ?? 0);
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        if (orderLen === 0) {
+          if (!isRank && list.length >= kLimit) {
+            batchRejected++;
+            continue;
+          }
+          const newId = baseRow + kept;
+          keep[kept++] = row;
+          if (seenMutated !== null && mutatedGroups !== null && !seenMutated.has(g)) {
+            seenMutated.add(g);
+            mutatedGroups.push({ g, prev: list.slice() });
+          }
+          list.push(newId);
+          if (!isRank && list.length >= kLimit) gs.full[g] = 1;
+          continue;
+        }
+        for (let j = 0; j < orderLen; j++) {
+          const o = orderBy[j];
+          const col = orderCols[j];
+          const outKey = tuple[j];
+          if (o === undefined || col === undefined || outKey === undefined) continue;
+          normalizeOne(col, row, o.direction === "desc", o.nulls === "first" ? 0 : 2, outKey);
+        }
+        if (list.length >= kLimit) {
+          const cmp = this.#compareTmpToStored(keys, list[kLimit - 1] ?? 0);
+          if (cmp > 0 || (cmp === 0 && !isRank)) {
+            batchRejected++;
+            continue;
+          }
+          const newId = baseRow + kept;
+          keep[kept++] = row;
+          for (let j = 0; j < orderLen; j++) {
+            const t = tuple[j];
+            const kd = keys[j];
+            if (t === undefined || kd === undefined) continue;
+            kd.hdr[newId] = t.hdr;
+            kd.hi[newId] = t.hi;
+            kd.lo[newId] = t.lo;
+          }
+          if (seenMutated !== null && mutatedGroups !== null && !seenMutated.has(g)) {
+            seenMutated.add(g);
+            mutatedGroups.push({ g, prev: list.slice() });
+          }
+          if (cmp === 0) {
+            list.push(newId);
+          } else {
+            let pos = kLimit - 1;
+            while (pos > 0 && this.#compareStored(keys, newId, list[pos - 1] ?? 0) < 0) pos--;
+            list.splice(pos, 0, newId);
+            if (!isRank) {
+              list.pop();
+              this.#evicted++;
+              this.#updateThreshold(g, list[kLimit - 1] ?? 0, gs, keys);
+            } else {
+              const kthId = list[kLimit - 1] ?? 0;
+              let end = list.length;
+              while (end > kLimit && this.#compareStored(keys, list[end - 1] ?? 0, kthId) > 0)
+                end--;
+              if (end < list.length) {
+                this.#evicted += list.length - end;
+                list.length = end;
+              }
+              this.#updateThreshold(g, kthId, gs, keys);
+            }
+          }
+        } else {
+          const newId = baseRow + kept;
+          keep[kept++] = row;
+          for (let j = 0; j < orderLen; j++) {
+            const t = tuple[j];
+            const kd = keys[j];
+            if (t === undefined || kd === undefined) continue;
+            kd.hdr[newId] = t.hdr;
+            kd.hi[newId] = t.hi;
+            kd.lo[newId] = t.lo;
+          }
+          if (seenMutated !== null && mutatedGroups !== null && !seenMutated.has(g)) {
+            seenMutated.add(g);
+            mutatedGroups.push({ g, prev: list.slice() });
+          }
+          let pos = list.length;
+          while (pos > 0 && this.#compareStored(keys, newId, list[pos - 1] ?? 0) < 0) pos--;
+          list.splice(pos, 0, newId);
+          if (list.length === kLimit) this.#updateThreshold(g, list[kLimit - 1] ?? 0, gs, keys);
+        }
+      }
+    }
+
+    if (kept > 0) {
+      const columns = this.#skipped
+        ? batch.columns.map((vector, c): Vector =>
+            c === this.#part
+              ? {
+                  form: "constant",
+                  type: { kind: "bool" },
+                  length: batch.length,
+                  value: this.#placeholder,
+                }
+              : vector,
+          )
+        : batch.columns;
+      const taken = this.store.append(columns, keep, 0, kept);
+      if (taken < kept) {
+        this.store.truncate(savedBase);
+        // Roll back group lists & thresholds so state is identical to before this batch.
+        if (mutatedGroups !== null) {
+          for (const { g, prev } of mutatedGroups) {
+            this.#pRows[g] = prev;
+            if (prev.length >= kLimit) this.#updateThreshold(g, prev[kLimit - 1] ?? 0, gs, keys);
+            else gs.full[g] = 0;
+          }
+        }
+        this.#evicted = savedEvicted;
+        // Try compacting dead rows once before giving up and falling back to GroupTopKOperator.
+        if (this.#evicted > 0 && this.#compact()) {
+          return this.add(batch);
+        }
+        return false;
+      }
+      this.#storedRows = savedBase + kept;
+    }
+
+    this.rowsIn += count;
+    this.rejected += batchRejected;
+    if (
+      this.#evicted >= 16384 ||
+      (this.#evicted > 0 && this.rowsIn - this.#lastCompactAt >= 65536)
+    ) {
+      this.#compact();
+    }
+    return true;
+  }
+
+  /** Build sorted partition & candidate emission plan (charged); null when grant refuses. */
+  planEmit(): GroupedTopKPlan | null {
+    const groups = this.#groups;
+    let totalOut = 0;
+    for (let g = 0; g < groups; g++) totalOut += this.#pRows[g]?.length ?? 0;
+    const bytes = 4 * totalOut + 8 * totalOut + 4 * (groups + 1) + 4 * groups;
+    if (!this.charge.allocate(bytes)) return null;
+    const ids = new Int32Array(totalOut);
+    const ranks = new Float64Array(totalOut);
+    const starts = new Int32Array(groups + 1);
+    const groupOf = new Int32Array(groups);
+    const work = (this.#emitWork = new WindowOwner(
+      [ids, ranks, starts, groupOf],
+      this.charge,
+      bytes,
+    ));
+    work.own(ids, ranks, starts, groupOf);
+
+    const order = Array.from({ length: groups }, (_, g) => g);
+    const values = this.#values;
+    const set = this.#bytes;
+    const nullGroup = this.#nullGroup;
+    if (groups > 1) {
+      if (set !== null) {
+        const arena = set.arena;
+        const bStarts = set.starts;
+        const bEnds = set.ends;
+        order.sort((a, b) => {
+          if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
+          const ia = values[a] as number;
+          const ib = values[b] as number;
+          return compareRanges(
+            arena,
+            bStarts[ia] ?? 0,
+            bEnds[ia] ?? 0,
+            arena,
+            bStarts[ib] ?? 0,
+            bEnds[ib] ?? 0,
+          );
+        });
+      } else {
+        order.sort((a, b) => {
+          if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
+          const x = values[a] ?? 0;
+          const y = values[b] ?? 0;
+          return x < y ? -1 : x > y ? 1 : 0;
+        });
+      }
+    }
+    const keys = this.#keys.value ?? [];
+    const isRank = this.#isRank;
+    let pos = 0;
+    for (let r = 0; r < groups; r++) {
+      const g = order[r] ?? 0;
+      groupOf[r] = g;
+      starts[r] = pos;
+      const list = this.#pRows[g];
+      if (list === undefined) continue;
+      let rank = 1;
+      for (let j = 0; j < list.length; j++) {
+        const id = list[j] ?? 0;
+        if (isRank && j > 0 && this.#compareStored(keys, list[j - 1] ?? 0, id) !== 0) rank = j + 1;
+        ids[pos] = id;
+        ranks[pos] = isRank ? rank : j + 1;
+        pos++;
+      }
+    }
+    starts[groups] = pos;
+    return { ids, ranks, starts, groupOf, totalOut };
+  }
+
+  /** Partition `gid`'s value as a one-row vector (same semantics as `GroupedRows.partitionValue`). */
+  partitionValue(gid: number): FlatVector | null {
+    const part = this.#part;
+    if (part === null) return null;
+    const type = this.types[part] ?? { kind: "int32", bits: 32 };
+    const validity = gid === this.#nullGroup ? new Uint32Array(1) : null;
+    const set = this.#bytes;
+    if (set !== null) {
+      const id = validity === null ? (this.#values[gid] as number) : -1;
+      const start = id < 0 ? 0 : (set.starts[id] ?? 0);
+      const end = id < 0 ? 0 : (set.ends[id] ?? 0);
+      return {
+        form: "flat",
+        type,
+        length: 1,
+        validity,
+        data: { layout: "varlen", bytes: set.arena, offsets: Int32Array.of(start, end) },
+      };
+    }
+    const value = this.#values[gid] ?? 0;
+    if (type.kind === "bool")
+      return {
+        form: "flat",
+        type,
+        length: 1,
+        validity,
+        data: { layout: "bool", values: Uint8Array.of(Number(value)) },
+      };
+    if (this.#partKind === "i32")
+      return {
+        form: "flat",
+        type,
+        length: 1,
+        validity,
+        data: { layout: "i32", values: Int32Array.of(Number(value)) },
+      };
+    return {
+      form: "flat",
+      type,
+      length: 1,
+      validity,
+      data: {
+        layout: "int64",
+        values:
+          typeof value === "bigint"
+            ? { repr: "int64", values: BigInt64Array.of(value) }
+            : { repr: "safe", values: Float64Array.of(value) },
+      },
+    };
+  }
+
+  /** Live candidate row ids across all partitions (for fallback / checkpointing to GroupTopKOperator). */
+  liveRowIds(): { ids: Int32Array; gids: Int32Array; count: number } {
+    let total = 0;
+    for (let g = 0; g < this.#groups; g++) total += this.#pRows[g]?.length ?? 0;
+    const ids = new Int32Array(total);
+    const gids = new Int32Array(total);
+    let pos = 0;
+    for (let g = 0; g < this.#groups; g++) {
+      const list = this.#pRows[g];
+      if (list === undefined) continue;
+      for (const id of list) {
+        ids[pos] = id;
+        gids[pos] = g;
+        pos++;
+      }
+    }
+    return { ids, gids, count: total };
+  }
+
+  /** Reconstruct a skipped partition column for `gids[from .. from + count)` as a dictionary vector. */
+  partitionColumnFor(gids: Int32Array, from: number, count: number): Vector | null {
+    const part = this.#part;
+    const set = this.#bytes;
+    if (!this.#skipped || part === null || set === null) return null;
+    if (this.#fallbackOffsets === null) {
+      const offsets = new Int32Array(set.size + 1);
+      for (let id = 0; id < set.size; id++) offsets[id + 1] = set.ends[id] ?? 0;
+      const setOf = new Int32Array(this.#groups).fill(-1);
+      this.#byteGroup.forEach((gid, id) => {
+        setOf[gid] = id;
+      });
+      this.#fallbackOffsets = offsets;
+      this.#fallbackSetOf = setOf;
+    }
+    const offsets = this.#fallbackOffsets;
+    const setOf = this.#fallbackSetOf;
+    const codes = new Int32Array(count);
+    let validity: Uint32Array | null = null;
+    for (let i = 0; i < count; i++) {
+      const id = setOf[gids[from + i] ?? 0] ?? -1;
+      if (id < 0) {
+        validity ??= new Uint32Array(Math.ceil(count / 32)).fill(0xffff_ffff);
+        validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+      } else codes[i] = id;
+    }
+    return {
+      form: "dictionary",
+      type: this.types[part] ?? { kind: "text" },
+      length: count,
+      codes,
+      validity,
+      dictionary: {
+        form: "flat",
+        type: this.types[part] ?? { kind: "text" },
+        length: set.size,
+        validity: null,
+        data: { layout: "varlen", bytes: set.arena, offsets },
+      },
+      dictionaryId: newDictionaryId(),
+    };
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#emitWork?.release();
+    this.#emitWork = null;
+    this.store.close();
+    this.#bytes?.close();
+    this.#keys.release();
+    this.#groupState.release();
+    this.#batchScratch.release();
+    this.#translated?.release();
+    this.#translated = null;
+    this.#pRows.length = 0;
+    this.#values.length = 0;
+    this.#numbers?.release();
+  }
+}
 
 /** Ranges up to this many rows are insertion-sorted. */
 const SMALL_RANGE = 32;
