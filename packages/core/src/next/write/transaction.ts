@@ -193,6 +193,12 @@ export interface EngineHooks {
   /** Holds `bytes` more beside the admitted step, or a native command's prepared row step, when
    * they fit at once; false otherwise (never waits). */
   reserveBeside?(bytes: number): boolean;
+  /**
+   * Runs a write-path row read (`readRows` / `segment.deletions`) on the writer's row budget,
+   * retrying with grown/reclaimed/session-tier headroom on `ReadDeniedError`, `PageBudgetError`,
+   * or `ParseBudgetError`, and surfacing genuine cap exhaustion as `MemoryAdmissionError` (53200).
+   */
+  readWithBudget?<T>(read: () => MaybePromise<T>, wait?: RowsWait): MaybePromise<T>;
   /** Reserves a state pin for a rollback's republication before an undo that needs one may be
    * recorded (a memtable freeze, a table created): its rollback never needs memory. */
   reserveRollback?(): void;
@@ -911,9 +917,23 @@ function checkRefusal(error: unknown, available: number): never {
   throw error;
 }
 
+/** Fallback 53200 refusal when a write-path row read runs on hooks without `readWithBudget`. */
+function rowReadRefusal(error: unknown, available: number): never {
+  if (isBudgetRefusal(error))
+    throw new MemoryAdmissionError(
+      "write path row read",
+      Math.max(1, error.bytes),
+      available,
+      "was refused memory for its read: retry once memory is free",
+    );
+  throw error;
+}
+
 export class StatementImpl implements Statement {
   readonly #checkRefusal = (error: unknown): never =>
     checkRefusal(error, this.tx.hooks.governorFree?.() ?? 0);
+  readonly #rowReadRefusal = (error: unknown): never =>
+    rowReadRefusal(error, this.tx.hooks.governorFree?.() ?? 0);
   /** Tables this statement truncated: checked against foreign keys when it ends. */
   #truncated: Set<number> | null = null;
   readonly ordinal: number;
@@ -1001,26 +1021,64 @@ export class StatementImpl implements Statement {
     for (const view of this.#views) if (!view.pinReleased) yield view.pinSet();
   }
 
+  #combinedSignal(): AbortSignal | undefined {
+    const signals = [this.#signal, this.waitSignal].filter(
+      (signal): signal is AbortSignal => signal !== undefined && signal !== null,
+    );
+    const [only, second] = signals;
+    // One composite per pair of the statement's signals, not one per write step, for every
+    // pair (next/signals.ts `sharedSignal`; it cached only the last pair, so alternating
+    // executors composed again on every switch).
+    return only !== undefined && second !== undefined ? sharedSignal([only, second]) : only;
+  }
+
   /** How a write step of this statement may wait for memory (`EngineHooks.admit`): what an
    * executing query keeps held meanwhile, and the statement's cancellation. */
   memoryWait(): RowsWait | undefined {
     // The statement's holdings, its every live view's pins with the query's (#71 r7 P2: the
     // query's alone left out a prefix view opened before it).
     const holdings = this.waitHoldings === null ? undefined : () => this.waitingHoldings();
-    const signals = [this.#signal, this.waitSignal].filter(
-      (signal): signal is AbortSignal => signal !== undefined && signal !== null,
-    );
-    const [only, second] = signals;
-    let signal = only;
-    // One composite per pair of the statement's signals, not one per write step, for every
-    // pair (next/signals.ts `sharedSignal`; it cached only the last pair, so alternating
-    // executors composed again on every switch).
-    if (only !== undefined && second !== undefined) signal = sharedSignal([only, second]);
+    const signal = this.#combinedSignal();
     if (holdings === undefined && signal === undefined) return undefined;
     return {
       ...(holdings === undefined ? {} : { holdings }),
       ...(signal === undefined ? {} : { signal }),
     };
+  }
+
+  /**
+   * Runs a write-path row read (`readRows` / `segment.deletions`) under the engine's bounded
+   * retry/admission helper (`EngineHooks.readWithBudget`), carrying the statement's full
+   * `waitingHoldings()` (always including `writerHoldings()` and live view pins) and cancellation
+   * signal so transient concurrent read pressure waits cleanly in the session tier and genuine
+   * cap exhaustion surfaces typed `MemoryAdmissionError` (53200).
+   */
+  readWithBudget<T>(read: () => MaybePromise<T>): MaybePromise<T> {
+    const signal = this.#combinedSignal();
+    const attempt = (): MaybePromise<T> => {
+      this.#checkOpen();
+      signal?.throwIfAborted();
+      return read();
+    };
+    const hooks = this.tx.hooks;
+    if (hooks.readWithBudget !== undefined) {
+      const wait: RowsWait = {
+        holdings: () => this.waitingHoldings(),
+        ...(signal === undefined ? {} : { signal }),
+      };
+      return hooks.readWithBudget(attempt, wait);
+    }
+    try {
+      const result = attempt();
+      return result instanceof Promise ? result.catch(this.#rowReadRefusal) : result;
+    } catch (error) {
+      return this.#rowReadRefusal(error);
+    }
+  }
+
+  /** Reads stored rows `rowIds` of `table` for UPDATE, DELETE, or index backfill. */
+  readRows(table: TableSnapshotImpl, rowIds: readonly number[]): MaybePromise<FlatVector[]> {
+    return this.readWithBudget(() => readRows(table, rowIds));
   }
   /** Whether this statement inserted row `rowId` of `tableId` (ON CONFLICT `statement`). */
   inserted(tableId: number, rowId: number): boolean {
@@ -1463,7 +1521,7 @@ export class StatementImpl implements Statement {
     const work = async () => {
       const rowIds: number[] = [];
       for (const segment of table.segments) {
-        const deletions = await segment.deletions();
+        const deletions = await this.readWithBudget(() => segment.deletions());
         for (let position = 0; position < segment.rowCount; position++)
           if (!deletions?.isDeleted(position))
             rowIds.push(table.rowId(segment.index * 65_536 + position));
@@ -1471,7 +1529,7 @@ export class StatementImpl implements Statement {
       const writer = new TableWriterImpl(this, def, {});
       for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
         const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
-        const vectors = await readRows(table, ids);
+        const vectors = await this.readRows(table, ids);
         // Rolled back during the reads: no entries for it (the guard refuses).
         const put = this.guard(() => writer.putKeys([index], vectors, null, ids, memtable));
         if (put instanceof Promise) await put;
@@ -2987,7 +3045,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
-    return this.statement.after(prefetched ?? readRows(table, rowIds), (old) => {
+    return this.statement.after(prefetched ?? this.statement.readRows(table, rowIds), (old) => {
       const assigned = new Map(columnIds.map((columnId, k) => [this.#columnIndex(columnId), k]));
       const one = new Uint16Array(1);
       const columns: FlatVector[] = this.def.columns.map((column, c) => {
@@ -3154,52 +3212,55 @@ export class TableWriterImpl implements TableWriter {
   /** Deletes current rows `rowIds` (≤ a chunk) and queues the keys they free for FK actions. */
   #delete(rowIds: readonly number[]): MaybePromise<void> {
     const current = this.statement.current();
-    return this.statement.after(readRows(current.internalTable(this.tableId), rowIds), (old) => {
-      const removal: stepCharges.DeleteStep = {
-        old,
-        plan: { rows: null, from: 0, count: rowIds.length },
-        referenced: this.#referenced,
-      };
-      const liveStart = this.statement.tx.undo.length;
-      const slices = this.#deleteSlices(removal);
-      return this.#deleteSteps(removal, rowIds, slices, (plan, k) => {
-        this.#deleteRows(
-          this.statement.current().internalTable(this.tableId),
-          rowIds,
+    return this.statement.after(
+      this.statement.readRows(current.internalTable(this.tableId), rowIds),
+      (old) => {
+        const removal: stepCharges.DeleteStep = {
           old,
-          plan.from,
-          plan.count,
-        );
-        for (const index of this.def.indexes)
-          if (this.#referenced.has(index.id)) {
-            for (const { keys, offset, count } of this.#encode(
-              index,
-              old,
-              null,
-              rowIds.length,
-              plan.from,
-              plan.count,
-            ))
-              for (let r = 0; r < count; r++)
-                if (!this.#hasNullKey(index, old, plan.from + offset + r))
-                  this.statement.parentChecks.push({
-                    parentTableId: this.tableId,
-                    indexId: index.id,
-                    key: keys.key(r).slice(),
-                    next: null,
-                  });
+          plan: { rows: null, from: 0, count: rowIds.length },
+          referenced: this.#referenced,
+        };
+        const liveStart = this.statement.tx.undo.length;
+        const slices = this.#deleteSlices(removal);
+        return this.#deleteSteps(removal, rowIds, slices, (plan, k) => {
+          this.#deleteRows(
+            this.statement.current().internalTable(this.tableId),
+            rowIds,
+            old,
+            plan.from,
+            plan.count,
+          );
+          for (const index of this.def.indexes)
+            if (this.#referenced.has(index.id)) {
+              for (const { keys, offset, count } of this.#encode(
+                index,
+                old,
+                null,
+                rowIds.length,
+                plan.from,
+                plan.count,
+              ))
+                for (let r = 0; r < count; r++)
+                  if (!this.#hasNullKey(index, old, plan.from + offset + r))
+                    this.statement.parentChecks.push({
+                      parentTableId: this.tableId,
+                      indexId: index.id,
+                      key: keys.key(r).slice(),
+                      next: null,
+                    });
+            }
+          if (k < slices.length - 1) return;
+          // Every row's re-key, in the last step, once all its tombstones are in.
+          const credit = this.#reserveRekeys(rowIds.length, 0);
+          try {
+            this.#captureLiveRekeys(old, old, rowIds, liveStart, rowIds, "delete", credit);
+          } finally {
+            this.#retireRekeys(credit);
           }
-        if (k < slices.length - 1) return;
-        // Every row's re-key, in the last step, once all its tombstones are in.
-        const credit = this.#reserveRekeys(rowIds.length, 0);
-        try {
-          this.#captureLiveRekeys(old, old, rowIds, liveStart, rowIds, "delete", credit);
-        } finally {
-          this.#retireRekeys(credit);
-        }
-        if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "delete");
-      });
-    });
+          if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "delete");
+        });
+      },
+    );
   }
 
   /**
