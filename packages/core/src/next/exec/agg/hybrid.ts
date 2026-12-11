@@ -313,12 +313,87 @@ export class HybridAggregateOperator implements Operator {
   }
   push(batch: Batch): PushResult {
     this.#check();
+    const count = batch.selection?.count ?? batch.length;
+    if (count === 0) return "ready";
+    if (!this.#evicted && this.#frozen === null && !this.#slice.due()) {
+      const previous = this.#resident;
+      const keys = this.#workspace.used + this.#hash.keyGrowthBytes(batch);
+      if (this.#workspace.tryPrepareSync(keys, this.#controller.signal)) {
+        let ids: Int32Array;
+        try {
+          ids = this.#hash.assignGroups(batch);
+        } catch (error) {
+          if (!(error instanceof HashHeadroomError)) throw error;
+          const work = runSliced(this.#recoverAssign(batch, previous, error), this.#slice, () =>
+            this.#check(),
+          );
+          if (work instanceof Promise) {
+            this.#pending = work;
+            return "blocked";
+          }
+          return "ready";
+        }
+        const groups = this.#hash.groupCount;
+        const state =
+          this.#workspace.used +
+          this.#hash.stateGrowthBytes(batch, groups, this.shared.fixed ? 0 : 4096);
+        if (this.#workspace.tryPrepareSync(state, this.#controller.signal)) {
+          this.#hash.pushPrepared(batch, ids, groups);
+          this.#resident = groups;
+          this.profile.residentRows += count;
+          return "ready";
+        }
+        const work = runSliced(
+          this.#finishState(batch, ids, groups, previous, state),
+          this.#slice,
+          () => this.#check(),
+        );
+        if (work instanceof Promise) {
+          this.#pending = work;
+          return "blocked";
+        }
+        return "ready";
+      }
+    }
     const work = runSliced(this.#push(batch), this.#slice, () => this.#check());
     if (work instanceof Promise) {
       this.#pending = work;
       return "blocked";
     }
     return "ready";
+  }
+  *#recoverAssign(batch: Batch, previous: number, error: HashHeadroomError): SlicedJob<void> {
+    if (previous === 0) {
+      this.#resetEmpty();
+      yield* this.#split(batch);
+    } else {
+      yield* readValue(this.#evict(batch, error.requested));
+    }
+  }
+  *#finishState(
+    batch: Batch,
+    ids: Int32Array,
+    groups: number,
+    previous: number,
+    state: number,
+  ): SlicedJob<void> {
+    if (!(yield* readValue(this.#workspace.prepare(state, this.#controller.signal)))) {
+      if (this.rel.groupBy.length === 0) {
+        yield* readValue(this.#evict(batch, state));
+        return;
+      }
+      if (previous === 0) {
+        this.#resetEmpty();
+        yield* this.#split(batch);
+        return;
+      }
+      yield* readValue(this.#freeze(previous));
+      yield* readValue(this.#routeFrozen(batch));
+      return;
+    }
+    this.#hash.pushPrepared(batch, ids, groups);
+    this.#resident = groups;
+    this.profile.residentRows += batch.selection?.count ?? batch.length;
   }
   ready(): Promise<void> {
     return this.#restore ?? this.#pending ?? Promise.resolve();

@@ -38,11 +38,14 @@ function supportsSuffixType(type: PhysicalType): boolean {
 
 export class DistinctSet {
   growthBytes(vector: Vector, rows: number): number {
-    const values = this.#values.groupCount + rows,
-      pairs = this.#size + rows;
+    const migrate =
+      this.#suffix !== null && this.#suffix.active ? Math.min(8, this.#suffix.count) : 0;
+    const values = this.#values.groupCount + rows + migrate,
+      pairs = this.#size + rows + migrate;
     let bytes =
       4096 +
-      this.#values.growthBytes([vector], rows) +
+      this.#values.growthBytes([vector], rows + migrate) +
+      migrate * 64 +
       arrayGrowth(this.#slots.length, 2 * pairs, 4, true) +
       arrayGrowth(this.#groups.length, pairs, 8, true) +
       arrayGrowth(this.#seen.length, values, 1);
@@ -191,13 +194,17 @@ export class DistinctSet {
               continue;
             }
             if (!suffix.active && out.count === 0) break;
+            suffix.recordMiss();
             this.#singleRow[0] = row;
             this.#values.assign(this.#one, length, this.#singleSel, vids);
             const id = vids[row] ?? 0;
             if (group < BITMAP_GROUPS ? this.#mark(group, id) : this.#insert(group, id))
               out.rows[out.count++] = row;
           }
-          if (k >= count) return out;
+          if (k >= count) {
+            if (suffix.shouldDisable) this.#disableSuffix(suffix);
+            return out;
+          }
           // Suffix turned off on first valid row; fall through to ordinary GroupTable path.
         }
       }
@@ -263,7 +270,12 @@ export class DistinctSet {
     return out;
   }
 
-  /** Handles remaining rows `[startK .. count)` when a flat varlen batch mixes suffix and ordinary keys. */
+  /**
+   * Handles remaining rows `[startK .. count)` when a flat varlen batch mixes suffix and ordinary
+   * keys: batches all non-matching rows into a single `GroupTable.assign` call (preserving exact
+   * ascending `out.rows` order with zero extra buffer allocation) and disables/migrates the suffix
+   * bitmap when hit rate is poor so worst-case mixed inputs stop parsing and missing.
+   */
   #filterMixed(
     suffix: GroupedDecimalSuffixBitmap,
     _vector: Vector,
@@ -279,24 +291,84 @@ export class DistinctSet {
     out: Selection,
   ): void {
     const vids = this.#vids;
-    const singleRow = this.#singleRow;
-    const singleSel = this.#singleSel;
+    const baseOut = out.count;
+    let missed = 0;
     for (let k = startK; k < count; k++) {
       const row = active[k] ?? 0;
+      vids[row] = -1;
       if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
       const group = scalar ? 0 : (gids[row] ?? 0);
       const from = offsets[row] ?? 0;
       const to = offsets[row + 1] ?? 0;
-      const membership = suffix.insertBytes(group, bytes, from, to);
-      if (membership !== null) {
-        if (membership) out.rows[out.count++] = row;
+      if (suffix.mayMatch(group, bytes, from, to)) {
+        const membership = suffix.insertBytes(group, bytes, from, to);
+        if (membership !== null) {
+          if (membership) vids[row] = -2;
+          continue;
+        }
+      }
+      suffix.recordMiss();
+      out.rows[baseOut + missed++] = row;
+    }
+    if (missed > 0) {
+      const batchSel: Selection = {
+        rows: out.rows.subarray(baseOut, baseOut + missed),
+        count: missed,
+      };
+      this.#values.assign(this.#one, length, batchSel, vids);
+    }
+    for (let k = startK; k < count; k++) {
+      const row = active[k] ?? 0;
+      const id = vids[row] ?? -1;
+      if (id === -1) continue;
+      if (id === -2) {
+        out.rows[out.count++] = row;
         continue;
       }
-      singleRow[0] = row;
-      this.#values.assign(this.#one, length, singleSel, vids);
-      const id = vids[row] ?? 0;
+      const group = scalar ? 0 : (gids[row] ?? 0);
       if (group < BITMAP_GROUPS ? this.#mark(group, id) : this.#insert(group, id))
         out.rows[out.count++] = row;
+    }
+    if (suffix.shouldDisable) this.#disableSuffix(suffix);
+  }
+
+  /** Migrates the <= 8 suffix entries into GroupTable/bitmaps and frees + disables the suffix bitmap. */
+  #disableSuffix(suffix: GroupedDecimalSuffixBitmap): void {
+    const entries = suffix.drainAndDisable();
+    if (entries.length === 0) return;
+    let totalBytes = 0;
+    for (const entry of entries) totalBytes += entry.bytes.length;
+    const flatBytes = new Uint8Array(totalBytes);
+    const offsets = new Int32Array(entries.length + 1);
+    let at = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      flatBytes.set(entry.bytes, at);
+      at += entry.bytes.length;
+      offsets[i + 1] = at;
+    }
+    const vec: Vector = {
+      form: "flat",
+      type: this.#type,
+      length: entries.length,
+      validity: null,
+      data: { layout: "varlen", bytes: flatBytes, offsets },
+    };
+    const prev = this.#one[0];
+    this.#one[0] = vec;
+    try {
+      this.#values.assign(this.#one, entries.length, null, this.#vids);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry) continue;
+        const id = this.#vids[i] ?? 0;
+        if (entry.group < BITMAP_GROUPS) this.#mark(entry.group, id);
+        else this.#insert(entry.group, id);
+      }
+    } finally {
+      if (prev !== undefined) this.#one[0] = prev;
+      else this.#one.length = 0;
     }
   }
 

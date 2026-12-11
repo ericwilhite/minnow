@@ -42,7 +42,8 @@ import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
 import { MAX_SAFE } from "../../vector/int64.js";
-import type { ByteCharge } from "../../vector/varlen.js";
+import { compareBytes, type ByteCharge } from "../../vector/varlen.js";
+import type { RankColumn } from "./group-top-n.js";
 import {
   BATCH_ROWS,
   type FlatVector,
@@ -150,11 +151,64 @@ function hashNumber(value: number): number {
 }
 
 /**
- * Int32Keys' table: grows past this load (linear probing over (key, id) pairs stays short at ¾,
- * and a smaller table misses the cache less), 4× at once from `LARGE_TABLE` slots on.
+ * Int32Keys' table: grows 2× past this load (linear probing over (key, id) pairs stays short at
+ * 0.5, avoiding 70%+ probe clustering on unique high-cardinality keys while keeping L2 footprint
+ * compact).
  */
-const MAX_LOAD = 0.75;
-const LARGE_TABLE = 1 << 16;
+const MAX_LOAD = 0.5;
+
+const XXH_P1 = 0x9e3779b1;
+const XXH_P2 = 0x85ebca77;
+const XXH_P3 = 0xc2b2ae3d;
+const XXH_P4 = 0x27d4eb2f;
+const XXH_P5 = 0x165667b1;
+
+/** Inlined exact XXH32 (seed 0) over caller's DataView + Uint8Array, identical to xxHash32/xxHash32View. */
+function hashByteSlice(bytes: Uint8Array, view: DataView, start: number, end: number): number {
+  const length = end - start;
+  let index = start;
+  let hash: number;
+  if (length >= 16) {
+    let v1 = (XXH_P1 + XXH_P2) | 0;
+    let v2 = XXH_P2 | 0;
+    let v3 = 0;
+    let v4 = -XXH_P1 | 0;
+    const limit = end - 16;
+    while (index <= limit) {
+      v1 = (v1 + Math.imul(view.getInt32(index, true), XXH_P2)) | 0;
+      v1 = Math.imul((v1 << 13) | (v1 >>> 19), XXH_P1);
+      v2 = (v2 + Math.imul(view.getInt32(index + 4, true), XXH_P2)) | 0;
+      v2 = Math.imul((v2 << 13) | (v2 >>> 19), XXH_P1);
+      v3 = (v3 + Math.imul(view.getInt32(index + 8, true), XXH_P2)) | 0;
+      v3 = Math.imul((v3 << 13) | (v3 >>> 19), XXH_P1);
+      v4 = (v4 + Math.imul(view.getInt32(index + 12, true), XXH_P2)) | 0;
+      v4 = Math.imul((v4 << 13) | (v4 >>> 19), XXH_P1);
+      index += 16;
+    }
+    hash =
+      (((v1 << 1) | (v1 >>> 31)) +
+        ((v2 << 7) | (v2 >>> 25)) +
+        ((v3 << 12) | (v3 >>> 20)) +
+        ((v4 << 18) | (v4 >>> 14))) |
+      0;
+  } else hash = XXH_P5 | 0;
+  hash = (hash + length) | 0;
+  while (index + 4 <= end) {
+    hash = (hash + Math.imul(view.getInt32(index, true), XXH_P3)) | 0;
+    hash = Math.imul((hash << 17) | (hash >>> 15), XXH_P4);
+    index += 4;
+  }
+  while (index < end) {
+    hash = (hash + Math.imul(bytes[index] ?? 0, XXH_P5)) | 0;
+    hash = Math.imul((hash << 11) | (hash >>> 21), XXH_P1);
+    index++;
+  }
+  hash ^= hash >>> 15;
+  hash = Math.imul(hash, XXH_P2);
+  hash ^= hash >>> 13;
+  hash = Math.imul(hash, XXH_P3);
+  return (hash ^ (hash >>> 16)) | 0;
+}
 
 /** A 32-bit integer's hash (Int32Keys). */
 function hashInt32(value: number): number {
@@ -203,6 +257,8 @@ interface KeyColumn {
   emit(type: PhysicalType, from: number, count: number, ids: Int32Array | null): FlatVector;
   /** An upper bound of the bytes `emit` allocates for the same ids. */
   outputBytes(type: PhysicalType, from: number, count: number, ids: Int32Array | null): number;
+  /** Optional direct read-only ranking view for GroupTopN (immutable during finish). */
+  rankColumn?(): RankColumn | null;
   close(): void;
 }
 
@@ -439,8 +495,8 @@ const DIRECT_MIN_SPAN = 1 << 12;
  *   (`#tryDirect`: twice the slots the group count needs after the batch, so the same bytes or
  *   fewer) and at most `DIRECT_MAX_SPAN`. A key outside the span widens it (with a quarter's
  *   slack) while that holds; otherwise the keys move to the hash table.
- * - **Hash** (`#table`): (key, id + 1) pairs interleaved, linear probing, at most 3/4 full,
- *   growing 2× (4× from `LARGE_TABLE` slots).
+ * - **Hash** (`#table`): (key, id + 1) pairs interleaved, linear probing, at most ½ full,
+ *   growing 2×.
  * - Modes change only between batches (`#prepare`, from the batch's key range), so a batch's
  *   loop never changes mode under it.
  * Group ids are first-seen order either way, so the mode never changes the output.
@@ -469,21 +525,33 @@ class Int32Keys implements KeyColumn {
     const groups = this.count + rows;
     let slots = this.#direct === null ? this.#mask + 1 : 1024;
     while (MAX_LOAD * slots < this.count + Math.max(BATCH_ROWS, rows)) slots *= 2;
-    // Mode selection can allocate a direct table even without new group ids.
     const flat = flatOf(key),
       data = flat.data;
     if (data.layout !== "i32") throw new TypeError("Expected int32 keys");
+    // When already hashing over a span that exceeds direct capacity, direct mode cannot activate
+    // on this batch (span only grows), so skip scanning the incoming vector for min/max.
+    const knownSpan = this.#min <= this.#max ? this.#max - this.#min + 1 : 0;
+    const maxDirectSpan = Math.max(DIRECT_MIN_SPAN, 2 * slots);
+    if (this.#direct === null && knownSpan > maxDirectSpan) {
+      return (
+        arrayGrowth(this.#keys.length, groups, 4) +
+        Math.min(4 * DIRECT_MAX_SPAN, 12 * Math.max(DIRECT_MIN_SPAN, slots)) +
+        arrayGrowth(this.#mask + 1, groups / MAX_LOAD + 1, 8, true)
+      );
+    }
+    // Mode selection can allocate a direct table even without new group ids.
     let low = this.#min,
       high = this.#max;
     for (let i = 0; i < flat.length; i++) {
-      low = Math.min(low, data.values[i] ?? 0);
-      high = Math.max(high, data.values[i] ?? 0);
+      const v = data.values[i] ?? 0;
+      if (v < low) low = v;
+      if (v > high) high = v;
     }
     const span = high - low + 1;
     const inside =
       this.#direct !== null && low >= this.#base && high < this.#base + this.#direct.length;
     const direct =
-      !inside && span > 0 && span <= DIRECT_MAX_SPAN && span <= Math.max(DIRECT_MIN_SPAN, 2 * slots)
+      !inside && span > 0 && span <= DIRECT_MAX_SPAN && span <= maxDirectSpan
         ? 4 * (span + 2 * Math.min(span >>> 2, (DIRECT_MAX_SPAN - span) >>> 1))
         : 0;
     const hashed = inside
@@ -579,8 +647,7 @@ class Int32Keys implements KeyColumn {
 
   /** The hash table's growth (modes change only between batches, in `#prepare`). */
   #grow(): void {
-    // Large tables grow 4× (less total rehashing on the way to many groups).
-    this.#toHash((this.#mask + 1 >= LARGE_TABLE ? 4 : 2) * (this.#mask + 1));
+    this.#toHash(2 * (this.#mask + 1));
   }
 
   /**
@@ -624,13 +691,31 @@ class Int32Keys implements KeyColumn {
       this.#assignAny(values, constant, codes, validity, rows, count, ids);
       return;
     }
-    // Flat keys without NULLs: their range first, then one tight loop per mode.
+    // Flat keys without NULLs: skip min/max pre-scan when already hashing over a wide span
+    // (new keys update #min/#max inside #assignHashed so hash->direct still triggers when due).
+    if (this.#direct === null && this.count > 0 && this.#min <= this.#max) {
+      let slots = this.#mask + 1;
+      while (MAX_LOAD * slots < this.count + BATCH_ROWS) slots *= 2;
+      if (this.#max - this.#min + 1 > Math.max(DIRECT_MIN_SPAN, 2 * slots)) {
+        if (count > 0) this.history.add("hashed");
+        this.#assignHashed(values, rows, count, ids);
+        return;
+      }
+    }
     let low = Infinity;
     let high = -Infinity;
-    for (let k = 0; k < count; k++) {
-      const value = values[rows[k] ?? 0] ?? 0;
-      if (value < low) low = value;
-      if (value > high) high = value;
+    if (rows === IDENTITY) {
+      for (let i = 0; i < count; i++) {
+        const value = values[i] ?? 0;
+        if (value < low) low = value;
+        if (value > high) high = value;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const value = values[rows[k] ?? 0] ?? 0;
+        if (value < low) low = value;
+        if (value > high) high = value;
+      }
     }
     this.#prepare(low, high);
     if (this.#direct !== null) this.#assignDirect(values, rows, 0, count, ids);
@@ -650,26 +735,117 @@ class Int32Keys implements KeyColumn {
     const direct = this.#direct ?? new Int32Array(0);
     const base = this.#base;
     const span = direct.length;
-    for (let k = from; k < count; k++) {
-      const i = rows[k] ?? 0;
-      const slot = (values[i] ?? 0) - base;
-      // `#prepare` covered the batch's range; a slot outside it would lose ids silently.
-      if (slot >>> 0 >= span) throw new RangeError("An int32 key outside its direct range");
-      let id = (direct[slot] ?? 0) - 1;
-      if (id < 0) {
-        id = this.#newId();
-        this.#keys[id] = values[i] ?? 0;
-        direct[slot] = id + 1;
+    let keys = this.#keys;
+    let keyCap = keys.length;
+    let countNow = this.count;
+    if (rows === IDENTITY) {
+      for (let i = from; i < count; i++) {
+        const v = values[i] ?? 0;
+        const slot = v - base;
+        if (slot >>> 0 >= span) {
+          this.count = countNow;
+          throw new RangeError("An int32 key outside its direct range");
+        }
+        let id = (direct[slot] ?? 0) - 1;
+        if (id < 0) {
+          id = countNow++;
+          if (id >= keyCap) {
+            this.count = countNow;
+            keys = this.#keys = this.#memory.int32(keys, grownCapacity(keyCap, keyCap + 1));
+            keyCap = keys.length;
+          }
+          keys[id] = v;
+          direct[slot] = id + 1;
+        }
+        ids[i] = id;
       }
-      ids[i] = id;
+    } else {
+      for (let k = from; k < count; k++) {
+        const i = rows[k] ?? 0;
+        const v = values[i] ?? 0;
+        const slot = v - base;
+        // `#prepare` covered the batch's range; a slot outside it would lose ids silently.
+        if (slot >>> 0 >= span) {
+          this.count = countNow;
+          throw new RangeError("An int32 key outside its direct range");
+        }
+        let id = (direct[slot] ?? 0) - 1;
+        if (id < 0) {
+          id = countNow++;
+          if (id >= keyCap) {
+            this.count = countNow;
+            keys = this.#keys = this.#memory.int32(keys, grownCapacity(keyCap, keyCap + 1));
+            keyCap = keys.length;
+          }
+          keys[id] = v;
+          direct[slot] = id + 1;
+        }
+        ids[i] = id;
+      }
     }
+    this.count = countNow;
   }
 
   #assignHashed(values: Int32Array, rows: Uint16Array, count: number, ids: Int32Array): void {
+    let table = this.#table;
+    let mask = this.#mask;
+    let mask2 = (mask << 1) | 1;
+    let limit = (mask + 1) >>> 1;
+    let keys = this.#keys;
+    let keyCap = keys.length;
+    let countNow = this.count;
+    let min = this.#min;
+    let max = this.#max;
+    const dense = rows === IDENTITY;
     for (let k = 0; k < count; k++) {
-      const i = rows[k] ?? 0;
-      ids[i] = this.#hashed(values[i] ?? 0);
+      const i = dense ? k : (rows[k] ?? 0);
+      const value = values[i] ?? 0;
+      let h = Math.imul(value, 0x9e3779b1);
+      h ^= h >>> 15;
+      h = Math.imul(h, 0x85ebca6b);
+      let s2 = ((h ^ (h >>> 13)) & mask) << 1;
+      let found = -1;
+      for (;;) {
+        const entry = table[s2 + 1] ?? 0;
+        if (entry === 0) break;
+        if (table[s2] === value) {
+          found = entry - 1;
+          break;
+        }
+        s2 = (s2 + 2) & mask2;
+      }
+      if (found >= 0) {
+        ids[i] = found;
+        continue;
+      }
+      const id = countNow++;
+      if (id >= keyCap) {
+        this.count = countNow;
+        this.#min = min;
+        this.#max = max;
+        keys = this.#keys = this.#memory.int32(keys, grownCapacity(keyCap, keyCap + 1));
+        keyCap = keys.length;
+      }
+      keys[id] = value;
+      table[s2] = value;
+      table[s2 + 1] = id + 1;
+      if (value < min) min = value;
+      if (value > max) max = value;
+      if (countNow > limit) {
+        this.count = countNow;
+        this.#min = min;
+        this.#max = max;
+        this.#grow();
+        table = this.#table;
+        mask = this.#mask;
+        mask2 = (mask << 1) | 1;
+        limit = (mask + 1) >>> 1;
+      }
+      ids[i] = id;
     }
+    this.count = countNow;
+    this.#min = min;
+    this.#max = max;
   }
 
   /** The id of `value` in the hash table (a new one when unseen; the table may grow). */
@@ -752,6 +928,9 @@ class Int32Keys implements KeyColumn {
     else for (let k = 0; k < count; k++) values[k] = keys[ids[k] ?? 0] ?? 0;
     // The NULL id's key is never written (0), and its slot is masked by `validity` anyway.
     return { form: "flat", type, length: count, validity, data: { layout: "i32", values } };
+  }
+  rankColumn(): RankColumn {
+    return { kind: "i32", values: this.#keys, nullId: this.#nullId };
   }
   close(): void {
     // Charged memory is freed by the owner's Charged.
@@ -991,7 +1170,7 @@ export class ByteArena {
       const into = this.view;
       const from = start;
       let b = 0;
-      for (; b + 4 <= length; b += 4) into.setUint32(at + b, view.getUint32(from + b));
+      for (; b + 4 <= length; b += 4) into.setUint32(at + b, view.getUint32(from + b, true), true);
       for (; b < length; b++) bytes[at + b] = source[start + b] ?? 0;
     }
     this.starts[id + 1] = at + length;
@@ -1007,7 +1186,7 @@ export class ByteArena {
       const mine = this.view;
       const from = start;
       for (; b + 4 <= length; b += 4)
-        if (mine.getUint32(at + b) !== view.getUint32(from + b)) return false;
+        if (mine.getUint32(at + b, true) !== view.getUint32(from + b, true)) return false;
     }
     for (; b < length; b++) if (bytes[at + b] !== source[start + b]) return false;
     return true;
@@ -1035,14 +1214,22 @@ class ByteKeys implements KeyColumn {
     if (data.layout !== "varlen" && data.layout !== "fixed16") throw new TypeError("Byte lookup");
     const from = data.layout === "fixed16" ? 16 * index : (data.offsets[index] ?? 0);
     const to = data.layout === "fixed16" ? from + 16 : (data.offsets[index + 1] ?? 0);
-    const h = xxHash32(data.bytes, 0, from, to) | 0,
-      slots = this.#slots;
-    let slot = h & slots.mask;
+    const view = this.#viewOf(data.bytes);
+    const h = hashByteSlice(data.bytes, view, from, to);
+    const tag = h >>> 24 || 1;
+    const slotIds = this.#slotIds;
+    const slotTags = this.#slotTags;
+    const idHashes = this.#idColumns.hashes;
+    const mask = this.#slotMask;
+    let slot = h & mask;
     for (;;) {
-      const id = (slots.ids[slot] ?? 0) - 1;
-      if (id < 0) return -1;
-      if (slots.hashes[slot] === h && this.#arena.equals(id, data.bytes, from, to)) return id;
-      slot = (slot + 1) & slots.mask;
+      const t = slotTags[slot] ?? 0;
+      if (t === 0) return -1;
+      if (t === tag) {
+        const id = (slotIds[slot] ?? 0) - 1;
+        if (idHashes[id] === h && this.#arena.equals(id, data.bytes, from, to, view)) return id;
+      }
+      slot = (slot + 1) & mask;
     }
   }
 
@@ -1050,7 +1237,7 @@ class ByteKeys implements KeyColumn {
     const extra = key.form === "dictionary" ? Math.max(rows, key.dictionary.length + 1) : rows;
     const groups = this.count + extra;
     return (
-      this.#slots.growthBytes(groups) +
+      arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
       this.#idColumns.growthBytes(groups) +
       this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + payloadBytes(key)) +
       (key.form === "dictionary"
@@ -1059,7 +1246,10 @@ class ByteKeys implements KeyColumn {
     );
   }
 
-  readonly #slots: Slots;
+  /** Compact tag-guarded open addressing: 1B tag + 4B (id + 1), load factor ½. */
+  #slotIds: Uint32Array;
+  #slotTags: Uint8Array;
+  #slotMask = 1023;
   readonly #arena: ByteArena;
   /** The last key bytes array seen, and a DataView over exactly its bytes (one per array). */
   #source: Uint8Array = EMPTY;
@@ -1072,9 +1262,38 @@ class ByteKeys implements KeyColumn {
   #translation: Int32Array;
   constructor(readonly memory: Charged) {
     this.#translation = memory.make(Int32Array, 0);
-    this.#slots = new Slots(memory);
+    this.#slotIds = memory.make(Uint32Array, 1024);
+    this.#slotTags = memory.make(Uint8Array, 1024);
     this.#arena = new ByteArena(memory);
     this.#idColumns = new IdColumns(memory);
+  }
+  #growSlots(): void {
+    const size = 2 * this.#slotIds.length;
+    const slotIds = this.memory.make(Uint32Array, size);
+    let slotTags: Uint8Array;
+    try {
+      slotTags = this.memory.make(Uint8Array, size);
+    } catch (error) {
+      this.memory.give(slotIds.byteLength);
+      throw error;
+    }
+    this.memory.give(this.#slotIds.byteLength + this.#slotTags.byteLength);
+    const mask = size - 1;
+    const hashes = this.#idColumns.hashes;
+    const outside = this.#idColumns.outside;
+    const count = this.count;
+    for (let id = 0; id < count; id++) {
+      if (outside[id] === 1) continue;
+      const h = hashes[id] ?? 0;
+      const tag = h >>> 24 || 1;
+      let s = h & mask;
+      while (slotTags[s] !== 0) s = (s + 1) & mask;
+      slotIds[s] = id + 1;
+      slotTags[s] = tag;
+    }
+    this.#slotIds = slotIds;
+    this.#slotTags = slotTags;
+    this.#slotMask = mask;
   }
   #null(): number {
     if (this.#nullId < 0) {
@@ -1098,23 +1317,24 @@ class ByteKeys implements KeyColumn {
     return this.#intern(source, view, start, end);
   }
   #intern(source: Uint8Array, view: DataView, start: number, end: number): number {
-    // The existing view also reads short keys a word at a time. Its XXH32 is
-    // identical to the ordinary byte checksum; no view or key copy is created.
     const length = end - start;
     const h =
       (length >= 16 && length <= 64
         ? xxHash32View(view, 0, start, end)
         : xxHash32(source, 0, start, end)) | 0;
-    const slots = this.#slots;
-    const slotIds = slots.ids;
-    const slotHashes = slots.hashes;
-    const mask = slots.mask;
+    const tag = h >>> 24 || 1;
+    const slotIds = this.#slotIds;
+    const slotTags = this.#slotTags;
+    const idHashes = this.#idColumns.hashes;
+    const mask = this.#slotMask;
     let s = h & mask;
     for (;;) {
-      const entry = slotIds[s] ?? 0;
-      if (entry === 0) break;
-      if (slotHashes[s] === h && this.#arena.equals(entry - 1, source, start, end, view))
-        return entry - 1;
+      const t = slotTags[s] ?? 0;
+      if (t === 0) break;
+      if (t === tag) {
+        const id = (slotIds[s] ?? 0) - 1;
+        if (idHashes[id] === h && this.#arena.equals(id, source, start, end, view)) return id;
+      }
       s = (s + 1) & mask;
     }
     const id = this.count++;
@@ -1123,14 +1343,13 @@ class ByteKeys implements KeyColumn {
     this.#idColumns.outside[id] = 0;
     this.#arena.append(id, source, start, end, view);
     slotIds[s] = id + 1;
-    slotHashes[s] = h;
-    if (slots.full(this.count))
-      slots.grow(this.#idColumns.hashes, this.count, this.#idColumns.outside);
+    slotTags[s] = tag;
+    if (2 * this.count > mask + 1) this.#growSlots();
     return id;
   }
   /**
-   * Flat varlen input: inlines open-addressed probe with hoisted slot/arena views using exact
-   * `xxHash32View`. Storage grows on each new key exactly as `#intern`, so batch peaks match it.
+   * Flat varlen input: inlines tag-guarded open-addressed probe and fast little-endian append
+   * with hoisted views. Storage grows on each new key exactly as `#intern`, so batch peaks match.
    */
   #flat(
     source: Uint8Array,
@@ -1143,56 +1362,70 @@ class ByteKeys implements KeyColumn {
     const count = selection === null ? length : selection.count;
     if (count === 0) return;
     const view = this.#viewOf(source);
+    const dense = selection === null;
     const rows = selection === null ? IDENTITY : selection.rows;
-    const slots = this.#slots;
     const arena = this.#arena;
     const idColumns = this.#idColumns;
-    let slotIds = slots.ids;
-    let slotHashes = slots.hashes;
-    let mask = slots.mask;
+    let slotIds = this.#slotIds;
+    let slotTags = this.#slotTags;
+    let mask = this.#slotMask;
+    let slotLimit = (mask + 1) >>> 1;
+    let idHashes = idColumns.hashes;
+    let idOutside = idColumns.outside;
+    let idCap = idHashes.length;
     let starts = arena.starts;
+    let startsCap = starts.length;
     let arenaBytes = arena.bytes;
     let arenaView = arena.view;
+    let arenaCap = arenaBytes.length;
     for (let k = 0; k < count; k++) {
-      const row = rows[k] ?? 0;
+      const row = dense ? k : (rows[k] ?? 0);
       if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
         ids[row] = this.#null();
+        idHashes = idColumns.hashes;
+        idOutside = idColumns.outside;
+        idCap = idHashes.length;
         starts = arena.starts;
+        startsCap = starts.length;
         arenaBytes = arena.bytes;
         arenaView = arena.view;
+        arenaCap = arenaBytes.length;
         continue;
       }
       const start = offsets[row] ?? 0;
       const end = offsets[row + 1] ?? 0;
       const len = end - start;
-      const h = xxHash32View(view, 0, start, end) | 0;
+      const h = hashByteSlice(source, view, start, end);
+      const tag = h >>> 24 || 1;
       let s = h & mask;
       let found = -1;
       for (;;) {
-        const entry = slotIds[s] ?? 0;
-        if (entry === 0) break;
-        if (slotHashes[s] === h) {
-          const id = entry - 1;
-          const aStart = starts[id] ?? 0;
-          if ((starts[id + 1] ?? 0) - aStart === len) {
-            let b = 0;
-            let eq = true;
-            for (; b + 4 <= len; b += 4) {
-              if (arenaView.getUint32(aStart + b) !== view.getUint32(start + b)) {
-                eq = false;
-                break;
-              }
-            }
-            if (eq) {
-              for (; b < len; b++) {
-                if (arenaBytes[aStart + b] !== source[start + b]) {
+        const t = slotTags[s] ?? 0;
+        if (t === 0) break;
+        if (t === tag) {
+          const id = (slotIds[s] ?? 0) - 1;
+          if (idHashes[id] === h) {
+            const aStart = starts[id] ?? 0;
+            if ((starts[id + 1] ?? 0) - aStart === len) {
+              let b = 0;
+              let eq = true;
+              for (; b + 4 <= len; b += 4) {
+                if (arenaView.getUint32(aStart + b, true) !== view.getUint32(start + b, true)) {
                   eq = false;
                   break;
                 }
               }
               if (eq) {
-                found = id;
-                break;
+                for (; b < len; b++) {
+                  if (arenaBytes[aStart + b] !== source[start + b]) {
+                    eq = false;
+                    break;
+                  }
+                }
+                if (eq) {
+                  found = id;
+                  break;
+                }
               }
             }
           }
@@ -1204,20 +1437,37 @@ class ByteKeys implements KeyColumn {
         continue;
       }
       const id = this.count++;
-      idColumns.ensure(id);
-      idColumns.hashes[id] = h;
-      idColumns.outside[id] = 0;
-      arena.append(id, source, start, end, view);
-      starts = arena.starts;
-      arenaBytes = arena.bytes;
-      arenaView = arena.view;
+      if (id >= idCap) {
+        idColumns.ensure(id);
+        idHashes = idColumns.hashes;
+        idOutside = idColumns.outside;
+        idCap = idHashes.length;
+      }
+      idHashes[id] = h;
+      idOutside[id] = 0;
+      const at = starts[id] ?? 0;
+      if (id + 2 <= startsCap && at + len <= arenaCap && len <= 64) {
+        let b = 0;
+        for (; b + 4 <= len; b += 4)
+          arenaView.setUint32(at + b, view.getUint32(start + b, true), true);
+        for (; b < len; b++) arenaBytes[at + b] = source[start + b] ?? 0;
+        starts[id + 1] = at + len;
+      } else {
+        arena.append(id, source, start, end, view);
+        starts = arena.starts;
+        startsCap = starts.length;
+        arenaBytes = arena.bytes;
+        arenaView = arena.view;
+        arenaCap = arenaBytes.length;
+      }
       slotIds[s] = id + 1;
-      slotHashes[s] = h;
-      if (slots.full(this.count)) {
-        slots.grow(idColumns.hashes, this.count, idColumns.outside);
-        slotIds = slots.ids;
-        slotHashes = slots.hashes;
-        mask = slots.mask;
+      slotTags[s] = tag;
+      if (this.count > slotLimit) {
+        this.#growSlots();
+        slotIds = this.#slotIds;
+        slotTags = this.#slotTags;
+        mask = this.#slotMask;
+        slotLimit = (mask + 1) >>> 1;
       }
       ids[row] = id;
     }
@@ -1352,6 +1602,22 @@ class ByteKeys implements KeyColumn {
       length: count,
       validity,
       data: { layout: "varlen", bytes, offsets },
+    };
+  }
+  rankColumn(): RankColumn {
+    const arena = this.#arena;
+    return {
+      kind: "bytes",
+      compare: (a: number, b: number) =>
+        compareBytes(
+          arena.bytes,
+          arena.starts[a] ?? 0,
+          arena.starts[a + 1] ?? 0,
+          arena.bytes,
+          arena.starts[b] ?? 0,
+          arena.starts[b + 1] ?? 0,
+        ),
+      nullId: this.#nullId,
     };
   }
   close(): void {
@@ -1938,6 +2204,26 @@ export class GroupTable {
     const [column, type, ids] = this.#column(c);
     if (ids === null) return column.emit(type, from, count, null);
     return column.emit(type, 0, count, ids.subarray(from, from + count));
+  }
+
+  /** Direct read-only ranking view for single-key GroupTopN. */
+  rankKey(c: number): RankColumn | null {
+    if (this.#tuple !== null) return null;
+    return this.#columns[c]?.rankColumn?.() ?? null;
+  }
+
+  /** Upper bound of bytes `emitKeyAt(c, ids)` allocates for single-key selected group ids. */
+  keyBytesAt(c: number, ids: Int32Array): number {
+    const [column, type, tupleIds] = this.#column(c);
+    if (tupleIds !== null) throw new Error("keyBytesAt requires a single group key");
+    return column.outputBytes(type, 0, ids.length, ids);
+  }
+
+  /** Key column `c` of selected single-key group ids `ids`. */
+  emitKeyAt(c: number, ids: Int32Array): FlatVector {
+    const [column, type, tupleIds] = this.#column(c);
+    if (tupleIds !== null) throw new Error("emitKeyAt requires a single group key");
+    return column.emit(type, 0, ids.length, ids);
   }
 
   close(): void {

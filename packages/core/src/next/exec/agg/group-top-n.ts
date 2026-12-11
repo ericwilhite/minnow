@@ -5,7 +5,7 @@ import type { PhysicalType } from "../../types.js";
 import { BATCH_ROWS } from "../../vector/vector.js";
 import type { FlatVector } from "../../vector/vector.js";
 import type { ByteCharge } from "../../vector/varlen.js";
-import type { SortColumn } from "../sort-keys.js";
+import { isByteCollation, type SortColumn } from "../sort-keys.js";
 import { Charged } from "./groups.js";
 
 export interface GroupTopNSpec {
@@ -14,18 +14,39 @@ export interface GroupTopNSpec {
   readonly keys: readonly SortColumn[];
 }
 
+/** Direct read-only view of a group key or aggregate accumulator for zero-allocation ranking. */
+export type RankColumn =
+  | { readonly kind: "i32"; readonly values: Int32Array; readonly nullId: number }
+  | { readonly kind: "count"; readonly values: Float64Array }
+  | { readonly kind: "f64"; readonly values: Float64Array; readonly has: Uint8Array }
+  | {
+      readonly kind: "bytes";
+      readonly compare: (a: number, b: number) => number;
+      readonly nullId: number;
+    };
+
+function isSupportedGroupKey(type: PhysicalType | undefined): boolean {
+  return (
+    type?.kind === "int32" ||
+    type?.kind === "text" ||
+    type?.kind === "bytes" ||
+    type?.kind === "uuid"
+  );
+}
+
 /** Finalizers must be copy-only: omitting a losing group's fallible cast could hide an error. */
 export function supportsGroupTopN(
   rel: Extract<Rel, { op: "aggregate" }>,
   input: readonly PhysicalType[],
   top: GroupTopNSpec,
 ): boolean {
+  const keyType = input[rel.groupBy[0] ?? -1];
   return (
     top.count > 0 &&
     top.count <= BATCH_ROWS &&
     Number.isSafeInteger(top.count) &&
     rel.groupBy.length === 1 &&
-    input[rel.groupBy[0] ?? -1]?.kind === "int32" &&
+    isSupportedGroupKey(keyType) &&
     rel.aggregates.every(
       (a) =>
         a.fn === "count" ||
@@ -35,10 +56,15 @@ export function supportsGroupTopN(
     top.keys.length > 0 &&
     top.keys.length <= 4 &&
     top.keys.some((k) => k.column === 0) &&
-    top.keys.every(
-      (k) =>
-        k.column === 0 || ["count", "count_star"].includes(rel.aggregates[k.column - 1]?.fn ?? ""),
-    )
+    top.keys.every((k) => {
+      if (k.column === 0) return keyType?.kind === "int32" || isByteCollation(k.collation);
+      const agg = rel.aggregates[k.column - 1];
+      return (
+        agg?.fn === "count" ||
+        agg?.fn === "count_star" ||
+        (agg?.fn === "sum" && agg.type.kind === "float64" && agg.args[0]?.type.kind === "float64")
+      );
+    })
   );
 }
 
@@ -256,6 +282,196 @@ export class GroupTopN {
         this.#values[k * count + slot] = this.#value(column, row);
       }
       this.#repair(slot);
+    }
+  }
+  winnerIds(): Int32Array {
+    return this.#ids.subarray(0, this.#size);
+  }
+  #compareDirectKey(col: RankColumn, key: SortColumn, a: number, b: number): number {
+    switch (col.kind) {
+      case "count": {
+        const av = col.values[a] ?? 0;
+        const bv = col.values[b] ?? 0;
+        const ord = av < bv ? -1 : av > bv ? 1 : 0;
+        return key.direction === "asc" ? ord : -ord;
+      }
+      case "i32": {
+        const an = a === col.nullId;
+        const bn = b === col.nullId;
+        if (an || bn) return an === bn ? 0 : an === (key.nulls === "first") ? -1 : 1;
+        const av = col.values[a] ?? 0;
+        const bv = col.values[b] ?? 0;
+        const ord = av < bv ? -1 : av > bv ? 1 : 0;
+        return key.direction === "asc" ? ord : -ord;
+      }
+      case "f64": {
+        const an = (col.has[a] ?? 0) === 0;
+        const bn = (col.has[b] ?? 0) === 0;
+        if (an || bn) return an === bn ? 0 : an === (key.nulls === "first") ? -1 : 1;
+        const av = col.values[a] ?? 0;
+        const bv = col.values[b] ?? 0;
+        const aNaN = av !== av;
+        const bNaN = bv !== bv;
+        let ord: number;
+        if (aNaN || bNaN) ord = aNaN === bNaN ? 0 : aNaN ? 1 : -1;
+        else ord = av < bv ? -1 : av > bv ? 1 : 0;
+        return key.direction === "asc" ? ord : -ord;
+      }
+      case "bytes": {
+        const an = a === col.nullId;
+        const bn = b === col.nullId;
+        if (an || bn) return an === bn ? 0 : an === (key.nulls === "first") ? -1 : 1;
+        const ord = col.compare(a, b);
+        return key.direction === "asc" ? ord : -ord;
+      }
+    }
+  }
+  #compareDirectIds(sources: readonly RankColumn[], a: number, b: number): number {
+    const keys = this.spec.keys;
+    for (let k = 0; k < keys.length; k++) {
+      const col = sources[k];
+      const key = keys[k];
+      if (!col || !key) throw new Error("group top-N key");
+      const c = this.#compareDirectKey(col, key, a, b);
+      if (c !== 0) return c;
+    }
+    return a - b;
+  }
+  #repairDirect(sources: readonly RankColumn[], slot: number): void {
+    const ids = this.#ids;
+    const size = this.#size;
+    if (slot !== 0) {
+      while (slot > 0) {
+        const parent = (slot - 1) >>> 1;
+        if (this.#compareDirectIds(sources, ids[slot] ?? 0, ids[parent] ?? 0) <= 0) break;
+        const tmp = ids[slot] ?? 0;
+        ids[slot] = ids[parent] ?? 0;
+        ids[parent] = tmp;
+        slot = parent;
+      }
+    } else {
+      for (;;) {
+        const left = slot * 2 + 1;
+        if (left >= size) break;
+        const right = left + 1;
+        const worst =
+          right < size && this.#compareDirectIds(sources, ids[right] ?? 0, ids[left] ?? 0) > 0
+            ? right
+            : left;
+        if (this.#compareDirectIds(sources, ids[worst] ?? 0, ids[slot] ?? 0) <= 0) break;
+        const tmp = ids[slot] ?? 0;
+        ids[slot] = ids[worst] ?? 0;
+        ids[worst] = tmp;
+        slot = worst;
+      }
+    }
+  }
+  /** Zero-allocation ranking directly over GroupTable and Accumulator arrays. */
+  offerDirect(sources: readonly RankColumn[], first: number, length: number): void {
+    const { count, keys } = this.spec;
+    if (sources.length !== keys.length) throw new TypeError("group rank width");
+    const end = first + length;
+    const ids = this.#ids;
+    // Specialized fast path 1: (count, non-null i32) — e.g. ORDER BY n DESC, i02 ASC LIMIT 100.
+    if (
+      keys.length === 2 &&
+      sources[0]?.kind === "count" &&
+      sources[1]?.kind === "i32" &&
+      sources[1].nullId < 0
+    ) {
+      const counts = sources[0].values;
+      const ints = sources[1].values;
+      const desc0 = keys[0]?.direction === "desc";
+      const desc1 = keys[1]?.direction === "desc";
+      let rootId = this.#size === count ? (ids[0] ?? 0) : 0;
+      let root0 = this.#size === count ? (counts[rootId] ?? 0) : 0;
+      let root1 = this.#size === count ? (ints[rootId] ?? 0) : 0;
+      for (let id = first; id < end; id++) {
+        if (this.#size === count) {
+          const x = counts[id] ?? 0;
+          if (desc0) {
+            if (x < root0) continue;
+            if (x === root0) {
+              const y = ints[id] ?? 0;
+              if (desc1 ? y < root1 : y > root1) continue;
+              if (y === root1 && id >= rootId) continue;
+            }
+          } else {
+            if (x > root0) continue;
+            if (x === root0) {
+              const y = ints[id] ?? 0;
+              if (desc1 ? y < root1 : y > root1) continue;
+              if (y === root1 && id >= rootId) continue;
+            }
+          }
+          ids[0] = id;
+          this.#repairDirect(sources, 0);
+          rootId = ids[0];
+          root0 = counts[rootId] ?? 0;
+          root1 = ints[rootId] ?? 0;
+        } else {
+          const slot = this.#size++;
+          ids[slot] = id;
+          this.#repairDirect(sources, slot);
+          if (this.#size === count) {
+            rootId = ids[0] ?? 0;
+            root0 = counts[rootId] ?? 0;
+            root1 = ints[rootId] ?? 0;
+          }
+        }
+      }
+      return;
+    }
+    // Specialized fast path 2: (f64, bytes) — e.g. ORDER BY s DESC, h00 ASC LIMIT 100.
+    // Non-matching finite sums reject in one float compare without reading byte keys.
+    if (keys.length === 2 && sources[0]?.kind === "f64" && sources[1]?.kind === "bytes") {
+      const sums = sources[0].values;
+      const has = sources[0].has;
+      const desc0 = keys[0]?.direction === "desc";
+      const nullsFirst0 = keys[0]?.nulls === "first";
+      let rootId = this.#size === count ? (ids[0] ?? 0) : 0;
+      let rootSum = this.#size === count ? (sums[rootId] ?? 0) : 0;
+      let rootValid = this.#size === count && (has[rootId] ?? 0) !== 0 && rootSum === rootSum;
+      for (let id = first; id < end; id++) {
+        if (this.#size === count) {
+          if (rootValid) {
+            if ((has[id] ?? 0) !== 0) {
+              const x = sums[id] ?? 0;
+              if (desc0 ? x < rootSum : x > rootSum) continue;
+            } else if (!nullsFirst0) {
+              continue;
+            }
+          }
+          if (this.#compareDirectIds(sources, id, rootId) >= 0) continue;
+          ids[0] = id;
+          this.#repairDirect(sources, 0);
+          rootId = ids[0];
+          rootSum = sums[rootId] ?? 0;
+          rootValid = (has[rootId] ?? 0) !== 0 && rootSum === rootSum;
+        } else {
+          const slot = this.#size++;
+          ids[slot] = id;
+          this.#repairDirect(sources, slot);
+          if (this.#size === count) {
+            rootId = ids[0] ?? 0;
+            rootSum = sums[rootId] ?? 0;
+            rootValid = (has[rootId] ?? 0) !== 0 && rootSum === rootSum;
+          }
+        }
+      }
+      return;
+    }
+    // General direct ranking over 1..4 keys.
+    for (let id = first; id < end; id++) {
+      if (this.#size === count) {
+        if (this.#compareDirectIds(sources, id, ids[0] ?? 0) >= 0) continue;
+        ids[0] = id;
+        this.#repairDirect(sources, 0);
+      } else {
+        const slot = this.#size++;
+        ids[slot] = id;
+        this.#repairDirect(sources, slot);
+      }
     }
   }
   close(): void {

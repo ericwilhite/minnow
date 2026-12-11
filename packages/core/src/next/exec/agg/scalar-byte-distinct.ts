@@ -76,11 +76,16 @@ export function supportsScalarByteDistinct(type: PhysicalType): boolean {
 
 export class ScalarByteDistinct {
   growthBytes(vector: Vector, rows: number): number {
+    const migrate = this.#bitmap.active ? Math.min(8, this.#bitmap.count) : 0;
     return (
       4096 +
       this.#bitmap.growthBytes(rows) +
-      arrayGrowth(this.#slots.length, 2 * (this.#count + rows) + 1, 5, true) +
-      arrayGrowth(this.#arena.length, this.#used + payloadBytes(vector) + 12 * rows, 1) +
+      arrayGrowth(this.#slots.length, 2 * (this.#count + rows + migrate) + 1, 5, true) +
+      arrayGrowth(
+        this.#arena.length,
+        this.#used + payloadBytes(vector) + 12 * (rows + migrate) + migrate * 32,
+        1,
+      ) +
       (vector.form === "dictionary"
         ? arrayGrowth(this.#translation.length, vector.dictionary.length, 1, true)
         : 0)
@@ -272,6 +277,21 @@ export class ScalarByteDistinct {
     }
   }
 
+  /** Migrates the <= 8 bitmap entries into the hash table and disables the bitmap. */
+  #maybeDisableBitmap(): boolean {
+    if (!this.#bitmap.shouldDisable) return false;
+    const needed = this.#bitmap.count;
+    // Only disable when hash table + arena can absorb the <= 8 entries without growing.
+    const limit = (this.#mask + 1) >>> 1;
+    if (this.#count + needed > limit || this.#used + needed * 32 > this.#arena.length) return false;
+    const entries = this.#bitmap.drainAndDisable();
+    for (const buf of entries) {
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      this.#insertHashed(buf, view, 0, buf.length);
+    }
+    return true;
+  }
+
   /** Hoisted flat-varlen open-addressed insertion for rows `startK .. count` (no try/finally in hot loop). */
   #filterFlatHashed(
     bytes: Uint8Array,
@@ -281,20 +301,24 @@ export class ScalarByteDistinct {
     rows: Uint16Array | null,
     startK: number,
     count: number,
-    out: Selection,
-  ): void {
+    out: Selection | null,
+  ): number {
     let slots = this.#slots,
       tags = this.#tags,
       mask = this.#mask,
+      slotLimit = (mask + 1) >>> 1,
       arena = this.#arena,
       arena32 = this.#arena32,
       used = this.#used,
       ownCount = this.#count;
-    const outRows = out.rows;
-    let outCount = out.count;
+    const outRows = out === null ? null : out.rows;
+    let outCount = out === null ? 0 : out.count;
+    let added = 0;
+    const dense = rows === null && validity === null;
     for (let k = startK; k < count; k++) {
-      const row = rows === null ? k : (rows[k] ?? 0);
-      if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) continue;
+      const row = dense ? k : rows === null ? k : (rows[k] ?? 0);
+      if (!dense && validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0)
+        continue;
       const from = offsets[row] ?? 0,
         to = offsets[row + 1] ?? 0,
         length = to - from;
@@ -328,14 +352,15 @@ export class ScalarByteDistinct {
         at = (at + 1) & mask;
       }
       if (duplicate) continue;
-      if (2 * (ownCount + 1) > mask + 1) {
+      if (ownCount + 1 > slotLimit) {
         this.#used = used;
         this.#count = ownCount;
-        out.count = outCount;
+        if (out !== null) out.count = outCount;
         this.#grow();
         slots = this.#slots;
         tags = this.#tags;
         mask = this.#mask;
+        slotLimit = (mask + 1) >>> 1;
         at = hash & mask;
         while (tags[at] !== 0) at = (at + 1) & mask;
       }
@@ -344,7 +369,7 @@ export class ScalarByteDistinct {
       if (end > arena.length) {
         this.#used = used;
         this.#count = ownCount;
-        out.count = outCount;
+        if (out !== null) out.count = outCount;
         this.#reserve(end);
         arena = this.#arena;
         arena32 = this.#arena32;
@@ -356,7 +381,7 @@ export class ScalarByteDistinct {
       if (length > 64) {
         this.#used = used;
         this.#count = ownCount;
-        out.count = outCount;
+        if (out !== null) out.count = outCount;
         this.#copyLong(bytes, from, to, payload);
       } else {
         let b = 0;
@@ -371,11 +396,58 @@ export class ScalarByteDistinct {
       slots[at] = record + 1;
       tags[at] = tag;
       ownCount++;
-      outRows[outCount++] = row;
+      added++;
+      if (outRows !== null) outRows[outCount++] = row;
     }
     this.#used = used;
     this.#count = ownCount;
-    out.count = outCount;
+    if (out !== null) out.count = outCount;
+    return added;
+  }
+
+  /** Handles remaining rows `[startK .. count)` when a flat varlen batch mixes suffix and ordinary keys. */
+  #filterFlatMixed(
+    bytes: Uint8Array,
+    source: DataView,
+    offsets: Int32Array,
+    validity: Uint32Array | null,
+    rows: Uint16Array | null,
+    startK: number,
+    count: number,
+    out: Selection | null,
+  ): number {
+    const bitmap = this.#bitmap;
+    const outRows = out === null ? null : out.rows;
+    let outCount = out === null ? 0 : out.count;
+    let added = 0;
+    for (let k = startK; k < count; k++) {
+      const row = rows === null ? k : (rows[k] ?? 0);
+      if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) continue;
+      const from = offsets[row] ?? 0,
+        to = offsets[row + 1] ?? 0;
+      if (bitmap.mayMatch(bytes, from, to)) {
+        const membership = bitmap.insertBytes(bytes, from, to);
+        if (membership !== null) {
+          if (membership) {
+            added++;
+            if (outRows !== null) outRows[outCount++] = row;
+          }
+          continue;
+        }
+      }
+      bitmap.recordMiss();
+      if (this.#insertHashed(bytes, source, from, to)) {
+        added++;
+        if (outRows !== null) outRows[outCount++] = row;
+      }
+      if (this.#maybeDisableBitmap()) {
+        if (out !== null) out.count = outCount;
+        added += this.#filterFlatHashed(bytes, source, offsets, validity, rows, k + 1, count, out);
+        return added;
+      }
+    }
+    if (out !== null) out.count = outCount;
+    return added;
   }
 
   *members(): Generator<{ group: number; id: number } | undefined, void, void> {
@@ -416,7 +488,13 @@ export class ScalarByteDistinct {
     };
   }
 
-  /** Same first-new-row selection contract as DistinctSet, restricted to scalar byte COUNT. */
+  /** Count-only fast path for scalar COUNT(DISTINCT): avoids writing `out.rows`. */
+  countNew(vector: Vector, length: number, rows: Selection | null): number {
+    return this.#run(vector, length, rows, null);
+  }
+
+  /** Same first-new-row selection contract as DistinctSet, restricted to scalar byte COUNT.
+   * When `countOnly` is true, records only `out.count` without writing `out.rows`. */
   filter(
     vector: Vector,
     _gids: Int32Array,
@@ -424,12 +502,22 @@ export class ScalarByteDistinct {
     rows: Selection | null,
     scalar: boolean,
     out: Selection,
+    countOnly = false,
   ): Selection {
-    if (this.#closed) throw new TypeError("Scalar distinct set is closed");
     if (!scalar) throw new TypeError("Scalar distinct cannot serve grouped aggregates");
-    out.count = 0;
+    if (countOnly) {
+      out.count = this.#run(vector, length, rows, null);
+    } else {
+      out.count = 0;
+      this.#run(vector, length, rows, out);
+    }
+    return out;
+  }
+
+  #run(vector: Vector, length: number, rows: Selection | null, out: Selection | null): number {
+    if (this.#closed) throw new TypeError("Scalar distinct set is closed");
     const count = rows === null ? length : rows.count;
-    if (count === 0) return out;
+    if (count === 0) return 0;
     const active = rows === null ? IDENTITY : rows.rows,
       constant = vector.form === "constant";
     const flat =
@@ -438,7 +526,60 @@ export class ScalarByteDistinct {
     if (data.layout !== "varlen" && data.layout !== "fixed16")
       throw new TypeError("Byte distinct vector required");
     const validity = constant ? vector.value.validity : vector.validity;
-    if (constant && validity !== null && ((validity[0] ?? 0) & 1) === 0) return out;
+    if (constant && validity !== null && ((validity[0] ?? 0) & 1) === 0) return 0;
+    // Fast flat varlen path: try suffix bitmap BEFORE allocating DataView or try/finally.
+    if (vector.form === "flat" && data.layout === "varlen") {
+      const bytes = data.bytes;
+      const rowSlice = rows === null ? null : rows.rows;
+      let startK = 0;
+      let bitmapAdded = 0;
+      let mixed = false;
+      if (this.#bitmap.active) {
+        const before = this.#bitmap.count;
+        const done = this.#bitmap.filterFlatPrefix(
+          bytes,
+          data.offsets,
+          validity,
+          rowSlice,
+          count,
+          out,
+        );
+        bitmapAdded = this.#bitmap.count - before;
+        if (done >= count) return bitmapAdded;
+        if (done >= 0) {
+          startK = done;
+          mixed = true;
+        }
+      }
+      this.#memory.take(OBJECT_OVERHEAD_BYTES);
+      try {
+        const source = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const added = mixed
+          ? this.#filterFlatMixed(
+              bytes,
+              source,
+              data.offsets,
+              validity,
+              rowSlice,
+              startK,
+              count,
+              out,
+            )
+          : this.#filterFlatHashed(
+              bytes,
+              source,
+              data.offsets,
+              validity,
+              rowSlice,
+              startK,
+              count,
+              out,
+            );
+        return bitmapAdded + added;
+      } finally {
+        this.#memory.give(OBJECT_OVERHEAD_BYTES);
+      }
+    }
     if (vector.form === "dictionary") {
       if (this.#translation.length < vector.dictionary.length) {
         const old = this.#translation;
@@ -470,40 +611,16 @@ export class ScalarByteDistinct {
         const end = data.layout === "varlen" ? (data.offsets[1] ?? 0) : 16;
         const membership = this.#bitmap.active ? this.#bitmap.insertBytes(bytes, from, end) : null;
         if (membership ?? this.#insertHashed(bytes, source, from, end)) {
-          out.rows[0] = active[0] ?? 0;
-          out.count = 1;
+          if (out !== null) {
+            out.rows[0] = active[0] ?? 0;
+            out.count = 1;
+          }
+          return 1;
         }
-        return out;
-      }
-      if (vector.form === "flat" && data.layout === "varlen") {
-        let startK = 0;
-        if (this.#bitmap.active) {
-          startK = this.#bitmap.filterFlatVarlen(
-            bytes,
-            data.offsets,
-            validity,
-            rows === null ? null : rows.rows,
-            count,
-            out,
-            (row, from, to) => {
-              if (this.#insertHashed(bytes, source, from, to)) out.rows[out.count++] = row;
-            },
-          );
-          if (startK >= count) return out;
-        }
-        this.#filterFlatHashed(
-          bytes,
-          source,
-          data.offsets,
-          validity,
-          rows === null ? null : rows.rows,
-          startK,
-          count,
-          out,
-        );
-        return out;
+        return 0;
       }
       const bitmap = this.#bitmap.active;
+      let added = 0;
       for (let k = 0; k < count; k++) {
         const row = active[k] ?? 0;
         if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
@@ -512,10 +629,13 @@ export class ScalarByteDistinct {
         const from = data.layout === "varlen" ? (data.offsets[slot] ?? 0) : slot * 16;
         const end = data.layout === "varlen" ? (data.offsets[slot + 1] ?? 0) : from + 16;
         const membership = bitmap ? this.#bitmap.insertBytes(bytes, from, end) : null;
-        if (membership ?? this.#insertHashed(bytes, source, from, end)) out.rows[out.count++] = row;
+        if (membership ?? this.#insertHashed(bytes, source, from, end)) {
+          added++;
+          if (out !== null) out.rows[out.count++] = row;
+        }
         if (vector.form === "dictionary") this.#translation[slot] = 1;
       }
-      return out;
+      return added;
     } finally {
       this.#memory.give(OBJECT_OVERHEAD_BYTES);
     }

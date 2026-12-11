@@ -73,6 +73,7 @@ import { bigintBytes } from "../../memory/governor.js";
 import { GroupValues } from "./values.js";
 import { arrayGrowth, payloadBytes } from "./growth.js";
 import type { StateRow, StateReader } from "./state-row.js";
+import type { RankColumn } from "./group-top-n.js";
 
 import {
   PageEncoding,
@@ -80,7 +81,14 @@ import {
   type EncodedPageCheck,
   type EncodedPageKernel,
 } from "../../page/consume.js";
+import { ValueTag } from "../../page/format.js";
 import { countPageRows } from "./page-count.js";
+import {
+  sumDec64For8Page,
+  sumDec64For16Page,
+  sumDec64For32Page,
+  sumDeltaDec64Page,
+} from "./page-decimal.js";
 import { sumPlainF64Page, sumConstantF64Page } from "./page-float.js";
 import {
   sumScaledF640Page,
@@ -112,6 +120,8 @@ export interface Accumulator {
   readonly pageCheck?: EncodedPageCheck;
   /** COUNT(*) only: transition by selected row count, without reading a value. */
   addPageRows?(count: number): void;
+  /** COUNT(x) scalar count-only transition (e.g. page kernel or ScalarByteDistinct). */
+  addNonNullPageRows?(count: number): void;
   grow(groups: number): void;
   /** New buffer/variable-state allocation peak before the next batch. */
   growthBytes?(groups: number, vector: Vector | null, rows: number): number;
@@ -123,6 +133,10 @@ export interface Accumulator {
     scalar: boolean,
   ): void;
   emit(from: number, count: number): FlatVector;
+  /** Emits selected group ids in one batch (used by GroupTopN winner emission). */
+  emitAt?(ids: Int32Array): FlatVector;
+  /** Direct read-only ranking view for zero-allocation GroupTopN. */
+  rankColumn?(): RankColumn | null;
   /** An upper bound of the bytes `emit(from, count)` allocates (charged before emitting). */
   outputBytes(from: number, count: number): number;
   /**
@@ -384,6 +398,22 @@ class CountAccumulator implements Accumulator {
       },
     };
   }
+  emitAt(ids: Int32Array): FlatVector {
+    const count = ids.length;
+    const out = new Float64Array(count);
+    const counts = this.#counts;
+    for (let k = 0; k < count; k++) out[k] = counts[ids[k] ?? 0] ?? 0;
+    return {
+      form: "flat",
+      type: this.type,
+      length: count,
+      validity: null,
+      data: { layout: "int64", values: { repr: "safe", values: out } },
+    };
+  }
+  rankColumn(): RankColumn {
+    return { kind: "count", values: this.#counts };
+  }
   close(): void {
     this.#memory.close();
   }
@@ -516,6 +546,12 @@ class ExactSums {
   /** Adds an exact value of any size (an input past 128 bits) to group g. */
   addBig(g: number, value: bigint): void {
     this.#setOffset(g, (this.wide?.[g] ?? 0n) + value);
+  }
+  /** Adds an exact BigInt to group g, placing 128-bit values in carry without creating `wide`. */
+  addBigInt(g: number, value: bigint): void {
+    if (value === 0n) return;
+    if (setBigInt(SCRATCH, 0, value)) this.addCarry(g, SCRATCH, 0);
+    else this.addBig(g, value);
   }
   /** Moves `value` (exact, any magnitude up to 2^63) into group g's carry. */
   spill(g: number, value: number): void {
@@ -1080,26 +1116,87 @@ function fused4(
   out: Float64Array,
   at: number,
 ): void {
-  let sa = -0;
-  let sb = -0;
-  let sc = -0;
-  let sd = -0;
-  for (let k = 0; k < count; k++) {
-    sa += a[k] ?? 0;
-    sb += b[k] ?? 0;
-    sc += c[k] ?? 0;
-    sd += d[k] ?? 0;
+  let sa0 = -0,
+    sa1 = -0;
+  let sb0 = -0,
+    sb1 = -0;
+  let sc0 = -0,
+    sc1 = -0;
+  let sd0 = -0,
+    sd1 = -0;
+  let k = 0;
+  for (; k + 1 < count; k += 2) {
+    sa0 += a[k] ?? 0;
+    sb0 += b[k] ?? 0;
+    sc0 += c[k] ?? 0;
+    sd0 += d[k] ?? 0;
+    sa1 += a[k + 1] ?? 0;
+    sb1 += b[k + 1] ?? 0;
+    sc1 += c[k + 1] ?? 0;
+    sd1 += d[k + 1] ?? 0;
   }
-  out[at] = sa;
-  out[at + 1] = sb;
-  out[at + 2] = sc;
-  out[at + 3] = sd;
+  if (k < count) {
+    sa0 += a[k] ?? 0;
+    sb0 += b[k] ?? 0;
+    sc0 += c[k] ?? 0;
+    sd0 += d[k] ?? 0;
+  }
+  out[at] = sa0 + sa1;
+  out[at + 1] = sb0 + sb1;
+  out[at + 2] = sc0 + sc1;
+  out[at + 3] = sd0 + sd1;
+}
+function fused5(
+  a: Float64Array,
+  b: Float64Array,
+  c: Float64Array,
+  d: Float64Array,
+  e: Float64Array,
+  count: number,
+  out: Float64Array,
+  at: number,
+): void {
+  let sa0 = -0,
+    sa1 = -0;
+  let sb0 = -0,
+    sb1 = -0;
+  let sc0 = -0,
+    sc1 = -0;
+  let sd0 = -0,
+    sd1 = -0;
+  let se0 = -0,
+    se1 = -0;
+  let k = 0;
+  for (; k + 1 < count; k += 2) {
+    sa0 += a[k] ?? 0;
+    sb0 += b[k] ?? 0;
+    sc0 += c[k] ?? 0;
+    sd0 += d[k] ?? 0;
+    se0 += e[k] ?? 0;
+    sa1 += a[k + 1] ?? 0;
+    sb1 += b[k + 1] ?? 0;
+    sc1 += c[k + 1] ?? 0;
+    sd1 += d[k + 1] ?? 0;
+    se1 += e[k + 1] ?? 0;
+  }
+  if (k < count) {
+    sa0 += a[k] ?? 0;
+    sb0 += b[k] ?? 0;
+    sc0 += c[k] ?? 0;
+    sd0 += d[k] ?? 0;
+    se0 += e[k] ?? 0;
+  }
+  out[at] = sa0 + sa1;
+  out[at + 1] = sb0 + sb1;
+  out[at + 2] = sc0 + sc1;
+  out[at + 3] = sd0 + sd1;
+  out[at + 4] = se0 + se1;
 }
 
 const EMPTY_F64 = new Float64Array(0);
 
 /**
- * The fused scalar pass: out[j] = Σ columns[j][0 … count) for j < n, reading up to four columns
+ * The fused scalar pass: out[j] = Σ columns[j][0 … count) for j < n, reading up to five columns
  * per loop (one loop over several columns runs ~1.7× faster than one loop per column: their
  * additions are independent). Exact under `fusedValues`'s bound (each sum below 2^51).
  */
@@ -1111,6 +1208,10 @@ export function fusedSums(
 ): void {
   let j = 0;
   const at = (c: number): Float64Array => columns[c] ?? EMPTY_F64;
+  if (n === 5) {
+    fused5(at(0), at(1), at(2), at(3), at(4), count, out, 0);
+    return;
+  }
   for (; j + 3 < n; j += 4) fused4(at(j), at(j + 1), at(j + 2), at(j + 3), count, out, j);
   if (n - j === 3) fused3(at(j), at(j + 1), at(j + 2), count, out, j);
   else if (n - j === 2) fused2(at(j), at(j + 1), count, out, j);
@@ -1218,6 +1319,17 @@ function countedSumDense(
   count: number,
 ): number {
   let k = 0;
+  if (rows === IDENTITY) {
+    for (; k < count; k++) {
+      const g = gids[k] ?? 0,
+        next = (sums[g] ?? 0) + (values[k] ?? 0);
+      if (next - next !== 0) break;
+      counts[g] = (counts[g] ?? 0) + 1;
+      sums[g] = next;
+      has[g] = 1;
+    }
+    return k;
+  }
   for (; k < count; k++) {
     const i = rows[k] ?? 0,
       g = gids[i] ?? 0,
@@ -1634,6 +1746,49 @@ class FloatSumAccumulator implements Accumulator {
       data: { layout: "f64", values: out },
     };
   }
+  emitAt(ids: Int32Array): FlatVector {
+    const count = ids.length;
+    const present = new Uint8Array(count);
+    const out = new Float64Array(count);
+    const sums = this.#sums;
+    if (this.average) {
+      const counts = this.#counts;
+      for (let k = 0; k < count; k++) {
+        const g = ids[k] ?? 0;
+        const n = counts[g] ?? 0;
+        present[k] = n > 0 ? 1 : 0;
+        out[k] = (sums[g] ?? 0) / (n > 0 ? n : 1);
+      }
+    } else {
+      const has = this.#has;
+      for (let k = 0; k < count; k++) {
+        const g = ids[k] ?? 0;
+        present[k] = has[g] ?? 0;
+        out[k] = sums[g] ?? -0;
+      }
+    }
+    const validity = validityFrom(present, 0, count);
+    if (this.type.kind === "float32") {
+      return {
+        form: "flat",
+        type: this.type,
+        length: count,
+        validity,
+        data: { layout: "f32", values: Float32Array.from(out) },
+      };
+    }
+    return {
+      form: "flat",
+      type: this.type,
+      length: count,
+      validity,
+      data: { layout: "f64", values: out },
+    };
+  }
+  rankColumn(): RankColumn | null {
+    if (this.average || this.type.kind !== "float64") return null;
+    return { kind: "f64", values: this.#sums, has: this.#has };
+  }
   close(): void {
     this.#memory.close();
   }
@@ -1655,6 +1810,113 @@ const FIXED_GROUPS = 1024;
 const FIXED_COEFFICIENT = 1e12;
 
 class DecimalSumAccumulator implements Accumulator {
+  static readonly #checkPage: EncodedPageCheck = (view) =>
+    view.allNull ||
+    (view.tag === ValueTag.dec64 &&
+      view.specials === null &&
+      view.scales === null &&
+      view.safe &&
+      view.boundSafe);
+  readonly pageCheck: EncodedPageCheck = DecimalSumAccumulator.#checkPage;
+  static readonly #page: EncodedPageKernel<Accumulator> = (
+    state,
+    view,
+    entry,
+    _type,
+    _dictionary,
+    rows,
+    from,
+    to,
+  ) => {
+    if (view.allNull || from === to) return undefined;
+    const sum = state as DecimalSumAccumulator;
+    const scale = view.scale;
+    if (view.kind === PageEncoding.constant) {
+      const count = countPageRows(view, entry.firstRow, rows, from, to);
+      if (count > 0) sum.#addPageSpan(scale, count, 0, view.baseNumber);
+      return undefined;
+    }
+    if (view.checkpoints !== null) {
+      const shift = sum.#preparePageScale(scale);
+      if (shift === 0) {
+        const count = sumDeltaDec64Page(view, rows, from, to, entry.firstRow, (part) =>
+          sum.#sums.add(0, part),
+        );
+        if (count > 0) {
+          sum.#flags[0] = (sum.#flags[0] ?? 0) | HAS;
+          sum.#sums.has[0] = 1;
+          sum.#counts[0] = (sum.#counts[0] ?? 0) + count;
+        }
+      } else {
+        let total = 0n;
+        const count = sumDeltaDec64Page(view, rows, from, to, entry.firstRow, (part) => {
+          total += BigInt(part);
+        });
+        if (count > 0) {
+          sum.#flags[0] = (sum.#flags[0] ?? 0) | HAS;
+          sum.#sums.has[0] = 1;
+          sum.#counts[0] = (sum.#counts[0] ?? 0) + count;
+          sum.#sums.addBigInt(0, total * 10n ** BigInt(shift));
+        }
+      }
+      return undefined;
+    }
+    const result =
+      view.width === 1
+        ? sumDec64For8Page(view, rows, from, to, entry.firstRow)
+        : view.width === 2
+          ? sumDec64For16Page(view, rows, from, to, entry.firstRow)
+          : sumDec64For32Page(view, rows, from, to, entry.firstRow);
+    if (result.count > 0) sum.#addPageSpan(scale, result.count, result.deltaSum, view.baseNumber);
+    return undefined;
+  };
+  pageKernel(type: PhysicalType, entry: PageEntry): EncodedPageKernel<Accumulator> | null {
+    const kind = entry.encoding & ~PageEncoding.gzip;
+    return type.kind === "decimal" &&
+      (kind === PageEncoding.constant || kind === PageEncoding.frameOfReference)
+      ? DecimalSumAccumulator.#page
+      : null;
+  }
+  /** Aligns scalar group 0 to at least `scale` and returns the power-of-10 shift for incoming values. */
+  #preparePageScale(scale: number): number {
+    if (this.#scale === SCALE_NONE) {
+      this.#scale = scale;
+      return 0;
+    }
+    if (this.#scale === scale) return 0;
+    if (this.#scale >= 0) {
+      this.#scales[0] = this.#scale;
+      this.#scale = SCALE_MIXED;
+    }
+    if ((this.#sums.has[0] ?? 0) === 0) {
+      this.#scales[0] = scale;
+      return 0;
+    }
+    const current = this.#scales[0] ?? 0;
+    if (scale > current) {
+      this.#rescale(0, scale);
+      return 0;
+    }
+    return current - scale;
+  }
+  /** Folds `count` non-null dec64 values with exact sum `count * base + deltaSum` at `scale`. */
+  #addPageSpan(scale: number, count: number, deltaSum: number, base: number): void {
+    const shift = this.#preparePageScale(scale);
+    this.#flags[0] = (this.#flags[0] ?? 0) | HAS;
+    this.#sums.has[0] = 1;
+    this.#counts[0] = (this.#counts[0] ?? 0) + count;
+    if (shift === 0) {
+      if (deltaSum !== 0) this.#sums.add(0, deltaSum);
+      if (base !== 0) {
+        const absBase = base < 0 ? -base : base;
+        if (absBase * count <= LIMIT) this.#sums.add(0, base * count);
+        else this.#sums.addBigInt(0, BigInt(base) * BigInt(count));
+      }
+      return;
+    }
+    const total = BigInt(base) * BigInt(count) + BigInt(deltaSum);
+    this.#sums.addBigInt(0, total * 10n ** BigInt(shift));
+  }
   save(group: number, row: StateRow): void {
     this.#sums.save(group, row);
     // Uniform batches keep scale in the shared fast-path field; the per-group array
