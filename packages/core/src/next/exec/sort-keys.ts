@@ -330,7 +330,9 @@ function bit(validity: Validity | null, row: number): boolean {
 function resolveRow(vector: Vector, row: number): [FlatVector, number] {
   if (vector.form === "flat") return [vector, bit(vector.validity, row) ? row : -1];
   if (vector.form === "constant") return [vector.value, bit(vector.value.validity, 0) ? 0 : -1];
-  return [vector.dictionary, bit(vector.validity, row) ? (vector.codes[row] ?? 0) : -1];
+  if (!bit(vector.validity, row)) return [vector.dictionary, -1];
+  const code = vector.codes[row] ?? 0;
+  return [vector.dictionary, bit(vector.dictionary.validity, code) ? code : -1];
 }
 
 // A cache, not scratch (R23.1): collators hold no per-call state.
@@ -546,6 +548,18 @@ function compareValues(
     case "decimal": {
       const key = (d: typeof x, s: number) => {
         const special = d.specials?.[s] ?? 0;
+        if (special !== 0) {
+          return {
+            coefficient: 0n,
+            scale: 0,
+            special:
+              special === 1
+                ? ("NaN" as const)
+                : special === 2
+                  ? ("Infinity" as const)
+                  : ("-Infinity" as const),
+          };
+        }
         const c = d.coefficients;
         const coefficient =
           c.repr === "safe"
@@ -555,20 +569,7 @@ function compareValues(
               : c.repr === "int128"
                 ? int128At(c.limbs, s)
                 : (c.values[s] ?? 0n);
-        return {
-          coefficient,
-          scale: d.scale ?? d.scales?.[s] ?? 0,
-          ...(special === 0
-            ? {}
-            : {
-                special:
-                  special === 1
-                    ? ("NaN" as const)
-                    : special === 2
-                      ? ("Infinity" as const)
-                      : ("-Infinity" as const),
-              }),
-        };
+        return { coefficient, scale: d.scale ?? d.scales?.[s] ?? 0 };
       };
       return compareDecimals(key(x, i), key(y as typeof x, j));
     }
