@@ -37,8 +37,11 @@ export class StarLookups {
   #values: Float64Array;
   #validity: readonly [Uint32Array, Uint32Array, Uint32Array, Uint32Array];
   readonly #columns: Vector[];
+  readonly #outVectors: readonly [FlatVector, FlatVector, FlatVector, FlatVector];
   readonly #clock: TaskClock;
   #a = 0;
+  #hasNullA = false;
+  #hasNullC = false;
   #emitted = 0;
   #cDone = false;
   #factsDone = false;
@@ -87,6 +90,36 @@ export class StarLookups {
         this.#memory.make(Uint32Array, BATCH_ROWS / 32),
       ];
       this.#columns = shape.input.output.map((c) => nullConstant(c.type, BATCH_ROWS));
+      this.#outVectors = [
+        {
+          form: "flat",
+          type: I32,
+          length: 0,
+          validity: null,
+          data: { layout: "i32", values: this.#keys[0] },
+        },
+        {
+          form: "flat",
+          type: I32,
+          length: 0,
+          validity: null,
+          data: { layout: "i32", values: this.#keys[1] },
+        },
+        {
+          form: "flat",
+          type: I32,
+          length: 0,
+          validity: null,
+          data: { layout: "i32", values: this.#keys[2] },
+        },
+        {
+          form: "flat",
+          type: F64,
+          length: 0,
+          validity: null,
+          data: { layout: "f64", values: this.#values },
+        },
+      ];
       buckets = new StarBuckets(bound.facts, bound.a, bound.b, charge);
       this.#buckets = buckets;
     } catch (error) {
@@ -158,8 +191,12 @@ export class StarLookups {
           if (axis === 0) {
             if (this.#a >= this.bound.a) throw new RangeError("Star A rows exceed certificate");
             map[key] = this.#a + 1;
+            if (group === null) this.#hasNullA = true;
             this.#aGroups[this.#a++] = group ?? -1;
-          } else map[key] = group === null ? 1 : group + 2;
+          } else {
+            if (group === null) this.#hasNullC = true;
+            map[key] = group === null ? 1 : group + 2;
+          }
         }
       },
       () => {
@@ -208,6 +245,36 @@ export class StarLookups {
         if (vector.form === "flat" && vector.data.layout === "f64") {
           payload = vector.data.values;
           payloadMask = vector.validity;
+        }
+        if (
+          batch.selection === null &&
+          amask === null &&
+          bmask === null &&
+          cmask === null &&
+          payload !== null &&
+          payloadMask === null
+        ) {
+          const aLen = amap.length;
+          const bLen = bmap.length;
+          const cLen = cmap.length;
+          const factA = this.#factA;
+          const factB = this.#factB;
+          const buckets = this.#buckets;
+          for (let row = 0; row < n; row++) {
+            const cc = cv[row] ?? 0;
+            if (cc < 0 || cc >= cLen)
+              throw new RangeError("Star query ID exceeds its exact domain");
+            const c = cmap[cc] ?? 0;
+            if (c === 0) continue;
+            const a = av[row] ?? 0;
+            const b = bv[row] ?? 0;
+            if (a < 0 || a >= aLen || b < 0 || b >= bLen)
+              throw new RangeError("Star query ID exceeds its exact domain");
+            const record = buckets.stageValid(c - 2, payload[row] ?? 0);
+            factA[record] = a;
+            factB[record] = b;
+          }
+          return;
         }
         for (let i = 0; i < n; i++) {
           const row = active[i] ?? 0;
@@ -318,8 +385,35 @@ export class StarLookups {
     }
   }
   #output(n: number, bGroup: number): void {
-    const [ao, bo, co] = this.#keys,
-      [am, bm, cm, vm] = this.#validity;
+    const [ao, bo, co] = this.#keys;
+    const aGroups = this.#aGroups;
+    const groupCodes = this.#buckets.groupCodes;
+    const bucketValues = this.#buckets.values;
+    const values = this.#values;
+    const outVecs = this.#outVectors;
+    if (!this.#hasNullA && !this.#hasNullC && bGroup >= 0 && !this.#buckets.hasNullValues) {
+      bo.fill(bGroup, 0, n);
+      for (let i = 0; i < n; i++) {
+        const record = co[i] ?? 0;
+        ao[i] = aGroups[ao[i] ?? 0] ?? 0;
+        co[i] = groupCodes[record] ?? 0;
+        values[i] = bucketValues[record] ?? 0;
+      }
+      for (let axis = 0; axis < 3; axis++) {
+        const index = this.shape.groups[axis];
+        const vec = outVecs[axis];
+        if (index === undefined || !vec) throw new Error("Missing star group output");
+        vec.length = n;
+        vec.validity = null;
+        this.#columns[index] = vec;
+      }
+      const valVec = outVecs[3];
+      valVec.length = n;
+      valVec.validity = null;
+      this.#columns[this.shape.value] = valVec;
+      return;
+    }
+    const [am, bm, cm, vm] = this.#validity;
     let anull = false,
       bnull = false,
       cnull = false,
@@ -327,8 +421,8 @@ export class StarLookups {
     for (const validity of this.#validity) validity.fill(0);
     for (let i = 0; i < n; i++) {
       const record = co[i] ?? 0,
-        a = this.#aGroups[ao[i] ?? 0] ?? -1,
-        c = this.#buckets.groupCodes[record] ?? -1,
+        a = aGroups[ao[i] ?? 0] ?? -1,
+        c = groupCodes[record] ?? -1,
         bit = 1 << (i & 31),
         word = i >>> 5;
       ao[i] = Math.max(0, a);
@@ -340,32 +434,24 @@ export class StarLookups {
       else bm[word] = (bm[word] ?? 0) | bit;
       if (c < 0) cnull = true;
       else cm[word] = (cm[word] ?? 0) | bit;
-      this.#values[i] = this.#buckets.values[record] ?? 0;
+      values[i] = bucketValues[record] ?? 0;
       if (this.#buckets.isNull(record)) vnull = true;
       else vm[word] = (vm[word] ?? 0) | bit;
     }
     for (let axis = 0; axis < 3; axis++) {
       const index = this.shape.groups[axis],
-        values = this.#keys[axis],
+        vec = outVecs[axis],
         validity = this.#validity[axis];
-      if (index === undefined || !values || !validity) throw new Error("Missing star group output");
+      if (index === undefined || !vec || !validity) throw new Error("Missing star group output");
       const nullable = axis === 0 ? anull : axis === 1 ? bnull : cnull;
-      this.#columns[index] = {
-        form: "flat",
-        type: I32,
-        length: n,
-        validity: nullable ? validity : null,
-        data: { layout: "i32", values },
-      };
+      vec.length = n;
+      vec.validity = nullable ? validity : null;
+      this.#columns[index] = vec;
     }
-    const value: FlatVector = {
-      form: "flat",
-      type: F64,
-      length: n,
-      validity: vnull ? vm : null,
-      data: { layout: "f64", values: this.#values },
-    };
-    this.#columns[this.shape.value] = value;
+    const valVec = outVecs[3];
+    valVec.length = n;
+    valVec.validity = vnull ? vm : null;
+    this.#columns[this.shape.value] = valVec;
   }
   /** B EOF precedes aggregate finalization, including an empty result. */
   async replay(downstream: Operator): Promise<void> {
