@@ -11,9 +11,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { EngineSession } from "../owner/engine.js";
+import { Governor } from "../memory/governor.js";
 import type { PreparedPlan } from "../exec/executor.js";
 import type { PhysicalPlan } from "../ir/ir.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+import { harness } from "./owner-harness.js";
 
 type Owner = Awaited<ReturnType<typeof publicOwner>>;
 const owners: Owner[] = [];
@@ -299,4 +301,354 @@ it("a statement that started outside a transaction never fails one opened while 
   expect(session.transaction).toBe("open");
   session.rollback();
   session.close();
+});
+
+it("concurrent Promise.all db.query() calls on an idle client overlap instead of serializing FIFO", async () => {
+  const { owner, b } = await setup();
+  await b.execute("INSERT INTO t VALUES (1, 'one'), (2, 'two')");
+  const hold = holdFirstRead(owner, "succeed");
+  try {
+    const read1 = b.query("SELECT id FROM t ORDER BY id");
+    await hold.running;
+    // Read 1 is still running on an otherwise idle Session 0: Read 2 and Read 3 must run
+    // concurrently beside it without waiting for Read 1 to settle.
+    const read2 = b.query("SELECT id FROM t WHERE id = 1");
+    const read3 = b.query("SELECT count(*) AS n FROM t");
+    expect(await settlesWithin(Promise.all([read2, read3]), 1000)).toBe(true);
+    expect((await read2).rows()).toEqual([{ id: 1 }]);
+    expect(Number(((await read3).rows()[0] as { n: unknown }).n)).toBe(2);
+    // A write, DDL, or BEGIN issued after Read 1 must still wait for Read 1 to settle.
+    const writeAfter = b.execute("INSERT INTO t VALUES (3, 'three')");
+    const ddlAfter = b.execute("CREATE TABLE u(id INTEGER PRIMARY KEY)");
+    expect(await settlesWithin(writeAfter, 150)).toBe(false);
+    expect(await settlesWithin(ddlAfter, 50)).toBe(false);
+    hold.release();
+    expect((await read1).rows()).toEqual([{ id: 1 }, { id: 2 }]);
+    await writeAfter;
+    await ddlAfter;
+    // Strict read-your-own-writes after the write is acknowledged.
+    expect(await ids(b)).toEqual([1, 2, 3]);
+  } finally {
+    hold.release();
+  }
+});
+
+it("preserves the synchronous point-read fast path on an idle session and beside a queued write", async () => {
+  const h = harness();
+  const a = new MinnowDatabaseClient(await h.connect(), { ready: Promise.resolve() });
+  const b = new MinnowDatabaseClient(await h.connect(), { ready: Promise.resolve() });
+  await a.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
+  await b.execute("INSERT INTO t VALUES (10, 'fast')");
+  const before = h.server.stats.synchronous;
+  const res = await b.query("SELECT id, v FROM t WHERE id = $1", [10]);
+  expect(res.rows()).toEqual([{ id: 10, v: "fast" }]);
+  expect(h.server.stats.synchronous).toBe(before + 1);
+  // Also stays synchronous when bypassing a write waiting for the writer turn.
+  await a.execute("BEGIN");
+  const queued = b.execute("INSERT INTO t VALUES (11, 'queued')");
+  expect(await settlesWithin(queued, 100)).toBe(false);
+  const beforeBypass = h.server.stats.synchronous;
+  const bypassed = await b.query("SELECT id, v FROM t WHERE id = $1", [10]);
+  expect(bypassed.rows()).toEqual([{ id: 10, v: "fast" }]);
+  expect(h.server.stats.synchronous).toBe(beforeBypass + 1);
+  await a.execute("COMMIT");
+  await queued;
+});
+
+it.each(["insert", "upsert", "update", "delete"] as const)(
+  "same-client db.query() bypasses an in-flight bulk db.%s() outside a transaction",
+  async (op) => {
+    const owner = await publicOwner({ transactionIdleTimeoutMs: 20_000 });
+    owners.push(owner);
+    let started!: () => void;
+    const writeRunning = new Promise<void>((resolve) => (started = resolve));
+    let finishWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => (finishWrite = resolve));
+    const open = owner.engine.openSession.bind(owner.engine);
+    vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+      const session = open(...args);
+      session.write = (input) => {
+        started();
+        return {
+          results: {
+            columns: [],
+            poll: () => null,
+            next: () => Promise.resolve(null),
+            cancel: () => undefined,
+          },
+          done: writeGate.then(() => ({
+            command: input.op.toUpperCase(),
+            rowCount: input.rowCount,
+            counts: { [input.table]: input.rowCount },
+            lsn: null,
+          })),
+          reachedCommit: false,
+          commits: false,
+        };
+      };
+      return session;
+    });
+    const channel = new MessageChannel();
+    const protocol = new ProtocolClient();
+    owner.server.accept(channel.port2);
+    await protocol.connect(channel.port1);
+    const db = new MinnowDatabaseClient(protocol, { ready: Promise.resolve() });
+    await db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    await db.execute("INSERT INTO t VALUES (1, 'committed')");
+    const bulk = db[op]("t", [{ id: 2, v: "bulk" }]);
+    try {
+      await writeRunning;
+      // The bulk write is in flight on Session 0: a same-client read must bypass it cleanly.
+      const read = db.query("SELECT id FROM t ORDER BY id");
+      expect(await settlesWithin(read, 1000)).toBe(true);
+      expect((await read).rows()).toEqual([{ id: 1 }]);
+      expect(await settlesWithin(bulk, 50)).toBe(false);
+    } finally {
+      finishWrite();
+    }
+    await bulk;
+    // Inside an explicit transaction, a bulk write must NOT be bypassed by a later read.
+    await db.execute("BEGIN");
+    let txStarted!: () => void;
+    const txWriteRunning = new Promise<void>((resolve) => (txStarted = resolve));
+    let txFinish!: () => void;
+    const txGate = new Promise<void>((resolve) => (txFinish = resolve));
+    // Rewire writeGate for the in-transaction call.
+    const sessions = (
+      owner.engine.openSession as unknown as { mock: { results: Array<{ value: EngineSession }> } }
+    ).mock.results;
+    const activeSession = sessions[0]?.value;
+    if (activeSession === undefined) throw new Error("Missing session");
+    activeSession.write = (input) => {
+      txStarted();
+      return {
+        results: {
+          columns: [],
+          poll: () => null,
+          next: () => Promise.resolve(null),
+          cancel: () => undefined,
+        },
+        done: txGate.then(() => ({
+          command: input.op.toUpperCase(),
+          rowCount: input.rowCount,
+          counts: { [input.table]: input.rowCount },
+          lsn: null,
+        })),
+        reachedCommit: false,
+        commits: false,
+      };
+    };
+    const txBulk = db[op]("t", [{ id: 3, v: "in-tx" }]);
+    await txWriteRunning;
+    const txRead = db.query("SELECT id FROM t ORDER BY id");
+    expect(await settlesWithin(txRead, 200)).toBe(false);
+    txFinish();
+    await txBulk;
+    await txRead;
+    await db.execute("ROLLBACK");
+  },
+);
+
+it("drains multiple concurrent bypassing reads cleanly when the connection closes", async () => {
+  const { owner, b } = await setup();
+  await b.execute("INSERT INTO t VALUES (1, 'x')");
+  let bSessionClosed = false;
+  let readsSettled = 0;
+  let closedBeforeBothSettled = false;
+  const open = owner.engine.openSession.bind(owner.engine);
+  const existingCloseSpies: EngineSession[] = [];
+  // Track session.close() on any newly opened session; also check owner.server.sessionCount
+  // directly right after quiesce() so dropping the end() bypassing guard fails immediately.
+  vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+    const session = open(...args);
+    const close = session.close.bind(session);
+    session.close = () => {
+      bSessionClosed = true;
+      if (readsSettled < 2) closedBeforeBothSettled = true;
+      close();
+    };
+    existingCloseSpies.push(session);
+    return session;
+  });
+  // Open a fresh client `c` so our session.close() spy wraps its Session 0 directly.
+  const cChannel = new MessageChannel();
+  const cProtocol = new ProtocolClient();
+  owner.server.accept(cChannel.port2);
+  await cProtocol.connect(cChannel.port1);
+  const c = new MinnowDatabaseClient(cProtocol, { ready: Promise.resolve() });
+
+  const started: Array<() => void> = [];
+  const gates: Array<() => void> = [];
+  const engine = owner.engine as unknown as { prepare(plan: PhysicalPlan): PreparedPlan };
+  const prepare = engine.prepare.bind(engine);
+  let count = 0;
+  vi.spyOn(engine, "prepare").mockImplementation((plan) => {
+    const prepared = prepare(plan);
+    if (plan.root.op === "modify") return prepared;
+    return {
+      ...prepared,
+      execute(options) {
+        const index = count++;
+        const execution = prepared.execute(options);
+        if (index >= 2) return execution;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        gates.push(release);
+        return {
+          ...execution,
+          executed: execution.executed.then(async (summary) => {
+            started[index]?.();
+            await gate;
+            readsSettled++;
+            return summary;
+          }),
+        };
+      },
+    };
+  });
+  const reached = [
+    new Promise<void>((resolve) => (started[0] = resolve)),
+    new Promise<void>((resolve) => (started[1] = resolve)),
+  ];
+  const r1 = c.query("SELECT id FROM t ORDER BY id");
+  const r2 = c.query("SELECT v FROM t ORDER BY id");
+  r1.catch(() => undefined);
+  r2.catch(() => undefined);
+  await Promise.all(reached);
+  const stop = owner.server.quiesce("closing");
+  try {
+    // Neither read has settled yet: Session 0 must stay open immediately after quiesce().
+    expect(bSessionClosed).toBe(false);
+    expect(closedBeforeBothSettled).toBe(false);
+    expect(owner.server.sessionCount).toBeGreaterThan(0);
+    // Release only the first bypassing read: the session must stay alive until the second finishes.
+    gates[0]?.();
+    expect(await settlesWithin(stop.drained, 150)).toBe(false);
+    expect(bSessionClosed).toBe(false);
+    expect(owner.server.sessionCount).toBeGreaterThan(0);
+    gates[1]?.();
+    expect(await settlesWithin(stop.drained, 2000)).toBe(true);
+    stop.finish();
+    expect(closedBeforeBothSettled).toBe(false);
+    expect(bSessionClosed).toBe(true);
+    expect(owner.server.sessionCount).toBe(0);
+  } finally {
+    gates[0]?.();
+    gates[1]?.();
+  }
+});
+
+it("drainForReplacement keeps Session 0 open until an idle-slot bypassing read settles", async () => {
+  const owner = await publicOwner({ transactionIdleTimeoutMs: 20_000 });
+  owners.push(owner);
+  const snapshotGovernor = new Governor(64 << 20);
+  Object.defineProperty(owner.engine, "snapshots", {
+    configurable: true,
+    value: {
+      governor: snapshotGovernor,
+      exportMinimumBytes: 0,
+      importGrants: [],
+      export: () => Promise.resolve(),
+      import: () => Promise.resolve(),
+    },
+  });
+  const connect = async () => {
+    const channel = new MessageChannel();
+    const protocol = new ProtocolClient();
+    owner.server.accept(channel.port2);
+    await protocol.connect(channel.port1);
+    return { protocol, db: new MinnowDatabaseClient(protocol, { ready: Promise.resolve() }) };
+  };
+  const restorer = await connect();
+  await restorer.db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+  await restorer.db.execute("INSERT INTO t VALUES (1, 'ok')");
+
+  let readerSessionClosed = false;
+  let readGateReleased = false;
+  let closedWhileReadRunning = false;
+  const open = owner.engine.openSession.bind(owner.engine);
+  vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+    const session = open(...args);
+    const close = session.close.bind(session);
+    session.close = () => {
+      readerSessionClosed = true;
+      if (!readGateReleased) closedWhileReadRunning = true;
+      close();
+    };
+    return session;
+  });
+  const reader = await connect();
+
+  let started!: () => void;
+  const readRunning = new Promise<void>((resolve) => (started = resolve));
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => (releaseRead = resolve));
+  const engine = owner.engine as unknown as { prepare(plan: PhysicalPlan): PreparedPlan };
+  const prepare = engine.prepare.bind(engine);
+  vi.spyOn(engine, "prepare").mockImplementation((plan) => {
+    const prepared = prepare(plan);
+    if (plan.root.op === "modify") return prepared;
+    return {
+      ...prepared,
+      execute(options) {
+        const execution = prepared.execute(options);
+        return {
+          ...execution,
+          executed: execution.executed.then(async (summary) => {
+            started();
+            await readGate;
+            return summary;
+          }),
+        };
+      },
+    };
+  });
+
+  // Start a bypassing read on reader's idle Session 0 (slot.busy === false, slot.bypassing.size === 1).
+  const read = reader.db.query("SELECT id FROM t ORDER BY id");
+  let readError: unknown = null;
+  let readRows: unknown[] | null = null;
+  const readSettled = read.then(
+    (res) => {
+      readRows = res.rows();
+    },
+    (err: unknown) => {
+      readError = err;
+    },
+  );
+  await readRunning;
+
+  // Trigger drainForReplacement via snapshotImportOpen from the other client while the read is held.
+  try {
+    const importOpen = restorer.protocol.send({
+      t: "admin",
+      op: "snapshotImportOpen",
+      args: [],
+    }).promise;
+    // Wait long enough for drainForReplacement to reach the session-close loop.
+    expect(await settlesWithin(importOpen, 150)).toBe(false);
+    expect(readerSessionClosed).toBe(false);
+    expect(closedWhileReadRunning).toBe(false);
+
+    // Release the bypassing read: it settles cleanly, then the session closes and the drain finishes.
+    readGateReleased = true;
+    releaseRead();
+    await readSettled;
+    const importResult = await importOpen;
+    expect(closedWhileReadRunning).toBe(false);
+    expect(readerSessionClosed).toBe(true);
+    if (readError !== null) {
+      expect((readError as { name?: string }).name).toBe("SessionLostError");
+    } else {
+      expect(readRows).toEqual([{ id: 1 }]);
+    }
+    const handleId = importResult.value;
+    if (typeof handleId === "string") {
+      await restorer.protocol.send({ t: "admin", op: "snapshotImportAbort", args: [handleId] })
+        .promise;
+    }
+  } finally {
+    readGateReleased = true;
+    releaseRead();
+  }
 });

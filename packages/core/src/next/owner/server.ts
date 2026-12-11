@@ -66,6 +66,7 @@ import {
   CommittedWithoutResultError,
   RecordedFailureError,
   StatementWithoutResultError,
+  isFatalWriteFailure,
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
@@ -103,8 +104,14 @@ export interface ServerPort {
 }
 
 export interface OwnerServerOptions {
-  /** Unrecoverable native replacement: the host releases this owner and its lease. */
+  /** Unrecoverable native replacement or fatal write-path/space failure: the host releases this owner and its lease. */
   readonly onFatal?: (error: unknown) => void;
+  /**
+   * Optional check for a sticky storage/write-path failure (e.g. background flush, merge,
+   * recycle, or extent-space failure). Checked on incoming traffic so a wedged owner never
+   * answers `ping` with `alive` and steps down cleanly when `onFatal` is wired.
+   */
+  readonly healthError?: () => Error | null;
   /** Native portable archive operations, owned by this worker composition. */
   readonly snapshots?: OwnerSnapshotOperations;
   /** Random per owner worker. */
@@ -202,6 +209,12 @@ const isPromise = (value: unknown): value is Promise<unknown> =>
   value !== null &&
   typeof (value as { then?: unknown }).then === "function";
 
+const engineHealthError = (engine: OwnerEngine): Error | null => {
+  const writePath = (engine as { readonly writePath?: { readonly failure?: Error | null } })
+    .writePath;
+  return writePath?.failure ?? null;
+};
+
 export class OwnerServer {
   readonly #engine: OwnerEngine;
   readonly #options: OwnerServerOptions;
@@ -212,6 +225,7 @@ export class OwnerServer {
   /** Completion of each executing request, by `clientId:seq`, for `inFlight` admissions. */
   readonly #inFlight = new Map<string, Promise<void>>();
   #steppingDown: StepDown["reason"] | null = null;
+  #fatalReported = false;
   #restorer: Connection | null = null;
   synchronous = 0;
   asynchronous = 0;
@@ -419,6 +433,41 @@ export class OwnerServer {
       connection.end("stepDown");
     }
   }
+
+  /** Broadcasts an owner diagnostic to every open client connection. */
+  broadcastDiagnostic(
+    kind: "uncaught" | "unhandledRejection" | "maintenance" | "coordination",
+    context: string,
+    error: unknown,
+  ): void {
+    const wire = toWireError(error);
+    for (const connection of [...this.#connections])
+      connection.post({ t: "diagnostic", kind, context, error: wire });
+  }
+
+  /**
+   * Reports a sticky write-path or extent-space failure once: broadcasts a `maintenance`
+   * diagnostic when `context` is provided and invokes `onFatal` so the host steps down cleanly
+   * instead of wedging while holding its locks.
+   */
+  reportFatal(error: unknown, context?: string): void {
+    if (this.#fatalReported || this.#steppingDown !== null) return;
+    this.#fatalReported = true;
+    if (context !== undefined) this.broadcastDiagnostic("maintenance", context, error);
+    this.#options.onFatal?.(error);
+  }
+
+  /** Checks for a sticky background write-path or extent-space failure and triggers recovery. */
+  checkHealth(): Error | null {
+    if (this.#fatalReported || this.#steppingDown !== null) return null;
+    const failure =
+      this.#options.healthError !== undefined
+        ? this.#options.healthError()
+        : engineHealthError(this.#engine);
+    if (failure !== null)
+      this.reportFatal(failure, "write-path: background storage failure; stepping down");
+    return failure;
+  }
 }
 
 class Connection {
@@ -500,7 +549,7 @@ class Connection {
     this.#prepared.close();
     for (const slot of this.#sessions.values()) {
       this.#endGeneration(slot);
-      if (!slot.busy) this.#closeSession(slot);
+      if (!slot.busy && slot.bypassing.size === 0 && slot.pending === 0) this.#closeSession(slot);
     }
     this.#returns?.close();
     this.#returns = null;
@@ -568,6 +617,7 @@ class Connection {
       this.post({ t: "value", seq: request.seq, value }, transfer, true);
     } catch (error) {
       this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+      if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
     } finally {
       this.#running.delete(request.seq);
       this.#server.inFlight.delete(key);
@@ -616,8 +666,14 @@ class Connection {
 
   // ---- incoming ----
 
+  #isClosed(): boolean {
+    return this.#state === "closed";
+  }
+
   receive(data: unknown): void {
-    if (this.#state === "closed") return;
+    if (this.#isClosed()) return;
+    this.#server.checkHealth();
+    if (this.#isClosed()) return;
     this.#server.aliveIfOverdue();
     let message: ClientMessage;
     try {
@@ -864,7 +920,7 @@ class Connection {
     this.#afterTask(slot);
     const next = slot.queue.shift();
     if (next !== undefined && this.#state !== "closed") this.#runTask(slot, next);
-    else if (this.#state === "closed") this.#closeSession(slot);
+    else if (this.#state === "closed" && slot.bypassing.size === 0) this.#closeSession(slot);
     this.#checkDrained();
   }
 
@@ -1056,14 +1112,17 @@ class Connection {
   }
 
   /**
-   * What a statement request is for the read bypass, decided from its plan (never its text):
-   * "dml" for an autocommit modification, "read" for a read-only query (`query()`, no row locks,
-   * no volatile function: no sequence, lock or session effect), "other" for everything else,
-   * including a statement that does not plan yet (it may depend on DDL queued ahead of it).
+   * What a request is for the read bypass, decided from its type/plan (never its text):
+   * "dml" for an autocommit modification (including non-retry batch `write` requests outside an
+   * active transaction), "read" for a read-only query (`query()`, no row locks, no volatile
+   * function: no sequence, lock or session effect), "other" for everything else, including a
+   * statement that does not plan yet (it may depend on DDL queued ahead of it).
    */
   #classify(slot: SessionSlot, request: Request): "dml" | "read" | "other" {
-    if (request.t !== "statement" || request.scopedTransaction === true || request.retry)
-      return "other";
+    if (request.retry) return "other";
+    if (request.t === "write")
+      return (slot.engine?.transaction ?? "idle") === "idle" ? "dml" : "other";
+    if (request.t !== "statement" || request.scopedTransaction === true) return "other";
     let planned: PlannedStatement;
     try {
       planned = this.#planStatement(this.#engineSession(slot), request.text, request.prepared);
@@ -1084,16 +1143,15 @@ class Connection {
 
   /**
    * engine/transactions.mdx: reads through query() do not take turns and never wait behind a
-   * callback. A session's read therefore need not queue behind that session's own autocommit
-   * writes while they wait for the writer turn, provided the session holds no transaction (whose
-   * staged rows the read must see in order) and nothing else is ahead of it (DDL, transaction
-   * control, session state, an unplannable statement). It runs on the same session, so it keeps
-   * that session's state, and reads the latest committed snapshot: every write the session has
-   * had acknowledged, none it is still waiting on.
+   * callback. A session's read-only queries therefore never serialize behind each other or behind
+   * that session's own autocommit writes (SQL DML or batch writes), provided the session holds no
+   * transaction (whose staged rows the read must see in order) and nothing else is ahead of it
+   * (DDL, transaction control, session state, an unplannable statement). Each read runs on the
+   * same session, keeps that session's state, and reads the latest committed snapshot: every write
+   * the session has had acknowledged, none it is still waiting on.
    */
   #bypasses(slot: SessionSlot): boolean {
     return (
-      slot.busy &&
       slot.blocking === 0 &&
       slot.retireSequence === null &&
       (slot.engine?.transaction ?? "idle") === "idle" &&
@@ -1106,9 +1164,12 @@ class Connection {
   #serveBeside(slot: SessionSlot, request: Request): void {
     slot.pending++;
     slot.timer.start();
+    const entry: { promise?: Promise<void> } = {};
     const done = (): void => {
+      if (entry.promise !== undefined) slot.bypassing.delete(entry.promise);
       this.#afterTask(slot);
-      if (this.#state === "closed" && !slot.busy) this.#closeSession(slot);
+      if (this.#state === "closed" && !slot.busy && slot.bypassing.size === 0)
+        this.#closeSession(slot);
       this.#checkDrained();
     };
     let result: void | Promise<void>;
@@ -1122,8 +1183,8 @@ class Connection {
       return;
     }
     const settled = result.then(done, done);
+    entry.promise = settled;
     slot.bypassing.add(settled);
-    void settled.then(() => slot.bypassing.delete(settled));
   }
 
   #answerCancelledBeforeStart(request: Request, slot: SessionSlot, close: boolean): void {
@@ -1566,6 +1627,7 @@ class Connection {
               (error: unknown) => {
                 engine.ledger.settle(this.clientId, request.seq);
                 this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+                if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
               },
             )
             .finally(finish);
@@ -1584,6 +1646,7 @@ class Connection {
         error: toWireError(this.#mapError(error, running)),
       });
       finish();
+      if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
       return;
     }
     goAsync();
@@ -1997,6 +2060,7 @@ class Connection {
         error: toWireError(this.#mapError(failure, running)),
       });
       if (stream.posted.length === 0) this.#streams.delete(request.seq);
+      if (isFatalWriteFailure(failure)) this.#server.reportFatal(failure);
     }
   }
 
@@ -2371,7 +2435,7 @@ class Connection {
     // completion is ignored). Only the engine session waits for its task.
     for (const slot of this.#sessions.values()) {
       this.#endGeneration(slot);
-      if (!slot.busy) this.#closeSession(slot);
+      if (!slot.busy && slot.bypassing.size === 0) this.#closeSession(slot);
     }
     if (this.#aliveTimer !== null) clearInterval(this.#aliveTimer);
     if (this.#sweepTimer !== null) clearInterval(this.#sweepTimer);

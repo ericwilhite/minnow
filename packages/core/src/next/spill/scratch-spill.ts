@@ -37,6 +37,10 @@ function spillError(error: unknown): Error {
       : new Error(String(error));
 }
 
+function isQuotaError(error: unknown): boolean {
+  return error instanceof StoreQuotaError || error instanceof SpillQuotaError;
+}
+
 export class ScratchSpillService implements SpillService {
   readonly #scratch: ScratchSpace;
   readonly #ranges: ScratchRanges;
@@ -48,6 +52,7 @@ export class ScratchSpillService implements SpillService {
   #end = 0;
   #queue: Promise<unknown> = Promise.resolve();
   #failure: Error | null = null;
+  #leakedOnQuota = false;
   #closing: Promise<void> | null = null;
   #sweeping = false;
 
@@ -105,7 +110,12 @@ export class ScratchSpillService implements SpillService {
       try {
         return await work();
       } catch (error) {
-        this.#failure = spillError(error);
+        const mapped = spillError(error);
+        // A quota refusal fails only the current query's spill; keep the shared spill service
+        // healthy so the query's close() can reclaim its extents and subsequent spilling queries
+        // continue to work.
+        if (mapped instanceof SpillQuotaError) throw mapped;
+        this.#failure = mapped;
         throw this.#failure;
       }
     });
@@ -131,6 +141,7 @@ export class ScratchSpillService implements SpillService {
       await this.#scratch.dispose?.();
       this.#end = 0;
       this.#failure = null;
+      this.#leakedOnQuota = false;
     } finally {
       this.#sweeping = false;
     }
@@ -156,17 +167,66 @@ export class ScratchSpillService implements SpillService {
   }
 
   allocate(bytes: number, chain: RangeChain): Promise<DataRange> {
+    const size = Math.ceil(bytes / DATA_ALIGN) * DATA_ALIGN;
+    if (!Number.isSafeInteger(size) || size <= 0)
+      return Promise.reject(new RangeError("Invalid spill allocation"));
     return this.#serial(async () => {
-      const size = Math.ceil(bytes / DATA_ALIGN) * DATA_ALIGN;
-      if (!Number.isSafeInteger(size) || size <= 0)
-        throw new RangeError("Invalid spill allocation");
+      // Persist any dirty metadata page before mutating free/file chains so a quota error leaves
+      // all existing chains intact.
+      await this.#ranges.flush();
       const after = chain.lastOffset + chain.lastLength;
-      let offset = chain.tail === 0 ? null : await this.#ranges.take(size, after);
-      if (offset === null && chain.tail !== 0 && after === this.#end) offset = this.#end;
-      offset ??= await this.#ranges.take(size, null);
-      offset ??= this.#end;
-      this.#end = Math.max(this.#end, offset + size);
-      await this.#ranges.append(chain, offset, size);
+      let offset: number | null = null;
+      let fromFree = false;
+      const prevEnd = this.#end;
+      const prevTail = chain.tail;
+      const prevCount = chain.count;
+      const prevLastOffset = chain.lastOffset;
+      const prevLastLength = chain.lastLength;
+      try {
+        offset = chain.tail === 0 ? null : await this.#ranges.take(size, after);
+        fromFree = offset !== null;
+        if (offset === null && chain.tail !== 0 && after === this.#end) offset = this.#end;
+        if (offset === null) {
+          offset = await this.#ranges.take(size, null);
+          fromFree = offset !== null;
+        }
+        offset ??= this.#end;
+        // Persist any free-list mutation before modifying the file's ownership chain.
+        await this.#ranges.flush();
+        await this.#ranges.append(chain, offset, size);
+      } catch (error) {
+        if (isQuotaError(error)) {
+          // Repair any partial link written to the cached tail page before #initialize failed.
+          if (prevTail === 0) {
+            chain.head = 0;
+            chain.tail = 0;
+            chain.count = 0;
+            chain.lastOffset = 0;
+            chain.lastLength = 0;
+          } else if (chain.tail === prevTail && this.#ranges.next !== 0) {
+            this.#ranges.next = 0;
+            chain.count = prevCount;
+            chain.lastOffset = prevLastOffset;
+            chain.lastLength = prevLastLength;
+          }
+          if (fromFree && offset !== null) {
+            try {
+              await this.#ranges.add(offset, size);
+            } catch (rollbackError) {
+              if (!isQuotaError(rollbackError)) throw rollbackError;
+              this.#leakedOnQuota = true;
+            }
+          } else if (offset === null) {
+            // Quota hit inside take() (e.g. #remove -> recycle or dirty-page flush): mark leaked
+            // so closing the last spill file resets the free space cleanly.
+            this.#leakedOnQuota = true;
+          }
+          this.#end = prevEnd;
+          throw spillError(error);
+        }
+        throw error;
+      }
+      this.#end = Math.max(prevEnd, offset + size);
       return { offset, length: size };
     });
   }
@@ -186,11 +246,26 @@ export class ScratchSpillService implements SpillService {
     return this.#serial(async () => {
       const freed = extent.length - Math.ceil(used / DATA_ALIGN) * DATA_ALIGN;
       if (freed > 0) {
+        await this.#ranges.flush();
         await this.#ranges.trim(chain, freed);
-        await this.#ranges.add(extent.offset + extent.length - freed, freed);
+        try {
+          await this.#ranges.add(extent.offset + extent.length - freed, freed);
+        } catch (error) {
+          if (isQuotaError(error)) {
+            this.#leakedOnQuota = true;
+            throw spillError(error);
+          }
+          throw error;
+        }
       }
       return freed;
     });
+  }
+
+  #hasOtherAllocatedFiles(target: ScratchSpillFile): boolean {
+    for (let cursor = this.#first; cursor !== null; cursor = cursor.next)
+      if (cursor !== target && cursor.chain.head !== 0) return true;
+    return false;
   }
 
   async release(file: ScratchSpillFile): Promise<void> {
@@ -199,29 +274,63 @@ export class ScratchSpillService implements SpillService {
         const ranges = this.#ranges,
           frame = ranges.releaseFrame,
           view = new DataView(frame.buffer);
+        const resetWholeSpace = async (): Promise<void> => {
+          await this.#scratch.truncate(0);
+          await ranges.reset();
+          this.#end = 0;
+          this.#leakedOnQuota = false;
+        };
+        let quotaDuringRelease = false;
         let id = file.chain.head;
-        while (id !== 0) {
-          await ranges.read(id, file.chain.owner, frame);
-          const next = view.getFloat64(16, true),
-            count = view.getUint32(24, true);
-          for (let start = 0; start < count; start += SCRATCH_RELEASE_BATCH) {
-            this.#release.length = 0;
-            for (let i = 0; i < Math.min(SCRATCH_RELEASE_BATCH, count - start); i++) {
-              const range = this.#pool[i];
-              if (range === undefined) throw new Error("Missing release descriptor");
-              range.offset = view.getFloat64(32 + (start + i) * 16, true);
-              range.length = view.getFloat64(40 + (start + i) * 16, true);
-              this.#release.push(range);
+        try {
+          while (id !== 0) {
+            await ranges.read(id, file.chain.owner, frame);
+            const next = view.getFloat64(16, true),
+              count = view.getUint32(24, true);
+            for (let start = 0; start < count; start += SCRATCH_RELEASE_BATCH) {
+              this.#release.length = 0;
+              for (let i = 0; i < Math.min(SCRATCH_RELEASE_BATCH, count - start); i++) {
+                const range = this.#pool[i];
+                if (range === undefined) throw new Error("Missing release descriptor");
+                range.offset = view.getFloat64(32 + (start + i) * 16, true);
+                range.length = view.getFloat64(40 + (start + i) * 16, true);
+                this.#release.push(range);
+              }
+              await this.#scratch.release(this.#release);
+              for (const range of this.#release) {
+                try {
+                  await ranges.add(range.offset, range.length);
+                } catch (error) {
+                  if (!isQuotaError(error)) throw error;
+                  quotaDuringRelease = true;
+                  this.#leakedOnQuota = true;
+                }
+              }
             }
-            await this.#scratch.release(this.#release);
-            for (const range of this.#release) await ranges.add(range.offset, range.length);
+            try {
+              await ranges.recycle(id);
+            } catch (error) {
+              if (!isQuotaError(error)) throw error;
+              quotaDuringRelease = true;
+              this.#leakedOnQuota = true;
+            }
+            id = next;
           }
-          await ranges.recycle(id);
-          id = next;
+          if (!quotaDuringRelease) {
+            this.#end = await ranges.dropTail(this.#end);
+            // Truncate only after release and free-directory updates have both settled.
+            await this.#scratch.truncate(this.#end);
+          }
+        } catch (error) {
+          if (!isQuotaError(error)) throw error;
+          quotaDuringRelease = true;
+          this.#leakedOnQuota = true;
         }
-        this.#end = await ranges.dropTail(this.#end);
-        // Truncate only after release and free-directory updates have both settled.
-        await this.#scratch.truncate(this.#end);
+        // When no other file holds extents, reclaim any quota-orphaned space and reset allocator
+        // metadata in one shot without needing additional metadata writes.
+        if ((quotaDuringRelease || this.#leakedOnQuota) && !this.#hasOtherAllocatedFiles(file)) {
+          await resetWholeSpace();
+        }
       });
     } finally {
       this.#unlink(file);
