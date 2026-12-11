@@ -1626,7 +1626,11 @@ class Connection {
               },
               (error: unknown) => {
                 engine.ledger.settle(this.clientId, request.seq);
-                this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+                this.post({
+                  t: "error",
+                  seq: request.seq,
+                  error: toWireError(this.#mapError(error, running)),
+                });
                 if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
               },
             )

@@ -482,6 +482,7 @@ export type AdminOp =
   | "memoryStats"
   | "checkIntegrity"
   | "reindex"
+  | "migrate"
   | "exportSnapshot"
   | "importSnapshot";
 

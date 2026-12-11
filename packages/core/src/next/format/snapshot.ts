@@ -227,6 +227,105 @@ export function decodeSnapshotFooter(header: SnapshotHeader, bytes: Uint8Array):
     columnBytes: snapshotU53(bytes, 64),
   };
 }
+
+/** Portable 1.0 snapshot metadata inspected without importing or decoding table data. */
+export interface SnapshotSummary {
+  /** Portable snapshot container format version (`1`). */
+  readonly version: number;
+  /** Snapshot 16-byte identity formatted as lowercase 32-character hex. */
+  readonly id: string;
+  /** Source database commit LSN captured by the snapshot. */
+  readonly sourceLsn: number;
+  /** Number of tables recorded in the snapshot. */
+  readonly tableCount: number;
+  /** Total live rows across all tables recorded in the snapshot. */
+  readonly rowCount: number;
+  /** Total archive size in bytes. */
+  readonly byteLength: number;
+}
+
+/**
+ * Safely inspects a materialized 1.0 portable snapshot's header, catalog opening, and footer in
+ * O(1) without importing it or scanning interior table payload frames. Rejects legacy 0.x archives
+ * with `LegacySnapshotError` and corrupt or truncated header, catalog-opening, or footer framing
+ * with `SnapshotFormatError`.
+ */
+export function readSnapshotSummary(bytes: Uint8Array): SnapshotSummary {
+  check(bytes instanceof Uint8Array, "Snapshot bytes must be a Uint8Array");
+  if (
+    bytes.length >= DURABLE_CODECS.legacySnapshotPrefix.length &&
+    DURABLE_CODECS.legacySnapshotPrefix.every((byte, i) => bytes[i] === byte)
+  )
+    throw new LegacySnapshotError();
+  check(bytes.length >= SNAPSHOT_HEADER_BYTES, "Truncated snapshot header");
+  const headerBytes = bytes.subarray(0, SNAPSHOT_HEADER_BYTES);
+  const header = decodeSnapshotHeader(headerBytes);
+  const version = viewOf(headerBytes).getUint16(4, true);
+
+  const catalogBeginSize = snapshotFrameBytes(0);
+  const footerFrameSize = snapshotFrameBytes(80);
+  check(
+    bytes.length >= SNAPSHOT_HEADER_BYTES + catalogBeginSize + footerFrameSize,
+    "Truncated snapshot archive",
+  );
+
+  const firstFrame = decodeSnapshotFrame(
+    bytes.subarray(SNAPSHOT_HEADER_BYTES, SNAPSHOT_HEADER_BYTES + catalogBeginSize),
+  );
+  check(
+    firstFrame.kind === SnapshotKind.catalogBegin &&
+      firstFrame.ordinal === 0 &&
+      firstFrame.objectId === 1 &&
+      firstFrame.partIndex === 0 &&
+      firstFrame.payload.length === 0,
+    "Invalid snapshot catalog opening",
+  );
+
+  const partOffset = SNAPSHOT_HEADER_BYTES + catalogBeginSize;
+  const footerOffset = bytes.length - footerFrameSize;
+  check(partOffset + SNAPSHOT_FRAME_HEADER_BYTES <= footerOffset, "Truncated snapshot catalog");
+  const partHeader = decodeSnapshotFrameHeader(
+    bytes.subarray(partOffset, partOffset + SNAPSHOT_FRAME_HEADER_BYTES),
+  );
+  const partFrameSize = snapshotFrameBytes(partHeader.payloadBytes);
+  check(
+    partHeader.kind === SnapshotKind.catalogPart &&
+      partHeader.ordinal === 1 &&
+      partHeader.objectId === 1 &&
+      partHeader.partIndex === 1 &&
+      partHeader.payloadBytes > 0 &&
+      partOffset + partFrameSize <= footerOffset,
+    "Invalid snapshot catalog part",
+  );
+  const partFrame = decodeSnapshotFrame(bytes.subarray(partOffset, partOffset + partFrameSize));
+  if (partFrame.payload.length >= 24)
+    requireHeader("snapshotCatalog", partFrame.payload.subarray(0, 24), SnapshotFormatError);
+
+  const footerFrame = decodeSnapshotFrame(bytes.subarray(footerOffset));
+  check(
+    footerFrame.kind === SnapshotKind.footer && footerFrame.partIndex === 0,
+    "Missing or invalid snapshot footer frame",
+  );
+  const footer = decodeSnapshotFooter(header, footerFrame.payload);
+  check(
+    footerFrame.ordinal === footer.frames &&
+      footerFrame.objectId === footer.objects + 1 &&
+      footer.frames >= 3 &&
+      footer.objects >= 1,
+    "Snapshot footer frame counts mismatch",
+  );
+
+  let id = "";
+  for (const byte of header.id) id += byte.toString(16).padStart(2, "0");
+  return {
+    version,
+    id,
+    sourceLsn: header.sourceLsn,
+    tableCount: footer.tables,
+    rowCount: footer.rows,
+    byteLength: bytes.byteLength,
+  };
+}
 /** Canonical begin payloads. COLUMN_BEGIN is48 bytes; TABLE_BEGIN is24; TABLE_END is8. */
 export function snapshotNumbers(values: readonly number[], into: Uint8Array): void {
   check(into.length === values.length * 8, "Wrong snapshot numeric record length");

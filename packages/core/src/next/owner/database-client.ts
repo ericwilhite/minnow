@@ -1,20 +1,40 @@
-import { sharedSignal, sharedSignalCache } from "../signals.js";
+import { linkSignals, ownedController, sharedSignal, sharedSignalCache } from "../signals.js";
 import type {
   CheckIntegrityOptions,
   CorruptIndexReport,
   IntegrityReport,
   InvalidIndexReport,
   ReindexReport,
+  WritePathStats,
 } from "../access/write-path.js";
-import type { MemoryStats } from "./compose.js";
+import type { AnyTable, AnyView, SchemaDefinition } from "../../engine/schema.js";
+import type { WireMigrationStep } from "../../engine/schema-wire.js";
+import type { MigrationOptions } from "./catalog-migration.js";
+import type { MemoryStats, WireMigrationPlan } from "./compose.js";
 import type { CatalogDescription, ExplainDescription } from "./inspection.js";
+import type {
+  SnapshotApi,
+  SnapshotExportOptions,
+  SnapshotImportOptions,
+  SnapshotSummary,
+} from "./snapshot-api.js";
+/** Storage and write-path accounting snapshot returned by `storageStats()`. */
+export type StorageStats = WritePathStats;
 export type {
   CheckIntegrityOptions,
   CorruptIndexReport,
   IntegrityReport,
   InvalidIndexReport,
   MemoryStats,
+  MigrationOptions,
   ReindexReport,
+  SnapshotApi,
+  SnapshotExportOptions,
+  SnapshotImportOptions,
+  SnapshotSummary,
+  WireMigrationPlan,
+  WireMigrationStep,
+  WritePathStats,
 };
 /** Internal 1.0 facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher.
  * Live external-store binding is added on B8's runtime; public barrels are held for cutover. */
@@ -39,8 +59,111 @@ import { callResult, callTask, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
 import { writeColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
-import { DEFAULT_RESULT_WINDOW_BYTES } from "./protocol.js";
+import { DEFAULT_RESULT_WINDOW_BYTES, type WireValue } from "./protocol.js";
 import { NativeLiveStore, type NativeLiveOptions } from "./live-store.js";
+
+const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
+
+function encodeMigrateLiteral(
+  value: boolean | number | string | Date,
+  literals: WireValue[],
+): boolean | number | string | { readonly [MIGRATE_LITERAL_REF_KEY]: number } {
+  if (
+    value instanceof Date ||
+    (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0)))
+  ) {
+    const index = literals.length;
+    literals.push(value);
+    return { [MIGRATE_LITERAL_REF_KEY]: index };
+  }
+  return value;
+}
+
+function encodeColumnForWire(
+  definition: AnyTable["columns"][string],
+  literals: WireValue[],
+): Record<string, unknown> {
+  const rawBackfill =
+    typeof definition.backfillValue === "function"
+      ? definition.backfillValue()
+      : definition.backfillValue;
+  const defaultSpec =
+    definition.defaultSpec === undefined
+      ? undefined
+      : definition.defaultSpec.kind === "literal"
+        ? {
+            kind: "literal" as const,
+            value: encodeMigrateLiteral(definition.defaultSpec.value, literals),
+          }
+        : { ...definition.defaultSpec };
+  return {
+    type: definition.type,
+    isNullable: definition.isNullable,
+    isUnique: definition.isUnique,
+    ...(definition.integer ? { integer: true } : {}),
+    ...(definition.sqlDomain === undefined
+      ? {}
+      : { sqlDomain: structuredClone(definition.sqlDomain) }),
+    ...(definition.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
+    ...(defaultSpec === undefined ? {} : { defaultSpec }),
+    ...(definition.generatedSpec === undefined
+      ? {}
+      : { generatedSpec: { ...definition.generatedSpec } }),
+    ...(definition.renamedFromName === undefined
+      ? {}
+      : { renamedFromName: definition.renamedFromName }),
+    ...(definition.reference === undefined ? {} : { reference: { ...definition.reference } }),
+    ...(definition.enumValues === undefined ? {} : { enumValues: [...definition.enumValues] }),
+    ...(rawBackfill === undefined
+      ? {}
+      : { backfillValue: encodeMigrateLiteral(rawBackfill, literals) }),
+  };
+}
+
+function encodeTableForWire(definition: AnyTable, literals: WireValue[]): Record<string, unknown> {
+  return {
+    name: definition.name,
+    columns: Object.fromEntries(
+      Object.entries(definition.columns).map(([name, columnDefinition]) => [
+        name,
+        encodeColumnForWire(columnDefinition, literals),
+      ]),
+    ),
+    ...(definition.primaryKey.length === 0 ? {} : { primaryKey: [...definition.primaryKey] }),
+    ...(definition.foreignKeys.length === 0
+      ? {}
+      : { foreignKeys: structuredClone(definition.foreignKeys) }),
+    ...(definition.checks.length === 0
+      ? {}
+      : { checks: definition.checks.map((check) => ({ ...check })) }),
+  };
+}
+
+function encodeViewForWire(definition: AnyView, literals: WireValue[]): Record<string, unknown> {
+  return {
+    name: definition.name,
+    sql: definition.sql,
+    columns: Object.fromEntries(
+      Object.entries(definition.columns).map(([name, columnDefinition]) => [
+        name,
+        encodeColumnForWire(columnDefinition, literals),
+      ]),
+    ),
+  };
+}
+
+function encodeSchemaForWire(
+  definition: SchemaDefinition<readonly AnyTable[]>,
+): readonly [string, readonly WireValue[]] {
+  const literals: WireValue[] = [];
+  const wire = {
+    tables: definition.tables.map((t) => encodeTableForWire(t, literals)),
+    ...(definition.views.length === 0
+      ? {}
+      : { views: definition.views.map((v) => encodeViewForWire(v, literals)) }),
+  };
+  return [JSON.stringify(wire), literals];
+}
 export interface ClientLifecycle {
   readonly ready: Promise<void>;
   status?(): ClientStatus;
@@ -267,8 +390,9 @@ class ClientSql implements SqlExecutor {
     return this.write("delete", table, rows, options);
   }
 }
-export class MinnowDatabaseClient extends ClientSql {
+export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
   readonly #liveStores = new Set<{ close(): Promise<void> }>();
+  readonly #snapshotStreams = new Set<{ close(): Promise<void> }>();
   liveQuery<R extends object = Row>(
     sql: string,
     params: readonly Param[] = [],
@@ -478,6 +602,132 @@ export class MinnowDatabaseClient extends ClientSql {
     );
     return task.value as MemoryStats;
   }
+  /** Reports write-path and storage accounting statistics from the owner. */
+  async storageStats(options: CallOptions = {}): Promise<StorageStats> {
+    this.check();
+    options.signal?.throwIfAborted();
+    const task = await this.track(
+      callTask(
+        this.shared.protocol,
+        this.shared.protocol.send({ t: "admin", op: "storageStats", args: [] }),
+        options.signal,
+      ),
+    );
+    return task.value as StorageStats;
+  }
+  /**
+   * Applies a declarative schema migration atomically on the owner across the wire boundary.
+   * Acquires the owner's exclusive DDL writer turn; do not await `migrate()` inside an open
+   * transaction callback on the same client, or it will wait for that transaction to finish.
+   */
+  async migrate(
+    definition: SchemaDefinition<readonly AnyTable[]>,
+    options: MigrationOptions = {},
+  ): Promise<WireMigrationPlan> {
+    this.check();
+    options.signal?.throwIfAborted();
+    const raw: unknown = definition;
+    if (
+      typeof raw !== "object" ||
+      raw === null ||
+      !Array.isArray((raw as { tables?: unknown }).tables)
+    )
+      throw new TypeError("migrate() requires a SchemaDefinition");
+    const [schemaJson, literals] = encodeSchemaForWire(definition);
+    options.signal?.throwIfAborted();
+    this.check();
+    const task = await this.track(
+      callTask(
+        this.shared.protocol,
+        this.shared.protocol.send(
+          {
+            t: "admin",
+            op: "migrate",
+            args: [
+              schemaJson,
+              literals,
+              options.allowDestructive === true,
+              options.schemaOwnsDatabase === true,
+              options.expectedVersion ?? null,
+            ],
+          },
+          options.signal === undefined
+            ? { mutation: true }
+            : { signal: options.signal, mutation: true },
+        ),
+        options.signal,
+      ),
+    );
+    return task.value as WireMigrationPlan;
+  }
+  /** Exports the database as a portable 1.0 snapshot byte array. */
+  async exportSnapshot(options: SnapshotExportOptions = {}): Promise<Uint8Array> {
+    this.check();
+    options.signal?.throwIfAborted();
+    return this.track(this.shared.protocol.exportSnapshot(options));
+  }
+  /** Streams a portable 1.0 snapshot in bounded chunks. */
+  exportSnapshotStream(
+    options: SnapshotExportOptions = {},
+  ): AsyncGenerator<Uint8Array, void, void> {
+    this.check();
+    const closeAbort = ownedController();
+    const linked =
+      options.signal === undefined ? null : linkSignals([options.signal, closeAbort.signal]);
+    const inner = this.shared.protocol.exportSnapshotStream({
+      ...options,
+      signal: linked === null ? closeAbort.signal : linked.signal,
+    });
+    const streams = this.#snapshotStreams;
+    const shared = this.shared;
+    const handle = {
+      close: async () => {
+        streams.delete(handle);
+        closeAbort.abort(new ClientClosedError());
+        try {
+          await generator.return();
+        } catch {
+          /* Best-effort stream teardown on client close. */
+        } finally {
+          linked?.release();
+        }
+      },
+    };
+    const generator = (async function* () {
+      try {
+        for (;;) {
+          if (shared.closing) throw new ClientClosedError();
+          const next = await inner.next();
+          if (next.done === true) return;
+          yield next.value;
+        }
+      } finally {
+        streams.delete(handle);
+        try {
+          await inner.return();
+        } finally {
+          linked?.release();
+        }
+      }
+    })();
+    streams.add(handle);
+    return generator;
+  }
+  /** Replaces the database from a portable 1.0 snapshot byte array. */
+  async importSnapshot(bytes: Uint8Array, options: SnapshotImportOptions = {}): Promise<void> {
+    this.check();
+    options.signal?.throwIfAborted();
+    return this.track(this.shared.protocol.importSnapshot(bytes, options));
+  }
+  /** Replaces the database from a streaming portable 1.0 snapshot. */
+  async importSnapshotStream(
+    source: AsyncIterable<Uint8Array>,
+    options: SnapshotImportOptions = {},
+  ): Promise<void> {
+    this.check();
+    options.signal?.throwIfAborted();
+    return this.track(this.shared.protocol.importSnapshotStream(source, options));
+  }
   close(): Promise<void> {
     if (this.#close !== null) return this.#close;
     this.shared.closing = true;
@@ -486,6 +736,7 @@ export class MinnowDatabaseClient extends ClientSql {
     return (this.#close = (async () => {
       try {
         await Promise.allSettled([...this.#liveStores].map((store) => store.close()));
+        await Promise.allSettled([...this.#snapshotStreams].map((stream) => stream.close()));
         await Promise.allSettled([...this.shared.cursors].map((cursor) => cursor.close()));
         await Promise.allSettled([...this.shared.calls]);
       } finally {
