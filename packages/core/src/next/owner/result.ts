@@ -1,5 +1,5 @@
 /** Canonical client Result over transferred frames. Nothing decodes until requested. */
-import type { ColumnView, Result, Row, Value } from "./api.js";
+import type { ColumnView, Result, ResultColumn, Row, Value } from "./api.js";
 import { resultColumn } from "./api.js";
 import { StreamDictionaries, type FramePayload, type WireVector, type WireFlat } from "./frame.js";
 import {
@@ -10,6 +10,19 @@ import {
 } from "./protocol.js";
 import { scalarValue, required } from "./result-values.js";
 import { columnView, materialize, valid, type Slot } from "./result-columns.js";
+/** Cached public `ResultColumn` projection per shared `WireColumnMeta[]` (e.g. client column cache). */
+const cachedColumns = new WeakMap<readonly WireColumnMeta[], readonly ResultColumn[]>();
+function publicColumns(meta: readonly WireColumnMeta[]): readonly ResultColumn[] {
+  let columns = cachedColumns.get(meta);
+  if (columns === undefined) {
+    for (const column of meta)
+      if (column.type.kind === "locator")
+        throw new ProtocolError("A row locator is internal and never a result column");
+    columns = meta.map(resultColumn);
+    cachedColumns.set(meta, columns);
+  }
+  return columns;
+}
 export interface ResultInput {
   readonly columns: readonly WireColumnMeta[];
   readonly frames: readonly FramePayload[];
@@ -51,46 +64,65 @@ class NativeResult<TRow> implements Result<TRow> {
   readonly rowCount;
   readonly #frames;
   readonly #meta;
-  readonly #dictionaries;
+  #dictionaries: StreamDictionaries | null;
   readonly #ends: number[] = [];
-  readonly #names = new Map<string, number>();
-  readonly #views = new Map<number, ColumnView>();
-  readonly #chunks = new Map<number, readonly ColumnView[]>();
-  readonly #values = new Map<number, Value[]>();
-  readonly #completeValues = new Set<number>();
-  readonly #entries = new Map<number, WeakMap<WireFlat, Map<number, Value>>>();
+  #names: Map<string, number> | null = null;
+  #views: Map<number, ColumnView> | null = null;
+  #chunks: Map<number, readonly ColumnView[]> | null = null;
+  #values: Map<number, Value[]> | null = null;
+  #completeValues: Set<number> | null = null;
+  #entries: Map<number, WeakMap<WireFlat, Map<number, Value>>> | null = null;
   readonly #rows: TRow[] = [];
-  readonly #dictionaryViews = new Map<number, WireFlat>();
+  #dictionaryViews: Map<number, WireFlat> | null = null;
   #tuples: Value[][] | null = null;
   constructor(input: ResultInput) {
-    if (input.columns.some((column) => column.type.kind === "locator"))
-      throw new ProtocolError("A row locator is internal and never a result column");
+    this.columns = publicColumns(input.columns);
     this.#frames = input.frames;
     this.#meta = input.columns;
-    this.columns = input.columns.map(resultColumn);
     this.command = input.summary.command;
     this.replayed = input.summary.replayed;
     this.affectedRows = countsAffectedRows(this.command) ? input.summary.rowCount : null;
-    this.#dictionaries = input.dictionaries ?? new StreamDictionaries();
+    this.#dictionaries = input.dictionaries ?? null;
+    const expectedColumns = this.columns.length;
     let count = 0;
-    for (const frame of this.#frames) {
-      if (input.dictionaries === undefined) this.#dictionaries.apply(frame);
-      if (
-        frame.columns.length !== this.columns.length ||
-        frame.columns.some((c) => c.length !== frame.rowCount)
-      )
+    for (let f = 0; f < this.#frames.length; f++) {
+      const frame = required(this.#frames[f]);
+      if (input.dictionaries === undefined) {
+        if (this.#dictionaries !== null || frame.dictionaries.length > 0) {
+          this.#dictionaries ??= new StreamDictionaries(f);
+          this.#dictionaries.apply(frame);
+        } else if (frame.sequence !== f) {
+          throw new RangeError(`Frame ${String(frame.sequence)} arrived, expected ${String(f)}`);
+        }
+      }
+      if (frame.columns.length !== expectedColumns)
         throw new ProtocolError("Result frame disagrees with its column metadata");
+      for (let c = 0; c < expectedColumns; c++)
+        if (frame.columns[c]?.length !== frame.rowCount)
+          throw new ProtocolError("Result frame disagrees with its column metadata");
       count += frame.rowCount;
       this.#ends.push(count);
     }
     this.rowCount = count;
-    input.columns.forEach((column, i) =>
-      this.#names.set(column.name, this.#names.has(column.name) ? -1 : i),
-    );
+  }
+  #dicts(): StreamDictionaries {
+    return (this.#dictionaries ??= new StreamDictionaries());
   }
   #index(column: string | number): number {
-    const index = typeof column === "string" ? this.#names.get(column) : column;
-    if (typeof column === "string" && index === -1) throw new AmbiguousResultColumnError(column);
+    let index: number | undefined;
+    if (typeof column === "string") {
+      let names = this.#names;
+      if (names === null) {
+        names = new Map<string, number>();
+        for (let i = 0; i < this.#meta.length; i++) {
+          const name = required(this.#meta[i]).name;
+          names.set(name, names.has(name) ? -1 : i);
+        }
+        this.#names = names;
+      }
+      index = names.get(column);
+      if (index === -1) throw new AmbiguousResultColumnError(column);
+    } else index = column;
     if (
       index === undefined ||
       !Number.isInteger(index) ||
@@ -108,10 +140,7 @@ class NativeResult<TRow> implements Result<TRow> {
       ((required(column.validity[row >>> 5]) >>> (row & 31)) & 1) === 0
     )
       return NULL_SLOT;
-    const { entries, index } = this.#dictionaries.locate(
-      column.dictionary,
-      required(column.codes[row]),
-    );
+    const { entries, index } = this.#dicts().locate(column.dictionary, required(column.codes[row]));
     return { flat: entries, row: index };
   }
   #locate(row: number): {
@@ -134,7 +163,7 @@ class NativeResult<TRow> implements Result<TRow> {
   }
   columnChunks(column: string | number): readonly ColumnView[] {
     const index = this.#index(column),
-      existing = this.#chunks.get(index);
+      existing = this.#chunks?.get(index);
     if (existing) return existing;
     const type = required(this.#meta[index]).type;
     const chunks = this.#frames.map((frame) => {
@@ -143,13 +172,15 @@ class NativeResult<TRow> implements Result<TRow> {
         vector.form === "dictionary" &&
         ["text", "json", "enum", "bytes", "array"].includes(type.kind)
       ) {
-        let dictionary = this.#dictionaryViews.get(vector.dictionary);
+        const dictViews = (this.#dictionaryViews ??= new Map<number, WireFlat>());
+        let dictionary = dictViews.get(vector.dictionary);
         if (!dictionary) {
-          dictionary = materialize(type, this.#dictionaries.size(vector.dictionary), (code) => {
-            const entry = this.#dictionaries.locate(vector.dictionary, code);
+          const dicts = this.#dicts();
+          dictionary = materialize(type, dicts.size(vector.dictionary), (code) => {
+            const entry = dicts.locate(vector.dictionary, code);
             return { flat: entry.entries, row: entry.index };
           });
-          this.#dictionaryViews.set(vector.dictionary, dictionary);
+          dictViews.set(vector.dictionary, dictionary);
         }
         if (dictionary.data.layout !== "varlen")
           throw new ProtocolError("Expected a variable-width dictionary");
@@ -174,12 +205,12 @@ class NativeResult<TRow> implements Result<TRow> {
           : materialize(type, frame.rowCount, (row) => this.#slot(vector, row));
       return columnView(type, flat);
     });
-    this.#chunks.set(index, chunks);
+    (this.#chunks ??= new Map<number, readonly ColumnView[]>()).set(index, chunks);
     return chunks;
   }
   column(column: string | number): ColumnView {
     const index = this.#index(column),
-      existing = this.#views.get(index);
+      existing = this.#views?.get(index);
     if (existing) return existing;
     const view =
       this.#frames.length === 1
@@ -191,14 +222,15 @@ class NativeResult<TRow> implements Result<TRow> {
               return this.#slot(required(at.frame.columns[index]), at.row);
             }),
           );
-    this.#views.set(index, view);
+    (this.#views ??= new Map<number, ColumnView>()).set(index, view);
     return view;
   }
   #value(column: number, index: number, vector: WireVector, row: number): Value {
-    let values = this.#values.get(column);
+    const valueMap = (this.#values ??= new Map<number, Value[]>());
+    let values = valueMap.get(column);
     if (values === undefined) {
       values = [];
-      this.#values.set(column, values);
+      valueMap.set(column, values);
     }
     if (Object.hasOwn(values, index)) return values[index] ?? null;
     const slot = this.#slot(vector, row);
@@ -209,14 +241,18 @@ class NativeResult<TRow> implements Result<TRow> {
       else {
         // Decode one entry once, including row(i)-before-values() access. All expansions
         // and row/tuple projections retain references to that same payload.
-        let entries = this.#entries.get(column);
+        const entryMap = (this.#entries ??= new Map<
+          number,
+          WeakMap<WireFlat, Map<number, Value>>
+        >());
+        let entries = entryMap.get(column);
         if (entries === undefined) {
-          entries = new WeakMap();
-          this.#entries.set(column, entries);
+          entries = new WeakMap<WireFlat, Map<number, Value>>();
+          entryMap.set(column, entries);
         }
         let decoded = entries.get(slot.flat);
         if (decoded === undefined) {
-          decoded = new Map();
+          decoded = new Map<number, Value>();
           entries.set(slot.flat, decoded);
         }
         if (!decoded.has(slot.row))
@@ -237,7 +273,8 @@ class NativeResult<TRow> implements Result<TRow> {
   }
   values(column: string | number): Value[] {
     const index = this.#index(column);
-    if (!this.#completeValues.has(index)) {
+    const complete = (this.#completeValues ??= new Set<number>());
+    if (!complete.has(index)) {
       let offset = 0;
       for (const frame of this.#frames) {
         const vector = required(frame.columns[index]);
@@ -245,12 +282,13 @@ class NativeResult<TRow> implements Result<TRow> {
           this.#value(index, offset + row, vector, row);
         offset += frame.rowCount;
       }
-      this.#completeValues.add(index);
+      complete.add(index);
     }
-    let values = this.#values.get(index);
+    const valueMap = (this.#values ??= new Map<number, Value[]>());
+    let values = valueMap.get(index);
     if (values === undefined) {
       values = [];
-      this.#values.set(index, values);
+      valueMap.set(index, values);
     }
     return values;
   }

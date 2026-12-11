@@ -55,15 +55,27 @@ export class QueryRoots {
   }
   readonly roots: BlobCache<ScanRootFacts>;
   readonly #unregister: (() => void) | undefined;
+  readonly #wantedByTable = new Map<number, Set<number>>();
   #closed = false;
   constructor(
     governor: MemoryGovernor,
     readonly sources: readonly RootColumns[],
     readonly shared?: MetadataCaches,
   ) {
+    for (const source of sources) {
+      let set = this.#wantedByTable.get(source.tableId);
+      if (set === undefined) {
+        set = new Set<number>();
+        this.#wantedByTable.set(source.tableId, set);
+      }
+      for (const id of source.columns) set.add(id);
+      if (source.domainColumn !== undefined) set.add(source.domainColumn);
+    }
     let unregister: (() => void) | undefined;
     this.roots = new BlobCache<ScanRootFacts>(
       (cache) => {
+        if (sources.length === 0)
+          return { charge: () => false, release: () => undefined, unregister: () => undefined };
         const memory = governor.registerCache(cache);
         unregister = memory.unregister?.bind(memory);
         return memory;
@@ -81,14 +93,14 @@ export class QueryRoots {
       : parseCharge(length) + length;
   }
   #wanted(tableId: number, id: number): boolean {
-    for (const source of this.sources)
-      if (source.tableId === tableId && (source.columns.includes(id) || source.domainColumn === id))
-        return true;
-    return false;
+    return this.#wantedByTable.get(tableId)?.has(id) === true;
   }
 
   covers(tableId: number, columns: readonly number[]): boolean {
-    return columns.every((id) => this.#wanted(tableId, id));
+    const set = this.#wantedByTable.get(tableId);
+    if (set === undefined) return false;
+    for (const id of columns) if (!set.has(id)) return false;
+    return true;
   }
   read(
     tableId: number,

@@ -4,6 +4,21 @@ import type { ByteBudget, SpaceReader } from "../access/space.js";
 import { PREPARE_GROUP, type PreparedGroup, type QueryRoots } from "../page/query-roots.js";
 import { GroupRead } from "../page/group-read.js";
 
+/** Non-negative canonical decimal array index, or -1 (avoids RegExp per Proxy access). */
+function arrayIndex(key: string | symbol): number {
+  if (typeof key !== "string" || key.length === 0) return -1;
+  const first = key.charCodeAt(0);
+  if (first < 48 || first > 57) return -1;
+  if (key.length === 1) return first - 48;
+  let value = first - 48;
+  for (let i = 1; i < key.length; i++) {
+    const code = key.charCodeAt(i);
+    if (code < 48 || code > 57) return -1;
+    value = value * 10 + (code - 48);
+  }
+  return value;
+}
+
 export function readTable(
   table: TableSnapshot,
   pages: SpaceReader,
@@ -26,15 +41,14 @@ export function readTable(
   // Native iteration/map read length/indices through the facade; no group-sized copy: array
   // methods are the generic `Array.prototype` ones, reading each index through this facade.
   const segments = new Proxy<readonly Segment[]>([], {
-    has: (_target, key) =>
-      typeof key === "string" && /^\d+$/.test(key)
-        ? Number(key) < count()
-        : Reflect.has(Array.prototype, key),
+    has: (_target, key) => {
+      const index = arrayIndex(key);
+      return index >= 0 ? index < count() : Reflect.has(Array.prototype, key);
+    },
     get(_target, key): unknown {
       if (key === "length") return count();
-      if (typeof key !== "string" || !/^\d+$/.test(key))
-        return Reflect.get(Array.prototype, key) as unknown;
-      const index = Number(key);
+      const index = arrayIndex(key);
+      if (index < 0) return Reflect.get(Array.prototype, key) as unknown;
       if (index >= count()) return undefined;
       const source = lookup(index);
       if (source?.kind !== "group") return source;

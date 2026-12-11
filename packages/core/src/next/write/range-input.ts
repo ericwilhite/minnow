@@ -139,6 +139,10 @@ export class DeltaRangeInput implements RangeInput {
   }
 }
 
+/** First N run blocks read by a cursor are admitted to the page cache (hot point/range/offset
+ * lookups stay resident); longer sequential index scans fall back to one-pass pooled buffers. */
+const CACHE_RUN_BLOCKS = 8;
+
 /** One decoded block and scalar navigation, independent of the number of blocks. */
 export function rangeRunBytes(_ref: RunRef, _direction: number): number {
   void _direction;
@@ -155,6 +159,7 @@ export class RunRangeInput implements RangeInput {
   #view = new DataView(this.#buffer.buffer);
   #walk: Generator<Promise<unknown> | true, void, unknown> | null = null;
   #block = 0;
+  #blocksRead = 0;
   #ordinal = -1;
   #count = 0;
   #loadedBlock: number | null = null;
@@ -231,12 +236,13 @@ export class RunRangeInput implements RangeInput {
         const cached = this.space.peek(ref);
         if (cached !== null) this.#loaded(cached);
         else {
-          const lease = (yield this.space.read([ref], {
-            budget: this.budget,
-            once: true,
-            reuseBuffers: true,
-            signal: this.signal,
-          })) as import("../access/space.js").ReadLease;
+          const retain = this.#blocksRead++ < CACHE_RUN_BLOCKS;
+          const lease = (yield this.space.read(
+            [ref],
+            retain
+              ? { budget: this.budget, signal: this.signal }
+              : { budget: this.budget, once: true, reuseBuffers: true, signal: this.signal },
+          )) as import("../access/space.js").ReadLease;
           try {
             if (!this.#stopped()) this.#loaded(need(lease.bytes[0]));
           } finally {
@@ -392,6 +398,18 @@ export class RunRangeInput implements RangeInput {
       this.#block += this.direction;
     }
     while (!this.#stopped() && skipped < max) {
+      const fast = this.#directory.skipFixedPages(max - skipped, entryBytes);
+      if (fast !== null) {
+        skipped += fast.skipped;
+        this.#block += fast.blocks * this.direction;
+        if (fast.leadingSkip > 0) {
+          this.#leadingSkip = fast.leadingSkip;
+          break;
+        }
+        if (this.#directory.current === null) break;
+        if (skipped < max && taskClock.due()) yield yieldTask();
+        continue;
+      }
       const ref = this.#directory.current;
       if (ref === null) break;
       const count = (ref.length - 2) / entryBytes;
@@ -424,8 +442,55 @@ export class RunRangeInput implements RangeInput {
       throw new StoreCorruptionError("Invalid index block entry count");
     if (this.#fixedEntryBytes > 0 && this.#count !== (bytes.length - 2) / this.#fixedEntryBytes)
       throw new StoreCorruptionError("Invalid fixed-width index block count");
-    this.#ordinal = (this.direction > 0 ? 0 : this.#count - 1) + this.#leadingSkip * this.direction;
+    const skip = this.#leadingSkip;
     this.#leadingSkip = 0;
+    if (
+      !this.#extended &&
+      skip === 0 &&
+      this.#block === 0 &&
+      this.#count > 4 &&
+      (this.direction > 0 ? this.range.lower !== null : this.range.upper !== null)
+    ) {
+      const seek = this.#binarySeek();
+      if (seek >= -1) {
+        this.#ordinal = seek;
+        return;
+      }
+    }
+    this.#ordinal = (this.direction > 0 ? 0 : this.#count - 1) + skip * this.direction;
+  }
+  /** Binary-searches the sorted inline block for the first entry not strictly before the bound.
+   * Returns -2 if any probed entry appears corrupt so `#scan` validates linearly and throws. */
+  #binarySeek(): number {
+    const bytes = this.#bytes,
+      view = this.#view,
+      count = this.#count,
+      minStart = 2 + count * 2,
+      forward = this.direction > 0;
+    let lo = 0,
+      hi = count;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const start = view.getUint16(2 + mid * 2, true);
+      const end = mid + 1 < count ? view.getUint16(2 + (mid + 1) * 2, true) : bytes.length;
+      if (start < minStart || end > bytes.length || end - start < 8) return -2;
+      let at = start,
+        length = 0,
+        scale = 1;
+      for (;;) {
+        const b = bytes[at++];
+        if (b === undefined || at > end - 7) return -2;
+        length += (b & 127) * scale;
+        if (b < 128) break;
+        scale *= 128;
+        if (scale > 2 ** 28) return -2;
+      }
+      if (length > 2048 || at + length + 7 !== end) return -2;
+      const side = rangeSide(this.range, bytes, at, at + length);
+      if (forward ? side < 0 : side <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return forward ? lo : lo - 1;
   }
   close(): void {
     this.#closed = true;

@@ -1135,6 +1135,7 @@ class Connection {
       t: "done",
       seq: request.seq,
       columns: null,
+      columnsCatalogVersion: -1,
       frames: [],
       summary: {
         command: "",
@@ -1364,6 +1365,7 @@ class Connection {
       t: "done",
       seq: request.seq,
       columns: null,
+      columnsCatalogVersion: -1,
       frames: [],
       summary: {
         // The tag the first execution reported, from the ledger: the duplicate may no longer plan.
@@ -1719,11 +1721,16 @@ class Connection {
     request: Request,
     columns: readonly WireColumnMeta[],
     catalogVersion: number,
+    session: EngineSession | null,
   ): readonly WireColumnMeta[] | null {
     if (
       request.t === "statement" &&
-      request.prepared !== null &&
-      request.knownColumnsVersion === catalogVersion
+      request.knownColumnsVersion === catalogVersion &&
+      (request.prepared !== null ||
+        (columns.length > 0 &&
+          request.text !== null &&
+          request.session === 0 &&
+          (session === null || session.transaction === "idle")))
     )
       return null;
     return columns;
@@ -1772,14 +1779,18 @@ class Connection {
         live: request.live || this.#livenessHeld,
         lastActivityMs: this.#server.now(),
       });
+    const summary = this.#summary(run.outcome, session, false);
     this.post(
       {
         t: "done",
         seq: request.seq,
-        columns: this.#columnsFor(request, run.columns, planned.catalogVersion),
+        columns: this.#columnsFor(request, run.columns, planned.catalogVersion, session),
+        ...(planned.catalogVersion !== summary.catalogVersion
+          ? { columnsCatalogVersion: planned.catalogVersion }
+          : {}),
         frames: payloads,
         ...this.#frameReturns(request, frames),
-        summary: this.#summary(run.outcome, session, false),
+        summary,
       },
       transfer,
       request.result.recycle === true,
@@ -1811,19 +1822,27 @@ class Connection {
     };
     this.#streams.set(request.seq, stream);
     let pending: ResultFrame[] = [];
+    let pendingBytes = 0;
+    const buffered =
+      "result" in request &&
+      request.result.buffered === true &&
+      request.result.frameRows === null &&
+      request.result.recycle !== true;
+    const halfWindow = "result" in request ? request.result.windowBytes >>> 1 : 0;
     const flush = () => {
       if (pending.length === 0) return;
       if (this.#state === "closed" || this.#drainingForRestore) {
         // Nobody will release them: free them now.
         for (const frame of pending) frame.release();
         pending = [];
+        pendingBytes = 0;
         return;
       }
       const transfer: ArrayBuffer[] = [];
       for (const frame of pending) for (const buffer of frame.transfer) transfer.push(buffer);
       const columns = columnsSent
         ? null
-        : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? -1);
+        : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? -1, session);
       columnsSent = true;
       this.post(
         {
@@ -1839,14 +1858,54 @@ class Connection {
       for (const frame of pending) stream.posted.push(frame);
       stream.lastActivityMs = this.#server.now();
       pending = [];
+      pendingBytes = 0;
       this.#sweepIfNeeded();
     };
     try {
       for (;;) {
         let frame = run.results.poll();
         if (frame === undefined) {
-          flush();
-          frame = await run.results.next();
+          if (pending.length > 0 && (!buffered || pendingBytes >= halfWindow)) {
+            flush();
+            frame = await run.results.next();
+          } else if (pending.length > 0) {
+            // A buffered query (`query()` / `execute()`) resolves only on `done`, so allow a
+            // fast producer to finish within this turn and coalesce into one terminal `done`
+            // message. If `next()` does not settle before the next macrotask, flush held frames
+            // inside `try` so the client releases credit and a producer waiting for window or
+            // governor room (e.g. a wide row larger than `windowBytes`) can never deadlock.
+            const nextFrame = run.results.next();
+            nextFrame.catch(() => undefined);
+            const flushNow = Symbol();
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const timeout = new Promise<typeof flushNow>((resolve) => {
+              timer = setTimeout(() => {
+                resolve(flushNow);
+              }, 0);
+            });
+            let raced: ResultFrame | null | typeof flushNow;
+            try {
+              raced = await Promise.race([nextFrame, timeout]);
+            } finally {
+              clearTimeout(timer);
+            }
+            if (raced === flushNow) {
+              try {
+                flush();
+              } catch (error) {
+                void nextFrame.then(
+                  (f) => f?.release(),
+                  () => undefined,
+                );
+                throw error;
+              }
+              frame = await nextFrame;
+            } else {
+              frame = raced;
+            }
+          } else {
+            frame = await run.results.next();
+          }
           // The frame path: other clients' connections may be owed an `alive` by now.
           this.#server.aliveIfOverdue();
         }
@@ -1864,10 +1923,12 @@ class Connection {
           flush();
           // Held in `pending` while it waits, so a failed wait releases it with the rest.
           pending.push(frame);
+          pendingBytes += frame.byteLength;
           await wait;
           continue;
         }
         pending.push(frame);
+        pendingBytes += frame.byteLength;
       }
       const outcome = await run.done;
       if (this.#drainingForRestore && !(run.reachedCommit && columnsMeta.length === 0))
@@ -1962,16 +2023,21 @@ class Connection {
     // A finished stream with frames outstanding stays watched (live) or swept (not live).
     this.#sweepIfNeeded();
     this.#watchIfNeeded();
+    const summary = this.#summary(outcome, session, closedEarly);
+    const plannedCatalog = planned?.catalogVersion ?? -1;
     this.post(
       {
         t: "done",
         seq: request.seq,
         columns: columnsSent
           ? null
-          : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? -1),
+          : this.#columnsFor(request, columnsMeta, plannedCatalog, session),
+        ...(plannedCatalog !== summary.catalogVersion
+          ? { columnsCatalogVersion: plannedCatalog }
+          : {}),
         frames: frames.map((frame) => frame.payload),
         ...this.#frameReturns(request, frames),
-        summary: this.#summary(outcome, session, closedEarly),
+        summary,
       },
       transfer,
       "result" in request && request.result.recycle === true,
