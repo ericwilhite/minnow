@@ -716,17 +716,28 @@ async function run(
     grant.close();
     await turn();
   }
-  const final = await Promise.race([
-    step,
-    new Promise<string>((resolve) =>
-      setTimeout(
-        () => {
-          resolve("still waiting");
-        },
-        bounded ? 4_000 : 1_000,
-      ),
-    ),
-  ]);
+  let final: string;
+  if (bounded) {
+    final = await new Promise<string>((resolve) => {
+      const timer = setTimeout(() => {
+        resolve("still waiting");
+      }, 4_000);
+      void step.then((value) => {
+        clearTimeout(timer);
+        resolve(value);
+      });
+    });
+  } else {
+    // Unbounded replay: all finite holders have closed and the governor drains synchronously
+    // plus promise microtasks (no timers when stallAfterMs is null). Two full event-loop turns
+    // settle every microtask cascade without sleeping 1,000 ms per refused history.
+    final = await Promise.race([
+      step,
+      turn()
+        .then(() => turn())
+        .then(() => "still waiting"),
+    ]);
+  }
   const actual =
     final === "served"
       ? decided === "served"

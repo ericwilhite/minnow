@@ -30,8 +30,18 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { createReach, RSTAR_SESSIONS_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import type { ProtocolClient } from "../owner/client.js";
-import { MiB, sqlWorld } from "./sql-world.test-support.js";
+import { chunkReads } from "../exec/scan.js";
+import { createLowerer } from "../lower/create.js";
+import { Governor } from "../memory/governor.js";
+import { ProtocolClient } from "../owner/client.js";
+import { composeEngine } from "../owner/compose.js";
+import { OwnerServer } from "../owner/server.js";
+import { MemorySpillService } from "../spill/memory-spill.js";
+import type { OwnerLease, SyncFile } from "../storage/contract.js";
+import type { FileSet } from "../storage/file-store.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { Harness } from "../write/test-support.js";
+import { MiB, sqlWorld, type SqlWorld } from "./sql-world.test-support.js";
 
 interface History {
   readonly cap: 28 | 32;
@@ -97,6 +107,137 @@ const STEPS: Record<History["step"], string> = {
   explain: "SELECT id, v FROM big WHERE id = 1",
 };
 
+const B3M = "b".repeat(3_000_000);
+const S3M = "s".repeat(3_000_000);
+const D3M = "d".repeat(3_000_000);
+const D15M = "d".repeat(1_500_000);
+
+interface StoreSnapshot {
+  readonly log: Uint8Array;
+  readonly data: Uint8Array;
+  readonly root0: Uint8Array;
+  readonly root1: Uint8Array;
+  readonly metadata: Uint8Array;
+  readonly metadataIndex: Uint8Array;
+}
+
+function readAllFile(file: SyncFile | undefined): Uint8Array {
+  if (file === undefined) return new Uint8Array(0);
+  const size = file.getSize();
+  const out = new Uint8Array(size);
+  if (size > 0) file.read(out, { at: 0 });
+  return out;
+}
+
+function writeAllFile(file: SyncFile | undefined, bytes: Uint8Array): void {
+  if (file === undefined || bytes.length === 0) return;
+  file.write(bytes, { at: 0 });
+}
+
+const baseSnapshots = new Map<string, Promise<StoreSnapshot>>();
+
+function getBaseSnapshot(running: boolean, capMiB: number): Promise<StoreSnapshot> {
+  const key = `${String(running)}:${String(capMiB)}`;
+  let cached = baseSnapshots.get(key);
+  if (cached !== undefined) return cached;
+  cached = (async (): Promise<StoreSnapshot> => {
+    const w = await sqlWorld(capMiB, 1, {}, running ? 4 : undefined);
+    const [other] = w.clients as [ProtocolClient];
+    try {
+      await other.query("CREATE TABLE big (id integer PRIMARY KEY, v text)");
+      await other.query("CREATE TABLE small (id integer PRIMARY KEY)");
+      await other.query("CREATE TABLE watched (id integer PRIMARY KEY)");
+      await other.query("CREATE TABLE audit (id integer PRIMARY KEY, n integer)");
+      await other.query("INSERT INTO audit VALUES (1, 0)");
+      await other.query(
+        "CREATE TRIGGER bump AFTER INSERT ON watched BEGIN UPDATE audit SET n = n + 1 WHERE id = 1; END",
+      );
+      for (let k = 1; k <= 6; k++) await other.query("INSERT INTO big VALUES ($1, $2)", [k, B3M]);
+      await other.query("INSERT INTO small VALUES (1)");
+      if (running) await other.query("CREATE TABLE flushed (id integer PRIMARY KEY)");
+      await w.h.path.quiesce();
+    } finally {
+      await w.close();
+    }
+    const backend = w.h.backend as MemoryBackend;
+    const lease = (await backend.acquire()) as OwnerLease & { readonly files: FileSet };
+    try {
+      const { files } = lease;
+      return {
+        log: readAllFile(files.log),
+        data: readAllFile(files.data),
+        root0: readAllFile(files.roots[0]),
+        root1: readAllFile(files.roots[1]),
+        metadata: readAllFile(files.metadata),
+        metadataIndex: readAllFile(files.metadataIndex),
+      };
+    } finally {
+      await lease.release();
+    }
+  })();
+  baseSnapshots.set(key, cached);
+  return cached;
+}
+
+async function sqlWorldFromSnapshot(
+  snapshot: StoreSnapshot,
+  capMiB: number,
+  clientCount: number,
+  tuning: ConstructorParameters<typeof Harness>[4],
+  memtableRows?: number,
+): Promise<SqlWorld> {
+  Governor.stallAfterMs = 5_000;
+  const backend = new MemoryBackend();
+  const seedLease = (await backend.acquire()) as OwnerLease & { readonly files: FileSet };
+  try {
+    const { files } = seedLease;
+    writeAllFile(files.log, snapshot.log);
+    writeAllFile(files.data, snapshot.data);
+    writeAllFile(files.roots[0], snapshot.root0);
+    writeAllFile(files.roots[1], snapshot.root1);
+    writeAllFile(files.metadata, snapshot.metadata);
+    writeAllFile(files.metadataIndex, snapshot.metadataIndex);
+  } finally {
+    await seedLease.release();
+  }
+  const h = new Harness("strict", "memory", memtableRows, undefined, tuning);
+  Object.defineProperty(h, "backend", { value: backend });
+  const governor = new Governor(capMiB * MiB);
+  Object.defineProperty(h, "governor", { value: governor });
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  const server = new OwnerServer(engine, { ownerId: "rstar", epoch: 1, build: "test" });
+  const clients: ProtocolClient[] = [];
+  const ports: MessagePort[] = [];
+  for (let k = 0; k < clientCount; k++) {
+    const { port1, port2 } = new MessageChannel();
+    ports.push(port1, port2);
+    server.accept(port1);
+    const client = new ProtocolClient();
+    await client.connect(port2);
+    clients.push(client);
+  }
+  const close = async () => {
+    for (const client of clients) client.close();
+    const stop = server.quiesce("closing");
+    await stop.drained;
+    stop.finish();
+    for (const port of ports) port.close();
+    await engine.close();
+    await h.close();
+    Governor.stallAfterMs = null;
+  };
+  return { h, governor, clients, close };
+}
+
+const nextTurn = () => new Promise<null>((resolve) => setImmediate(() => resolve(null)));
+
 /** Runs one history; `withB`: B's wide read is queued before A's step. */
 async function run(h: History, withB: boolean) {
   let holdFlush = false;
@@ -106,7 +247,9 @@ async function run(h: History, withB: boolean) {
   const reached = new Promise<void>((resolve) => {
     flushReached = resolve;
   });
-  const w = await sqlWorld(
+  const snapshot = await getBaseSnapshot(h.running, h.cap);
+  const w = await sqlWorldFromSnapshot(
+    snapshot,
     h.cap,
     5,
     {
@@ -133,20 +276,8 @@ async function run(h: History, withB: boolean) {
     ProtocolClient,
     ProtocolClient,
   ];
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
   try {
-    await other.query("CREATE TABLE big (id integer PRIMARY KEY, v text)");
-    await other.query("CREATE TABLE small (id integer PRIMARY KEY)");
-    await other.query("CREATE TABLE watched (id integer PRIMARY KEY)");
-    await other.query("CREATE TABLE audit (id integer PRIMARY KEY, n integer)");
-    await other.query("INSERT INTO audit VALUES (1, 0)");
-    await other.query(
-      "CREATE TRIGGER bump AFTER INSERT ON watched BEGIN UPDATE audit SET n = n + 1 WHERE id = 1; END",
-    );
-    for (let k = 1; k <= 6; k++)
-      await other.query("INSERT INTO big VALUES ($1, $2)", [k, "b".repeat(3_000_000)]);
-    await other.query("INSERT INTO small VALUES (1)");
-    if (h.running) await other.query("CREATE TABLE flushed (id integer PRIMARY KEY)");
-    await w.h.path.quiesce();
     if (h.a === "writable") {
       await a.query("BEGIN");
       for (let k = 2; k <= 3; k++)
@@ -155,13 +286,13 @@ async function run(h: History, withB: boolean) {
           .then(() => a.query("UPDATE small SET id = id WHERE id = $1", [k]));
       await a.query("CREATE TABLE scratch (id integer PRIMARY KEY, v text)");
       for (let k = 1; k <= (h.b === "A's credit" ? 2 : 1); k++)
-        await a.query("INSERT INTO scratch VALUES ($1, $2)", [k, "s".repeat(3_000_000)]);
+        await a.query("INSERT INTO scratch VALUES ($1, $2)", [k, S3M]);
     } else {
       await other.query("CREATE TABLE dropped (id integer PRIMARY KEY, v text)");
       for (let k = 1; k <= 2; k++)
         await other.query("INSERT INTO dropped VALUES ($1, $2)", [
           k,
-          "d".repeat(h.b === "A's credit" ? 3_000_000 : 1_500_000),
+          h.b === "A's credit" ? D3M : D15M,
         ]);
       await a.query("BEGIN READ ONLY");
       await a.query("SELECT id FROM small");
@@ -175,8 +306,7 @@ async function run(h: History, withB: boolean) {
       const held = () => flush.held;
       for (let k = 1; k <= 8 && !held(); k++) {
         await other.query(`INSERT INTO flushed VALUES (${String(k)})`);
-        for (let wait = 0; wait < 5 && !held(); wait++)
-          await new Promise((resolve) => setTimeout(resolve, 2));
+        for (let wait = 0; wait < 5 && !held(); wait++) await Promise.race([reached, nextTurn()]);
       }
       // Eight rows froze a memtable: its flush reaches the hold, however long it takes.
       await reached;
@@ -217,10 +347,7 @@ async function run(h: History, withB: boolean) {
           bQueued = true;
           break;
         }
-        const early = await Promise.race([
-          bAnswer,
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2)),
-        ]);
+        const early = await Promise.race([bAnswer, nextTurn()]);
         if (early !== null || Date.now() > deadline) break;
       }
       if (h.third) {
@@ -234,10 +361,7 @@ async function run(h: History, withB: boolean) {
             cQueued = true;
             break;
           }
-          const early = await Promise.race([
-            cAnswer,
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2)),
-          ]);
+          const early = await Promise.race([cAnswer, nextTurn()]);
           if (early !== null || Date.now() > deadline) break;
         }
       }
@@ -253,7 +377,7 @@ async function run(h: History, withB: boolean) {
             .query(`INSERT INTO small VALUES (${String(200 + k)})`)
             .then(() => "served", describe),
         );
-        await new Promise((resolve) => setTimeout(resolve, 1));
+        await nextTurn();
         if (bQueued) writersBesideB = true;
         // The log recycled between the writers' turns: it takes the writer slot and ends its turn.
         if (h.recycle && k === 2) recycled = w.h.path.recycleLog();
@@ -274,16 +398,18 @@ async function run(h: History, withB: boolean) {
       for (;;) {
         const now = w.governor.queueLengths;
         const queued = now.session + now.holders > before.session + before.holders;
-        const done = await Promise.race([
-          step.then(() => true),
-          new Promise<false>((resolve) => setTimeout(() => resolve(false), 2)),
-        ]);
+        const done = await Promise.race([step.then(() => true), nextTurn().then(() => false)]);
         if (done || queued || Date.now() > deadline) break;
       }
       finite.close();
     }
     // The running flush ends once A's step is sent.
-    setTimeout(releaseFlush, 20);
+    if (flush.held) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        releaseFlush();
+      }, 20);
+    }
     const stepAnswer = await step;
     if (h.cancel) stopB.abort(new Error("B went away"));
     await a.query(h.end).catch(() => a.query("ROLLBACK"));
@@ -291,6 +417,10 @@ async function run(h: History, withB: boolean) {
     const finalC = cAnswer === null ? null : await cAnswer;
     const written = await Promise.all(writes);
     await recycled;
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
     releaseFlush();
     await w.h.path.quiesce();
     return {
@@ -306,6 +436,7 @@ async function run(h: History, withB: boolean) {
       used: w.governor.usedBytes,
     };
   } finally {
+    if (flushTimer !== null) clearTimeout(flushTimer);
     await w.close();
   }
 }

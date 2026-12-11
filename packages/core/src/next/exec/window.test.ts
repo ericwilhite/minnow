@@ -81,190 +81,519 @@ function sameKeys(a: Row, b: Row, keys: readonly SortColumn[]): boolean {
   return keys.every((key) => compareKey(a[key.column] ?? null, b[key.column] ?? null, key) === 0);
 }
 
+function isBetter(v: Exclude<Value, null>, best: Exclude<Value, null>, isMax: boolean): boolean {
+  if (typeof v === "number" && typeof best === "number") {
+    if (Number.isNaN(v)) return isMax ? true : Number.isNaN(best);
+    if (Number.isNaN(best)) return !isMax;
+    return isMax ? v > best : v < best;
+  }
+  return isMax ? v > best : v < best;
+}
+
 /** Expected function values for one partition's rows, in their (sorted) order. */
 export function oracle(spec: WindowSpec, rows: readonly Row[]): Value[][] {
   const n = rows.length;
+  const fnCount = spec.functions.length;
+  const out: Value[][] = Array.from({ length: n }, () => new Array<Value>(fnCount));
+  if (n === 0) return out;
+
   const ordered = spec.orderBy.length > 0;
-  const peerStart: number[] = [];
-  const peerEnd: number[] = [];
-  for (let i = 0; i < n; i++) {
-    let s = i;
-    while (s > 0 && sameKeys(rows[s - 1] ?? [], rows[i] ?? [], spec.orderBy)) s--;
-    let e = i;
-    while (e + 1 < n && sameKeys(rows[e + 1] ?? [], rows[i] ?? [], spec.orderBy)) e++;
-    peerStart.push(s);
-    peerEnd.push(e);
+  const peerStart = new Int32Array(n);
+  const peerEnd = new Int32Array(n);
+  const groupOf = new Int32Array(n);
+  const groupStarts: number[] = [];
+  const groupEnds: number[] = [];
+  if (!ordered) {
+    peerStart.fill(0);
+    peerEnd.fill(n - 1);
+    groupOf.fill(0);
+    groupStarts.push(0);
+    groupEnds.push(n - 1);
+  } else {
+    let g = 0;
+    let i = 0;
+    while (i < n) {
+      let e = i;
+      while (e + 1 < n && sameKeys(rows[e] ?? [], rows[e + 1] ?? [], spec.orderBy)) e++;
+      for (let k = i; k <= e; k++) {
+        peerStart[k] = i;
+        peerEnd[k] = e;
+        groupOf[k] = g;
+      }
+      groupStarts.push(i);
+      groupEnds.push(e);
+      g++;
+      i = e + 1;
+    }
   }
-  const groupOf: number[] = [];
-  const groups: Array<[number, number]> = [];
-  for (let i = 0; i < n; i++) {
-    if (i === 0 || peerStart[i] === i) groups.push([i, peerEnd[i] ?? i]);
-    groupOf.push(groups.length - 1);
-  }
+
   const first = spec.orderBy[0];
   const descending = first?.direction === "desc";
-  const sortKey = (row: Row): Value => (first === undefined ? null : (row[first.column] ?? null));
-  const frameOf = (frame: Frame | null, index: number): number[] => {
-    const peers: [number, number] = [peerStart[index] ?? index, peerEnd[index] ?? index];
-    if (frame === null) return Array.from({ length: ordered ? peers[1] + 1 : n }, (_, i) => i);
-    const position = (bound: FrameBound, end: boolean): number => {
-      switch (bound.kind) {
-        case "unbounded-preceding":
-          return 0;
-        case "unbounded-following":
-          return n - 1;
-        case "current-row":
-          return frame.unit === "rows" ? index : end ? peers[1] : peers[0];
+  const nullsFirst = first?.nulls === "first";
+  const sortCol = first?.column;
+  let hasNaNSortKey = false;
+  if (sortCol !== undefined) {
+    for (let i = 0; i < n; i++) {
+      const v = rows[i]?.[sortCol];
+      if (typeof v === "number" && Number.isNaN(v)) {
+        hasNaNSortKey = true;
+        break;
       }
-      const amount = bound.offset ?? 0;
-      const sign = bound.kind === "preceding" ? -1 : 1;
-      if (frame.unit === "rows") return index + sign * amount;
-      if (frame.unit === "groups") {
-        const group = (groupOf[index] ?? 0) + sign * amount;
-        if (group < 0) return end ? -1 : 0;
-        if (group >= groups.length) return end ? n - 1 : n;
-        const g = groups[group] ?? [0, 0];
-        return end ? g[1] : g[0];
-      }
-      // RANGE with an offset. PostgreSQL (checked with PGlite; the reference interpreter differs
-      // here): for a non-NULL row, NULL keys sort below every value with NULLS FIRST and above
-      // every value with NULLS LAST; a NULL row's offset bounds are its peers'.
-      const own = sortKey(rows[index] ?? []);
-      if (own === null) return end ? peers[1] : peers[0];
-      const step = (descending ? -sign : sign) * amount;
-      // An int8 key compares exactly (bigints: PostgreSQL's in_range for int8), others as
-      // numbers.
-      const exact = typeof own === "bigint";
-      const target = exact ? 0 : Number(own) + step;
-      const targetBig = exact ? own + BigInt(step) : 0n;
-      const nullsFirst = first?.nulls === "first";
-      const inside = (candidate: Row) => {
-        const key = sortKey(candidate);
-        // In sort order: a NULL is before every value (NULLS FIRST) or after (NULLS LAST).
-        const c =
-          key === null
-            ? nullsFirst !== descending
+    }
+  }
+
+  const position = (frame: Frame, bound: FrameBound, index: number, end: boolean): number => {
+    switch (bound.kind) {
+      case "unbounded-preceding":
+        return 0;
+      case "unbounded-following":
+        return n - 1;
+      case "current-row":
+        return frame.unit === "rows"
+          ? index
+          : end
+            ? (peerEnd[index] ?? index)
+            : (peerStart[index] ?? index);
+    }
+    const amount = bound.offset ?? 0;
+    const sign = bound.kind === "preceding" ? -1 : 1;
+    if (frame.unit === "rows") return index + sign * amount;
+    if (frame.unit === "groups") {
+      const group = (groupOf[index] ?? 0) + sign * amount;
+      if (group < 0) return end ? -1 : 0;
+      if (group >= groupStarts.length) return end ? n - 1 : n;
+      return end ? (groupEnds[group] ?? 0) : (groupStarts[group] ?? 0);
+    }
+    // RANGE with an offset. PostgreSQL (checked with PGlite; the reference interpreter differs
+    // here): for a non-NULL row, NULL keys sort below every value with NULLS FIRST and above
+    // every value with NULLS LAST; a NULL row's offset bounds are its peers'.
+    const own = sortCol === undefined ? null : (rows[index]?.[sortCol] ?? null);
+    if (own === null) return end ? (peerEnd[index] ?? index) : (peerStart[index] ?? index);
+    const step = (descending ? -sign : sign) * amount;
+    // An int8 key compares exactly (bigints: PostgreSQL's in_range for int8), others as
+    // numbers.
+    const exact = typeof own === "bigint";
+    const target = exact ? 0 : Number(own) + step;
+    const targetBig = exact ? own + BigInt(step) : 0n;
+    const inside = (rowIndex: number): boolean => {
+      const key = sortCol === undefined ? null : (rows[rowIndex]?.[sortCol] ?? null);
+      // In sort order: a NULL is before every value (NULLS FIRST) or after (NULLS LAST).
+      const c =
+        key === null
+          ? nullsFirst !== descending
+            ? -1
+            : 1
+          : exact
+            ? (key as bigint) < targetBig
               ? -1
-              : 1
-            : exact
-              ? (key as bigint) < targetBig
-                ? -1
-                : (key as bigint) > targetBig
-                  ? 1
-                  : 0
-              : Number(key) < target
-                ? -1
-                : Number(key) > target
-                  ? 1
-                  : 0;
-        const before = descending ? c > 0 : c < 0;
-        const after = descending ? c < 0 : c > 0;
-        return end ? !after : !before;
-      };
+              : (key as bigint) > targetBig
+                ? 1
+                : 0
+            : Number(key) < target
+              ? -1
+              : Number(key) > target
+                ? 1
+                : 0;
+      const before = descending ? c > 0 : c < 0;
+      const after = descending ? c < 0 : c > 0;
+      return end ? !after : !before;
+    };
+    if (hasNaNSortKey) {
       if (end) {
-        for (let c = n - 1; c >= 0; c--) if (inside(rows[c] ?? [])) return c;
+        for (let c = n - 1; c >= 0; c--) if (inside(c)) return c;
         return -1;
       }
-      for (let c = 0; c < n; c++) if (inside(rows[c] ?? [])) return c;
+      for (let c = 0; c < n; c++) if (inside(c)) return c;
       return n;
-    };
-    const start = Math.max(0, position(frame.start, false));
-    const end = Math.min(n - 1, position(frame.end, true));
-    const members: number[] = [];
-    for (let c = start; c <= end; c++) {
-      const peer = c >= peers[0] && c <= peers[1];
-      if (frame.exclude === "current-row" && c === index) continue;
-      if (frame.exclude === "group" && peer) continue;
-      if (frame.exclude === "ties" && peer && c !== index) continue;
-      members.push(c);
     }
-    return members;
+    if (end) {
+      let lo = 0;
+      let hi = n - 1;
+      let ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (inside(mid)) {
+          ans = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return ans;
+    }
+    let lo = 0;
+    let hi = n - 1;
+    let ans = n;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (inside(mid)) {
+        ans = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return ans;
   };
+
+  // Up to 3 inclusive non-empty sub-ranges [lo0,hi0], [lo1,hi1], [lo2,hi2] for a row's frame.
+  const segLo = new Int32Array(3);
+  const segHi = new Int32Array(3);
+  const frameSegments = (frame: Frame | null, index: number): number => {
+    const pS = peerStart[index] ?? index;
+    const pE = peerEnd[index] ?? index;
+    if (frame === null) {
+      segLo[0] = 0;
+      segHi[0] = ordered ? pE : n - 1;
+      return 1;
+    }
+    const start = Math.max(0, position(frame, frame.start, index, false));
+    const end = Math.min(n - 1, position(frame, frame.end, index, true));
+    if (start > end) return 0;
+    let count = 0;
+    switch (frame.exclude) {
+      case "no-others":
+        segLo[0] = start;
+        segHi[0] = end;
+        return 1;
+      case "current-row": {
+        const leftHi = Math.min(end, index - 1);
+        if (start <= leftHi) {
+          segLo[count] = start;
+          segHi[count] = leftHi;
+          count++;
+        }
+        const rightLo = Math.max(start, index + 1);
+        if (rightLo <= end) {
+          segLo[count] = rightLo;
+          segHi[count] = end;
+          count++;
+        }
+        return count;
+      }
+      case "group": {
+        const leftHi = Math.min(end, pS - 1);
+        if (start <= leftHi) {
+          segLo[count] = start;
+          segHi[count] = leftHi;
+          count++;
+        }
+        const rightLo = Math.max(start, pE + 1);
+        if (rightLo <= end) {
+          segLo[count] = rightLo;
+          segHi[count] = end;
+          count++;
+        }
+        return count;
+      }
+      case "ties": {
+        const leftHi = Math.min(end, pS - 1);
+        if (start <= leftHi) {
+          segLo[count] = start;
+          segHi[count] = leftHi;
+          count++;
+        }
+        if (start <= index && index <= end) {
+          segLo[count] = index;
+          segHi[count] = index;
+          count++;
+        }
+        const rightLo = Math.max(start, pE + 1);
+        if (rightLo <= end) {
+          segLo[count] = rightLo;
+          segHi[count] = end;
+          count++;
+        }
+        return count;
+      }
+    }
+  };
+
   const amountOf = (call: WindowFunctionSpec, row: Row): Value => {
     const amount = call.amount;
     if (amount === undefined || amount === null) return null;
     return typeof amount === "number" ? amount : (row[amount.column] ?? null);
   };
-  return rows.map((row, index) =>
-    spec.functions.map((call): Value => {
-      const arg = (target: number): Value =>
-        call.arg === null ? true : (rows[target]?.[call.arg] ?? null);
-      switch (call.fn) {
-        case "row_number":
-          return BigInt(index + 1);
-        case "rank":
-          return BigInt((peerStart[index] ?? index) + 1);
-        case "dense_rank":
-          return BigInt((groupOf[index] ?? 0) + 1);
-        case "percent_rank":
-          return n <= 1 ? 0 : (peerStart[index] ?? index) / (n - 1);
-        case "cume_dist":
-          return ((peerEnd[index] ?? index) + 1) / n;
-        case "ntile": {
-          const buckets = amountOf(call, row);
-          if (buckets === null) return null;
+
+  for (let f = 0; f < fnCount; f++) {
+    const call = spec.functions[f];
+    if (call === undefined) continue;
+    const argCol = call.arg;
+    const arg = (target: number): Value =>
+      argCol === null ? true : (rows[target]?.[argCol] ?? null);
+    const setOut = (rowIndex: number, val: Value) => {
+      const target = out[rowIndex];
+      if (target !== undefined) target[f] = val;
+    };
+
+    switch (call.fn) {
+      case "row_number":
+        for (let i = 0; i < n; i++) setOut(i, BigInt(i + 1));
+        continue;
+      case "rank":
+        for (let i = 0; i < n; i++) setOut(i, BigInt((peerStart[i] ?? i) + 1));
+        continue;
+      case "dense_rank":
+        for (let i = 0; i < n; i++) setOut(i, BigInt((groupOf[i] ?? 0) + 1));
+        continue;
+      case "percent_rank":
+        for (let i = 0; i < n; i++) setOut(i, n <= 1 ? 0 : (peerStart[i] ?? i) / (n - 1));
+        continue;
+      case "cume_dist":
+        for (let i = 0; i < n; i++) setOut(i, ((peerEnd[i] ?? i) + 1) / n);
+        continue;
+      case "ntile":
+        for (let i = 0; i < n; i++) {
+          const buckets = amountOf(call, rows[i] ?? []);
+          if (buckets === null) {
+            setOut(i, null);
+            continue;
+          }
           const count = Number(buckets);
           const size = Math.floor(n / count);
           const larger = n % count;
           const boundary = larger * (size + 1);
-          return index < boundary
-            ? Math.floor(index / (size + 1)) + 1
-            : larger + Math.floor((index - boundary) / Math.max(size, 1)) + 1;
+          setOut(
+            i,
+            i < boundary
+              ? Math.floor(i / (size + 1)) + 1
+              : larger + Math.floor((i - boundary) / Math.max(size, 1)) + 1,
+          );
         }
-        case "lag":
-        case "lead": {
+        continue;
+      case "lag":
+      case "lead": {
+        const fb =
+          call.fallback === undefined || call.fallback === null ? null : fallbackValue(call);
+        const isLag = call.fn === "lag";
+        for (let i = 0; i < n; i++) {
           const offset =
-            call.amount === undefined || call.amount === null ? 1 : amountOf(call, row);
-          if (offset === null) return null;
-          const target = call.fn === "lag" ? index - Number(offset) : index + Number(offset);
-          if (target >= 0 && target < n) return arg(target);
-          return call.fallback === undefined || call.fallback === null ? null : fallbackValue(call);
+            call.amount === undefined || call.amount === null ? 1 : amountOf(call, rows[i] ?? []);
+          if (offset === null) {
+            setOut(i, null);
+            continue;
+          }
+          const target = isLag ? i - Number(offset) : i + Number(offset);
+          setOut(i, target >= 0 && target < n ? arg(target) : fb);
         }
+        continue;
       }
-      const frame = frameOf(call.frame, index);
-      switch (call.fn) {
-        case "first_value":
-          return frame[0] === undefined ? null : arg(frame[0]);
-        case "last_value": {
-          const last = frame.at(-1);
-          return last === undefined ? null : arg(last);
+      case "first_value":
+        for (let i = 0; i < n; i++) {
+          const segs = frameSegments(call.frame, i);
+          setOut(i, segs === 0 ? null : arg(segLo[0] ?? 0));
         }
-        case "nth_value": {
-          const nth = amountOf(call, row);
-          if (nth === null) return null;
-          const target = frame[Number(nth) - 1];
-          return target === undefined ? null : arg(target);
+        continue;
+      case "last_value":
+        for (let i = 0; i < n; i++) {
+          const segs = frameSegments(call.frame, i);
+          setOut(i, segs === 0 ? null : arg(segHi[segs - 1] ?? 0));
         }
-      }
-      const present = frame.map(arg).filter((v): v is Exclude<Value, null> => v !== null);
-      switch (call.fn) {
-        case "count_star":
-          return BigInt(frame.length);
-        case "count":
-          return BigInt(present.length);
-      }
-      if (present.length === 0) return null;
-      if (call.fn === "min" || call.fn === "max") {
-        let best = present[0] ?? null;
-        for (const v of present) {
-          if (typeof v === "number" && typeof best === "number") {
-            if (Number.isNaN(v)) best = call.fn === "max" ? v : Number.isNaN(best) ? v : best;
-            else if (Number.isNaN(best)) best = call.fn === "min" ? v : best;
-            else if (call.fn === "max" ? v > best : v < best) best = v;
-          } else if (best !== null && (call.fn === "max" ? v > best : v < best)) best = v;
+        continue;
+      case "nth_value":
+        for (let i = 0; i < n; i++) {
+          const nthVal = amountOf(call, rows[i] ?? []);
+          if (nthVal === null) {
+            setOut(i, null);
+            continue;
+          }
+          const nth = Number(nthVal);
+          if (nth <= 0) {
+            setOut(i, null);
+            continue;
+          }
+          const segs = frameSegments(call.frame, i);
+          let rem = nth - 1;
+          let found: Value = null;
+          for (let s = 0; s < segs; s++) {
+            const lo = segLo[s] ?? 0;
+            const hi = segHi[s] ?? 0;
+            const len = hi - lo + 1;
+            if (rem < len) {
+              found = arg(lo + rem);
+              break;
+            }
+            rem -= len;
+          }
+          setOut(i, found);
         }
-        return best;
+        continue;
+      case "count_star":
+        for (let i = 0; i < n; i++) {
+          const segs = frameSegments(call.frame, i);
+          let total = 0;
+          for (let s = 0; s < segs; s++) total += (segHi[s] ?? 0) - (segLo[s] ?? 0) + 1;
+          setOut(i, BigInt(total));
+        }
+        continue;
+      case "count": {
+        const nonNull = new Int32Array(n + 1);
+        for (let i = 0; i < n; i++) nonNull[i + 1] = (nonNull[i] ?? 0) + (arg(i) !== null ? 1 : 0);
+        for (let i = 0; i < n; i++) {
+          const segs = frameSegments(call.frame, i);
+          let total = 0;
+          for (let s = 0; s < segs; s++)
+            total += (nonNull[(segHi[s] ?? 0) + 1] ?? 0) - (nonNull[segLo[s] ?? 0] ?? 0);
+          setOut(i, BigInt(total));
+        }
+        continue;
       }
-      if (typeof present[0] === "bigint") {
-        const sum = present.reduce<bigint>((a, v) => a + (v as bigint), 0n);
-        return call.fn === "sum" ? sum : Number(sum) / present.length;
+      case "min":
+      case "max": {
+        const isMax = call.fn === "max";
+        const frame = call.frame;
+        const isPrefix =
+          frame === null ||
+          (frame.start.kind === "unbounded-preceding" && frame.exclude === "no-others");
+        const isSuffix =
+          frame !== null &&
+          frame.end.kind === "unbounded-following" &&
+          frame.exclude === "no-others";
+        if (isPrefix) {
+          const prefixBest: Value[] = new Array<Value>(n);
+          let best: Exclude<Value, null> | null = null;
+          for (let i = 0; i < n; i++) {
+            const v = arg(i);
+            if (v !== null) best = best === null || isBetter(v, best, isMax) ? v : best;
+            prefixBest[i] = best;
+          }
+          for (let i = 0; i < n; i++) {
+            const segs = frameSegments(frame, i);
+            setOut(i, segs === 0 ? null : (prefixBest[segHi[0] ?? 0] ?? null));
+          }
+        } else if (isSuffix) {
+          const suffixBest: Value[] = new Array<Value>(n);
+          let best: Exclude<Value, null> | null = null;
+          for (let i = n - 1; i >= 0; i--) {
+            const v = arg(i);
+            // Backward fold: earlier rows win ties (matching left-to-right -0 vs +0).
+            if (v !== null) best = best === null || !isBetter(best, v, isMax) ? v : best;
+            suffixBest[i] = best;
+          }
+          for (let i = 0; i < n; i++) {
+            const segs = frameSegments(frame, i);
+            setOut(i, segs === 0 ? null : (suffixBest[segLo[0] ?? 0] ?? null));
+          }
+        } else {
+          for (let i = 0; i < n; i++) {
+            const segs = frameSegments(frame, i);
+            let best: Exclude<Value, null> | null = null;
+            for (let s = 0; s < segs; s++) {
+              const lo = segLo[s] ?? 0;
+              const hi = segHi[s] ?? 0;
+              for (let c = lo; c <= hi; c++) {
+                const v = arg(c);
+                if (v !== null) best = best === null || isBetter(v, best, isMax) ? v : best;
+              }
+            }
+            setOut(i, best);
+          }
+        }
+        continue;
       }
-      let sum = 0;
-      for (const v of present) sum += Number(v);
-      if (call.fn === "sum") return call.type.kind === "int64" ? BigInt(sum) : sum;
-      return sum / present.length;
-    }),
-  );
+      case "sum":
+      case "avg": {
+        const isSum = call.fn === "sum";
+        const frame = call.frame;
+        let firstKind: "none" | "bigint" | "number" = "none";
+        for (let i = 0; i < n; i++) {
+          const v = arg(i);
+          if (v !== null) {
+            firstKind = typeof v === "bigint" ? "bigint" : "number";
+            break;
+          }
+        }
+        if (firstKind === "none") {
+          for (let i = 0; i < n; i++) setOut(i, null);
+          continue;
+        }
+        const nonNull = new Int32Array(n + 1);
+        if (firstKind === "bigint") {
+          const prefixBig: bigint[] = new Array<bigint>(n + 1);
+          prefixBig[0] = 0n;
+          for (let i = 0; i < n; i++) {
+            const v = arg(i);
+            const prevCount = nonNull[i] ?? 0;
+            const prevSum = prefixBig[i] ?? 0n;
+            if (v !== null) {
+              nonNull[i + 1] = prevCount + 1;
+              prefixBig[i + 1] = prevSum + (v as bigint);
+            } else {
+              nonNull[i + 1] = prevCount;
+              prefixBig[i + 1] = prevSum;
+            }
+          }
+          for (let i = 0; i < n; i++) {
+            const segs = frameSegments(frame, i);
+            let cnt = 0;
+            let sum = 0n;
+            for (let s = 0; s < segs; s++) {
+              const lo = segLo[s] ?? 0;
+              const hi1 = (segHi[s] ?? 0) + 1;
+              cnt += (nonNull[hi1] ?? 0) - (nonNull[lo] ?? 0);
+              sum += (prefixBig[hi1] ?? 0n) - (prefixBig[lo] ?? 0n);
+            }
+            setOut(i, cnt === 0 ? null : isSum ? sum : Number(sum) / cnt);
+          }
+        } else {
+          const isPrefix =
+            frame === null ||
+            (frame.start.kind === "unbounded-preceding" && frame.exclude === "no-others");
+          const asInt64 = isSum && call.type.kind === "int64";
+          if (isPrefix) {
+            const prefixNum = new Float64Array(n + 1);
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+              const v = arg(i);
+              const prevCount = nonNull[i] ?? 0;
+              if (v !== null) {
+                nonNull[i + 1] = prevCount + 1;
+                acc += Number(v);
+              } else {
+                nonNull[i + 1] = prevCount;
+              }
+              prefixNum[i + 1] = acc;
+            }
+            for (let i = 0; i < n; i++) {
+              const segs = frameSegments(frame, i);
+              if (segs === 0) {
+                setOut(i, null);
+                continue;
+              }
+              const hi1 = (segHi[0] ?? 0) + 1;
+              const cnt = nonNull[hi1] ?? 0;
+              if (cnt === 0) {
+                setOut(i, null);
+                continue;
+              }
+              const sum = prefixNum[hi1] ?? 0;
+              setOut(i, isSum ? (asInt64 ? BigInt(sum) : sum) : sum / cnt);
+            }
+          } else {
+            for (let i = 0; i < n; i++) {
+              const segs = frameSegments(frame, i);
+              let cnt = 0;
+              let sum = 0;
+              for (let s = 0; s < segs; s++) {
+                const lo = segLo[s] ?? 0;
+                const hi = segHi[s] ?? 0;
+                for (let c = lo; c <= hi; c++) {
+                  const v = arg(c);
+                  if (v !== null) {
+                    cnt++;
+                    sum += Number(v);
+                  }
+                }
+              }
+              setOut(i, cnt === 0 ? null : isSum ? (asInt64 ? BigInt(sum) : sum) : sum / cnt);
+            }
+          }
+        }
+        continue;
+      }
+    }
+  }
+  return out;
 }
 
 function fallbackValue(call: WindowFunctionSpec): Value {
@@ -373,23 +702,23 @@ export function checkWindow(spec: WindowSpec, input: readonly Row[], output: rea
         order = compareKey(prev[key.column] ?? null, row[key.column] ?? null, key);
         if (order !== 0) break;
       }
-      expect(order).toBeLessThanOrEqual(0);
+      if (order > 0) expect(order).toBeLessThanOrEqual(0);
       if (sameKeys(prev, row, partKeys)) continue;
     }
     const partition = output.slice(start, i);
     const name = JSON.stringify(spec.partitionBy.map((c) => String(partition[0]?.[c] ?? null)));
-    expect(seen.has(name)).toBe(false);
+    if (seen.has(name)) expect(seen.has(name)).toBe(false);
     seen.add(name);
-    const expected = oracle(
-      spec,
-      partition.map((r) => r.slice(0, width)),
-    );
-    partition.forEach((r, j) => {
-      const actual = r.slice(width);
+    const expected = oracle(spec, partition);
+    const fnCount = spec.functions.length;
+    for (let j = 0; j < partition.length; j++) {
+      const r = partition[j] ?? [];
       const want = expected[j] ?? [];
-      actual.forEach((value, f) => {
-        const call = spec.functions[f];
+      for (let f = 0; f < fnCount; f++) {
+        const value = r[width + f];
         const w = want[f] ?? null;
+        if (Object.is(value, w)) continue;
+        const call = spec.functions[f];
         const label = `${call?.fn ?? "?"} row ${String(j)} of partition ${name} (frame ${JSON.stringify(call?.frame)})`;
         if (
           process.env.WINDOW_DEBUG === "1" &&
@@ -405,8 +734,8 @@ export function checkWindow(spec: WindowSpec, input: readonly Row[], output: rea
         if (typeof value === "number" && typeof w === "number" && Number.isNaN(w))
           expect(Number.isNaN(value), label).toBe(true);
         else expect(value, label).toEqual(w);
-      });
-    });
+      }
+    }
     start = i;
   }
 }
@@ -671,16 +1000,29 @@ describe("window: the grouped sort against the oracle (window-sort.ts)", () => {
         if (!tight) {
           const sorted = await runWindow({ ...spec, sortPath: "sort" }, rows, options);
           expect(sorted.profile.groupedRows).toBe(0);
-          const key = (row: readonly unknown[]) =>
-            JSON.stringify(row, (_, v: unknown) => (typeof v === "bigint" ? `${String(v)}n` : v));
-          const order = (rowsOf: ReadonlyArray<readonly unknown[]>) =>
-            new Map(rowsOf.map((row) => [row[ID], key(row)]));
-          const mine = order(result.rows);
-          const theirs = order(sorted.rows);
           // Peer-order-dependent functions (row_number, first_value, …) may differ among
           // peers: compare only when the order is total (ID is a key).
-          if (orderBy.some((k) => k.column === ID))
-            for (const [id, row] of mine) expect(row, `id ${String(id)}`).toBe(theirs.get(id));
+          if (orderBy.some((k) => k.column === ID)) {
+            const key = (row: readonly unknown[]) =>
+              JSON.stringify(row, (_, v: unknown) => (typeof v === "bigint" ? `${String(v)}n` : v));
+            const theirs = new Map(sorted.rows.map((row) => [row[ID], row]));
+            for (const row of result.rows) {
+              const id = row[ID];
+              const other = theirs.get(id);
+              let same = other?.length === row.length;
+              if (same && other !== undefined) {
+                for (let c = 0; c < row.length; c++)
+                  if (!Object.is(row[c], other[c])) {
+                    same = false;
+                    break;
+                  }
+              }
+              if (!same)
+                expect(key(row), `id ${String(id)}`).toBe(
+                  other === undefined ? undefined : key(other),
+                );
+            }
+          }
         }
       }
       expect(grouped).toBeGreaterThan(10);
