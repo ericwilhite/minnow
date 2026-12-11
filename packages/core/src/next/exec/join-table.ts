@@ -249,19 +249,30 @@ export class JoinTable {
     if (fast)
       for (let k = 0; k < store.chunkCount; k++) {
         const vector = store.chunk(column, k);
-        const values = directValues(vector, floating);
-        if (values === null) {
-          if (floating) return undefined;
-          break;
+        if (!floating && vector.data.layout === "i32") {
+          const iv = vector.data.values;
+          const len = vector.length;
+          for (let i = 0; i < len; i++) {
+            const value = iv[i] ?? 0;
+            if (value < min) min = value;
+            if (value > max) max = value;
+          }
+        } else {
+          const values = directValues(vector, floating);
+          if (values === null) {
+            if (floating) return undefined;
+            break;
+          }
+          const len = vector.length;
+          for (let i = 0; i < len; i++) {
+            const value = values[i] ?? 0;
+            if (floating && !Number.isSafeInteger(value)) return undefined;
+            if (value < min) min = value;
+            if (value > max) max = value;
+          }
+          // The span can only grow. Do not certify more chunks of an already sparse float build.
+          if (floating && max - min + 1 > limit) return undefined;
         }
-        for (let i = 0; i < vector.length; i++) {
-          const value = values[i] ?? 0;
-          if (floating && !Number.isSafeInteger(value)) return undefined;
-          if (value < min) min = value;
-          if (value > max) max = value;
-        }
-        // The span can only grow. Do not certify more chunks of an already sparse float build.
-        if (floating && max - min + 1 > limit) return undefined;
         if (slice.due()) yield;
       }
     else
@@ -363,18 +374,51 @@ export class JoinTable {
         if (dup !== 0) this.unique = false;
         if (store.chunkCount === 0) return true;
       } else {
+        let next = this.next;
         for (let k = 0; k < store.chunkCount; k++) {
           const vector = store.chunk(column, k);
-          const values = directValues(vector, floating);
-          if (values === null) break;
+          const len = vector.length;
           const base = k * store.chunkRows;
-          for (let i = 0; i < vector.length; i++) {
-            const index = (values[i] ?? 0) - min;
-            const head = heads[index] ?? 0;
-            if (head !== 0 && !this.#linkDuplicate(base + i, head)) return false;
-            heads[index] = base + i + 1;
+          if (!floating && vector.data.layout === "i32") {
+            const iv = vector.data.values;
+            if (next !== null) {
+              for (let i = 0; i < len; i++) {
+                const index = (iv[i] ?? 0) - min;
+                next[base + i] = heads[index] ?? 0;
+                heads[index] = base + i + 1;
+              }
+            } else {
+              for (let i = 0; i < len; i++) {
+                const index = (iv[i] ?? 0) - min;
+                const head = heads[index] ?? 0;
+                if (head !== 0) {
+                  if (!this.#linkDuplicate(base + i, head)) return false;
+                  next = this.next;
+                  heads[index] = base + i + 1;
+                  if (next !== null) {
+                    for (i++; i < len; i++) {
+                      const idx = (iv[i] ?? 0) - min;
+                      next[base + i] = heads[idx] ?? 0;
+                      heads[idx] = base + i + 1;
+                    }
+                  }
+                  break;
+                }
+                heads[index] = base + i + 1;
+              }
+            }
+          } else {
+            const values = directValues(vector, floating);
+            if (values === null) break;
+            for (let i = 0; i < len; i++) {
+              const index = (values[i] ?? 0) - min;
+              const head = heads[index] ?? 0;
+              if (head !== 0 && !this.#linkDuplicate(base + i, head)) return false;
+              heads[index] = base + i + 1;
+            }
+            next = this.next;
           }
-          this.inserted += vector.length;
+          this.inserted += len;
           startChunk = k + 1;
           if (k === store.chunkCount - 1) return true;
           if (slice.due()) yield;

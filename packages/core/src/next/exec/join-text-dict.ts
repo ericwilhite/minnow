@@ -438,6 +438,11 @@ export class ProbeTextDict {
     return true;
   }
 
+  /** Charged output code buffer for fused dictionary gather, or null if refused. */
+  ensureOutCodes(): Int32Array | null {
+    return this.#ensureOut() ? this.#outCodes : null;
+  }
+
   /**
    * Gathers `source` for `pairProbe[0 .. count)` into a `DictionaryVector`, or returns `null`
    * when the caller should fall back to `probeOut.append`.
@@ -507,6 +512,8 @@ export class ProbeTextDict {
     let anyNull = false;
     let prevRow = -1;
     let prevCode = -1;
+    const srcView = new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
+    const dictView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
     for (let i = 0; i < count; i++) {
       const row = pairProbe[i] ?? 0;
@@ -537,38 +544,89 @@ export class ProbeTextDict {
       const from = srcOffsets[row] ?? 0;
       const to = srcOffsets[row + 1] ?? 0;
       const vLen = to - from;
-      let s = fnv1a(srcBytes, from, to) & DICT_MASK;
-      let code: number;
-      for (;;) {
-        const cand = slots[s] ?? -1;
-        if (cand < 0) {
-          if (size >= MAX_JOIN_DICT_ENTRIES || used + vLen > MAX_JOIN_DICT_BYTES) {
-            // Leave any previously emitted snapshot's prefix untouched; disable flat encoding.
-            this.#flatDisabled = true;
-            if (this.#snapshot === null) {
-              // Nothing was ever emitted from this table, so free its bytes immediately.
-              this.#charge.free(this.#tableCharged);
-              this.#tableCharged = 0;
-              this.#slots = EMPTY_I32;
-              this.#offsets = EMPTY_I32;
-              this.#bytes = EMPTY_U8;
+      let code = -1;
+      if (size > 0 && size <= 8) {
+        if (vLen >= 4 && vLen <= 8) {
+          const w0 = srcView.getInt32(from, true);
+          const w1 = srcView.getInt32(to - 4, true);
+          for (let cand = 0; cand < size; cand++) {
+            const cStart = offsets[cand] ?? 0;
+            const cEnd = offsets[cand + 1] ?? 0;
+            if (
+              cEnd - cStart === vLen &&
+              dictView.getInt32(cStart, true) === w0 &&
+              dictView.getInt32(cEnd - 4, true) === w1
+            ) {
+              code = cand;
+              break;
             }
-            return null;
           }
-          code = size++;
-          slots[s] = code;
-          for (let b = 0; b < vLen; b++) bytes[used + b] = srcBytes[from + b] ?? 0;
-          used += vLen;
-          offsets[size] = used;
-          break;
+        } else if (vLen >= 9 && vLen <= 12) {
+          const w0 = srcView.getInt32(from, true);
+          const w1 = srcView.getInt32(from + 4, true);
+          const w2 = srcView.getInt32(to - 4, true);
+          for (let cand = 0; cand < size; cand++) {
+            const cStart = offsets[cand] ?? 0;
+            const cEnd = offsets[cand + 1] ?? 0;
+            if (
+              cEnd - cStart === vLen &&
+              dictView.getInt32(cStart, true) === w0 &&
+              dictView.getInt32(cStart + 4, true) === w1 &&
+              dictView.getInt32(cEnd - 4, true) === w2
+            ) {
+              code = cand;
+              break;
+            }
+          }
+        } else {
+          const b0 = vLen > 0 ? (srcBytes[from] ?? 0) : 0;
+          for (let cand = 0; cand < size; cand++) {
+            const cStart = offsets[cand] ?? 0;
+            const cEnd = offsets[cand + 1] ?? 0;
+            if (
+              cEnd - cStart === vLen &&
+              (vLen === 0 ||
+                (bytes[cStart] === b0 && bytesMatch(bytes, cStart, srcBytes, from, vLen)))
+            ) {
+              code = cand;
+              break;
+            }
+          }
         }
-        const cStart = offsets[cand] ?? 0;
-        const cEnd = offsets[cand + 1] ?? 0;
-        if (cEnd - cStart === vLen && bytesMatch(bytes, cStart, srcBytes, from, vLen)) {
-          code = cand;
-          break;
+      }
+      if (code < 0) {
+        let s = fnv1a(srcBytes, from, to) & DICT_MASK;
+        for (;;) {
+          const cand = slots[s] ?? -1;
+          if (cand < 0) {
+            if (size >= MAX_JOIN_DICT_ENTRIES || used + vLen > MAX_JOIN_DICT_BYTES) {
+              // Leave any previously emitted snapshot's prefix untouched; disable flat encoding.
+              this.#flatDisabled = true;
+              if (this.#snapshot === null) {
+                // Nothing was ever emitted from this table, so free its bytes immediately.
+                this.#charge.free(this.#tableCharged);
+                this.#tableCharged = 0;
+                this.#slots = EMPTY_I32;
+                this.#offsets = EMPTY_I32;
+                this.#bytes = EMPTY_U8;
+              }
+              return null;
+            }
+            code = size++;
+            slots[s] = code;
+            for (let b = 0; b < vLen; b++) bytes[used + b] = srcBytes[from + b] ?? 0;
+            used += vLen;
+            offsets[size] = used;
+            break;
+          }
+          const cStart = offsets[cand] ?? 0;
+          const cEnd = offsets[cand + 1] ?? 0;
+          if (cEnd - cStart === vLen && bytesMatch(bytes, cStart, srcBytes, from, vLen)) {
+            code = cand;
+            break;
+          }
+          s = (s + 1) & DICT_MASK;
         }
-        s = (s + 1) & DICT_MASK;
       }
       prevCode = code;
       outCodes[i] = code;

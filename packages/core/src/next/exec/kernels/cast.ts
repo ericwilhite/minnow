@@ -52,6 +52,7 @@ import { castRefusal } from "./bindings.js";
 import { EnumCast } from "./enum.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
 import {
+  IDENTITY,
   nullConstant,
   countIn,
   rowsIn,
@@ -347,6 +348,120 @@ class ToFloat extends CastNode {
 /** 10^k for k ≤ 22, each exact in a double. */
 const POW10 = Array.from({ length: 23 }, (_, k) => 10 ** k);
 const MAX_SAFE_BIG = BigInt(MAX_SAFE);
+const FLOAT_DEC_OUT = { coefficient: 0, scale: 0 };
+
+/**
+ * Exact zero-BigInt path for `floatToDecimal(x, significant)` when the formatted mantissa fits in
+ * safe integers and `0 <= scale <= 300`. Matches PostgreSQL's 15/6 significant-digit rounding and
+ * binary tie-to-even adjustment bit-for-bit; returns false to delegate extreme exponents to
+ * `floatToDecimal`.
+ */
+function floatToSafeDecimal(x: number, significant: number): boolean {
+  const magnitude = x < 0 ? -x : x;
+  if (magnitude === 0) {
+    FLOAT_DEC_OUT.coefficient = 0;
+    FLOAT_DEC_OUT.scale = 0;
+    return true;
+  }
+  if (significant === 15) {
+    // Exact integer below 10^15: always represents itself at 15 significant digits with scale 0.
+    if (magnitude < 1e15 && Math.trunc(magnitude) === magnitude) {
+      FLOAT_DEC_OUT.coefficient = x < 0 ? -magnitude : magnitude;
+      FLOAT_DEC_OUT.scale = 0;
+      return true;
+    }
+    // Exact 1–4 decimal-place fast path: for any rational r = k / 10^d with r < 10^12, half the
+    // 15-significant-digit ULP on both sides of r is >= 5e-16 * r, while the two-step float64
+    // rounding error |q - r| is <= 1.3e-16 * r. Thus |magnitude - q| <= 2.5e-16 * magnitude proves
+    // |magnitude - r| < 3.8e-16 * r < 5e-16 * r, strictly inside r's 15-digit rounding cell.
+    if (magnitude >= 1e-4 && magnitude < 1e12) {
+      const k2 = Math.round(magnitude * 100);
+      if (Math.abs(magnitude - k2 * 0.01) <= 2.5e-16 * magnitude) {
+        let coeff = k2;
+        let scale = 2;
+        if (coeff % 10 === 0) {
+          coeff /= 10;
+          scale = 1;
+          if (coeff % 10 === 0) {
+            coeff /= 10;
+            scale = 0;
+          }
+        }
+        FLOAT_DEC_OUT.coefficient = x < 0 ? -coeff : coeff;
+        FLOAT_DEC_OUT.scale = scale;
+        return true;
+      }
+      if (magnitude < 1e10) {
+        const k4 = Math.round(magnitude * 10_000);
+        if (Math.abs(magnitude - k4 * 1e-4) <= 2.5e-16 * magnitude) {
+          let coeff = k4;
+          let scale = 4;
+          while (scale > 0 && coeff % 10 === 0) {
+            coeff /= 10;
+            scale--;
+          }
+          FLOAT_DEC_OUT.coefficient = x < 0 ? -coeff : coeff;
+          FLOAT_DEC_OUT.scale = scale;
+          return true;
+        }
+      }
+    }
+  }
+  const text = magnitude.toPrecision(significant);
+  const len = text.length;
+  let coeff = 0;
+  let fracLen = 0;
+  let seenDot = false;
+  let exp = 0;
+  let i = 0;
+  for (; i < len; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch >= 48 && ch <= 57) {
+      coeff = coeff * 10 + (ch - 48);
+      if (seenDot) fracLen++;
+    } else if (ch === 46) {
+      seenDot = true;
+    } else if (ch === 101 || ch === 69) {
+      i++;
+      let negExp = false;
+      if (i < len) {
+        const sign = text.charCodeAt(i);
+        if (sign === 45) {
+          negExp = true;
+          i++;
+        } else if (sign === 43) {
+          i++;
+        }
+      }
+      for (; i < len; i++) exp = exp * 10 + (text.charCodeAt(i) - 48);
+      if (negExp) exp = -exp;
+      break;
+    } else {
+      return false;
+    }
+  }
+  let scale = fracLen - exp;
+  if (scale < 0 || scale > 300 || !Number.isSafeInteger(coeff)) return false;
+  if (coeff % 2 !== 0) {
+    let u = 2 * coeff - 1;
+    let divisible = true;
+    for (let p = 0; p < scale; p++) {
+      if (u % 5 !== 0) {
+        divisible = false;
+        break;
+      }
+      u /= 5;
+    }
+    if (divisible && u * 2 ** -(scale + 1) === magnitude) coeff--;
+  }
+  while (scale > 0 && coeff % 10 === 0) {
+    coeff /= 10;
+    scale--;
+  }
+  FLOAT_DEC_OUT.coefficient = x < 0 ? -coeff : coeff;
+  FLOAT_DEC_OUT.scale = scale;
+  return true;
+}
 
 class ToDecimal extends CastNode {
   /** Results by tier and specials: safe, safe + specials, wide, wide + specials. */
@@ -459,6 +574,62 @@ class ToDecimal extends CastNode {
     // Written only once a row of this batch is past the safe tier.
     let wide: bigint[] | null = null;
     let anySpecial = false;
+    if (
+      from === "float64" &&
+      this.#precision === null &&
+      target === null &&
+      value.form === "flat" &&
+      value.data.layout === "f64" &&
+      value.validity === null &&
+      scales !== null
+    ) {
+      const f64 = value.data.values;
+      const dense = rows === IDENTITY;
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (rows[k] ?? 0);
+        const x = f64[i] ?? 0;
+        if (x === x && x !== Infinity && x !== -Infinity && floatToSafeDecimal(x, 15)) {
+          safe[i] = FLOAT_DEC_OUT.coefficient;
+          scales[i] = FLOAT_DEC_OUT.scale;
+          if (wide !== null) wide[i] = BigInt(FLOAT_DEC_OUT.coefficient);
+          continue;
+        }
+        let special = 0;
+        if (x !== x) special = 1;
+        else if (x === Infinity) special = 2;
+        else if (x === -Infinity) special = 3;
+        if (special !== 0) {
+          specials ??= this.#specials = new Uint8Array(capacity);
+          specials[i] = special;
+          anySpecial = true;
+          scales[i] = 0;
+          safe[i] = 0;
+          if (wide !== null) wide[i] = 0n;
+          continue;
+        }
+        const { coefficient: big, scale: s } = floatToDecimal(x, 15);
+        scales[i] = s;
+        if (big >= -MAX_SAFE_BIG && big <= MAX_SAFE_BIG) {
+          const n = Number(big);
+          safe[i] = n;
+          if (wide !== null) wide[i] = big;
+          continue;
+        }
+        if (wide === null) {
+          wide = this.#wide ??= new Array<bigint>(capacity).fill(0n);
+          this.#wideDirty = true;
+          for (let j = 0; j < k; j++) {
+            const at = dense ? j : (rows[j] ?? 0);
+            wide[at] = BigInt(safe[at] ?? 0);
+          }
+        }
+        wide[i] = big;
+      }
+      const out = this.#output(wide !== null, anySpecial);
+      out.length = length;
+      out.validity = null;
+      return out;
+    }
     const read = from === "decimal" ? null : readerOf(value);
     for (let k = 0; k < count; k++) {
       const i = rows[k] ?? 0;
@@ -486,6 +657,10 @@ class ToDecimal extends CastNode {
           if (x !== x) special = 1;
           else if (x === Infinity) special = 2;
           else if (x === -Infinity) special = 3;
+          else if (floatToSafeDecimal(x, from === "float32" ? 6 : 15)) {
+            n = FLOAT_DEC_OUT.coefficient;
+            s = FLOAT_DEC_OUT.scale;
+          }
           // PostgreSQL: float8 → numeric through 15 significant digits, float4 through 6.
           else ({ coefficient: big, scale: s } = floatToDecimal(x, from === "float32" ? 6 : 15));
         } else if (typeof raw === "bigint") big = raw;

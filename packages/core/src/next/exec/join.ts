@@ -784,6 +784,7 @@ class Level {
   groupNulls: Int32Array | null = null;
   hasBuildTestNull = false;
   #extraBytes = 0;
+  #flatFastBytes = 0;
   /** What the table, match flags and mark groups are charged to (see `buildTable`). */
   #tableCharge: ByteCharge;
   #closed = false;
@@ -1181,8 +1182,16 @@ class Level {
         continue;
       }
       if (!store.hasNulls(col) && chunkCount > 0 && shared.buildPart.tier(j) === 0) {
-        const fast = extractBuildFastCol(store, col, chunkCount);
+        const fast = extractBuildFastCol(
+          store,
+          col,
+          chunkCount,
+          allowDict && this.level === 0 && chunkCount > 1 && store.rows <= 8_192
+            ? this.#tableCharge
+            : null,
+        );
         if (fast !== null) {
+          this.#flatFastBytes += fast.ownedBytes;
           this.buildFast[j] = fast;
           continue;
         }
@@ -1209,6 +1218,22 @@ class Level {
         this.allBuildFast = false;
         freed = true;
       }
+    }
+    if (this.#flatFastBytes > 0) {
+      for (let j = 0; j < this.buildFast.length; j++) {
+        const fast = this.buildFast[j];
+        if (fast !== null && fast !== undefined && fast.ownedBytes > 0) {
+          this.buildFast[j] = {
+            layout: fast.layout,
+            single: null,
+            chunks: fast.chunks,
+            ownedBytes: 0,
+          };
+        }
+      }
+      this.#tableCharge.free(this.#flatFastBytes);
+      this.#flatFastBytes = 0;
+      freed = true;
     }
     return freed;
   }
@@ -2368,6 +2393,25 @@ class Prober {
       }
       chain = 0;
     } else if (identity) {
+      // Fused chain-walk + gather for inner non-unique joins with no residual: bypasses pairProbe
+      // and pairBuild, hoisting the probe value/code outside the inner chain loop and sharing
+      // chunk lookup across build columns (e.g. S_m2m, S_fact_fact, S_q10).
+      if (
+        n === 0 &&
+        shared.kind === "inner" &&
+        shared.spec.residual === null &&
+        level.matched === null &&
+        !shared.trackRowState &&
+        level.allBuildFast &&
+        level.level === 0 &&
+        level.parts === null &&
+        (batch.length > 1 || level.store.rows > 1) &&
+        shared.probeGatherColumns.length === 1 &&
+        (shared.gatherColumns.length === 1 || shared.gatherColumns.length === 2)
+      ) {
+        const fusedStep = this.#emitChainedFast(batch, level, heads, next, count);
+        if (fusedStep !== null) return fusedStep;
+      }
       while (chain !== 0 && n < BATCH_ROWS) {
         const bRow = chain - 1;
         pairProbe[n] = pk;
@@ -2437,6 +2481,368 @@ class Prober {
         shared.kind === "mark" ? 4 : shared.kind === "inner" || shared.kind === "right" ? 9 : 5;
     }
     return step;
+  }
+
+  /**
+   * Fused chain-walk + gather for inner non-unique joins with 1 probe gather column and 1–2 fast
+   * fixed-width build columns (no residual, level 0, identity selection). Writes directly into
+   * already-charged output chunks / ProbeTextDict codes without populating pairProbe or pairBuild.
+   * Returns null to fall back to the general pair-gather path.
+   */
+  #emitChainedFast(
+    batch: Batch,
+    level: Level,
+    heads: Int32Array,
+    next: Int32Array,
+    count: number,
+  ): Step | null {
+    const shared = this.shared;
+    const pColIdx = shared.probeGatherColumns[0] ?? 0;
+    const pSrc = batch.columns[pColIdx];
+    if (pSrc === undefined) return null;
+    const gLen = shared.gatherColumns.length;
+    const bFast0 = level.buildFast[0];
+    if (bFast0 === null || bFast0 === undefined || level.buildDicts[0] !== null) return null;
+    const bFast1 = gLen === 2 ? (level.buildFast[1] ?? null) : null;
+    if (gLen === 2 && (bFast1 === null || level.buildDicts[1] !== null)) return null;
+
+    const pValid =
+      pSrc.form !== "constant" &&
+      (pSrc.validity === null || isAllValid(pSrc.validity, batch.length));
+    const isDictProbe = pSrc.form === "dictionary" && pValid;
+    const isFlatI32Probe = pSrc.form === "flat" && pValid && pSrc.data.layout === "i32";
+    if (!isDictProbe && !isFlatI32Probe) return null;
+
+    const pDict = isDictProbe ? (shared.probeDicts[0] ?? null) : null;
+    const outCodes = isDictProbe ? (pDict?.ensureOutCodes() ?? null) : null;
+    if (isDictProbe && outCodes === null) return null;
+
+    const buildOut = shared.buildPart;
+    if (buildOut.chunkCount === 0) buildOut.vectors();
+    const bDst0 = buildOut.chunk(0, 0);
+    if (bFast0.layout !== bDst0.data.layout) return null;
+    const bDst1 = gLen === 2 ? buildOut.chunk(1, 0) : null;
+    if (gLen === 2 && (bDst1 === null || bFast1?.layout !== bDst1.data.layout)) return null;
+
+    const chunkShift = level.store.chunkShift;
+    const chunkMask = level.store.chunkMask;
+    let pk = this.#pk;
+    let chain = this.#chain;
+    let n = 0;
+
+    let probeVec: Vector;
+    if (gLen === 1 && isFlatI32Probe && bFast0.layout === "i32" && bDst0.data.layout === "i32") {
+      const probeOut = shared.probeOut;
+      if (probeOut.chunkCount === 0) probeOut.vectors();
+      const pDst = probeOut.chunk(0, 0);
+      if (pDst.data.layout !== "i32") return null;
+      const ps = pSrc.data.values;
+      const pd = pDst.data.values;
+      const bd0 = bDst0.data.values;
+      const single0 = bFast0.single as Int32Array | null;
+      if (single0 !== null) {
+        if (chain !== 0) {
+          const pv = ps[pk] ?? 0;
+          while (chain !== 0 && n < BATCH_ROWS) {
+            const bRow = chain - 1;
+            pd[n] = pv;
+            bd0[n] = single0[bRow] ?? 0;
+            n++;
+            chain = next[bRow] ?? 0;
+          }
+          if (chain === 0) pk++;
+        }
+        while (n < BATCH_ROWS && pk < count) {
+          let cur = heads[pk] ?? 0;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const pv = ps[pk] ?? 0;
+          do {
+            const bRow = cur - 1;
+            pd[n] = pv;
+            bd0[n] = single0[bRow] ?? 0;
+            n++;
+            cur = next[bRow] ?? 0;
+          } while (cur !== 0 && n < BATCH_ROWS);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+      } else {
+        const chunks0 = bFast0.chunks as readonly Int32Array[];
+        if (chain !== 0) {
+          const pv = ps[pk] ?? 0;
+          while (chain !== 0 && n < BATCH_ROWS) {
+            const bRow = chain - 1;
+            pd[n] = pv;
+            bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+            n++;
+            chain = next[bRow] ?? 0;
+          }
+          if (chain === 0) pk++;
+        }
+        while (n < BATCH_ROWS && pk < count) {
+          let cur = heads[pk] ?? 0;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const pv = ps[pk] ?? 0;
+          do {
+            const bRow = cur - 1;
+            pd[n] = pv;
+            bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+            n++;
+            cur = next[bRow] ?? 0;
+          } while (cur !== 0 && n < BATCH_ROWS);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+      }
+      pDst.length = n;
+      pDst.validity = null;
+      probeOut.rows = n;
+      probeVec = pDst;
+    } else if (
+      gLen === 1 &&
+      isDictProbe &&
+      outCodes !== null &&
+      bFast0.layout === "i32" &&
+      bDst0.data.layout === "i32"
+    ) {
+      const pCodes = pSrc.codes;
+      const bd0 = bDst0.data.values;
+      const single0 = bFast0.single as Int32Array | null;
+      if (single0 !== null) {
+        if (chain !== 0) {
+          const pc = pCodes[pk] ?? 0;
+          while (chain !== 0 && n < BATCH_ROWS) {
+            const bRow = chain - 1;
+            outCodes[n] = pc;
+            bd0[n] = single0[bRow] ?? 0;
+            n++;
+            chain = next[bRow] ?? 0;
+          }
+          if (chain === 0) pk++;
+        }
+        while (n < BATCH_ROWS && pk < count) {
+          let cur = heads[pk] ?? 0;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const pc = pCodes[pk] ?? 0;
+          do {
+            const bRow = cur - 1;
+            outCodes[n] = pc;
+            bd0[n] = single0[bRow] ?? 0;
+            n++;
+            cur = next[bRow] ?? 0;
+          } while (cur !== 0 && n < BATCH_ROWS);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+      } else {
+        const chunks0 = bFast0.chunks as readonly Int32Array[];
+        if (chain !== 0) {
+          const pc = pCodes[pk] ?? 0;
+          while (chain !== 0 && n < BATCH_ROWS) {
+            const bRow = chain - 1;
+            outCodes[n] = pc;
+            bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+            n++;
+            chain = next[bRow] ?? 0;
+          }
+          if (chain === 0) pk++;
+        }
+        while (n < BATCH_ROWS && pk < count) {
+          let cur = heads[pk] ?? 0;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const pc = pCodes[pk] ?? 0;
+          do {
+            const bRow = cur - 1;
+            outCodes[n] = pc;
+            bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+            n++;
+            cur = next[bRow] ?? 0;
+          } while (cur !== 0 && n < BATCH_ROWS);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+      }
+      probeVec = {
+        form: "dictionary",
+        type: pSrc.type,
+        length: n,
+        validity: null,
+        codes: outCodes,
+        dictionary: pSrc.dictionary,
+        dictionaryId: pSrc.dictionaryId,
+      };
+    } else if (
+      gLen === 2 &&
+      isDictProbe &&
+      outCodes !== null &&
+      bFast0.layout === "i32" &&
+      bDst0.data.layout === "i32" &&
+      bFast1 !== null &&
+      bFast1.layout === "f64" &&
+      bDst1 !== null &&
+      bDst1.data.layout === "f64"
+    ) {
+      const pCodes = pSrc.codes;
+      const bd0 = bDst0.data.values;
+      const bd1 = bDst1.data.values;
+      const single0 = bFast0.single as Int32Array | null;
+      const single1 = bFast1.single as Float64Array | null;
+      if (single0 !== null && single1 !== null) {
+        if (chain !== 0) {
+          const pc = pCodes[pk] ?? 0;
+          while (chain !== 0 && n < BATCH_ROWS) {
+            const bRow = chain - 1;
+            outCodes[n] = pc;
+            bd0[n] = single0[bRow] ?? 0;
+            bd1[n] = single1[bRow] ?? 0;
+            n++;
+            chain = next[bRow] ?? 0;
+          }
+          if (chain === 0) pk++;
+        }
+        while (n < BATCH_ROWS && pk < count) {
+          let cur = heads[pk] ?? 0;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const pc = pCodes[pk] ?? 0;
+          do {
+            const bRow = cur - 1;
+            outCodes[n] = pc;
+            bd0[n] = single0[bRow] ?? 0;
+            bd1[n] = single1[bRow] ?? 0;
+            n++;
+            cur = next[bRow] ?? 0;
+          } while (cur !== 0 && n < BATCH_ROWS);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+      } else {
+        const chunks0 = bFast0.chunks as readonly Int32Array[];
+        const chunks1 = bFast1.chunks as readonly Float64Array[];
+        if (chain !== 0) {
+          const pc = pCodes[pk] ?? 0;
+          while (chain !== 0 && n < BATCH_ROWS) {
+            const bRow = chain - 1;
+            const ci = bRow >>> chunkShift;
+            const bi = bRow & chunkMask;
+            outCodes[n] = pc;
+            bd0[n] = chunks0[ci]?.[bi] ?? 0;
+            bd1[n] = chunks1[ci]?.[bi] ?? 0;
+            n++;
+            chain = next[bRow] ?? 0;
+          }
+          if (chain === 0) pk++;
+        }
+        while (n < BATCH_ROWS && pk < count) {
+          let cur = heads[pk] ?? 0;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const pc = pCodes[pk] ?? 0;
+          do {
+            const bRow = cur - 1;
+            const ci = bRow >>> chunkShift;
+            const bi = bRow & chunkMask;
+            outCodes[n] = pc;
+            bd0[n] = chunks0[ci]?.[bi] ?? 0;
+            bd1[n] = chunks1[ci]?.[bi] ?? 0;
+            n++;
+            cur = next[bRow] ?? 0;
+          } while (cur !== 0 && n < BATCH_ROWS);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+      }
+      probeVec = {
+        form: "dictionary",
+        type: pSrc.type,
+        length: n,
+        validity: null,
+        codes: outCodes,
+        dictionary: pSrc.dictionary,
+        dictionaryId: pSrc.dictionaryId,
+      };
+    } else {
+      return null;
+    }
+
+    this.#pk = pk;
+    this.#chain = chain;
+    if (n === 0) {
+      this.#phase = 9;
+      return DONE;
+    }
+    bDst0.length = n;
+    bDst0.validity = null;
+    if (bDst1 !== null) {
+      bDst1.length = n;
+      bDst1.validity = null;
+    }
+    buildOut.rows = n;
+
+    const probeWidth = shared.spec.probeTypes.length;
+    const buildWidth = shared.buildColumns.length;
+    const outCols = shared.outColumns;
+    for (let c = 0; c < probeWidth; c++) {
+      if (c === pColIdx) {
+        outCols[c] = probeVec;
+      } else {
+        const nulls = shared.probeNulls[c];
+        if (nulls === undefined) throw new RangeError("Unused probe column out of range");
+        outCols[c] = withLength(nulls, n);
+      }
+    }
+    let gIdx = 0;
+    for (let c = 0; c < buildWidth; c++) {
+      if (shared.unused.has(c)) {
+        const nulls = shared.buildNulls[c];
+        if (nulls === undefined) throw new RangeError("Unused build column out of range");
+        outCols[probeWidth + c] = withLength(nulls, n);
+        continue;
+      }
+      const p = shared.reuse[c] ?? -1;
+      if (p >= 0) {
+        outCols[probeWidth + c] = columnOf(outCols, p);
+        continue;
+      }
+      outCols[probeWidth + c] = gIdx === 0 ? bDst0 : (bDst1 ?? bDst0);
+      gIdx++;
+    }
+    if (pk >= count && chain === 0) this.#phase = 9;
+    return shared.emit({ length: n, columns: outCols, selection: null });
   }
 
   /**
@@ -2516,6 +2922,32 @@ class Prober {
         if (gatherLen > 0 && buildOut.chunkCount === 0) buildOut.vectors();
         const chunkShift = level.store.chunkShift;
         const chunkMask = level.store.chunkMask;
+        let fusedPair2Done = false;
+        if (
+          gatherLen === 2 &&
+          level.buildDicts[0] === null &&
+          level.buildDicts[1] === null &&
+          level.buildFast[0]?.layout === "i32" &&
+          level.buildFast[1]?.layout === "f64"
+        ) {
+          const fast0 = level.buildFast[0];
+          const fast1 = level.buildFast[1];
+          const dst0 = buildOut.chunk(0, 0);
+          const dst1 = buildOut.chunk(1, 0);
+          if (dst0.data.layout === "i32" && dst1.data.layout === "f64") {
+            gatherBuildFastPair2I32F64(
+              fast0,
+              fast1,
+              dst0,
+              dst1,
+              pairBuild,
+              n,
+              chunkShift,
+              chunkMask,
+            );
+            fusedPair2Done = true;
+          }
+        }
         let gIdx = 0;
         for (let c = 0; c < buildWidth; c++) {
           if (shared.unused.has(c)) {
@@ -2527,6 +2959,11 @@ class Prober {
           const p = shared.reuse[c] ?? -1;
           if (p >= 0) {
             outCols[probeWidth + c] = columnOf(pCols, p);
+            continue;
+          }
+          if (fusedPair2Done) {
+            outCols[probeWidth + c] = buildOut.chunk(gIdx, 0);
+            gIdx++;
             continue;
           }
           const dict = level.buildDicts[gIdx];
@@ -2899,6 +3336,7 @@ interface BuildFastCol {
   readonly layout: "i32" | "f64" | "f32" | "bool" | "int64";
   readonly single: FastArray | null;
   readonly chunks: readonly FastArray[];
+  readonly ownedBytes: number;
 }
 
 function fastArrayOf(vec: FlatVector): FastArray | null {
@@ -2920,6 +3358,7 @@ function extractBuildFastCol(
   store: ColumnStore,
   col: number,
   chunkCount: number,
+  flattenCharge: ByteCharge | null = null,
 ): BuildFastCol | null {
   const first = store.chunk(col, 0);
   const layout = first.data.layout;
@@ -2933,14 +3372,29 @@ function extractBuildFastCol(
     return null;
   const arr0 = fastArrayOf(first);
   if (arr0 === null) return null;
-  if (chunkCount === 1) return { layout, single: arr0, chunks: [arr0] };
+  if (chunkCount === 1) return { layout, single: arr0, chunks: [arr0], ownedBytes: 0 };
   const chunks: FastArray[] = [arr0];
   for (let k = 1; k < chunkCount; k++) {
     const arr = fastArrayOf(store.chunk(col, k));
     if (arr === null) return null;
     chunks.push(arr);
   }
-  return { layout, single: null, chunks };
+  if (flattenCharge !== null && (layout === "i32" || layout === "f64")) {
+    const rows = store.rows;
+    const bytes = rows * (layout === "i32" ? 4 : 8);
+    if (flattenCharge.allocate(bytes)) {
+      const flat = layout === "i32" ? new Int32Array(rows) : new Float64Array(rows);
+      let offset = 0;
+      for (let k = 0; k < chunkCount; k++) {
+        const len = store.chunk(col, k).length;
+        const src = chunks[k];
+        if (src !== undefined) flat.set(src.subarray(0, len), offset);
+        offset += len;
+      }
+      return { layout, single: flat, chunks, ownedBytes: bytes };
+    }
+  }
+  return { layout, single: null, chunks, ownedBytes: 0 };
 }
 
 function canReuseOuterKeys(
@@ -2982,7 +3436,7 @@ function isAllValid(validity: Uint32Array, length: number): boolean {
   }
   const rem = length & 31;
   if (rem > 0) {
-    const mask = (1 << rem) - 1;
+    const mask = ((1 << rem) >>> 0) - 1;
     if (((validity[full] ?? 0) & mask) !== mask) return false;
   }
   return true;
@@ -3052,6 +3506,45 @@ function gatherFlatFast(src: FlatVector, dst: FlatVector, rows: Uint16Array, n: 
     const s = sData.values;
     const d = dData.values;
     for (let i = 0; i < n; i++) d[i] = s[rows[i] ?? 0] ?? 0;
+  }
+}
+
+function gatherBuildFastPair2I32F64(
+  fast0: BuildFastCol,
+  fast1: BuildFastCol,
+  dst0: FlatVector,
+  dst1: FlatVector,
+  pairBuild: Int32Array,
+  n: number,
+  chunkShift: number,
+  chunkMask: number,
+): void {
+  dst0.length = n;
+  dst0.validity = null;
+  dst1.length = n;
+  dst1.validity = null;
+  const d0 = (dst0.data as { values: Int32Array }).values;
+  const d1 = (dst1.data as { values: Float64Array }).values;
+  const s0 = fast0.single as Int32Array | null;
+  const s1 = fast1.single as Float64Array | null;
+  if (s0 !== null && s1 !== null) {
+    for (let i = 0; i < n; i++) {
+      const b = pairBuild[i] ?? 0;
+      d0[i] = s0[b] ?? 0;
+      d1[i] = s1[b] ?? 0;
+    }
+    return;
+  }
+  const c0 = fast0.chunks as readonly Int32Array[];
+  const c1 = fast1.chunks as readonly Float64Array[];
+  for (let i = 0; i < n; i++) {
+    const b = pairBuild[i] ?? 0;
+    const ci = b >>> chunkShift;
+    const bi = b & chunkMask;
+    const ch0 = c0[ci];
+    const ch1 = c1[ci];
+    d0[i] = ch0 !== undefined ? (ch0[bi] ?? 0) : 0;
+    d1[i] = ch1 !== undefined ? (ch1[bi] ?? 0) : 0;
   }
 }
 
