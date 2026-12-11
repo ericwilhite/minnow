@@ -182,6 +182,31 @@ function preflight(rel: AggregateRel): void {
   }
 }
 
+const DENSE_ROWS_TAG = Symbol.for("minnow.next.denseRowsBuffer");
+
+/** True when `rows[0 .. count)` is strictly the contiguous range `[r0, rEnd)`. */
+function isContiguousRows(rows: Uint16Array, count: number, r0: number, rEnd: number): boolean {
+  if (rEnd - r0 !== count) return false;
+  if (count <= 1) return true;
+  if (
+    (rows.buffer as unknown as Record<symbol, unknown>)[DENSE_ROWS_TAG] === true &&
+    rows.byteOffset === r0 * 2
+  )
+    return true;
+  let i = 1;
+  for (; i + 3 < count; i += 4) {
+    if (
+      rows[i] !== r0 + i ||
+      rows[i + 1] !== r0 + i + 1 ||
+      rows[i + 2] !== r0 + i + 2 ||
+      rows[i + 3] !== r0 + i + 3
+    )
+      return false;
+  }
+  for (; i < count; i++) if (rows[i] !== r0 + i) return false;
+  return true;
+}
+
 export class AggregateOperator implements Operator {
   #layout: TypedLayout | null = null;
   readonly #layoutMembers = new Set<number>();
@@ -471,7 +496,9 @@ export class AggregateOperator implements Operator {
         call.filter === null && !call.distinct
           ? call.fn === "count_star" && call.args.length === 0
             ? null
-            : call.fn === "sum" && call.args.length === 1 && arg?.op === "column"
+            : (call.fn === "sum" || call.fn === "count") &&
+                call.args.length === 1 &&
+                arg?.op === "column"
               ? arg.index
               : undefined
           : undefined,
@@ -547,6 +574,9 @@ export class AggregateOperator implements Operator {
     columnsMap?: PageColumnMap,
   ): boolean {
     if (!this.acceptsPageScan || count === 0) return false;
+    const r0 = rows[0] ?? 0;
+    const rEnd = (rows[count - 1] ?? 0) + 1;
+    const contiguous = isContiguousRows(rows, count, r0, rEnd);
     for (const aggregate of this.#aggregates) {
       if (!aggregate.updates) continue;
       if (aggregate.sourceColumn === null) {
@@ -557,17 +587,26 @@ export class AggregateOperator implements Operator {
           columns[columnsMap?.pageColumn(aggregate.sourceColumn) ?? aggregate.sourceColumn]?.pages,
         type = aggregate.argument?.type;
       if (!pages?.pageEntry || !pages.consumePage || type === undefined) return false;
-      const [first, stop] = pages.pagesInRange(rows[0] ?? 0, (rows[count - 1] ?? 0) + 1);
-      let k = 0;
-      for (let page = first; page < stop && k < count; page++) {
-        const entry = pages.pageEntry(page),
-          end = entry.firstRow + entry.rowCount;
-        const start = k;
-        while (k < count && (rows[k] ?? 0) < end) k++;
-        if (k === start) continue;
-        if (!aggregate.accumulator.pageKernel?.(type, entry)) return false;
-        const check = aggregate.accumulator.pageCheck;
-        if (check && !pages.checkPage?.(page, check)) return false;
+      const [first, stop] = pages.pagesInRange(r0, rEnd);
+      if (contiguous) {
+        for (let page = first; page < stop; page++) {
+          const entry = pages.pageEntry(page);
+          if (!aggregate.accumulator.pageKernel?.(type, entry)) return false;
+          const check = aggregate.accumulator.pageCheck;
+          if (check && !pages.checkPage?.(page, check)) return false;
+        }
+      } else {
+        let k = 0;
+        for (let page = first; page < stop && k < count; page++) {
+          const entry = pages.pageEntry(page),
+            end = entry.firstRow + entry.rowCount;
+          const start = k;
+          while (k < count && (rows[k] ?? 0) < end) k++;
+          if (k === start) continue;
+          if (!aggregate.accumulator.pageKernel?.(type, entry)) return false;
+          const check = aggregate.accumulator.pageCheck;
+          if (check && !pages.checkPage?.(page, check)) return false;
+        }
       }
     }
     return true;
@@ -582,6 +621,9 @@ export class AggregateOperator implements Operator {
     count: number,
     columnsMap?: PageColumnMap,
   ): undefined {
+    const r0 = count > 0 ? (rows[0] ?? 0) : 0;
+    const rEnd = count > 0 ? (rows[count - 1] ?? 0) + 1 : 0;
+    const contiguous = count > 0 && isContiguousRows(rows, count, r0, rEnd);
     for (const aggregate of this.#aggregates) {
       if (!aggregate.updates) continue;
       if (aggregate.sourceColumn === null) {
@@ -593,17 +635,30 @@ export class AggregateOperator implements Operator {
         type = aggregate.argument?.type;
       if (!pages?.pageEntry || !pages.consumePage || type === undefined)
         throw new Error("Page consumer used without preflight");
-      const [first, stop] = pages.pagesInRange(rows[0] ?? 0, (rows[count - 1] ?? 0) + 1);
-      let k = 0;
-      for (let page = first; page < stop && k < count; page++) {
-        const entry = pages.pageEntry(page),
-          end = entry.firstRow + entry.rowCount;
-        const start = k;
-        while (k < count && (rows[k] ?? 0) < end) k++;
-        if (k === start) continue;
-        const kernel = aggregate.accumulator.pageKernel?.(type, entry);
-        if (!kernel) throw new Error("Page capability changed after preflight");
-        pages.consumePage(page, rows, start, k, aggregate.accumulator, kernel);
+      const [first, stop] = pages.pagesInRange(r0, rEnd);
+      if (contiguous) {
+        for (let page = first; page < stop; page++) {
+          const entry = pages.pageEntry(page);
+          const kernel = aggregate.accumulator.pageKernel?.(type, entry);
+          if (!kernel) throw new Error("Page capability changed after preflight");
+          const pageFrom = r0 > entry.firstRow ? r0 - entry.firstRow : 0;
+          const pageEnd = entry.firstRow + entry.rowCount;
+          const pageTo = (rEnd < pageEnd ? rEnd : pageEnd) - entry.firstRow;
+          if (pageTo > pageFrom)
+            pages.consumePage(page, null, pageFrom, pageTo, aggregate.accumulator, kernel);
+        }
+      } else {
+        let k = 0;
+        for (let page = first; page < stop && k < count; page++) {
+          const entry = pages.pageEntry(page),
+            end = entry.firstRow + entry.rowCount;
+          const start = k;
+          while (k < count && (rows[k] ?? 0) < end) k++;
+          if (k === start) continue;
+          const kernel = aggregate.accumulator.pageKernel?.(type, entry);
+          if (!kernel) throw new Error("Page capability changed after preflight");
+          pages.consumePage(page, rows, start, k, aggregate.accumulator, kernel);
+        }
       }
     }
     return undefined;

@@ -25,21 +25,28 @@ export function sumDec64For8Page(
 ): DecimalPageDeltas {
   const deltas = view.unsigned as Uint8Array;
   const validity = view.validity;
-  let s0 = -0;
-  let s1 = -0;
-  let s2 = -0;
-  let s3 = -0;
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
   let count = 0;
   if (rows === null) {
     if (validity === null) {
+      const end = to <= deltas.length ? to : deltas.length;
       let row = from;
-      for (; row + 3 < to; row += 4) {
+      for (; row + 7 < end; row += 8) {
+        s0 += (deltas[row] ?? 0) + (deltas[row + 4] ?? 0);
+        s1 += (deltas[row + 1] ?? 0) + (deltas[row + 5] ?? 0);
+        s2 += (deltas[row + 2] ?? 0) + (deltas[row + 6] ?? 0);
+        s3 += (deltas[row + 3] ?? 0) + (deltas[row + 7] ?? 0);
+      }
+      for (; row + 3 < end; row += 4) {
         s0 += deltas[row] ?? 0;
         s1 += deltas[row + 1] ?? 0;
         s2 += deltas[row + 2] ?? 0;
         s3 += deltas[row + 3] ?? 0;
       }
-      for (; row < to; row++) s0 += deltas[row] ?? 0;
+      for (; row < end; row++) s0 += deltas[row] ?? 0;
       count = to - from;
     } else {
       for (let row = from; row < to; row++) {
@@ -82,21 +89,28 @@ export function sumDec64For16Page(
 ): DecimalPageDeltas {
   const deltas = view.unsigned as Uint16Array;
   const validity = view.validity;
-  let s0 = -0;
-  let s1 = -0;
-  let s2 = -0;
-  let s3 = -0;
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
   let count = 0;
   if (rows === null) {
     if (validity === null) {
+      const end = to <= deltas.length ? to : deltas.length;
       let row = from;
-      for (; row + 3 < to; row += 4) {
+      for (; row + 7 < end; row += 8) {
+        s0 += (deltas[row] ?? 0) + (deltas[row + 4] ?? 0);
+        s1 += (deltas[row + 1] ?? 0) + (deltas[row + 5] ?? 0);
+        s2 += (deltas[row + 2] ?? 0) + (deltas[row + 6] ?? 0);
+        s3 += (deltas[row + 3] ?? 0) + (deltas[row + 7] ?? 0);
+      }
+      for (; row + 3 < end; row += 4) {
         s0 += deltas[row] ?? 0;
         s1 += deltas[row + 1] ?? 0;
         s2 += deltas[row + 2] ?? 0;
         s3 += deltas[row + 3] ?? 0;
       }
-      for (; row < to; row++) s0 += deltas[row] ?? 0;
+      for (; row < end; row++) s0 += deltas[row] ?? 0;
       count = to - from;
     } else {
       for (let row = from; row < to; row++) {
@@ -139,21 +153,28 @@ export function sumDec64For32Page(
 ): DecimalPageDeltas {
   const deltas = view.unsigned as Uint32Array;
   const validity = view.validity;
-  let s0 = -0;
-  let s1 = -0;
-  let s2 = -0;
-  let s3 = -0;
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
   let count = 0;
   if (rows === null) {
     if (validity === null) {
+      const end = to <= deltas.length ? to : deltas.length;
       let row = from;
-      for (; row + 3 < to; row += 4) {
+      for (; row + 7 < end; row += 8) {
+        s0 += (deltas[row] ?? 0) + (deltas[row + 4] ?? 0);
+        s1 += (deltas[row + 1] ?? 0) + (deltas[row + 5] ?? 0);
+        s2 += (deltas[row + 2] ?? 0) + (deltas[row + 6] ?? 0);
+        s3 += (deltas[row + 3] ?? 0) + (deltas[row + 7] ?? 0);
+      }
+      for (; row + 3 < end; row += 4) {
         s0 += deltas[row] ?? 0;
         s1 += deltas[row + 1] ?? 0;
         s2 += deltas[row + 2] ?? 0;
         s3 += deltas[row + 3] ?? 0;
       }
-      for (; row < to; row++) s0 += deltas[row] ?? 0;
+      for (; row < end; row++) s0 += deltas[row] ?? 0;
       count = to - from;
     } else {
       for (let row = from; row < to; row++) {

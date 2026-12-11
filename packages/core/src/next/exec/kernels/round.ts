@@ -54,6 +54,8 @@ class NumericRound implements Compiled {
   readonly #validity: Uint32Array;
   readonly #outputs: readonly FlatVector[];
   #retained = 0;
+  #wideDirty = false;
+  #specialsDirty = false;
   constructor(
     readonly type: PhysicalType,
     readonly input: Compiled,
@@ -94,13 +96,58 @@ class NumericRound implements Compiled {
       scales = flatOf(digits).data;
     if (values.layout !== "decimal" || scales.layout !== "i32")
       throw new TypeError("ROUND needs numeric and int4");
-    this.#wide.fill(0n);
+    if (this.#wideDirty) {
+      this.#wide.fill(0n);
+      this.#wideSlots.fill(0);
+      this.#wideDirty = false;
+    }
     if (this.#retained > 0) this.arena.give(this.#retained);
     this.#retained = 0;
-    this.#wideSlots.fill(0);
+    const len = batch.length;
+    // Dense non-null safe decimal input with constant non-null scale (e.g. ROUND(CAST(x AS NUMERIC), 4)).
+    if (
+      selection === null &&
+      input.form === "flat" &&
+      input.validity === null &&
+      values.coefficients.repr === "safe" &&
+      values.specials === null &&
+      digits.form === "constant" &&
+      (digits.value.validity === null || ((digits.value.validity[0] ?? 0) & 1) !== 0)
+    ) {
+      if (this.#specialsDirty) {
+        this.#specials.fill(0);
+        this.#specialsDirty = false;
+      }
+      const to = Math.max(MIN_ROUND_SCALE, Math.min(MAX_SCALE, scales.values[0] ?? 0));
+      const display = Math.max(0, to);
+      const inVals = values.coefficients.values;
+      const uniform = values.scale;
+      const inScales = values.scales;
+      const outSafe = this.#safe;
+      const outScales = this.#scales;
+      let allSafe = true;
+      for (let row = 0; row < len; row++) {
+        const from = uniform ?? inScales?.[row] ?? 0;
+        if (from > MAX_SCALE) throw new NumericOutOfRangeError("value overflows numeric format");
+        const result = safeRound(inVals[row] ?? 0, from, to);
+        if (result === null) {
+          allSafe = false;
+          break;
+        }
+        outSafe[row] = result;
+        outScales[row] = display;
+      }
+      if (allSafe) {
+        const out = this.#outputs[0];
+        if (out === undefined) throw new TypeError("Missing ROUND output tier");
+        out.length = len;
+        out.validity = null;
+        return out;
+      }
+    }
     this.#validity.fill(0);
     const active = rowsIn(selection),
-      count = countIn(selection, batch.length);
+      count = countIn(selection, len);
     let anyWide = false;
     for (let k = 0; k < count; k++) {
       const row = active[k] ?? 0;
@@ -114,6 +161,7 @@ class NumericRound implements Compiled {
       const special = specialAt(values, index);
       if (special !== 0) {
         this.#specials[row] = special;
+        this.#specialsDirty = true;
         continue;
       }
       const from = scaleAt(values, index);
@@ -170,7 +218,8 @@ class NumericRound implements Compiled {
         anyWide = true;
       }
     }
-    if (anyWide)
+    if (anyWide) {
+      this.#wideDirty = true;
       for (let k = 0; k < count; k++) {
         const row = active[k] ?? 0;
         if (
@@ -179,9 +228,11 @@ class NumericRound implements Compiled {
         )
           this.#wide[row] = BigInt(this.#safe[row] ?? 0);
       }
+    }
     const out = this.#outputs[anyWide ? 1 : 0];
     if (out === undefined) throw new TypeError("Missing ROUND output tier");
     out.length = batch.length;
+    out.validity = this.#validity;
     return out;
   }
 }

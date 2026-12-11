@@ -343,18 +343,43 @@ class CountAccumulator implements Accumulator {
     const validity = reader === null ? null : reader.validity;
     if (validity === null) {
       if (scalar) counts[0] = (counts[0] ?? 0) + count;
-      else
+      else if (rows === IDENTITY) {
+        for (let i = 0; i < count; i++) {
+          const g = gids[i] ?? 0;
+          counts[g] = (counts[g] ?? 0) + 1;
+        }
+      } else {
         for (let k = 0; k < count; k++) {
           const g = gids[rows[k] ?? 0] ?? 0;
           counts[g] = (counts[g] ?? 0) + 1;
         }
+      }
       return;
     }
-    for (let k = 0; k < count; k++) {
-      const i = rows[k] ?? 0;
-      const bit = ((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1;
-      const g = scalar ? 0 : (gids[i] ?? 0);
-      counts[g] = (counts[g] ?? 0) + bit;
+    if (scalar) {
+      let n = 0;
+      if (rows === IDENTITY) {
+        for (let i = 0; i < count; i++) n += ((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1;
+      } else {
+        for (let k = 0; k < count; k++) {
+          const i = rows[k] ?? 0;
+          n += ((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1;
+        }
+      }
+      counts[0] = (counts[0] ?? 0) + n;
+      return;
+    }
+    if (rows === IDENTITY) {
+      for (let i = 0; i < count; i++) {
+        const g = gids[i] ?? 0;
+        counts[g] = (counts[g] ?? 0) + (((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1);
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] ?? 0;
+        const g = gids[i] ?? 0;
+        counts[g] = (counts[g] ?? 0) + (((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1);
+      }
     }
   }
   /** Restore the exact counts from a packed integer prefix. */
@@ -378,6 +403,75 @@ class CountAccumulator implements Accumulator {
     count: number,
   ): boolean {
     return this.star && sum.updateCounted(this.#counts, vector, gids, rows, count);
+  }
+  /** Borrow COUNT(*) state for a synchronous, independent int32 SUM update. */
+  updateWithIntSum(
+    sum: IntegerSumAccumulator,
+    vector: Vector,
+    gids: Int32Array,
+    rows: Uint16Array,
+    count: number,
+  ): boolean {
+    return this.star && sum.updateCounted(this.#counts, vector, gids, rows, count);
+  }
+  /** Fused COUNT(*) + COUNT(col) over one grouped batch. */
+  updateWithCount(
+    other: CountAccumulator,
+    vector: Vector,
+    gids: Int32Array,
+    rows: Uint16Array,
+    count: number,
+  ): boolean {
+    if (!this.star || other.star || this === other) return false;
+    const reader = readerOf(vector);
+    const countsA = this.#counts;
+    const countsB = other.#counts;
+    if (reader.empty) {
+      if (rows === IDENTITY) {
+        for (let i = 0; i < count; i++) {
+          const g = gids[i] ?? 0;
+          countsA[g] = (countsA[g] ?? 0) + 1;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const g = gids[rows[k] ?? 0] ?? 0;
+          countsA[g] = (countsA[g] ?? 0) + 1;
+        }
+      }
+      return true;
+    }
+    const validity = reader.validity;
+    if (validity === null) {
+      if (rows === IDENTITY) {
+        for (let i = 0; i < count; i++) {
+          const g = gids[i] ?? 0;
+          countsA[g] = (countsA[g] ?? 0) + 1;
+          countsB[g] = (countsB[g] ?? 0) + 1;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const g = gids[rows[k] ?? 0] ?? 0;
+          countsA[g] = (countsA[g] ?? 0) + 1;
+          countsB[g] = (countsB[g] ?? 0) + 1;
+        }
+      }
+      return true;
+    }
+    if (rows === IDENTITY) {
+      for (let i = 0; i < count; i++) {
+        const g = gids[i] ?? 0;
+        countsA[g] = (countsA[g] ?? 0) + 1;
+        countsB[g] = (countsB[g] ?? 0) + (((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1);
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] ?? 0;
+        const g = gids[i] ?? 0;
+        countsA[g] = (countsA[g] ?? 0) + 1;
+        countsB[g] = (countsB[g] ?? 0) + (((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1);
+      }
+    }
+    return true;
   }
   /** Counts as plain numbers (AVG reads them). */
   count(g: number): number {
@@ -762,14 +856,29 @@ function addFlat32(
   if (sums.bound + step > LIMIT) sums.rescan();
   if (sums.bound + step <= LIMIT) {
     sums.bound += step;
-    if (validity === null)
-      for (let k = 0; k < count; k++) {
-        const i = rows[k] ?? 0;
+    if (validity === null) {
+      if (rows === IDENTITY) {
+        for (let i = 0; i < count; i++) {
+          const g = gids[i] ?? 0;
+          parts[g] = (parts[g] ?? 0) + (values[i] ?? 0);
+          has[g] = 1;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const i = rows[k] ?? 0;
+          const g = gids[i] ?? 0;
+          parts[g] = (parts[g] ?? 0) + (values[i] ?? 0);
+          has[g] = 1;
+        }
+      }
+    } else if (rows === IDENTITY) {
+      for (let i = 0; i < count; i++) {
+        if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) continue;
         const g = gids[i] ?? 0;
         parts[g] = (parts[g] ?? 0) + (values[i] ?? 0);
         has[g] = 1;
       }
-    else
+    } else {
       for (let k = 0; k < count; k++) {
         const i = rows[k] ?? 0;
         if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) continue;
@@ -777,6 +886,7 @@ function addFlat32(
         parts[g] = (parts[g] ?? 0) + (values[i] ?? 0);
         has[g] = 1;
       }
+    }
     return;
   }
   // Parts near LIMIT: the checked loop, spilling to the carry.
@@ -897,6 +1007,48 @@ class IntegerSumAccumulator implements Accumulator {
     if (vector === null) return;
     addIntegers(this.#sums, vector, gids, rows, count, scalar);
     this.#counts?.update(vector, gids, rows, count, scalar);
+  }
+  /** Fused COUNT(*) + plain SUM(int32) when the batch stays within the exact f64 safe bound. */
+  updateCounted(
+    counts: Float64Array,
+    vector: Vector,
+    gids: Int32Array,
+    rows: Uint16Array,
+    count: number,
+  ): boolean {
+    if (
+      this.average ||
+      this.#counts !== null ||
+      vector.form !== "flat" ||
+      vector.data.layout !== "i32" ||
+      vector.validity !== null
+    )
+      return false;
+    const sums = this.#sums;
+    const step = INT32_STEP * count;
+    if (sums.bound + step > LIMIT) sums.rescan();
+    if (sums.bound + step > LIMIT) return false;
+    sums.bound += step;
+    const parts = sums.sums;
+    const has = sums.has;
+    const values = vector.data.values;
+    if (rows === IDENTITY) {
+      for (let i = 0; i < count; i++) {
+        const g = gids[i] ?? 0;
+        counts[g] = (counts[g] ?? 0) + 1;
+        parts[g] = (parts[g] ?? 0) + (values[i] ?? 0);
+        has[g] = 1;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] ?? 0;
+        const g = gids[i] ?? 0;
+        counts[g] = (counts[g] ?? 0) + 1;
+        parts[g] = (parts[g] ?? 0) + (values[i] ?? 0);
+        has[g] = 1;
+      }
+    }
+    return true;
   }
   outputBytes(from: number, count: number): number {
     // f64 or int64 coefficients, 16 bytes of limbs, or (past 128 bits) a BigInt each; validity.
@@ -1250,6 +1402,16 @@ function sumDense(
   count: number,
 ): number {
   let k = 0;
+  if (rows === IDENTITY) {
+    for (; k < count; k++) {
+      const g = gids[k] ?? 0;
+      const next = (sums[g] ?? 0) + (values[k] ?? 0);
+      if (next - next !== 0) break;
+      sums[g] = next;
+      has[g] = 1;
+    }
+    return k;
+  }
   for (; k < count; k++) {
     const i = rows[k] ?? 0;
     const g = gids[i] ?? 0;
@@ -1291,6 +1453,22 @@ function averageDense(
   count: number,
 ): number {
   let k = 0;
+  if (rows === IDENTITY) {
+    for (; k < count; k++) {
+      const g = gids[k] ?? 0;
+      const v = values[k] ?? 0;
+      const before = counts[g] ?? 0;
+      const n = before + 1;
+      const sum = (sums[g] ?? 0) + v;
+      const t = v * n - sum;
+      const sxx = before > 0 ? (squares[g] ?? 0) + (t * t) / (n * before) : 0;
+      if (sum - sum !== 0 || sxx - sxx !== 0) break;
+      sums[g] = sum;
+      counts[g] = n;
+      squares[g] = sxx;
+    }
+    return k;
+  }
   for (; k < count; k++) {
     const i = rows[k] ?? 0;
     const g = gids[i] ?? 0;
@@ -1383,11 +1561,19 @@ export function updateGroupedPair(
   rows: Uint16Array,
   count: number,
 ): boolean {
-  if (!(second instanceof FloatSumAccumulator) || right === null) return false;
-  if (first instanceof CountAccumulator && left === null)
-    return first.updateWithSum(second, right, gids, rows, count);
+  if (right === null) return false;
+  if (first instanceof CountAccumulator && left === null) {
+    if (second instanceof FloatSumAccumulator)
+      return first.updateWithSum(second, right, gids, rows, count);
+    if (second instanceof IntegerSumAccumulator)
+      return first.updateWithIntSum(second, right, gids, rows, count);
+    if (second instanceof CountAccumulator)
+      return first.updateWithCount(second, right, gids, rows, count);
+    return false;
+  }
   return (
     first instanceof FloatSumAccumulator &&
+    second instanceof FloatSumAccumulator &&
     left !== null &&
     first.updateTogether(second, left, right, gids, rows, count)
   );

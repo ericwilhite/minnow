@@ -66,6 +66,7 @@ import {
   type DecimalData,
 } from "./numeric.js";
 import {
+  IDENTITY,
   combineValidity,
   flatOf,
   slotIndex,
@@ -511,25 +512,57 @@ class FloatNode extends BinaryNode {
       this.#validity,
       length,
     );
-    let m = floatLoop(this.#op, a, as, b, bs, rows, count, out);
-    let zero = zeroSeen;
-    if (this.#real) {
-      // Range checks apply to the REAL value: a nonzero f64 product can round to zero (underflow)
-      // or past the float4 maximum (overflow) only here.
-      m = 0;
-      let z = 0;
-      for (let k = 0; k < count; k++) {
-        const i = rows[k] ?? 0;
-        const v = Math.fround(out[i] ?? 0);
-        out[i] = v;
-        m = Math.max(m, Math.abs(v));
-        z |= +(v === 0);
+    let bad: boolean;
+    if (!this.#real && rows === IDENTITY && as === 1 && bs === 1) {
+      let ok = true;
+      const op = this.#op;
+      if (op === MUL) {
+        for (let i = 0; i < count; i++) {
+          const v = (a[i] ?? 0) * (b[i] ?? 0);
+          out[i] = v;
+          if (v === 0 || v - v !== 0) ok = false;
+        }
+      } else if (op === ADD) {
+        for (let i = 0; i < count; i++) {
+          const v = (a[i] ?? 0) + (b[i] ?? 0);
+          out[i] = v;
+          if (v - v !== 0) ok = false;
+        }
+      } else if (op === SUB) {
+        for (let i = 0; i < count; i++) {
+          const v = (a[i] ?? 0) - (b[i] ?? 0);
+          out[i] = v;
+          if (v - v !== 0) ok = false;
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const v = (a[i] ?? 0) / (b[i] ?? 0);
+          out[i] = v;
+          if (v === 0 || v - v !== 0) ok = false;
+        }
       }
-      zero = z !== 0;
+      bad = !ok;
+    } else {
+      let m = floatLoop(this.#op, a, as, b, bs, rows, count, out);
+      let zero = zeroSeen;
+      if (this.#real) {
+        // Range checks apply to the REAL value: a nonzero f64 product can round to zero (underflow)
+        // or past the float4 maximum (overflow) only here.
+        m = 0;
+        let z = 0;
+        for (let k = 0; k < count; k++) {
+          const i = rows[k] ?? 0;
+          const v = Math.fround(out[i] ?? 0);
+          out[i] = v;
+          m = Math.max(m, Math.abs(v));
+          z |= +(v === 0);
+        }
+        zero = z !== 0;
+      }
+      // Overflow, NaN from division by zero, or an underflow candidate: recheck row by row (inputs
+      // that are already NaN or infinite make this batch slower, never wrong).
+      bad = !(m < Infinity) || (zero && (this.#op === MUL || this.#op === DIV));
     }
-    // Overflow, NaN from division by zero, or an underflow candidate: recheck row by row (inputs
-    // that are already NaN or infinite make this batch slower, never wrong).
-    const bad = !(m < Infinity) || (zero && (this.#op === MUL || this.#op === DIV));
     if (bad) this.#raise(a, as, b, bs, rows, count, validity);
     this.#out.length = length;
     this.#out.validity = validity;

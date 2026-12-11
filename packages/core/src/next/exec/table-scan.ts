@@ -143,6 +143,32 @@ export function memoryScanBufferBytes(types: readonly PhysicalType[]): number {
   );
 }
 
+/** Immutable [0, 1, …, 65535] table for zero-copy contiguous row views in EncodedTableScan. */
+const DENSE_ROWS_TAG = Symbol.for("minnow.next.denseRowsBuffer");
+let denseRowsCache: Uint16Array | null = null;
+function denseRowsView(from: number, to: number): Uint16Array {
+  let table = denseRowsCache;
+  if (table === null) {
+    table = new Uint16Array(LOCATOR_POSITIONS);
+    for (let i = 0; i < LOCATOR_POSITIONS; i++) table[i] = i;
+    Object.defineProperty(table.buffer, DENSE_ROWS_TAG, { value: true });
+    denseRowsCache = table;
+  }
+  return table.subarray(from, to);
+}
+
+/** True when every validity bit in `[0, length)` is 1. */
+function allValid(validity: Uint32Array, length: number): boolean {
+  const fullWords = length >>> 5;
+  for (let w = 0; w < fullWords; w++) if (validity[w] !== 0xffff_ffff) return false;
+  const rem = length & 31;
+  if (rem !== 0) {
+    const mask = ((1 << rem) >>> 0) - 1;
+    if (((validity[fullWords] ?? 0) & mask) !== mask) return false;
+  }
+  return true;
+}
+
 /** `xs[i]`, which must exist. */
 function at<T>(xs: readonly T[], i: number): T {
   const x = xs[i];
@@ -466,6 +492,7 @@ export class TableScan implements BatchSource {
   #memoryScan: MemorySegmentScan | null = null;
   /** Memory segments' staging (re-pointed chunks decode into it) and selection, charged. */
   #memoryOut: { out: ChunkOutput[]; selection: Selection; bytes: number } | null = null;
+  #memColumns: Vector[] | null = null;
   #loan: Loan | null = null;
   readonly #readAbort = ownedController();
   readonly #reads: ChunkReads;
@@ -905,6 +932,34 @@ export class TableScan implements BatchSource {
     return this.#memoryOut;
   }
 
+  /** Strips redundant all-ones validity bitmaps from memory-segment batches without mutating lent vectors. */
+  #normalizeMemoryBatch(batch: Batch): Batch {
+    const len = batch.length;
+    if (len === 0) return batch;
+    const cols = batch.columns;
+    let changed = false;
+    for (const col of cols) {
+      if (col.form !== "constant" && col.validity !== null && allValid(col.validity, len)) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return batch;
+    let out = this.#memColumns;
+    if (out?.length !== cols.length) {
+      out = new Array<Vector>(cols.length);
+      this.#memColumns = out;
+    }
+    for (let c = 0; c < cols.length; c++) {
+      const col = at(cols, c);
+      out[c] =
+        col.form !== "constant" && col.validity !== null && allValid(col.validity, len)
+          ? { ...col, validity: null }
+          : col;
+    }
+    return { length: len, columns: out, selection: batch.selection };
+  }
+
   *#fromMemory(segment: MemorySegment): Step<SourceItem | null> {
     if (this.#memoryScan === null) {
       const { out, selection } = this.#memoryBuffers();
@@ -939,7 +994,7 @@ export class TableScan implements BatchSource {
       }
       const item = yield* this.#wait(scan.next(needed));
       if (item === null) return null;
-      let batch = item.batch;
+      let batch = this.#normalizeMemoryBatch(item.batch);
       if (this.#options.filter !== null && batch.selection?.count === 0) {
         yield* this.#pace();
         continue;
@@ -1240,6 +1295,27 @@ export class TableScan implements BatchSource {
       }
       const end = this.#options.locatorRun?.to ?? segment.rowCount;
       if (group.from >= end) return null;
+      if (
+        this.#options.filter === null &&
+        group.deletions === null &&
+        !group.anyLarge &&
+        !group.owned &&
+        this.#options.locatorRun === undefined &&
+        !this.#options.emitLocator &&
+        this.#loan === null
+      ) {
+        const denseState = this.consumeLoadedDense(group, end);
+        if (denseState !== false) {
+          if (denseState !== true) {
+            yield* this.#wait(denseState, () => {
+              if (group.retired && group.retained > 0)
+                for (const col of group.columns) col.pages?.release();
+            });
+          }
+          yield* this.#pace();
+          continue;
+        }
+      }
       const from = group.from;
       // Vectorize predicates independently of LIMIT selectivity. Bound survivors below,
       // rather than repeatedly opening one-row intervals for a sparse predicate.
@@ -1868,6 +1944,68 @@ export class TableScan implements BatchSource {
     };
   }
 
+  protected consumeLoadedDense(group: OpenGroup, end: number): boolean | Promise<unknown> {
+    void group;
+    void end;
+    return false;
+  }
+
+  protected consumeEncodedDense(group: OpenGroup, end: number): boolean | Promise<unknown> {
+    const cols = group.columns;
+    const spec = { from: 0, to: 0 };
+    let consumedAny = false;
+    for (;;) {
+      if (this.#aborted) return consumedAny;
+      const needed = this.#rowsNeeded();
+      if (needed === 0) return consumedAny;
+      const from = group.from;
+      if (from >= end) return consumedAny;
+      const to = Math.min(from + needed, end);
+      if (group.windowRows > 0 && to > group.windowEnd) return consumedAny;
+      this.#releaseBefore(group, from);
+      const inWindow = group.windowRows > 0 && to <= group.windowEnd;
+      if (!inWindow) {
+        for (const col of cols) {
+          const pages = col.pages;
+          if (pages === null) continue;
+          const [first, stop] = pages.pagesInRange(from, to);
+          let allLoaded = true;
+          for (let p = first; p < stop; p++) {
+            if (!pages.isLoaded(p)) {
+              allLoaded = false;
+              break;
+            }
+          }
+          if (!allLoaded) {
+            const list =
+              stop - first === 1
+                ? [first]
+                : Array.from({ length: stop - first }, (_, k) => first + k);
+            const loaded = loadProfiled(pages, list, this.stats);
+            if (isPromise(loaded)) return loaded;
+          }
+        }
+      }
+      spec.from = from;
+      spec.to = to;
+      if (this.#bytesFor(group, spec) > this.#target) return consumedAny;
+      const span = to - from;
+      const rows =
+        to <= LOCATOR_POSITIONS ? denseRowsView(from, to) : this.#fillPending(from, span);
+      if (!this.#consumePages(group, rows, span, from, to)) return consumedAny;
+      group.from = to;
+      this.stats.denseBatches += 1;
+      consumedAny = true;
+      if (this.#clock.due(this.#interval)) return true;
+    }
+  }
+
+  #fillPending(from: number, span: number): Uint16Array {
+    const positions = this.#pending;
+    for (let k = 0; k < span; k++) positions[k] = from + k;
+    return positions;
+  }
+
   #consumePages(
     group: OpenGroup,
     rows: Uint16Array,
@@ -1875,15 +2013,15 @@ export class TableScan implements BatchSource {
     denseFrom?: number,
     denseTo?: number,
   ): boolean {
-    const consumer = this.#options.pageConsumer;
     if (
-      !consumer ||
       this.#residual !== null ||
       group.deferred.length > 0 ||
       this.#options.emitLocator ||
       group.owned
     )
       return false;
+    const consumer = this.#options.pageConsumer;
+    if (!consumer) return false;
     // Optional acceleration never raises the complete minimum: refusal keeps the ordinary
     // route before any transition. This credit covers one transient borrowed metadata view.
     if (!this.#memory.prepay(PAGE_CONSUMER_METADATA_BYTES)) return false;
@@ -2063,18 +2201,23 @@ export class TableScan implements BatchSource {
     if (dense) {
       // Sizing reads page headers: the range's pages first (no values yet).
       yield* this.#loadPages(group, { from, to });
-      dense =
-        this.#bytesFor(group, { from, to }) <= this.#target &&
-        (yield* this.#prepay(group, { from, to }));
+      dense = this.#bytesFor(group, { from, to }) <= this.#target;
     }
     if (dense) {
-      this.#ensurePending(group);
-      if (this.#consumePages(group, positions, count, from, to)) {
+      const consumeRows =
+        group.pendingAll && to <= LOCATOR_POSITIONS
+          ? denseRowsView(from, to)
+          : (this.#ensurePending(group), positions);
+      if (this.#consumePages(group, consumeRows, count, from, to)) {
         group.pendingCount = 0;
         group.pendingAll = false;
         this.stats.denseBatches++;
         return null;
       }
+      this.#ensurePending(group);
+      dense = yield* this.#prepay(group, { from, to });
+    }
+    if (dense) {
       const columns: Vector[] = new Array<Vector>(this.#defs.length);
       yield* this.#decode(group, { from, to }, all, columns, owned, true);
       let selection: Selection | null = null;
@@ -2344,6 +2487,9 @@ function columnsOf(expr: ScalarExpr): number[] {
  * execute the predecessor's emission loop, with no encoded dispatch per batch.
  */
 export class EncodedTableScan extends TableScan {
+  protected override consumeLoadedDense(group: OpenGroup, end: number): boolean | Promise<unknown> {
+    return this.consumeEncodedDense(group, end);
+  }
   protected override emitReserved(
     group: OpenGroup,
     from: number,

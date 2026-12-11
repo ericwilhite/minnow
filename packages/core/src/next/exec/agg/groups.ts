@@ -654,18 +654,19 @@ class Int32Keys implements KeyColumn {
    * Before a batch whose valid keys span `[low, high]`: the direct array covers them (widened, or
    * made when the whole range now fits), or the keys are hashed.
    */
-  #prepare(low: number, high: number): void {
-    if (low > high) return;
+  #prepare(low: number, high: number): boolean {
+    if (low > high) return this.#direct !== null;
     const min = Math.min(this.#min, low);
     const max = Math.max(this.#max, high);
     this.#min = min;
     this.#max = max;
     const direct = this.#direct;
-    if (direct !== null && min >= this.#base && max < this.#base + direct.length) return;
+    if (direct !== null && min >= this.#base && max < this.#base + direct.length) return true;
     // The hash slots this batch may need (every row a new group, at most 3/4 full).
     let slots = direct === null ? this.#mask + 1 : 1024;
     while (MAX_LOAD * slots < this.count + BATCH_ROWS) slots *= 2;
     if (!this.#tryDirect(slots) && direct !== null) this.#toHash(slots);
+    return this.#direct !== null;
   }
 
   #newId(): number {
@@ -698,9 +699,13 @@ class Int32Keys implements KeyColumn {
       while (MAX_LOAD * slots < this.count + BATCH_ROWS) slots *= 2;
       if (this.#max - this.#min + 1 > Math.max(DIRECT_MIN_SPAN, 2 * slots)) {
         if (count > 0) this.history.add("hashed");
-        this.#assignHashed(values, rows, count, ids);
+        this.#assignHashed(values, rows, 0, count, ids);
         return;
       }
+    }
+    if (this.#direct !== null) {
+      this.#assignDirectFast(values, rows, count, ids);
+      return;
     }
     let low = Infinity;
     let high = -Infinity;
@@ -717,11 +722,96 @@ class Int32Keys implements KeyColumn {
         if (value > high) high = value;
       }
     }
-    this.#prepare(low, high);
-    if (this.#direct !== null) this.#assignDirect(values, rows, 0, count, ids);
+    if (this.#prepare(low, high)) this.#assignDirect(values, rows, 0, count, ids);
     else {
       if (count > 0) this.history.add("hashed");
-      this.#assignHashed(values, rows, count, ids);
+      this.#assignHashed(values, rows, 0, count, ids);
+    }
+  }
+
+  /** Single-pass direct lookup when already in direct mode; falls back cleanly on out-of-range key. */
+  #assignDirectFast(values: Int32Array, rows: Uint16Array, count: number, ids: Int32Array): void {
+    const direct = this.#direct ?? new Int32Array(0);
+    const base = this.#base;
+    const span = direct.length;
+    let keys = this.#keys;
+    let keyCap = keys.length;
+    let countNow = this.count;
+    let min = this.#min;
+    let max = this.#max;
+    let split = -1;
+    if (rows === IDENTITY) {
+      for (let i = 0; i < count; i++) {
+        const v = values[i] ?? 0;
+        const slot = v - base;
+        if (slot >>> 0 >= span) {
+          split = i;
+          break;
+        }
+        let id = (direct[slot] ?? 0) - 1;
+        if (id < 0) {
+          id = countNow++;
+          if (id >= keyCap) {
+            this.count = countNow;
+            keys = this.#keys = this.#memory.int32(keys, grownCapacity(keyCap, keyCap + 1));
+            keyCap = keys.length;
+          }
+          keys[id] = v;
+          direct[slot] = id + 1;
+          if (v < min) min = v;
+          if (v > max) max = v;
+        }
+        ids[i] = id;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] ?? 0;
+        const v = values[i] ?? 0;
+        const slot = v - base;
+        if (slot >>> 0 >= span) {
+          split = k;
+          break;
+        }
+        let id = (direct[slot] ?? 0) - 1;
+        if (id < 0) {
+          id = countNow++;
+          if (id >= keyCap) {
+            this.count = countNow;
+            keys = this.#keys = this.#memory.int32(keys, grownCapacity(keyCap, keyCap + 1));
+            keyCap = keys.length;
+          }
+          keys[id] = v;
+          direct[slot] = id + 1;
+          if (v < min) min = v;
+          if (v > max) max = v;
+        }
+        ids[i] = id;
+      }
+    }
+    this.count = countNow;
+    this.#min = min;
+    this.#max = max;
+    if (split < 0) return;
+    let low = Infinity;
+    let high = -Infinity;
+    if (rows === IDENTITY) {
+      for (let i = split; i < count; i++) {
+        const value = values[i] ?? 0;
+        if (value < low) low = value;
+        if (value > high) high = value;
+      }
+    } else {
+      for (let k = split; k < count; k++) {
+        const value = values[rows[k] ?? 0] ?? 0;
+        if (value < low) low = value;
+        if (value > high) high = value;
+      }
+    }
+    this.#prepare(low, high);
+    if (this.#direct !== null) this.#assignDirect(values, rows, split, count, ids);
+    else {
+      this.history.add("hashed");
+      this.#assignHashed(values, rows, split, count, ids);
     }
   }
 
@@ -786,7 +876,13 @@ class Int32Keys implements KeyColumn {
     this.count = countNow;
   }
 
-  #assignHashed(values: Int32Array, rows: Uint16Array, count: number, ids: Int32Array): void {
+  #assignHashed(
+    values: Int32Array,
+    rows: Uint16Array,
+    from: number,
+    count: number,
+    ids: Int32Array,
+  ): void {
     let table = this.#table;
     let mask = this.#mask;
     let mask2 = (mask << 1) | 1;
@@ -797,7 +893,7 @@ class Int32Keys implements KeyColumn {
     let min = this.#min;
     let max = this.#max;
     const dense = rows === IDENTITY;
-    for (let k = 0; k < count; k++) {
+    for (let k = from; k < count; k++) {
       const i = dense ? k : (rows[k] ?? 0);
       const value = values[i] ?? 0;
       let h = Math.imul(value, 0x9e3779b1);
@@ -1206,6 +1302,14 @@ export class ByteArena {
 const EMPTY = new Uint8Array(0);
 const EMPTY_VIEW = new DataView(EMPTY.buffer);
 
+const SMALL_MAX = 8;
+/** Synchronous scratch for low-cardinality flat varlen matching in ByteKeys (never live across yield). */
+const SMALL_LEN = new Int32Array(SMALL_MAX);
+const SMALL_START = new Int32Array(SMALL_MAX);
+const SMALL_W0 = new Int32Array(SMALL_MAX);
+const SMALL_W1 = new Int32Array(SMALL_MAX);
+const SMALL_W2 = new Int32Array(SMALL_MAX);
+
 class ByteKeys implements KeyColumn {
   lookup(key: Vector, row: number): number {
     if (!isValidSlot(key, row)) return this.#nullId;
@@ -1259,6 +1363,7 @@ class ByteKeys implements KeyColumn {
   #nullId = -1;
   #dictionaryId = -1;
   #dictionaryLength = 0;
+  #translatedCount = 0;
   #translation: Int32Array;
   constructor(readonly memory: Charged) {
     this.#translation = memory.make(Int32Array, 0);
@@ -1348,6 +1453,176 @@ class ByteKeys implements KeyColumn {
     return id;
   }
   /**
+   * Low-cardinality flat varlen fast path: when `1 <= count <= 8` (no NULL key) and every existing
+   * key fits in `<= 12` bytes, match directly against hoisted length + 1..3 int32 words with an
+   * MRU last-match check, completely avoiding XXH32 hashing and hash-table probing. Returns the
+   * first row index that missed (requiring normal insert), or `count` when every row matched.
+   */
+  #flatSmall(
+    source: Uint8Array,
+    view: DataView,
+    offsets: Int32Array,
+    from: number,
+    count: number,
+    ids: Int32Array,
+  ): number {
+    const nKeys = this.count;
+    if (nKeys === 0 || nKeys > SMALL_MAX || this.#nullId >= 0) return from;
+    const arena = this.#arena;
+    const starts = arena.starts;
+    const arenaBytes = arena.bytes;
+    const arenaView = arena.view;
+    for (let j = 0; j < nKeys; j++) {
+      const s = starts[j] ?? 0;
+      const e = starts[j + 1] ?? 0;
+      const len = e - s;
+      if (len > 12) return from;
+      SMALL_LEN[j] = len;
+      SMALL_START[j] = s;
+      if (len >= 9) {
+        SMALL_W0[j] = arenaView.getInt32(s, true);
+        SMALL_W1[j] = arenaView.getInt32(s + 4, true);
+        SMALL_W2[j] = arenaView.getInt32(e - 4, true);
+      } else if (len >= 4) {
+        SMALL_W0[j] = arenaView.getInt32(s, true);
+        SMALL_W1[j] = arenaView.getInt32(e - 4, true);
+      } else {
+        SMALL_W0[j] = len > 0 ? (arenaBytes[s] ?? 0) : 0;
+      }
+    }
+    if (nKeys === 2) {
+      const l0 = SMALL_LEN[0] ?? 0;
+      const l1 = SMALL_LEN[1] ?? 0;
+      if (l0 >= 4 && l1 >= 4) {
+        const a0 = SMALL_W0[0] ?? 0;
+        const b0 = SMALL_W1[0] ?? 0;
+        const c0 = SMALL_W2[0] ?? 0;
+        const a1 = SMALL_W0[1] ?? 0;
+        const b1 = SMALL_W1[1] ?? 0;
+        const c1 = SMALL_W2[1] ?? 0;
+        for (let row = from; row < count; row++) {
+          const start = offsets[row] ?? 0;
+          const end = offsets[row + 1] ?? 0;
+          const len = end - start;
+          if (len === l0 && view.getInt32(start, true) === a0) {
+            if (len <= 8) {
+              if (view.getInt32(end - 4, true) === b0) {
+                ids[row] = 0;
+                continue;
+              }
+            } else if (
+              view.getInt32(start + 4, true) === b0 &&
+              view.getInt32(end - 4, true) === c0
+            ) {
+              ids[row] = 0;
+              continue;
+            }
+          }
+          if (len === l1 && view.getInt32(start, true) === a1) {
+            if (len <= 8) {
+              if (view.getInt32(end - 4, true) === b1) {
+                ids[row] = 1;
+                continue;
+              }
+            } else if (
+              view.getInt32(start + 4, true) === b1 &&
+              view.getInt32(end - 4, true) === c1
+            ) {
+              ids[row] = 1;
+              continue;
+            }
+          }
+          return row;
+        }
+        return count;
+      }
+    }
+    let last = 0;
+    let lastLen = SMALL_LEN[0] ?? 0;
+    let lastW0 = SMALL_W0[0] ?? 0;
+    let lastW1 = SMALL_W1[0] ?? 0;
+    let lastW2 = SMALL_W2[0] ?? 0;
+    for (let row = from; row < count; row++) {
+      const start = offsets[row] ?? 0;
+      const end = offsets[row + 1] ?? 0;
+      const len = end - start;
+      if (len >= 4) {
+        const w0 = view.getInt32(start, true);
+        if (len <= 8) {
+          const w1 = view.getInt32(end - 4, true);
+          if (len === lastLen && w0 === lastW0 && w1 === lastW1) {
+            ids[row] = last;
+            continue;
+          }
+          let found = -1;
+          for (let j = 0; j < nKeys; j++) {
+            if (SMALL_LEN[j] === len && SMALL_W0[j] === w0 && SMALL_W1[j] === w1) {
+              found = j;
+              break;
+            }
+          }
+          if (found < 0) return row;
+          last = found;
+          lastLen = len;
+          lastW0 = w0;
+          lastW1 = w1;
+          ids[row] = found;
+        } else if (len <= 12) {
+          const w1 = view.getInt32(start + 4, true);
+          const w2 = view.getInt32(end - 4, true);
+          if (len === lastLen && w0 === lastW0 && w1 === lastW1 && w2 === lastW2) {
+            ids[row] = last;
+            continue;
+          }
+          let found = -1;
+          for (let j = 0; j < nKeys; j++) {
+            if (
+              SMALL_LEN[j] === len &&
+              SMALL_W0[j] === w0 &&
+              SMALL_W1[j] === w1 &&
+              SMALL_W2[j] === w2
+            ) {
+              found = j;
+              break;
+            }
+          }
+          if (found < 0) return row;
+          last = found;
+          lastLen = len;
+          lastW0 = w0;
+          lastW1 = w1;
+          lastW2 = w2;
+          ids[row] = found;
+        } else {
+          return row;
+        }
+      } else {
+        let found = -1;
+        const b0 = len > 0 ? (source[start] ?? 0) : 0;
+        for (let j = 0; j < nKeys; j++) {
+          if (SMALL_LEN[j] === len && SMALL_W0[j] === b0) {
+            const aStart = SMALL_START[j] ?? 0;
+            let eq = true;
+            for (let b = 1; b < len; b++) {
+              if (arenaBytes[aStart + b] !== source[start + b]) {
+                eq = false;
+                break;
+              }
+            }
+            if (eq) {
+              found = j;
+              break;
+            }
+          }
+        }
+        if (found < 0) return row;
+        ids[row] = found;
+      }
+    }
+    return count;
+  }
+
+  /**
    * Flat varlen input: inlines tag-guarded open-addressed probe and fast little-endian append
    * with hoisted views. Storage grows on each new key exactly as `#intern`, so batch peaks match.
    */
@@ -1363,6 +1638,11 @@ class ByteKeys implements KeyColumn {
     if (count === 0) return;
     const view = this.#viewOf(source);
     const dense = selection === null;
+    let startK = 0;
+    if (dense && validity === null && this.count > 0 && this.count <= SMALL_MAX) {
+      startK = this.#flatSmall(source, view, offsets, 0, count, ids);
+      if (startK >= count) return;
+    }
     const rows = selection === null ? IDENTITY : selection.rows;
     const arena = this.#arena;
     const idColumns = this.#idColumns;
@@ -1378,7 +1658,21 @@ class ByteKeys implements KeyColumn {
     let arenaBytes = arena.bytes;
     let arenaView = arena.view;
     let arenaCap = arenaBytes.length;
-    for (let k = 0; k < count; k++) {
+    for (let k = startK; k < count; k++) {
+      // On batch 0 of a low-cardinality column (e.g. 2–4 distinct statuses), try switching to the
+      // hash-free small matcher after seeding on the first 32 rows.
+      if (
+        k === 32 &&
+        dense &&
+        validity === null &&
+        this.count > 0 &&
+        this.count <= SMALL_MAX &&
+        this.#nullId < 0
+      ) {
+        const nextK = this.#flatSmall(source, view, offsets, k, count, ids);
+        if (nextK >= count) return;
+        k = nextK;
+      }
       const row = dense ? k : (rows[k] ?? 0);
       if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
         ids[row] = this.#null();
@@ -1482,6 +1776,7 @@ class ByteKeys implements KeyColumn {
     if (this.#dictionaryId !== key.dictionaryId) {
       this.#dictionaryId = key.dictionaryId;
       this.#dictionaryLength = 0;
+      this.#translatedCount = 0;
     }
     const length = key.dictionary.length;
     if (this.#translation.length < length)
@@ -1502,14 +1797,30 @@ class ByteKeys implements KeyColumn {
     length: number,
     selection: Selection | null,
   ): Int32Array {
+    const translation = this.#dictionary(key);
+    if (this.#translatedCount === this.#dictionaryLength && this.#dictionaryLength > 0)
+      return translation;
     try {
-      const translation = this.#dictionary(key);
-      const rows = selection === null ? IDENTITY : selection.rows,
-        count = selection === null ? length : selection.count;
-      for (let k = 0; k < count; k++) {
-        const code = key.codes[rows[k] ?? 0] ?? 0;
-        if ((translation[code] ?? -1) < 0)
-          translation[code] = this.#slotId(key.dictionary.data, code);
+      const codes = key.codes;
+      const data = key.dictionary.data;
+      if (selection === null) {
+        for (let i = 0; i < length; i++) {
+          const code = codes[i] ?? 0;
+          if ((translation[code] ?? -1) < 0) {
+            translation[code] = this.#slotId(data, code);
+            this.#translatedCount++;
+          }
+        }
+      } else {
+        const rows = selection.rows,
+          count = selection.count;
+        for (let k = 0; k < count; k++) {
+          const code = codes[rows[k] ?? 0] ?? 0;
+          if ((translation[code] ?? -1) < 0) {
+            translation[code] = this.#slotId(data, code);
+            this.#translatedCount++;
+          }
+        }
       }
       return translation;
     } finally {
@@ -1535,6 +1846,23 @@ class ByteKeys implements KeyColumn {
       const codes = key.codes;
       const validity = key.validity;
       const data = key.dictionary.data;
+      if (selection === null && validity === null) {
+        if (this.#translatedCount === this.#dictionaryLength && this.#dictionaryLength > 0) {
+          for (let i = 0; i < length; i++) ids[i] = translation[codes[i] ?? 0] ?? 0;
+          return;
+        }
+        for (let i = 0; i < length; i++) {
+          const code = codes[i] ?? 0;
+          let id = translation[code] ?? -1;
+          if (id < 0) {
+            id = this.#slotId(data, code);
+            translation[code] = id;
+            this.#translatedCount++;
+          }
+          ids[i] = id;
+        }
+        return;
+      }
       for (let k = 0; k < count; k++) {
         const i = rows[k] ?? 0;
         if (validity !== null && ((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
@@ -1546,6 +1874,7 @@ class ByteKeys implements KeyColumn {
         if (id < 0) {
           id = this.#slotId(data, code);
           translation[code] = id;
+          this.#translatedCount++;
         }
         ids[i] = id;
       }
@@ -1913,6 +2242,61 @@ class TupleKeys {
     return g;
   }
 
+  /** Dictionary-native 2-key direct lookup; translations are owned canonical IDs.
+   * Fit may switch to hashing, in which case no group transition has occurred. */
+  dictionaries2(
+    a: Int32Array,
+    b: Int32Array,
+    ac: Int32Array,
+    bc: Int32Array,
+    counts: readonly number[],
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): boolean {
+    if (this.#direct === null) return false;
+    if (!this.#fit(counts)) return false;
+    const direct = this.#direct;
+    const shift1 = this.#bits[0] ?? 0;
+    if (rows === IDENTITY) {
+      for (let row = 0; row < count; row++) {
+        const x = a[ac[row] ?? 0] ?? 0,
+          y = b[bc[row] ?? 0] ?? 0;
+        const slot = x | (y << shift1);
+        let g = (direct[slot] ?? 0) - 1;
+        if (g < 0) {
+          g = this.#reserveGroup(0);
+          const ca = this.columnIds[0],
+            cb = this.columnIds[1];
+          if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+          ca[g] = x;
+          cb[g] = y;
+          direct[slot] = g + 1;
+        }
+        gids[row] = g;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] ?? 0,
+          x = a[ac[row] ?? 0] ?? 0,
+          y = b[bc[row] ?? 0] ?? 0;
+        const slot = x | (y << shift1);
+        let g = (direct[slot] ?? 0) - 1;
+        if (g < 0) {
+          g = this.#reserveGroup(0);
+          const ca = this.columnIds[0],
+            cb = this.columnIds[1];
+          if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+          ca[g] = x;
+          cb[g] = y;
+          direct[slot] = g + 1;
+        }
+        gids[row] = g;
+      }
+    }
+    return true;
+  }
+
   /** Dictionary-native 3-key direct lookup; translations are owned canonical IDs.
    * Fit may switch to hashing, in which case no group transition has occurred. */
   dictionaries(
@@ -1932,25 +2316,47 @@ class TupleKeys {
     const direct = this.#direct;
     const shift1 = this.#bits[0] ?? 0,
       shift2 = shift1 + (this.#bits[1] ?? 0);
-    for (let k = 0; k < count; k++) {
-      const row = rows[k] ?? 0,
-        x = a[ac[row] ?? 0] ?? 0,
-        y = b[bc[row] ?? 0] ?? 0,
-        z = c[cc[row] ?? 0] ?? 0;
-      const slot = x | (y << shift1) | (z << shift2);
-      let g = (direct[slot] ?? 0) - 1;
-      if (g < 0) {
-        g = this.#reserveGroup(0);
-        const ca = this.columnIds[0],
-          cb = this.columnIds[1],
-          cd = this.columnIds[2];
-        if (!ca || !cb || !cd) throw new Error("Missing dictionary tuple columns");
-        ca[g] = x;
-        cb[g] = y;
-        cd[g] = z;
-        direct[slot] = g + 1;
+    if (rows === IDENTITY) {
+      for (let row = 0; row < count; row++) {
+        const x = a[ac[row] ?? 0] ?? 0,
+          y = b[bc[row] ?? 0] ?? 0,
+          z = c[cc[row] ?? 0] ?? 0;
+        const slot = x | (y << shift1) | (z << shift2);
+        let g = (direct[slot] ?? 0) - 1;
+        if (g < 0) {
+          g = this.#reserveGroup(0);
+          const ca = this.columnIds[0],
+            cb = this.columnIds[1],
+            cd = this.columnIds[2];
+          if (!ca || !cb || !cd) throw new Error("Missing dictionary tuple columns");
+          ca[g] = x;
+          cb[g] = y;
+          cd[g] = z;
+          direct[slot] = g + 1;
+        }
+        gids[row] = g;
       }
-      gids[row] = g;
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] ?? 0,
+          x = a[ac[row] ?? 0] ?? 0,
+          y = b[bc[row] ?? 0] ?? 0,
+          z = c[cc[row] ?? 0] ?? 0;
+        const slot = x | (y << shift1) | (z << shift2);
+        let g = (direct[slot] ?? 0) - 1;
+        if (g < 0) {
+          g = this.#reserveGroup(0);
+          const ca = this.columnIds[0],
+            cb = this.columnIds[1],
+            cd = this.columnIds[2];
+          if (!ca || !cb || !cd) throw new Error("Missing dictionary tuple columns");
+          ca[g] = x;
+          cb[g] = y;
+          cd[g] = z;
+          direct[slot] = g + 1;
+        }
+        gids[row] = g;
+      }
     }
     return true;
   }
@@ -1967,6 +2373,46 @@ class TupleKeys {
     const keys = this.#rowKeys;
     const direct = this.#direct;
     if (direct !== null) {
+      if (this.width === 2) {
+        const col0 = ids[0] ?? keys;
+        const col1 = ids[1] ?? keys;
+        const shift1 = this.#bits[0] ?? 0;
+        if (rows === IDENTITY) {
+          for (let i = 0; i < count; i++) {
+            const x = col0[i] ?? 0;
+            const y = col1[i] ?? 0;
+            const slot = x | (y << shift1);
+            let g = (direct[slot] ?? 0) - 1;
+            if (g < 0) {
+              g = this.#reserveGroup(0);
+              const ca = this.columnIds[0],
+                cb = this.columnIds[1];
+              if (ca !== undefined) ca[g] = x;
+              if (cb !== undefined) cb[g] = y;
+              direct[slot] = g + 1;
+            }
+            gids[i] = g;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const i = rows[k] ?? 0;
+            const x = col0[i] ?? 0;
+            const y = col1[i] ?? 0;
+            const slot = x | (y << shift1);
+            let g = (direct[slot] ?? 0) - 1;
+            if (g < 0) {
+              g = this.#reserveGroup(0);
+              const ca = this.columnIds[0],
+                cb = this.columnIds[1];
+              if (ca !== undefined) ca[g] = x;
+              if (cb !== undefined) cb[g] = y;
+              direct[slot] = g + 1;
+            }
+            gids[i] = g;
+          }
+        }
+        return;
+      }
       // Column by column: each row's direct slot.
       let shift = 0;
       for (let c = 0; c < this.width; c++) {
@@ -1986,6 +2432,46 @@ class TupleKeys {
         if (g < 0) {
           g = this.#newGroup(ids, i, 0);
           direct[slot] = g + 1;
+        }
+        gids[i] = g;
+      }
+      return;
+    }
+    if (this.width === 2) {
+      const col0 = ids[0] ?? keys;
+      const col1 = ids[1] ?? keys;
+      const slots = this.#slots;
+      const dense = rows === IDENTITY;
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (rows[k] ?? 0);
+        const x = col0[i] ?? 0;
+        const y = col1[i] ?? 0;
+        const h = finalize(Math.imul(Math.imul(0x2545f491 ^ x, 0x9e3779b1) ^ y, 0x9e3779b1) + 1);
+        let s = h & slots.mask;
+        let g = -1;
+        const c0 = this.columnIds[0];
+        const c1 = this.columnIds[1];
+        for (;;) {
+          const entry = slots.ids[s] ?? 0;
+          if (entry === 0) break;
+          if (slots.hashes[s] === h) {
+            const candidate = entry - 1;
+            if (c0?.[candidate] === x && c1?.[candidate] === y) {
+              g = candidate;
+              break;
+            }
+          }
+          s = (s + 1) & slots.mask;
+        }
+        if (g < 0) {
+          g = this.#reserveGroup(h);
+          const ca = this.columnIds[0],
+            cb = this.columnIds[1];
+          if (ca !== undefined) ca[g] = x;
+          if (cb !== undefined) cb[g] = y;
+          slots.ids[s] = g + 1;
+          slots.hashes[s] = h;
+          if (slots.full(this.count)) slots.grow(this.#hashes, this.count, null);
         }
         gids[i] = g;
       }
@@ -2116,6 +2602,37 @@ export class GroupTable {
       ka = keys[0],
       kb = keys[1],
       kc = keys[2];
+    if (
+      this.dictionaryNative &&
+      this.#columns.length === 2 &&
+      this.#tuple?.direct &&
+      a instanceof ByteKeys &&
+      b instanceof ByteKeys &&
+      ka?.form === "dictionary" &&
+      kb?.form === "dictionary" &&
+      ka.validity === null &&
+      kb.validity === null &&
+      ka.dictionary.validity === null &&
+      kb.dictionary.validity === null
+    ) {
+      const ac = a.dictionaryIds(ka, length, rows),
+        bc = b.dictionaryIds(kb, length, rows);
+      if (
+        this.#tuple.dictionaries2(
+          ac,
+          bc,
+          ka.codes,
+          kb.codes,
+          [a.count, b.count],
+          rows === null ? IDENTITY : rows.rows,
+          rows === null ? length : rows.count,
+          gids,
+        )
+      ) {
+        this.dictionaryRows += rows === null ? length : rows.count;
+        return;
+      }
+    }
     if (
       this.dictionaryNative &&
       this.#columns.length === 3 &&

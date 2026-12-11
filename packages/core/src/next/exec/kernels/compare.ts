@@ -491,6 +491,134 @@ class CompareNode implements Compiled {
       }
       return;
     }
+    if (
+      a.layout === "varlen" &&
+      b.layout === "varlen" &&
+      (lf.type.kind === "text" || lf.type.kind === "bytes" || lf.type.kind === "enum") &&
+      lf.type.kind === rf.type.kind &&
+      (this.op === "=" || this.op === "<>") &&
+      ((as === 1 && bs === 0) || (as === 0 && bs === 1))
+    ) {
+      const col = as === 1 ? a : b;
+      const lit = as === 1 ? b : a;
+      const cStart = lit.offsets[0] ?? 0;
+      const cEnd = lit.offsets[1] ?? 0;
+      const cLen = cEnd - cStart;
+      const cBytes = lit.bytes;
+      const colBytes = col.bytes;
+      const colOffsets = col.offsets;
+      const eqVal = this.op === "=" ? 1 : 0;
+      const neqVal = 1 - eqVal;
+      const dense = active === IDENTITY;
+      if (cLen >= 4 && cLen <= 8) {
+        const cView = new DataView(cBytes.buffer, cBytes.byteOffset, cBytes.byteLength);
+        const colView = new DataView(colBytes.buffer, colBytes.byteOffset, colBytes.byteLength);
+        const cw0 = cView.getInt32(cStart, true);
+        const cw1 = cView.getInt32(cEnd - 4, true);
+        if (validity === null) {
+          if (dense) {
+            for (let i = 0; i < count; i++) {
+              const s = colOffsets[i] ?? 0;
+              const e = colOffsets[i + 1] ?? 0;
+              out[i] =
+                e - s === cLen &&
+                colView.getInt32(s, true) === cw0 &&
+                colView.getInt32(e - 4, true) === cw1
+                  ? eqVal
+                  : neqVal;
+            }
+          } else {
+            for (let k = 0; k < count; k++) {
+              const i = active[k] ?? 0;
+              const s = colOffsets[i] ?? 0;
+              const e = colOffsets[i + 1] ?? 0;
+              out[i] =
+                e - s === cLen &&
+                colView.getInt32(s, true) === cw0 &&
+                colView.getInt32(e - 4, true) === cw1
+                  ? eqVal
+                  : neqVal;
+            }
+          }
+        } else if (dense) {
+          for (let i = 0; i < count; i++) {
+            if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
+              out[i] = 0;
+              continue;
+            }
+            const s = colOffsets[i] ?? 0;
+            const e = colOffsets[i + 1] ?? 0;
+            out[i] =
+              e - s === cLen &&
+              colView.getInt32(s, true) === cw0 &&
+              colView.getInt32(e - 4, true) === cw1
+                ? eqVal
+                : neqVal;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const i = active[k] ?? 0;
+            if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
+              out[i] = 0;
+              continue;
+            }
+            const s = colOffsets[i] ?? 0;
+            const e = colOffsets[i + 1] ?? 0;
+            out[i] =
+              e - s === cLen &&
+              colView.getInt32(s, true) === cw0 &&
+              colView.getInt32(e - 4, true) === cw1
+                ? eqVal
+                : neqVal;
+          }
+        }
+        return;
+      }
+      if (validity === null) {
+        const c0 = cLen > 0 ? (cBytes[cStart] ?? 0) : 0;
+        for (let k = 0; k < count; k++) {
+          const i = dense ? k : (active[k] ?? 0);
+          const s = colOffsets[i] ?? 0;
+          const e = colOffsets[i + 1] ?? 0;
+          if (e - s !== cLen || (cLen > 0 && colBytes[s] !== c0)) {
+            out[i] = neqVal;
+            continue;
+          }
+          let eq = true;
+          for (let j = 1; j < cLen; j++) {
+            if (colBytes[s + j] !== cBytes[cStart + j]) {
+              eq = false;
+              break;
+            }
+          }
+          out[i] = eq ? eqVal : neqVal;
+        }
+        return;
+      }
+      const c0 = cLen > 0 ? (cBytes[cStart] ?? 0) : 0;
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (active[k] ?? 0);
+        if (!validAt(validity, i)) {
+          out[i] = 0;
+          continue;
+        }
+        const s = colOffsets[i] ?? 0;
+        const e = colOffsets[i + 1] ?? 0;
+        if (e - s !== cLen || (cLen > 0 && colBytes[s] !== c0)) {
+          out[i] = neqVal;
+          continue;
+        }
+        let eq = true;
+        for (let j = 1; j < cLen; j++) {
+          if (colBytes[s + j] !== cBytes[cStart + j]) {
+            eq = false;
+            break;
+          }
+        }
+        out[i] = eq ? eqVal : neqVal;
+      }
+      return;
+    }
     for (let k = 0; k < count; k++) {
       const i = active[k] ?? 0;
       out[i] = validAt(validity, i) ? (result[slotOrder(lf, i * as, rf, i * bs) + 1] ?? 0) : 0;
