@@ -28,6 +28,7 @@ import { directChunkReads } from "../exec/scan.js";
 import { composeEngine, type CatalogOwnerEngine } from "./compose.js";
 import type { StatementPlanner } from "./planner.js";
 import { SNAPSHOT_TRANSFER_BYTES } from "./snapshot-api.js";
+import { createSnapshotCheckValidator, createSnapshotFtsRenderer } from "./snapshot-check.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 
 /**
@@ -415,6 +416,8 @@ export async function openNativeOwnerEngine(
           {
             signal,
             replace: true,
+            checkValidator: createSnapshotCheckValidator(),
+            ftsRenderer: createSnapshotFtsRenderer(),
             // The spill credit is a registered permanent holding (counted by every bound).
             permanentBytes: () => spillCredit.held,
             beforePublish: async (_rootBytes, kept) => {

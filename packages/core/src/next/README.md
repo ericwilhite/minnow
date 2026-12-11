@@ -5211,9 +5211,13 @@ that dropped sequence. Once durable, its retained state is reclaimed.
 
 Catalog validation reuses the full native `Catalog.fromStored` checks before target acquisition:
 names/IDs, safe integer ranges, every counter floor, references, typed missing lanes and native
-expression metadata. Views and missing/backfill vectors are preserved through MCAT/MCHG and
-MCRT publication. This loader still has typed TODO refusals for CHECK, trigger/FTS,
-managed objects and closed text sets until their offline validation/reconstruction is wired.
+expression metadata. Views, managed tables/views, triggers, FTS declarations, closed text sets
+(`allowedValues`), CHECK constraints and missing/backfill vectors are preserved through MCAT/MCHG
+and MCRT publication. Offline loading validates every non-null imported value against
+`allowedValues`, evaluates `CHECK` constraints under SQL three-valued logic through the
+owner-supplied `checkValidator` bridge (low-level callers without a validator refuse with
+`MINNOW_SNAPSHOT_SCOPE`), preserves triggers without firing them during import, and reconstructs
+bounded native FTS postings/document/term trees and an `MFTJ1` checkpoint before publication.
 It never drops those declarations. Required MCAT features refuse; optional display extensions
 follow native preservation rules. The encoded catalog copies and full decoded graph are
 charged; encoded copies are dropped before target acquisition. The graph must fit the admitted
@@ -5238,8 +5242,7 @@ parent's key policy, including when the child's smaller supporting index was inv
 All FK scratch is aborted before the final native extent inventory and single root publication.
 A checksum-valid constraint violation, cancellation or quota failure cannot publish a partial
 result or replace the old root. Import copies values and never fires defaults, generated rules,
-triggers or sequence allocation. CHECK/trigger/FTS/managed/closed-set refusals remain release
-scope blockers; this implementation makes no native import throughput or size claim.
+triggers or sequence allocation. This implementation makes no native import throughput or size claim.
 
 Complete snapshot replacement borrows the extent space's immutable, disk-backed current-root
 inventory as retirement claims. It does not collect old extents in a JavaScript Set or array.
@@ -5653,9 +5656,13 @@ and transactions; the connector reconnects to the unchanged incarnation. Transfe
 never survive reconnects: restart the transfer from the original archive. Ordinary owner
 changes still preserve the database identity and exactly-once write retries.
 
-The native catalog/index/sequence scope is preserved and indexes are rebuilt with uniqueness
-and foreign-key validation. Trigger, FTS, managed, CHECK, closed-set and unindexable scopes
-still refuse with `MINNOW_SNAPSHOT_SCOPE` and TODO markers; they are never dropped silently.
+The native catalog/index/sequence scope is preserved: indexes are rebuilt with uniqueness and
+foreign-key validation, closed text sets (`allowedValues`) and `CHECK` constraints are validated
+offline before publication, managed tables/views and triggers round-trip intact (triggers never
+fire during import; trigger and view SQL bodies are checked when they run rather than during
+offline import), and native FTS postings/checkpoints are reconstructed offline before
+publication. Unindexable index types and unknown future catalog features still refuse with
+`MINNOW_SNAPSHOT_SCOPE`; they are never dropped silently.
 Native sequence capture is tested through `SequenceAccess`: the current default real executor
 does not implement sequence function calls, independently of snapshot transport.
 

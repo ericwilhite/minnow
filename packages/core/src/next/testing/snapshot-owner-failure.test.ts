@@ -3,7 +3,75 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, SNAPSHOT_OWNER_FAILURE_REACH } from "../../testing/reach.js";
+import {
+  SnapshotKind,
+  SnapshotStreamReader,
+  SnapshotStreamWriter,
+  snapshotCrc32,
+  snapshotNumbers,
+} from "../format/snapshot.js";
+import { Governor } from "../memory/governor.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
+
+async function unsupportedCatalogVersion(bytes: Uint8Array): Promise<Uint8Array> {
+  const governor = new Governor(8 << 20),
+    grant = await governor.admit({
+      label: "rewrite scope fixture",
+      minimumBytes: 4 << 20,
+      spillable: false,
+    });
+  const parts: Uint8Array[] = [];
+  const reader = await SnapshotStreamReader.open(
+    (async function* () {
+      yield bytes;
+    })(),
+    grant,
+  );
+  const writer = await SnapshotStreamWriter.open(
+    { id: reader.header.id, sourceLsn: reader.header.sourceLsn },
+    { write: (chunk) => void parts.push(chunk.slice()) },
+    grant,
+  );
+  const catalogParts: Uint8Array[] = [];
+  try {
+    for await (const frame of reader.frames()) {
+      if (frame.kind === SnapshotKind.footer) continue;
+      if (frame.kind === SnapshotKind.catalogPart) {
+        catalogParts.push(frame.payload.slice());
+        continue;
+      }
+      if (frame.kind === SnapshotKind.catalogEnd) {
+        const body = new Uint8Array(catalogParts.reduce((n, p) => n + p.length, 0));
+        let at = 0;
+        for (const p of catalogParts) {
+          body.set(p, at);
+          at += p.length;
+        }
+        // Bump MCAT logical stream version (offset 24 + 4) to an unsupported future version.
+        new DataView(body.buffer, body.byteOffset, body.byteLength).setUint16(28, 99, true);
+        await writer.frame(SnapshotKind.catalogPart, frame.objectId, 1, body);
+        const end = new Uint8Array(16);
+        snapshotNumbers([body.length, 0], end);
+        new DataView(end.buffer).setUint32(8, snapshotCrc32(body), true);
+        await writer.frame(SnapshotKind.catalogEnd, frame.objectId, 2, end);
+        continue;
+      }
+      await writer.frame(frame.kind, frame.objectId, frame.partIndex, frame.payload);
+    }
+    await writer.finish();
+  } finally {
+    reader.close();
+    writer.close();
+    grant.close();
+  }
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
 
 for (const seed of seedsFor("next-snapshot-owner-failures", [0xb2e5, 0xb2e6]))
   it(`failed public transfers preserve the target and retry ${String(seed)}`, async () => {
@@ -78,11 +146,12 @@ for (const seed of seedsFor("next-snapshot-owner-failures", [0xb2e5, 0xb2e6]))
                 reach.reach("corruption refused");
                 await target.current.reconnect(into);
               } else {
-                await from.query("CREATE TABLE checked (n INT CHECK (n > 0))");
-                await expect(from.exportSnapshot()).rejects.toMatchObject({
+                const unsupported = await unsupportedCatalogVersion(bytes);
+                await expect(into.importSnapshot(unsupported)).rejects.toMatchObject({
                   code: "MINNOW_SNAPSHOT_SCOPE",
                 });
                 reach.reach("scope refused");
+                await target.current.reconnect(into);
               }
               expect(target.current.engine.databaseId).toBe(oldId);
               expect((await into.query("SELECT v FROM t")).rows()).toEqual([[-value]]);
