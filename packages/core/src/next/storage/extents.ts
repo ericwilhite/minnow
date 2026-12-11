@@ -660,14 +660,8 @@ export interface ExtentSpace extends ExtentReader {
   close(): Promise<void>;
 }
 
-/** A publish was rejected (outcome unknown) or ownership was lost: reopen to continue writing. */
-export class SpaceFailedError extends Error {
-  readonly code = "MINNOW_SPACE_FAILED";
-  constructor(cause: unknown) {
-    super("The extent space failed after a rejected publish; reopen the store", { cause });
-    this.name = "SpaceFailedError";
-  }
-}
+/** Defined once in next/storage-errors.ts: extent space, owner and client share the same class. */
+export { SpaceFailedError } from "../storage-errors.js";
 
 /** The caller's budget could not hold a read's lease. Borrow a loan of `bytes`, then retry. */
 export class ReadDeniedError extends Error {

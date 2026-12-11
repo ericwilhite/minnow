@@ -395,14 +395,8 @@ export class OwnershipLostError extends Error {
 /** Defined once in next/errors.ts: storage acquisition and the owner/client protocol share it. */
 export { OwnerUnresponsiveError } from "../errors.js";
 
-/** Stored bytes that cannot be what was written: out-of-range reads, failed checksums. */
-export class StoreCorruptionError extends Error {
-  readonly code = "MINNOW_STORE_CORRUPT";
-  constructor(message: string) {
-    super(message);
-    this.name = "StoreCorruptionError";
-  }
-}
+/** Defined once in next/storage-errors.ts: storage, spill, owner and client share the same classes. */
+export { SpillQuotaError, StoreCorruptionError, StoreQuotaError } from "../storage-errors.js";
 
 export class StoreClosedError extends Error {
   readonly code = "MINNOW_STORE_CLOSED";
@@ -412,11 +406,6 @@ export class StoreClosedError extends Error {
   }
 }
 
-/**
- * The platform refused space. Implementations map every quota signal to it by error name:
- * `QuotaExceededError` everywhere, and `InvalidStateError` from a sync-handle *write* on WebKit
- * when the disk is full (bug 327929).
- */
 /**
  * One transaction a release gave up on (diagnostics): the platform created it, the release aborted
  * it, and it never reported complete or abort. Work that was never created is refused instead and
@@ -459,13 +448,5 @@ export class ReleaseUnsettledError extends Error {
     this.unsettled = report.unsettled;
     this.transactions = report.transactions;
     this.waitedMs = report.waitedMs;
-  }
-}
-
-export class StoreQuotaError extends Error {
-  readonly code = "MINNOW_STORE_QUOTA";
-  constructor(message: string) {
-    super(message);
-    this.name = "StoreQuotaError";
   }
 }

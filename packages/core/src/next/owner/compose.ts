@@ -739,13 +739,40 @@ class ComposedEngine implements CatalogOwnerEngine {
       return Promise.resolve(stats);
     }
     if (op === "checkIntegrity") {
-      if (args.length !== 0)
+      if (args.length > 1 || (args.length === 1 && typeof args[0] !== "boolean"))
         return Promise.reject(new TypeError("Invalid checkIntegrity arguments"));
       if (this.#options.writePath.checkIntegrity === undefined)
         return Promise.reject(new TypeError("Integrity check is unavailable on this write path"));
-      return this.#options.writePath.checkIntegrity(
-        context?.signal === undefined ? undefined : { signal: context.signal },
-      );
+      return this.#options.writePath.checkIntegrity({
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+        ...(args.length === 1 ? { verifyIndexes: args[0] as boolean } : {}),
+      });
+    }
+    if (op === "reindex") {
+      if (args.length > 2) return Promise.reject(new TypeError("Invalid reindex arguments"));
+      const rawTable = args[0] ?? null;
+      const rawIndex = args[1] ?? null;
+      if (
+        (rawTable !== null && typeof rawTable !== "string") ||
+        (rawIndex !== null && typeof rawIndex !== "string")
+      )
+        return Promise.reject(new TypeError("Invalid reindex arguments"));
+      if (rawIndex !== null && rawTable === null)
+        return Promise.reject(
+          new TypeError("reindex requires tableName when indexName is specified"),
+        );
+      if (this.#options.writePath.reindex === undefined)
+        return Promise.reject(new TypeError("Reindex is unavailable on this write path"));
+      return this.#options.writePath
+        .reindex({
+          ...(rawTable === null ? {} : { tableName: rawTable }),
+          ...(rawIndex === null ? {} : { indexName: rawIndex }),
+          ...(context?.signal === undefined ? {} : { signal: context.signal }),
+        })
+        .then((report) => {
+          if (report.changedTableIds.length > 0) this.committed(report.changedTableIds);
+          return report;
+        });
     }
     return Promise.reject(new TypeError(`Admin operation ${op} is not available yet`));
   }

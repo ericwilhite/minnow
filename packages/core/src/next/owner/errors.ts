@@ -26,6 +26,13 @@ import { LogCorruptionError } from "../format/log-frame.js";
  *   registry includes their classes (composition, Phase 2).
  */
 import {
+  SpaceFailedError,
+  StoreQuotaError,
+  SpillQuotaError,
+  StoreCorruptionError,
+  LegacyDataError,
+} from "../storage-errors.js";
+import {
   OwnerUnresponsiveError,
   RequestExpiredError,
   SessionLostError,
@@ -38,7 +45,7 @@ import {
   type SerializedError,
 } from "../../worker-protocol/index.js";
 
-/** Defined once for every track (next/errors.ts); re-exported for the client API. */
+/** Defined once for every track (next/errors.ts, next/storage-errors.ts); re-exported for the client API. */
 export {
   OwnerUnresponsiveError,
   RequestExpiredError,
@@ -48,103 +55,12 @@ export {
   DurableFormatError,
   ManifestCorruptionError,
   LogCorruptionError,
+  SpaceFailedError,
+  StoreQuotaError,
+  SpillQuotaError,
+  StoreCorruptionError,
+  LegacyDataError,
 };
-
-const matchesWireError = (
-  prototype: object,
-  instance: unknown,
-  name: string,
-  code: string,
-): boolean =>
-  (typeof instance === "object" &&
-    instance !== null &&
-    Object.prototype.isPrototypeOf.call(prototype, instance)) ||
-  (instance instanceof Error &&
-    instance.name === name &&
-    (instance as { code?: unknown }).code === code);
-
-/**
- * Page-safe wire classes for storage and spill errors whose owner-side implementations live under
- * `storage/` or `spill/` (client bundles must not pull in storage/spill implementations; see
- * `client-isolation.test.ts` and `entries.test.ts`). Across the wire `fromWireError` rehydrates
- * them with exact `name`, `code`, `cause` and own fields.
- */
-export class SpaceFailedError extends Error {
-  readonly code = "MINNOW_SPACE_FAILED";
-  override readonly name = "SpaceFailedError";
-  constructor(cause?: unknown) {
-    super("The extent space failed after a rejected publish; reopen the store", { cause });
-  }
-  static override [Symbol.hasInstance](instance: unknown): boolean {
-    return matchesWireError(
-      SpaceFailedError.prototype,
-      instance,
-      "SpaceFailedError",
-      "MINNOW_SPACE_FAILED",
-    );
-  }
-}
-
-export class StoreQuotaError extends Error {
-  readonly code = "MINNOW_STORE_QUOTA";
-  override readonly name = "StoreQuotaError";
-  static override [Symbol.hasInstance](instance: unknown): boolean {
-    return matchesWireError(
-      StoreQuotaError.prototype,
-      instance,
-      "StoreQuotaError",
-      "MINNOW_STORE_QUOTA",
-    );
-  }
-}
-
-export class SpillQuotaError extends Error {
-  readonly code = "MINNOW_SPILL_QUOTA";
-  override readonly name = "SpillQuotaError";
-  static override [Symbol.hasInstance](instance: unknown): boolean {
-    return matchesWireError(
-      SpillQuotaError.prototype,
-      instance,
-      "SpillQuotaError",
-      "MINNOW_SPILL_QUOTA",
-    );
-  }
-}
-
-export class StoreCorruptionError extends Error {
-  readonly code = "MINNOW_STORE_CORRUPT";
-  override readonly name = "StoreCorruptionError";
-  static override [Symbol.hasInstance](instance: unknown): boolean {
-    return matchesWireError(
-      StoreCorruptionError.prototype,
-      instance,
-      "StoreCorruptionError",
-      "MINNOW_STORE_CORRUPT",
-    );
-  }
-}
-
-export class LegacyDataError extends Error {
-  readonly code = "MINNOW_LEGACY_DATA";
-  override readonly name = "LegacyDataError";
-  readonly store: "opfs" | "indexeddb";
-  readonly location: string;
-  constructor(store: "opfs" | "indexeddb", location: string) {
-    super(
-      `The database at ${store === "opfs" ? "OPFS" : "IndexedDB"} "${location}" was written by Minnow 0.x; Minnow 1.0 does not open it. The old data has not been changed. Use a new database name or explicitly delete the old database.`,
-    );
-    this.store = store;
-    this.location = location;
-  }
-  static override [Symbol.hasInstance](instance: unknown): boolean {
-    return matchesWireError(
-      LegacyDataError.prototype,
-      instance,
-      "LegacyDataError",
-      "MINNOW_LEGACY_DATA",
-    );
-  }
-}
 
 export type WireError = SerializedError;
 

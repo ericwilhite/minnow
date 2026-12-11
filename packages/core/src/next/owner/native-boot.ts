@@ -31,9 +31,18 @@ import {
   type OwnerHostInit,
   type OwnerHostDeps,
 } from "./host.js";
+/** Reviewed public default owner memory cap (128 MiB). Never an unbounded/null fallback. */
+export const DEFAULT_MEMORY_LIMIT_BYTES = 128 * 1024 * 1024;
+
 export interface NativeBootOptions {
   readonly backend: StorageBackend;
-  /** Explicit until B4b supplies the reviewed public default. Never an unbounded/null fallback. */
+  /** Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (128 MiB). */
+  readonly memoryLimitBytes?: number;
+  readonly durability?: "strict" | "relaxed";
+  readonly transactionIdleTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+interface ResolvedNativeBootOptions {
   readonly memoryLimitBytes: number;
   readonly durability?: "strict" | "relaxed";
   readonly transactionIdleTimeoutMs?: number;
@@ -46,9 +55,15 @@ function validateDurability(value: unknown): void {
   if (value !== undefined && value !== "strict" && value !== "relaxed")
     throw new TypeError("durability must be strict or relaxed");
 }
-function validate(options: Omit<NativeBootOptions, "backend">): void {
-  if (!Number.isSafeInteger(options.memoryLimitBytes) || options.memoryLimitBytes <= 0)
+function resolveMemoryLimit(value: unknown): number {
+  if (value === undefined) return DEFAULT_MEMORY_LIMIT_BYTES;
+  if (typeof value !== "number") throw new TypeError("memoryLimitBytes must be a number");
+  if (!Number.isSafeInteger(value) || value <= 0)
     throw new RangeError("memoryLimitBytes must be a positive finite safe integer");
+  return value;
+}
+function validate(options: Omit<NativeBootOptions, "backend">): ResolvedNativeBootOptions {
+  const memoryLimitBytes = resolveMemoryLimit(options.memoryLimitBytes);
   validateDurability(options.durability);
   if (
     options.transactionIdleTimeoutMs !== undefined &&
@@ -57,6 +72,14 @@ function validate(options: Omit<NativeBootOptions, "backend">): void {
   )
     throw new RangeError("transactionIdleTimeoutMs must be a positive finite safe integer");
   options.signal?.throwIfAborted();
+  return {
+    memoryLimitBytes,
+    ...(options.durability === undefined ? {} : { durability: options.durability }),
+    ...(options.transactionIdleTimeoutMs === undefined
+      ? {}
+      : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  };
 }
 interface Resources {
   readonly engine: OwnerEngine;
@@ -127,7 +150,7 @@ async function cleanup(steps: ReadonlyArray<() => unknown>): Promise<void> {
 async function openResources(
   backend: StorageBackend,
   lease: OwnerLease,
-  options: Omit<NativeBootOptions, "backend">,
+  options: ResolvedNativeBootOptions,
 ): Promise<Resources> {
   const governor = new Governor(options.memoryLimitBytes);
   let session: StoreSession | null = null,
@@ -312,11 +335,11 @@ export interface NativeOwner {
 }
 export async function openNativeOwner(input: NativeBootOptions): Promise<NativeOwner> {
   const options = { ...input };
-  validate(options);
+  const resolved = validate(options);
   const lease = await options.backend.acquire();
   let resources: Resources;
   try {
-    resources = await openResources(options.backend, lease, options);
+    resources = await openResources(options.backend, lease, resolved);
   } catch (error) {
     await lease.release();
     throw error;
@@ -388,27 +411,26 @@ export async function startNativeOwnerHost(
 ) {
   const supplied = { ...init.settings },
     defaults = { ...options };
-  const memoryLimitBytes = Object.hasOwn(supplied, "memoryLimitBytes")
-    ? supplied.memoryLimitBytes
-    : defaults.memoryLimitBytes;
+  const rawMemoryLimit =
+    Object.hasOwn(supplied, "memoryLimitBytes") && supplied.memoryLimitBytes !== undefined
+      ? supplied.memoryLimitBytes
+      : defaults.memoryLimitBytes;
+  const memoryLimitBytes = resolveMemoryLimit(rawMemoryLimit);
   const durability = Object.hasOwn(supplied, "durability")
     ? supplied.durability
     : defaults.durability;
   const idle = Object.hasOwn(supplied, "transactionIdleTimeoutMs")
     ? supplied.transactionIdleTimeoutMs
     : defaults.transactionIdleTimeoutMs;
-  if (typeof memoryLimitBytes !== "number")
-    throw new TypeError("memoryLimitBytes must be a number");
   if (durability !== undefined && durability !== "strict" && durability !== "relaxed")
     throw new TypeError("durability must be strict or relaxed");
   if (idle !== undefined && typeof idle !== "number")
     throw new TypeError("transactionIdleTimeoutMs must be a number");
-  const settings: Omit<NativeBootOptions, "backend" | "signal"> = {
+  const settings = validate({
     memoryLimitBytes,
     ...(durability === undefined ? {} : { durability }),
     ...(idle === undefined ? {} : { transactionIdleTimeoutMs: idle }),
-  };
-  validate(settings); // Refuse bad settings before the first mutation-authority acquisition.
+  }); // Refuse bad settings before the first mutation-authority acquisition.
   interface Fence {
     backend: StorageBackend;
     lease: OwnerLease;

@@ -1255,6 +1255,7 @@ describe("MinnowDatabaseClient checkIntegrity() and memoryStats()", () => {
         storageOk: true,
         storageError: null,
         invalidIndexes: [],
+        corruptIndexes: [],
         issues: [],
         checkedTables: 1,
         checkedIndexes: 2,

@@ -1,18 +1,8 @@
+import { LegacyDataError } from "../storage-errors.js";
 import { StoreCorruptionError } from "./contract.js";
 
-/** Read-only identification of the shipped 0.x stores. This is a refusal, never an upgrade. */
-export class LegacyDataError extends Error {
-  readonly code = "MINNOW_LEGACY_DATA";
-  constructor(
-    readonly store: "opfs" | "indexeddb",
-    readonly location: string,
-  ) {
-    super(
-      `The database at ${store === "opfs" ? "OPFS" : "IndexedDB"} "${location}" was written by Minnow 0.x; Minnow 1.0 does not open it. The old data has not been changed. Use a new database name or explicitly delete the old database.`,
-    );
-    this.name = "LegacyDataError";
-  }
-}
+/** Defined once in next/storage-errors.ts: storage, owner and client share the same class. */
+export { LegacyDataError };
 
 /** Common to every shipped IndexedDB schema I1–I8; inspect shape, not an unrelated app's version. */
 export function isLegacyIndexedDb(stores: readonly string[]): boolean {

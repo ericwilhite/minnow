@@ -220,9 +220,9 @@ function int64Values(capacity: number, representation: Int64Values["repr"] = "sa
 /**
  * Allocates the data buffers of a flat vector for `type` at `capacity` slots. Variable-width
  * data starts with `varlenBytes` bytes; builders (varlen.ts) grow it under a grant. The caller
- * charges `dataBytes` to its grant first. Int64 and interval lanes can request their exact
- * signed-word representation; it has the same eight bytes per slot as the default safe lane.
- * Decimal coefficient tiers are independent and retain their builder default.
+ * charges `dataBytes` to its grant first. Int64, decimal and interval lanes can request their
+ * exact signed-word representation; it has the same eight bytes per slot as the default safe lane.
+ * Decimal int128 and wide coefficient tiers remain allocated explicitly by callers that need them.
  */
 export function allocateData(
   type: PhysicalType,
@@ -248,7 +248,7 @@ export function allocateData(
         layout,
         scale: declared === null ? null : Math.max(0, declared),
         scales: declared === null ? new Uint16Array(capacity) : null,
-        coefficients: int64Values(capacity),
+        coefficients: int64Values(capacity, int64Representation),
         specials: null,
       };
     }

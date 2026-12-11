@@ -263,10 +263,21 @@ export interface WritePath {
   flush(): Promise<void>;
   stats(): WritePathStats;
   /**
-   * Verifies storage and catalog/index integrity (runs `space.audit()` and checks catalog index
-   * validity). Returns a structured report without mutating durable state.
+   * Verifies storage, catalog/index validity, and (by default) logical agreement between live
+   * table rows and valid indexes using O(N) bounded, governor-charged streaming reads. Returns a
+   * structured report without mutating durable state. Resource/admission refusals and aborts are
+   * rethrown rather than reported as corruption.
    */
-  checkIntegrity?(options?: { readonly signal?: AbortSignal }): Promise<IntegrityReport>;
+  checkIntegrity?(options?: CheckIntegrityOptions): Promise<IntegrityReport>;
+  /**
+   * Rebuilds standalone secondary indexes in one atomic DDL write transaction (drop + recreate
+   * with fresh id and bounded backfill), clearing `index.invalid` when all rows satisfy key
+   * limits. Primary-key, unique-constraint, and FK-support indexes are refused with SQLSTATE
+   * `2BP01`. Like `CREATE INDEX`, concurrent statements on other connections may observe
+   * `PlanStaleError`, and calling inside an active transaction on the same connection waits behind
+   * that transaction.
+   */
+  reindex?(options?: ReindexOptions): Promise<ReindexReport>;
   /**
    * The planning summary of a committed table (ruling R17.7), synchronously, or null for a table
    * the committed catalog lacks. Maintained at flush (from the chunks' exact statistics) plus the
@@ -395,11 +406,24 @@ export interface WritePathStats {
   readonly cacheResidentBytes?: number;
 }
 
+export interface CheckIntegrityOptions {
+  readonly signal?: AbortSignal;
+  /** Verify logical agreement between live table rows and valid indexes (default true). */
+  readonly verifyIndexes?: boolean;
+}
+
 export interface InvalidIndexReport {
   readonly table: string;
   readonly index: string;
   readonly tableId: number;
   readonly indexId: number;
+}
+
+export interface CorruptIndexReport extends InvalidIndexReport {
+  /** Missing live entries, or `null` when verification aborted on an error before completing the scan. */
+  readonly missingEntries: number | null;
+  /** Orphan/mismatched entries, or `null` when verification aborted on an error before completing the scan. */
+  readonly orphanEntries: number | null;
 }
 
 export interface IntegrityReport {
@@ -411,10 +435,27 @@ export interface IntegrityReport {
   readonly storageError: string | null;
   /** Secondary indexes marked invalid in the catalog (e.g. oversized non-unique key). */
   readonly invalidIndexes: readonly InvalidIndexReport[];
+  /** Valid indexes whose entries disagree with live table rows or failed verification. */
+  readonly corruptIndexes: readonly CorruptIndexReport[];
   /** Human-readable summary of every detected issue (empty when `ok` is true). */
   readonly issues: readonly string[];
   readonly checkedTables: number;
   readonly checkedIndexes: number;
+}
+
+export interface ReindexOptions {
+  readonly tableName?: string;
+  readonly indexName?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface ReindexReport {
+  /** Indexes rebuilt cleanly (fresh index id, backfilled from live rows). */
+  readonly rebuilt: readonly InvalidIndexReport[];
+  /** Target indexes that remained invalid after rebuild (e.g. oversized key still present). */
+  readonly stillInvalid: readonly InvalidIndexReport[];
+  /** Table IDs whose catalog changed. */
+  readonly changedTableIds: readonly number[];
 }
 
 export interface WritePathOptions {
