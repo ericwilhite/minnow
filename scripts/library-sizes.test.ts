@@ -75,9 +75,11 @@ describe("compressed download budgets", () => {
     // indexes in engine/schema.js + engine/schema-wire.js, with 1.0 planner hooks split into
     // next/lower/native-migration-hooks.ts so engine+OPFS stays below SQLite Wasm): 583,025
     // combined gzip bytes. Raise once by 2 KiB; no next/ or test input ships in 0.x bundles.
+    // #222 MERGE/TRUNCATE/CTAS/DDL parser extensions (engine/query.js +1,948 raw,
+    // engine/catalog-ddl-sources.js +140 raw): +500 gzip over main; client is byte-identical.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(569.5 * 1024);
+    ).toBeLessThanOrEqual(570 * 1024);
   });
 });
