@@ -112,7 +112,7 @@ export const ENGINES: readonly EngineChoice[] = [
     id: "duckdb",
     engine: "duckdb",
     label: "DuckDB-Wasm",
-    note: "DuckDB compiled to WebAssembly, persisting strictly to an OPFS database file (opfs://, CHECKPOINT verified across close/reopen; no in-memory fallback).",
+    note: "DuckDB compiled to WebAssembly, writing through to an OPFS database file (opfs://, CHECKPOINT verified across close/reopen, flushed on close; no in-memory fallback).",
     ...duckdbSize,
   },
 ];

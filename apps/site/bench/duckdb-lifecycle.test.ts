@@ -223,6 +223,8 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
     fake.query.mockImplementation(async (sql: string) => {
       if (sql === "CHECKPOINT") {
         files.set("mdb-dataset-audit.duckdb", 262_144);
+        // Simulate DuckDB-Wasm 1.32.0's no-op removeFile() leaving a stale WAL beside the DB.
+        files.set("mdb-dataset-audit.duckdb.wal", 49_152);
         return tableOf({});
       }
       if (sql.includes("COUNT(*) AS row_count FROM orders")) {
@@ -262,6 +264,13 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
       "opfs://mdb-dataset-audit.duckdb",
       "opfs://mdb-dataset-audit.duckdb.wal",
     ]);
+    // Stale WAL left by DuckDB 1.32.0's no-op removeFile() must be removed before measuring and reopening.
+    expect(files.has("mdb-dataset-audit.duckdb.wal")).toBe(false);
+    // Extension autoload and external access must be disabled on every benchmark open.
+    const executedSql = fake.query.mock.calls.map(([sql]) => sql);
+    expect(executedSql).toContain("SET enable_external_access = false");
+    expect(executedSql).toContain("SET autoload_known_extensions = false");
+    expect(executedSql).toContain("SET autoinstall_known_extensions = false");
     expect(fake.workerTerminated).toHaveBeenCalledTimes(2);
     expect(materialization).toMatchObject({
       engine: "duckdb",
@@ -273,6 +282,110 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
       dataStoredBytes: 262_144,
       indexStoredBytes: 0,
     });
+  });
+
+  it("refuses openSession when the OPFS file is missing or 0 bytes and propagates non-NotFound errors", async () => {
+    stubWorker();
+    stubOpfs(new Map());
+    await expect(duckdbDriver.openSession(makeRecord())).rejects.toThrow(
+      /missing or empty \(0 bytes\)/i,
+    );
+
+    stubOpfs(new Map([["mdb-dataset-audit.duckdb", 0]]));
+    await expect(duckdbDriver.openSession(makeRecord())).rejects.toThrow(
+      /missing or empty \(0 bytes\)/i,
+    );
+
+    vi.stubGlobal("navigator", {
+      storage: {
+        getDirectory: async () => ({
+          getFileHandle: async () => {
+            throw new DOMException("Permission denied", "NotAllowedError");
+          },
+          removeEntry: async () => undefined,
+        }),
+      },
+    });
+    await expect(duckdbDriver.openSession(makeRecord())).rejects.toThrow(/Permission denied/);
+  });
+
+  it("uses Arrow IPC paths over 100 rows for insert, upsert, and update, and rolls back on failure", async () => {
+    stubWorker();
+    stubOpfs(new Map([["mdb-dataset-audit.duckdb", 8192]]));
+    const session = await duckdbDriver.openWriteSession(makeRecord());
+    const target = await session.createTable({
+      name: "bw_arrow",
+      primaryKey: "key_id",
+      columns: [
+        { name: "key_id", type: "number" },
+        { name: "payload_num", type: "number" },
+      ],
+    });
+    const keys = Array.from({ length: 120 }, (_, i) => i + 1);
+    const values = Array.from({ length: 120 }, (_, i) => i * 2);
+
+    fake.query.mockClear();
+    fake.insertArrowFromIPCStream.mockClear();
+    const runInsert = target.prepareInsert({
+      rowCount: 120,
+      columns: { key_id: keys, payload_num: values },
+    });
+    await runInsert();
+    expect(fake.insertArrowFromIPCStream).toHaveBeenCalledWith(
+      expect.any(Uint8Array),
+      expect.objectContaining({ name: "bw_arrow", create: false }),
+    );
+    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual([
+      "BEGIN TRANSACTION",
+      "COMMIT",
+      "CHECKPOINT",
+    ]);
+
+    fake.query.mockClear();
+    fake.insertArrowFromIPCStream.mockClear();
+    const runUpsert = target.prepareUpsert({
+      rowCount: 120,
+      columns: { key_id: keys, payload_num: values },
+    });
+    await runUpsert();
+    expect(fake.insertArrowFromIPCStream).toHaveBeenCalledWith(
+      expect.any(Uint8Array),
+      expect.objectContaining({ name: "__duckdb_upsert_stg_1", create: true }),
+    );
+    const upsertSql = fake.query.mock.calls.map(([sql]) => sql);
+    expect(upsertSql[0]).toBe("BEGIN TRANSACTION");
+    expect(upsertSql[1]).toContain('INSERT INTO "bw_arrow"');
+    expect(upsertSql[1]).toContain("ON CONFLICT");
+    expect(upsertSql[2]).toBe('DROP TABLE IF EXISTS "__duckdb_upsert_stg_1"');
+    expect(upsertSql[3]).toBe("COMMIT");
+    expect(upsertSql[4]).toBe("CHECKPOINT");
+
+    fake.query.mockClear();
+    fake.insertArrowFromIPCStream.mockClear();
+    const runUpdate = target.prepareUpdate(keys, "payload_num", values);
+    await runUpdate();
+    expect(fake.insertArrowFromIPCStream).toHaveBeenCalledWith(
+      expect.any(Uint8Array),
+      expect.objectContaining({ name: "__duckdb_update_stg_2", create: true }),
+    );
+    const updateSql = fake.query.mock.calls.map(([sql]) => sql);
+    expect(updateSql[0]).toBe("BEGIN TRANSACTION");
+    expect(updateSql[1]).toContain('UPDATE "bw_arrow" SET "payload_num"');
+    expect(updateSql[2]).toBe('DROP TABLE IF EXISTS "__duckdb_update_stg_2"');
+    expect(updateSql[3]).toBe("COMMIT");
+    expect(updateSql[4]).toBe("CHECKPOINT");
+
+    // A write error must issue ROLLBACK and must not COMMIT or CHECKPOINT.
+    fake.query.mockClear();
+    fake.insertArrowFromIPCStream.mockRejectedValueOnce(new Error("boom write"));
+    const failingInsert = target.prepareInsert({
+      rowCount: 120,
+      columns: { key_id: keys, payload_num: values },
+    });
+    await expect(failingInsert()).rejects.toThrow("boom write");
+    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual(["BEGIN TRANSACTION", "ROLLBACK"]);
+
+    await session.close();
   });
 
   it("checkpoints durable writes in openWriteSession", async () => {

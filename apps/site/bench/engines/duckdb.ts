@@ -31,7 +31,7 @@ import type {
 
 export const DUCKDB_REQUIRED_PACKAGE_VERSION = "1.32.0";
 export const DUCKDB_PERSISTENCE_LABEL =
-  "OPFS · persistent DuckDB database file (CHECKPOINT verified on reopen)";
+  "OPFS · persistent DuckDB database file (CHECKPOINT verified on reopen; flushed on close)";
 
 const BATCH_ROWS = 50_000;
 const SQL_DIRECT_ROW_LIMIT = 100;
@@ -84,7 +84,7 @@ async function opfsFileBytes(root: FileSystemDirectoryHandle, name: string): Pro
     return (await handle.getFile()).size;
   } catch (error) {
     if (error instanceof DOMException && error.name === "NotFoundError") return 0;
-    return 0;
+    throw error;
   }
 }
 
@@ -97,6 +97,31 @@ async function opfsDatasetBytes(fileName: string): Promise<number> {
   return mainBytes + walBytes;
 }
 
+/**
+ * DuckDB-Wasm 1.32.0's OPFS worker leaves `removeFile()` as a no-op, so the `.wal` file that
+ * DuckDB expects to delete after `CHECKPOINT` lingers on OPFS. Remove it explicitly after closing
+ * the database so dead WAL bytes neither inflate `storedBytes` nor sit beside the file on reopen.
+ */
+async function removeOpfsWal(fileName: string): Promise<void> {
+  const root = await requireOpfsRoot();
+  try {
+    await root.removeEntry(`${fileName}.wal`);
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
+  }
+}
+
+async function removeOpfsWalIfEmpty(fileName: string): Promise<void> {
+  const root = await requireOpfsRoot();
+  const walName = `${fileName}.wal`;
+  if ((await opfsFileBytes(root, walName)) !== 0) return;
+  try {
+    await root.removeEntry(walName);
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
+  }
+}
+
 async function removeOpfsEntries(fileName: string): Promise<void> {
   const root = await requireOpfsRoot();
   for (const name of [fileName, `${fileName}.wal`]) {
@@ -105,26 +130,6 @@ async function removeOpfsEntries(fileName: string): Promise<void> {
     } catch (error) {
       if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
     }
-  }
-}
-
-async function measureOpenDatabaseBytes(
-  arrow: typeof Arrow,
-  connection: DuckDB.AsyncDuckDBConnection,
-  fileName: string,
-): Promise<number | null> {
-  const direct = await opfsDatasetBytes(fileName);
-  if (direct > 0) return direct;
-  try {
-    const rows = arrowTableToRows(arrow, await connection.query("CALL pragma_database_size()"));
-    const first = rows[0];
-    if (first === undefined) return null;
-    const totalBlocks = Number(first.total_blocks ?? 0);
-    const blockSize = Number(first.block_size ?? 0);
-    const bytes = totalBlocks * blockSize;
-    return Number.isFinite(bytes) && bytes > 0 ? bytes : null;
-  } catch {
-    return null;
   }
 }
 
@@ -164,6 +169,9 @@ async function openDuckdbOpfs(fileName: string): Promise<OpenDuckdbInstance> {
       },
     });
     connection = await database.connect();
+    await connection.query("SET enable_external_access = false");
+    await connection.query("SET autoload_known_extensions = false");
+    await connection.query("SET autoinstall_known_extensions = false");
     return {
       duckdb,
       arrow,
@@ -350,19 +358,22 @@ export const duckdbDriver: EngineDriver = {
         }
         await instance.connection.query("CHECKPOINT");
         if (record.secondaryIndexes === "foreign-keys") {
-          preIndexBytes = await measureOpenDatabaseBytes(
-            instance.arrow,
-            instance.connection,
-            fileName,
-          );
+          // Close and drop the stale WAL so `preIndexBytes` uses the exact same post-checkpoint
+          // OPFS file-size metric as the final `storedBytes`.
+          await closeDuckdbInstance(instance);
+          await removeOpfsWal(fileName);
+          preIndexBytes = await opfsDatasetBytes(fileName);
+          instance = await openDuckdbOpfs(fileName);
           indexMs = await createSecondaryIndexes(entities, (sql) => instance.connection.query(sql));
         }
         await instance.connection.query("ANALYZE");
         await instance.connection.query("CHECKPOINT");
 
-        // Close completely, verify actual on-disk OPFS bytes > 0, then reopen in a brand-new
-        // worker so what the record marks "ready" is provably persisted on OPFS (never `:memory:`).
+        // Close completely (flushing the SyncAccessHandle), remove the stale WAL left by
+        // DuckDB-Wasm 1.32.0's no-op removeFile(), verify actual on-disk OPFS bytes > 0, then
+        // reopen in a brand-new worker so what the record marks "ready" is provably on OPFS.
         await closeDuckdbInstance(instance);
+        await removeOpfsWal(fileName);
         const storedBytes = await opfsDatasetBytes(fileName);
         if (storedBytes <= 0) {
           throw new Error(
@@ -419,7 +430,10 @@ export const duckdbDriver: EngineDriver = {
           indexMs,
         };
       },
-      () => closeDuckdbInstance(instance),
+      async () => {
+        await closeDuckdbInstance(instance);
+        await removeOpfsWalIfEmpty(fileName).catch(() => undefined);
+      },
     );
   },
 
@@ -438,6 +452,7 @@ export const duckdbDriver: EngineDriver = {
       },
       async close() {
         await closeDuckdbInstance(instance);
+        await removeOpfsWalIfEmpty(instance.fileName).catch(() => undefined);
       },
     };
   },
@@ -454,8 +469,9 @@ export const duckdbDriver: EngineDriver = {
         await instance.connection.query("ROLLBACK").catch(() => undefined);
         throw error;
       }
-      // DuckDB-Wasm's OPFS runtime leaves syncFile() as a no-op; CHECKPOINT flushes the
-      // SyncAccessHandle so every timed write is durably persisted to the OPFS database file.
+      // DuckDB-Wasm 1.32.0's OPFS runtime leaves syncFile() as a no-op (flush() runs only in
+      // closeFile/dropFile). CHECKPOINT writes the transaction through to the OPFS database file;
+      // final OS-level flush happens when the session closes.
       await instance.connection.query("CHECKPOINT");
     };
 
@@ -621,7 +637,20 @@ export const duckdbDriver: EngineDriver = {
         };
       },
       async close() {
-        await closeDuckdbInstance(instance);
+        let checkpointed = false;
+        try {
+          await instance.connection.query("CHECKPOINT");
+          checkpointed = true;
+        } catch {
+          // If CHECKPOINT fails, preserve any non-empty WAL so uncheckpointed writes are not lost.
+        } finally {
+          await closeDuckdbInstance(instance);
+          if (checkpointed) {
+            await removeOpfsWal(instance.fileName).catch(() => undefined);
+          } else {
+            await removeOpfsWalIfEmpty(instance.fileName).catch(() => undefined);
+          }
+        }
       },
     };
   },
