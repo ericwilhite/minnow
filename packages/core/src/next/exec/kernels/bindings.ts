@@ -25,10 +25,15 @@ export type CallKernel =
   | "coalesce"
   | "nullif"
   | "numericRound"
+  | "math"
+  | "text"
+  | "extremum"
   | "dateTrunc"
   | "temporalSub"
   | "calendarAdd"
   | "intervalExtract"
+  | "temporalExtract"
+  | "temporalFn"
   | "json"
   | "fts"
   | "concat";
@@ -94,6 +99,13 @@ export const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind
   "array",
 ]);
 
+/** Kinds GREATEST and LEAST can order. */
+export const EXTREMUM_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
+  ...COMPARABLE_KINDS,
+  "interval",
+  "enum",
+]);
+
 export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> = {
   fts_match: { kernel: "fts" },
   json_record: { kernel: "json" },
@@ -122,8 +134,8 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   add: per({
     ...each(NUMERIC, 2, ARITH),
     ...CROSS_FLOAT,
-    "date,int4": DATETIME,
-    "int4,date": DATETIME,
+    "date,int4": { kernel: "calendarAdd" },
+    "int4,date": { kernel: "calendarAdd" },
     "date,interval": { kernel: "calendarAdd" },
     "timestamp,interval": { kernel: "calendarAdd" },
     "timestamptz,interval": { kernel: "calendarAdd" },
@@ -134,7 +146,7 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     ...each(NUMERIC, 2, ARITH),
     ...CROSS_FLOAT,
     "date,date": { kernel: "temporalSub" },
-    "date,int4": DATETIME,
+    "date,int4": { kernel: "calendarAdd" },
     "date,interval": { kernel: "calendarAdd" },
     "timestamp,timestamp": { kernel: "temporalSub" },
     "timestamptz,timestamptz": { kernel: "temporalSub" },
@@ -163,64 +175,107 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   array_append: { kernel: "concat" },
   array_prepend: { kernel: "concat" },
 
-  abs: refuse("mathematical functions (come next)"),
+  abs: { kernel: "math" },
   round: per({
-    float8: refuse("float8 ROUND (comes next)"),
-    numeric: refuse("one-argument numeric ROUND (comes next)"),
+    float8: { kernel: "math" },
+    numeric: { kernel: "numericRound" },
     "numeric,int4": { kernel: "numericRound" },
   }),
-  trunc: refuse("mathematical functions (come next)"),
-  ceil: refuse("mathematical functions (come next)"),
-  floor: refuse("mathematical functions (come next)"),
-  sign: refuse("mathematical functions (come next)"),
-  sqrt: refuse("mathematical functions (come next)"),
-  exp: refuse("mathematical functions (come next)"),
-  ln: refuse("mathematical functions (come next)"),
-  power: refuse("mathematical functions (come next)"),
+  trunc: per({
+    float8: { kernel: "math" },
+    numeric: { kernel: "numericRound" },
+    "numeric,int4": { kernel: "numericRound" },
+  }),
+  ceil: { kernel: "math" },
+  floor: { kernel: "math" },
+  sign: { kernel: "math" },
+  sqrt: { kernel: "math" },
+  exp: { kernel: "math" },
+  ln: { kernel: "math" },
+  log: { kernel: "math" },
+  log10: { kernel: "math" },
+  power: { kernel: "math" },
+  pi: { kernel: "math" },
+  cbrt: { kernel: "math" },
+  int_div: { kernel: "math" },
+  width_bucket: { kernel: "math" },
+  degrees: { kernel: "math" },
+  radians: { kernel: "math" },
+  sin: { kernel: "math" },
+  cos: { kernel: "math" },
+  tan: { kernel: "math" },
+  asin: { kernel: "math" },
+  acos: { kernel: "math" },
+  atan: { kernel: "math" },
+  atan2: { kernel: "math" },
+  gcd: { kernel: "math" },
+  lcm: { kernel: "math" },
 
-  lower: refuse("string functions (text kernels come next)"),
-  upper: refuse("string functions (text kernels come next)"),
-  length: refuse("string functions (text kernels come next)"),
-  octet_length: refuse("string functions (text kernels come next)"),
-  substr: refuse("string functions (text kernels come next)"),
-  btrim: refuse("string functions (text kernels come next)"),
-  ltrim: refuse("string functions (text kernels come next)"),
-  rtrim: refuse("string functions (text kernels come next)"),
-  replace: refuse("string functions (text kernels come next)"),
-  strpos: refuse("string functions (text kernels come next)"),
-  left: refuse("string functions (text kernels come next)"),
-  right: refuse("string functions (text kernels come next)"),
-  starts_with: refuse("string functions (text kernels come next)"),
+  lower: { kernel: "text" },
+  upper: { kernel: "text" },
+  length: { kernel: "text" },
+  octet_length: { kernel: "text" },
+  substr: { kernel: "text" },
+  btrim: { kernel: "text" },
+  ltrim: { kernel: "text" },
+  rtrim: { kernel: "text" },
+  replace: { kernel: "text" },
+  strpos: { kernel: "text" },
+  left: { kernel: "text" },
+  right: { kernel: "text" },
+  starts_with: { kernel: "text" },
+  concat: { kernel: "text" },
+  concat_ws: { kernel: "text" },
+  lpad: { kernel: "text" },
+  rpad: { kernel: "text" },
+  overlay: { kernel: "text" },
+  md5: { kernel: "text" },
+  format: { kernel: "text" },
+  reverse: { kernel: "text" },
+  repeat: { kernel: "text" },
+  initcap: { kernel: "text" },
+  split_part: { kernel: "text" },
+  translate: { kernel: "text" },
+  ascii: { kernel: "text" },
+  chr: { kernel: "text" },
+  to_hex: { kernel: "text" },
+  quote_literal: { kernel: "text" },
+  quote_ident: { kernel: "text" },
+  num_nonnulls: { kernel: "text" },
+  num_nulls: { kernel: "text" },
 
   coalesce: { kernel: "coalesce", kinds: CASE_RESULT_KINDS },
   nullif: { kernel: "nullif", kinds: COMPARABLE_KINDS },
-  greatest: refuse("greatest (comes with the text kernels)"),
-  least: refuse("least (comes with the text kernels)"),
+  greatest: { kernel: "extremum", kinds: EXTREMUM_KINDS },
+  least: { kernel: "extremum", kinds: EXTREMUM_KINDS },
 
   date_trunc: per({
     "text,timestamp": { kernel: "dateTrunc" },
     "text,timestamptz": { kernel: "dateTrunc" },
-    "text,interval": refuse("interval DATE_TRUNC (calendar interval kernels come later)"),
+    "text,interval": { kernel: "dateTrunc" },
   }),
   extract: per({
     "text,interval": { kernel: "intervalExtract" },
-    ...Object.fromEntries(
-      ["date", "time", "timestamp", "timestamptz"].map((type) => [
-        `text,${type}`,
-        refuse("date/time EXTRACT (calendar kernels come later)"),
-      ]),
-    ),
+    "text,date": { kernel: "temporalExtract" },
+    "text,time": { kernel: "temporalExtract" },
+    "text,timestamp": { kernel: "temporalExtract" },
+    "text,timestamptz": { kernel: "temporalExtract" },
   }),
 
   date_part: per({
     "text,interval": { kernel: "intervalExtract" },
-    ...Object.fromEntries(
-      ["date", "time", "timestamp", "timestamptz"].map((type) => [
-        `text,${type}`,
-        refuse("date/time DATE_PART (calendar kernels come later)"),
-      ]),
-    ),
+    "text,date": { kernel: "temporalExtract" },
+    "text,time": { kernel: "temporalExtract" },
+    "text,timestamp": { kernel: "temporalExtract" },
+    "text,timestamptz": { kernel: "temporalExtract" },
   }),
+
+  make_date: { kernel: "temporalFn" },
+  make_timestamp: { kernel: "temporalFn" },
+  age: { kernel: "temporalFn" },
+  to_char: { kernel: "temporalFn" },
+  to_date: { kernel: "temporalFn" },
+  to_timestamp: { kernel: "temporalFn" },
 
   nextval: refuse("sequences (come with DML)"),
   currval: refuse("sequences (come with DML)"),
@@ -234,11 +289,9 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
  * output functions to unbounded TEXT are implemented; input casts retain the wildcard refusal.
  */
 export const CAST_REFUSALS: ReadonlyMap<string, string> = new Map([
-  ["text→*", "casts from text (input functions come with the text kernels)"],
+  ["text→bytea", "casts from text to bytea"],
   ["bool→int4", "bool ↔ int4 casts"],
   ["int4→bool", "bool ↔ int4 casts"],
-  ["timestamp→time", "casts to time"],
-  ["timestamptz→time", "casts to time"],
   ["time→interval", "time ↔ interval casts"],
   ["interval→time", "time ↔ interval casts"],
   ["json→jsonb", "json ↔ jsonb casts"],
@@ -254,7 +307,6 @@ export function castRefusal(from: SqlType, to: SqlType): string | null {
   )
     return null;
   if (to === "text") return null;
-  if (from === "text") return CAST_REFUSALS.get("text→*") ?? null;
   return CAST_REFUSALS.get(`${from}→${to}`) ?? null;
 }
 

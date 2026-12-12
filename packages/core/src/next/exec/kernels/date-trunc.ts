@@ -13,6 +13,8 @@ import {
   civilFromDays,
   daysFromCivil,
 } from "../../temporal.js";
+import { isInfiniteInterval } from "../../temporal-text.js";
+import { int64At } from "../../vector/int64.js";
 import { DatetimeOverflowError, ExecutionError } from "../errors.js";
 import {
   countIn,
@@ -172,13 +174,150 @@ class DateTrunc implements Compiled {
     return this.#output;
   }
 }
+function readTruncUnit(
+  units: Extract<FlatVector["data"], { layout: "varlen" }>,
+  u: number,
+  typeLabel: string,
+  allowWeek: boolean,
+): Unit {
+  const start = units.offsets[u] ?? 0,
+    end = Math.min(units.offsets[u + 1] ?? 0, start + 10);
+  let token = "";
+  for (let at = start; at < end; at++) {
+    const byte = units.bytes[at] ?? 0;
+    if (byte === 0) break;
+    token += String.fromCharCode(byte >= 65 && byte <= 90 ? byte + 32 : byte);
+  }
+  const unit = TOKENS.get(token);
+  if (unit === undefined || unit === "unsupported" || (!allowWeek && unit === "week")) {
+    const known = unit !== undefined;
+    throw new ExecutionError(
+      `unit "${token}" ${known ? "not supported" : "not recognized"} for type ${typeLabel}`,
+      "MINNOW_DATETIME_UNIT",
+      known ? "0A000" : "22023",
+    );
+  }
+  return unit;
+}
+
+class IntervalDateTrunc implements Compiled {
+  readonly #output: FlatVector;
+  readonly #validity: Uint32Array;
+  readonly #months: Int32Array;
+  readonly #days: Int32Array;
+  readonly #micros: BigInt64Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly field: Compiled,
+    readonly input: Compiled,
+    arena: OutputArena,
+  ) {
+    arena.take(arena.capacity * 16 + 4096);
+    this.#months = new Int32Array(arena.capacity);
+    this.#days = new Int32Array(arena.capacity);
+    this.#micros = new BigInt64Array(arena.capacity);
+    this.#validity = arena.validity();
+    this.#output = {
+      form: "flat",
+      type,
+      length: 0,
+      validity: this.#validity,
+      data: {
+        layout: "interval",
+        months: this.#months,
+        days: this.#days,
+        micros: { repr: "int64", values: this.#micros },
+      },
+    };
+  }
+  evaluate(batch: Batch, selection: Selection | null): Vector {
+    const field = this.field.evaluate(batch, selection),
+      input = this.input.evaluate(batch, selection);
+    const units = flatOf(field).data,
+      values = flatOf(input).data;
+    if (units.layout !== "varlen" || values.layout !== "interval")
+      throw new TypeError("DATE_TRUNC needs text and interval");
+    this.#validity.fill(0);
+    const active = rowsIn(selection),
+      count = countIn(selection, batch.length);
+    for (let k = 0; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (!isValidSlot(field, row) || !isValidSlot(input, row)) continue;
+      const unit = readTruncUnit(units, slotIndex(field, row), "interval", false);
+      const v = slotIndex(input, row);
+      let months = values.months[v] ?? 0;
+      let days = values.days[v] ?? 0;
+      let micros = int64At(values.micros, v);
+      if (!isInfiniteInterval(months, days, micros)) {
+        switch (unit) {
+          case "microsecond":
+            break;
+          case "millisecond":
+            micros -= micros % 1000n;
+            break;
+          case "second":
+            micros -= micros % 1_000_000n;
+            break;
+          case "minute":
+            micros -= micros % 60_000_000n;
+            break;
+          case "hour":
+            micros -= micros % 3_600_000_000n;
+            break;
+          case "day":
+            micros = 0n;
+            break;
+          case "month":
+            days = 0;
+            micros = 0n;
+            break;
+          case "quarter":
+            days = 0;
+            micros = 0n;
+            months = Math.trunc(months / 12) * 12 + Math.trunc((months % 12) / 3) * 3;
+            break;
+          case "year":
+            days = 0;
+            micros = 0n;
+            months = Math.trunc(months / 12) * 12;
+            break;
+          case "decade":
+            days = 0;
+            micros = 0n;
+            months = Math.trunc(months / 120) * 120;
+            break;
+          case "century":
+            days = 0;
+            micros = 0n;
+            months = Math.trunc(months / 1200) * 1200;
+            break;
+          case "millennium":
+            days = 0;
+            micros = 0n;
+            months = Math.trunc(months / 12000) * 12000;
+            break;
+        }
+      }
+      this.#months[row] = months;
+      this.#days[row] = days;
+      this.#micros[row] = micros;
+      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#output.length = batch.length;
+    return this.#output;
+  }
+}
+
 export function compileDateTrunc(
   type: PhysicalType,
   field: Compiled,
   input: Compiled,
   arena: OutputArena,
 ): Compiled {
-  if (type.kind !== "timestamp" || input.type.kind !== "timestamp" || field.type.kind !== "text")
-    throw new TypeError("DATE_TRUNC needs text and timestamp");
+  if (field.type.kind !== "text") throw new TypeError("DATE_TRUNC needs text unit");
+  if (type.kind === "interval" && input.type.kind === "interval")
+    return new IntervalDateTrunc(type, field, input, arena);
+  if (type.kind !== "timestamp" || input.type.kind !== "timestamp")
+    throw new TypeError("DATE_TRUNC needs text and timestamp or interval");
   return new DateTrunc(type, field, input, arena);
 }

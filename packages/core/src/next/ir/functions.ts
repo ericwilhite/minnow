@@ -214,7 +214,31 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   sqrt: same(["float8", "numeric"], 1),
   exp: same(["float8", "numeric"], 1),
   ln: same(["float8", "numeric"], 1),
+  log: [
+    { args: ["float8"], result: "float8" },
+    { args: ["numeric"], result: "numeric" },
+    { args: ["numeric", "numeric"], result: "numeric" },
+  ],
+  log10: same(["float8", "numeric"], 1),
   power: same(["float8", "numeric"], 2),
+  pi: [{ args: [], result: "float8" }],
+  cbrt: [{ args: ["float8"], result: "float8" }],
+  int_div: [{ args: ["numeric", "numeric"], result: "numeric" }],
+  width_bucket: [
+    { args: ["float8", "float8", "float8", "int4"], result: "int4" },
+    { args: ["numeric", "numeric", "numeric", "int4"], result: "int4" },
+  ],
+  degrees: [{ args: ["float8"], result: "float8" }],
+  radians: [{ args: ["float8"], result: "float8" }],
+  sin: [{ args: ["float8"], result: "float8" }],
+  cos: [{ args: ["float8"], result: "float8" }],
+  tan: [{ args: ["float8"], result: "float8" }],
+  asin: [{ args: ["float8"], result: "float8" }],
+  acos: [{ args: ["float8"], result: "float8" }],
+  atan: [{ args: ["float8"], result: "float8" }],
+  atan2: [{ args: ["float8", "float8"], result: "float8" }],
+  gcd: same(["int4", "int8", "numeric"], 2),
+  lcm: same(["int4", "int8", "numeric"], 2),
 
   // String functions.
   lower: [{ args: ["text"], result: "text" }],
@@ -243,6 +267,46 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   left: [{ args: ["text", "int4"], result: "text" }],
   right: [{ args: ["text", "int4"], result: "text" }],
   starts_with: [{ args: ["text", "text"], result: "bool" }],
+  concat: [{ args: ["any"], result: "text", variadic: true }],
+  concat_ws: [
+    { args: ["text"], result: "text" },
+    { args: ["text", "any"], result: "text", variadic: true },
+  ],
+  lpad: [
+    { args: ["text", "int4"], result: "text" },
+    { args: ["text", "int4", "text"], result: "text" },
+  ],
+  rpad: [
+    { args: ["text", "int4"], result: "text" },
+    { args: ["text", "int4", "text"], result: "text" },
+  ],
+  overlay: [
+    { args: ["text", "text", "int4"], result: "text" },
+    { args: ["text", "text", "int4", "int4"], result: "text" },
+  ],
+  md5: [
+    { args: ["text"], result: "text" },
+    { args: ["bytea"], result: "text" },
+  ],
+  format: [
+    { args: ["text"], result: "text" },
+    { args: ["text", "any"], result: "text", variadic: true },
+  ],
+  reverse: [{ args: ["text"], result: "text" }],
+  repeat: [{ args: ["text", "int4"], result: "text" }],
+  initcap: [{ args: ["text"], result: "text" }],
+  split_part: [{ args: ["text", "text", "int4"], result: "text" }],
+  translate: [{ args: ["text", "text", "text"], result: "text" }],
+  ascii: [{ args: ["text"], result: "int4" }],
+  chr: [{ args: ["int4"], result: "text" }],
+  to_hex: [
+    { args: ["int4"], result: "text" },
+    { args: ["int8"], result: "text" },
+  ],
+  quote_literal: [{ args: ["text"], result: "text" }],
+  quote_ident: [{ args: ["text"], result: "text" }],
+  num_nonnulls: [{ args: ["any"], result: "int4", variadic: true }],
+  num_nulls: [{ args: ["any"], result: "int4", variadic: true }],
 
   // Conditional expressions (non-strict, see `NON_STRICT_FUNCTIONS`).
   coalesce: [{ args: ["T"], result: "T", variadic: true }],
@@ -272,6 +336,29 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
     { args: ["text", "timestamp"], result: "float8" },
     { args: ["text", "timestamptz"], result: "float8" },
     { args: ["text", "interval"], result: "float8" },
+  ],
+
+  make_date: [{ args: ["int4", "int4", "int4"], result: "date" }],
+  make_timestamp: [
+    { args: ["int4", "int4", "int4", "int4", "int4", "float8"], result: "timestamp" },
+  ],
+  age: [
+    { args: ["timestamp", "timestamp"], result: "interval" },
+    { args: ["timestamptz", "timestamptz"], result: "interval" },
+  ],
+  to_char: [
+    { args: ["timestamp", "text"], result: "text" },
+    { args: ["timestamptz", "text"], result: "text" },
+    { args: ["int4", "text"], result: "text" },
+    { args: ["int8", "text"], result: "text" },
+    { args: ["float4", "text"], result: "text" },
+    { args: ["float8", "text"], result: "text" },
+    { args: ["numeric", "text"], result: "text" },
+  ],
+  to_date: [{ args: ["text", "text"], result: "date" }],
+  to_timestamp: [
+    { args: ["text", "text"], result: "timestamptz" },
+    { args: ["float8"], result: "timestamptz" },
   ],
 
   // Sequences: the sequence id is an int8 constant (access/catalog.ts `SequenceDef.id`).
@@ -308,6 +395,11 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "greatest",
   "least",
   "nullif",
+  "concat",
+  "concat_ws",
+  "format",
+  "num_nonnulls",
+  "num_nulls",
 ]);
 
 /** Evaluated once per row in input order; the plan is `volatile`. */

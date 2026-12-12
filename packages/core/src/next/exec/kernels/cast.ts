@@ -48,6 +48,7 @@ import {
 import { compileJson } from "./json.js";
 import { compileTextOutput } from "./text-output.js";
 import { compileTemporalText } from "./temporal-text.js";
+import { compileTextInputCast, compileTimestampToTime } from "./text-input.js";
 import { castRefusal } from "./bindings.js";
 import { EnumCast } from "./enum.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
@@ -862,10 +863,27 @@ export function compileCast(type: PhysicalType, input: Compiled, arena: OutputAr
         return from.kind === type.kind ? input : new ToFloat(type, input, arena);
     }
   }
+  if (
+    from.kind === "text" &&
+    (type.kind === "bool" ||
+      type.kind === "int32" ||
+      type.kind === "int64" ||
+      type.kind === "float32" ||
+      type.kind === "float64" ||
+      type.kind === "decimal" ||
+      type.kind === "date" ||
+      type.kind === "time" ||
+      type.kind === "timestamp" ||
+      type.kind === "interval" ||
+      type.kind === "uuid")
+  )
+    return compileTextInputCast(type, input, arena);
   if (from.kind === "date" && type.kind === "timestamp")
     return new DateToTimestamp(type, input, arena);
   if (from.kind === "timestamp" && type.kind === "date")
     return new TimestampToDate(type, input, arena);
+  if (from.kind === "timestamp" && type.kind === "time")
+    return compileTimestampToTime(type, input, arena);
   // Same stored value: the session time zone is UTC (types.ts), so zoned ↔ unzoned relabels.
   if (from.kind === "timestamp" && type.kind === "timestamp") return new Retype(type, input);
   if (type.kind === "text" && from.kind === "text") {

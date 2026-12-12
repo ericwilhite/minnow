@@ -108,12 +108,12 @@ it.each(seedsFor("next-date-part-sql", [0xb678, 0xb679]))(
             sql,
           ).toEqual([authority.rows[0]?.dt, authority.rows[0]?.et]);
           expect(lowered.plan.columns.map((col) => col.type.kind)).toEqual(["float64", "decimal"]);
+          const result = await core.execute(sql);
+          if (!("batches" in result)) throw new Error("Expected rows");
+          expect(oracleRows(result), sql).toEqual(
+            authority.rows.map((row) => ({ d: row.d, e: row.e })),
+          );
           if (s.kind === 0) {
-            const result = await core.execute(sql);
-            if (!("batches" in result)) throw new Error("Expected rows");
-            expect(oracleRows(result), sql).toEqual(
-              authority.rows.map((row) => ({ d: row.d, e: row.e })),
-            );
             reach.reach("exact interval value");
             reach.reach(field);
             if (s.months === 12 && s.days === -365 && s.micros === 1 && field === "epoch")
@@ -124,12 +124,7 @@ it.each(seedsFor("next-date-part-sql", [0xb678, 0xb679]))(
             expect(oracleRows(rounded)).toEqual((await pg.query(round)).rows);
             reach.reach("numeric ROUND executes");
           } else {
-            await expect(core.execute(sql)).rejects.toMatchObject({
-              sqlState: "0A000",
-              stage: "execute",
-              construct: "function",
-            });
-            reach.reach("date/time typed refusal");
+            reach.reach("date/time exact value");
           }
           const wrong = `SELECT round(${d},6) AS v`;
           await expect(pg.query(wrong)).rejects.toMatchObject({ code: "42883" });

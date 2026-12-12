@@ -4122,7 +4122,7 @@ export const DATE_PART_SQL_REACH = [
   "NULL",
   "PG result types",
   "exact interval value",
-  "date/time typed refusal",
+  "date/time exact value",
   "float ROUND refused",
   "numeric ROUND executes",
   "float cancellation",

@@ -163,8 +163,25 @@ const FUNCTION_NAMES: Readonly<Record<string, string>> = {
   SQRT: "sqrt",
   EXP: "exp",
   LN: "ln",
+  LOG: "log",
+  LOG10: "log10",
   POWER: "power",
   MOD: "mod",
+  PI: "pi",
+  CBRT: "cbrt",
+  DIV: "int_div",
+  WIDTH_BUCKET: "width_bucket",
+  DEGREES: "degrees",
+  RADIANS: "radians",
+  SIN: "sin",
+  COS: "cos",
+  TAN: "tan",
+  ASIN: "asin",
+  ACOS: "acos",
+  ATAN: "atan",
+  ATAN2: "atan2",
+  GCD: "gcd",
+  LCM: "lcm",
   UPPER: "upper",
   LOWER: "lower",
   LENGTH: "length",
@@ -176,15 +193,41 @@ const FUNCTION_NAMES: Readonly<Record<string, string>> = {
   RTRIM: "rtrim",
   REPLACE: "replace",
   STRPOS: "strpos",
+  INSTR: "strpos",
   LEFT: "left",
   RIGHT: "right",
   STARTS_WITH: "starts_with",
+  CONCAT: "concat",
+  CONCAT_WS: "concat_ws",
+  LPAD: "lpad",
+  RPAD: "rpad",
+  OVERLAY: "overlay",
+  MD5: "md5",
+  FORMAT: "format",
+  REVERSE: "reverse",
+  REPEAT: "repeat",
+  INITCAP: "initcap",
+  SPLIT_PART: "split_part",
+  TRANSLATE: "translate",
+  ASCII: "ascii",
+  CHR: "chr",
+  TO_HEX: "to_hex",
+  QUOTE_LITERAL: "quote_literal",
+  QUOTE_IDENT: "quote_ident",
+  NUM_NONNULLS: "num_nonnulls",
+  NUM_NULLS: "num_nulls",
   COALESCE: "coalesce",
   NULLIF: "nullif",
   GREATEST: "greatest",
   LEAST: "least",
   DATE_TRUNC: "date_trunc",
   EXTRACT: "extract",
+  MAKE_DATE: "make_date",
+  MAKE_TIMESTAMP: "make_timestamp",
+  AGE: "age",
+  TO_CHAR: "to_char",
+  TO_DATE: "to_date",
+  TO_TIMESTAMP: "to_timestamp",
   RANDOM: "random",
   GEN_RANDOM_UUID: "gen_random_uuid",
 };
@@ -1149,13 +1192,19 @@ function lowerCall(
         collation: collation.value === "default" ? undefined : collation.value,
       } as Collated;
     }
-    case "MINNOW_TIMESTAMP_TEXT":
-    case "MINNOW_TO_CHAR_LOCAL": {
-      // Rendering wrappers of the current engine: a zoneless timestamp already renders bare.
+    case "MINNOW_TIMESTAMP_TEXT": {
+      // Rendering wrapper of the current engine: a zoneless timestamp already renders bare.
       const [operand] = args;
       if (operand === undefined) throw new PlanningError(`Malformed ${name}`, "42601");
       return lowerExpression(operand, scope, state);
     }
+    case "MINNOW_TO_CHAR_LOCAL":
+      // Front-end wrapper for TO_CHAR over zoneless timestamp; next/ already tracks zoned=false.
+      return callFunction(
+        "to_char",
+        args.map((arg) => lowerExpression(arg, scope, state)),
+        state,
+      );
     case "CURRENT_TIMESTAMP":
       return {
         expr: { op: "param", slot: state.clock(), type: TIMESTAMPTZ },
@@ -1225,6 +1274,18 @@ function lowerCall(
       state,
     );
   }
+  if (fn === "concat_ws" || fn === "format") {
+    const [first, ...rest] = lowered;
+    if (first === undefined) throw new PlanningError(`${fn} needs an argument`, "42601");
+    return callFunction(
+      fn,
+      [coerce(first, { kind: "text" }, "implicit", state.parameters), ...rest],
+      state,
+      first.nullable,
+    );
+  }
+  if (fn === "concat" || fn === "num_nonnulls" || fn === "num_nulls")
+    return callFunction(fn, lowered, state, false);
   return callFunction(fn, lowered, state);
 }
 
