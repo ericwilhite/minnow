@@ -286,7 +286,13 @@ function checkExpr(expr: ScalarExpr, input: readonly OutputColumn[], where: stri
           ) &&
           (overload.result === "T"
             ? variable !== undefined && sameBase(variable, expr.type)
-            : overload.result === result)
+            : overload.result === "array"
+              ? variable !== undefined &&
+                expr.type.kind === "array" &&
+                (sameBase(variable, expr.type.element) || sameBase(variable, expr.type))
+              : overload.result === "element"
+                ? variable?.kind === "array" && sameBase(variable.element, expr.type)
+                : overload.result === result)
         );
       });
       if (!matches)

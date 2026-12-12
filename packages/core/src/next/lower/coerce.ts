@@ -15,6 +15,11 @@ import {
 } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { integerInput, numericInput, samePhysicalType, type PhysicalType } from "../types.js";
+import {
+  encodeArrayValue,
+  MAX_ARRAY_DIMENSIONS,
+  type ArrayElement,
+} from "../vector/array-value.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { sqlTypeName } from "./result.js";
 import {
@@ -122,6 +127,8 @@ function sameBase(left: PhysicalType, right: PhysicalType): boolean {
 
 export function canImplicitlyCast(from: PhysicalType, to: PhysicalType): boolean {
   if (sameBase(from, to)) return true;
+  if (from.kind === "array" && to.kind === "array")
+    return canImplicitlyCast(from.element, to.element);
   const source = sqlTypeOf(from);
   const target = sqlTypeOf(to);
   return source !== null && target !== null && (IMPLICIT_CASTS[source] ?? []).includes(target);
@@ -198,6 +205,225 @@ function parseByteaInput(text: string): Uint8Array {
   return Uint8Array.from(out);
 }
 
+const ARRAY_TEXT_ENCODER = new TextEncoder();
+
+function parsePgArrayLiteral(
+  source: string,
+  type: Extract<PhysicalType, { kind: "array" }>,
+): ScalarExpr {
+  const trimmed = source.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}"))
+    throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+  if (trimmed === "{}") {
+    const bytes = encodeArrayValue(type.element, {
+      dimensions: [],
+      lowerBounds: [],
+      elements: [],
+    });
+    return {
+      op: "literal",
+      type,
+      value: {
+        form: "flat",
+        type,
+        length: 1,
+        validity: null,
+        data: { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) },
+      },
+    };
+  }
+  const len = trimmed.length;
+  let pos = 0;
+  const skipWs = (): void => {
+    while (pos < len) {
+      const c = trimmed.charCodeAt(pos);
+      if (c === 32 || c === 9 || c === 10 || c === 13) pos++;
+      else break;
+    }
+  };
+  const dimensions: number[] = [];
+  const rawElements: Array<{ readonly text: string; readonly quoted: boolean } | null> = [];
+
+  const parseGroup = (depth: number): void => {
+    if (depth >= MAX_ARRAY_DIMENSIONS)
+      throw new PlanningError(
+        `number of array dimensions exceeds the maximum allowed (${String(MAX_ARRAY_DIMENSIONS)})`,
+        "54000",
+      );
+    if (trimmed[pos] !== "{")
+      throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+    pos++;
+    skipWs();
+    if (trimmed[pos] === "}")
+      throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+    let count = 0;
+    const expectSub = trimmed[pos] === "{";
+    for (;;) {
+      skipWs();
+      if (expectSub) {
+        if (trimmed[pos] !== "{")
+          throw new PlanningError(
+            "multidimensional arrays must have array expressions with matching dimensions",
+            "2202E",
+          );
+        parseGroup(depth + 1);
+      } else {
+        if (trimmed[pos] === "{")
+          throw new PlanningError(
+            "multidimensional arrays must have array expressions with matching dimensions",
+            "2202E",
+          );
+        if (trimmed[pos] === '"') {
+          pos++;
+          let out = "";
+          let closed = false;
+          while (pos < len) {
+            const ch = trimmed[pos++];
+            if (ch === "\\") {
+              if (pos >= len)
+                throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+              out += trimmed[pos++] ?? "";
+            } else if (ch === '"') {
+              closed = true;
+              break;
+            } else {
+              out += ch ?? "";
+            }
+          }
+          if (!closed) throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+          rawElements.push({ text: out, quoted: true });
+        } else {
+          const start = pos;
+          let out = "";
+          while (pos < len) {
+            const ch = trimmed[pos];
+            if (ch === "," || ch === "}") break;
+            if (ch === "\\") {
+              pos++;
+              if (pos >= len)
+                throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+              out += trimmed[pos++] ?? "";
+            } else if (ch === '"' || ch === "{") {
+              throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+            } else {
+              out += ch ?? "";
+              pos++;
+            }
+          }
+          const token = out.trim();
+          if (pos === start || token.length === 0)
+            throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+          if (token.toUpperCase() === "NULL") rawElements.push(null);
+          else rawElements.push({ text: token, quoted: false });
+        }
+      }
+      count++;
+      skipWs();
+      if (trimmed[pos] === ",") {
+        pos++;
+        continue;
+      }
+      if (trimmed[pos] === "}") {
+        pos++;
+        break;
+      }
+      throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+    }
+    if (dimensions.length === depth) dimensions.push(count);
+    else if (dimensions[depth] !== count)
+      throw new PlanningError(
+        "multidimensional arrays must have array expressions with matching dimensions",
+        "2202E",
+      );
+  };
+
+  parseGroup(0);
+  skipWs();
+  if (pos !== len) throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+
+  const elemType = type.element;
+  const elements: Array<ArrayElement | null> = rawElements.map((entry) => {
+    if (entry === null) return null;
+    const t = entry.text;
+    switch (elemType.kind) {
+      case "text":
+        return ARRAY_TEXT_ENCODER.encode(t);
+      case "enum":
+        if (!elemType.labels.includes(t))
+          throw new PlanningError(`invalid input value for enum ${elemType.name}: "${t}"`, "22P02");
+        return ARRAY_TEXT_ENCODER.encode(t);
+      case "bytes":
+        return parseByteaInput(t);
+      case "bool": {
+        const w = t.trim().toLowerCase();
+        if (["t", "true", "y", "yes", "on", "1"].includes(w)) return true;
+        if (["f", "false", "n", "no", "off", "0"].includes(w)) return false;
+        throw new PlanningError(`invalid input syntax for type boolean: "${t}"`, "22P02");
+      }
+      case "int32":
+      case "int64": {
+        const v = integerInput(t, elemType.kind === "int64" ? 64 : elemType.bits);
+        if (v === "22P02")
+          throw new PlanningError(
+            `invalid input syntax for type ${operandName(elemType)}: "${t}"`,
+            "22P02",
+          );
+        if (v === "22003")
+          throw new PlanningError(
+            `value "${t}" is out of range for type ${operandName(elemType)}`,
+            "22003",
+          );
+        return elemType.kind === "int64" ? v : Number(v);
+      }
+      case "float32":
+      case "float64": {
+        const s = t.trim().toLowerCase();
+        let n: number;
+        if (s === "nan") n = Number.NaN;
+        else if (s === "infinity" || s === "+infinity" || s === "inf" || s === "+inf") n = Infinity;
+        else if (s === "-infinity" || s === "-inf") n = -Infinity;
+        else {
+          n = Number(t.trim());
+          if (Number.isNaN(n) || t.trim() === "")
+            throw new PlanningError(
+              `invalid input syntax for type ${operandName(elemType)}: "${t}"`,
+              "22P02",
+            );
+        }
+        return elemType.kind === "float32" ? Math.fround(n) : n;
+      }
+      case "decimal": {
+        const d = numericInput(t);
+        if (d === "22P02")
+          throw new PlanningError(`invalid input syntax for type numeric: "${t}"`, "22P02");
+        if (d === "22003") throw new PlanningError("value overflows numeric format", "22003");
+        return typeof d === "string"
+          ? { coefficient: 0n, scale: 0, special: d }
+          : { coefficient: d.coefficient, scale: d.scale };
+      }
+      default:
+        throw unsupported("function", `array literal of ${elemType.kind}`);
+    }
+  });
+
+  const bytes = encodeArrayValue(elemType, {
+    dimensions,
+    lowerBounds: dimensions.map(() => 1),
+    elements,
+  });
+  return {
+    op: "literal",
+    type,
+    value: {
+      form: "flat",
+      type,
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) },
+    },
+  };
+}
+
 /**
  * A pending constant as a constant of `type`: folded when lowering knows the value exactly, else
  * cast by the executor in `context` (an assignment never truncates: 22001, review finding 4).
@@ -205,6 +431,8 @@ function parseByteaInput(text: string): Uint8Array {
 function constantOf(text: string, type: PhysicalType, context: CoercionContext): ScalarExpr {
   const assignment = context === "assignment";
   switch (type.kind) {
+    case "array":
+      return parsePgArrayLiteral(text, type);
     case "enum":
       if (!type.labels.includes(text))
         throw new PlanningError(`invalid input value for enum ${type.name}: "${text}"`, "22P02");

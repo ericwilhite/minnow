@@ -117,7 +117,13 @@ function callOf(fn: string, overload: Overload, types: readonly PhysicalType[]):
   const result =
     overload.result === "T"
       ? types[overload.arrayArgument ?? 0]
-      : physicalTypeOfSql(overload.result);
+      : overload.result === "array"
+        ? { kind: "array" as const, element: types[0] ?? BOOL }
+        : overload.result === "element"
+          ? types[0]?.kind === "array"
+            ? types[0].element
+            : BOOL
+          : physicalTypeOfSql(overload.result);
   return {
     op: "call",
     fn,

@@ -2658,6 +2658,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 groupingSets: null,
                 aggregates: [],
               };
+        if (
+          !aggregate.aggregates.some(isJsonAggregate) &&
+          aggregate.groupBy.some((c) => input[c]?.kind === "array")
+        )
+          throw new UnsupportedPlanError("array group key", { construct: "aggregate" });
         if (aggregate.aggregates.some(isJsonAggregate)) {
           const minimum = jsonAggregateMinimum(aggregate, input),
             loans = jsonAggregateLoans(aggregate);

@@ -66,7 +66,7 @@ export type SqlType =
 
 export interface Overload {
   readonly args: ReadonlyArray<SqlType | "T" | "any">;
-  readonly result: SqlType | "T";
+  readonly result: SqlType | "T" | "array" | "element";
   /** The last argument repeats (`coalesce(T, T, …)`): one or more. */
   readonly variadic?: true;
   /** SQL/JSON defaults to JSONB if a value argument is JSONB; build_* stays fixed. */
@@ -195,11 +195,8 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   array_cat: [{ args: ["T", "T"], result: "T" }],
   array_append: [{ args: ["T", "any"], result: "T", arrayArgument: 0 }],
   array_prepend: [{ args: ["any", "T"], result: "T", arrayArgument: 1 }],
-  array_construct: [
-    { args: [], result: "T" },
-    { args: ["any"], result: "T", variadic: true },
-  ],
-  array_at: [{ args: ["any", "int4"], result: "T" }],
+  array_construct: [{ args: ["T"], result: "array", variadic: true }],
+  array_at: [{ args: ["T", "int4"], result: "element" }],
   array_any: [{ args: ["any", "any", "text"], result: "bool" }],
   array_all: [{ args: ["any", "any", "text"], result: "bool" }],
 

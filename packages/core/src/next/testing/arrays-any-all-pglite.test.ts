@@ -1,9 +1,9 @@
 /**
  * PGlite 18.3 differential tests for Wave 10 Lane 2:
- * - ARRAY[...] constructors (1D, multi-dimensional, empty typed ARRAY[]::T[], NULL elements, ragged 2202E)
- * - 1-based array subscripting (arr[i], out-of-bounds/0/negative -> NULL, 2D single subscript -> NULL)
- * - Quantified array comparisons (= ANY, <> ANY, < ANY, <= ANY, > ANY, >= ANY, ALL) with 3-valued logic
- * - JS array parameters ($1) in SELECT / UPDATE / DELETE WHERE ... = ANY($1) / > ALL($1)
+ * - ARRAY[...] constructors (1D, multi-dimensional, mixed-type nested, NULL sub-arrays, ragged 2202E)
+ * - 1-based array subscripting (arr[i], assignment-casted indices, out-of-bounds/0/negative -> NULL, chained arr[i][j] -> 0A000)
+ * - Quantified array comparisons (= ANY, <> ANY, < ANY, <= ANY, > ANY, >= ANY, ALL, timestamp vs date[], 2D ANY, array literals)
+ * - JS array parameters ($1) in SELECT / UPDATE / DELETE, realistic sizing under tight caps, and O(1) constant-array lookup
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -22,8 +22,11 @@ afterAll(async () => {
   await pg.close();
 });
 
-async function openMinnow(): Promise<MinnowDatabase> {
-  return MinnowDatabase.open({ backend: new MemoryBackend() });
+async function openMinnow(memoryLimitBytes?: number): Promise<MinnowDatabase> {
+  return MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    ...(memoryLimitBytes !== undefined ? { memoryLimitBytes } : {}),
+  });
 }
 
 async function queryCells(
@@ -62,22 +65,32 @@ async function minnowSqlState(
 }
 
 describe("1.0 ARRAY constructors and subscripting", () => {
-  it("matches PGlite on ARRAY[...], empty typed arrays, multi-dimensional arrays, and subscripts", async () => {
+  it("matches PGlite on ARRAY[...], multi-dimensional, NULL sub-arrays, mixed nested, and subscripts", async () => {
     const db = await openMinnow();
     try {
       const queries = [
         `SELECT ARRAY[1, 2, 3], ARRAY['a', NULL, 'c'], ARRAY[true, false, NULL], ARRAY[1.5, 2.5]`,
         `SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]`,
+        `SELECT ARRAY[CASE WHEN false THEN ARRAY[1] END]`,
+        `SELECT ARRAY[ARRAY[1, 2], ARRAY[1.5, 2]]`,
         `SELECT (ARRAY[10, 20, 30])[1], (ARRAY[10, 20, 30])[3], (ARRAY[10, 20, 30])[0], (ARRAY[10, 20, 30])[4], (ARRAY[10, NULL, 30])[2], (ARRAY['x', 'y'])[2], (ARRAY[1.25, 2.50])[2]`,
+        `SELECT (ARRAY[10, 20])[1::bigint], (ARRAY[10, 20])[1.5], (ARRAY[10, 20])[1::numeric]`,
         `SELECT (ARRAY[ARRAY[1, 2], ARRAY[3, 4]])[1], (CASE WHEN false THEN ARRAY[1] END)[1], (ARRAY[1, 2])[NULL::int]`,
       ];
       for (const sql of queries) {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
       }
 
-      // Ragged 2D array is 2202E; subscripting non-array is 42804.
+      // Error SQLSTATEs matching PG 18.3 (and honest 0A000 for unsupported multidimensional subscript & array GROUP BY / DISTINCT).
       expect(await minnowSqlState(db, "SELECT ARRAY[ARRAY[1, 2], ARRAY[3]]")).toBe("2202E");
+      expect(
+        await minnowSqlState(db, "SELECT ARRAY[CASE WHEN false THEN ARRAY[1] END, ARRAY[2]]"),
+      ).toBe("2202E");
       expect(await minnowSqlState(db, "SELECT (1)[1]")).toBe("42804");
+      expect(await minnowSqlState(db, "SELECT (ARRAY[ARRAY[1, 2], ARRAY[3, 4]])[2][1]")).toBe(
+        "0A000",
+      );
+      expect(await minnowSqlState(db, "SELECT DISTINCT ARRAY[1, 2]")).toBe("0A000");
     } finally {
       await db.close();
     }
@@ -85,7 +98,7 @@ describe("1.0 ARRAY constructors and subscripting", () => {
 });
 
 describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array parameters", () => {
-  it("matches PGlite on 3-valued logic, empty arrays, NULL arrays, and cross-numeric types", async () => {
+  it("matches PGlite on 3-valued logic, date/timestamp, 2D ANY, array literals, and error SQLSTATEs", async () => {
     const db = await openMinnow();
     try {
       const queries = [
@@ -93,6 +106,12 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
         `SELECT 1 = ANY(CASE WHEN false THEN ARRAY[1] END), 1 = ALL(CASE WHEN false THEN ARRAY[1] END)`,
         `SELECT 2 = ANY(ARRAY[1, NULL, 2]), 4 = ANY(ARRAY[1, NULL, 2]), 2 > ALL(ARRAY[1, NULL, 3]), 5 > ALL(ARRAY[1, NULL, 3]), 1 <= ALL(ARRAY[1, 2, 3]), 3 >= ANY(ARRAY[4, 3, 5])`,
         `SELECT 1.5 = ANY(ARRAY[1, 2]), 2.0 = ANY(ARRAY[1, 2]), 2 = ANY(ARRAY[1.5, 2.0])`,
+        // Date ↔ timestamp[tz] quantified comparisons.
+        `SELECT '2024-01-01 00:00'::timestamp > ANY(ARRAY['2023-01-01'::date]), '2024-01-01 00:00'::timestamp = ALL(ARRAY['2024-01-01'::date]), '2024-01-01 00:00+00'::timestamptz > ANY(ARRAY['2023-01-01'::date])`,
+        `SELECT '2024-01-01 00:00'::timestamp = ANY(ds) FROM (SELECT ARRAY['2024-01-01'::date] AS ds) s`,
+        // 2-D array inside ANY(ARRAY[...]) and PostgreSQL array text literals.
+        `SELECT 3 = ANY(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]), 5 = ANY(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]), 5 <> ALL(ARRAY[ARRAY[1, 2], ARRAY[3, 4]])`,
+        `SELECT 1 = ANY('{1,3}'), 2 = ANY('{1,3}'), 1 = ANY('{2,NULL}'), 'a' = ANY('{"a","b,c"}'), 1 = ANY('{}')`,
       ];
       for (const sql of queries) {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
@@ -101,13 +120,18 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
       expect(await queryCells(db, "SELECT NULL::int = ANY($1), NULL::int = ALL($1)", [[]])).toEqual(
         await pgCells("SELECT NULL::int = ANY($1::int[]), NULL::int = ALL($1::int[])", [[]]),
       );
+
+      // Non-array RHS -> 42809; 3 IN (ARRAY[1,2]) -> 42883; >6-dim param -> 54000.
+      expect(await minnowSqlState(db, "SELECT 1 = ANY(1)")).toBe("42809");
+      expect(await minnowSqlState(db, "SELECT 3 IN (ARRAY[1, 2])")).toBe("42883");
+      expect(await minnowSqlState(db, "SELECT 1 = ANY($1)", [[[[[[[[1]]]]]]]])).toBe("54000");
     } finally {
       await db.close();
     }
   });
 
-  it("matches PGlite on JS array parameters in SELECT, UPDATE, and DELETE WHERE ... = ANY($1)", async () => {
-    const db = await openMinnow();
+  it("matches PGlite on JS array parameters in SELECT, UPDATE, DELETE and handles large arrays under 24 MiB cap", async () => {
+    const db = await openMinnow(24 * 1024 * 1024);
     try {
       await db.execute("CREATE TABLE items (name TEXT PRIMARY KEY, amount DOUBLE PRECISION)");
       await pg.exec("CREATE TEMP TABLE items (name TEXT PRIMARY KEY, amount DOUBLE PRECISION)");
@@ -125,6 +149,18 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
           [10, 3],
         ]),
       );
+
+      // 30k-int array parameter fits cleanly under a 24 MiB memory cap and executes via O(1) cached Set.
+      const bigList = Array.from({ length: 30_000 }, (_, i) => i + 100);
+      bigList[15_000] = 7;
+      expect(
+        await queryCells(db, "SELECT name FROM items WHERE amount = ANY($1)", [bigList]),
+      ).toEqual([["north"]]);
+      expect(
+        await queryCells(db, "SELECT name FROM items WHERE amount <> ALL($1) ORDER BY name", [
+          bigList,
+        ]),
+      ).toEqual([["east"], ["west"]]);
 
       // Empty array parameter selects zero rows for = ANY($1) and all rows for > ALL($1).
       expect(
