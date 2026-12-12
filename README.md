@@ -32,7 +32,8 @@ console, and browser benchmarks.
   response headers. Non-owner tabs load only the thin client.
 - **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (128 MiB default) governs
   memtables, caches, query operators, and live queries — spilling large sorts, joins, aggregates,
-  and windows to storage instead of crashing tabs.
+  and windows to storage and refusing queries whose fixed operator minimum exceeds the cap instead
+  of crashing tabs.
 - **Resilient by default.** Dual checksummed root & log-header slots self-heal torn writes on open,
   `checkIntegrity()` verifies storage and logical index health online, `reindex()` rebuilds
   secondary indexes without downtime, and portable snapshots export/import full databases cleanly.

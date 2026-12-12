@@ -152,13 +152,11 @@ async function createDatabase(file: string): Promise<SqlLogicDatabase> {
             const name = columns[i];
             if (name === undefined) continue;
             const value = tuple[i];
-            row[name] = typeof value === "bigint" ? Number(value) : (value ?? null);
+            row[name] = value ?? null;
           }
           return row;
         }) as never,
-        tuples: tuples.map((tuple) =>
-          tuple.map((v) => (typeof v === "bigint" ? Number(v) : (v ?? null))),
-        ) as never,
+        tuples: tuples.map((tuple) => tuple.map((v) => v ?? null)) as never,
       } as never;
     },
     close: () => database.close(),

@@ -29,7 +29,11 @@ Once a query completes and transfers its `Result` to your app, those result buff
 
 When a large `ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, or window function needs more memory than fits in `memoryLimitBytes`, Minnow spills temporary runs to scratch extents on storage and merges them in bounded passes instead of failing.
 
-If a query still cannot fit even at minimum spilled memory (for example, an extreme cap with huge individual rows), Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated.
+Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as an extreme cap with very wide rows or a very deep multi-way join tree (e.g. 17+ simultaneous hash joins under the default 128 MiB cap) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
+
+## Deletion-mark accounting
+
+In-memory deletion marks are held in a table of 16-byte slots that is at most three quarters full and doubles as it grows. A table's first mark costs 512 bytes: the table's 128, its slot array's 256 and eight slots. At steady state, a mark costs from about 21 to 43 bytes depending on how recently the table doubled. A table whose marks were partly pruned keeps its capacity until compaction retires the table's deleted runs.
 
 ## Cancelling queries and writes
 

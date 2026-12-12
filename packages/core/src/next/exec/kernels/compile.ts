@@ -18,7 +18,7 @@ import { compileCalendarAdd } from "./calendar-add.js";
 import type { ScalarExpr } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
 import type { MaybePromise } from "../../access/key-index.js";
-import type { SequenceAccess } from "../../access/write-path.js";
+import { SequenceExhaustedError, type SequenceAccess } from "../../access/write-path.js";
 import { samePhysicalType } from "../../types.js";
 import {
   allocateFlat,
@@ -92,8 +92,48 @@ export interface CompileContext {
   readonly sequenceSession?: SequenceSession | null;
   /** Records the durability LSN of any reserved sequence block on the current execution. */
   readonly recordSequenceLsn?: (lsn: number) => void;
+  /** Monotonic per-batch/per-row attempt id so async retries never double-advance completed sequence calls. */
+  readonly sequenceAttempt?: { value: number };
   /** True only during `measureCompilerBuffers()` sizing probes. */
   readonly measuring?: boolean;
+}
+
+function walkSequenceCalls(expr: ScalarExpr, counts: { total: number; nextval: number }): void {
+  if (expr.op === "call" && (expr.fn === "nextval" || expr.fn === "currval")) {
+    counts.total += 1;
+    if (expr.fn === "nextval") counts.nextval += 1;
+  }
+  for (const value of Object.values(expr)) {
+    if (value === null || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item === null || typeof item !== "object") continue;
+        if ("op" in item) walkSequenceCalls(item as ScalarExpr, counts);
+        else if ("when" in item && "then" in item) {
+          walkSequenceCalls((item as { when: ScalarExpr }).when, counts);
+          walkSequenceCalls((item as { then: ScalarExpr }).then, counts);
+        }
+      }
+    } else if ("op" in value) {
+      walkSequenceCalls(value as ScalarExpr, counts);
+    }
+  }
+}
+
+/** Counts `nextval` / `currval` calls across one or more scalar expressions. */
+export function countSequenceCalls(exprs: ScalarExpr | readonly ScalarExpr[]): number {
+  const counts = { total: 0, nextval: 0 };
+  if ("op" in exprs) walkSequenceCalls(exprs, counts);
+  else for (const expr of exprs) walkSequenceCalls(expr, counts);
+  return counts.total;
+}
+
+/** Returns true if any expression calls `nextval`. */
+export function hasNextvalCall(exprs: ScalarExpr | readonly ScalarExpr[]): boolean {
+  const counts = { total: 0, nextval: 0 };
+  if ("op" in exprs) walkSequenceCalls(exprs, counts);
+  else for (const expr of exprs) walkSequenceCalls(expr, counts);
+  return counts.nextval > 0;
 }
 
 export type CallResolver = (
@@ -279,6 +319,9 @@ function compileSequence(
   const scratch = fn === "nextval" ? makeInt64Output(context.arena) : null;
   const scratchValues = scratch === null ? null : scratch.values;
   const recordLsn = context.recordSequenceLsn;
+  const attemptRef = context.sequenceAttempt;
+  let completedAttempt = -1;
+  let completedHasNull = false;
   let pending: {
     readonly count: number;
     readonly direct: boolean;
@@ -298,6 +341,10 @@ function compileSequence(
         out.vector.validity = null;
         return out.vector;
       }
+      if (attemptRef?.value === completedAttempt) {
+        out.vector.validity = completedHasNull ? out.validity : null;
+        return out.vector;
+      }
       if (pending !== null) {
         const ready = pending;
         pending = null;
@@ -306,6 +353,10 @@ function compileSequence(
           const src = scratchValues.values;
           const indices = rows.rows;
           for (let k = 0; k < ready.count; k++) target[indices[k] ?? 0] = src[k] ?? 0n;
+        }
+        if (attemptRef !== undefined) {
+          completedAttempt = attemptRef.value;
+          completedHasNull = ready.hasNull;
         }
         out.vector.validity = ready.hasNull ? out.validity : null;
         return out.vector;
@@ -324,6 +375,10 @@ function compileSequence(
           }
           target[i] = session.current(id);
           out.validity[i >>> 5] = (out.validity[i >>> 5] ?? 0) | (1 << (i & 31));
+        }
+        if (attemptRef !== undefined) {
+          completedAttempt = attemptRef.value;
+          completedHasNull = hasNull;
         }
         out.vector.validity = hasNull ? out.validity : null;
         return out.vector;
@@ -345,27 +400,61 @@ function compileSequence(
       if (uniform && firstId !== null) {
         const direct = rows === null;
         const buf = direct || scratchValues === null ? outValues : scratchValues;
-        const res = sequences.next(firstId, count, buf, 0);
-        if (res instanceof Promise) {
-          const wait = res.then((lsn) => {
-            recordLsn?.(lsn);
-            session.record(firstId, buf.values[count - 1] ?? 0n);
-            pending = { count, direct, hasNull: false };
-          });
-          throw new PendingSequenceError(wait);
+        let exhaustedMidBatch = false;
+        let res: MaybePromise<number> | undefined;
+        try {
+          res = sequences.next(firstId, count, buf, 0);
+        } catch (error) {
+          if (count > 1 && error instanceof SequenceExhaustedError) {
+            // Bulk reservation is all-or-nothing; fall back to row-by-row so values up to
+            // MAXVALUE/MINVALUE are consumed before raising 2200H, matching PostgreSQL.
+            exhaustedMidBatch = true;
+          } else {
+            throw error;
+          }
         }
-        recordLsn?.(res);
-        session.record(firstId, buf.values[count - 1] ?? 0n);
-        if (!direct) {
-          const target = outValues.values;
-          const src = buf.values;
-          const indices = rows.rows;
-          for (let k = 0; k < count; k++) target[indices[k] ?? 0] = src[k] ?? 0n;
+        if (!exhaustedMidBatch && res !== undefined) {
+          if (res instanceof Promise) {
+            const wait = res.then(
+              (lsn) => {
+                recordLsn?.(lsn);
+                session.record(firstId, buf.values[count - 1] ?? 0n);
+                pending = { count, direct, hasNull: false };
+              },
+              async (error: unknown) => {
+                if (count > 1 && error instanceof SequenceExhaustedError) {
+                  const target = outValues.values;
+                  for (let m = 0; m < count; m++) {
+                    const rowIdx = rows === null ? m : (rows.rows[m] ?? 0);
+                    const nextLsn = await sequences.next(firstId, 1, outValues, rowIdx);
+                    recordLsn?.(nextLsn);
+                    session.record(firstId, target[rowIdx] ?? 0n);
+                  }
+                  pending = { count, direct: true, hasNull: false };
+                  return;
+                }
+                throw error;
+              },
+            );
+            throw new PendingSequenceError(wait);
+          }
+          recordLsn?.(res);
+          session.record(firstId, buf.values[count - 1] ?? 0n);
+          if (!direct) {
+            const target = outValues.values;
+            const src = buf.values;
+            const indices = rows.rows;
+            for (let k = 0; k < count; k++) target[indices[k] ?? 0] = src[k] ?? 0n;
+          }
+          if (attemptRef !== undefined) {
+            completedAttempt = attemptRef.value;
+            completedHasNull = false;
+          }
+          out.vector.validity = null;
+          return out.vector;
         }
-        out.vector.validity = null;
-        return out.vector;
       }
-      // General path: mixed sequence ids or NULLs.
+      // General path: mixed sequence ids, NULLs, or mid-batch exhaustion.
       const target = outValues.values;
       let hasNull = false;
       out.validity.fill(0);
@@ -402,6 +491,10 @@ function compileSequence(
         recordLsn?.(res);
         session.record(id, target[i] ?? 0n);
         out.validity[i >>> 5] = (out.validity[i >>> 5] ?? 0) | (1 << (i & 31));
+      }
+      if (attemptRef !== undefined) {
+        completedAttempt = attemptRef.value;
+        completedHasNull = hasNull;
       }
       out.vector.validity = hasNull ? out.validity : null;
       return out.vector;

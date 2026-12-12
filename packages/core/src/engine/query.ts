@@ -1653,11 +1653,17 @@ function assembleJsonTableDerived(
       } satisfies CompiledQuery);
 }
 
+const DOMAIN_TAG_PREFIX = "\u0000minnow-domain:";
+
+function tagDomainLiteral(kind: string, payload: string): string {
+  return `${DOMAIN_TAG_PREFIX}${kind}:${payload}`;
+}
+
 function nativeJsonTableDocumentText(expression: Expression): string {
   if (expression.kind === "literal" && typeof expression.value === "string") {
     const v = expression.value;
-    if (v.startsWith("\u0000minnow-domain:")) {
-      const first = v.indexOf(":", "\u0000minnow-domain:".length);
+    if (v.startsWith(DOMAIN_TAG_PREFIX)) {
+      const first = v.indexOf(":", DOMAIN_TAG_PREFIX.length);
       return first === -1 ? v : v.slice(first + 1);
     }
     return v;
@@ -1772,7 +1778,7 @@ function nativeJsonTableBlock(
       } else if (column.sqlDomain?.kind === "json" || column.sqlDomain?.kind === "jsonb") {
         literal = {
           kind: "literal",
-          value: `\u0000minnow-domain:${column.sqlDomain.kind}:${JSON.stringify(rawVal)}`,
+          value: tagDomainLiteral(column.sqlDomain.kind, JSON.stringify(rawVal)),
           internalSqlValue: true,
           sqlDomain: column.sqlDomain,
         };
@@ -2124,6 +2130,8 @@ export type CompiledStatement =
       from?: MutationSources;
       /** TRUNCATE, marked only under `compileWithDeclaredTypes` (it is a DELETE elsewhere). */
       truncate?: true;
+      /** TRUNCATE … RESTART IDENTITY, marked only under `compileWithDeclaredTypes`. */
+      restartIdentity?: true;
       returning?: string[] | "*";
       /** RETURNING items that are not plain columns, evaluated over the affected rows. */
       returningItems?: ReturningItem[];
@@ -2407,10 +2415,12 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
   }
   index += 1;
   if (words[index]?.text === ",") throw new TypeError("TRUNCATE takes one table at a time");
+  let restartIdentity = false;
   if (upperAt(index) === "RESTART" || upperAt(index) === "CONTINUE") {
     if (upperAt(index + 1) !== "IDENTITY") {
       throw new TypeError(`Expected IDENTITY, found ${words[index + 1]?.text ?? "end of input"}`);
     }
+    restartIdentity = upperAt(index) === "RESTART";
     index += 2;
   }
   if (upperAt(index) === "CASCADE") {
@@ -2421,7 +2431,13 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
     throw new TypeError(`Unexpected input after TRUNCATE: ${words[index]?.text ?? ""}`);
   }
   return recordDeclaredTypes
-    ? { kind: "delete", table: table.text, predicates: [], truncate: true }
+    ? {
+        kind: "delete",
+        table: table.text,
+        predicates: [],
+        truncate: true,
+        ...(restartIdentity ? { restartIdentity: true as const } : {}),
+      }
     : { kind: "delete", table: table.text, predicates: [] };
 }
 
@@ -12944,7 +12960,7 @@ class Parser {
         }
         return {
           kind: "literal",
-          value: `\u0000minnow-domain:numeric:${token.text}`,
+          value: tagDomainLiteral("numeric", token.text),
           internalSqlValue: true,
           sqlDomain: { kind: "numeric" },
           exactText: token.text,
@@ -13318,7 +13334,7 @@ class Parser {
         value:
           this.legacy !== undefined
             ? this.legacy.dateDomainValue(text)
-            : `\u0000minnow-domain:date:${text}`,
+            : tagDomainLiteral("date", text),
         internalSqlValue: true,
         sqlDomain: { kind: "date" },
       };
@@ -13339,7 +13355,7 @@ class Parser {
         value:
           this.legacy !== undefined
             ? this.legacy.timeDomainValue(text)
-            : `\u0000minnow-domain:time:${text}`,
+            : tagDomainLiteral("time", text),
         internalSqlValue: true,
         sqlDomain: { kind: "time" },
       };
@@ -13351,7 +13367,7 @@ class Parser {
         value:
           this.legacy !== undefined
             ? this.legacy.intervalDomainValue(text)
-            : `\u0000minnow-domain:interval:${text}`,
+            : tagDomainLiteral("interval", text),
         internalSqlValue: true,
         sqlDomain: { kind: "interval" },
       };

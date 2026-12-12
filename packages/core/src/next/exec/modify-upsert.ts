@@ -8,7 +8,7 @@ import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Vector } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
-import { compileExpr, type CompileContext } from "./kernels/compile.js";
+import { compileExpr, PendingSequenceError, type CompileContext } from "./kernels/compile.js";
 import {
   ExpressionMemoryError,
   isValidSlot,
@@ -66,6 +66,7 @@ export class UpsertWriter implements Operator {
   readonly #old: ColumnStore;
   readonly #assigned: ColumnStore;
   readonly #kernels: UpsertExpressions;
+  readonly #sequenceAttempt = { value: 0 };
   readonly #rowHost: RowExpressionHost | undefined;
   #project: ReturningProjector | null;
   /** One reusable fetch of the conflicting rows for the statement (its reader memo included). */
@@ -123,7 +124,11 @@ export class UpsertWriter implements Operator {
       context,
     });
     this.#rowHost = rowHost;
-    this.#kernels = new UpsertExpressions(rel, { ...context, input: upsertTypes(rel) });
+    this.#kernels = new UpsertExpressions(rel, {
+      ...context,
+      input: upsertTypes(rel),
+      sequenceAttempt: this.#sequenceAttempt,
+    });
     this.#project =
       rel.returning === null
         ? null
@@ -214,6 +219,7 @@ export class UpsertWriter implements Operator {
           ...proposed.slice(n),
         ];
         const evaluate: Batch = { length: 1, selection: null, columns: values };
+        this.#sequenceAttempt.value += 1;
         const guard = retryGuard("upsert expression");
         let matched = true;
         let need = 0;
@@ -239,6 +245,10 @@ export class UpsertWriter implements Operator {
             break;
           } catch (error) {
             this.context.arena.retireVarlen();
+            if (error instanceof PendingSequenceError) {
+              await error.wait;
+              continue;
+            }
             if (!(error instanceof ExpressionMemoryError)) throw error;
             const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
             need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);

@@ -498,6 +498,8 @@ export type Rel =
         readonly where: ScalarExpr | null;
       } | null;
       readonly returning: readonly ScalarExpr[] | null;
+      /** TRUNCATE … RESTART IDENTITY: reset owned sequences to their start value (additive). */
+      readonly restartIdentity?: boolean;
       /** Present iff `kind` is `"merge"` (additive, R17.5). */
       readonly merge?: MergeSpec;
     });

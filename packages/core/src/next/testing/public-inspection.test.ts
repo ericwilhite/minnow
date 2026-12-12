@@ -160,11 +160,11 @@ for (const seed of seedsFor("next-public-inspection", [46964, 46965]))
               expect((await db.query("SELECT count(*)::int n FROM t")).tuples()).toEqual([[1]]);
               await db.execute("CREATE SEQUENCE audit_seq");
               await db.explain("SELECT nextval('audit_seq')");
-              // Lowering knows the sequence; this base intentionally refuses execution.
+              // Read-only query() refuses nextval() with 25006; execute() advances the sequence.
               await expect(db.query("SELECT nextval('audit_seq')")).rejects.toMatchObject({
-                sqlState: "0A000",
-                construct: "function",
+                sqlState: "25006",
               });
+              expect((await db.execute("SELECT nextval('audit_seq')")).tuples()).toEqual([[1n]]);
               reach.reach("explain never executes");
               reach.reach("explain hides literal payload");
               await db.execute("BEGIN");

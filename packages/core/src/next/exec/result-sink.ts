@@ -89,14 +89,16 @@ export class ResultSink implements Operator {
   #rows = 0;
   #finished = false;
   #budgetSuspended = false;
+  #requiresLsn: number;
 
   constructor(
     readonly types: readonly PhysicalType[],
     readonly grant: Grant,
     readonly channel: ResultChannel,
-    readonly requiresLsn: number,
+    requiresLsn: number,
     options: ResultSinkOptions = {},
   ) {
+    this.#requiresLsn = requiresLsn;
     this.#dictionaries = new ResultDictionaries(grant);
     this.deferEnd = options.deferEnd ?? false;
     this.#maxRows = options.maxRows ?? null;
@@ -116,6 +118,14 @@ export class ResultSink implements Operator {
       rows /= 2;
     }
     this.#rowsPerFrame = rows;
+  }
+
+  get requiresLsn(): number {
+    return this.#requiresLsn;
+  }
+
+  requireLsn(lsn: number): void {
+    if (lsn > this.#requiresLsn) this.#requiresLsn = lsn;
   }
 
   /** This phase's complete admission already funds the requested result allocation.

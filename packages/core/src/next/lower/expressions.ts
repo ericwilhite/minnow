@@ -47,6 +47,7 @@ import {
   integerLiteral,
   integerLiteralValue,
   intervalLiteral,
+  nullLiteral,
   parseDecimalText,
   textLiteral,
   timestampLiteral,
@@ -1404,13 +1405,34 @@ function lowerCall(
       };
     case "NEXTVAL":
     case "CURRVAL": {
-      const [nameArg] = args;
+      if (args.length !== 1)
+        throw new PlanningError(`${name.toLowerCase()} takes one argument`, "42883");
+      let nameArg = args[0];
+      while (
+        nameArg?.kind === "call" &&
+        nameArg.name === "CAST" &&
+        nameArg.arguments.length === 2 &&
+        nameArg.arguments[1]?.kind === "literal" &&
+        (nameArg.arguments[1].value === "enum:regclass" || nameArg.arguments[1].value === "string")
+      ) {
+        nameArg = nameArg.arguments[0];
+      }
+      if (nameArg?.kind === "literal" && nameArg.value === null) {
+        return {
+          expr: nullLiteral({ kind: "int64" }),
+          nullable: true,
+          big: true,
+        };
+      }
       if (nameArg?.kind !== "literal" || typeof nameArg.value !== "string")
         throw unsupported("function", `${name} of a computed sequence name`);
-      const sequenceName = nameArg.value;
-      const sequence = state.catalog.sequences.find((candidate) => candidate.name === sequenceName);
+      const sequenceName = parseRegclassSequenceName(nameArg.value);
+      const sequence =
+        sequenceName === null
+          ? undefined
+          : state.catalog.sequences.find((candidate) => candidate.name === sequenceName);
       if (sequence === undefined)
-        throw new PlanningError(`relation "${sequenceName}" does not exist`, "42P01");
+        throw new PlanningError(`relation "${nameArg.value}" does not exist`, "42P01");
       state.sequences = true;
       if (name === "NEXTVAL") state.volatile = true;
       const id = integerLiteral(BigInt(sequence.id), { kind: "int64" });
@@ -1676,4 +1698,66 @@ export function lowerExpression(
       if (scope.fts) return scope.fts(expression, scope);
       throw unsupported("fullTextSearch", "full-text search in this scope");
   }
+}
+
+/**
+ * Parses PostgreSQL `regclass` identifier syntax for `nextval`/`currval`:
+ * optional `public.` schema qualifier, unquoted ASCII lowercasing, and
+ * double-quoted case preservation (`""` -> `"`). Returns `null` when a
+ * non-`public` schema is named (so the caller raises SQLSTATE 42P01).
+ */
+function parseRegclassSequenceName(raw: string): string | null {
+  const s = raw.trim();
+  if (s.length === 0) throw new PlanningError(`invalid name syntax`, "42602");
+  const parts: string[] = [];
+  let pos = 0;
+  const skipWs = (): void => {
+    while (pos < s.length && /\s/u.test(s[pos] ?? "")) pos += 1;
+  };
+  for (;;) {
+    skipWs();
+    if (pos >= s.length) throw new PlanningError(`invalid name syntax`, "42602");
+    if (s[pos] === '"') {
+      pos += 1;
+      let ident = "";
+      let closed = false;
+      while (pos < s.length) {
+        const ch = s[pos] ?? "";
+        if (ch === '"') {
+          if (s[pos + 1] === '"') {
+            ident += '"';
+            pos += 2;
+            continue;
+          }
+          pos += 1;
+          closed = true;
+          break;
+        }
+        ident += ch;
+        pos += 1;
+      }
+      if (!closed || ident.length === 0) throw new PlanningError(`invalid name syntax`, "42602");
+      parts.push(ident);
+    } else {
+      const start = pos;
+      while (pos < s.length && s[pos] !== "." && s[pos] !== '"' && !/\s/u.test(s[pos] ?? "")) {
+        pos += 1;
+      }
+      if (pos === start) throw new PlanningError(`invalid name syntax`, "42602");
+      parts.push(s.slice(start, pos).toLowerCase());
+    }
+    skipWs();
+    if (pos >= s.length) break;
+    if (s[pos] === ".") {
+      pos += 1;
+      continue;
+    }
+    throw new PlanningError(`invalid name syntax`, "42602");
+  }
+  if (parts.length === 1) return parts[0] ?? null;
+  if (parts.length === 2) {
+    const [schema, name] = parts;
+    return schema === "public" ? (name ?? null) : null;
+  }
+  throw new PlanningError(`improper qualified name (too many dotted names): ${raw}`, "42602");
 }

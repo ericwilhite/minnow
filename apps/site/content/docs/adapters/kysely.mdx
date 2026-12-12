@@ -98,6 +98,10 @@ const matches = await kysely
 - **Streaming:** `.stream(1000)` maps directly onto Minnow's bounded `cursor()` so large reads stay low-memory.
 - **Parameters:** `bigint`, `Uint8Array`, `Date`, and nested arrays all pass straight through to Minnow cleanly.
 
+<Callout type="warn" title="Use trx inside transaction callbacks">
+Inside `kysely.transaction().execute(async (trx) => { ... })`, always run queries and writes through `trx`, not the outer `kysely` handle. Minnow serializes one active write transaction at a time, so awaiting a write on the outer handle while the callback holds the transaction deadlocks until it times out or aborts.
+</Callout>
+
 ## Reactive live queries with Kysely
 
 Wrap your Kysely instance with `createKyselyLiveQueries` to turn any Kysely `SELECT` into a live store compatible with [`@minnowdb/react`](/docs/extensions/react):

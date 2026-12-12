@@ -481,9 +481,7 @@ export class LiveRuntime {
           if (!entry.closed && !entry.failed) await this.#execute(entry, lsn);
         }
       };
-      // Keep sweep concurrency bounded so large subscription cohorts stay well inside the
-      // default 128 MiB governor cap while still overlapping async storage reads.
-      await Promise.all(Array.from({ length: Math.min(2, cohort.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(8, cohort.length) }, worker));
       // All affected queries publish in one synchronous turn.
       for (const entry of cohort) {
         if (entry.closed) continue;
