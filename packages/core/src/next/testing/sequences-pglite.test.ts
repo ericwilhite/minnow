@@ -924,5 +924,46 @@ describe("1.0 sequences against PGlite 18.3", () => {
     } finally {
       await db2.close();
     }
+
+    // Commit-then-reopen durability for sequences created and consumed inside one transaction
+    // (protects `entry.emit = true` on `#nextFromOverlay`), plus SAVEPOINT after CREATE.
+    const commitBackend = new MemoryBackend();
+    const c1 = await MinnowDatabase.open({ backend: commitBackend });
+    await c1.execute("BEGIN");
+    await c1.execute("CREATE TABLE tx_seq (id SERIAL PRIMARY KEY, a TEXT)");
+    await c1.execute("INSERT INTO tx_seq (a) VALUES ('a'), ('b'), ('c')");
+    await c1.execute("CREATE TABLE sp_seq (id SERIAL PRIMARY KEY, a TEXT)");
+    const sp1 = (await c1.execute("INSERT INTO sp_seq (a) VALUES ('one') RETURNING id")).rows();
+    expect(sp1).toEqual([{ id: 1 }]);
+    await c1.execute("SAVEPOINT after_create");
+    const sp2 = (await c1.execute("INSERT INTO sp_seq (a) VALUES ('rolled') RETURNING id")).rows();
+    expect(sp2).toEqual([{ id: 2 }]);
+    await c1.execute("ROLLBACK TO SAVEPOINT after_create");
+    const sp3 = (await c1.execute("INSERT INTO sp_seq (a) VALUES ('three') RETURNING id")).rows();
+    expect(sp3).toEqual([{ id: 3 }]);
+    await c1.execute("COMMIT");
+    await c1.close();
+
+    const c2 = await MinnowDatabase.open({ backend: commitBackend });
+    try {
+      const txNext = (
+        await c2.execute("INSERT INTO tx_seq (a) VALUES ('d'), ('e') RETURNING id, a")
+      ).rows();
+      expect(txNext.map((r) => r.a)).toEqual(["d", "e"]);
+      expect(Number(txNext[0]?.id)).toBeGreaterThanOrEqual(4);
+      expect(Number(txNext[1]?.id)).toBeGreaterThan(Number(txNext[0]?.id));
+      const txDistinct = (await c2.query("SELECT COUNT(DISTINCT id) AS n FROM tx_seq")).rows();
+      expect(txDistinct).toEqual([{ n: 5 }]);
+
+      const spNext = (
+        await c2.execute("INSERT INTO sp_seq (a) VALUES ('four') RETURNING id, a")
+      ).rows();
+      expect(spNext[0]?.a).toBe("four");
+      expect(Number(spNext[0]?.id)).toBeGreaterThanOrEqual(4);
+      const spRows = (await c2.query("SELECT id, a FROM sp_seq ORDER BY id")).rows();
+      expect(spRows.map((r) => r.a)).toEqual(["one", "three", "four"]);
+    } finally {
+      await c2.close();
+    }
   });
 });
