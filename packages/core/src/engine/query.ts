@@ -9631,7 +9631,7 @@ class Parser {
         explicitNull = false;
       for (;;) {
         if (this.#isKeyword("DEFAULT")) {
-          if (recordDeclaredTypes && identityDeclared)
+          if (recordDeclaredTypes && (identityDeclared || serial === true))
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           // PostgreSQL-compatible variable-free scalar expression, retained in the catalog.
           this.#keyword("DEFAULT");
@@ -10191,16 +10191,22 @@ class Parser {
     const colToken = this.#peek();
     const colQuoted = colToken.quoted === true;
     const name = this.#identifier();
-    const { serial, ...columnType } = this.#columnType();
-    let nullable = serial !== true;
-    let defaultValue: ColumnDefault | undefined =
-      serial === true ? { kind: "autoincrement" } : undefined;
+    const parsedType = this.#columnType();
+    const serial = recordDeclaredTypes && parsedType.serial === true;
+    const columnType = recordDeclaredTypes
+      ? (({ serial: _serial, ...rest }) => {
+          void _serial;
+          return rest;
+        })(parsedType)
+      : parsedType;
+    let nullable = !serial;
+    let defaultValue: ColumnDefault | undefined = serial ? { kind: "autoincrement" } : undefined;
     let generatedValue: ColumnGenerated | undefined;
     let identityDeclared = false;
     let explicitNull = false;
     for (;;) {
       if (this.#isKeyword("DEFAULT")) {
-        if (recordDeclaredTypes && identityDeclared)
+        if (recordDeclaredTypes && (identityDeclared || serial))
           throw new TypeError(`Conflicting identity declarations for column ${name}`);
         this.#keyword("DEFAULT");
         defaultValue = this.#columnDefault(columnType.sqlDomain);
@@ -10232,7 +10238,7 @@ class Parser {
       }
       if (this.#isKeyword("NULL")) {
         this.#keyword("NULL");
-        if (recordDeclaredTypes && (identityDeclared || serial === true))
+        if (recordDeclaredTypes && (identityDeclared || serial))
           throw new TypeError(`Conflicting identity declarations for column ${name}`);
         explicitNull = true;
         nullable = true;

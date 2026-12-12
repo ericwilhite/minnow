@@ -85,6 +85,7 @@ import { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
 import { FTS_ROW_UNDO_BYTES, type RowPlan, type StepTable } from "./step-charge.js";
 import { readRows } from "./rows.js";
+import type { TxSequenceOverlay } from "./sequences.js";
 import { validateAlterNullability } from "./alter-validation.js";
 import type { GroupDeletes, Shared, ViewPinSpace, WriteState } from "./state.js";
 import {
@@ -175,9 +176,14 @@ export interface EngineHooks {
    */
   truncateTableState(tableId: number, seq: number): unknown;
   restoreTableState(tableId: number, replaced: unknown): void;
-  /** Transaction-local sequence resets for TRUNCATE … RESTART IDENTITY. */
-  beginSequenceReset(owner: object, sequenceId: number, start: bigint): bigint | undefined;
-  undoSequenceReset(sequenceId: number, previous: bigint | undefined): void;
+  /** Transaction-local sequence overlays for TRUNCATE … RESTART IDENTITY and newly created sequences. */
+  beginSequenceReset(
+    owner: object,
+    sequenceId: number,
+    start: bigint,
+    emit?: boolean,
+  ): TxSequenceOverlay | undefined;
+  undoSequenceReset(sequenceId: number, previous: TxSequenceOverlay | undefined): void;
   txSequenceResets(): ReadonlyArray<{
     readonly sequenceId: number;
     readonly reservedThrough: bigint;
@@ -303,11 +309,11 @@ export type Undo =
       readonly replaced: unknown;
     }
   | {
-      /** TRUNCATE … RESTART IDENTITY sequence reset: undone by restoring the prior overlay. */
+      /** Transactional sequence overlay: undone by restoring the prior overlay. */
       readonly kind: "sequenceReset";
       readonly statement: number;
       readonly sequenceId: number;
-      readonly previous: bigint | undefined;
+      readonly previous: TxSequenceOverlay | undefined;
     };
 
 /** What a commit's `publishedRows` effect names for one table (the engine's staging). */
@@ -1508,6 +1514,36 @@ export class StatementImpl implements Statement {
             for (const entry of logged) {
               if (entry.op === "createTable")
                 this.tx.hooks.createTableState(entry.table, entry.table.id);
+              if (entry.op === "createTable" || entry.op === "alterTable") {
+                for (const seq of entry.sequences) {
+                  const previous = this.tx.hooks.beginSequenceReset(
+                    this.tx,
+                    seq.id,
+                    seq.start,
+                    false,
+                  );
+                  this.tx.undo.push({
+                    kind: "sequenceReset",
+                    statement: this.ordinal,
+                    sequenceId: seq.id,
+                    previous,
+                  });
+                }
+              }
+              if (entry.op === "putSequence" && before.sequence(entry.sequence.id) === undefined) {
+                const previous = this.tx.hooks.beginSequenceReset(
+                  this.tx,
+                  entry.sequence.id,
+                  entry.sequence.start,
+                  false,
+                );
+                this.tx.undo.push({
+                  kind: "sequenceReset",
+                  statement: this.ordinal,
+                  sequenceId: entry.sequence.id,
+                  previous,
+                });
+              }
               if (entry.op === "truncateTable") {
                 const replaced = this.tx.hooks.truncateTableState(
                   entry.tableId,

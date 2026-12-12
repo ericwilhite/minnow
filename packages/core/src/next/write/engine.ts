@@ -309,7 +309,7 @@ import {
   RUN_SPLIT_BYTES,
   type RunSummary,
 } from "./runs.js";
-import { Sequences } from "./sequences.js";
+import { Sequences, type TxSequenceOverlay } from "./sequences.js";
 import {
   DEFAULT_MERGE_POLICY,
   levelZero,
@@ -5676,11 +5676,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     next.resolve();
   }
 
-  beginSequenceReset(owner: object, sequenceId: number, start: bigint): bigint | undefined {
-    return this.sequences.beginTxReset(owner, sequenceId, start);
+  beginSequenceReset(
+    owner: object,
+    sequenceId: number,
+    start: bigint,
+    emit = true,
+  ): TxSequenceOverlay | undefined {
+    return this.sequences.beginTxReset(owner, sequenceId, start, emit);
   }
 
-  undoSequenceReset(sequenceId: number, previous: bigint | undefined): void {
+  undoSequenceReset(sequenceId: number, previous: TxSequenceOverlay | undefined): void {
     this.sequences.undoTxReset(sequenceId, previous);
   }
 

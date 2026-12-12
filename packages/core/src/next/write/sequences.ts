@@ -46,10 +46,15 @@ export interface SequenceHost {
   now(): number;
 }
 
+export interface TxSequenceOverlay {
+  next: bigint;
+  emit: boolean;
+}
+
 export class Sequences implements SequenceAccess {
   readonly #states = new Map<number, SequenceState>();
-  /** Transaction-local sequence resets (TRUNCATE … RESTART IDENTITY), visible only to `#txOwner`. */
-  readonly #txResets = new Map<number, bigint>();
+  /** Transaction-local sequence state (TRUNCATE … RESTART IDENTITY and uncommitted new sequences), visible only to `#txOwner`. */
+  readonly #txResets = new Map<number, TxSequenceOverlay>();
   #txOwner: object | null = null;
   /** True once commit encoding starts reading `#txResets`, preventing concurrent mutation until commit installs them. */
   #txResetsLocked = false;
@@ -227,21 +232,27 @@ export class Sequences implements SequenceAccess {
     };
   }
 
-  /** Begins a transactional sequence reset (TRUNCATE … RESTART IDENTITY); returns prior overlay. */
-  beginTxReset(owner: object, sequenceId: number, start: bigint): bigint | undefined {
+  /** Begins a transactional sequence overlay (TRUNCATE … RESTART IDENTITY or new sequence); returns prior overlay. */
+  beginTxReset(
+    owner: object,
+    sequenceId: number,
+    start: bigint,
+    emit = true,
+  ): TxSequenceOverlay | undefined {
     if (this.#txOwner !== null && this.#txOwner !== owner) {
       throw new Error("Concurrent transactional sequence reset from a second transaction");
     }
     this.#txOwner = owner;
-    const previous = this.#txResets.get(sequenceId);
-    this.#txResets.set(sequenceId, start);
+    const prior = this.#txResets.get(sequenceId);
+    const previous = prior === undefined ? undefined : { ...prior };
+    this.#txResets.set(sequenceId, { next: start, emit });
     return previous;
   }
 
-  /** Undoes a transactional sequence reset (ROLLBACK / ROLLBACK TO SAVEPOINT / statement fail). */
-  undoTxReset(sequenceId: number, previous: bigint | undefined): void {
+  /** Undoes a transactional sequence overlay (ROLLBACK / ROLLBACK TO SAVEPOINT / statement fail). */
+  undoTxReset(sequenceId: number, previous: TxSequenceOverlay | undefined): void {
     if (previous === undefined) this.#txResets.delete(sequenceId);
-    else this.#txResets.set(sequenceId, previous);
+    else this.#txResets.set(sequenceId, { ...previous });
     this.#notifyTxResetSettled();
   }
 
@@ -253,29 +264,31 @@ export class Sequences implements SequenceAccess {
     if (this.#txResets.size === 0) return [];
     this.#txResetsLocked = true;
     const out: Array<{ readonly sequenceId: number; readonly reservedThrough: bigint }> = [];
-    for (const [sequenceId, reservedThrough] of this.#txResets) {
+    for (const [sequenceId, entry] of this.#txResets) {
+      if (!entry.emit) continue;
       if (this.host.definition(sequenceId) === undefined) continue;
-      out.push({ sequenceId, reservedThrough });
+      out.push({ sequenceId, reservedThrough: entry.next });
     }
     return out;
   }
 
-  /** Installs committed transactional sequence resets at `lsn` and clears the overlay. */
+  /** Installs committed transactional sequence overlays at `lsn` and clears the overlay. */
   commitTxResets(lsn: number): void {
     if (this.#txResets.size === 0) {
       this.#notifyTxResetSettled();
       return;
     }
     const now = this.host.now();
-    for (const [sequenceId, next] of this.#txResets) {
+    for (const [sequenceId, entry] of this.#txResets) {
+      if (!entry.emit) continue;
       if (this.host.definition(sequenceId) === undefined) continue;
       const state = this.#state(sequenceId);
-      state.next = next;
-      state.reservedThrough = next;
+      state.next = entry.next;
+      state.reservedThrough = entry.next;
       state.blockLsn = lsn;
       state.blockSize = 1;
       state.reservedAtMs = now;
-      this.#remember(sequenceId, lsn, next);
+      this.#remember(sequenceId, lsn, entry.next);
     }
     this.#txResets.clear();
     this.#notifyTxResetSettled();
@@ -378,11 +391,11 @@ export class Sequences implements SequenceAccess {
   }
 
   #nextFromOverlay(sequenceId: number, count: number, out: Int64Values, offset: number): number {
-    const txNext = this.#txResets.get(sequenceId);
-    if (txNext === undefined) throw new RangeError(`Missing tx overlay for ${String(sequenceId)}`);
+    const entry = this.#txResets.get(sequenceId);
+    if (entry === undefined) throw new RangeError(`Missing tx overlay for ${String(sequenceId)}`);
     const def = this.host.definition(sequenceId);
     if (def === undefined) throw new RangeError(`Sequence ${String(sequenceId)} does not exist`);
-    const values = this.#planFrom(def, txNext, count);
+    const values = this.#planFrom(def, entry.next, count);
     if (values === null) throw new SequenceExhaustedError(sequenceId);
     if (out.repr === "safe")
       for (const value of values)
@@ -394,7 +407,8 @@ export class Sequences implements SequenceAccess {
       else out.values[offset + k] = value;
     }
     if (values.length > 0) {
-      this.#txResets.set(sequenceId, need(values[values.length - 1]) + def.increment);
+      entry.next = need(values[values.length - 1]) + def.increment;
+      entry.emit = true;
     }
     return 0;
   }
@@ -523,8 +537,8 @@ export class Sequences implements SequenceAccess {
       this.#txResets.has(sequenceId)
     ) {
       this.host.check();
-      const txNext = this.#txResets.get(sequenceId);
-      if (txNext !== undefined && txNext >= atLeast) return 0;
+      const entry = this.#txResets.get(sequenceId);
+      if (entry !== undefined && entry.next >= atLeast) return 0;
       return this.#setOverlay(sequenceId, atLeast - 1n, true);
     }
     const res = this.#run(() => {
@@ -548,7 +562,7 @@ export class Sequences implements SequenceAccess {
     if (value < min || value > max)
       throw new RangeError(`setval: ${value.toString()} is outside the sequence's bounds`);
     const next = isCalled ? value + increment : value;
-    this.#txResets.set(sequenceId, next);
+    this.#txResets.set(sequenceId, { next, emit: true });
     return 0;
   }
 

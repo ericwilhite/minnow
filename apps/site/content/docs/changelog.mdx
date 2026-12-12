@@ -24,8 +24,11 @@ Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/r
   POSIX regex & `SIMILAR TO`, SQL/JSON 2023 (`JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`,
   `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`), arrays with 1-based subscripts,
   `||` concatenation, and O(1) `= ANY($1)` / `> ALL($1)`, `GROUPING SETS`/`ROLLUP`/`CUBE`, general
-  recursive CTEs, ordered-set aggregates, `SERIAL` / `IDENTITY` / `nextval` / `currval` sequences,
-  and PostgreSQL-verified math, text, cast, and temporal/timezone functions.
+  recursive CTEs, ordered-set aggregates, `SERIAL` / `IDENTITY` / `nextval` / `currval` sequences
+  (including `ALTER TABLE … ADD COLUMN` on empty tables; non-empty tables return `0A000`),
+  consistent PostgreSQL lowercase folding for unquoted SQL identifiers across DDL and DML (quote
+  camelCase Schema DSL identifiers in raw SQL writes/DDL), and PostgreSQL-verified math, text,
+  cast, and temporal/timezone functions.
 - **Stored-format reset (breaking):** 1.0 starts a new stored-format chain. Opening a 0.x database
   name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without mutating
   the 0.x store. Starting with 1.0.0, all future format changes upgrade automatically on open.

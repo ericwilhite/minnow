@@ -37,7 +37,7 @@ Paste this block into your repository's `AGENTS.md` or cursor/assistant rules so
 
 ## SQL Dialect, Schema DSL & JS Types
 
-- PostgreSQL-style SQL (including `MERGE`, `TRUNCATE`, `CTAS`, `GROUPING SETS`/`ROLLUP`/`CUBE`, recursive CTEs, ordered-set aggregates, POSIX regex / `SIMILAR TO`, SQL/JSON 2023, and arrays). Batch `db.upsert`/`update`/`delete` require a `PRIMARY KEY`, while SQL `UPDATE`/`DELETE` also work on keyless tables.
+- PostgreSQL-style SQL (including `MERGE`, `TRUNCATE`, `CTAS`, `GROUPING SETS`/`ROLLUP`/`CUBE`, recursive CTEs, ordered-set aggregates, POSIX regex / `SIMILAR TO`, SQL/JSON 2023, and arrays). Batch `db.upsert`/`update`/`delete` require a `PRIMARY KEY`, while SQL `UPDATE`/`DELETE` also work on keyless tables. Unquoted SQL identifiers fold to lowercase across DDL and DML; double-quote mixed-case names (such as camelCase Schema DSL columns) in raw SQL writes and DDL. `ALTER TABLE … ADD COLUMN` supports `SERIAL` and `GENERATED … AS IDENTITY` on empty tables (non-empty tables return `0A000`).
 - JS return types: `BIGINT` -> `bigint` (`COUNT(*)` -> `number`), `NUMERIC` -> exact `string`, `TIMESTAMP`/`TIMESTAMPTZ` -> ISO 8601 microsecond `string` (`Date` accepted on input), `BYTEA` (`column.bytea()` in schema DSL) -> `Uint8Array`, SQL arrays -> JS arrays.
 - Triggers use inline `BEGIN ... END` bodies (`BEFORE`/`AFTER` + one of `INSERT`/`UPDATE`/`DELETE`, `INSERT ... VALUES` into keyless tables or `UPDATE`/`DELETE` on keyed tables, no self-table writes, dropped via `DROP TRIGGER name`).
 - Full-text search uses `MATCH(col) AGAINST $1`, `BM25(col) AGAINST $1`, and trailing `*` prefix search — no manual FTS index creation needed.
