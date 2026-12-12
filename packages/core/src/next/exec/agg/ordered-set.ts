@@ -29,6 +29,22 @@ type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 export const isOrderedSet = (call: AggregateCall): boolean =>
   call.fn === "percentile_cont" || call.fn === "percentile_disc" || call.fn === "mode";
 const NUMERIC = new Set(["int32", "int64", "float32", "float64", "decimal"]);
+const ORDERABLE = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "decimal",
+  "text",
+  "bytes",
+  "date",
+  "time",
+  "timestamp",
+  "uuid",
+  "interval",
+  "enum",
+]);
 const EMPTY: Batch = { length: 1, columns: [], selection: null };
 const POOL_BASE = 1024 * 1024;
 
@@ -49,13 +65,14 @@ export function orderedSetArguments(
       order?.expr.op !== "column"
     )
       throw new UnsupportedPlanError("ordered-set aggregate shape", { construct: "aggregate" });
-    if (!NUMERIC.has(order.expr.type.kind))
-      throw new UnsupportedPlanError("non-numeric ordered-set input", { construct: "aggregate" });
-    if (
-      call.fn === "percentile_cont" &&
-      (call.type.kind !== "float64" || order.expr.type.kind !== "float64")
-    )
-      throw new UnsupportedPlanError("interval interpolation", { construct: "aggregate" });
+    if (call.fn === "percentile_cont") {
+      if (!NUMERIC.has(order.expr.type.kind))
+        throw new UnsupportedPlanError("non-numeric ordered-set input", { construct: "aggregate" });
+      if (call.type.kind !== "float64" || order.expr.type.kind !== "float64")
+        throw new UnsupportedPlanError("interval interpolation", { construct: "aggregate" });
+    } else if (!ORDERABLE.has(order.expr.type.kind)) {
+      throw new UnsupportedPlanError("non-orderable ordered-set input", { construct: "aggregate" });
+    }
     if (call.fn === "mode") {
       if (call.args.length !== 0) throw new TypeError("mode has no direct arguments");
       return null;

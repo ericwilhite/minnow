@@ -691,6 +691,39 @@ function expandWildcards(
 }
 
 /** One query block as a relation with named output columns. */
+function hasSyntheticGroupingNullif(expression: Expression | undefined): boolean {
+  if (expression === undefined) return false;
+  if (
+    expression.kind === "call" &&
+    expression.name === "NULLIF" &&
+    expression.arguments.length === 2 &&
+    expression.arguments[0] !== undefined &&
+    expression.arguments[1] !== undefined &&
+    encodeQueryIdentity(expression.arguments[0]) === encodeQueryIdentity(expression.arguments[1])
+  )
+    return true;
+  switch (expression.kind) {
+    case "call":
+      return expression.arguments.some((arg) => hasSyntheticGroupingNullif(arg));
+    case "binary":
+    case "condition":
+    case "logical":
+      return (
+        hasSyntheticGroupingNullif(expression.left) || hasSyntheticGroupingNullif(expression.right)
+      );
+    case "not":
+      return hasSyntheticGroupingNullif(expression.operand);
+    case "case":
+      return (
+        expression.branches.some(
+          (b) => hasSyntheticGroupingNullif(b.when) || hasSyntheticGroupingNullif(b.then),
+        ) || hasSyntheticGroupingNullif(expression.otherwise)
+      );
+    default:
+      return false;
+  }
+}
+
 export function lowerBlock(
   block: CompiledQuery,
   builder: PlanBuilder,
@@ -734,8 +767,45 @@ export function lowerBlock(
   }
   const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
   const outputScope = grouping?.scope() ?? source;
+  const isGroupingSetBlock = block.sql === "(grouping set)";
+  const groupingSetScope: Scope | null = isGroupingSetBlock
+    ? {
+        ...outputScope,
+        match: (expr) => {
+          if (
+            expr.kind === "call" &&
+            expr.name === "NULLIF" &&
+            expr.arguments.length === 2 &&
+            expr.arguments[0] !== undefined &&
+            expr.arguments[1] !== undefined &&
+            encodeQueryIdentity(expr.arguments[0]) === encodeQueryIdentity(expr.arguments[1])
+          ) {
+            const typed = settle(
+              lowerExpression(expr.arguments[0], source, state),
+              builder.parameters,
+            );
+            return { expr: nullLiteral(typed.expr.type), nullable: true, big: typed.big };
+          }
+          return outputScope.match?.(expr);
+        },
+      }
+    : null;
   const earlyHaving = diagnostic ? null : lowerHaving(outputScope);
-  const raw = select.map((item) => lowerJsonValue(item.expression, outputScope, state));
+  const raw = select.map((item) => {
+    const minArg =
+      groupingSetScope !== null &&
+      item.expression.kind === "call" &&
+      item.expression.name === "MIN" &&
+      item.expression.arguments.length === 1 &&
+      item.expression.distinct !== true &&
+      (item.expression.aggregateOrderBy?.length ?? 0) === 0
+        ? item.expression.arguments[0]
+        : undefined;
+    if (minArg !== undefined && groupingSetScope !== null && hasSyntheticGroupingNullif(minArg)) {
+      return lowerJsonValue(minArg, groupingSetScope, state);
+    }
+    return lowerJsonValue(item.expression, outputScope, state);
+  });
   // PostgreSQL analyzes target expressions before WHERE and HAVING. Keep the ordinary
   // execution path's inference order; this order only arbitrates a deferred type error.
   const conjuncts = where ?? lowerWhere();

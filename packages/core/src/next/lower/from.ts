@@ -73,7 +73,8 @@ import {
 } from "./plan.js";
 import { EXHAUSTIVE_JOIN_LIMIT } from "./statistics.js";
 import { lowerWindowed } from "./windows.js";
-import { boolLiteral } from "./literals.js";
+import { aggregateResult } from "../ir/functions.js";
+import { boolLiteral, integerLiteral, nullLiteral } from "./literals.js";
 
 /** Hash keys use C8 byte equality. Locale-aware equalities remain vector comparisons. */
 function byteCollation(collation: string | null | undefined): boolean {
@@ -581,6 +582,18 @@ export function lowerFrom(
       ((request.cmp === "=" && request.quantifier === "any") ||
         (request.cmp === "<>" && request.quantifier === "all"));
     const hashedIn = byteCollation(quantified?.collation);
+    // Any other uncorrelated quantified comparison (`>`, `>=`, `<`, `<=`, `<> ANY`, `= ALL`)
+    // reduces its inner relation once into a single `(COUNT(*), COUNT(x), MIN(x), MAX(x))` row
+    // and cross-joins it with exact 3-valued SQL logic — zero `apply` nodes.
+    const innerValueType = innerRel.output[0]?.type;
+    const directAggQuantified =
+      bindings.length === 0 &&
+      request.kind === "quantified" &&
+      !directIn &&
+      quantified !== null &&
+      innerValueType !== undefined &&
+      byteCollation(quantified.collation) &&
+      aggregateResult("min", [innerValueType]) !== null;
     const markedInner: Rel = directExists
       ? {
           op: "project",
@@ -593,59 +606,225 @@ export function lowerFrom(
     attachments.push({
       source: id,
       column: result,
-      attach: (acc, position) =>
-        directExists || directIn
-          ? {
-              op: "join",
-              id: builder.id(),
-              kind: "mark",
-              algorithm: "hash",
-              left: acc.rel,
-              right: markedInner,
-              leftKeys: [
-                directExists || !hashedIn
-                  ? boolLiteral(true)
-                  : mapColumns(required(quantified).test, position),
+      attach: (acc, position) => {
+        if (directExists || directIn) {
+          return {
+            op: "join",
+            id: builder.id(),
+            kind: "mark",
+            algorithm: "hash",
+            left: acc.rel,
+            right: markedInner,
+            leftKeys: [
+              directExists || !hashedIn
+                ? boolLiteral(true)
+                : mapColumns(required(quantified).test, position),
+            ],
+            rightKeys: [
+              directIn && !hashedIn
+                ? boolLiteral(true)
+                : column(0, required(markedInner.output[0]).type),
+            ],
+            nullSafe: [false],
+            correlated: 0,
+            filter: null,
+            residual:
+              directIn && !hashedIn
+                ? {
+                    op: "compare",
+                    cmp: "=",
+                    left: mapColumns(required(quantified).test, position),
+                    right: column(acc.columns.length, required(markedInner.output[0]).type),
+                    collation: required(quantified).collation,
+                    type: { kind: "bool" },
+                  }
+                : null,
+            publishes: [],
+            output: [...outputColumns(acc.columns), ...outputColumns([result])],
+          };
+        }
+        if (directAggQuantified && quantified !== null) {
+          const INT8: PhysicalType = { kind: "int64" };
+          const BOOL: PhysicalType = { kind: "bool" };
+          const xCol = column(0, innerValueType);
+          const aggOutput = [
+            { name: mint("subquery", 1), type: INT8, nullable: false },
+            { name: mint("subquery", 2), type: INT8, nullable: false },
+            { name: mint("subquery", 3), type: innerValueType, nullable: true },
+            { name: mint("subquery", 4), type: innerValueType, nullable: true },
+          ];
+          const aggRel: Rel = {
+            op: "aggregate",
+            id: builder.id(),
+            input: innerRel,
+            groupBy: [],
+            groupingSets: null,
+            aggregates: [
+              { fn: "count", args: [], distinct: false, filter: null, orderBy: [], type: INT8 },
+              { fn: "count", args: [xCol], distinct: false, filter: null, orderBy: [], type: INT8 },
+              {
+                fn: "min",
+                args: [xCol],
+                distinct: false,
+                filter: null,
+                orderBy: [],
+                type: innerValueType,
+              },
+              {
+                fn: "max",
+                args: [xCol],
+                distinct: false,
+                filter: null,
+                orderBy: [],
+                type: innerValueType,
+              },
+            ],
+            output: aggOutput,
+          };
+          const baseWidth = acc.columns.length;
+          const accOut = outputColumns(acc.columns);
+          const crossed: Rel = {
+            op: "join",
+            id: builder.id(),
+            kind: "cross",
+            algorithm: "nestedLoop",
+            left: acc.rel,
+            right: aggRel,
+            leftKeys: [],
+            rightKeys: [],
+            nullSafe: [],
+            residual: null,
+            publishes: [],
+            output: [...accOut, ...aggOutput],
+          };
+          const cntCol = column(baseWidth, INT8);
+          const nnCol = column(baseWidth + 1, INT8);
+          const minCol = column(baseWidth + 2, innerValueType);
+          const maxCol = column(baseWidth + 3, innerValueType);
+          const zero = required(integerLiteral(0n, INT8));
+          const isEmpty: ScalarExpr = {
+            op: "compare",
+            cmp: "=",
+            left: cntCol,
+            right: zero,
+            collation: null,
+            type: BOOL,
+          };
+          const noNonNull: ScalarExpr = {
+            op: "compare",
+            cmp: "=",
+            left: nnCol,
+            right: zero,
+            collation: null,
+            type: BOOL,
+          };
+          const hasNull: ScalarExpr = {
+            op: "compare",
+            cmp: ">",
+            left: cntCol,
+            right: nnCol,
+            collation: null,
+            type: BOOL,
+          };
+          const leftExpr = mapColumns(quantified.test, position);
+          const leftIsNull: ScalarExpr = {
+            op: "isNull",
+            arg: leftExpr,
+            negated: false,
+            type: BOOL,
+          };
+          const cmpBound = (
+            cmp: "=" | "<>" | "<" | "<=" | ">" | ">=",
+            bound: ScalarExpr,
+          ): ScalarExpr => ({
+            op: "compare",
+            cmp,
+            left: leftExpr,
+            right: bound,
+            collation: quantified.collation,
+            type: BOOL,
+          });
+          let matched: ScalarExpr;
+          if (quantified.quantifier === "all") {
+            const holdsAll: ScalarExpr =
+              quantified.cmp === ">" || quantified.cmp === ">="
+                ? cmpBound(quantified.cmp, maxCol)
+                : quantified.cmp === "<" || quantified.cmp === "<="
+                  ? cmpBound(quantified.cmp, minCol)
+                  : {
+                      op: "and",
+                      args: [cmpBound("=", minCol), cmpBound("=", maxCol)],
+                      type: BOOL,
+                    };
+            matched = {
+              op: "case",
+              branches: [
+                { when: isEmpty, then: boolLiteral(true) },
+                { when: leftIsNull, then: nullLiteral(BOOL) },
+                { when: noNonNull, then: nullLiteral(BOOL) },
+                {
+                  when: holdsAll,
+                  then: {
+                    op: "case",
+                    branches: [{ when: hasNull, then: nullLiteral(BOOL) }],
+                    otherwise: boolLiteral(true),
+                    type: BOOL,
+                  },
+                },
               ],
-              rightKeys: [
-                directIn && !hashedIn
-                  ? boolLiteral(true)
-                  : column(0, required(markedInner.output[0]).type),
+              otherwise: boolLiteral(false),
+              type: BOOL,
+            };
+          } else {
+            const holdsAny: ScalarExpr =
+              quantified.cmp === ">" || quantified.cmp === ">="
+                ? cmpBound(quantified.cmp, minCol)
+                : quantified.cmp === "<" || quantified.cmp === "<="
+                  ? cmpBound(quantified.cmp, maxCol)
+                  : {
+                      op: "or",
+                      args: [cmpBound("<>", minCol), cmpBound("<>", maxCol)],
+                      type: BOOL,
+                    };
+            matched = {
+              op: "case",
+              branches: [
+                { when: isEmpty, then: boolLiteral(false) },
+                { when: leftIsNull, then: nullLiteral(BOOL) },
+                { when: noNonNull, then: nullLiteral(BOOL) },
+                { when: holdsAny, then: boolLiteral(true) },
+                { when: hasNull, then: nullLiteral(BOOL) },
               ],
-              nullSafe: [false],
-              correlated: 0,
-              filter: null,
-              residual:
-                directIn && !hashedIn
-                  ? {
-                      op: "compare",
-                      cmp: "=",
-                      left: mapColumns(required(quantified).test, position),
-                      right: column(acc.columns.length, required(markedInner.output[0]).type),
-                      collation: required(quantified).collation,
-                      type: { kind: "bool" },
-                    }
-                  : null,
-              publishes: [],
-              output: [...outputColumns(acc.columns), ...outputColumns([result])],
-            }
-          : {
-              op: "apply",
-              id: builder.id(),
-              mode: request.kind,
-              outer: acc.rel,
-              inner: innerRel,
-              bindings: bindings.map(({ slot, typed }) => ({
-                slot,
-                expr: mapColumns(typed.expr, position),
-              })),
-              quantified:
-                quantified === null
-                  ? null
-                  : { ...quantified, test: mapColumns(quantified.test, position) },
-              memoize: !innerVolatile,
-              output: [...outputColumns(acc.columns), ...outputColumns([result])],
-            },
+              otherwise: boolLiteral(false),
+              type: BOOL,
+            };
+          }
+          return {
+            op: "project",
+            id: builder.id(),
+            input: crossed,
+            exprs: [...acc.columns.map((col, idx) => column(idx, col.type)), matched],
+            output: [...accOut, ...outputColumns([result])],
+          };
+        }
+        return {
+          op: "apply",
+          id: builder.id(),
+          mode: request.kind,
+          outer: acc.rel,
+          inner: innerRel,
+          bindings: bindings.map(({ slot, typed }) => ({
+            slot,
+            expr: mapColumns(typed.expr, position),
+          })),
+          quantified:
+            quantified === null
+              ? null
+              : { ...quantified, test: mapColumns(quantified.test, position) },
+          memoize: !innerVolatile,
+          output: [...outputColumns(acc.columns), ...outputColumns([result])],
+        };
+      },
     });
     return {
       expr:
@@ -805,13 +984,34 @@ export function lowerFrom(
         join.right.kind === "literal" &&
         join.right.value === null
       );
-      if (keyed)
-        conditions.push(
-          asBool(
-            lowerCondition("=", join.left, join.right, undefined, scope, builder.state),
-            builder.state,
-          ),
-        );
+      if (keyed) {
+        if (
+          join.left.kind === "call" &&
+          join.left.name === "MINNOW_TUPLE_KEY" &&
+          join.right.kind === "call" &&
+          join.right.name === "MINNOW_TUPLE_KEY" &&
+          join.left.arguments.length === join.right.arguments.length
+        ) {
+          for (let i = 0; i < join.left.arguments.length; i++) {
+            const leftArg = join.left.arguments[i];
+            const rightArg = join.right.arguments[i];
+            if (leftArg !== undefined && rightArg !== undefined)
+              conditions.push(
+                asBool(
+                  lowerCondition("=", leftArg, rightArg, undefined, scope, builder.state),
+                  builder.state,
+                ),
+              );
+          }
+        } else {
+          conditions.push(
+            asBool(
+              lowerCondition("=", join.left, join.right, undefined, scope, builder.state),
+              builder.state,
+            ),
+          );
+        }
+      }
       if (join.on !== undefined) {
         // Outer joins (including MERGE's LEFT JOIN) evaluate ON inside the join before any
         // FROM-level subquery apply columns exist: drop only `subquery` so FTS/row hooks stay

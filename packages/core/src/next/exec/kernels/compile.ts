@@ -135,6 +135,68 @@ class ParamNode implements Compiled {
   }
 }
 
+function fillRandomBytes(target: Uint8Array): void {
+  const MAX_CHUNK = 65_536;
+  for (let offset = 0; offset < target.byteLength; offset += MAX_CHUNK) {
+    crypto.getRandomValues(
+      target.subarray(offset, Math.min(target.byteLength, offset + MAX_CHUNK)),
+    );
+  }
+}
+
+function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Compiled {
+  if (fn === "random") {
+    const out = arena.flat({ kind: "float64" });
+    return {
+      type,
+      evaluate(batch, rows) {
+        const values = (out.vector.data as { values: Float64Array }).values;
+        if (rows === null) {
+          for (let i = 0; i < batch.length; i++) values[i] = Math.random();
+        } else {
+          for (let k = 0; k < rows.count; k++) {
+            const i = rows.rows[k] ?? 0;
+            values[i] = Math.random();
+          }
+        }
+        out.vector.length = batch.length;
+        out.vector.validity = null;
+        return out.vector;
+      },
+    };
+  }
+  if (fn === "gen_random_uuid") {
+    const out = arena.flat({ kind: "uuid" });
+    return {
+      type,
+      evaluate(batch, rows) {
+        const bytes = (out.vector.data as { bytes: Uint8Array }).bytes;
+        if (rows === null) {
+          if (batch.length > 0) {
+            fillRandomBytes(bytes.subarray(0, batch.length * 16));
+            for (let i = 0; i < batch.length; i++) {
+              const off = i * 16;
+              bytes[off + 6] = ((bytes[off + 6] ?? 0) & 0x0f) | 0x40;
+              bytes[off + 8] = ((bytes[off + 8] ?? 0) & 0x3f) | 0x80;
+            }
+          }
+        } else {
+          for (let k = 0; k < rows.count; k++) {
+            const off = (rows.rows[k] ?? 0) * 16;
+            crypto.getRandomValues(bytes.subarray(off, off + 16));
+            bytes[off + 6] = ((bytes[off + 6] ?? 0) & 0x0f) | 0x40;
+            bytes[off + 8] = ((bytes[off + 8] ?? 0) & 0x3f) | 0x80;
+          }
+        }
+        out.vector.length = batch.length;
+        out.vector.validity = null;
+        return out.vector;
+      },
+    };
+  }
+  throw new TypeError(`Unknown volatile kernel ${fn}`);
+}
+
 export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled {
   const { arena } = context;
   const sub = (child: ScalarExpr) => compileExpr(child, context);
@@ -246,6 +308,8 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
     }
     case "temporalFn":
       return compileTemporalFunction(expr.fn, expr.type, args, arena);
+    case "volatile":
+      return compileVolatile(expr.fn, expr.type, arena);
     case "math":
       return compileMath(expr.fn, expr.type, args, arena);
     case "text":
