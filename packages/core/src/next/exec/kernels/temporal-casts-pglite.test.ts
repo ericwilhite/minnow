@@ -196,27 +196,22 @@ it.each(seedsFor("next-temporal-output-text", [0xb623, 0xb624]))(
   120_000,
 );
 
-it("keeps bounded casts refused and prints native interval infinities", async () => {
+it("matches PostgreSQL on bounded varchar(n) casts and prints native interval infinities", async () => {
   for (const type of TEMPORAL_TYPES) {
     const value: TemporalValue =
       type.kind === "date" ? 0 : type.kind === "interval" ? { months: 0, days: 0, micros: 0n } : 0n;
-    expect(
-      (await pg.query(`SELECT CAST(${pgTemporal(type, value)} AS varchar(3)) AS s`)).rows,
-    ).toBeDefined();
-    const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 1);
+    const expected = (
+      await pg.query<{ s: string }>(`SELECT CAST(${pgTemporal(type, value)} AS varchar(3)) AS s`)
+    ).rows[0]?.s;
+    expect(expected).toBeDefined();
+    const input = temporalVector(type, [value], false, 0),
+      arena = new OutputArena({ allocate: () => true, free: () => undefined }, 1);
     try {
-      expect(() =>
-        compileExpr(
-          { op: "cast", input: col(0, type), type: { kind: "text", maxLength: 3 } },
-          { arena, input: [type], params: { slots: [] } },
-        ),
-      ).toThrow(
-        expect.objectContaining({
-          name: "UnsupportedPlanError",
-          stage: "execute",
-          construct: "cast",
-        }),
+      const node = compileExpr(
+        { op: "cast", input: col(0, type), type: { kind: "text", maxLength: 3 } },
+        { arena, input: [type], params: { slots: [] } },
       );
+      expect(valueAt(node.evaluate(batchOf([input]), null), 0)).toBe(expected);
     } finally {
       arena.close();
     }
