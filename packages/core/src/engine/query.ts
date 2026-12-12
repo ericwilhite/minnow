@@ -59,7 +59,6 @@ import {
   rememberIntervalArithmeticSource,
   copyIntervalArithmeticSource,
 } from "./interval-arithmetic-sources.js";
-import { markGroupingSetExpression, copyGroupingSetMarker } from "./grouping-set-markers.js";
 import { checkedInteger, checkedSum } from "./integer-exactness.js";
 import { castSqlValue, datetimeText } from "./sql-casts.js";
 import { parseJson } from "../block-format/json-parse.js";
@@ -3244,7 +3243,6 @@ function cloneTreeValue(value: unknown): unknown {
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);
   copySeriesArgumentCount(value, copy);
   copyIntervalArithmeticSource(value, copy);
-  copyGroupingSetMarker(value, copy);
   return copy;
 }
 
@@ -4727,7 +4725,6 @@ export function mapChildExpressions(
     };
     copyJsonCall(expression, mapped);
     copyDatePart(expression, mapped);
-    copyGroupingSetMarker(expression, mapped);
     return mapped;
   }
   if (expression.kind === "list") {
@@ -5775,7 +5772,6 @@ function timestampTextSite(
   if (wrapped === undefined) return node;
   const mapped = { ...node, arguments: wrapped };
   copyJsonCall(node, mapped);
-  copyGroupingSetMarker(node, mapped);
   return mapped;
 }
 
@@ -14104,25 +14100,23 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
           const inner = signatureOf(expression);
           if (universe.has(inner) && !setSignatures.has(inner)) {
             away.count += 1;
-            return markGroupingSetExpression(
-              {
-                kind: "call",
-                name: "NULLIF",
-                arguments: [copyLowered(expression), copyLowered(expression)],
-              } satisfies Expression,
-              "nullif",
-            );
+            const synth: Expression = {
+              kind: "call",
+              name: "NULLIF",
+              arguments: [copyLowered(expression), copyLowered(expression)],
+            };
+            if (recordDeclaredTypes) rememberRewrite(5, synth);
+            return synth;
           }
           return mapChildExpressions(expression, nullify);
         };
         const nullified = nullify(copyLowered(item.expression));
         if (away.count === 0) return item;
+        const wrapped: Expression = { kind: "call", name: "MIN", arguments: [nullified] };
+        if (recordDeclaredTypes) rememberRewrite(4, wrapped);
         return {
           alias: item.alias,
-          expression: markGroupingSetExpression(
-            { kind: "call", name: "MIN", arguments: [nullified] } satisfies Expression,
-            "min",
-          ),
+          expression: wrapped,
         };
       });
     return assembleSelectBlock(

@@ -7,9 +7,8 @@
  */
 import { mint } from "../../engine/minted-names.js";
 import { strongestRowLock } from "../../engine/row-locking.js";
-import { rowOutputName, jsonCallSource } from "../../engine/json-call-sources.js";
+import { rowOutputName, jsonCallSource, rewriteSource } from "../../engine/json-call-sources.js";
 import { needsTypeAnalysis } from "../../engine/catalog-ddl-sources.js";
-import { groupingSetMarker } from "../../engine/grouping-set-markers.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
@@ -741,7 +740,7 @@ export function lowerBlock(
         ...outputScope,
         match: (expr) => {
           if (
-            groupingSetMarker(expr) === "nullif" &&
+            rewriteSource(expr) === 5 &&
             expr.kind === "call" &&
             expr.arguments[0] !== undefined
           ) {
@@ -759,7 +758,7 @@ export function lowerBlock(
   const raw = select.map((item) => {
     if (
       groupingSetScope !== null &&
-      groupingSetMarker(item.expression) === "min" &&
+      rewriteSource(item.expression) === 4 &&
       item.expression.kind === "call" &&
       item.expression.arguments[0] !== undefined
     ) {
