@@ -4,6 +4,10 @@ import { MinnowDatabase } from "../../../core/dist/next/owner/database.js";
 import { MemoryBackend } from "../../../core/dist/next/storage/memory-store.js";
 import { SimLocks } from "../../../core/dist/next/storage/sim-disk.js";
 import { createDevtools } from "../../dist/index.js";
+import { toCatalogFromDescription } from "../../src/explorer/catalog.js";
+import type { Filter, FilterOperator } from "../../src/explorer/filters.js";
+import { buildPageQuery, cursorFrom } from "../../src/sql/select.js";
+import { resolveTarget } from "../../src/target.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -302,6 +306,230 @@ describe("1.0 MinnowDatabase integration with @minnowdb/devtools", () => {
       handle = undefined;
     } finally {
       handle?.destroy();
+      await db.close();
+      expect(await locks.query()).toEqual([]);
+    }
+  });
+
+  it("supports keyset paging and every filter operator on 1.0 TIMESTAMP, TIMESTAMPTZ, DATE, and BIGINT columns", async () => {
+    const locks = new SimLocks();
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend({ locks }),
+      memoryLimitBytes: 64 << 20,
+    });
+    try {
+      await db.execute(`
+        CREATE TABLE orders (
+          id INT PRIMARY KEY,
+          big_id BIGINT NOT NULL,
+          created_at TIMESTAMP NOT NULL,
+          settled_at TIMESTAMPTZ NOT NULL,
+          order_day DATE NOT NULL
+        )
+      `);
+      await db.execute(`
+        CREATE TABLE ts_keyed (
+          at TIMESTAMP PRIMARY KEY,
+          label TEXT NOT NULL
+        )
+      `);
+      await db.execute(`
+        CREATE TABLE big_keyed (
+          id BIGINT PRIMARY KEY,
+          label TEXT NOT NULL
+        )
+      `);
+
+      const rows = [
+        [
+          1,
+          9007199254740993n,
+          "2026-03-01T09:00:00.123451",
+          "2026-03-01T09:00:00.123451Z",
+          "2026-03-01",
+        ],
+        [
+          2,
+          9007199254740994n,
+          "2026-03-01T09:00:00.123451",
+          "2026-03-01T09:00:00.123452Z",
+          "2026-03-01",
+        ],
+        [
+          3,
+          9007199254740995n,
+          "2026-03-02T10:00:00.123453",
+          "2026-03-02T10:00:00.123453Z",
+          "2026-03-02",
+        ],
+        [
+          4,
+          9007199254740996n,
+          "2026-03-03T01:00:00.123454",
+          "2026-03-03T01:00:00.123454Z",
+          "2026-03-03",
+        ],
+        [
+          5,
+          9007199254740997n,
+          "2026-03-04T02:00:00.123455",
+          "2026-03-04T02:00:00.123455Z",
+          "2026-03-04",
+        ],
+      ] as const;
+      for (const [id, bigId, createdAt, settledAt, orderDay] of rows) {
+        await db.execute(
+          "INSERT INTO orders (id, big_id, created_at, settled_at, order_day) VALUES ($1, $2, $3, $4, $5)",
+          [id, bigId, createdAt, settledAt, orderDay],
+        );
+        await db.execute("INSERT INTO ts_keyed (at, label) VALUES ($1, $2)", [
+          settledAt.slice(0, -1),
+          `row-${String(id)}`,
+        ]);
+        await db.execute("INSERT INTO big_keyed (id, label) VALUES ($1, $2)", [
+          bigId,
+          `big-${String(id)}`,
+        ]);
+      }
+
+      const target = resolveTarget(db);
+      const description = await target.describeCatalog?.();
+      if (description === undefined) throw new Error("expected 1.0 catalog description");
+      const catalog = toCatalogFromDescription(description);
+      const orders = catalog.find((t) => t.name === "orders");
+      const tsKeyed = catalog.find((t) => t.name === "ts_keyed");
+      const bigKeyed = catalog.find((t) => t.name === "big_keyed");
+      if (!orders || !tsKeyed || !bigKeyed) throw new Error("missing tables in catalog");
+
+      // 1. Keyset paging on a table sorted by a NOT NULL TIMESTAMP column (page size 2 across all 5 rows)
+      const collectedOrderIds: unknown[] = [];
+      let cursor = undefined;
+      for (let page = 0; page < 4; page++) {
+        const sql = buildPageQuery({
+          table: orders,
+          filters: [],
+          sort: { column: "created_at", direction: "asc" },
+          limit: 2,
+          ...(cursor === undefined ? {} : { cursor }),
+        });
+        const pageRes = await target.query(sql);
+        if (pageRes.rows.length === 0) break;
+        collectedOrderIds.push(...pageRes.rows.map((r) => r.id));
+        const last = pageRes.rows.at(-1);
+        cursor =
+          last === undefined
+            ? undefined
+            : cursorFrom(last, orders, { column: "created_at", direction: "asc" });
+      }
+      expect(collectedOrderIds).toEqual([1, 2, 3, 4, 5]);
+
+      // 2. Keyset paging on a TIMESTAMP primary key table
+      const collectedTsLabels: unknown[] = [];
+      cursor = undefined;
+      for (let page = 0; page < 4; page++) {
+        const sql = buildPageQuery({
+          table: tsKeyed,
+          filters: [],
+          limit: 2,
+          ...(cursor === undefined ? {} : { cursor }),
+        });
+        const pageRes = await target.query(sql);
+        if (pageRes.rows.length === 0) break;
+        collectedTsLabels.push(...pageRes.rows.map((r) => r.label));
+        const last = pageRes.rows.at(-1);
+        cursor = last === undefined ? undefined : cursorFrom(last, tsKeyed);
+      }
+      expect(collectedTsLabels).toEqual(["row-1", "row-2", "row-3", "row-4", "row-5"]);
+
+      // 3. Keyset paging on a BIGINT (> 2^53) primary key table
+      const collectedBigLabels: unknown[] = [];
+      cursor = undefined;
+      for (let page = 0; page < 4; page++) {
+        const sql = buildPageQuery({
+          table: bigKeyed,
+          filters: [],
+          limit: 2,
+          ...(cursor === undefined ? {} : { cursor }),
+        });
+        const pageRes = await target.query(sql);
+        if (pageRes.rows.length === 0) break;
+        collectedBigLabels.push(...pageRes.rows.map((r) => r.label));
+        const last = pageRes.rows.at(-1);
+        cursor = last === undefined ? undefined : cursorFrom(last, bigKeyed);
+      }
+      expect(collectedBigLabels).toEqual(["big-1", "big-2", "big-3", "big-4", "big-5"]);
+
+      // 4. Every comparison and substring filter on TIMESTAMP, TIMESTAMPTZ, DATE, and BIGINT
+      const ordersTable = orders;
+      async function filteredIds(filter: Filter): Promise<unknown[]> {
+        const sql = buildPageQuery({ table: ordersTable, filters: [filter], limit: 20 });
+        const res = await target.query(sql);
+        return res.rows.map((r) => r.id);
+      }
+
+      const checkOps = async (
+        column: string,
+        cases: Array<[FilterOperator, string[], number[]]>,
+      ) => {
+        for (const [operator, values, expected] of cases) {
+          expect(
+            await filteredIds({ column, type: "string", operator, values }),
+            `${column} ${operator} ${values.join(",")}`,
+          ).toEqual(expected);
+        }
+      };
+
+      await checkOps("created_at", [
+        ["=", ["2026-03-02T10:00:00.123453"], [3]],
+        ["!=", ["2026-03-01T09:00:00.123451"], [3, 4, 5]],
+        [">", ["2026-03-02T10:00:00.123453"], [4, 5]],
+        [">=", ["2026-03-03T01:00:00.123454"], [4, 5]],
+        ["<", ["2026-03-02T10:00:00.123453"], [1, 2]],
+        ["<=", ["2026-03-02T10:00:00.123453"], [1, 2, 3]],
+        ["between", ["2026-03-02T00:00:00", "2026-03-03T23:59:59"], [3, 4]],
+        ["in", ["2026-03-02T10:00:00.123453", "2026-03-04T02:00:00.123455"], [3, 5]],
+        ["contains", ["123454"], [4]],
+        ["starts with", ["2026-03-04"], [5]],
+        ["like", ["%03-02%"], [3]],
+      ]);
+
+      await checkOps("settled_at", [
+        ["=", ["2026-03-01T09:00:00.123452Z"], [2]],
+        ["=", ["2026-03-01T02:00:00.123452-07:00"], [2]],
+        ["!=", ["2026-03-01T09:00:00.123451Z"], [2, 3, 4, 5]],
+        [">", ["2026-03-02T10:00:00.123453Z"], [4, 5]],
+        [">=", ["2026-03-03T01:00:00.123454Z"], [4, 5]],
+        ["<", ["2026-03-01T09:00:00.123452Z"], [1]],
+        ["<=", ["2026-03-01T09:00:00.123452Z"], [1, 2]],
+        ["between", ["2026-03-02T00:00:00Z", "2026-03-03T23:59:59Z"], [3, 4]],
+        ["in", ["2026-03-01T09:00:00.123451Z", "2026-03-04T02:00:00.123455Z"], [1, 5]],
+        ["contains", ["123453"], [3]],
+        ["starts with", ["2026-03-03"], [4]],
+        ["like", ["%123455%"], [5]],
+      ]);
+
+      await checkOps("order_day", [
+        ["=", ["2026-03-02"], [3]],
+        ["!=", ["2026-03-01"], [3, 4, 5]],
+        [">", ["2026-03-02"], [4, 5]],
+        [">=", ["2026-03-03"], [4, 5]],
+        ["<", ["2026-03-02"], [1, 2]],
+        ["<=", ["2026-03-02"], [1, 2, 3]],
+        ["between", ["2026-03-02", "2026-03-03"], [3, 4]],
+        ["in", ["2026-03-02", "2026-03-04"], [3, 5]],
+        ["contains", ["03-03"], [4]],
+        ["starts with", ["2026-03-04"], [5]],
+        ["like", ["%-02"], [3]],
+      ]);
+
+      await checkOps("big_id", [
+        ["=", ["9007199254740995"], [3]],
+        [">", ["9007199254740995"], [4, 5]],
+        ["between", ["9007199254740994", "9007199254740996"], [2, 3, 4]],
+        ["in", ["9007199254740993", "9007199254740997"], [1, 5]],
+        ["contains", ["996"], [4]],
+      ]);
+    } finally {
       await db.close();
       expect(await locks.query()).toEqual([]);
     }

@@ -1,6 +1,7 @@
 import type { QueryValue } from "@minnowdb/core";
 import { dateIsoString } from "../date-value.js";
 import { sqlColumn, sqlLiteral, type ColumnType } from "../sql/literal.js";
+import { findColumn, type TableInfo } from "./catalog.js";
 
 /** Every comparison the engine's WHERE clause supports, in the forms a column filter needs. */
 export type FilterOperator =
@@ -21,6 +22,8 @@ export type FilterOperator =
 export interface Filter {
   column: string;
   type: ColumnType;
+  /** Declared SQL type label when the column is non-text on 1.0 (e.g. TIMESTAMP, DATE, BIGINT). */
+  typeLabel?: string;
   operator: FilterOperator;
   /** Empty for the null tests, two entries for `between`, one or more for `in`. */
   values: QueryValue[];
@@ -89,9 +92,54 @@ function escapeLikeValue(value: QueryValue | undefined): string {
   return String(value ?? "").replace(/[\\%_]/g, (match) => `\\${match}`);
 }
 
-function renderFilter(table: string, filter: Filter): string {
+function isNonTextSqlType(typeLabel: string | undefined): boolean {
+  if (typeLabel === undefined) return false;
+  const label = typeLabel.trim().toUpperCase();
+  if (
+    label === "" ||
+    label === "TEXT" ||
+    label === "VARCHAR" ||
+    label === "CHAR" ||
+    label === "CHARACTER" ||
+    label === "CHARACTER VARYING" ||
+    label.startsWith("VARCHAR(") ||
+    label.startsWith("CHAR(") ||
+    label.startsWith("CHARACTER(") ||
+    label.startsWith("CHARACTER VARYING(")
+  ) {
+    return false;
+  }
+  return (
+    label === "DATE" ||
+    label === "TIME" ||
+    label.startsWith("TIME ") ||
+    label === "TIMESTAMP" ||
+    label.startsWith("TIMESTAMP ") ||
+    label === "TIMESTAMPTZ" ||
+    label === "INTERVAL" ||
+    label === "BIGINT" ||
+    label === "INT8" ||
+    label === "NUMERIC" ||
+    label === "DECIMAL" ||
+    label.startsWith("NUMERIC(") ||
+    label.startsWith("DECIMAL(") ||
+    label === "UUID" ||
+    label === "BYTEA" ||
+    label === "JSON" ||
+    label === "JSONB" ||
+    label.endsWith("[]")
+  );
+}
+
+function renderFilter(table: string, filter: Filter, tableInfo?: TableInfo): string {
   const column = sqlColumn(table, filter.column);
-  const literal = (index: number): string => sqlLiteral(filter.values[index] ?? null, filter.type);
+  const typeLabel =
+    filter.typeLabel ??
+    (tableInfo === undefined ? undefined : findColumn(tableInfo, filter.column)?.typeLabel);
+  const literal = (index: number): string =>
+    sqlLiteral(filter.values[index] ?? null, filter.type, typeLabel);
+  const likeColumn =
+    filter.type === "string" && isNonTextSqlType(typeLabel) ? `CAST(${column} AS TEXT)` : column;
 
   switch (filter.operator) {
     case "is null":
@@ -99,16 +147,16 @@ function renderFilter(table: string, filter: Filter): string {
     case "is not null":
       return `${column} IS NOT NULL`;
     case "like":
-      return `${column} LIKE ${literal(0)}`;
+      return `${likeColumn} LIKE ${sqlLiteral(filter.values[0] ?? null, "string")}`;
     // The wildcards are added here rather than typed; `_`, `%`, and the escape character itself
     // inside the typed value are escaped, so `100%` finds the literal string and nothing else.
     case "contains":
-      return `${column} LIKE ${sqlLiteral(`%${escapeLikeValue(filter.values[0])}%`, "string")} ESCAPE '\\'`;
+      return `${likeColumn} LIKE ${sqlLiteral(`%${escapeLikeValue(filter.values[0])}%`, "string")} ESCAPE '\\'`;
     case "starts with":
-      return `${column} LIKE ${sqlLiteral(`${escapeLikeValue(filter.values[0])}%`, "string")} ESCAPE '\\'`;
+      return `${likeColumn} LIKE ${sqlLiteral(`${escapeLikeValue(filter.values[0])}%`, "string")} ESCAPE '\\'`;
     case "in":
       return `${column} IN (${filter.values
-        .map((value) => sqlLiteral(value, filter.type))
+        .map((value) => sqlLiteral(value, filter.type, typeLabel))
         .join(", ")})`;
     case "between":
       return `${column} BETWEEN ${literal(0)} AND ${literal(1)}`;
@@ -121,8 +169,14 @@ function renderFilter(table: string, filter: Filter): string {
  * Filters combine with AND, each parenthesised so no operator precedence surprise can change what
  * the person asked for. Returns undefined when nothing is filtering, so callers can omit WHERE.
  */
-export function renderFilters(table: string, filters: readonly Filter[]): string | undefined {
-  const rendered = filters.filter(isComplete).map((filter) => `(${renderFilter(table, filter)})`);
+export function renderFilters(
+  table: string,
+  filters: readonly Filter[],
+  tableInfo?: TableInfo,
+): string | undefined {
+  const rendered = filters
+    .filter(isComplete)
+    .map((filter) => `(${renderFilter(table, filter, tableInfo)})`);
   return rendered.length === 0 ? undefined : rendered.join(" AND ");
 }
 

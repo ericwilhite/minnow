@@ -4,17 +4,73 @@ import { dateIsoString, dateMilliseconds } from "../date-value.js";
 /** The four logical column types, mirrored from the catalog. */
 export type ColumnType = "boolean" | "number" | "string" | "datetime";
 
+const INTEGER_TEXT = /^[+-]?\d+$/;
+const NUMERIC_TEXT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const OFFSET_TIMESTAMP_TEXT =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(\.\d+)?([+-])(\d{2})(?::?(\d{2}))?$/;
+
+/**
+ * Normalizes an explicit numeric UTC offset (`±HH:MM`, `±HHMM`, `±HH`) on a TIMESTAMPTZ string to
+ * UTC (`...Z`) while keeping sub-second fractional digits byte-exact.
+ */
+function normalizeTimestamptzText(text: string): string {
+  const match = OFFSET_TIMESTAMP_TEXT.exec(text);
+  if (match === null) return text;
+  const [, y, mo, d, h, mi, s, frac = "", sign, oh, om = "00"] = match;
+  const offsetMinutes = (Number(oh) * 60 + Number(om)) * (sign === "+" ? 1 : -1);
+  const utcMs =
+    Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)) -
+    offsetMinutes * 60_000;
+  if (!Number.isFinite(utcMs)) return text;
+  return `${dateIsoString(new Date(utcMs)).slice(0, 19)}${frac}Z`;
+}
+
 /**
  * Explorer targets accept complete query text, so every filter value the explorer sends is text
  * inside the statement. This module is the only place that turns a value into that text; nothing
  * else in the package concatenates a value into SQL. Keeping it in one tested function stops an
  * apostrophe in a name from turning into a syntax error — or into a different query.
+ *
+ * When `typeLabel` names a typed SQL column whose explorer representation is `"string"` (1.0
+ * `TIMESTAMP`, `TIMESTAMPTZ`, `DATE`, `BIGINT`, `NUMERIC`), the literal carries the SQL type form
+ * so comparisons and keyset cursors match without precision loss or local-timezone shifts.
  */
-export function sqlLiteral(value: QueryValue, type: ColumnType): string {
+export function sqlLiteral(value: QueryValue, type: ColumnType, typeLabel?: string): string {
   if (value === null) return "NULL";
   switch (type) {
-    case "string":
+    case "string": {
+      const label = typeLabel?.trim().toUpperCase();
+      if (label === "DATE") {
+        const text =
+          value instanceof Date ? dateIsoString(value).slice(0, 10) : String(value).trim();
+        return `DATE ${quoteString(text)}`;
+      }
+      if (label === "TIMESTAMP" || label === "TIMESTAMP WITHOUT TIME ZONE") {
+        const text = typeof value === "string" ? value.trim() : toTimestampText(value);
+        return `TIMESTAMP ${quoteString(text)}`;
+      }
+      if (label === "TIMESTAMPTZ" || label === "TIMESTAMP WITH TIME ZONE") {
+        const text =
+          typeof value === "string"
+            ? normalizeTimestamptzText(value.trim())
+            : toTimestampText(value);
+        return `TIMESTAMP ${quoteString(text)}`;
+      }
+      if (label === "BIGINT" || label === "INT8") {
+        const text = String(value).trim();
+        if (INTEGER_TEXT.test(text)) return text;
+      }
+      if (
+        label === "NUMERIC" ||
+        label === "DECIMAL" ||
+        label?.startsWith("NUMERIC(") ||
+        label?.startsWith("DECIMAL(")
+      ) {
+        const text = String(value).trim();
+        if (NUMERIC_TEXT.test(text)) return text;
+      }
       return quoteString(String(value));
+    }
     case "number": {
       const numeric = typeof value === "number" ? value : Number(value);
       if (!Number.isFinite(numeric)) {

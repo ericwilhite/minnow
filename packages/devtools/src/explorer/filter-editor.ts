@@ -155,6 +155,7 @@ export function createFilterBar(onChange: () => void): FilterBar {
     const filter: Filter = {
       column: column.name,
       type: column.type,
+      ...(column.typeLabel === undefined ? {} : { typeLabel: column.typeLabel }),
       operator,
       values: parsed.values,
     };

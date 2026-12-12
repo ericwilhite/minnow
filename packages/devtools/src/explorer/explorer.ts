@@ -685,8 +685,20 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
         run: () => {
           filterBar.add(
             value === null
-              ? { column: hit.column, type: column.type, operator: "is null", values: [] }
-              : { column: hit.column, type: column.type, operator: "=", values: [value] },
+              ? {
+                  column: hit.column,
+                  type: column.type,
+                  ...(column.typeLabel === undefined ? {} : { typeLabel: column.typeLabel }),
+                  operator: "is null",
+                  values: [],
+                }
+              : {
+                  column: hit.column,
+                  type: column.type,
+                  ...(column.typeLabel === undefined ? {} : { typeLabel: column.typeLabel }),
+                  operator: "=",
+                  values: [value],
+                },
           );
         },
       });

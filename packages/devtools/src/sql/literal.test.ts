@@ -38,6 +38,23 @@ describe("sqlLiteral", () => {
       expect(sqlLiteral(null, type)).toBe("NULL");
     }
   });
+
+  it("writes typed 1.0 SQL literals when typeLabel names a non-text SQL type", () => {
+    expect(sqlLiteral("2026-03-03", "string", "DATE")).toBe("DATE '2026-03-03'");
+    expect(sqlLiteral("2026-03-03T01:00:00.123456", "string", "TIMESTAMP")).toBe(
+      "TIMESTAMP '2026-03-03T01:00:00.123456'",
+    );
+    expect(sqlLiteral("2026-03-03T01:00:00.123456Z", "string", "TIMESTAMPTZ")).toBe(
+      "TIMESTAMP '2026-03-03T01:00:00.123456Z'",
+    );
+    expect(sqlLiteral("2026-03-01T02:00:00.123456-07:00", "string", "TIMESTAMPTZ")).toBe(
+      "TIMESTAMP '2026-03-01T09:00:00.123456Z'",
+    );
+    expect(sqlLiteral("9007199254740993", "string", "BIGINT")).toBe("9007199254740993");
+    expect(sqlLiteral("12345.6789012345", "string", "NUMERIC(20,10)")).toBe("12345.6789012345");
+    // Malformed numeric text stays quoted rather than opening SQL injection.
+    expect(sqlLiteral("1; DROP TABLE t", "string", "BIGINT")).toBe("'1; DROP TABLE t'");
+  });
 });
 
 describe("sqlIdentifier", () => {
