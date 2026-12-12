@@ -82,12 +82,19 @@ export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseR
     mode = modeMatch[1].toLowerCase() === "strict" ? "strict" : "lax";
     text = modeMatch[2].trim();
   }
+  if (text.startsWith("-") || text.startsWith("+")) {
+    const afterSign = skipWs(text, 1);
+    if (text[afterSign] === "$") {
+      return { ok: false, kind: "unsupported", message: "jsonpath unary arithmetic expressions" };
+    }
+  }
   if (!text.startsWith("$")) {
     return { ok: false, kind: "syntax", message: `${caller} paths must start with $` };
   }
   const steps: SqlJsonPathStep[] = [];
   let i = 1;
   while (i < text.length) {
+    const beforeWs = i;
     i = skipWs(text, i);
     if (i >= text.length) break;
     const ch = text[i];
@@ -95,7 +102,18 @@ export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseR
       return { ok: false, kind: "unsupported", message: "jsonpath filter expressions" };
     }
     if (ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%") {
-      return { ok: false, kind: "unsupported", message: "jsonpath arithmetic expressions" };
+      const nextCh = text[i + 1] ?? "";
+      if (
+        i > beforeWs ||
+        nextCh === " " ||
+        nextCh === "\t" ||
+        nextCh === "$" ||
+        nextCh === "(" ||
+        (nextCh >= "0" && nextCh <= "9")
+      ) {
+        return { ok: false, kind: "unsupported", message: "jsonpath arithmetic expressions" };
+      }
+      return { ok: false, kind: "syntax", message: `invalid ${caller} path: ${text}` };
     }
     if (ch === ".") {
       i += 1;
@@ -137,8 +155,18 @@ export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseR
         continue;
       }
       const start = i;
-      const identMatch = /^[\p{L}_][\p{L}\p{N}_]*/u.exec(text.slice(i));
-      if (identMatch !== null) i += identMatch[0].length;
+      while (i < text.length) {
+        const cp = text.codePointAt(i) ?? 0;
+        const isFirst = i === start;
+        const ok =
+          (cp >= 65 && cp <= 90) ||
+          (cp >= 97 && cp <= 122) ||
+          cp === 95 ||
+          (!isFirst && cp >= 48 && cp <= 57) ||
+          (cp >= 0x80 && !/\s/u.test(String.fromCodePoint(cp)));
+        if (!ok) break;
+        i += cp > 0xffff ? 2 : 1;
+      }
       if (i === start) {
         return {
           ok: false,
@@ -172,7 +200,16 @@ export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseR
         steps.push({ kind: "wildcardIndex" });
         continue;
       }
-      if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/u.test(inner)) {
+      if (/^[+-]?0[xX][0-9a-fA-F]+$/u.test(inner)) {
+        const neg = inner.startsWith("-");
+        const hex = inner.replace(/^[+-]?0[xX]/u, "");
+        const num = Number.parseInt(hex, 16) * (neg ? -1 : 1);
+        if (Number.isSafeInteger(num)) {
+          steps.push({ kind: "index", index: num });
+          continue;
+        }
+      }
+      if (/^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u.test(inner)) {
         const num = Number(inner);
         if (Number.isFinite(num)) {
           steps.push({ kind: "index", index: Math.trunc(num) });

@@ -25,14 +25,14 @@ const MAX_PATTERN_CHARS = 16_384;
 const MAX_STATES = 65_536;
 const MAX_REPEAT = 255;
 const MAX_WORK_STEPS = 200_000_000;
-const UTF8_DECODER = new TextDecoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 const ALPHA_NON_ASCII = /^\p{L}$/u;
 const LOWER_NON_ASCII = /^[\p{Ll}\p{Lt}]$/u;
 const UPPER_NON_ASCII = /^[\p{Lu}\p{Lt}]$/u;
 const TITLECASE_NON_ASCII = /^\p{Lt}$/u;
-const PUNCT_NON_ASCII = /^[\p{P}\p{S}]$/u;
-const NON_CTRL_NON_ASCII = /^\P{C}$/u;
+const PUNCT_NON_ASCII = /^[\p{P}\p{S}\p{Cf}]$/u;
+const NON_CTRL_NON_ASCII = /^(?:\P{C}|\p{Cf})$/u;
 
 type VarlenData = Extract<VectorData, { layout: "varlen" }>;
 
@@ -104,7 +104,6 @@ function isWord(cp: number): boolean {
 
 function isPunct(cp: number): boolean {
   if (
-    cp === 0x00ad ||
     (cp >= 0x21 && cp <= 0x2f) ||
     (cp >= 0x3a && cp <= 0x40) ||
     (cp >= 0x5b && cp <= 0x60) ||
@@ -116,13 +115,13 @@ function isPunct(cp: number): boolean {
 }
 
 function isGraph(cp: number): boolean {
-  if (cp === 0x00ad || (cp >= 0x21 && cp <= 0x7e)) return true;
+  if (cp >= 0x21 && cp <= 0x7e) return true;
   if (cp < 0x80) return false;
   return !isSpace(cp) && NON_CTRL_NON_ASCII.test(String.fromCodePoint(cp));
 }
 
 function isPrint(cp: number): boolean {
-  return cp === 0x20 || cp === 0x00ad || isGraph(cp);
+  return cp === 0x20 || isGraph(cp);
 }
 
 /** 1:1 Unicode lowercase fold matching PostgreSQL (does NOT fold U+017F 'ſ' to 's' or titlecase Lt like 'ǅ'). */
@@ -227,62 +226,224 @@ function limitExceeded(reason: string): never {
   throw new ExecutionError(reason, "MINNOW_REGEX_LIMIT", "54000");
 }
 
-/**
- * POSIX/PG leftmost-longest preference for two completed matches at the same start.
- * PostgreSQL's Spencer engine breaks same-end capture ties per quantifier minimum:
- * - min === 0 with repetition (`*`, `{0,n}` with n >= 2): prefer earlier start (fewest iterations, longest first).
- * - min >= 1 or unquantified (`+`, `{m,n}` with m >= 1): prefer later start (later/more iterations).
- */
-function preferredCaptures(
-  candidate: readonly number[],
-  current: readonly number[],
-  preferEarlierStart: readonly boolean[],
-): boolean {
-  const candStart = candidate[0] ?? -1;
-  const curStart = current[0] ?? -1;
-  if (candStart !== curStart) return candStart < curStart;
-  const candEnd = candidate[1] ?? -1;
-  const curEnd = current[1] ?? -1;
-  if (candEnd !== curEnd) return candEnd > curEnd;
-  for (let i = 2; i < candidate.length; i += 2) {
-    const cs = candidate[i] ?? -1;
-    const ce = candidate[i + 1] ?? -1;
-    const os = current[i] ?? -1;
-    const oe = current[i + 1] ?? -1;
-    if (cs < 0 !== os < 0) return cs >= 0;
-    if (ce !== oe) {
-      if (ce < 0) return false;
-      if (oe < 0) return true;
-      return ce > oe;
-    }
-    if (cs !== os) return preferEarlierStart[i >> 1] === true ? cs < os : cs > os;
-  }
-  return false;
+interface SubNfa {
+  readonly instructions: readonly Instruction[];
+  readonly start: number;
+  readonly revEdges: ReadonlyArray<readonly number[]>;
 }
 
-/** POSIX/PG thread preference at the same NFA instruction and input position. */
-function preferredThread(
-  candidate: readonly number[],
-  current: readonly number[],
-  preferEarlierStart: readonly boolean[],
-): boolean {
-  const candStart = candidate[0] ?? -1;
-  const curStart = current[0] ?? -1;
-  if (candStart !== curStart) return candStart < curStart;
-  for (let i = 2; i < candidate.length; i += 2) {
-    const cs = candidate[i] ?? -1;
-    const ce = candidate[i + 1] ?? -1;
-    const os = current[i] ?? -1;
-    const oe = current[i + 1] ?? -1;
-    if (cs < 0 !== os < 0) return cs >= 0;
-    if (ce !== oe) {
-      if (ce < 0) return false;
-      if (oe < 0) return true;
-      return ce > oe;
-    }
-    if (cs !== os) return preferEarlierStart[i >> 1] === true ? cs < os : cs > os;
+function nodeHasGroup(node: Node): boolean {
+  switch (node.kind) {
+    case "character":
+    case "assert":
+      return false;
+    case "group":
+      return true;
+    case "repeat":
+      return nodeHasGroup(node.child);
+    case "sequence":
+    case "alternative":
+      return node.children.some(nodeHasGroup);
   }
-  return false;
+}
+
+function compileSubNfa(root: Node): SubNfa {
+  const instructions: Instruction[] = [{ kind: "match" }];
+  const emit = (instruction: Instruction): number => {
+    if (instructions.length >= MAX_STATES) limitExceeded("regular expression state limit exceeded");
+    instructions.push(instruction);
+    return instructions.length - 1;
+  };
+  const compile = (node: Node, next: number): number => {
+    if (node.kind === "character" || node.kind === "assert") return emit({ ...node, next });
+    if (node.kind === "group") return compile(node.child, next);
+    if (node.kind === "sequence")
+      return node.children.reduceRight((start, child) => compile(child, start), next);
+    if (node.kind === "alternative")
+      return node.children.reduceRight((second, child, index) => {
+        const first = compile(child, next);
+        return index === node.children.length - 1 ? first : emit({ kind: "split", first, second });
+      }, next);
+    let start = next;
+    if (node.max === Infinity) {
+      const loop: Instruction = { kind: "split", first: -1, second: next };
+      start = emit(loop);
+      loop.first = compile(node.child, start);
+    } else {
+      for (let index = node.min; index < node.max; index += 1)
+        start = emit({ kind: "split", first: compile(node.child, start), second: start });
+    }
+    for (let index = 0; index < node.min; index += 1) start = compile(node.child, start);
+    return start;
+  };
+  const start = compile(root, 0);
+  const revEdges: number[][] = Array.from({ length: instructions.length }, () => []);
+  for (let pc = 0; pc < instructions.length; pc++) {
+    const inst = instructions[pc];
+    if (inst === undefined || inst.kind === "match") continue;
+    if (inst.kind === "split") {
+      revEdges[inst.first]?.push(pc);
+      revEdges[inst.second]?.push(pc);
+    } else {
+      revEdges[inst.next]?.push(pc);
+    }
+  }
+  return { instructions, start, revEdges };
+}
+
+function forwardReachList(
+  nfa: SubNfa,
+  input: string,
+  begin: number,
+  end: number,
+  budget: { steps: number },
+): number[] {
+  const reached: number[] = [];
+  const ins = nfa.instructions;
+  const nStates = ins.length;
+  const seen = new Int32Array(nStates);
+  const curr = new Int32Array(nStates);
+  const next = new Int32Array(nStates);
+  const epsStack = new Int32Array(nStates * 2 + 2);
+  let gen = 0;
+  let currLen = 0;
+
+  const addClosure = (startPc: number, pos: number): boolean => {
+    let top = 0;
+    epsStack[top++] = startPc;
+    let matched = false;
+    while (top > 0) {
+      if (++budget.steps > MAX_WORK_STEPS)
+        limitExceeded("regular expression match work limit exceeded");
+      const pc = epsStack[--top] ?? 0;
+      if (seen[pc] === gen) continue;
+      seen[pc] = gen;
+      const inst = ins[pc];
+      if (inst === undefined) continue;
+      if (inst.kind === "match") {
+        matched = true;
+      } else if (inst.kind === "split") {
+        epsStack[top++] = inst.second;
+        epsStack[top++] = inst.first;
+      } else if (inst.kind === "save") {
+        epsStack[top++] = inst.next;
+      } else if (inst.kind === "assert") {
+        if (inst.accepts(input, pos)) epsStack[top++] = inst.next;
+      } else {
+        curr[currLen++] = pc;
+      }
+    }
+    return matched;
+  };
+
+  gen = 1;
+  if (addClosure(nfa.start, begin)) reached.push(begin);
+  for (let pos = begin; pos < end && currLen > 0;) {
+    const cp = input.codePointAt(pos) ?? 0;
+    const step = cp > 0xffff ? 2 : 1;
+    let nextLen = 0;
+    for (let i = 0; i < currLen; i++) {
+      const inst = ins[curr[i] ?? 0];
+      if (inst?.kind === "character" && inst.matches(cp)) {
+        next[nextLen++] = inst.next;
+      }
+    }
+    pos += step;
+    if (pos > end) break;
+    gen += 1;
+    currLen = 0;
+    let matched = false;
+    for (let i = 0; i < nextLen; i++) {
+      if (addClosure(next[i] ?? 0, pos)) matched = true;
+    }
+    if (matched) reached.push(pos);
+  }
+  return reached;
+}
+
+function backwardReach(
+  nfa: SubNfa,
+  input: string,
+  begin: number,
+  end: number,
+  budget: { steps: number },
+): Uint8Array {
+  const span = end - begin;
+  const reached = new Uint8Array(span + 1);
+  const ins = nfa.instructions;
+  const rev = nfa.revEdges;
+  const nStates = ins.length;
+  const seen = new Int32Array(nStates);
+  const curr = new Int32Array(nStates);
+  const next = new Int32Array(nStates);
+  const epsStack = new Int32Array(nStates * 2 + 2);
+  let gen = 0;
+  let currLen = 0;
+
+  const addRevClosure = (startPc: number, pos: number): boolean => {
+    let top = 0;
+    epsStack[top++] = startPc;
+    let hitStart = false;
+    while (top > 0) {
+      if (++budget.steps > MAX_WORK_STEPS)
+        limitExceeded("regular expression match work limit exceeded");
+      const pc = epsStack[--top] ?? 0;
+      if (seen[pc] === gen) continue;
+      seen[pc] = gen;
+      if (pc === nfa.start) hitStart = true;
+      const preds = rev[pc];
+      if (preds === undefined) continue;
+      for (const prevPc of preds) {
+        const inst = ins[prevPc];
+        if (inst === undefined) continue;
+        if (inst.kind === "character") {
+          curr[currLen++] = prevPc;
+        } else if (inst.kind === "assert") {
+          if (inst.accepts(input, pos)) epsStack[top++] = prevPc;
+        } else {
+          epsStack[top++] = prevPc;
+        }
+      }
+    }
+    return hitStart;
+  };
+
+  gen = 1;
+  if (addRevClosure(0, end)) reached[span] = 1;
+  for (let pos = end; pos > begin && currLen > 0;) {
+    const cp = codePointBefore(input, pos);
+    const step = cp > 0xffff ? 2 : 1;
+    const prevPos = pos - step;
+    if (prevPos < begin) break;
+    let nextLen = 0;
+    for (let i = 0; i < currLen; i++) {
+      const pc = curr[i] ?? 0;
+      const inst = ins[pc];
+      if (inst?.kind === "character" && inst.matches(cp)) {
+        next[nextLen++] = pc;
+      }
+    }
+    pos = prevPos;
+    gen += 1;
+    currLen = 0;
+    let hitStart = false;
+    for (let i = 0; i < nextLen; i++) {
+      if (addRevClosure(next[i] ?? 0, pos)) hitStart = true;
+    }
+    if (hitStart) reached[pos - begin] = 1;
+  }
+  return reached;
+}
+
+function matchesSpan(
+  nfa: SubNfa,
+  input: string,
+  begin: number,
+  end: number,
+  budget: { steps: number },
+): boolean {
+  const reached = forwardReachList(nfa, input, begin, end, budget);
+  return reached.length > 0 && reached[reached.length - 1] === end;
 }
 
 function validateFlags(flags: string, allowGlobal: boolean): void {
@@ -329,7 +490,6 @@ function parseHexEscape(pattern: string, start: number): { cp: number; next: num
     count += 1;
   }
   if (count === 0) invalidRegex("invalid escape (\\) sequence");
-  if (value > 0x10ffff) invalidRegex("invalid escape (\\) sequence");
   return { cp: value, next: cursor };
 }
 
@@ -352,7 +512,8 @@ export class PosixRegex {
   readonly #slots: number;
   readonly #global: boolean;
   readonly #anchoredAtZero: boolean;
-  readonly #preferEarlierStart: readonly boolean[];
+  readonly #root: Node;
+  readonly #subNfaCache = new WeakMap<Node, SubNfa>();
   readonly groupCount: number;
 
   constructor(pattern: string, flags: string, allowGlobal = true) {
@@ -384,7 +545,6 @@ export class PosixRegex {
     }
 
     let groups = 0;
-    const preferEarlierStart: boolean[] = [false];
     let root: Node;
 
     if (quoteLiteral) {
@@ -468,6 +628,7 @@ export class PosixRegex {
               if (d < 0) invalidRegex("invalid escape (\\) sequence");
               val = val * 16 + d;
             }
+            if (val > 0x7ffffffe) invalidRegex("invalid escape (\\) sequence");
             cursor += width;
             return { cp: val };
           }
@@ -711,8 +872,6 @@ export class PosixRegex {
             if (pattern[cursor] === "?") unsupportedRegex("non-greedy quantifier");
             const min = quantifier === "+" ? 1 : 0;
             const max = quantifier === "?" ? 1 : Infinity;
-            if (node.kind === "group" && min === 0 && max > 1)
-              preferEarlierStart[node.group] = true;
             node = {
               kind: "repeat",
               child: node,
@@ -733,8 +892,6 @@ export class PosixRegex {
               invalidRegex("invalid repetition count(s)");
             cursor += match[0].length;
             if (pattern[cursor] === "?") unsupportedRegex("non-greedy quantifier");
-            if (node.kind === "group" && min === 0 && max > 1)
-              preferEarlierStart[node.group] = true;
             node = { kind: "repeat", child: node, min, max };
           }
           skipExpanded();
@@ -770,7 +927,7 @@ export class PosixRegex {
     }
 
     this.groupCount = groups;
-    this.#preferEarlierStart = preferEarlierStart;
+    this.#root = root;
     this.#slots = 2 * (groups + 1);
 
     const emit = (instruction: Instruction): number => {
@@ -966,129 +1123,197 @@ export class PosixRegex {
     }
 
     if (bestStart < 0) return null;
-    return { index: bestStart, groups: [input.slice(bestStart, bestEnd)] };
-  }
-
-  /** Lockstep PikeVM with exact POSIX/PG leftmost-longest capture-group semantics and O(N * S) start pruning. */
-  #execGrouped(input: string, from: number): RegexMatchResult | null {
-    const ins = this.#instructions;
-    const nStates = ins.length;
-    const slots = this.#slots;
-    const bestAtPos = new Array<number[] | undefined>(nStates);
-    const activePcs: number[] = [];
-    let nextPcs: number[] = [];
-    let nextCaps: number[][] = [];
-    const matchState: { best: number[] | null } = { best: null };
-    let workSteps = 0;
-
-    const addClosure = (startPc: number, startCaps: number[], pos: number): void => {
-      const workPcs: number[] = [startPc];
-      const workCaps: number[][] = [startCaps];
-      while (workPcs.length > 0) {
-        if (++workSteps > MAX_WORK_STEPS)
-          limitExceeded("regular expression match work limit exceeded");
-        const pc = workPcs.pop() ?? 0;
-        const caps = workCaps.pop();
-        if (caps === undefined) continue;
-        const threadStart = caps[0] ?? 0;
-        if (matchState.best !== null && threadStart > (matchState.best[0] ?? 0)) continue;
-        const existing = bestAtPos[pc];
-        if (existing !== undefined) {
-          if (threadStart > (existing[0] ?? 0)) continue;
-          if (!preferredThread(caps, existing, this.#preferEarlierStart)) continue;
-          bestAtPos[pc] = caps;
-        } else {
-          bestAtPos[pc] = caps;
-          const inst = ins[pc];
-          if (inst?.kind === "character") activePcs.push(pc);
-        }
-        const inst = ins[pc];
-        if (inst === undefined) continue;
-        if (inst.kind === "match") {
-          const candidate = caps.slice();
-          candidate[1] = pos;
-          if (
-            matchState.best === null ||
-            preferredCaptures(candidate, matchState.best, this.#preferEarlierStart)
-          )
-            matchState.best = candidate;
-        } else if (inst.kind === "split") {
-          workPcs.push(inst.second);
-          workCaps.push(caps);
-          workPcs.push(inst.first);
-          workCaps.push(caps);
-        } else if (inst.kind === "save") {
-          const updated = caps.slice();
-          updated[inst.slot] = pos;
-          if (inst.clearUntil !== undefined) {
-            for (let s = inst.slot + 1; s <= inst.clearUntil; s++) updated[s] = -1;
-          }
-          workPcs.push(inst.next);
-          workCaps.push(updated);
-        } else if (inst.kind === "assert") {
-          if (inst.accepts(input, pos)) {
-            workPcs.push(inst.next);
-            workCaps.push(caps);
-          }
-        }
-      }
-    };
-
-    const len = input.length;
-    for (let pos = from; ;) {
-      bestAtPos.fill(undefined);
-      activePcs.length = 0;
-      // Expand carried threads (ascending start order) BEFORE fresh start so later starts
-      // never re-expand states already reached by an earlier start.
-      for (let i = 0; i < nextPcs.length; i++) {
-        const npc = nextPcs[i];
-        const ncaps = nextCaps[i];
-        if (npc !== undefined && ncaps !== undefined) addClosure(npc, ncaps, pos);
-      }
-      if (matchState.best === null && (pos === 0 || !this.#anchoredAtZero)) {
-        const fresh = new Array<number>(slots).fill(-1);
-        fresh[0] = pos;
-        addClosure(this.#start, fresh, pos);
-      }
-      if (matchState.best !== null && activePcs.length === 0) break;
-      if (pos >= len) break;
-      if (activePcs.length === 0 && this.#anchoredAtZero) break;
-      const cp = input.codePointAt(pos) ?? 0;
-      const step = cp > 0xffff ? 2 : 1;
-      const outPcs: number[] = [];
-      const outCaps: number[][] = [];
-      for (const pc of activePcs) {
-        const caps = bestAtPos[pc];
-        if (caps === undefined) continue;
-        if (matchState.best !== null && (caps[0] ?? 0) > (matchState.best[0] ?? 0)) continue;
-        const inst = ins[pc];
-        if (inst?.kind === "character" && inst.matches(cp)) {
-          outPcs.push(inst.next);
-          outCaps.push(caps);
-        }
-      }
-      nextPcs = outPcs;
-      nextCaps = outCaps;
-      pos += step;
+    if (this.groupCount === 0) {
+      return { index: bestStart, groups: [input.slice(bestStart, bestEnd)] };
     }
-
-    const best = matchState.best;
-    if (best === null) return null;
+    const caps = new Array<number>(this.#slots).fill(-1);
+    caps[0] = bestStart;
+    caps[1] = bestEnd;
+    this.#dissect(this.#root, input, bestStart, bestEnd, caps, { steps: workSteps });
     const groups: Array<string | undefined> = [];
-    for (let group = 0; group < best.length; group += 2) {
-      const begin = best[group] ?? -1;
-      const end = best[group + 1] ?? -1;
+    for (let group = 0; group < caps.length; group += 2) {
+      const begin = caps[group] ?? -1;
+      const end = caps[group + 1] ?? -1;
       groups.push(begin < 0 || end < 0 ? undefined : input.slice(begin, end));
     }
-    return { index: best[0] ?? 0, groups };
+    return { index: bestStart, groups };
+  }
+
+  #subNfa(node: Node): SubNfa {
+    let nfa = this.#subNfaCache.get(node);
+    if (nfa === undefined) {
+      nfa = compileSubNfa(node);
+      this.#subNfaCache.set(node, nfa);
+    }
+    return nfa;
+  }
+
+  /**
+   * PostgreSQL/Spencer `cdissect`: splits the already-proven leftmost-longest match `[begin, end]`
+   * top-down along the AST using forward/reverse Thompson NFA reachability (`O(M * S)` per split).
+   */
+  #dissect(
+    node: Node,
+    input: string,
+    begin: number,
+    end: number,
+    caps: number[],
+    budget: { steps: number },
+  ): void {
+    if (!nodeHasGroup(node)) return;
+    switch (node.kind) {
+      case "group": {
+        for (let s = node.group * 2; s <= node.endGroup * 2 + 1; s++) caps[s] = -1;
+        caps[node.group * 2] = begin;
+        caps[node.group * 2 + 1] = end;
+        this.#dissect(node.child, input, begin, end, caps, budget);
+        return;
+      }
+      case "alternative": {
+        for (const branch of node.children) {
+          if (matchesSpan(this.#subNfa(branch), input, begin, end, budget)) {
+            this.#dissect(branch, input, begin, end, caps, budget);
+            return;
+          }
+        }
+        return;
+      }
+      case "sequence": {
+        const items = node.children;
+        let cur = begin;
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item === undefined) continue;
+          if (i === items.length - 1) {
+            this.#dissect(item, input, cur, end, caps, budget);
+            return;
+          }
+          if (item.kind === "character") {
+            const cp = input.codePointAt(cur) ?? 0;
+            cur += cp > 0xffff ? 2 : 1;
+            continue;
+          }
+          if (item.kind === "assert") continue;
+          const restNode: Node =
+            i + 1 === items.length - 1
+              ? required(items[i + 1])
+              : { kind: "sequence", children: items.slice(i + 1) };
+          const leftEnds = forwardReachList(this.#subNfa(item), input, cur, end, budget);
+          const rightStarts = backwardReach(this.#subNfa(restNode), input, cur, end, budget);
+          let mid = -1;
+          for (let k = leftEnds.length - 1; k >= 0; k--) {
+            const candidate = leftEnds[k] ?? -1;
+            if (candidate >= cur && rightStarts[candidate - cur] === 1) {
+              mid = candidate;
+              break;
+            }
+          }
+          if (mid < cur) return;
+          this.#dissect(item, input, cur, mid, caps, budget);
+          cur = mid;
+        }
+        return;
+      }
+      case "repeat": {
+        const { child, min, max } = node;
+        if (min === 0) {
+          if (begin === end) {
+            if (max >= 1 && matchesSpan(this.#subNfa(child), input, begin, end, budget)) {
+              this.#dissect(child, input, begin, end, caps, budget);
+            }
+            return;
+          }
+          if (max === 1) {
+            this.#dissect(child, input, begin, end, caps, budget);
+            return;
+          }
+          const childNfa = this.#subNfa(child);
+          if (max === Infinity) {
+            const canRest = backwardReach(this.#subNfa(node), input, begin, end, budget);
+            let cur = begin;
+            let lastStart = begin;
+            let lastEnd = begin;
+            while (cur < end) {
+              const cEnds = forwardReachList(childNfa, input, cur, end, budget);
+              let mid = -1;
+              for (let k = cEnds.length - 1; k >= 0; k--) {
+                const candidate = cEnds[k] ?? -1;
+                if (candidate > cur && canRest[candidate - begin] === 1) {
+                  mid = candidate;
+                  break;
+                }
+              }
+              if (mid <= cur) break;
+              lastStart = cur;
+              lastEnd = mid;
+              cur = mid;
+            }
+            if (lastEnd > lastStart) this.#dissect(child, input, lastStart, lastEnd, caps, budget);
+            return;
+          }
+          let cur = begin;
+          let count = 0;
+          let lastStart = begin;
+          let lastEnd = begin;
+          while (cur < end && count < max) {
+            const cEnds = forwardReachList(childNfa, input, cur, end, budget);
+            if (cEnds.length > 0 && cEnds[cEnds.length - 1] === end) {
+              lastStart = cur;
+              lastEnd = end;
+              break;
+            }
+            const restNode: Node = { kind: "repeat", child, min: 0, max: max - count - 1 };
+            const canRest = backwardReach(this.#subNfa(restNode), input, cur, end, budget);
+            let mid = -1;
+            for (let k = cEnds.length - 1; k >= 0; k--) {
+              const candidate = cEnds[k] ?? -1;
+              if (candidate > cur && candidate < end && canRest[candidate - cur] === 1) {
+                mid = candidate;
+                break;
+              }
+            }
+            if (mid <= cur) break;
+            lastStart = cur;
+            lastEnd = mid;
+            cur = mid;
+            count += 1;
+          }
+          if (lastEnd > lastStart) this.#dissect(child, input, lastStart, lastEnd, caps, budget);
+          return;
+        }
+        // min >= 1 (`+`, `{m,n}` with m >= 1): maximize iterations via prefix repeat(min-1, max-1) + final child.
+        if (min === 1 && max === 1) {
+          this.#dissect(child, input, begin, end, caps, budget);
+          return;
+        }
+        const prefixNode: Node = {
+          kind: "repeat",
+          child,
+          min: min - 1,
+          max: max === Infinity ? Infinity : max - 1,
+        };
+        const prefixEnds = forwardReachList(this.#subNfa(prefixNode), input, begin, end, budget);
+        const childStarts = backwardReach(this.#subNfa(child), input, begin, end, budget);
+        let lastStart = -1;
+        for (let k = prefixEnds.length - 1; k >= 0; k--) {
+          const candidate = prefixEnds[k] ?? -1;
+          if (candidate >= begin && childStarts[candidate - begin] === 1) {
+            lastStart = candidate;
+            break;
+          }
+        }
+        if (lastStart >= begin) this.#dissect(child, input, lastStart, end, caps, budget);
+        return;
+      }
+      default:
+        return;
+    }
   }
 
   exec(input: string, from = 0): RegexMatchResult | null {
     if (input.length > MAX_TEXT_OUTPUT_BYTES)
       limitExceeded("regular expression input exceeds scalar size limit");
-    return this.groupCount === 0
-      ? this.#execUngrouped(input, from)
-      : this.#execGrouped(input, from);
+    return this.#execUngrouped(input, from);
   }
 
   replace(input: string, replacement: string): string {
