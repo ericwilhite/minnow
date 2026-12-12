@@ -13,7 +13,7 @@ import type { WindowSegments } from "./key-order.js";
 import { compareBytes } from "../vector/varlen.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
-import { compileExpr, type CompileContext } from "./kernels/compile.js";
+import { compileExpr, DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, isValidSlot } from "./kernels/vectors.js";
 import { RowExpressionHost, grantGrow } from "./row-expr-host.js";
 import { selectedSegment } from "./late-fetch.js";
@@ -66,7 +66,11 @@ export function encodeIndexKey(
   for (const expr of tuple) {
     if (
       expr.op !== "literal" &&
-      !(expr.op === "param" && context.params.slots[expr.slot] !== undefined)
+      !(
+        expr.op === "param" &&
+        !context.params.pendingInitSlots?.has(expr.slot) &&
+        context.params.slots[expr.slot] !== undefined
+      )
     ) {
       direct = false;
       break;
@@ -560,6 +564,7 @@ export async function runIndexAccess(
     arena,
     input: rel.output.slice(0, rel.columns.length).map((c) => c.type),
     params: runtime.params,
+    resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
   };
   const keyGrant = await keyBudget();
   let keyLoan: Loan | null = null;
@@ -635,8 +640,22 @@ export async function runIndexAccess(
     runtime.dispose(() => sort.closed);
   }
   const expressions = indexTuples(rel);
-  const encode = (tuple: readonly ScalarExpr[], out: KeyBatch): Uint8Array | null =>
-    encodeIndexKey(tuple, context, keyGrant, out);
+  const encode = async (
+    tuple: readonly ScalarExpr[],
+    out: KeyBatch,
+  ): Promise<Uint8Array | null> => {
+    for (;;) {
+      try {
+        return encodeIndexKey(tuple, context, keyGrant, out);
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          await runtime.resolveInitPlan(error.slot);
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
   let activeCursor: IndexCursor | null = null;
   runtime.onAbort(() => activeCursor?.close());
   const run = async (plan: IndexRangePlan) => {
@@ -674,7 +693,7 @@ export async function runIndexAccess(
           if (taskClock.due()) await yieldTask();
           runtime.signal.throwIfAborted();
           if (tuple.some((expr) => expr.op === "cast") && tuple.every(constant))
-            encode(tuple, secondKey);
+            await encode(tuple, secondKey);
         }
       for (let position = 0; position < expressions.length; position++) {
         if (stopped()) break;
@@ -682,7 +701,7 @@ export async function runIndexAccess(
         runtime.signal.throwIfAborted();
         const tuple = expressions[position];
         if (!tuple) throw new Error("Missing key tuple");
-        const key = encode(tuple, firstKey);
+        const key = await encode(tuple, firstKey);
         if (key === null) continue;
         if (sort === null && seen === null && expressions.length > 1) {
           // Full keys name disjoint row sets. Bound this quadratic comparison to
@@ -692,7 +711,7 @@ export async function runIndexAccess(
           for (let prior = 0; prior < position; prior++) {
             const previous = expressions[prior];
             if (!previous) throw new Error("Missing prior key");
-            const bytes = encode(previous, secondKey);
+            const bytes = await encode(previous, secondKey);
             if (bytes !== null && compareBytes(bytes, 0, bytes.length, key, 0, key.length) === 0) {
               duplicate = true;
               break;
@@ -705,8 +724,8 @@ export async function runIndexAccess(
         await run(plan);
       }
     } else {
-      const lower = rel.lower === null ? null : encode(expressions[0] ?? [], firstKey);
-      const upper = rel.upper === null ? null : encode(expressions[1] ?? [], secondKey);
+      const lower = rel.lower === null ? null : await encode(expressions[0] ?? [], firstKey);
+      const upper = rel.upper === null ? null : await encode(expressions[1] ?? [], secondKey);
       if ((rel.lower === null || lower !== null) && (rel.upper === null || upper !== null)) {
         const range: KeyRange = {
           lower:

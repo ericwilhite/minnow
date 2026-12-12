@@ -8,7 +8,7 @@ import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Vector } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
-import { compileExpr, type CompileContext } from "./kernels/compile.js";
+import { compileExpr, DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
 import {
   ExpressionMemoryError,
   flatOf,
@@ -198,6 +198,10 @@ export class MergeWriter implements Operator {
         return isValidSlot(result, 0) && data.values[slotIndex(result, 0)] === 1;
       } catch (error) {
         this.context.arena.retireVarlen();
+        if (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) {
+          await this.context.resolveInitPlan(error.slot);
+          continue;
+        }
         if (!(error instanceof ExpressionMemoryError)) throw error;
         const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
         need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
@@ -228,6 +232,10 @@ export class MergeWriter implements Operator {
         break;
       } catch (error) {
         this.context.arena.retireVarlen();
+        if (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) {
+          await this.context.resolveInitPlan(error.slot);
+          continue;
+        }
         if (!(error instanceof ExpressionMemoryError)) throw error;
         const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
         need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);

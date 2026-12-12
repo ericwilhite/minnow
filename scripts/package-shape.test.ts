@@ -336,12 +336,11 @@ describe("published core tarball", () => {
       // DEV-1168 private-mode auto-store fallback and choice-store repair (engine/auto-store.js,
       // storage/opfs/store.js): 1,042,030 packed bytes (+921 over #156; 530 bytes over cap).
       // Raise packed once by 750; unpacked/isolation limits stay and next/ stays excluded.
-      // #221 1.0 Schema DSL full parity (smallint/bigint/real/bytea builders, declarative secondary
-      // indexes, wire parity, and 0.x refusal guard in engine/schema.js, engine/schema-wire.js,
-      // and engine/database.js): 1,046,316 packed / 4,521,193 unpacked (+4,286 packed over
-      // DEV-1168). Raise packed cap to 1,047,000 and unpacked cap to 4,530,000; next/ stays excluded.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_047_000);
-      expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_530_000);
+      // #221 1.0 Schema DSL full parity + #222 1.0 MERGE/DDL recordDeclaredTypes hooks
+      // (engine/schema.js, engine/schema-wire.js, engine/database.js, engine/query.js,
+      // engine/catalog-ddl-sources.js); next/ stays excluded.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_048_000);
+      expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_535_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");
       expect(emitted).not.toMatch(/^\s*\/\//mu);

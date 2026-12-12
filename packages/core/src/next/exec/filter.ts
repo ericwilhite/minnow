@@ -19,7 +19,12 @@ import type { ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { PageColumnMap, ScanPageColumn } from "./page-consumer.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
-import { compileExpr, selectTrue, type CompileContext } from "./kernels/compile.js";
+import {
+  compileExpr,
+  DeferredInitPlanError,
+  selectTrue,
+  type CompileContext,
+} from "./kernels/compile.js";
 import type { Compiled } from "./kernels/vectors.js";
 import { projectionStep } from "./projection-step.js";
 import { ExpressionMemoryError, IDENTITY } from "./kernels/vectors.js";
@@ -258,7 +263,52 @@ export class ProjectOperator implements Operator {
     try {
       this.#evaluate(batch);
     } catch (error) {
-      if (
+      if (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) {
+        this.#context.arena.retireVarlen();
+        const resolve = this.#context.resolveInitPlan;
+        this.#pending = (async () => {
+          let nextSlot = error.slot;
+          for (;;) {
+            await resolve(nextSlot);
+            this.#check();
+            try {
+              this.#evaluate(batch);
+              const delivered = this.#deliver(batch, transfer);
+              if (delivered === "blocked") await this.#hold.ready(this.downstream);
+              return;
+            } catch (retryError) {
+              if (retryError instanceof DeferredInitPlanError) {
+                this.#context.arena.retireVarlen();
+                nextSlot = retryError.slot;
+                continue;
+              }
+              if (
+                retryError instanceof ExpressionMemoryError &&
+                this.progress &&
+                (this.#step || this.progress.host)
+              ) {
+                this.progress.host?.consumeDenied();
+                this.#context.arena.retireVarlen();
+                try {
+                  await this.#steps(batch);
+                } finally {
+                  transfer?.release();
+                }
+                return;
+              }
+              if (dataError(retryError)) {
+                try {
+                  await this.#precise(batch);
+                } finally {
+                  transfer?.release();
+                }
+                return;
+              }
+              throw retryError;
+            }
+          }
+        })();
+      } else if (
         error instanceof ExpressionMemoryError &&
         this.progress &&
         (this.#step || this.progress.host)
@@ -303,7 +353,22 @@ export class ProjectOperator implements Operator {
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
         // Row first, then target-list order. A row is offered only after every expression
         // succeeded, and its borrow expires before evaluating the next row.
-        this.#evaluate(one);
+        for (;;) {
+          try {
+            this.#evaluate(one);
+            break;
+          } catch (error) {
+            if (
+              error instanceof DeferredInitPlanError &&
+              this.#context.resolveInitPlan !== undefined
+            ) {
+              arena.retireVarlen();
+              await this.#context.resolveInitPlan(error.slot);
+              continue;
+            }
+            throw error;
+          }
+        }
         if (this.#deliver(one) === "blocked") await this.#hold.ready(this.downstream);
         this.#columns.length = 0;
         arena.retireVarlen();
@@ -353,6 +418,14 @@ export class ProjectOperator implements Operator {
               else this.#evaluate(part);
               break;
             } catch (error) {
+              if (
+                error instanceof DeferredInitPlanError &&
+                this.#context.resolveInitPlan !== undefined
+              ) {
+                arena.retireVarlen();
+                await this.#context.resolveInitPlan(error.slot);
+                continue;
+              }
               if (error instanceof ExpressionMemoryError) {
                 const denied = Math.max(error.bytes, progress.host?.consumeDenied() ?? 0);
                 arena.retireVarlen();

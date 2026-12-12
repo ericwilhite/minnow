@@ -9,10 +9,18 @@ import { describeExplain, explainDescriptionBytes } from "./explain-description.
 import { StatementRules } from "../exec/statement-rules.js";
 import { registerMergeHooks, type MergeTriggerHooks } from "../exec/modify-merge.js";
 import { scalarValue } from "./result-values.js";
-import { flatOf, isValidSlot, slotIndex } from "../exec/kernels/vectors.js";
-import type { Batch, FlatVector, Vector } from "../vector/vector.js";
-import type { TriggerDef } from "../access/trigger-def.js";
-import { ExecutionError } from "../exec/errors.js";
+import {
+  copyFixedSlot,
+  flatOf,
+  isValidSlot,
+  setValidity,
+  slotIndex,
+  validAt,
+} from "../exec/kernels/vectors.js";
+import { allocateFlat, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
+import type { PhysicalType } from "../types.js";
+import type { TriggerDef, TriggerEvent } from "../access/trigger-def.js";
+import { StreamDictionaries, type WireDictionary } from "./frame.js";
 /**
  * The composition root's engine: `OwnerEngine` and `EngineSession` (engine.ts) over the planner
  * port (planner.ts, B6), the executor (exec/executor.ts, B4) and the write path
@@ -1520,13 +1528,12 @@ class ComposedSession implements EngineSession {
   ): Run {
     const root = lowered.plan.root;
     if (root.op === "modify" && nativeTriggerFiringEnabled()) {
-      const reach = statementRuleReach(
-        this.#tx?.catalog ?? this.#writePath().catalog,
-        root.tableId,
-        root,
-      );
-      if (reach.triggers || reach.unsupportedReferentialActions)
-        return this.#nativeModify(lowered, params, context, batchInput, relower);
+      const catalog = this.#tx?.catalog ?? this.#writePath().catalog;
+      if (!(root.kind === "merge" && this.#canUseMergeTriggerHooks(catalog, root))) {
+        const reach = statementRuleReach(catalog, root.tableId, root);
+        if (reach.triggers || reach.unsupportedReferentialActions)
+          return this.#nativeModify(lowered, params, context, batchInput, relower);
+      }
     }
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
@@ -1536,17 +1543,14 @@ class ComposedSession implements EngineSession {
         tx.catalog,
         openRoot.tableId,
         this.#rules(() => tx.catalog),
-        openRoot.kind === "merge" ? undefined : openRoot,
+        openRoot,
       );
       const statement = tx.statement({
         rules: (id) => rowRules.table(id),
         targets: rowRules.targets,
         signal: context.signal,
       });
-      if (
-        openRoot.kind === "merge" &&
-        tx.catalog.triggers.some((t) => t.tableId === openRoot.tableId)
-      ) {
+      if (openRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, openRoot)) {
         registerMergeHooks(
           statement,
           this.#mergeTriggerHooks(statement, openRoot.tableId, context),
@@ -1593,7 +1597,10 @@ class ComposedSession implements EngineSession {
             : lowered;
         const activeRoot = active.plan.root;
         if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
-        if (nativeTriggerFiringEnabled()) {
+        if (
+          nativeTriggerFiringEnabled() &&
+          !(activeRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, activeRoot))
+        ) {
           const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
           if (reach.triggers || reach.unsupportedReferentialActions)
             return {
@@ -1606,17 +1613,14 @@ class ComposedSession implements EngineSession {
           tx.catalog,
           activeRoot.tableId,
           this.#rules(() => tx.catalog),
-          activeRoot.kind === "merge" ? undefined : activeRoot,
+          activeRoot,
         );
         const statement = tx.statement({
           rules: (id) => rowRules.table(id),
           targets: rowRules.targets,
           signal: context.signal,
         });
-        if (
-          activeRoot.kind === "merge" &&
-          tx.catalog.triggers.some((t) => t.tableId === activeRoot.tableId)
-        ) {
+        if (activeRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, activeRoot)) {
           registerMergeHooks(
             statement,
             this.#mergeTriggerHooks(statement, activeRoot.tableId, context),
@@ -1824,6 +1828,66 @@ class ComposedSession implements EngineSession {
     return run;
   }
 
+  /**
+   * MERGE hooks only fire the target table's own triggers. Allow them only when no FK-cascaded
+   * descendant table and no table written by any trigger body has triggers or unsupported
+   * referential actions; otherwise refuse cleanly via `requireModifyRuntime` (0A000).
+   */
+  #canUseMergeTriggerHooks(catalog: CatalogView, root: Extract<Rel, { op: "modify" }>): boolean {
+    const tableId = root.tableId;
+    const actions = root.merge?.actions ?? [];
+    const events = new Set<TriggerEvent>();
+    if (actions.some((a) => a.action.kind === "insert")) events.add("insert");
+    if (actions.some((a) => a.action.kind === "update")) events.add("update");
+    if (actions.some((a) => a.action.kind === "delete")) events.add("delete");
+    const direct = catalog.triggers.filter((t) => t.tableId === tableId && events.has(t.event));
+    if (direct.length === 0) return false;
+    const visited = new Set<string>();
+    const queue: Array<{ readonly id: number; readonly event: "update" | "delete" }> = [];
+    if (events.has("delete")) queue.push({ id: tableId, event: "delete" });
+    if (events.has("update")) queue.push({ id: tableId, event: "update" });
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (!cur) break;
+      const key = `${String(cur.id)}:${cur.event}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      for (const child of catalog.tables) {
+        for (const fk of child.foreignKeys) {
+          if (fk.parentTableId !== cur.id || !fk.enforced) continue;
+          if (cur.event === "delete") {
+            if (fk.onDelete === "setDefault") return false;
+            const childEvent =
+              fk.onDelete === "cascade" ? "delete" : fk.onDelete === "setNull" ? "update" : null;
+            if (childEvent !== null) {
+              if (catalog.triggers.some((t) => t.tableId === child.id && t.event === childEvent))
+                return false;
+              queue.push({ id: child.id, event: childEvent });
+            }
+          } else if (fk.onUpdate !== "follow") {
+            return false;
+          } else {
+            if (catalog.triggers.some((t) => t.tableId === child.id && t.event === "update"))
+              return false;
+            queue.push({ id: child.id, event: "update" });
+          }
+        }
+      }
+    }
+    for (const trigger of direct) {
+      for (const body of trigger.statements) {
+        const bodyReach = statementRuleReach(catalog, body.targetTableId, {
+          ...root,
+          kind: body.kind,
+          tableId: body.targetTableId,
+          assigned: body.kind === "update" ? body.assignedColumnIds : [],
+        });
+        if (bodyReach.triggers || bodyReach.unsupportedReferentialActions) return false;
+      }
+    }
+    return true;
+  }
+
   #mergeTriggerHooks(
     statement: Statement,
     tableId: number,
@@ -1902,7 +1966,81 @@ class ComposedSession implements EngineSession {
       };
       const ownView = statement.readOwn();
       const frames: ResultFrame[] = [];
-      const dictionaries = new Map<number, FlatVector>();
+      const dictionaries = new StreamDictionaries();
+      const materializeDictionaryColumn = (
+        wire: WireDictionary,
+        type: PhysicalType,
+      ): FlatVector => {
+        const len = wire.length;
+        let totalVarlen = 0;
+        let isVarlen = false;
+        for (let r = 0; r < len; r++) {
+          if (!validAt(wire.validity, r)) continue;
+          const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
+          if (!validAt(entries.validity, index)) continue;
+          if (entries.data.layout === "varlen") {
+            isVarlen = true;
+            totalVarlen +=
+              (entries.data.offsets[index + 1] ?? 0) - (entries.data.offsets[index] ?? 0);
+          }
+        }
+        const out = allocateFlat(type, len);
+        out.length = len;
+        if (isVarlen && out.data.layout === "varlen") {
+          const bytes = new Uint8Array(totalVarlen);
+          const offsets = new Int32Array(len + 1);
+          const validity = new Uint32Array(Math.ceil(len / 32));
+          let cursor = 0;
+          let hasNull = false;
+          for (let r = 0; r < len; r++) {
+            offsets[r] = cursor;
+            if (!validAt(wire.validity, r)) {
+              hasNull = true;
+              continue;
+            }
+            const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
+            if (!validAt(entries.validity, index) || entries.data.layout !== "varlen") {
+              hasNull = true;
+              continue;
+            }
+            const start = entries.data.offsets[index] ?? 0;
+            const end = entries.data.offsets[index + 1] ?? start;
+            bytes.set(entries.data.bytes.subarray(start, end), cursor);
+            cursor += end - start;
+            setValidity(validity, r, true);
+          }
+          offsets[len] = cursor;
+          return {
+            form: "flat",
+            type,
+            length: len,
+            validity: hasNull ? validity : null,
+            data: { layout: "varlen", offsets, bytes },
+          };
+        }
+        const validity = new Uint32Array(Math.ceil(len / 32));
+        let hasNull = false;
+        for (let r = 0; r < len; r++) {
+          if (!validAt(wire.validity, r)) {
+            hasNull = true;
+            continue;
+          }
+          const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
+          if (!validAt(entries.validity, index)) {
+            hasNull = true;
+            continue;
+          }
+          copyFixedSlot(entries.data, index, out.data, r);
+          setValidity(validity, r, true);
+        }
+        return {
+          form: "flat",
+          type,
+          length: len,
+          validity: hasNull ? validity : null,
+          data: out.data,
+        };
+      };
       try {
         const exec = this.#execute(
           inputPlan,
@@ -1929,21 +2067,7 @@ class ComposedSession implements EngineSession {
         const types = root.input.output.map((c) => c.type);
         for (const frame of frames) {
           context.signal.throwIfAborted();
-          for (const delta of frame.payload.dictionaries) {
-            const existing = dictionaries.get(delta.id);
-            const deltaType = types.find(
-              (_, i) => frame.payload.columns[i]?.form === "dictionary",
-            ) ?? { kind: "text" as const };
-            if (existing === undefined && delta.from === 0) {
-              dictionaries.set(delta.id, {
-                form: "flat",
-                type: deltaType,
-                length: delta.values.length,
-                validity: delta.values.validity,
-                data: delta.values.data,
-              });
-            }
-          }
+          dictionaries.apply(frame.payload);
           if (frame.payload.rowCount === 0) continue;
           const columns: Vector[] = frame.payload.columns.map((wire, index): Vector => {
             const type = types[index];
@@ -1971,17 +2095,7 @@ class ComposedSession implements EngineSession {
                 },
               };
             }
-            const dict = dictionaries.get(wire.dictionary);
-            if (!dict) throw new TypeError("Missing trigger body dictionary");
-            return {
-              form: "dictionary",
-              type,
-              length: wire.length,
-              codes: wire.codes,
-              validity: wire.validity,
-              dictionary: { ...dict, type },
-              dictionaryId: wire.dictionary,
-            };
+            return materializeDictionaryColumn(wire, type);
           });
           const batch: Batch = {
             length: frame.payload.rowCount,
@@ -2004,28 +2118,16 @@ class ComposedSession implements EngineSession {
     }> = [];
     const table = statement.catalog.table(tableId);
     if (!table) throw new TypeError("Missing MERGE target table");
-    let depth = 0;
 
     return {
       before: async (event, oldRow, newRow) => {
-        if (depth > 1)
-          throw new ExecutionError(
-            "Trigger cascade depth exceeded",
-            "MINNOW_TRIGGER_DEPTH",
-            "54001",
-          );
-        depth++;
-        try {
-          for (const trigger of triggersFor(tableId, event, "before")) {
-            for (const body of trigger.statements) {
-              const values = body.bindings.map((binding) =>
-                readBinding(table, binding.source === "old" ? oldRow : newRow, binding.columnId),
-              );
-              await runBody(body, values);
-            }
+        for (const trigger of triggersFor(tableId, event, "before")) {
+          for (const body of trigger.statements) {
+            const values = body.bindings.map((binding) =>
+              readBinding(table, binding.source === "old" ? oldRow : newRow, binding.columnId),
+            );
+            await runBody(body, values);
           }
-        } finally {
-          depth--;
         }
       },
       after: (event, oldRow, newRow) => {
@@ -2053,7 +2155,9 @@ class ComposedSession implements EngineSession {
   }
 
   #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
-    const apply = async (tx: WriteTransaction): Promise<readonly number[]> => {
+    const apply = async (
+      tx: WriteTransaction,
+    ): Promise<{ readonly tables: readonly number[]; readonly rowCount: number | null }> => {
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -2090,23 +2194,25 @@ class ComposedSession implements EngineSession {
           "atExecuted",
         );
         try {
-          await execution.executed;
+          const summary = await execution.executed;
+          return { tables: [followUp.plan.root.tableId], rowCount: summary.rowCount };
         } finally {
           execution.results.cancel();
         }
-        return [followUp.plan.root.tableId];
       }
-      return [];
+      return { tables: [], rowCount: null };
     };
     const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
     if (this.#state === "open" && this.#tx !== null) {
-      const done = this.#abortOnFailure(apply(this.#tx).then(() => outcome));
+      const done = this.#abortOnFailure(
+        apply(this.#tx).then(({ rowCount }) => ({ ...outcome, rowCount })),
+      );
       return { results: emptyStream(), done, reachedCommit: false, commits: false };
     }
     return this.#autocommit(
       [],
       (tx) => ({
-        executed: apply(tx).then((tables) => ({ ...outcome, tables })),
+        executed: apply(tx).then(({ tables, rowCount }) => ({ ...outcome, rowCount, tables })),
         acknowledge: () => undefined,
         abort: () => undefined,
       }),

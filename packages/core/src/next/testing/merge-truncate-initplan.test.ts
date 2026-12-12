@@ -522,4 +522,206 @@ describe("Wave 9 Lane 3: initPlan scalar subqueries, WITH ... DML, and Upsert", 
       ),
     ).rejects.toMatchObject({ code: "42702" });
   });
+
+  it("refuses MERGE with cascaded child triggers or nested trigger-body triggers with 0A000", async () => {
+    const h = await openPair();
+    try {
+      // Child FK ON DELETE CASCADE has a trigger while parent also has a trigger
+      await h.db.execute("CREATE TABLE par (id INTEGER PRIMARY KEY, v INTEGER)");
+      await h.db.execute(
+        "CREATE TABLE chi (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES par(id) ON DELETE CASCADE)",
+      );
+      await h.db.execute("CREATE TABLE plog (x INTEGER)");
+      await h.db.execute("CREATE TABLE clog (x INTEGER)");
+      await h.db.execute("CREATE TABLE src (id INTEGER PRIMARY KEY)");
+      await h.db.execute(
+        "CREATE TRIGGER tr_p AFTER DELETE ON par FOR EACH ROW BEGIN INSERT INTO plog VALUES (OLD.id); END",
+      );
+      await h.db.execute(
+        "CREATE TRIGGER tr_c AFTER DELETE ON chi FOR EACH ROW BEGIN INSERT INTO clog VALUES (OLD.id); END",
+      );
+      await h.db.execute("INSERT INTO par VALUES (1, 10)");
+      await h.db.execute("INSERT INTO chi VALUES (20, 1)");
+      await h.db.execute("INSERT INTO src VALUES (1)");
+
+      await expect(
+        h.db.execute("MERGE INTO par t USING src s ON t.id = s.id WHEN MATCHED THEN DELETE"),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+      // Neither parent nor child was mutated
+      expect((await h.db.query("SELECT id FROM par")).rows()).toEqual([{ id: 1 }]);
+      expect((await h.db.query("SELECT id FROM chi")).rows()).toEqual([{ id: 20 }]);
+
+      // Nested trigger: trigger on tgt writes to mid, which itself has a trigger
+      await h.db.execute("CREATE TABLE tgt (id INTEGER PRIMARY KEY, v INTEGER)");
+      await h.db.execute("CREATE TABLE mid (x INTEGER)");
+      await h.db.execute("CREATE TABLE log2 (x INTEGER)");
+      await h.db.execute(
+        "CREATE TRIGGER tr_tgt AFTER UPDATE ON tgt FOR EACH ROW BEGIN INSERT INTO mid VALUES (NEW.v); END",
+      );
+      await h.db.execute(
+        "CREATE TRIGGER tr_mid AFTER INSERT ON mid FOR EACH ROW BEGIN INSERT INTO log2 VALUES (NEW.x); END",
+      );
+      await h.db.execute("INSERT INTO tgt VALUES (1, 5)");
+
+      await expect(
+        h.db.execute(
+          "MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 99",
+        ),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+      expect((await h.db.query("SELECT v FROM tgt")).rows()).toEqual([{ v: 5 }]);
+      expect((await h.db.query("SELECT x FROM mid")).rows()).toEqual([]);
+      expect((await h.db.query("SELECT x FROM log2")).rows()).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("rejects target column refs in MERGE WHEN NOT MATCHED (42P01/42703) and correlated subqueries (0A000)", async () => {
+    const h = await openPair();
+    try {
+      await h.execBoth("CREATE TABLE t (id INTEGER PRIMARY KEY, qty INTEGER)");
+      await h.execBoth("CREATE TABLE s (id INTEGER PRIMARY KEY, label TEXT, val INTEGER)");
+      await h.execBoth("CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)");
+      await h.execBoth("INSERT INTO t VALUES (1, 10)");
+      await h.execBoth("INSERT INTO s VALUES (1, 'a', 20), (2, 'b', 30)");
+      await h.execBoth("INSERT INTO u VALUES (1, 99)");
+
+      // Qualified target reference in WHEN NOT MATCHED condition -> 42P01 (matches PGlite)
+      await expect(
+        h.db.execute(
+          "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED AND t.qty > 0 THEN INSERT (id, qty) VALUES (s.id, s.val)",
+        ),
+      ).rejects.toMatchObject({ sqlState: "42P01" });
+      await expect(
+        h.pg.query(
+          "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED AND t.qty > 0 THEN INSERT (id, qty) VALUES (s.id, s.val)",
+        ),
+      ).rejects.toMatchObject({ code: "42P01" });
+
+      // Qualified target reference in WHEN NOT MATCHED INSERT VALUES -> 42P01 (matches PGlite)
+      await expect(
+        h.db.execute(
+          "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, t.qty)",
+        ),
+      ).rejects.toMatchObject({ sqlState: "42P01" });
+      await expect(
+        h.pg.query(
+          "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, t.qty)",
+        ),
+      ).rejects.toMatchObject({ code: "42P01" });
+
+      // Unqualified target-only column in WHEN NOT MATCHED -> 42703 (matches PGlite)
+      await expect(
+        h.db.execute(
+          "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, qty)",
+        ),
+      ).rejects.toMatchObject({ sqlState: "42703" });
+      await expect(
+        h.pg.query(
+          "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, qty)",
+        ),
+      ).rejects.toMatchObject({ code: "42703" });
+
+      // Unqualified shared column name `id` resolves unambiguously to source in WHEN NOT MATCHED
+      await h.execBoth(
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (id, val)",
+      );
+      await h.expectSameRows("SELECT id, qty FROM t ORDER BY id");
+
+      // Correlated subquery in MERGE action -> clean 0A000 (not XX000)
+      await expect(
+        h.db.execute(
+          "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET qty = (SELECT MAX(x) FROM u WHERE u.id = t.id)",
+        ),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("evaluates initPlans lazily on first use (matching PostgreSQL) with zero leaked memory", async () => {
+    const h = await openPair();
+    try {
+      await h.execBoth("CREATE TABLE empty_heap (id INTEGER)");
+      await h.execBoth("CREATE TABLE empty_pk (id INTEGER PRIMARY KEY)");
+      await h.execBoth("CREATE TABLE two (id INTEGER)");
+      await h.execBoth("CREATE TABLE z (x INTEGER)");
+      await h.execBoth("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+      await h.execBoth("INSERT INTO two VALUES (1), (2)");
+      await h.execBoth("INSERT INTO z VALUES (0)");
+      await h.execBoth("INSERT INTO t VALUES (1), (2), (3)");
+
+      // 1. Empty heap table WHERE filter never triggers 21000; indexed PK lookup matches PG 21000
+      await h.expectSameRows("SELECT id FROM empty_heap WHERE id = (SELECT id FROM two)");
+      await expect(
+        h.db.query("SELECT id FROM empty_pk WHERE id = (SELECT id FROM two)"),
+      ).rejects.toMatchObject({ sqlState: "21000" });
+      await expect(
+        h.pg.query("SELECT id FROM empty_pk WHERE id = (SELECT id FROM two)"),
+      ).rejects.toMatchObject({ code: "21000" });
+
+      // 2. CASE untaken branch: never triggers 21000
+      await h.expectSameRows(
+        "SELECT CASE WHEN id > 100 THEN (SELECT id FROM two) ELSE 0 END AS v FROM t ORDER BY id",
+      );
+
+      // 3. LIMIT 0: never triggers 21000
+      await h.expectSameRows("SELECT (SELECT id FROM two) AS v FROM t LIMIT 0");
+
+      // 4. Short-circuited false AND: never triggers 21000
+      await h.expectSameRows("SELECT id FROM t WHERE false AND id = (SELECT id FROM two)");
+
+      // 5. Short-circuited COALESCE: never triggers 22012 division by zero
+      await h.expectSameRows("SELECT COALESCE(1, (SELECT 1 / x FROM z)) AS v");
+
+      // 6. Empty table with dividing initPlan: never triggers 22012
+      await h.expectSameRows("SELECT id FROM empty_heap WHERE id > (SELECT 1 / x FROM z)");
+
+      // 7. Multi-aggregate with lazy initPlan (no double-counting) and filtered-out aggregate
+      await h.expectSameRows("SELECT COUNT(id)::int AS c, SUM((SELECT 10))::int AS s FROM t");
+      await h.expectSameRows("SELECT SUM((SELECT id FROM two)) AS s FROM empty_heap");
+
+      // 8. When actually reached, cardinality (21000) and division by zero (22012) still fire
+      await expect(h.db.query("SELECT (SELECT id FROM two) AS v")).rejects.toMatchObject({
+        sqlState: "21000",
+      });
+      await expect(
+        h.db.query("SELECT COALESCE(NULL::int, (SELECT 1 / x FROM z)) AS v"),
+      ).rejects.toMatchObject({ sqlState: "22012" });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("handles CTAS IF NOT EXISTS over an existing view and reports affectedRows", async () => {
+    const h = await openPair();
+    try {
+      await h.execBoth("CREATE TABLE src_c (id INTEGER PRIMARY KEY)");
+      await h.execBoth("INSERT INTO src_c VALUES (1), (2), (3)");
+      await h.execBoth("CREATE VIEW v1 AS SELECT 1 AS a");
+
+      // IF NOT EXISTS over an existing view is a clean no-op (matches PGlite)
+      await h.execBoth("CREATE TABLE IF NOT EXISTS v1 AS SELECT 2 AS a");
+      await h.expectSameRows("SELECT a FROM v1");
+
+      // Without IF NOT EXISTS over an existing view fails with 42P07
+      await expect(h.db.execute("CREATE TABLE v1 AS SELECT 2 AS a")).rejects.toMatchObject({
+        sqlState: "42P07",
+      });
+      await expect(h.pg.query("CREATE TABLE v1 AS SELECT 2 AS a")).rejects.toMatchObject({
+        code: "42P07",
+      });
+
+      // CTAS WITH DATA creates the table and populates all 3 rows
+      const created = await h.db.execute("CREATE TABLE ctas_rows AS SELECT id FROM src_c");
+      expect(created.command).toBe("SELECT");
+      expect((await h.db.query("SELECT id FROM ctas_rows ORDER BY id")).rows()).toEqual([
+        { id: 1 },
+        { id: 2 },
+        { id: 3 },
+      ]);
+    } finally {
+      await h.close();
+    }
+  });
 });

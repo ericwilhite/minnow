@@ -3,6 +3,7 @@
  * and ALTER TABLE ... ALTER COLUMN (SET/DROP DEFAULT, SET/DROP NOT NULL). */
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
+import { compileStatement } from "../../engine/query.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
@@ -209,6 +210,20 @@ describe("Wave 9 Lane 3: DROP TRIGGER [IF EXISTS] name [ON table]", () => {
       await expect(h.db.execute("DROP TRIGGER tr_t1 ON t1")).rejects.toMatchObject({
         sqlState: "42704",
       });
+
+      // Case-folding: unquoted uppercase table and trigger names match lowercase catalog entries
+      await h.db.execute(
+        "CREATE TRIGGER tr_case AFTER INSERT ON t1 FOR EACH ROW BEGIN INSERT INTO log VALUES ('case'); END",
+      );
+      await h.db.execute("DROP TRIGGER TR_CASE ON T1");
+      await expect(h.db.execute("DROP TRIGGER tr_case ON t1")).rejects.toMatchObject({
+        sqlState: "42704",
+      });
+
+      // 0.x compileStatement stays unchanged: ON table and IF EXISTS remain refused in 0.x
+      expect(() => compileStatement("DROP TRIGGER trg ON b")).toThrow();
+      expect(() => compileStatement("DROP TRIGGER IF EXISTS nope")).toThrow();
+      expect(() => compileStatement("CREATE SEQUENCE s START WITH 10")).toThrow();
     } finally {
       await h.close();
     }

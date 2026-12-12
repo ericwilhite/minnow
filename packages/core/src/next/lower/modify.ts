@@ -17,13 +17,13 @@ import {
   blockHasSubqueries,
   isDefaultInsertValue,
   isDeferredInsertExpression,
-  isMergeNothingAction,
   isUpdateDefaultAssignment,
   type CompiledStatement,
   type InsertValue,
   type MutationSources,
   type ReturningItem,
 } from "../../engine/query.js";
+import { isMergeNothingAction } from "../../engine/catalog-ddl-sources.js";
 import type {
   CompiledQuery,
   Expression,
@@ -901,6 +901,7 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
     lowerBlock,
   });
   const scope = from.scope;
+  const notMatchedScope = from.scopeOf(0);
   const state = builder.state;
   const sourceColumns = from.columnsOf(0);
   const read = from.tableRead(1);
@@ -913,10 +914,13 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
     from.locator(1),
     ...table.columns.map((def) => virtual(targetSource, read.use(def))),
   ];
-  const condition = (expression: Expression | undefined): ScalarExpr | null =>
-    expression === undefined ? null : asBool(lowerExpression(expression, scope, state), state).expr;
+  const condition = (expression: Expression | undefined, activeScope: Scope): ScalarExpr | null =>
+    expression === undefined
+      ? null
+      : asBool(lowerExpression(expression, activeScope, state), state).expr;
   const typedActions = statement.branches.map((branch) => {
-    const when = condition(branch.condition);
+    const branchScope = branch.when === "matched" ? scope : notMatchedScope;
+    const when = condition(branch.condition, branchScope);
     if (isMergeNothingAction(branch.action)) {
       return {
         when: branch.when === "matched" ? ("matched" as const) : ("notMatched" as const),
@@ -999,7 +1003,7 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
         isUpdateDefaultAssignment(expression)
           ? defaultValue(def, state)
           : coerce(
-              lowerExpression(expression, scope, state),
+              lowerExpression(expression, notMatchedScope, state),
               def.type,
               "assignment",
               builder.parameters,
@@ -1045,8 +1049,11 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
   const asInput = (expr: ScalarExpr) =>
     mapColumns(expr, (index) => {
       const position = toInput.get(index);
-      if (position === undefined)
+      if (position === undefined) {
+        if (positions.has(index))
+          throw unsupported("merge", "correlated or row-attached subquery in MERGE action");
         throw new PlanningError(`MERGE reads column ${String(index)} outside its input`, "XX000");
+      }
       return position;
     });
   const locatorType = { kind: "locator" as const, tableId: table.id };

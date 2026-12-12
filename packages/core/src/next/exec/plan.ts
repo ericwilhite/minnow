@@ -179,7 +179,12 @@ import {
   type HashJoinSpec,
   type VectorPredicate,
 } from "./join.js";
-import { compileExpr, type CompileContext, type CallResolver } from "./kernels/compile.js";
+import {
+  compileExpr,
+  DeferredInitPlanError,
+  type CompileContext,
+  type CallResolver,
+} from "./kernels/compile.js";
 import { bindCall } from "./kernels/bindings.js";
 import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
 import { ReservedGrant } from "./admission.js";
@@ -419,6 +424,7 @@ function instantiate<T>(
               params: runtime.params,
               input,
               ...(runtime.resolveCall === undefined ? {} : { resolveCall: runtime.resolveCall }),
+              resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
             },
             grant,
           );
@@ -448,6 +454,45 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
 
 function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  let pending: Promise<void> | null = null;
+  const retryPush = (
+    initialSlot: number,
+    batch: Batch,
+    transfer: Parameters<Operator["push"]>[1],
+  ): Promise<void> =>
+    (async () => {
+      let nextSlot = initialSlot;
+      for (;;) {
+        await runtime.resolveInitPlan(nextSlot);
+        try {
+          const result = sink.push(batch, transfer);
+          if (result === "blocked") await sink.ready();
+          return;
+        } catch (error) {
+          if (error instanceof DeferredInitPlanError) {
+            nextSlot = error.slot;
+            continue;
+          }
+          throw error;
+        }
+      }
+    })();
+  const retryFinish = async (initialSlot: number): Promise<void> => {
+    let nextSlot = initialSlot;
+    for (;;) {
+      await runtime.resolveInitPlan(nextSlot);
+      try {
+        await sink.finish();
+        return;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          nextSlot = error.slot;
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
   return {
     get reclassifiesTransfers() {
       return sink.reclassifiesTransfers === true;
@@ -456,21 +501,84 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
       runtime.readBoundary();
       profile.rowsOut += batch.selection?.count ?? batch.length;
       profile.batchesOut++;
-      return sink.push(batch, transfer);
+      pending = null;
+      try {
+        return sink.push(batch, transfer);
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          pending = retryPush(error.slot, batch, transfer);
+          return "blocked";
+        }
+        throw error;
+      }
     },
-    ready: () => sink.ready(),
-    finish: () => sink.finish(),
+    ready: () => pending ?? sink.ready(),
+    finish() {
+      try {
+        const result = sink.finish();
+        if (isPromise(result)) {
+          return result.catch((error: unknown) => {
+            if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+            throw error;
+          });
+        }
+        return result;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+        throw error;
+      }
+    },
     abort: (reason) => sink.abort(reason),
   };
 }
 
 function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  let pending: Promise<void> | null = null;
+  const retryPush = (
+    initialSlot: number,
+    batch: Batch,
+    transfer: Parameters<Operator["push"]>[1],
+  ): Promise<void> =>
+    (async () => {
+      let nextSlot = initialSlot;
+      for (;;) {
+        await runtime.resolveInitPlan(nextSlot);
+        try {
+          const result = sink.push(batch, transfer);
+          if (result === "blocked") await sink.ready();
+          return;
+        } catch (error) {
+          if (error instanceof DeferredInitPlanError) {
+            nextSlot = error.slot;
+            continue;
+          }
+          throw error;
+        }
+      }
+    })();
+  const retryFinish = async (initialSlot: number): Promise<void> => {
+    let nextSlot = initialSlot;
+    for (;;) {
+      await runtime.resolveInitPlan(nextSlot);
+      try {
+        await sink.finish();
+        return;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          nextSlot = error.slot;
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
   const output: Operator & ScanPageConsumer = {
     get pageConsumer() {
-      return sink.pageConsumer ? output : undefined;
+      return !runtime.hasPendingInitPlans && sink.pageConsumer ? output : undefined;
     },
     canConsumePages(columns, rows, count, columnsMap) {
+      if (runtime.hasPendingInitPlans) return false;
       return sink.pageConsumer?.canConsumePages(columns, rows, count, columnsMap) ?? false;
     },
     consumePages(columns, rows, count, columnsMap) {
@@ -489,10 +597,33 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       runtime.readBoundary();
       profile.rowsOut += batch.selection?.count ?? batch.length;
       profile.batchesOut++;
-      return sink.push(batch, transfer);
+      pending = null;
+      try {
+        return sink.push(batch, transfer);
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          pending = retryPush(error.slot, batch, transfer);
+          return "blocked";
+        }
+        throw error;
+      }
     },
-    ready: () => sink.ready(),
-    finish: () => sink.finish(),
+    ready: () => pending ?? sink.ready(),
+    finish() {
+      try {
+        const result = sink.finish();
+        if (isPromise(result)) {
+          return result.catch((error: unknown) => {
+            if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+            throw error;
+          });
+        }
+        return result;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+        throw error;
+      }
+    },
     abort: (reason) => sink.abort(reason),
   };
   return output;
@@ -1867,14 +1998,41 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 next() {
                   if (at === rows.length || stops.some((stop) => stop())) return null;
                   const row = rows[at++] ?? [];
-                  if (host === null || host.nodeCount === 0)
-                    return {
-                      batch: {
-                        length: 1,
-                        columns: row.map((expr) => expr.evaluate(EMPTY, null)),
-                        selection: null,
-                      },
-                    };
+                  if (host === null || host.nodeCount === 0) {
+                    try {
+                      return {
+                        batch: {
+                          length: 1,
+                          columns: row.map((expr) => expr.evaluate(EMPTY, null)),
+                          selection: null,
+                        },
+                      };
+                    } catch (error) {
+                      if (!(error instanceof DeferredInitPlanError)) throw error;
+                      return (async () => {
+                        let nextSlot = error.slot;
+                        for (;;) {
+                          arena.retireVarlen();
+                          await runtime.resolveInitPlan(nextSlot);
+                          try {
+                            return {
+                              batch: {
+                                length: 1,
+                                columns: row.map((expr) => expr.evaluate(EMPTY, null)),
+                                selection: null,
+                              },
+                            };
+                          } catch (retryError) {
+                            if (retryError instanceof DeferredInitPlanError) {
+                              nextSlot = retryError.slot;
+                              continue;
+                            }
+                            throw retryError;
+                          }
+                        }
+                      })();
+                    }
+                  }
                   return (async () => {
                     host.retire();
                     if (grant) {
@@ -1893,6 +2051,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         break;
                       } catch (error) {
                         arena.retireVarlen();
+                        if (error instanceof DeferredInitPlanError) {
+                          await runtime.resolveInitPlan(error.slot);
+                          continue;
+                        }
                         if (!(error instanceof ExpressionMemoryError)) throw error;
                         const denied = Math.max(error.bytes, host.consumeDenied());
                         const free = grant ? Math.max(0, grant.held - grant.allocated) : 0;
@@ -5675,12 +5837,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const program: Program =
     compiledInitPlans.length === 0
       ? runOuter
-      : (runtime, sink) =>
-          (async () => {
-            for (const init of compiledInitPlans)
-              await runInitPlan(runtime, init.plan, init.program, init.slot);
-            await runOuter(runtime, sink);
-          })();
+      : (runtime, sink) => {
+          for (const init of compiledInitPlans) {
+            runtime.registerPendingInitPlan(init.slot, () =>
+              runInitPlan(runtime, init.plan, init.program, init.slot),
+            );
+          }
+          return runOuter(runtime, sink);
+        };
   return fts.wrap(program, () => nextPhysicalId++);
 }
 

@@ -109,7 +109,7 @@ import {
   type OwnedColumn,
 } from "./column-target.js";
 import { Predicate } from "./filter.js";
-import type { CompileContext } from "./kernels/compile.js";
+import { DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
 import { MemorySegmentScan } from "./memory-scan.js";
 import {
   YIELD_INTERVAL_MS,
@@ -550,10 +550,17 @@ export class TableScan implements BatchSource {
     this.#types = this.#defs.map((def) => def.type);
     this.#all = this.#defs.map((_, c) => c);
     const context: CompileContext = { ...options.context, input: this.#types };
+    const pendingInit = options.context.params.pendingInitSlots;
+    const pushdownSlots =
+      pendingInit !== undefined && pendingInit.size > 0
+        ? (options.context.params.slots.map((v, i) =>
+            pendingInit.has(i) ? undefined : v,
+          ) as unknown as readonly FlatVector[])
+        : options.context.params.slots;
     const split =
       options.pushdown === false
         ? { pushed: [], residual: options.filter }
-        : splitFilter(options.filter, this.#types, options.context.params.slots);
+        : splitFilter(options.filter, this.#types, pushdownSlots);
     this.#pushed = split.pushed;
     this.#fallbacks = split.pushed.map(
       (pushed) => new CompiledFallback(pushed, at(this.#types, pushed.column), context),
@@ -1000,7 +1007,17 @@ export class TableScan implements BatchSource {
         this.abort();
         return null;
       }
-      const item = yield* this.#wait(scan.next(needed));
+      let item: SourceItem | null;
+      try {
+        item = yield* this.#wait(scan.next(needed));
+      } catch (error) {
+        const resolve = this.#options.context.resolveInitPlan;
+        if (error instanceof DeferredInitPlanError && resolve !== undefined) {
+          yield resolve(error.slot);
+          continue;
+        }
+        throw error;
+      }
       if (item === null) return null;
       let batch = this.#normalizeMemoryBatch(item.batch);
       if (this.#options.filter !== null && batch.selection?.count === 0) {
@@ -1887,6 +1904,24 @@ export class TableScan implements BatchSource {
     group.pendingAll = false;
   }
 
+  /** Evaluates `#residual.select(batch)`, resolving any lazily scheduled initPlan on first use. */
+  *#selectResidual(batch: Batch): Step<Selection> {
+    const residual = this.#residual;
+    if (residual === null) throw new TypeError("Missing residual predicate");
+    for (;;) {
+      try {
+        return residual.select(batch);
+      } catch (error) {
+        const resolve = this.#options.context.resolveInitPlan;
+        if (error instanceof DeferredInitPlanError && resolve !== undefined) {
+          yield resolve(error.slot);
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
   /**
    * Emits a batch from the pending positions of range `[from, to)`: dense or gathered, byte
    * bounded, the residual applied. Null when the residual left nothing (the caller goes on).
@@ -2124,7 +2159,7 @@ export class TableScan implements BatchSource {
         }
       }
       if (this.#residual !== null) {
-        const rows = this.#residual.select(batch);
+        const rows = yield* this.#selectResidual(batch);
         this.stats.residualBatches += 1;
         if (rows.count === 0) return null;
         batch = { ...batch, selection: rows.count === span ? null : rows };
@@ -2164,7 +2199,7 @@ export class TableScan implements BatchSource {
       let rows: Selection | null =
         group.deferred.length > 0 ? this.#applyDeferred(group, probe, take, null) : null;
       if (this.#residual !== null && (rows === null || rows.count > 0)) {
-        rows = this.#residual.select({ length: take, columns: probe, selection: rows });
+        rows = yield* this.#selectResidual({ length: take, columns: probe, selection: rows });
         this.stats.residualBatches += 1;
       }
       if (rows !== null) {
@@ -2246,7 +2281,7 @@ export class TableScan implements BatchSource {
         }
       }
       if (this.#residual !== null) {
-        const rows = this.#residual.select(batch);
+        const rows = yield* this.#selectResidual(batch);
         this.stats.residualBatches += 1;
         if (rows.count === 0) return null;
         batch = { ...batch, selection: rows.count === span ? null : rows };
@@ -2286,7 +2321,7 @@ export class TableScan implements BatchSource {
       let rows: Selection | null =
         group.deferred.length > 0 ? this.#applyDeferred(group, probe, take, null) : null;
       if (this.#residual !== null && (rows === null || rows.count > 0)) {
-        rows = this.#residual.select({ length: take, columns: probe, selection: rows });
+        rows = yield* this.#selectResidual({ length: take, columns: probe, selection: rows });
         this.stats.residualBatches += 1;
       }
       if (rows !== null) {

@@ -303,6 +303,8 @@ function tableEntry(
 
 export interface FromClause {
   readonly scope: Scope;
+  /** Scope restricted to one FROM entry (e.g., MERGE WHEN NOT MATCHED sees only the source). */
+  scopeOf(position: number): Scope;
   /** The columns `*` (or `alias.*`) names, as column references. */
   wildcard(qualifier: string | undefined): Expression[];
   /** The virtual index of a table entry's row locator (DML targets). */
@@ -402,8 +404,6 @@ export function lowerFrom(
       throw new PlanningError(`relation "${source.table}" does not exist`, "42P01");
     return tableEntry(id, kind, nullSupplied, table, source.alias, builder);
   });
-  const byQualifier = (qualifier: string) =>
-    entries.filter((entry) => entry.qualifiers.includes(qualifier));
   const typedOf = (entry: Entry, found: Resolved): Typed => ({
     expr: column(virtual(entry.source, found.local), found.type),
     nullable: found.nullable || entry.nullSupplied,
@@ -430,67 +430,74 @@ export function lowerFrom(
       ),
     base.derived === undefined && base.union === undefined,
   );
-  const scope: Scope = {
-    fts: (expression, current) => fullText.lower(expression, current),
-    rowField: (qualifier, ordinal) => {
-      const entry = byQualifier(qualifier)[0];
-      const found = entry?.field(ordinal);
-      return entry && found ? typedOf(entry, found) : undefined;
-    },
-    rowPresence: (qualifier) => {
-      const entry = byQualifier(qualifier)[0];
-      if (!entry?.nullSupplied) return { expr: boolLiteral(true), nullable: false, big: false };
-      for (const name of entry.names()) {
-        const found = entry.resolve(name);
-        if (found && !found.nullable)
-          return {
-            expr: {
-              op: "isNull",
-              negated: true,
-              arg: typedOf(entry, found).expr,
-              type: { kind: "bool" },
-            },
-            nullable: false,
-            big: false,
-          };
-      }
-      rowMarkers.add(entry.source);
-      return {
-        expr: column(virtual(entry.source, ROW_PRESENCE_LOCAL), { kind: "bool" }),
-        nullable: true,
-        big: false,
-      };
-    },
-    column: (reference) => {
-      const dot = reference.indexOf(".");
-      if (dot !== -1) {
-        const qualified = byQualifier(reference.slice(0, dot));
-        for (const entry of qualified) {
-          const found = entry.resolve(reference.slice(dot + 1));
-          if (found !== undefined) return typedOf(entry, found);
+  const makeScope = (subset: readonly Entry[]): Scope => {
+    const subsetByQualifier = (qualifier: string) =>
+      subset.filter((entry) => entry.qualifiers.includes(qualifier));
+    const scoped: Scope = {
+      fts: (expression, current) => fullText.lower(expression, current),
+      rowField: (qualifier, ordinal) => {
+        const entry = subsetByQualifier(qualifier)[0];
+        const found = entry?.field(ordinal);
+        return entry && found ? typedOf(entry, found) : undefined;
+      },
+      rowPresence: (qualifier) => {
+        const entry = subsetByQualifier(qualifier)[0];
+        if (!entry?.nullSupplied) return { expr: boolLiteral(true), nullable: false, big: false };
+        for (const name of entry.names()) {
+          const found = entry.resolve(name);
+          if (found && !found.nullable)
+            return {
+              expr: {
+                op: "isNull",
+                negated: true,
+                arg: typedOf(entry, found).expr,
+                type: { kind: "bool" },
+              },
+              nullable: false,
+              big: false,
+            };
         }
-      }
-      const matches = entries.flatMap((entry) => {
-        const found = entry.resolve(reference);
-        return found === undefined ? [] : [typedOf(entry, found)];
-      });
-      if (matches.length > 1)
-        throw new PlanningError(`column reference "${reference}" is ambiguous`, "42702");
-      return matches[0] ?? options.outer?.(reference);
-    },
-    knowsQualifier: (qualifier) =>
-      byQualifier(qualifier).length > 0 || (options.outer?.knowsQualifier?.(qualifier) ?? false),
-    subquery: (request) => attachSubquery(request),
+        rowMarkers.add(entry.source);
+        return {
+          expr: column(virtual(entry.source, ROW_PRESENCE_LOCAL), { kind: "bool" }),
+          nullable: true,
+          big: false,
+        };
+      },
+      column: (reference) => {
+        const dot = reference.indexOf(".");
+        if (dot !== -1) {
+          const qualified = subsetByQualifier(reference.slice(0, dot));
+          for (const entry of qualified) {
+            const found = entry.resolve(reference.slice(dot + 1));
+            if (found !== undefined) return typedOf(entry, found);
+          }
+        }
+        const matches = subset.flatMap((entry) => {
+          const found = entry.resolve(reference);
+          return found === undefined ? [] : [typedOf(entry, found)];
+        });
+        if (matches.length > 1)
+          throw new PlanningError(`column reference "${reference}" is ambiguous`, "42702");
+        return matches[0] ?? options.outer?.(reference);
+      },
+      knowsQualifier: (qualifier) =>
+        subsetByQualifier(qualifier).length > 0 ||
+        (options.outer?.knowsQualifier?.(qualifier) ?? false),
+      subquery: (request) => attachSubquery(request, scoped),
+    };
+    return scoped;
   };
+  const scope = makeScope(entries);
 
   /** A subquery attached to this clause's rows (see the module comment). */
-  function attachSubquery(request: SubqueryRequest): Typed {
+  function attachSubquery(request: SubqueryRequest, activeScope: Scope = scope): Typed {
     const mark = request.kind === "quantified" ? markJoin(request) : null;
     if (mark !== null) return mark;
     const bindings: Array<{ readonly slot: number; readonly typed: Typed }> = [];
     const resolver: OuterResolver = Object.assign(
       (reference: string): Typed | undefined => {
-        const outer = scope.column(reference);
+        const outer = activeScope.column(reference);
         if (outer === undefined) return undefined;
         const slot = builder.slot(outer.expr.type);
         bindings.push({ slot, typed: outer });
@@ -500,7 +507,9 @@ export function lowerFrom(
           big: outer.big,
         };
       },
-      { knowsQualifier: (qualifier: string) => scope.knowsQualifier?.(qualifier) ?? false },
+      {
+        knowsQualifier: (qualifier: string) => activeScope.knowsQualifier?.(qualifier) ?? false,
+      },
     );
     const state = builder.state;
     const wasVolatile = state.volatile;
@@ -820,6 +829,10 @@ export function lowerFrom(
 
   return {
     scope,
+    scopeOf: (position) => {
+      const entry = entries[position];
+      return makeScope(entry === undefined ? [] : [entry]);
+    },
     sources,
     locator: (position) => virtual(entries[position]?.source ?? -1, LOCATOR_LOCAL),
     tableRead: (position) => entries[position]?.read,
@@ -872,17 +885,33 @@ export function lowerFrom(
           else add(part);
         }
       const unitOf = (entry: Entry, extra: readonly Typed[]): Unit => {
+        const initSlots =
+          builder.initPlans.length === 0
+            ? null
+            : new Set(builder.initPlans.map((item) => item.slot));
+        const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
         const pushed: Typed[] = [...extra];
-        if (!entry.nullSupplied)
-          for (const conjunct of pool)
+        if (!entry.nullSupplied) {
+          let priorZeroSource = false;
+          for (const conjunct of pool) {
+            if (!conjunct.used && conjunct.sources.size === 0) {
+              priorZeroSource = true;
+              continue;
+            }
             if (
               !conjunct.used &&
               conjunct.sources.size === 1 &&
-              conjunct.sources.has(entry.source)
+              conjunct.sources.has(entry.source) &&
+              !(
+                (priorZeroSource || hasConstantFalse) &&
+                exprUsesInitPlan(conjunct.typed.expr, initSlots)
+              )
             ) {
               conjunct.used = true;
               pushed.push(conjunct.typed);
             }
+          }
+        }
         const local = pushed.map((typed) => ({
           ...typed,
           expr: mapColumns(typed.expr, (index) => index - entry.source * SOURCE_STRIDE),
@@ -1005,11 +1034,62 @@ function positionIn(layout: readonly number[]): (index: number) => number {
   };
 }
 
+function isConstantFalseExpr(expr: ScalarExpr): boolean {
+  return (
+    expr.op === "literal" &&
+    (expr.value.validity !== null ||
+      (expr.value.data.layout === "bool" && expr.value.data.values[0] === 0))
+  );
+}
+
+function exprUsesInitPlan(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
+  if (initSlots === null) return false;
+  switch (expr.op) {
+    case "param":
+      return initSlots.has(expr.slot);
+    case "literal":
+    case "column":
+      return false;
+    case "cast":
+      return exprUsesInitPlan(expr.input, initSlots);
+    case "not":
+    case "isNull":
+      return exprUsesInitPlan(expr.arg, initSlots);
+    case "compare":
+    case "distinctFrom":
+      return exprUsesInitPlan(expr.left, initSlots) || exprUsesInitPlan(expr.right, initSlots);
+    case "and":
+    case "or":
+    case "call":
+      return expr.args.some((arg) => exprUsesInitPlan(arg, initSlots));
+    case "case":
+      return (
+        expr.branches.some(
+          (b) => exprUsesInitPlan(b.when, initSlots) || exprUsesInitPlan(b.then, initSlots),
+        ) ||
+        (expr.otherwise !== null && exprUsesInitPlan(expr.otherwise, initSlots))
+      );
+    case "inList":
+      return (
+        exprUsesInitPlan(expr.arg, initSlots) ||
+        expr.list.some((item) => exprUsesInitPlan(item, initSlots))
+      );
+    case "like":
+      return exprUsesInitPlan(expr.arg, initSlots) || exprUsesInitPlan(expr.pattern, initSlots);
+  }
+}
+
 function filterUnit(unit: Unit, conjuncts: readonly Typed[], builder: PlanBuilder): Unit {
   if (conjuncts.length === 0) return unit;
   const position = positionIn(unit.layout);
+  const ordered = conjuncts.some((c) => isConstantFalseExpr(c.expr))
+    ? [
+        ...conjuncts.filter((c) => isConstantFalseExpr(c.expr)),
+        ...conjuncts.filter((c) => !isConstantFalseExpr(c.expr)),
+      ]
+    : conjuncts;
   const predicate = andOf(
-    conjuncts.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, position) })),
+    ordered.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, position) })),
   );
   if (predicate === null) return unit;
   return {
@@ -1189,9 +1269,19 @@ function orderInner(
     return found ?? 0;
   };
   // A conjunct whose sources one unit covers filters that unit, in pool order.
+  const initSlots =
+    builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
+  const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
   const coveredBy: Typed[][] = units.map(() => []);
+  let priorZeroSource = false;
   for (const conjunct of pool) {
-    if (conjunct.used || conjunct.sources.size === 0) continue;
+    if (conjunct.used) continue;
+    if (conjunct.sources.size === 0) {
+      priorZeroSource = true;
+      continue;
+    }
+    if ((priorZeroSource || hasConstantFalse) && exprUsesInitPlan(conjunct.typed.expr, initSlots))
+      continue;
     const unit = unitIndexCovering(conjunct.sources);
     if (unit === undefined) continue;
     conjunct.used = true;

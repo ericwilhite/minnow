@@ -262,11 +262,46 @@ export class QueryRuntime {
   readonly #initPlanSlots = new Map<number, InitPlanSlot>();
   readonly #initPlanGrants: Grant[] = [];
   readonly #initPlanCleanups: Array<() => void> = [];
+  readonly #pendingInitPlans = new Map<number, () => Promise<void>>();
+  readonly #pendingInitSlotSet = new Set<number>();
+  readonly #initPlanInFlight = new Map<number, Promise<void>>();
+  get hasPendingInitPlans(): boolean {
+    return this.#pendingInitSlotSet.size > 0;
+  }
+  registerPendingInitPlan(slot: number, runner: () => Promise<void>): void {
+    this.#pendingInitPlans.set(slot, runner);
+    this.#pendingInitSlotSet.add(slot);
+    this.params.pendingInitSlots = this.#pendingInitSlotSet;
+  }
+  resolveInitPlan(slot: number): Promise<void> {
+    if (this.#initPlanSlots.has(slot)) return Promise.resolve();
+    const existing = this.#initPlanInFlight.get(slot);
+    if (existing !== undefined) return existing;
+    const runner = this.#pendingInitPlans.get(slot);
+    if (runner === undefined)
+      return Promise.reject(new RangeError(`InitPlan slot ${String(slot)} is not registered`));
+    const work = runner().finally(() => {
+      this.#initPlanInFlight.delete(slot);
+      if (this.#initPlanSlots.has(slot)) {
+        this.#pendingInitPlans.delete(slot);
+        this.#pendingInitSlotSet.delete(slot);
+      }
+    });
+    this.#initPlanInFlight.set(slot, work);
+    return work;
+  }
   initPlanValues(): ReadonlyMap<number, InitPlanSlot> {
     return this.#initPlanSlots;
   }
   setInitPlanValue(slot: number, value: InitPlanSlot, grant?: Grant, cleanup?: () => void): void {
     this.#initPlanSlots.set(slot, value);
+    this.#pendingInitPlans.delete(slot);
+    this.#pendingInitSlotSet.delete(slot);
+    if (this.params.slots.length > 0 || slot >= 0) {
+      const next = [...this.params.slots];
+      next[slot] = value.vector;
+      this.params.slots = next;
+    }
     if (grant !== undefined) {
       this.#initPlanGrants.push(grant);
       this.#grants.push(grant);
@@ -275,6 +310,17 @@ export class QueryRuntime {
   }
   copyInitPlanValues(source: ReadonlyMap<number, InitPlanSlot>): void {
     for (const [slot, value] of source) this.#initPlanSlots.set(slot, value);
+  }
+  inheritInitPlans(parent: QueryRuntime): void {
+    this.copyInitPlanValues(parent.#initPlanSlots);
+    for (const slot of parent.#pendingInitPlans.keys()) {
+      if (this.#initPlanSlots.has(slot)) continue;
+      this.registerPendingInitPlan(slot, async () => {
+        await parent.resolveInitPlan(slot);
+        const resolved = parent.#initPlanSlots.get(slot);
+        if (resolved !== undefined) this.setInitPlanValue(slot, resolved);
+      });
+    }
   }
   #allocateResult: ResultAllocator | null = null;
   resultAllocator(allocate: ResultAllocator): void {
@@ -1701,6 +1747,9 @@ export class QueryRuntime {
       for (const cleanup of this.#initPlanCleanups.splice(0).reverse()) cleanup();
       for (const grant of this.#initPlanGrants.splice(0).reverse()) grant.close();
       this.#initPlanSlots.clear();
+      this.#pendingInitPlans.clear();
+      this.#pendingInitSlotSet.clear();
+      this.#initPlanInFlight.clear();
     };
     const closeSources = () => {
       let first: unknown,
@@ -2529,7 +2578,7 @@ export async function runInitPlan(
         null,
         preparation ?? parent.request.governor,
       );
-      subRuntime.copyInitPlanValues(parent.initPlanValues());
+      subRuntime.inheritInitPlans(parent);
       subRuntime.atomicResult(deferred, 0);
       subRuntime.resultGrant(deferred);
       try {

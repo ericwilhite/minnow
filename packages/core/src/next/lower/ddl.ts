@@ -26,12 +26,8 @@ import {
 } from "./literals.js";
 import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
-import {
-  alterColumnAction,
-  compileCheckExpression,
-  compileWithDeclaredTypes,
-  identitySequenceOptions,
-} from "../../engine/query.js";
+import { compileCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
+import { alterColumnAction, identitySequenceOptions } from "../../engine/catalog-ddl-sources.js";
 import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
 import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-source.js";
 import {
@@ -741,7 +737,7 @@ function existingTable(catalog: CatalogView, name: string): TableDef {
   return table;
 }
 
-function relationExists(catalog: CatalogView, name: string): boolean {
+export function relationExists(catalog: CatalogView, name: string): boolean {
   return (
     catalog.tableByName(name) !== undefined ||
     catalog.views.some((view) => view.name === name) ||
@@ -1079,56 +1075,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       return { change: { kind: "dropTable", tableId: table.id }, followUp: null };
     }
     case "create-sequence": {
-      if (relationExists(catalog, statement.name)) {
-        if (statement.ifNotExists === true) return NO_OP;
-        throw new PlanningError(`relation "${statement.name}" already exists`, "42P07");
-      }
-      const INT64_MIN = -(1n << 63n);
-      const INT64_MAX = (1n << 63n) - 1n;
-      const checkInt64 = (v: bigint | undefined): void => {
-        if (v !== undefined && (v < INT64_MIN || v > INT64_MAX))
-          throw new PlanningError("bigint out of range", "22003");
-      };
-      checkInt64(statement.increment);
-      checkInt64(statement.minValue);
-      checkInt64(statement.maxValue);
-      checkInt64(statement.start);
-      const increment = statement.increment ?? 1n;
-      if (increment === 0n) throw new PlanningError("INCREMENT must not be zero", "22023");
-      const ascending = increment > 0n;
-      const min = statement.minValue ?? (ascending ? 1n : -(1n << 63n));
-      const max = statement.maxValue ?? (ascending ? (1n << 63n) - 1n : -1n);
-      if (min >= max)
-        throw new PlanningError(
-          `MINVALUE (${String(min)}) must be less than MAXVALUE (${String(max)})`,
-          "22023",
-        );
-      const start = statement.start ?? (ascending ? min : max);
-      if (start < min)
-        throw new PlanningError(
-          `START value (${String(start)}) cannot be less than MINVALUE (${String(min)})`,
-          "22023",
-        );
-      if (start > max)
-        throw new PlanningError(
-          `START value (${String(start)}) cannot be greater than MAXVALUE (${String(max)})`,
-          "22023",
-        );
-      return {
-        change: {
-          kind: "createSequence",
-          sequence: {
-            name: statement.name,
-            increment,
-            min,
-            max,
-            start,
-            cycle: statement.cycle ?? false,
-            ownedBy: null,
-          },
-        },
-        followUp: null,
-      };
+      return lowerCreateSequence(catalog, { name: statement.name });
     }
     case "create-view": {
       if (relationExists(catalog, statement.view)) {
@@ -1180,30 +1127,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         followUp: null,
       };
     case "drop-trigger": {
-      if (statement.table !== undefined) {
-        const table = catalog.tableByName(statement.table);
-        if (!table) {
-          if (statement.ifExists === true) return NO_OP;
-          throw new PlanningError(`relation "${statement.table}" does not exist`, "42P01");
-        }
-        const trigger = catalog.triggers.find(
-          (t) => t.name === statement.name && t.tableId === table.id,
-        );
-        if (!trigger) {
-          if (statement.ifExists === true) return NO_OP;
-          throw new PlanningError(
-            `trigger "${statement.name}" for table "${statement.table}" does not exist`,
-            "42704",
-          );
-        }
-        return { change: { kind: "dropTrigger", triggerId: trigger.id }, followUp: null };
-      }
-      const trigger = catalog.triggers.find((t) => t.name === statement.name);
-      if (!trigger) {
-        if (statement.ifExists === true) return NO_OP;
-        throw new PlanningError(`trigger "${statement.name}" does not exist`, "42704");
-      }
-      return { change: { kind: "dropTrigger", triggerId: trigger.id }, followUp: null };
+      return lowerDropTrigger(catalog, { name: statement.name });
     }
     case "create-trigger":
       throw new PlanningError("CREATE TRIGGER needs body lowering context", "XX000");
@@ -1317,4 +1241,363 @@ export function descriptorOf(type: PhysicalType): SqlTypeDescriptor {
     default:
       throw unsupported("columnType", `CREATE TABLE AS with a ${type.kind} column`);
   }
+}
+
+interface DdlToken {
+  readonly kind: "ident" | "number" | "sign" | "semi" | "other";
+  readonly text: string;
+  readonly quoted: boolean;
+}
+
+function tokenizeNativeDdl(sql: string): DdlToken[] {
+  const tokens: DdlToken[] = [];
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i] ?? "";
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < n && sql[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      if (depth > 0) throw new PlanningError("Unterminated block comment", "42601");
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      let text = "";
+      let closed = false;
+      while (i < n) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            text += '"';
+            i += 2;
+            continue;
+          }
+          closed = true;
+          i += 1;
+          break;
+        }
+        text += sql[i] ?? "";
+        i += 1;
+      }
+      if (!closed || text.length === 0)
+        throw new PlanningError("Invalid quoted identifier", "42601");
+      tokens.push({ kind: "ident", text, quoted: true });
+      continue;
+    }
+    if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_") {
+      const start = i;
+      i += 1;
+      while (i < n) {
+        const c = sql[i] ?? "";
+        if (
+          (c >= "A" && c <= "Z") ||
+          (c >= "a" && c <= "z") ||
+          (c >= "0" && c <= "9") ||
+          c === "_" ||
+          c === "$"
+        ) {
+          i += 1;
+        } else break;
+      }
+      tokens.push({ kind: "ident", text: sql.slice(start, i), quoted: false });
+      continue;
+    }
+    if (ch >= "0" && ch <= "9") {
+      const start = i;
+      i += 1;
+      while (i < n && (sql[i] ?? "") >= "0" && (sql[i] ?? "") <= "9") i += 1;
+      tokens.push({ kind: "number", text: sql.slice(start, i), quoted: false });
+      continue;
+    }
+    if (ch === "+" || ch === "-") {
+      tokens.push({ kind: "sign", text: ch, quoted: false });
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      tokens.push({ kind: "semi", text: ";", quoted: false });
+      i += 1;
+      continue;
+    }
+    tokens.push({ kind: "other", text: ch, quoted: false });
+    i += 1;
+  }
+  while (tokens.length > 0 && tokens[tokens.length - 1]?.kind === "semi") tokens.pop();
+  return tokens;
+}
+
+function lowerCreateSequence(
+  catalog: CatalogView,
+  options: {
+    readonly name: string;
+    readonly ifNotExists?: boolean;
+    readonly start?: bigint;
+    readonly increment?: bigint;
+    readonly minValue?: bigint;
+    readonly maxValue?: bigint;
+    readonly cycle?: boolean;
+  },
+): DdlResult {
+  if (relationExists(catalog, options.name)) {
+    if (options.ifNotExists === true) return NO_OP;
+    throw new PlanningError(`relation "${options.name}" already exists`, "42P07");
+  }
+  const INT64_MIN = -(1n << 63n);
+  const INT64_MAX = (1n << 63n) - 1n;
+  const checkInt64 = (v: bigint | undefined): void => {
+    if (v !== undefined && (v < INT64_MIN || v > INT64_MAX))
+      throw new PlanningError("bigint out of range", "22003");
+  };
+  checkInt64(options.increment);
+  checkInt64(options.minValue);
+  checkInt64(options.maxValue);
+  checkInt64(options.start);
+  const increment = options.increment ?? 1n;
+  if (increment === 0n) throw new PlanningError("INCREMENT must not be zero", "22023");
+  const ascending = increment > 0n;
+  const min = options.minValue ?? (ascending ? 1n : INT64_MIN);
+  const max = options.maxValue ?? (ascending ? INT64_MAX : -1n);
+  if (min >= max)
+    throw new PlanningError(
+      `MINVALUE (${String(min)}) must be less than MAXVALUE (${String(max)})`,
+      "22023",
+    );
+  const start = options.start ?? (ascending ? min : max);
+  if (start < min)
+    throw new PlanningError(
+      `START value (${String(start)}) cannot be less than MINVALUE (${String(min)})`,
+      "22023",
+    );
+  if (start > max)
+    throw new PlanningError(
+      `START value (${String(start)}) cannot be greater than MAXVALUE (${String(max)})`,
+      "22023",
+    );
+  return {
+    change: {
+      kind: "createSequence",
+      sequence: {
+        name: options.name,
+        increment,
+        min,
+        max,
+        start,
+        cycle: options.cycle ?? false,
+        ownedBy: null,
+      },
+    },
+    followUp: null,
+  };
+}
+
+function lowerDropTrigger(
+  catalog: CatalogView,
+  options: { readonly name: string; readonly ifExists?: boolean; readonly table?: string },
+): DdlResult {
+  if (options.table !== undefined) {
+    const table = catalog.tableByName(options.table);
+    if (!table) {
+      if (options.ifExists === true) return NO_OP;
+      throw new PlanningError(`relation "${options.table}" does not exist`, "42P01");
+    }
+    const trigger = catalog.triggers.find((t) => t.name === options.name && t.tableId === table.id);
+    if (!trigger) {
+      if (options.ifExists === true) return NO_OP;
+      throw new PlanningError(
+        `trigger "${options.name}" for table "${options.table}" does not exist`,
+        "42704",
+      );
+    }
+    return { change: { kind: "dropTrigger", triggerId: trigger.id }, followUp: null };
+  }
+  const trigger = catalog.triggers.find((t) => t.name === options.name);
+  if (!trigger) {
+    if (options.ifExists === true) return NO_OP;
+    throw new PlanningError(`trigger "${options.name}" does not exist`, "42704");
+  }
+  return { change: { kind: "dropTrigger", triggerId: trigger.id }, followUp: null };
+}
+
+/**
+ * Lowers 1.0-only DDL syntax (`CREATE SEQUENCE` with options, `DROP TRIGGER [IF EXISTS] ... [ON table]`)
+ * directly in next/ without expanding the released 0.x `CompiledStatement` union or parser surface.
+ */
+export function tryLowerNativeDdl(
+  text: string,
+  catalog: CatalogView,
+): { readonly command: string; readonly change: CatalogChange | null } | null {
+  if (!/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/|\s)*(?:CREATE\s+SEQUENCE|DROP\s+TRIGGER)\b/iu.test(text))
+    return null;
+  const tokens = tokenizeNativeDdl(text);
+  const kw = (at: number, word: string): boolean => {
+    const t = tokens[at];
+    return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
+  };
+  const foldIdent = (t: DdlToken | undefined, message: string): string => {
+    if (t?.kind !== "ident") throw new PlanningError(message, "42601");
+    return t.quoted ? t.text : t.text.toLowerCase();
+  };
+  const parseInt64 = (start: number): { value: bigint; next: number } => {
+    let idx = start;
+    let neg = false;
+    const first = tokens[idx];
+    if (first?.kind === "sign") {
+      neg = first.text === "-";
+      idx += 1;
+    }
+    const num = tokens[idx];
+    if (num?.kind !== "number") throw new PlanningError("Expected an integer value", "42601");
+    const raw = BigInt(num.text);
+    return { value: neg ? -raw : raw, next: idx + 1 };
+  };
+
+  if (kw(0, "CREATE") && kw(1, "SEQUENCE")) {
+    let idx = 2;
+    let ifNotExists = false;
+    if (kw(idx, "IF")) {
+      if (!kw(idx + 1, "NOT") || !kw(idx + 2, "EXISTS"))
+        throw new PlanningError("Expected NOT EXISTS after IF", "42601");
+      ifNotExists = true;
+      idx += 3;
+    }
+    const name = foldIdent(tokens[idx], "CREATE SEQUENCE needs a name");
+    idx += 1;
+    let start: bigint | undefined;
+    let increment: bigint | undefined;
+    let minValue: bigint | undefined;
+    let maxValue: bigint | undefined;
+    let noMin = false;
+    let noMax = false;
+    let cycle: boolean | undefined;
+    while (idx < tokens.length) {
+      if (kw(idx, "START")) {
+        if (start !== undefined)
+          throw new PlanningError("Duplicate sequence option: START", "42601");
+        idx += 1;
+        if (kw(idx, "WITH")) idx += 1;
+        const parsed = parseInt64(idx);
+        start = parsed.value;
+        idx = parsed.next;
+        continue;
+      }
+      if (kw(idx, "INCREMENT")) {
+        if (increment !== undefined)
+          throw new PlanningError("Duplicate sequence option: INCREMENT", "42601");
+        idx += 1;
+        if (kw(idx, "BY")) idx += 1;
+        const parsed = parseInt64(idx);
+        increment = parsed.value;
+        idx = parsed.next;
+        continue;
+      }
+      if (kw(idx, "MINVALUE")) {
+        if (minValue !== undefined || noMin)
+          throw new PlanningError("Duplicate sequence option: MINVALUE", "42601");
+        const parsed = parseInt64(idx + 1);
+        minValue = parsed.value;
+        idx = parsed.next;
+        continue;
+      }
+      if (kw(idx, "MAXVALUE")) {
+        if (maxValue !== undefined || noMax)
+          throw new PlanningError("Duplicate sequence option: MAXVALUE", "42601");
+        const parsed = parseInt64(idx + 1);
+        maxValue = parsed.value;
+        idx = parsed.next;
+        continue;
+      }
+      if (kw(idx, "CYCLE")) {
+        if (cycle !== undefined)
+          throw new PlanningError("Duplicate sequence option: CYCLE", "42601");
+        cycle = true;
+        idx += 1;
+        continue;
+      }
+      if (kw(idx, "NO")) {
+        if (kw(idx + 1, "MINVALUE")) {
+          if (minValue !== undefined || noMin)
+            throw new PlanningError("Duplicate sequence option: MINVALUE", "42601");
+          noMin = true;
+          idx += 2;
+          continue;
+        }
+        if (kw(idx + 1, "MAXVALUE")) {
+          if (maxValue !== undefined || noMax)
+            throw new PlanningError("Duplicate sequence option: MAXVALUE", "42601");
+          noMax = true;
+          idx += 2;
+          continue;
+        }
+        if (kw(idx + 1, "CYCLE")) {
+          if (cycle !== undefined)
+            throw new PlanningError("Duplicate sequence option: CYCLE", "42601");
+          cycle = false;
+          idx += 2;
+          continue;
+        }
+      }
+      throw new PlanningError(`Unexpected sequence option: ${tokens[idx]?.text ?? ""}`, "42601");
+    }
+    const result = lowerCreateSequence(catalog, {
+      name,
+      ifNotExists,
+      ...(start === undefined ? {} : { start }),
+      ...(increment === undefined ? {} : { increment }),
+      ...(minValue === undefined ? {} : { minValue }),
+      ...(maxValue === undefined ? {} : { maxValue }),
+      ...(cycle === undefined ? {} : { cycle }),
+    });
+    return { command: "CREATE SEQUENCE", change: result.change };
+  }
+
+  if (kw(0, "DROP") && kw(1, "TRIGGER")) {
+    let idx = 2;
+    let ifExists = false;
+    if (kw(idx, "IF")) {
+      if (!kw(idx + 1, "EXISTS")) throw new PlanningError("Expected EXISTS after IF", "42601");
+      ifExists = true;
+      idx += 2;
+    }
+    const name = foldIdent(tokens[idx], "DROP TRIGGER needs a name");
+    idx += 1;
+    let table: string | undefined;
+    if (kw(idx, "ON")) {
+      table = foldIdent(tokens[idx + 1], "Expected table name after ON");
+      idx += 2;
+    }
+    if (kw(idx, "RESTRICT")) idx += 1;
+    if (idx !== tokens.length)
+      throw new PlanningError(
+        `Unexpected token in DROP TRIGGER: ${tokens[idx]?.text ?? ""}`,
+        "42601",
+      );
+    const result = lowerDropTrigger(catalog, {
+      name,
+      ifExists,
+      ...(table === undefined ? {} : { table }),
+    });
+    return { command: "DROP TRIGGER", change: result.change };
+  }
+
+  return null;
 }

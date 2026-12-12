@@ -37,7 +37,7 @@ import {
 } from "../../vector/vector.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { Predicate } from "../filter.js";
-import { compileExpr, type CompileContext } from "../kernels/compile.js";
+import { compileExpr, type CompileContext, type ParameterSlots } from "../kernels/compile.js";
 import { countIn, rowsIn, IDENTITY, type Compiled } from "../kernels/vectors.js";
 import {
   YIELD_INTERVAL_MS,
@@ -248,6 +248,7 @@ export class AggregateOperator implements Operator {
   #outputHeld = 0;
   #closed = false;
   #acceptsPageScan = false;
+  readonly #params: ParameterSlots;
   readonly #signal: AbortSignal | null;
   /** Set by `abort`: a later or resumed `finish` rejects with the reason. */
   #aborted = false;
@@ -272,6 +273,7 @@ export class AggregateOperator implements Operator {
     this.#clock = clockFor(options.now);
     this.#target = options.targetBytes ?? BATCH_TARGET_BYTES;
     this.#signal = options.signal ?? null;
+    this.#params = context.params;
     this.#keys = rel.groupBy;
     const keyTypes: PhysicalType[] = rel.groupBy.map((index) => {
       const type = context.input[index];
@@ -666,12 +668,23 @@ export class AggregateOperator implements Operator {
     return undefined;
   }
 
+  #probePendingInitPlans(batch: Batch): void {
+    if (!this.#params.pendingInitSlots?.size) return;
+    for (const aggregate of this.#aggregates) {
+      const active = aggregate.filter !== null ? aggregate.filter.select(batch) : batch.selection;
+      if (aggregate.argument !== null && (active === null ? batch.length > 0 : active.count > 0))
+        aggregate.argument.evaluate(batch, active);
+    }
+  }
+
   push(batch: Batch): PushResult {
+    this.#probePendingInitPlans(batch);
     this.assignGroups(batch);
     return this.pushPrepared(batch, this.#gids, this.groupCount);
   }
   /** All active rows have resident IDs and funded state growth. No key insertion. */
   pushPrepared(batch: Batch, gids: Int32Array, admitted: number): PushResult {
+    this.#probePendingInitPlans(batch);
     const length = batch.length,
       groups = this.#groups,
       scalar = groups === null;
