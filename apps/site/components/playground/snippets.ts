@@ -33,7 +33,7 @@ const rows = await db
   .select((eb) => [
     month.as("month"),
     eb.fn.countAll().as("orders"),
-    eb.fn("round", [eb.fn.coalesce(eb.fn.sum("total"), eb.val(0)), eb.val(2)]).as("revenue"),
+    eb.fn("round", [eb.fn.coalesce(eb.fn.sum("total"), eb.val(0))]).as("revenue"),
   ])
   .where("status", "=", "completed")
   .groupBy(month)
@@ -51,7 +51,7 @@ console.log(rows);`,
 const rows = await db
   .selectFrom("customers")
   .select(["name", "city", "loyalty_tier"])
-  .where("country", "=", "United Kingdom")
+  .where("country", "=", "US")
   .limit(5)
   .execute();
 
@@ -74,7 +74,7 @@ const rows = await db
     "s.name",
     "s.city",
     eb.fn.countAll().as("orders"),
-    eb.fn("round", [eb.fn.coalesce(eb.fn.sum("o.total"), eb.val(0)), eb.val(2)]).as("revenue"),
+    eb.fn("round", [eb.fn.coalesce(eb.fn.sum("o.total"), eb.val(0))]).as("revenue"),
   ])
   .where("o.status", "=", "completed")
   .groupBy(["s.store_id", "s.name", "s.city"])
@@ -112,7 +112,7 @@ console.log(rows);`,
   .select((eb) => [
     "c.loyalty_tier",
     eb.fn.count("c.customer_id").distinct().as("customers"),
-    eb.fn("round", [eb.fn.coalesce(eb.fn.sum("o.total"), eb.val(0)), eb.val(2)]).as("revenue"),
+    eb.fn("round", [eb.fn.coalesce(eb.fn.sum("o.total"), eb.val(0))]).as("revenue"),
   ])
   .groupBy("c.loyalty_tier")
   .having((eb) => eb(eb.fn.countAll(), ">", 100))
@@ -163,23 +163,24 @@ const result = await sql<{ status: string; orders: number; revenue: string }>\`
 console.log(result.rows);`,
   },
   {
-    id: "typed-engine",
-    label: "The engine, typed too",
-    note: "The batch API under the builder is typed by the same declaration: tables, rows, keys, and guards.",
-    code: `// \`database\` is the engine underneath \`db\`, declared against the same schema, so
-// table names, row shapes, keys, and guards are all checked. Misspell "stores" to see.
-const stores = await database.readTable("stores", { columns: ["store_id", "name", "city"] });
-console.log(stores.length, stores[0]);
-
-// A guarded upsert replaces the row only while the existing one satisfies the guard.
-// No store is in Atlantis, so this one is skipped rather than written — safe to run twice.
-const [store] = await database.readTable("stores");
-const result = await database.upsert(
-  "stores",
-  { ...store!, name: "Minnow Roastery" },
-  { conflictWhere: { column: "city", operator: "=", value: "Atlantis" } },
+    id: "direct-client",
+    label: "Direct SQL client",
+    note: "Parameterized queries, catalog inspection, and storage stats straight from the 1.0 worker client.",
+    code: `// \`database\` is the 1.0 MinnowDatabaseClient underneath \`db\`.
+const catalog = await database.describeCatalog();
+console.log(
+  "Tables:",
+  catalog.tables.map((t) => t.name),
 );
-console.log({ updated: result.updatedRowCount, skipped: result.skippedRowCount });`,
+
+const topStores = await database.query(
+  "SELECT store_id, name, city FROM stores WHERE country = $1 ORDER BY store_id LIMIT 5",
+  ["US"],
+);
+console.log(topStores.rows());
+
+const stats = await database.storageStats();
+console.log({ appliedLsn: stats.appliedLsn, levelZeroRuns: stats.levelZeroRuns });`,
   },
   {
     id: "write",

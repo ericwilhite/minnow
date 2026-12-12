@@ -1,81 +1,19 @@
 ---
 title: PostgreSQL compatibility
-description: See which PostgreSQL forms Minnow supports, changes, extends, or excludes.
+description: Every SQL feature Minnow supports, every deliberate difference from PostgreSQL, and what is not supported.
 ---
 
-Minnow implements PostgreSQL-style SQL for one embedded browser database. Familiar behavior
-includes double-quoted identifiers, `$1` parameters, `RETURNING`, `ILIKE`, `ON CONFLICT`, and
-PostgreSQL NULL ordering.
+Minnow targets PostgreSQL's SQL dialect and verifies its behavior against PostgreSQL (via PGlite) and SQLLogicTest. Every entry below is generated directly from `@minnowdb/core/sql-feature-matrix.json` — the exact same fixture our test suites run against — so this page cannot drift from the engine.
 
-The list below classifies each documented SQL form:
-
-- **PostgreSQL compatible** — the syntax and result follow PostgreSQL for the example shown.
-- **PostgreSQL difference** — Minnow supports the form with a documented result or type difference.
-- **Minnow extension** — Minnow adds syntax or behavior for its embedded use case.
-- **Not applicable** — the PostgreSQL form belongs to a server concept Minnow does not have.
-- **Unsupported** — Minnow rejects the form with the listed error.
-
-Every supported example runs through both query execution paths. Compatible reads and writes are
-also compared with PGlite. Every excluded example is checked for the documented error, so this
-page stays aligned with the engine.
-
-This is a form-by-form compatibility guide, not a claim that Minnow contains the complete
-PostgreSQL grammar. These supported features have narrower limits:
-
-- grouped correlated scalar select items may reference grouping keys, but cannot sit inside an
-  outer aggregate.
-- a correlated scalar's inner block supports aggregate expressions or an ordinary single row,
-  with any number of qualified outer-column references plus per-probe ordering and limits, but
-  not its own `GROUP BY` or `HAVING`.
-- `LATERAL` supports equality and range-correlated projections and joins. An equality-correlated
-  lateral query may also group, aggregate, and take a per-row `ORDER BY … LIMIT`; a
-  range-correlated one cannot group or limit.
-- `JSON_TABLE` supports constant documents with `$` and `$[*]` row paths.
-- `CREATE SEQUENCE` supports `NEXTVAL` and session-local `CURRVAL`, without sequence options.
-- enums support declaration, validation, and declaration-order comparison, without `ALTER TYPE`.
-- exact `NUMERIC`, JSON/JSONB, UUID, arrays, `DATE`, `TIME`, intervals, and enums keep their full
-  values internally and return strings at the JavaScript boundary.
-
-Timestamp literals and `TIMESTAMP`/`TIMESTAMPTZ` values in the current engine keep millisecond
-precision, rather than PostgreSQL's microseconds. Fractional digits beyond the first three are
-discarded before comparisons, arithmetic, or text output. For example,
-`TIMESTAMP '2000-02-29 12:34:56.123400'::text` returns `2000-02-29 12:34:56.123`;
-PostgreSQL returns `2000-02-29 12:34:56.1234`.
-
-Minnow deliberately excludes three PostgreSQL server or storage-model features:
-
-- `UPDATE` and `DELETE` on tables without row identity;
-- the `SERIALIZABLE` isolation level — every transaction reads one snapshot, which satisfies the
-  weaker levels. The requested weaker level does not change snapshot execution, but
-  `SET TRANSACTION` follows PostgreSQL's per-attribute timing and savepoint admission rules;
-- roles and `GRANT` privileges.
-
-The excluded-forms list below also records the narrower forms the engine rejects — `RIGHT JOIN`
-and `FULL JOIN` beyond their supported sole-join forms, interval and quoted `RANGE` offsets, `DISTINCT`
-window aggregates, windows in `WHERE`/`GROUP BY`/`HAVING`, and `ON DELETE SET DEFAULT` — each with the
-exact error it raises.
-
-Frame offsets have several public compatibility gaps. Only numeric literals are accepted;
-parameters such as `ROWS $1 PRECEDING`, quoted values, and intervals are refused. A fractional
-numeric literal such as `RANGE 1.5 PRECEDING` is accepted over an integer key, whereas PostgreSQL
-rejects that key/offset type combination with `0A000`.
-
-A negative `RANGE` offset fails at parse time, even on empty or NULL-only input and under
-`LIMIT 0`. PostgreSQL validates it when comparing non-NULL keys, so those queries can succeed
-without doing such a comparison. Minnow's message is "frame starting offset must not be negative";
-PostgreSQL's is "invalid preceding or following size in window function" (`22013`). A positive
-offset outside double precision
-(`1e400`, `1e-400`) is also refused, though PostgreSQL runs it over a `NUMERIC` key. Public
-`RANGE` distances use double precision; the unexported rebuild core's exact NUMERIC execution
-does not change that public contract.
-
-`LIMIT 0` also avoids PostgreSQL's `ROWS`/`GROUPS` offset initialization. Minnow still validates
-those literals while parsing, so a negative offset is rejected even under `LIMIT 0`.
-
-## Supported SQL
+## Supported features
 
 <SqlFeatureMatrix status="supported" />
 
-## Excluded forms
+## Unsupported features
 
 <SqlFeatureMatrix status="unsupported" />
+
+## Key things to keep in mind
+
+- **Exact JS types:** `BIGINT` returns `bigint` (`COUNT(*)` returns `number`), `NUMERIC` returns exact `string`, `TIMESTAMP`/`TIMESTAMPTZ` returns microsecond ISO 8601 `string`, `BYTEA` (via `column.bytea()`) returns `Uint8Array`, and arrays return JS arrays.
+- **No server extensions or `pg_*` catalogs:** Use `db.describeCatalog()` to inspect tables, columns, indexes, views, enums, sequences, and triggers instead of querying `pg_catalog`.

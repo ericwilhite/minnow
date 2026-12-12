@@ -28,6 +28,7 @@ import { ExecutionError, ParameterBindError, UnsupportedPlanError } from "./erro
 import { compileCast } from "./kernels/cast.js";
 import { coefficientAt, scaleAt, specialAt } from "./kernels/numeric.js";
 import { flatOf, OutputArena } from "./kernels/vectors.js";
+import { ensureRowExpressionHost } from "./row-expr-host.js";
 import {
   encodeArrayValue,
   MAX_ARRAY_DIMENSIONS,
@@ -159,7 +160,24 @@ function* sizeOf(
   slice: Slice,
   scratch?: ByteCharge,
 ): SlicedJob<ParameterSize> {
-  if (isText(type, value)) return yield* textSize(value, slice);
+  if (isText(type, value)) {
+    const base = yield* textSize(value, slice);
+    if (type.kind === "json") {
+      return {
+        bytes: base.bytes,
+        utf8Bytes: base.utf8Bytes,
+        scratch: base.scratch + Math.max(8192, (base.utf8Bytes ?? value.length) * 16),
+      };
+    }
+    if (type.kind === "text" && type.maxLength !== undefined) {
+      return {
+        bytes: base.bytes,
+        utf8Bytes: base.utf8Bytes,
+        scratch: base.scratch + Math.max(4096, (base.utf8Bytes ?? value.length) * 4),
+      };
+    }
+    return base;
+  }
   if (type.kind === "array" && Array.isArray(value))
     return yield* arraySize(type.element, value, slice, scratch);
   return scalarSize(type, value, scratch);
@@ -167,7 +185,15 @@ function* sizeOf(
 
 /** A text or enum slot given a string: the one size that measures UTF-8, in slices. */
 function isText(type: PhysicalType, value: ParameterValue): value is string {
-  return (type.kind === "text" || type.kind === "enum") && typeof value === "string";
+  return (
+    (type.kind === "text" ||
+      type.kind === "enum" ||
+      type.kind === "json" ||
+      type.kind === "time" ||
+      type.kind === "interval" ||
+      type.kind === "uuid") &&
+    typeof value === "string"
+  );
 }
 
 /** Every other slot's size, without a generator: the per-slot sizing loop's common case. */
@@ -396,7 +422,7 @@ export function prepareParameters(
       if (bytes + length > capacity)
         throw new MemoryAdmissionError("parameters", bytes + length, capacity);
       const size = isText(type, value)
-        ? yield* textSize(value, slice)
+        ? yield* sizeOf(type, value, slice, scratch)
         : scalarSize(type, value, scratch);
       sizes.push(size.bytes);
       utf8Sizes.push(size.utf8Bytes);
@@ -441,7 +467,10 @@ export function prepareParameters(
             const batched = slot < runEnd ? run?.[slot - runStart] : undefined;
             if (slot === plan.clockSlot) slots.push(clockParameter(type, statementTime));
             else if (batched !== undefined) slots.push(batched);
-            else if ((type.kind === "text" || type.kind === "enum") && typeof value === "string") {
+            else if (
+              ((type.kind === "text" && type.maxLength === undefined) || type.kind === "enum") &&
+              typeof value === "string"
+            ) {
               if (type.kind === "enum" && !type.labels.includes(value))
                 throw new ParameterBindError(
                   `invalid input value for enum ${type.name}: "${value}"`,
@@ -553,8 +582,15 @@ const BINDABLE: ReadonlySet<PhysicalType["kind"]> = new Set([
 /** Refuse unsupported binding types at prepare, before admitting or touching a snapshot. */
 export function checkParameterType(type: PhysicalType): void {
   if (BINDABLE.has(type.kind)) return;
-  if (type.kind === "text" && type.maxLength === undefined) return;
-  if (type.kind === "enum") return;
+  if (type.kind === "text" && type.fixed !== true) return;
+  if (
+    type.kind === "enum" ||
+    type.kind === "json" ||
+    type.kind === "time" ||
+    type.kind === "interval" ||
+    type.kind === "uuid"
+  )
+    return;
   if (type.kind === "array") {
     checkParameterType(type.element);
     return;
@@ -1045,12 +1081,26 @@ function materialize(
         if (typeof value !== "string" || !type.labels.includes(value))
           throw new RangeError(`invalid input value for enum ${type.name}: "${String(value)}"`);
         return text(value, type);
-      case "text":
+      case "text": {
         // PostgreSQL receives every parameter as text, so a number or boolean is its text, as a
         // client sends it (node-postgres: `String(value)`); textin takes any text.
-        if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean")
-          return text(String(value), type);
-        return typeof value === "string" ? text(value, type) : invalid();
+        const raw =
+          typeof value === "number" || typeof value === "bigint" || typeof value === "boolean"
+            ? String(value)
+            : typeof value === "string"
+              ? value
+              : null;
+        if (raw === null) return invalid();
+        if (type.maxLength !== undefined) return cast(type, text(raw, TEXT), charge, true);
+        return text(raw, type);
+      }
+      case "json":
+      case "time":
+      case "interval":
+      case "uuid": {
+        if (typeof value !== "string") return invalid();
+        return cast(type, text(value, TEXT), charge, true);
+      }
       case "bytes": {
         if (!(value instanceof Uint8Array)) return invalid();
         const bytes = new Uint8Array(value);
@@ -1068,7 +1118,14 @@ function materialize(
     if (error instanceof ParameterBindError) throw error;
     if (
       error instanceof ExecutionError &&
-      (error.sqlState === "54000" || error.sqlState === "2202E")
+      (error.sqlState === "54000" ||
+        error.sqlState === "2202E" ||
+        error.sqlState === "22001" ||
+        error.sqlState === "22P02" ||
+        error.sqlState === "22P05" ||
+        error.sqlState === "22007" ||
+        error.sqlState === "22008" ||
+        error.sqlState === "22015")
     )
       throw error;
     if (error instanceof DatetimeSyntaxError)
@@ -1223,12 +1280,30 @@ function castDecimalRun(
 }
 const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
 
-function cast(type: PhysicalType, source: FlatVector, charge: ByteCharge): FlatVector {
+function cast(
+  type: PhysicalType,
+  source: FlatVector,
+  charge: ByteCharge,
+  assignment = false,
+): FlatVector {
   const arena = new OutputArena(charge, 1);
+  const host = type.kind === "json" ? ensureRowExpressionHost(arena) : null;
   try {
-    const compiled = compileCast(type, { type: source.type, evaluate: () => source }, arena);
-    return flatOf(compiled.evaluate({ length: 1, columns: [], selection: null }, null));
+    const compiled = compileCast(
+      type,
+      { type: source.type, evaluate: () => source },
+      arena,
+      assignment,
+    );
+    const out = flatOf(compiled.evaluate({ length: 1, columns: [], selection: null }, null));
+    if (out.data.layout === "varlen") {
+      const bytes = new Uint8Array(out.data.bytes);
+      const offsets = new Int32Array(out.data.offsets);
+      return vector(out.type, { layout: "varlen", bytes, offsets });
+    }
+    return out;
   } finally {
+    host?.retire();
     arena.close();
   }
 }

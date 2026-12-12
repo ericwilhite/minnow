@@ -1,111 +1,73 @@
 ---
-title: Errors
-description: What each error means, whether the write may have happened, and what to do next.
+title: Error handling
+description: Classify Minnow errors by code and SQLSTATE, know when a write took effect, and decide when to retry.
 ---
 
-Every error Minnow throws answers three questions: may the operation have happened anyway, is
-repeating the call sound, and is the connection still usable. `classifyError()` from
-`@minnowdb/core` answers them for any error, including one rehydrated across the worker or the
-OPFS follower hop and the platform's own `QuotaExceededError`:
+Minnow errors carry stable `.code` strings and (for SQL/runtime errors) PostgreSQL `.sqlState` codes. All typed errors survive the worker boundary with their exact class identity (`instanceof` works even in minified production builds).
+
+## Quick error guide
+
+| Error class                                                               | Code / SQLSTATE                                                           | Did my write commit?                                                     | What to do                                                                                                                                                          |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MemoryAdmissionError`                                                    | `MINNOW_MEMORY_ADMISSION` / `53200`                                       | No                                                                       | Free other heavy queries, use `cursor()`, or raise `memoryLimitBytes`.                                                                                              |
+| `CancelledError`                                                          | `MINNOW_CANCELLED` / `57014`                                              | No                                                                       | Expected after `AbortSignal.abort()`.                                                                                                                               |
+| `TransactionIdleTimeoutError`                                             | `MINNOW_TRANSACTION_IDLE_TIMEOUT` / `25P03`                               | No (rolled back)                                                         | Start a new transaction; keep transactions short.                                                                                                                   |
+| `SessionLostError`                                                        | `MINNOW_SESSION_LOST`                                                     | Check `err.effect`: `"none"` = did not commit; `"unknown"` = check state | An open transaction or cursor was interrupted by owner failover. Retry read/tx safely if `effect === "none"`; check database state first if `effect === "unknown"`. |
+| `OutcomeUnknownError`                                                     | `MINNOW_OUTCOME_UNKNOWN`                                                  | Unknown (may have committed)                                             | Owner became unresponsive mid-write. Re-read your row before retrying.                                                                                              |
+| `CommittedWithoutResultError`                                             | `MINNOW_COMMITTED_WITHOUT_RESULT`                                         | **Yes**                                                                  | Your `RETURNING` write committed before failover, but the returned rows were lost. Query the row if you need its values — do not re-insert.                         |
+| `StatementWithoutResultError`                                             | `MINNOW_STATEMENT_WITHOUT_RESULT`                                         | Only if transaction commits                                              | A retried `RETURNING` statement inside an open transaction already ran, but its returned rows were lost.                                                            |
+| `OwnerUnresponsiveError`                                                  | `MINNOW_OWNER_UNRESPONSIVE`                                               | No (reads)                                                               | The owner worker stopped responding; Minnow automatically elects a fresh owner and recovers.                                                                        |
+| `OwnerUnreachableError`                                                   | `MINNOW_OWNER_UNREACHABLE`                                                | No                                                                       | Could not connect to or start an owner (for example, second tab without a broker).                                                                                  |
+| `StoreQuotaError` / `SpillQuotaError`                                     | `MINNOW_STORE_QUOTA` / `MINNOW_SPILL_QUOTA`                               | No                                                                       | Origin storage quota is full. Delete old data or ask the user to free space; the owner self-heals automatically once space is available.                            |
+| `StoreConflictError`                                                      | `MINNOW_STORE_CONFLICT`                                                   | No                                                                       | `chooseBackend` would open OPFS, but a 1.0 database with this name already exists in IndexedDB. Refused so the IndexedDB store is never shadowed.                   |
+| `LegacyDataError` / `LegacySnapshotError`                                 | `MINNOW_LEGACY_DATA`                                                      | No                                                                       | Database name or snapshot archive was written by Minnow 0.x. Minnow 1.0 refuses without mutating it.                                                                |
+| `InvalidStoreNameError`                                                   | `MINNOW_INVALID_STORE_NAME`                                               | No                                                                       | Database name is empty or invalid for durable browser storage.                                                                                                      |
+| `StoreCorruptionError` / `LogCorruptionError` / `ManifestCorruptionError` | `MINNOW_STORE_CORRUPT` / `MINNOW_LOG_CORRUPT` / `MINNOW_MANIFEST_CORRUPT` | No                                                                       | Both redundant storage slots are damaged. Minnow refuses without mutating the store so you can inspect or restore from a snapshot.                                  |
+| `DurableFormatError`                                                      | `MINNOW_FORMAT_UNSUPPORTED`                                               | No                                                                       | Database was written by a newer incompatible version of Minnow.                                                                                                     |
+| `SnapshotFormatError`                                                     | `MINNOW_SNAPSHOT_FORMAT`                                                  | No                                                                       | Snapshot archive is truncated, corrupt, or invalid; the existing database is untouched.                                                                             |
+| `ImportNotPublishedError`                                                 | `MINNOW_IMPORT_NOT_PUBLISHED` / `58030`                                   | No                                                                       | Snapshot publish failed, and Minnow verified the old database stands unchanged.                                                                                     |
+| `ImportOutcomeUnknownError`                                               | `MINNOW_IMPORT_OUTCOME_UNKNOWN` / `40003`                                 | Unknown                                                                  | Snapshot publish failed and the deciding root read also failed; reconnect to read whichever database is live.                                                       |
+| `DatabaseReplacedError`                                                   | `MINNOW_DATABASE_REPLACED`                                                | No                                                                       | Another tab imported a full snapshot. Refresh live queries / reload state.                                                                                          |
+| `SupersededError`                                                         | `MINNOW_SUPERSEDED`                                                       | No                                                                       | A newer version of your app took over the database; reload the page.                                                                                                |
+
+## Common SQL constraint errors (SQLSTATE)
+
+Constraint violations and SQL errors carry standard PostgreSQL `sqlState` values so you can handle them cleanly:
+
+| SQLSTATE          | Meaning                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------------- |
+| `23505`           | `UNIQUE` or `PRIMARY KEY` violation                                                               |
+| `23502`           | `NOT NULL` violation                                                                              |
+| `23503`           | `FOREIGN KEY` violation                                                                           |
+| `23514`           | `CHECK` constraint violation                                                                      |
+| `22P02` / `22003` | Invalid input syntax or numeric out of range                                                      |
+| `25006`           | Write attempted inside a `READ ONLY` transaction                                                  |
+| `2BP01`           | Dependent object refusal (such as attempting to drop or `reindex()` a primary key index directly) |
+
+## Handling errors cleanly in app code
 
 ```ts
-import { classifyError } from "@minnowdb/core";
+import {
+  LegacyDataError,
+  MemoryAdmissionError,
+  SessionLostError,
+  StoreConflictError,
+  StoreQuotaError,
+} from "@minnowdb/core/client";
 
 try {
-  await client.insert("orders", order);
+  await db.execute(sql, params);
 } catch (error) {
-  const { kind, mayHavePublished, retry, connectionUsable } = classifyError(error);
-  if (mayHavePublished)
-    await reconcileBySaleId(sale.id); // never blindly resend
-  else if (retry === "safe") await backoffAndRetry();
-  if (!connectionUsable) await client.reopen();
+  if (error instanceof StoreQuotaError) {
+    showBanner("Browser storage is full. Free some space and try again.");
+  } else if (error instanceof SessionLostError && error.effect === "none") {
+    // Safe to retry — nothing took effect
+  } else if (error instanceof MemoryAdmissionError) {
+    showBanner("Query exceeded memory limit — try narrowing your filter.");
+  } else if (error instanceof LegacyDataError) {
+    showBanner("Found an older local database that needs a fresh 1.0 sync.");
+  } else {
+    throw error;
+  }
 }
 ```
-
-## The matrix
-
-| Kind              | Errors                                                                                                                                                                                                                                                                                                                        | May have published | Retry                                            | Connection usable |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ | ------------------------------------------------ | ----------------- |
-| `unknown-outcome` | `DatabaseWorkerOutcomeUnknownError`, `OpfsUncertainOutcomeError`, `StorageUnresponsiveError` — all extend `UnknownOutcomeError`                                                                                                                                                                                               | **yes**            | after reconciling                                | see below         |
-| `connection-lost` | `DatabaseWorkerTimeoutError`, `DatabaseWorkerFailedError`, `StorageConnectionClosedError` — all extend `ConnectionLostError`                                                                                                                                                                                                  | no                 | never on this client                             | **no**            |
-| `conflict`        | `WriteConflictError`, `SchemaConflictError`, `TableRecordConflictError`, `TransactionRecordConflictError`, lease, compaction, collection, temp-owner, index-build, and snapshot-import conflicts, `TableInUseError`, `OpfsDatabaseInUseError`                                                                                 | no                 | as is                                            | yes               |
-| `rejected`        | `UniqueConstraintError`, `UniqueKeyConflictError`, `UniqueIndexCoverageError`, `MissingKeyError`, `UnknownTableError`, `SqlCompileError`, `CompactionJobCancelledError`, any `TypeError`, `RangeError`, `SyntaxError`                                                                                                         | no                 | never as written                                 | yes               |
-| `transient`       | `WriteNotPublishedError`, `OpfsCoordinationError`, `DatabaseReadBacklogError`, `MaintenanceBacklogError`, `CompactionBacklogError`, `LiveQueryLimitError`, `LeaseExpiredError`, `TransactionExpiredError`, `StorageUpgradeBlockedError` (and its `IndexedDbSchemaUpgradeBlockedError` form), `VisibleSegmentCursorStaleError` | no                 | with backoff                                     | yes (see below)   |
-| `resource`        | `QuotaExceededError`, `StorageResourceLimitError`, `BlockReadBatchTooLargeError`, `CompactionMemoryBudgetError`, `CompactionWriteAmplificationError`                                                                                                                                                                          | no                 | after freeing space (`retry: "after-reconcile"`) | yes               |
-| `corruption`      | `StorageCorruptionError`, `StorageFormatVersionError`                                                                                                                                                                                                                                                                         | no                 | never                                            | yes               |
-| `cancelled`       | An `AbortError` from the caller's own signal                                                                                                                                                                                                                                                                                  | no                 | as is                                            | yes               |
-| `other`           | Anything else — a plain `Error`, a `QueryMemoryBudgetError`, a platform error the engine does not classify                                                                                                                                                                                                                    | no                 | never as written                                 | yes               |
-
-An unknown-outcome error is the one case where "the call threw" does not mean "nothing
-happened". The engine never replays a mutation on its own; reconcile a stable identity (a sale
-id, a revision) before deciding whether to send it again. Its `cause` tells you whether the
-connection survived: a mutation cancelled by its own signal leaves the connection usable, one
-rejected because the worker fell silent does not.
-
-The engine keeps that uncertainty honest in both directions. A commit whose acknowledgement was
-lost reads its own record back, several times if the store is still recovering, and reports the
-commit as success when the record says it landed; when every read fails, the error you get is
-still the `UnknownOutcomeError` (with the read failure as its `cause`), never a conflict or
-transient error that would call a retry safe. And a storage step that cannot publish — a row-id
-or auto-increment reservation, a lease renewal, a journal write before the commit — that loses its
-acknowledgement is reported as `WriteNotPublishedError`: nothing of the write is visible, so
-repeating it is safe. Its `cause` is the underlying uncertain error, and
-`classifyError(error).connectionUsable` reads that cause, so an unresponsive store still reports
-the connection as finished.
-
-## Error identity across the worker
-
-`classifyError` and `instanceof` work on an error that crossed the worker boundary (or the OPFS
-follower hop) because the client rebuilds it from the literal `name` the engine stamps on every
-error instance, not from the class's own identifier. A bundler that minifies class names — the
-default for every production build — therefore does not affect error identity: no `keepNames` or
-`keep_classnames` setting is needed. `classifyError` also falls back to that `name` when the
-prototype is not its own class, which covers an application bundle that ended up with two
-copies of `@minnowdb/core`.
-
-## Losing and reopening a connection
-
-`DatabaseWorkerTimeoutError` and `DatabaseWorkerFailedError` are fatal for the client: every
-later call throws the same error. The client reports the loss once through `onConnectionLost`,
-and `reopen()` puts a fresh worker behind the same client with the same store and options:
-
-```ts
-const client = new MinnowDatabaseClient(() => new Worker(workerUrl, { type: "module" }), {
-  store: { kind: "opfs", name: "shop" },
-  onConnectionLost: () => void client.reopen().then(rebuildHandles),
-});
-```
-
-Handles from before the loss — write scopes, live sets, cursors, buffered writers — belonged to
-the old worker and must be recreated. A mutation that was in flight was already reported as an
-unknown outcome.
-
-## A store that stops answering
-
-`StorageUnresponsiveError` means an IndexedDB wait exceeded its silence budget (thirty seconds by
-default). On an open connection with work outstanding, native request and transaction responses
-(`success`, `error`, `complete` and `abort`), and awaited request/transaction settlements, reset
-that budget. Bulk requests count without being awaited separately; so do cursor continuation and
-prevented request errors. A new request alone does not count as a response.
-
-`versionchange` starts superseding and closing instead of resetting that clock. An open request's
-`blocked` notification uses the separate open/upgrade wait policy. Neither notification proves
-that pending data requests are answering.
-
-The known cause is a worker terminated with `worker.terminate()` while one of its IndexedDB
-transactions was still queued — behind another of its own, or behind another tab's write that
-waits on it. Safari and other WebKit browsers can keep that transaction registered after the
-worker is gone. While it is registered, every transaction that overlaps it blocks, in every tab,
-including connections opened afterwards. Opening the database can report it too, since the
-open's first read waits behind the stuck transaction: the worker keeps reporting while the store
-opens, so `ready()` fails with `StorageUnresponsiveError` rather than a worker timeout.
-
-**Close the site's tabs, then open the site again.** `reopen()` is not enough: a new worker opens
-the same wedged database. Reloading the tab that ran the dead worker does not always release the
-transaction either; closing that tab does. Let the engine terminate workers for you —
-`close({ terminateWorker: true })` disposes the store first — and treat a write that was in
-flight as an unknown outcome.
-
-Background failures that belong to no call — an uncaught exception in the worker, a failed
-checkpoint, an election that threw — are not errors on any promise. They arrive through
-`onWorkerError`, described under [Workers](/docs/engine/workers).

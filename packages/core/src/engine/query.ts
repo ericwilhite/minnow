@@ -167,6 +167,7 @@ import {
   readUntypedText,
 } from "./sql-semantics.js";
 import { simpleScalarFunctions } from "./sql-functions.js";
+import { simpleScalarFunctionMeta } from "./sql-function-meta.js";
 import {
   decodeUnicodeString,
   quoteContinuation,
@@ -188,7 +189,7 @@ import {
   parseJsonPath,
   jsonDocumentOf,
 } from "./sql-json.js";
-import { optimizePlan, rewriteBoundCalendarEqualities } from "./optimizer.js";
+import { optimizeNativePlan, optimizePlan, rewriteBoundCalendarEqualities } from "./optimizer.js";
 import {
   compareSqlValues as compareValues,
   compileLikePattern,
@@ -334,7 +335,7 @@ export const scalarFunctionNames: ReadonlySet<string> = new Set([
   "CURRVAL",
   "RANDOM",
   "GEN_RANDOM_UUID",
-  ...(Array.from(simpleScalarFunctions.keys()) as ScalarFunctionName[]),
+  ...(Array.from(simpleScalarFunctionMeta.keys()) as ScalarFunctionName[]),
 ] satisfies ScalarFunctionName[]);
 
 /** Functions whose answer can change without any catalog or input-row change. */
@@ -1487,7 +1488,416 @@ export interface ReturningItem {
   column?: string;
 }
 
+interface JsonTableColumnSpec {
+  readonly name: string;
+  readonly type: SqlColumnType;
+  readonly integer?: true;
+  readonly sqlDomain?: SqlDomain;
+  readonly declaredTypeName?: DeclaredNumericTypeName;
+  readonly declaredLength?: DeclaredTextLength;
+  readonly withoutTimeZone?: true;
+  readonly path: string;
+}
+
+interface LegacyParseHooks {
+  readonly evaluate: (expression: Expression) => unknown;
+  readonly resolveStatementExpression: (expression: Expression) => Expression;
+  readonly resolveStatementExactNumericConstants: (statement: CompiledStatement) => void;
+  readonly annotatePlanTimestampText: (plan: CompiledQuery) => void;
+  readonly annotatePlanIntegerDivision: (plan: CompiledQuery) => void;
+  readonly resolvePlanExactNumericConstants: (plan: CompiledQuery) => void;
+  readonly optimizePlan: (plan: CompiledQuery) => CompiledQuery;
+  readonly parseJsonPath: (path: unknown, caller: string) => unknown;
+  readonly exactNumericLiteral: (text: string) => string;
+  readonly exactNumericAsNumber: (tagged: string) => number | undefined;
+  readonly dateDomainValue: (text: string) => string | null;
+  readonly timeDomainValue: (text: string) => string | null;
+  readonly intervalDomainValue: (text: string) => string | null;
+  readonly timestampLiteral: (text: string) => Date;
+  readonly jsonTable: (
+    document: Expression,
+    rowPath: string,
+    columns: readonly JsonTableColumnSpec[],
+    nextDerivedSequence: () => number,
+  ) => CompiledQuery;
+}
+
+function legacyParseHooks(): LegacyParseHooks {
+  return {
+    evaluate: (expression) => evaluate(expression, {}),
+    resolveStatementExpression,
+    resolveStatementExactNumericConstants,
+    annotatePlanTimestampText,
+    annotatePlanIntegerDivision,
+    resolvePlanExactNumericConstants,
+    optimizePlan,
+    parseJsonPath,
+    exactNumericLiteral,
+    exactNumericAsNumber,
+    dateDomainValue,
+    timeDomainValue,
+    intervalDomainValue,
+    timestampLiteral,
+    jsonTable: legacyJsonTableBlock,
+  };
+}
+
+function legacyJsonTableBlock(
+  document: Expression,
+  rowPath: string,
+  columns: readonly JsonTableColumnSpec[],
+  nextDerivedSequence: () => number,
+): CompiledQuery {
+  const raw = externalSqlDomainValue(evaluate(document, {}));
+  if (typeof raw !== "string") throw new TypeError("JSON_TABLE document must be JSON text");
+  let parsed: unknown;
+  try {
+    parsed = parseJsonValue(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
+  }
+  const members =
+    rowPath === "$"
+      ? [parsed]
+      : rowPath === "$[*]" && Array.isArray(parsed)
+        ? parsed
+        : (() => {
+            throw new TypeError("JSON_TABLE row path supports $ and $[*]");
+          })();
+  const blockFor = (member: unknown, empty = false): CompiledQuery => ({
+    sql: "(json table row)",
+    base: noFromSource(),
+    joins: [],
+    select: columns.map((column) => {
+      const selected = jsonAtPath(boundedJsonText(member, false), column.path, "JSON_TABLE");
+      const value =
+        empty && recordDeclaredTypes
+          ? null
+          : empty
+            ? column.sqlDomain?.kind === "numeric"
+              ? jsonTableColumnValue(column, 0)
+              : column.type === "number"
+                ? 0
+                : column.type === "boolean"
+                  ? false
+                  : column.type === "datetime"
+                    ? new Date(0)
+                    : ""
+            : jsonTableColumnValue(column, selected.found ? selected.value : null);
+      const literal: Expression = {
+        kind: "literal",
+        value,
+        ...(column.sqlDomain === undefined
+          ? {}
+          : { internalSqlValue: true as const, sqlDomain: column.sqlDomain }),
+      };
+      if (!recordDeclaredTypes) return { expression: literal, alias: column.name };
+      return { expression: wrapJsonTableDeclaredCast(literal, column), alias: column.name };
+    }),
+    predicates: empty
+      ? [
+          {
+            left: { kind: "literal", value: false },
+            operator: "IS TRUE",
+            right: { kind: "literal", value: true },
+          },
+        ]
+      : [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  });
+  return assembleJsonTableDerived(members, blockFor, nextDerivedSequence);
+}
+
+function wrapJsonTableDeclaredCast(literal: Expression, column: JsonTableColumnSpec): Expression {
+  const domain = column.sqlDomain;
+  const target: Expression = {
+    kind: "literal",
+    value:
+      domain?.kind === "numeric"
+        ? `numeric:${String(domain.precision ?? "")}:${String(domain.scale ?? "")}`
+        : (domain?.kind ?? (column.integer === true ? "number-integer" : column.type)),
+    ...(column.declaredTypeName === undefined ? {} : { declaredTypeName: column.declaredTypeName }),
+    ...(column.declaredLength === undefined ? {} : { declaredLength: column.declaredLength }),
+    ...(column.withoutTimeZone === true ? { timestamp: true as const } : {}),
+  };
+  return { kind: "call", name: "CAST", arguments: [literal, target] };
+}
+
+function assembleJsonTableDerived(
+  members: readonly unknown[],
+  blockFor: (member: unknown, empty?: boolean) => CompiledQuery,
+  nextDerivedSequence: () => number,
+): CompiledQuery {
+  const blocks =
+    members.length === 0 ? [blockFor(null, true)] : members.map((member) => blockFor(member));
+  const firstBlock = blocks[0];
+  if (firstBlock === undefined) throw new TypeError("JSON_TABLE requires a row source");
+  return blocks.length === 1
+    ? firstBlock
+    : ({
+        sql: "(json table)",
+        base: {
+          table: mint("json table", nextDerivedSequence()),
+          alias: "json_table",
+          union: { blocks, ops: blocks.slice(1).map(() => "union all" as const) },
+        },
+        joins: [],
+        select: [{ expression: { kind: "wildcard" as const }, alias: "*" }],
+        predicates: [],
+        groupBy: [],
+        having: [],
+        orderBy: [],
+      } satisfies CompiledQuery);
+}
+
+const DOMAIN_TAG_PREFIX = "\u0000minnow-domain:";
+
+function tagDomainLiteral(kind: string, payload: string): string {
+  return `${DOMAIN_TAG_PREFIX}${kind}:${payload}`;
+}
+
+function nativeJsonTableDocumentText(expression: Expression): string {
+  if (expression.kind === "literal" && typeof expression.value === "string") {
+    const v = expression.value;
+    if (v.startsWith(DOMAIN_TAG_PREFIX)) {
+      const first = v.indexOf(":", DOMAIN_TAG_PREFIX.length);
+      return first === -1 ? v : v.slice(first + 1);
+    }
+    return v;
+  }
+  if (
+    expression.kind === "call" &&
+    expression.name === "CAST" &&
+    expression.arguments.length >= 2
+  ) {
+    const src = expression.arguments[0];
+    if (src !== undefined) return nativeJsonTableDocumentText(src);
+  }
+  if (expression.kind === "binary" && expression.operator === "||") {
+    return (
+      nativeJsonTableDocumentText(expression.left) + nativeJsonTableDocumentText(expression.right)
+    );
+  }
+  throw new TypeError("JSON_TABLE document must be JSON text");
+}
+
+function nativeJsonTableAtPath(member: unknown, path: string): { found: boolean; value?: unknown } {
+  const text = path.trim();
+  if (!text.startsWith("$")) throw new TypeError("JSON_TABLE paths start at $");
+  let current: unknown = member;
+  let cursor = 1;
+  while (cursor < text.length) {
+    if (text[cursor] === ".") {
+      cursor += 1;
+      const start = cursor;
+      while (cursor < text.length && /[A-Za-z0-9_]/.test(text[cursor] ?? "")) cursor += 1;
+      if (cursor === start) throw new TypeError("JSON_TABLE path expects a member name after .");
+      const name = text.slice(start, cursor);
+      if (
+        current === null ||
+        typeof current !== "object" ||
+        Array.isArray(current) ||
+        !Object.hasOwn(current, name)
+      )
+        return { found: false };
+      current = (current as Record<string, unknown>)[name];
+      continue;
+    }
+    if (text[cursor] === "[") {
+      const close = text.indexOf("]", cursor);
+      if (close === -1) throw new TypeError("JSON_TABLE path has an unclosed subscript");
+      const inner = text.slice(cursor + 1, close).trim();
+      cursor = close + 1;
+      if (/^\d+$/.test(inner)) {
+        const index = Number(inner);
+        if (!Array.isArray(current) || index >= current.length) return { found: false };
+        current = current[index];
+        continue;
+      }
+      const quoted = /^'(.*)'$/.exec(inner) ?? /^"(.*)"$/.exec(inner);
+      if (quoted?.[1] !== undefined) {
+        const name = quoted[1];
+        if (
+          current === null ||
+          typeof current !== "object" ||
+          Array.isArray(current) ||
+          !Object.hasOwn(current, name)
+        )
+          return { found: false };
+        current = (current as Record<string, unknown>)[name];
+        continue;
+      }
+      throw new TypeError(`JSON_TABLE paths take array indexes and member names, not: ${inner}`);
+    }
+    throw new TypeError(`JSON_TABLE path is not understood: ${text}`);
+  }
+  return { found: true, value: current };
+}
+
+function nativeJsonTableBlock(
+  document: Expression,
+  rowPath: string,
+  columns: readonly JsonTableColumnSpec[],
+  nextDerivedSequence: () => number,
+): CompiledQuery {
+  const raw = nativeJsonTableDocumentText(document);
+  let parsed: unknown;
+  try {
+    parsed = parseJson(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
+  }
+  const members =
+    rowPath === "$"
+      ? [parsed]
+      : rowPath === "$[*]" && Array.isArray(parsed)
+        ? parsed
+        : (() => {
+            throw new TypeError("JSON_TABLE row path supports $ and $[*]");
+          })();
+  const blockFor = (member: unknown, empty = false): CompiledQuery => ({
+    sql: "(json table row)",
+    base: noFromSource(),
+    joins: [],
+    select: columns.map((column) => {
+      const selected = empty ? { found: false } : nativeJsonTableAtPath(member, column.path);
+      const rawVal = selected.found ? selected.value : null;
+      let literal: Expression;
+      if (rawVal === null || rawVal === undefined) {
+        literal = {
+          kind: "literal",
+          value: null,
+          ...(column.sqlDomain === undefined
+            ? {}
+            : { internalSqlValue: true as const, sqlDomain: column.sqlDomain }),
+        };
+      } else if (column.sqlDomain?.kind === "json" || column.sqlDomain?.kind === "jsonb") {
+        literal = {
+          kind: "literal",
+          value: tagDomainLiteral(column.sqlDomain.kind, JSON.stringify(rawVal)),
+          internalSqlValue: true,
+          sqlDomain: column.sqlDomain,
+        };
+      } else if (column.sqlDomain !== undefined) {
+        const text = typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal);
+        literal = { kind: "literal", value: text };
+      } else if (column.type === "string") {
+        literal = {
+          kind: "literal",
+          value: typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal),
+        };
+      } else if (column.type === "boolean") {
+        if (typeof rawVal !== "boolean")
+          throw new TypeError("JSON_TABLE boolean column needs a boolean");
+        literal = { kind: "literal", value: rawVal };
+      } else if (column.type === "number") {
+        const num = typeof rawVal === "number" ? rawVal : Number(rawVal);
+        if (!Number.isFinite(num) || (column.integer === true && !Number.isSafeInteger(num))) {
+          throw new TypeError("JSON_TABLE numeric column has an invalid value");
+        }
+        literal = { kind: "literal", value: num };
+      } else {
+        const date =
+          typeof rawVal === "number"
+            ? new Date(rawVal)
+            : typeof rawVal === "string"
+              ? nativeTimestampLiteral(rawVal)
+              : null;
+        if (date === null || !Number.isFinite(dateMilliseconds(date))) {
+          throw new TypeError("JSON_TABLE datetime is invalid");
+        }
+        literal = { kind: "literal", value: date };
+      }
+      return { expression: wrapJsonTableDeclaredCast(literal, column), alias: column.name };
+    }),
+    predicates: empty
+      ? [
+          {
+            left: { kind: "literal", value: false },
+            operator: "IS TRUE",
+            right: { kind: "literal", value: true },
+          },
+        ]
+      : [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  });
+  return assembleJsonTableDerived(members, blockFor, nextDerivedSequence);
+}
+
+const NATIVE_TIMESTAMP_TEXT =
+  /^(\d{4,6})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?(?: ?([Zz]|[+-]\d{2}(?::?\d{2})?))?(?: ([Bb][Cc]))?$/;
+const NATIVE_MAX_DATE_MS = 8.64e15;
+
+function nativeTimestampLiteral(text: string): Date {
+  const match = NATIVE_TIMESTAMP_TEXT.exec(text.trim());
+  if (match === null) throw new TypeError(`Invalid TIMESTAMP literal: ${text}`);
+  const [
+    ,
+    yearText = "",
+    monthText = "",
+    dayText = "",
+    hour = "0",
+    minute = "0",
+    second = "0",
+    fraction = "",
+    zone = "Z",
+    era,
+  ] = match;
+  const bc = era !== undefined;
+  const written = Number(yearText);
+  const year = bc ? 1 - written : written;
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
+  if (written < 1 || day < 1 || day > monthDays) throw new TypeError(`Invalid TIMESTAMP: ${text}`);
+  const offset = /^[Zz]$/.test(zone) ? "" : zone.replace(":", "");
+  const offsetHours = offset === "" ? 0 : Number(offset.slice(1, 3));
+  const offsetMinutes = offset === "" ? 0 : Number(offset.slice(3, 5) || "0");
+  if (
+    Number(hour) > 23 ||
+    Number(minute) > 59 ||
+    Number(second) >= 60 ||
+    offsetHours > 15 ||
+    offsetMinutes > 59
+  ) {
+    throw new TypeError(`Invalid TIMESTAMP fields: ${text}`);
+  }
+  const offsetMs = (offset.startsWith("-") ? -1 : 1) * (offsetHours * 60 + offsetMinutes) * 60_000;
+  const ms =
+    daysFromCivil(year, month - 1, day) * 86_400_000 +
+    Number(hour) * 3_600_000 +
+    Number(minute) * 60_000 +
+    Number(second) * 1_000 +
+    Number(fraction.padEnd(3, "0").slice(0, 3)) -
+    offsetMs;
+  if (!(Math.abs(ms) <= NATIVE_MAX_DATE_MS)) throw new TypeError(`Invalid TIMESTAMP: ${text}`);
+  return new Date(ms);
+}
+
 export function compileQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
+  return compileQueryInternal(sql, options, legacyParseHooks());
+}
+
+/**
+ * Native 1.0 query parse entry: skips 0.x annotation/folding passes so 1.0 bundles tree-shake
+ * the 0.x scalar runtime completely.
+ */
+export function compileNativeQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
+  return compileQueryInternal(sql, options, undefined);
+}
+
+function compileQueryInternal(
+  sql: string,
+  options: CompileQueryOptions,
+  legacy: LegacyParseHooks | undefined,
+): CompiledQuery {
   validateSqlSource(sql);
   const { text, offset } = normalizeQuerySql(sql);
   if (text.length === 0) throw new SqlCompileError("Enter a SELECT query", offset, 0);
@@ -1496,7 +1906,7 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
   try {
     const tokens = tokenize(text);
     rejectSemicolons(tokens);
-    parser = new Parser(tokens, recordDeclaredTypes ? text : "");
+    parser = new Parser(tokens, recordDeclaredTypes ? text : "", false, legacy);
     plan = parser.parse(text);
   } catch (error) {
     throwLocated(error, offset, parser?.span ?? { start: 0, end: text.length });
@@ -1507,14 +1917,20 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
     // A derived source's alias used as a value (`json_agg(agg)`) expands here, where its
     // columns are already known; a plain table's alias waits for the catalog.
     plan = expandRowReferences(plan, () => undefined);
-    annotatePlanTimestampText(plan);
-    annotatePlanIntegerDivision(plan);
-    resolvePlanExactNumericConstants(plan);
+    if (legacy !== undefined) {
+      legacy.annotatePlanTimestampText(plan);
+      legacy.annotatePlanIntegerDivision(plan);
+      legacy.resolvePlanExactNumericConstants(plan);
+    }
     if (options.optimize === false && planHasPendingSelectShapes(plan)) {
       plan.preserveUnoptimizedShape = true;
     }
     compiled =
-      options.optimize === false || planHasPendingSelectShapes(plan) ? plan : optimizePlan(plan);
+      options.optimize === false || planHasPendingSelectShapes(plan)
+        ? plan
+        : legacy !== undefined
+          ? legacy.optimizePlan(plan)
+          : optimizeNativePlan(plan);
   } catch (error) {
     // Compile-time rewrites (for example decorrelation) reject unsupported shapes; those
     // errors locate on the statement like any other compile failure.
@@ -1714,6 +2130,8 @@ export type CompiledStatement =
       from?: MutationSources;
       /** TRUNCATE, marked only under `compileWithDeclaredTypes` (it is a DELETE elsewhere). */
       truncate?: true;
+      /** TRUNCATE … RESTART IDENTITY, marked only under `compileWithDeclaredTypes`. */
+      restartIdentity?: true;
       returning?: string[] | "*";
       /** RETURNING items that are not plain columns, evaluated over the affected rows. */
       returningItems?: ReturningItem[];
@@ -1997,10 +2415,12 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
   }
   index += 1;
   if (words[index]?.text === ",") throw new TypeError("TRUNCATE takes one table at a time");
+  let restartIdentity = false;
   if (upperAt(index) === "RESTART" || upperAt(index) === "CONTINUE") {
     if (upperAt(index + 1) !== "IDENTITY") {
       throw new TypeError(`Expected IDENTITY, found ${words[index + 1]?.text ?? "end of input"}`);
     }
+    restartIdentity = upperAt(index) === "RESTART";
     index += 2;
   }
   if (upperAt(index) === "CASCADE") {
@@ -2011,7 +2431,13 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
     throw new TypeError(`Unexpected input after TRUNCATE: ${words[index]?.text ?? ""}`);
   }
   return recordDeclaredTypes
-    ? { kind: "delete", table: table.text, predicates: [], truncate: true }
+    ? {
+        kind: "delete",
+        table: table.text,
+        predicates: [],
+        truncate: true,
+        ...(restartIdentity ? { restartIdentity: true as const } : {}),
+      }
     : { kind: "delete", table: table.text, predicates: [] };
 }
 
@@ -2177,8 +2603,14 @@ export function isUpdateDefaultAssignment(expression: Expression): boolean {
  * was declared — into the expression an UPDATE's `SET column = DEFAULT` assigns.
  */
 export function compileDefaultExpression(sql: string): Expression {
-  const parser = new Parser(tokenize(sql), sql);
+  const parser = new Parser(tokenize(sql), sql, false, legacyParseHooks());
   return resolveExactNumericConstants(annotateTimestampText(parser.parseExpression()));
+}
+
+/** Native 1.0 default-expression parse entry (no 0.x constant folding or timestamp annotation). */
+export function compileNativeDefaultExpression(sql: string): Expression {
+  const parser = new Parser(tokenize(sql), sql);
+  return parser.parseExpression();
 }
 
 /**
@@ -2187,12 +2619,25 @@ export function compileDefaultExpression(sql: string): Expression {
  * row condition over this table's columns, with no aggregate, window, subquery, or parameter.
  */
 export function compileCheckExpression(sql: string, name: string): Expression {
-  const parser = new Parser(tokenize(sql), sql);
+  return compileCheckExpressionInternal(sql, name, legacyParseHooks());
+}
+
+/** Native 1.0 CHECK-constraint parse entry (no 0.x constant folding or timestamp annotation). */
+export function compileNativeCheckExpression(sql: string, name: string): Expression {
+  return compileCheckExpressionInternal(sql, name, undefined);
+}
+
+function compileCheckExpressionInternal(
+  sql: string,
+  name: string,
+  legacy: LegacyParseHooks | undefined,
+): Expression {
+  const parser = new Parser(tokenize(sql), sql, false, legacy);
   const expression = parser.parseExpression();
   if (hasAggregate(expression) || containsWindow(expression) || containsParameter(expression)) {
     throw new TypeError(`CHECK ${name} takes a row condition over this table's own columns`);
   }
-  return resolveExactNumericConstants(annotateTimestampText(expression));
+  return legacy !== undefined ? legacy.resolveStatementExpression(expression) : expression;
 }
 
 interface DefaultExpressionTarget {
@@ -2207,7 +2652,7 @@ interface DefaultExpressionTarget {
  * aggregates, windows, and subqueries are not.
  */
 export function validateDefaultExpression(sql: string, target: DefaultExpressionTarget): void {
-  const parser = new Parser(tokenize(sql), sql);
+  const parser = new Parser(tokenize(sql), sql, false, legacyParseHooks());
   const expression = parser.parseExpression();
   const hasSubquery = (value: Expression): boolean =>
     value.kind === "subquery" ||
@@ -2257,7 +2702,12 @@ export function validateDefaultExpression(sql: string, target: DefaultExpression
  * than a re-rendered plan: the catalog stores what was written, and every read compiles it
  * through the same route any other statement takes.
  */
-function parseCreateView(sql: string, tokens: Token[], orReplace: boolean): CompiledStatement {
+function parseCreateView(
+  sql: string,
+  tokens: Token[],
+  orReplace: boolean,
+  legacy: LegacyParseHooks | undefined,
+): CompiledStatement {
   const cursor = orReplace ? 3 : 1;
   const keywordAt = (index: number, word: string): boolean => {
     const token = tokens[index];
@@ -2278,11 +2728,15 @@ function parseCreateView(sql: string, tokens: Token[], orReplace: boolean): Comp
   const view = name.text;
   const text = sql.slice(body.start).trim();
   // Compiling now means a broken view fails where it is written, not on the first read.
-  compileQuery(text);
+  compileQueryInternal(text, {}, legacy);
   return { kind: "create-view", view, sql: text, ...(orReplace ? { orReplace: true } : {}) };
 }
 
-function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
+function parseCreateTrigger(
+  text: string,
+  tokens: Token[],
+  legacy: LegacyParseHooks | undefined,
+): CompiledStatement {
   let cursor = 2;
   const keywordAt = (index: number, keyword: string): boolean => {
     const token = tokens[index];
@@ -2369,7 +2823,7 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
       if (rewrite === undefined) continue;
       sql = `${sql.slice(0, rewrite.start - sliceStart)}?${sql.slice(rewrite.end - sliceStart)}`;
     }
-    const compiled = compileStatement(sql);
+    const compiled = compileStatementInternal(sql, legacy);
     if (compiled.kind !== "insert" && compiled.kind !== "update" && compiled.kind !== "delete") {
       throw new TypeError("Trigger bodies support INSERT, UPDATE, and DELETE statements");
     }
@@ -2399,6 +2853,21 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
  * leading keyword fails explicitly.
  */
 export function compileStatement(sql: string): CompiledStatement {
+  return compileStatementInternal(sql, legacyParseHooks());
+}
+
+/**
+ * Native 1.0 statement parse entry: avoids 0.x runtime hooks so 1.0 bundles tree-shake the 0.x
+ * scalar runtime completely.
+ */
+export function compileNativeStatement(sql: string): CompiledStatement {
+  return compileStatementInternal(sql, undefined);
+}
+
+function compileStatementInternal(
+  sql: string,
+  legacy: LegacyParseHooks | undefined,
+): CompiledStatement {
   validateSqlSource(sql);
   const { text, offset } = normalizeQuerySql(sql);
   if (text.length === 0) throw new SqlCompileError("Enter a SQL statement", offset, 0);
@@ -2445,19 +2914,19 @@ export function compileStatement(sql: string): CompiledStatement {
       return { kind: "show", name: setting };
     }
     if (keyword === "MERGE") {
-      parser = new Parser(tokens, text);
+      parser = new Parser(tokens, text, false, legacy);
       const statement = parser.parseMerge();
       if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
       return statement;
     }
     if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE") {
-      parser = new Parser(tokens);
+      parser = new Parser(tokens, "", false, legacy);
       const statement = parser.parseMutation(keyword);
       if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
       return statement;
     }
     if (keyword === "CREATE") {
-      if (isTriggerDdl) return parseCreateTrigger(text, tokens);
+      if (isTriggerDdl) return parseCreateTrigger(text, tokens, legacy);
       // TEMP, TEMPORARY, UNLOGGED, GLOBAL, LOCAL: every table here lives in one database with
       // one durability, so the persistence modifiers document intent and change nothing.
       while (
@@ -2509,9 +2978,9 @@ export function compileStatement(sql: string): CompiledStatement {
       }
       const viewAt = second?.text.toUpperCase() === "OR" ? 3 : 1;
       if (tokens[viewAt]?.kind === "identifier" && tokens[viewAt].text.toUpperCase() === "VIEW") {
-        return parseCreateView(text, tokens, viewAt === 3);
+        return parseCreateView(text, tokens, viewAt === 3, legacy);
       }
-      parser = new Parser(tokens, text);
+      parser = new Parser(tokens, text, false, legacy);
       if (
         second?.kind === "identifier" &&
         (second.text.toUpperCase() === "INDEX" || second.text.toUpperCase() === "UNIQUE")
@@ -2523,7 +2992,7 @@ export function compileStatement(sql: string): CompiledStatement {
       return statement;
     }
     if (keyword === "ALTER") {
-      parser = new Parser(tokens, text);
+      parser = new Parser(tokens, text, false, legacy);
       return parser.parseAlterTable();
     }
     if (keyword === "DROP") {
@@ -2538,13 +3007,13 @@ export function compileStatement(sql: string): CompiledStatement {
           named = tokens[at];
         if (named?.kind === "identifier" && named.quoted !== true)
           tokens[at] = { ...named, text: named.text.toLowerCase() };
-        parser = new Parser(tokens, text);
+        parser = new Parser(tokens, text, false, legacy);
         const statement = parser.parseDropTable();
         rememberCatalogDrop(statement, second.text.toUpperCase() === "TYPE" ? "type" : "sequence");
         return statement;
       }
       if (second?.kind === "identifier" && second.text.toUpperCase() === "VIEW") {
-        parser = new Parser(tokens);
+        parser = new Parser(tokens, "", false, legacy);
         return parser.parseDropView();
       }
       const name = tokens[2];
@@ -2552,17 +3021,17 @@ export function compileStatement(sql: string): CompiledStatement {
         return { kind: "drop-trigger", name: name.text };
       }
       if (second?.kind === "identifier" && second.text.toUpperCase() === "TABLE") {
-        parser = new Parser(tokens);
+        parser = new Parser(tokens, "", false, legacy);
         return parser.parseDropTable();
       }
       if (second?.kind === "identifier" && second.text.toUpperCase() === "INDEX") {
-        parser = new Parser(tokens);
+        parser = new Parser(tokens, "", false, legacy);
         return parser.parseDropIndex();
       }
       throw new TypeError("DROP supports: DROP TABLE, DROP VIEW, DROP INDEX, DROP TRIGGER");
     }
     if (keyword === "WITH") {
-      parser = new Parser(tokens);
+      parser = new Parser(tokens, "", false, legacy);
       const statement = parser.parseStatementWithCtes();
       if (statement !== undefined) {
         if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
@@ -2571,7 +3040,7 @@ export function compileStatement(sql: string): CompiledStatement {
       // Plain WITH ... SELECT: fall through to the ordinary query route below.
       parser = undefined;
     }
-    const plan = compileQuery(text);
+    const plan = compileQueryInternal(text, {}, legacy);
     return plan.parameterCount === undefined
       ? { kind: "select", sql: text }
       : { kind: "select", sql: text, parameterCount: plan.parameterCount };
@@ -4288,7 +4757,7 @@ export function prepareColumnarShape(
   columnsOf: (tableName: string) => readonly string[] | undefined,
 ): CompiledQuery {
   const diagnostic = needsTypeAnalysis(plan);
-  plan = bindPendingSelectShapes(plan, columnsOf);
+  plan = bindNativePendingSelectShapes(plan, columnsOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   if (!diagnostic) plan = expandQualifiedWildcards(plan, columnsOf);
@@ -5524,7 +5993,7 @@ function datetimeTypeKindOnce(
         default:
           break;
       }
-      const simple = simpleScalarFunctions.get(name);
+      const simple = simpleScalarFunctionMeta.get(name);
       if (simple?.returns === "date" || simple?.returns === "interval") return simple.returns;
       if (simple?.returns === "argument") return first === undefined ? undefined : kind(first);
       return undefined;
@@ -7787,7 +8256,7 @@ function generateSeriesSource(
     }
   }
   const step: Expression = given ?? { kind: "literal", value: 1 };
-  if (seriesStepIsZero(step) && !recordDeclaredTypes)
+  if (!recordDeclaredTypes && seriesStepIsZero(step))
     throw new TypeError("GENERATE_SERIES step size cannot equal zero");
   // PostgreSQL's timestamp series returns `timestamp` when both bounds are timestamps without
   // time zone, and `timestamp with time zone` otherwise; only the text of a value shows which.
@@ -8726,6 +9195,7 @@ class Parser {
     private readonly tokens: Token[],
     text = "",
     private readonly parsingTypeModifiers = false,
+    private readonly legacy?: LegacyParseHooks,
   ) {
     this.text = text;
   }
@@ -9287,7 +9757,7 @@ class Parser {
     }
     for (const check of checks) {
       for (const reference of expressionColumnNames(
-        compileCheckExpression(check.sql, check.name),
+        compileCheckExpressionInternal(check.sql, check.name, this.legacy),
       )) {
         const column = reference.split(".").at(-1) ?? reference;
         if (!declared.has(column)) {
@@ -9302,9 +9772,10 @@ class Parser {
         throw new TypeError(`Generated column ${column.name} cannot also have a DEFAULT`);
       }
       if (column.generatedValue === undefined) continue;
-      const expression = compileCheckExpression(
+      const expression = compileCheckExpressionInternal(
         column.generatedValue.sql,
         `generated ${table}.${column.name}`,
+        this.legacy,
       );
       const exactNames = (node: Expression): string[] =>
         node.kind === "column"
@@ -9767,7 +10238,9 @@ class Parser {
     // Parse the whole modifier list before resolving it: IF NOT EXISTS skips type resolution,
     // but never skips SQL syntax. The separate parser keeps placeholders and function flags
     // inside the modifier list out of the surrounding statement.
-    const syntax = this.parsingTypeModifiers ? this : new Parser(this.tokens, this.text, true);
+    const syntax = this.parsingTypeModifiers
+      ? this
+      : new Parser(this.tokens, this.text, true, this.legacy);
     syntax.#index = this.#index;
     const modifiers: Array<string | null> = [];
     let end: number;
@@ -10031,7 +10504,7 @@ class Parser {
           : this.#deleteStatement();
     this.#take("eof");
     this.#publishDeclarations(statement);
-    resolveStatementExactNumericConstants(statement);
+    this.legacy?.resolveStatementExactNumericConstants(statement);
     return statement;
   }
 
@@ -10077,12 +10550,16 @@ class Parser {
       // parenthesized member; ON CONFLICT then applies to the produced rows as it does to VALUES.
       const insertSource = this.#queryExpression("(insert select)");
       if (this.#hasInvalidNumericTarget) requireTypeAnalysis(insertSource);
-      annotatePlanTimestampText(insertSource);
-      annotatePlanIntegerDivision(insertSource);
-      resolvePlanExactNumericConstants(insertSource);
+      if (this.legacy !== undefined) {
+        this.legacy.annotatePlanTimestampText(insertSource);
+        this.legacy.annotatePlanIntegerDivision(insertSource);
+        this.legacy.resolvePlanExactNumericConstants(insertSource);
+      }
       const query = planHasPendingSelectShapes(insertSource)
         ? insertSource
-        : optimizePlan(insertSource);
+        : this.legacy !== undefined
+          ? this.legacy.optimizePlan(insertSource)
+          : optimizeNativePlan(insertSource);
       if (recordDeclaredTypes) copyCatalogDeclarations(insertSource, query);
       // A set operation or VALUES source projects `*` over its members until execution; the
       // materialized result is checked against the column list then, like every other source.
@@ -10450,7 +10927,7 @@ class Parser {
     }
     this.#take("eof");
     const statement: CompiledStatement = { kind: "merge", table, alias, source, on, branches };
-    resolveStatementExactNumericConstants(statement);
+    this.legacy?.resolveStatementExactNumericConstants(statement);
     return statement;
   }
 
@@ -10624,14 +11101,21 @@ class Parser {
       recordDeclaredTypes &&
       expressionColumns(expression).length === 0 &&
       !hasAggregate(expression)
-    )
-      return { expression: resolveStatementExpression(expression) };
+    ) {
+      return {
+        expression:
+          this.legacy !== undefined
+            ? this.legacy.resolveStatementExpression(expression)
+            : expression,
+      };
+    }
     if (containsParameter(expression)) {
       throw new TypeError(`${label} take a bare ? placeholder or a constant expression`);
     }
     if (hasAggregate(expression) || expressionColumns(expression).length > 0) {
       throw new TypeError(`${label} must be constant expressions`);
     }
+    if (this.legacy === undefined) return { expression };
     // A scalar subquery is a value the statement reads when it runs, like the statement clock.
     const needsExecution = (value: Expression): boolean =>
       value.kind === "subquery" ||
@@ -10643,9 +11127,9 @@ class Parser {
           volatileScalarFunctionNames.has(value.name))) ||
       childExpressions(value).some(needsExecution);
     if (needsExecution(expression)) {
-      return { expression: resolveStatementExpression(expression) };
+      return { expression: this.legacy.resolveStatementExpression(expression) };
     }
-    return asQueryValue(evaluate(resolveStatementExpression(expression), {}));
+    return asQueryValue(this.legacy.evaluate(this.legacy.resolveStatementExpression(expression)));
   }
 
   #unionMember(
@@ -11777,112 +12261,10 @@ class Parser {
         this.#expectPunctuation(")");
         const alias = this.#sourceAlias();
         if (alias === undefined) throw new TypeError("JSON_TABLE requires an alias");
-        const raw = externalSqlDomainValue(evaluate(document, {}));
-        if (typeof raw !== "string") throw new TypeError("JSON_TABLE document must be JSON text");
-        let parsed: unknown;
-        try {
-          parsed = parseJsonValue(raw);
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error;
-          throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
-        }
-        const members =
-          rowPath === "$"
-            ? [parsed]
-            : rowPath === "$[*]" && Array.isArray(parsed)
-              ? parsed
-              : (() => {
-                  throw new TypeError("JSON_TABLE row path supports $ and $[*]");
-                })();
-        const blockFor = (member: unknown, empty = false): CompiledQuery => ({
-          sql: "(json table row)",
-          base: noFromSource(),
-          joins: [],
-          select: columns.map((column) => {
-            const selected = jsonAtPath(boundedJsonText(member, false), column.path, "JSON_TABLE");
-            const value =
-              empty && recordDeclaredTypes
-                ? null
-                : empty
-                  ? column.sqlDomain?.kind === "numeric"
-                    ? jsonTableColumnValue(column, 0)
-                    : column.type === "number"
-                      ? 0
-                      : column.type === "boolean"
-                        ? false
-                        : column.type === "datetime"
-                          ? new Date(0)
-                          : ""
-                  : jsonTableColumnValue(column, selected.found ? selected.value : null);
-            const literal: Expression = {
-              kind: "literal",
-              value,
-              ...(column.sqlDomain === undefined
-                ? {}
-                : { internalSqlValue: true as const, sqlDomain: column.sqlDomain }),
-            };
-            if (!recordDeclaredTypes) return { expression: literal, alias: column.name };
-            // JSON_TABLE declarations type every member, including NULL-only prefixes.
-            // Keep that provenance for lowering rather than resolving the UNION ALL's
-            // synthesized NULL literals as independent, unknown-typed SELECT expressions.
-            const domain = column.sqlDomain;
-            const target: Expression = {
-              kind: "literal",
-              value:
-                domain?.kind === "numeric"
-                  ? `numeric:${String(domain.precision ?? "")}:${String(domain.scale ?? "")}`
-                  : (domain?.kind ?? (column.integer === true ? "number-integer" : column.type)),
-              ...(column.declaredTypeName === undefined
-                ? {}
-                : { declaredTypeName: column.declaredTypeName }),
-              ...(column.declaredLength === undefined
-                ? {}
-                : { declaredLength: column.declaredLength }),
-              ...(column.withoutTimeZone === true ? { timestamp: true as const } : {}),
-            };
-            return {
-              expression: {
-                kind: "call" as const,
-                name: "CAST" as const,
-                arguments: [literal, target],
-              },
-              alias: column.name,
-            };
-          }),
-          predicates: empty
-            ? [
-                {
-                  left: { kind: "literal", value: false },
-                  operator: "IS TRUE",
-                  right: { kind: "literal", value: true },
-                },
-              ]
-            : [],
-          groupBy: [],
-          having: [],
-          orderBy: [],
-        });
-        const blocks =
-          members.length === 0 ? [blockFor(null, true)] : members.map((member) => blockFor(member));
-        const firstBlock = blocks[0];
-        if (firstBlock === undefined) throw new TypeError("JSON_TABLE requires a row source");
         const derived =
-          blocks.length === 1
-            ? firstBlock
-            : ({
-                sql: "(json table)",
-                base: {
-                  table: mint("json table", this.nextDerivedSequence()),
-                  alias: "json_table",
-                  union: { blocks, ops: blocks.slice(1).map(() => "union all" as const) },
-                },
-                joins: [],
-                select: [{ expression: { kind: "wildcard" as const }, alias: "*" }],
-                predicates: [],
-                groupBy: [],
-                having: [],
-                orderBy: [],
-              } satisfies CompiledQuery);
+          this.legacy !== undefined
+            ? this.legacy.jsonTable(document, rowPath, columns, this.nextDerivedSequence)
+            : nativeJsonTableBlock(document, rowPath, columns, this.nextDerivedSequence);
         return this.#derivedSource(derived, alias);
       }
     }
@@ -12565,9 +12947,28 @@ class Parser {
       if (!/[.eE]/.test(token.text) && Number.isSafeInteger(value)) {
         return { kind: "literal", value };
       }
+      if (this.legacy === undefined) {
+        if (!/^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/u.test(token.text)) {
+          throw new SqlCompileError(
+            `Invalid number: ${token.text}`,
+            token.start,
+            token.end - token.start,
+          );
+        }
+        if (/[.eE]/u.test(token.text) && Number.isFinite(value)) {
+          return { kind: "literal", value, exactText: token.text, decimal: true };
+        }
+        return {
+          kind: "literal",
+          value: tagDomainLiteral("numeric", token.text),
+          internalSqlValue: true,
+          sqlDomain: { kind: "numeric" },
+          exactText: token.text,
+        };
+      }
       let tagged: string;
       try {
-        tagged = exactNumericLiteral(token.text);
+        tagged = this.legacy.exactNumericLiteral(token.text);
       } catch (error) {
         throw new SqlCompileError(
           error instanceof Error ? error.message : `Invalid number: ${token.text}`,
@@ -12575,7 +12976,7 @@ class Parser {
           token.end - token.start,
         );
       }
-      const fits = exactNumericAsNumber(tagged);
+      const fits = this.legacy.exactNumericAsNumber(tagged);
       if (fits !== undefined) {
         return { kind: "literal", value: fits, exactText: token.text, decimal: true };
       }
@@ -12927,31 +13328,46 @@ class Parser {
       return { kind: "literal", value: null };
     }
     if (upper === "DATE" && this.#peek().kind === "string") {
+      const text = this.#take("string").text;
       return {
         kind: "literal",
-        value: dateDomainValue(this.#take("string").text),
+        value:
+          this.legacy !== undefined
+            ? this.legacy.dateDomainValue(text)
+            : tagDomainLiteral("date", text),
         internalSqlValue: true,
         sqlDomain: { kind: "date" },
       };
     }
     if ((upper === "TIMESTAMP" || upper === "DATETIME") && this.#peek().kind === "string") {
       const text = this.#take("string").text;
-      const value = timestampLiteral(text);
+      const value =
+        this.legacy !== undefined
+          ? this.legacy.timestampLiteral(text)
+          : nativeTimestampLiteral(text);
       if (recordDeclaredTypes) timestampLiteralSources.set(value, text.trim());
       return { kind: "literal", value, timestamp: true };
     }
     if (upper === "TIME" && this.#peek().kind === "string") {
+      const text = this.#take("string").text;
       return {
         kind: "literal",
-        value: timeDomainValue(this.#take("string").text),
+        value:
+          this.legacy !== undefined
+            ? this.legacy.timeDomainValue(text)
+            : tagDomainLiteral("time", text),
         internalSqlValue: true,
         sqlDomain: { kind: "time" },
       };
     }
     if (upper === "INTERVAL" && this.#peek().kind === "string") {
+      const text = this.#take("string").text;
       return {
         kind: "literal",
-        value: intervalDomainValue(this.#take("string").text),
+        value:
+          this.legacy !== undefined
+            ? this.legacy.intervalDomainValue(text)
+            : tagDomainLiteral("interval", text),
         internalSqlValue: true,
         sqlDomain: { kind: "interval" },
       };
@@ -13085,7 +13501,10 @@ class Parser {
           ) {
             throw new TypeError(`${upper} ${label} must be a constant`);
           }
-          return asQueryValue(evaluate(expression, {}));
+          if (this.legacy === undefined) {
+            throw new TypeError(`${upper} ${label} must be a constant`);
+          }
+          return asQueryValue(this.legacy.evaluate(expression));
         };
         const offsetExpression = lagArgs[1];
         let offset = 1;
@@ -13237,7 +13656,7 @@ class Parser {
       if (name === "JSON_ARRAYAGG" && args[0]?.kind === "wildcard") {
         throw new TypeError("JSON_ARRAYAGG requires a scalar value expression");
       }
-      const simple = simpleScalarFunctions.get(name);
+      const simple = simpleScalarFunctionMeta.get(name);
       if (simple !== undefined) {
         if (name === "AGE" && args.length === 1) {
           // AGE(x) is AGE(CURRENT_DATE, x): the statement clock, resolved once per statement.
@@ -13310,8 +13729,13 @@ class Parser {
       // The path is fixed at compile time, so a malformed one fails here rather than per row.
       if (name === "JSON_VALUE" || name === "JSON_QUERY" || name === "JSON_EXISTS") {
         const path = args[1];
-        if (!recordDeclaredTypes && path?.kind === "literal" && typeof path.value === "string") {
-          parseJsonPath(path.value, name);
+        if (
+          this.legacy !== undefined &&
+          !recordDeclaredTypes &&
+          path?.kind === "literal" &&
+          typeof path.value === "string"
+        ) {
+          this.legacy.parseJsonPath(path.value, name);
         }
       }
       if (
@@ -15097,6 +15521,61 @@ export function expandViewSources(
   return resolved;
 }
 
+function knownPlanningBoolean(node: Expression): boolean | null | undefined {
+  if (node.kind === "literal") {
+    if (node.value === null) return null;
+    if (typeof node.value === "boolean") return node.value;
+    return undefined;
+  }
+  if (node.kind === "not") {
+    const inner = knownPlanningBoolean(node.operand);
+    return inner === undefined || inner === null ? inner : !inner;
+  }
+  if (node.kind === "logical") {
+    const left = knownPlanningBoolean(node.left);
+    if (node.operator === "and") {
+      if (left === false) return false;
+      const right = knownPlanningBoolean(node.right);
+      if (right === false) return false;
+      if (left === undefined || right === undefined) return undefined;
+      return left === true && right === true ? true : null;
+    }
+    if (left === true) return true;
+    const right = knownPlanningBoolean(node.right);
+    if (right === true) return true;
+    if (left === undefined || right === undefined) return undefined;
+    return left === false && right === false ? false : null;
+  }
+  if (node.kind === "condition") {
+    const op = node.operator;
+    if (op === "IS TRUE") return knownPlanningBoolean(node.left);
+    if (node.left.kind !== "literal") return undefined;
+    const lv = node.left.value;
+    if (typeof lv === "number" && !Number.isSafeInteger(lv)) return undefined;
+    if (op === "IS NULL") return lv === null;
+    if (op === "IS NOT NULL") return lv !== null;
+    if (node.right.kind !== "literal") return undefined;
+    const rv = node.right.value;
+    if (typeof rv === "number" && !Number.isSafeInteger(rv)) return undefined;
+    if (op === "IS NOT DISTINCT FROM") return lv === rv;
+    if (op === "IS DISTINCT FROM") return lv !== rv;
+    if (lv === null || rv === null) return null;
+    if (
+      typeof lv !== typeof rv ||
+      (typeof lv !== "number" && typeof lv !== "string" && typeof lv !== "boolean")
+    )
+      return undefined;
+    if (op === "=") return lv === rv;
+    if (op === "!=" || op === "<>") return lv !== rv;
+    if (op === "<") return lv < rv;
+    if (op === "<=") return lv <= rv;
+    if (op === ">") return lv > rv;
+    if (op === ">=") return lv >= rv;
+    return undefined;
+  }
+  return undefined;
+}
+
 /** Admission inspects planned expression subqueries too; it never executes these bodies.
  * A constant CASE/COALESCE arm that planning discards must not contribute a hidden view lock.
  */
@@ -15110,19 +15589,7 @@ export function expandRowLockCteViews(
     else if (node.kind === "case") {
       for (const branch of node.branches) {
         expression(branch.when);
-        let known: boolean | null | undefined;
-        try {
-          known = evaluateBooleanExpression(branch.when, (value) => {
-            if (
-              value.kind !== "literal" ||
-              (typeof value.value === "number" && !Number.isSafeInteger(value.value))
-            )
-              throw new TypeError("not a known planning constant");
-            return value.value;
-          });
-        } catch {
-          /* Keep every arm when the condition is not a known constant. */
-        }
+        const known = knownPlanningBoolean(branch.when);
         if (known === false || known === null) continue;
         expression(branch.then);
         if (known === true) return;
@@ -15332,6 +15799,22 @@ export function bindPendingSelectShapes(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
 ): CompiledQuery {
+  return bindPendingSelectShapesInternal(plan, columnsOf, optimizePlan);
+}
+
+/** Native 1.0 wildcard-binding entry (uses `optimizeNativePlan` to avoid 0.x constant folding). */
+export function bindNativePendingSelectShapes(
+  plan: CompiledQuery,
+  columnsOf: (tableName: string) => readonly string[] | undefined,
+): CompiledQuery {
+  return bindPendingSelectShapesInternal(plan, columnsOf, optimizeNativePlan);
+}
+
+function bindPendingSelectShapesInternal(
+  plan: CompiledQuery,
+  columnsOf: (tableName: string) => readonly string[] | undefined,
+  optimize: (plan: CompiledQuery) => CompiledQuery,
+): CompiledQuery {
   if (!planHasPendingSelectShapes(plan)) return plan;
   const bound = clonePlanRoot(plan);
   const diagnostic = needsTypeAnalysis(bound);
@@ -15502,7 +15985,7 @@ export function bindPendingSelectShapes(
   }
 
   const lowered = bindBlock(bound);
-  return preserveUnoptimizedShape ? lowered : optimizePlan(lowered);
+  return preserveUnoptimizedShape ? lowered : optimize(lowered);
 }
 
 /** Whether any block of the plan still carries an unresolved NATURAL join marker. */

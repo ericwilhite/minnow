@@ -1,5 +1,9 @@
 /** A real worker transport that reports progress forever without completing one request. */
-import { protocolVersion, type RpcRequest, type RpcResponse } from "@minnowdb/core/worker-protocol";
+import {
+  protocolVersion,
+  type RpcRequest,
+  type RpcResponse,
+} from "../src/worker-protocol/index.js";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const keepalives = new Set<ReturnType<typeof setInterval>>();

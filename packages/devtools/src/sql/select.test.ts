@@ -1,7 +1,8 @@
-import { MinnowDatabase, type QueryRow } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MinnowDatabase } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { describe, expect, it } from "vitest";
-import { toCatalog, type TableInfo } from "../explorer/catalog.js";
+import { toCatalogFromDescription, type TableInfo } from "../explorer/catalog.js";
+import type { QueryRow } from "../types.js";
 import type { Filter } from "../explorer/filters.js";
 import { buildCountQuery, buildPageQuery, cursorFrom, pagingMode, type Sort } from "./select.js";
 
@@ -179,27 +180,20 @@ describe("against the engine", () => {
   const rowCount = 500;
 
   async function seeded(): Promise<{ database: MinnowDatabase; table: TableInfo }> {
-    const database = new MinnowDatabase(new MemoryBlockStore(), { rowsPerBlock: 64 });
-    await database.createTable({
-      name: "people",
-      uniqueKey: "id",
-      columns: [
-        { name: "id", type: "number" },
-        { name: "name", type: "string" },
-        { name: "city", type: "string", nullable: true },
-        { name: "joined", type: "datetime" },
-      ],
-    });
-    for (let index = 0; index < rowCount; index += 1) {
-      await database.insert("people", {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.execute(
+      "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, joined TIMESTAMPTZ NOT NULL)",
+    );
+    await database.insert(
+      "people",
+      Array.from({ length: rowCount }, (_, index) => ({
         id: index,
-        // Deliberately repetitive, so the key tiebreak is exercised rather than incidental.
         name: `person ${String(index % 25).padStart(2, "0")}`,
         city: index % 7 === 0 ? null : `city ${String(index % 5)}`,
         joined: new Date(Date.UTC(2026, 0, 1 + (index % 28))),
-      });
-    }
-    const [definition] = toCatalog(await database.listTables());
+      })),
+    );
+    const [definition] = toCatalogFromDescription(await database.describeCatalog());
     if (definition === undefined) throw new Error("missing table");
     return { database, table: definition };
   }
@@ -223,9 +217,10 @@ describe("against the engine", () => {
         limit,
       });
       const page = await database.query(sql);
-      collected.push(...page.rows);
-      if (page.rows.length < limit) return collected;
-      const last = page.rows[page.rows.length - 1];
+      const pageRows = page.rows() as unknown as QueryRow[];
+      collected.push(...pageRows);
+      if (pageRows.length < limit) return collected;
+      const last = pageRows[pageRows.length - 1];
       cursor = last === undefined ? undefined : cursorFrom(last, table, sort);
     }
   }
@@ -272,23 +267,17 @@ describe("against the engine", () => {
     const rows = await readAll(database, table, undefined, filters);
     const counted = await database.query(buildCountQuery(table, filters));
     expect(rows.length).toBeGreaterThan(0);
-    expect(counted.rows[0]?.row_count).toBe(rows.length);
+    expect(counted.rows()[0]?.row_count).toBe(rows.length);
   });
 
   it("cursors through a keyword-named column, which only qualifying makes parseable", async () => {
-    const database = new MinnowDatabase(new MemoryBlockStore(), { rowsPerBlock: 64 });
-    await database.createTable({
-      name: "logs",
-      uniqueKey: "id",
-      columns: [
-        { name: "id", type: "number" },
-        { name: "case", type: "string" },
-      ],
-    });
-    for (let index = 0; index < 120; index += 1) {
-      await database.insert("logs", { id: index, case: `case ${String(index % 7)}` });
-    }
-    const [table] = toCatalog(await database.listTables());
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.execute('CREATE TABLE logs (id INTEGER PRIMARY KEY, "case" TEXT NOT NULL)');
+    await database.insert(
+      "logs",
+      Array.from({ length: 120 }, (_, index) => ({ id: index, case: `case ${String(index % 7)}` })),
+    );
+    const [table] = toCatalogFromDescription(await database.describeCatalog());
     if (table === undefined) throw new Error("missing table");
     const sort: Sort = { column: "case", direction: "asc" };
     expect(pagingMode(table, sort)).toBe("keyset");
@@ -296,17 +285,20 @@ describe("against the engine", () => {
     expect(new Set(rows.map((row) => row.id)).size).toBe(120);
     const cases = rows.map((row) => String(row.case));
     expect(cases).toEqual([...cases].sort());
+    await database.close();
   });
 
   it("filters a datetime to the millisecond", async () => {
     const { database, table } = await seeded();
     const at = Date.UTC(2026, 0, 20, 10, 30, 0, 250);
-    await database.insert("people", {
-      id: rowCount,
-      name: "late",
-      city: null,
-      joined: new Date(at),
-    });
+    await database.insert("people", [
+      {
+        id: rowCount,
+        name: "late",
+        city: null,
+        joined: new Date(at),
+      },
+    ]);
     const after: Filter[] = [
       { column: "joined", type: "datetime", operator: ">", values: [new Date(at - 1)] },
     ];
@@ -334,24 +326,19 @@ describe("against the engine", () => {
   });
 
   it("pages a table whose names need quoting", async () => {
-    const database = new MinnowDatabase(new MemoryBlockStore(), { rowsPerBlock: 16 });
-    await database.createTable({
-      name: "odd names",
-      uniqueKey: "row id",
-      columns: [
-        { name: "row id", type: "number" },
-        { name: "order date", type: "datetime" },
-        { name: 'quo"te', type: "string", nullable: true },
-      ],
-    });
-    for (let index = 0; index < 50; index += 1) {
-      await database.insert("odd names", {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.execute(
+      'CREATE TABLE "odd names" ("row id" INTEGER PRIMARY KEY, "order date" TIMESTAMPTZ NOT NULL, "quo""te" TEXT)',
+    );
+    await database.insert(
+      "odd names",
+      Array.from({ length: 50 }, (_, index) => ({
         "row id": index,
         "order date": new Date(Date.UTC(2026, 0, 1, index % 5)),
         'quo"te': index % 3 === 0 ? null : `v${String(index)}`,
-      });
-    }
-    const [table] = toCatalog(await database.listTables());
+      })),
+    );
+    const [table] = toCatalogFromDescription(await database.describeCatalog());
     if (table === undefined) throw new Error("missing table");
     const sort: Sort = { column: "order date", direction: "asc" };
     expect(pagingMode(table, sort)).toBe("keyset");
@@ -360,5 +347,6 @@ describe("against the engine", () => {
     ]);
     expect(rows.map((row) => row["row id"])).toHaveLength(33);
     expect(new Set(rows.map((row) => row["row id"])).size).toBe(33);
+    await database.close();
   });
 });

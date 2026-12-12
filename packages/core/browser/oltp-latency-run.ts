@@ -4,9 +4,9 @@
  * the engine on the page and through the published worker, beside the raw IndexedDB floor of
  * the same browser. Timings are printed, never asserted; they are not published numbers.
  */
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
-import { MinnowDatabase } from "@minnowdb/core";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
+import { IndexedDbBlockStore } from "../src/storage/indexeddb.js";
+import { MinnowDatabase } from "../src/index.js";
 
 type StoreKind = "indexeddb" | "opfs";
 
@@ -109,7 +109,7 @@ export async function measureDirectIndexedDb(): Promise<OltpLatency> {
 /** The published worker, as an application uses it. */
 export async function measureWorker(kind: StoreKind): Promise<OltpLatency> {
   const client = new MinnowDatabaseClient(
-    new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" }),
+    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
     { store: { kind, name: `oltp-${crypto.randomUUID()}` } },
   );
   try {

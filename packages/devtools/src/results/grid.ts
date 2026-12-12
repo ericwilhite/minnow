@@ -1,4 +1,4 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { dateIsoString } from "../date-value.js";
 import { el, iconButton, icons } from "../dom.js";
 import { draggable } from "../panel/drag.js";

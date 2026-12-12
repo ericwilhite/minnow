@@ -11,14 +11,14 @@
  * corpus's own recorded results, so a browser-only divergence is reported as a plain failure
  * against ground truth rather than as a difference from Node.
  */
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { connectNativeWorkerClient } from "@minnowdb/core/client";
 import {
   SqlLogicFailure,
   parseSqlLogicTest,
   runSqlLogicTest,
   type SqlLogicDatabase,
   type SqlLogicRunStatistics,
-} from "@minnowdb/core/testing";
+} from "../src/testing/sqllogictest.js";
 
 export type SqlLogicStoreKind = "indexeddb" | "opfs" | "memory";
 
@@ -90,28 +90,36 @@ window.addEventListener("unhandledrejection", (event) =>
   pageErrors.push(event.reason instanceof Error ? event.reason.message : String(event.reason)),
 );
 
-function spawn(): Worker {
-  return new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+function spawn(kind: SqlLogicStoreKind, memoryMiB?: number): Worker {
+  const url = new URL("./published-worker.ts", import.meta.url);
+  url.searchParams.set("store", kind);
+  if (memoryMiB !== undefined) url.searchParams.set("memoryMiB", String(memoryMiB));
+  return new Worker(url, { type: "module" });
 }
 
 function uniqueName(prefix: string): string {
   return `${prefix}-${String(Date.now())}-${String(Math.random()).slice(2)}`;
 }
 
-function storeDescriptor(
-  kind: SqlLogicStoreKind,
-): { kind: "memory" } | { kind: "indexeddb"; name: string } | { kind: "opfs"; name: string } {
-  if (kind === "memory") return { kind };
-  return { kind, name: uniqueName(`sqllogictest-${kind}`) };
-}
-
 async function openDatabase(
   kind: SqlLogicStoreKind,
   timings: { statementMs: number; queryMs: number },
   progress: MutableSqlLogicBrowserProgress,
+  memoryMiB?: number,
 ): Promise<SqlLogicDatabase> {
-  const worker = spawn();
-  const client = new MinnowDatabaseClient(worker, { store: storeDescriptor(kind) });
+  const client = connectNativeWorkerClient({
+    database: uniqueName(`sqllogictest-${kind}`),
+    locks: navigator.locks,
+    createOwnerWorker: () => spawn(kind, memoryMiB),
+    openBroker: null,
+    context: () => ({
+      kind: "page",
+      visible: true,
+      platform: { mobile: false },
+      superseded: false,
+    }),
+    platform: { mobile: false },
+  });
   await client.ready();
   const startOperation = (kind: "statement" | "query", sql: string): void => {
     progress.operationsStarted++;
@@ -144,7 +152,29 @@ async function openDatabase(
       startOperation("query", sql);
       const started = performance.now();
       try {
-        return await client.query(sql, { memoize: false });
+        const res = await client.query(sql);
+        const seen = new Map<string, number>();
+        const columns = res.columns.map((c, idx) => {
+          const count = seen.get(c.name) ?? 0;
+          seen.set(c.name, count + 1);
+          return count === 0 ? c.name : `${c.name}#${String(idx)}`;
+        });
+        const tuples = res.tuples();
+        return {
+          columns,
+          columnDomains: res.columns.map(() => null),
+          rows: tuples.map((tuple) => {
+            const row: Record<string, unknown> = {};
+            for (let i = 0; i < columns.length; i++) {
+              const name = columns[i];
+              if (name === undefined) continue;
+              const value = tuple[i];
+              row[name] = value ?? null;
+            }
+            return row;
+          }) as never,
+          tuples: tuples.map((tuple) => tuple.map((v) => v ?? null)) as never,
+        } as never;
       } finally {
         timings.queryMs += performance.now() - started;
         settleOperation("query");
@@ -152,7 +182,7 @@ async function openDatabase(
     },
     close: async () => {
       progress.phase = "closing";
-      await client.close({ terminateWorker: true });
+      await client.close();
     },
   };
 }
@@ -197,7 +227,10 @@ export async function runSqlLogicTestInBrowser(
   let statistics: SqlLogicRunStatistics;
   let elapsedMs: number;
   try {
-    const database = await openDatabase(request.store, timings, progress);
+    // select5 contains 17-table join trees whose 16 simultaneous hash joins reserve ~133 MiB of
+    // fixed buffers, just above the 128 MiB default worker cap.
+    const memoryMiB = request.file.includes("select5") ? 256 : undefined;
+    const database = await openDatabase(request.store, timings, progress, memoryMiB);
     const started = performance.now();
     progress.phase = "running";
     reportProgress();

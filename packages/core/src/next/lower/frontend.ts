@@ -19,12 +19,11 @@ import type { NativeStatement } from "./statements.js";
 import { expandedRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
 import {
-  bindPendingSelectShapes,
+  bindNativePendingSelectShapes,
   childExpressions,
-  forEachBlockExpression,
   forEachNestedBlock,
-  compileQuery,
-  compileStatement,
+  compileNativeQuery,
+  compileNativeStatement,
   compileWithDeclaredTypes,
   expandNaturalJoins,
   expandRowReferences,
@@ -38,7 +37,7 @@ import {
   blockHasSubqueries,
   prepareColumnarShape,
 } from "../../engine/query.js";
-import { optimizePlan, qualifyCorrelatedReferences } from "../../engine/optimizer.js";
+import { optimizeNativePlan, qualifyCorrelatedReferences } from "../../engine/optimizer.js";
 import type { CompiledQuery } from "../../plan/model.js";
 
 /** The catalog facts the passes read, derived once per (catalog version) and cached. */
@@ -86,7 +85,7 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
 /** Parses one statement with declared widths (C5, R17.4). */
 export function parseStatement(text: string): NativeStatement {
   installWindowInputs();
-  const parsed = compileWithDeclaredTypes(() => compileStatement(text));
+  const parsed = compileWithDeclaredTypes(() => compileNativeStatement(text));
   const drop = catalogDrop(parsed);
   return parsed.kind === "drop-table" && drop
     ? {
@@ -113,7 +112,7 @@ export function parseAny(
 /** Parses a SELECT with declared widths. */
 export function parseQuery(text: string): CompiledQuery {
   installWindowInputs();
-  return compileWithDeclaredTypes(() => compileQuery(text));
+  return compileWithDeclaredTypes(() => compileNativeQuery(text));
 }
 
 /**
@@ -137,7 +136,11 @@ function bindQuotedIdentifiers(
     source.union?.blocks[0]?.select.map((item) => item.alias) ??
     source.windowed?.block.select.map((item) => item.alias) ??
     columnsOf(source.table);
-  const visit = (expression: import("../../plan/model.js").Expression): void => {
+  const outputAliases = new Set(plan.select.map((item) => item.alias));
+  const visit = (
+    expression: import("../../plan/model.js").Expression,
+    allowOutputAlias = false,
+  ): void => {
     const source = identifierSource(expression);
     if (expression.kind === "column" && source !== undefined) {
       const name = source.parts.at(-1) ?? "";
@@ -165,12 +168,28 @@ function bindQuotedIdentifiers(
       if (match !== undefined) {
         rememberRowField(expression, match.entry.alias, match.ordinal);
         expression.reference = `${match.entry.alias}.${name}`;
-      } else if (candidates.every((entry) => names(entry) !== undefined))
+      } else if (
+        !(allowOutputAlias && source.parts.length === 1 && outputAliases.has(name)) &&
+        candidates.every((entry) => names(entry) !== undefined)
+      )
         throw new PlanningError(`column "${name}" does not exist`, "42703");
     }
-    childExpressions(expression).forEach(visit);
+    childExpressions(expression).forEach((child) => visit(child, allowOutputAlias));
   };
-  forEachBlockExpression(plan, visit);
+  for (const item of plan.select) visit(item.expression, false);
+  for (const predicate of plan.predicates) {
+    visit(predicate.left, false);
+    visit(predicate.right, false);
+  }
+  for (const join of plan.joins) {
+    if (join.on !== undefined) visit(join.on, false);
+  }
+  for (const group of plan.groupBy) visit(group, true);
+  for (const predicate of plan.having) {
+    visit(predicate.left, false);
+    visit(predicate.right, false);
+  }
+  for (const order of plan.orderBy) visit(order.expression, true);
 }
 
 function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): CompiledQuery {
@@ -192,7 +211,7 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
       if (projection) {
         // Bind before projecting the historical prefix. Alias lists would make later
         // projection pruning look like a schema-width change to the shared front end.
-        body = bindPendingSelectShapes(body, columnsOf);
+        body = bindNativePendingSelectShapes(body, columnsOf);
         const wrapper = parseQuery("SELECT 1");
         const alias = mint("view source");
         wrapper.base = {
@@ -222,13 +241,15 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
   if (front.keys.size > 0)
     plan = extendGroupByWithKeyDependents(plan, (name) => front.keys.get(name), columnsOf);
-  plan = bindPendingSelectShapes(plan, columnsOf);
+  plan = bindNativePendingSelectShapes(plan, columnsOf);
   plan = expandRowReferences(plan, columnsOf);
   plan = mergeJoinColumns(plan, columnsOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   if (blockHasSubqueries(plan))
-    plan = optimizePlan(qualifyCorrelatedReferences(plan, front.columns), { resolvedNames: true });
+    plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
+      resolvedNames: true,
+    });
   checkHavingNames(plan, columnsOf);
   return prepareColumnarShape(plan, columnsOf);
 }

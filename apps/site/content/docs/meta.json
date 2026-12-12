@@ -1,20 +1,23 @@
 {
   "title": "Documentation",
   "pages": [
+    "---Get Started---",
     "index",
     "installation",
     "first-query",
+    "---Build---",
     "sql",
     "schema",
     "adapters",
     "extensions",
+    "---Production---",
     "engine",
     "storage",
     "devtools",
-    "comparison",
-    "changelog",
     "---Reference---",
+    "comparison",
     "conformance",
-    "reference"
+    "reference",
+    "changelog"
   ]
 }

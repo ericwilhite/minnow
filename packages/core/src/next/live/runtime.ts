@@ -644,6 +644,10 @@ export class LiveRuntime {
       await run.done.catch(() => undefined);
       await run.cleaned?.catch(() => undefined);
       this.#free(bytes);
+    } finally {
+      entry.session?.close();
+      entry.session = null;
+      entry.plan = null;
     }
   }
   #releaseBaseline(entry: Entry): void {

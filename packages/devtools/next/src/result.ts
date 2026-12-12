@@ -1,7 +1,7 @@
 /** Positional, caller-owned result presentation. Exact values remain in the Result. */
 import { resultCell } from "../../../core/dist/next/owner/result.js";
 import type { Result, Value } from "../../../core/dist/next/owner/api.js";
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../../dist/types.js";
 import { createGrid, type GridColumn } from "../../dist/results/grid.js";
 
 export const NATIVE_PREVIEW_ROWS = 1000;

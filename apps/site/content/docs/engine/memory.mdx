@@ -1,277 +1,73 @@
 ---
-title: Memory
-description: The execution budget, spilling, and the buffer pool.
+title: Memory & cancellation
+description: Understand Minnow's single memory cap, automatic disk spilling, AbortSignal cancellation, and live memoryStats().
 ---
 
-A browser tab does not get to use all the memory it likes. Two separate mechanisms keep a database
-inside a bound you choose: a per-execution budget with spilling, and a byte-bounded cache of
-decoded blocks.
+Browser tabs have strict memory limits and no graceful OOM handler — if a database allocates without bounds, the browser kills the whole tab. Minnow prevents that with a **single hard working-memory cap** enforced by a central governor.
 
-## The execution budget
+## One cap: `memoryLimitBytes`
 
-Every statement has a 64 MiB modeled execution budget by default. Override it for one statement:
+By default, Minnow caps its working memory at **128 MiB** (`134_217_728` bytes). You can raise or lower it when opening the database or booting the worker:
 
 ```ts
-await db.query(sql, { executionMemoryBudgetBytes: 32 * 1024 * 1024 });
-```
-
-The budget covers the modeled vectors, row-index arrays, grouping and result payloads, and
-ordering buffers — the parts the engine allocates and can therefore account for. It does not cover
-JavaScript container overhead, the lifetime of the result you are handed, or the browser's own
-allocator overhead.
-
-When an operator would exceed the budget, it **spills** to storage and continues. A sort, a hash
-join, or a grouping over more data than fits writes runs to temporary pages and merges them. The
-query gets slower; it does not fail.
-
-If a statement cannot proceed even with spilling, it throws `QueryMemoryBudgetError` rather than
-letting the tab die.
-
-The `Streamed mutation replay` label identifies the state needed to apply updates, deletes,
-and upserts during a scan: a bitmap with one bit per historical scan row, and about eight bytes
-per row an update or upsert changed. Repeated replacements discard superseded patches, and
-temporary data is released between scan windows. A query keeps those patches only while they fit
-a quarter of its budget. Past that, it replays them one range of rows at a time as the scan
-reaches each range, so a large unmerged delta makes a query slower, never a failed one, and the
-table is queued for [compaction](/docs/storage/maintenance#deletes-and-updates-before-compaction).
-Only the bitmap must always fit: one bit per row, 64 MiB for half a billion rows.
-
-```ts
-import { QueryMemoryBudgetError } from "@minnowdb/core";
-```
-
-## Measuring what a query used
-
-```ts
-await db.query(sql, {
-  memoize: false,
-  onStats: (stats) => {
-    console.log(stats);
-  },
+const db = await MinnowDatabase.open({
+  backend,
+  memoryLimitBytes: 64 * 1024 * 1024, // 64 MiB
 });
 ```
 
-The engine can report its own peak because it reserves before it allocates — a measurement neither
-the storage layer nor a caller could take from outside. `MinnowDatabaseClient` routes the callback
-as a worker event, so the same option works without trying to clone the function. A result-memo hit
-reports a peak of `0` because it performs no new query execution. A SELECT through
-`execute(sql, params, { onStats })` reports the same way.
+Every major consumer in the engine is accounted under this one cap:
 
-## Cancelling a query
+- Live and flushing memtables
+- Decoded page and metadata caches
+- Active query operators (hash joins, grouped aggregations, sorts, window functions, JSON workspaces, and batch write buffers)
+- Retained live-query stores
 
-`query()`, `queryCursor()`, `execute()`, and queries inside `write()` accept an `AbortSignal`:
+Once a query completes and transfers its `Result` to your app, those result buffers belong to your application code (not the engine's working cap).
 
-```ts
-const controller = new AbortController();
-const result = db.query(sql, { signal: controller.signal });
+## Automatic spilling to storage
 
-controller.abort();
-await result; // rejects; no partial QueryResult is returned
-```
+When a large `ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, or window function needs more memory than fits in `memoryLimitBytes`, Minnow spills temporary runs to scratch extents on storage and merges them in bounded passes instead of failing.
 
-The signal is checked between bounded scan, execution, and spill-storage batches. Cancellation
-in the direct engine releases the reader lease and removes temporary spill pages before rejection.
-The worker client rejects locally and sends a cancellation frame; worker cleanup follows asynchronously, so an ordinary materialized query does not need a cursor handle just
-to be cancellable. A SELECT through `execute()` cancels exactly like a `query()`; any other
-statement checks the signal once before it starts running, so an already-aborted `execute()`
-never mutates anything, and a mutation that has begun publishes completely or fails. Losing its worker reply can leave
-the outcome unknown; see [worker deadlines and cancellation](/docs/engine/workers).
+Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as an extreme cap with very wide rows or a very deep multi-way join tree (e.g. 17+ simultaneous hash joins under the default 128 MiB cap) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
 
-In the 1.0 rebuild, a write that needs memory held elsewhere waits for it instead of failing,
-when that memory can return: memory another query or result holds for a while, or the write
-path's background work queued ahead of it. A write that could never fit beside what its own
-statement keeps (its grants, the memory its snapshots keep from release, and the write path's
-memory while it holds the writer turn) and beside the work served before it is refused with
-SQLSTATE 53200 at once. A result your application keeps open while it awaits its own write can
-therefore make that write wait until the result is released; aborting the write's signal ends the
-wait with the signal's reason (an `AbortError` unless you abort with a reason of your own; a reason
-that is not an `Error` can arrive wrapped in one), and nothing of the write is kept. Other
-listeners on your signal cannot change this: one that stops the abort event's propagation still
-lets the write be cancelled, whether it was waiting to be sent or running. A write aborted before
-it is sent, also while the database client copies its parameters, is never sent. Two statements that each keep memory
-the other needs do not wait for each other: the one that asked last is refused with SQLSTATE
-53200 when they come to need each other's memory, whether that is when it asks or later, while
-it waits (another transaction's snapshot came to keep more), and the other goes on. Where a statement's
-snapshots keep memory inside an account another piece of work owns, the check counts it on both
-sides, so the statement may be refused with SQLSTATE 53200 earlier than it had to be. It is never
-left waiting for memory that cannot return: when the memory it could get falls below what it asks,
-it is refused at once. An insert asks for its memory a step at a time, before the step stores
-anything: its rows, its index keys, and the buffer that encodes those keys and its foreign keys'
-keys, counted at its largest. That buffer takes at most about 1.5 MiB, except that a single key
-larger than 1 MiB is held alone and may take twice its size. The buffer goes back to 4 KiB once a
-statement's keys are used, so nothing of it stays held between statements.
+## Deletion-mark accounting
 
-Opening a database after a crash works the same way. The rows written since the last flush are
-replayed from the log and stay in memory until the open finishes, with the deletes and index
-builds logged beside them, and replay waits for memory another holder is using. Each step of
-replay asks for its memory before it stores anything, sized from what it stores and from the copies
-it makes on the way: a logged commit is read and decoded before its rows are stored, so a large
-value is in memory twice for a moment: its logged bytes, which its decoded values view, beside
-the buffer it fills. A logged delete's index keys stay in the one copy decoding makes and are read
-from there, with no array for each key. One 9 MiB value
-needs a 34 MiB cap to replay, and one 14 MiB value a 39 MiB cap. An index build reads only the
-columns it indexes, from stored groups and from rows still in memory, asks for its working memory
-before it builds it, and keeps one stored group's details at a time: beyond its rows, it holds a
-list of the table's segments, 256 bytes for each, and nothing else that grows with the number of
-groups. A delete keeps a mark for each row it deletes, of rows still in memory as of rows in
-stored groups, until a flush folds the marks into the groups' bitmaps. The marks of each memtable
-and each stored group live in a table of 16-byte slots that is at most three quarters full and
-doubles as it grows, and every time a table grows its new size is counted before it is made, with
-the old one until it goes. A table's first mark costs 512 bytes: the table's 128, its slot array's
-256 and eight slots. Beyond that a mark costs from about 21 to 43 bytes, all of it counted, in
-replay as in an ordinary write. A table whose marks were partly pruned keeps its capacity until
-it next grows, so it may hold far more than its remaining marks need. A step that adds rows to
-the newest block of rows in memory first checks a coarse bound that reads none of the step's rows:
-it looks only at the table's columns and indexes and the sizes of the step's text (the buffers a
-column makes only when needed counted at their largest, a growing text buffer at three times what
-it needs). Its cost does not grow with the rows' values, though pricing an index's in-memory key
-list still takes a few steps more as that list grows. When the memory replay already holds covers
-it, the step runs at once, and it uses exactly the memory it would otherwise. When
-there is room at once, a step asks for a quick upper bound of what it stores (every index key new,
-text keys at twice their size). Over a table with indexes, a bound above 1 MiB is kept only when
-the step's index keys and the growth of the in-memory key lists they join each stay under
-256 KiB, as with wide rows and narrow keys; otherwise shared keys could make the bound far larger
-than the step, and it is sized exactly as below. If that does not
-fit at the memory cap, the open is refused with SQLSTATE 53200 (`MINNOW_MEMORY_ADMISSION`) and a
-message saying how much memory the replay needs and how much the cap leaves for it. The amount is
-replay's actual peak plus at most what one step may ask beyond what it uses. From its first insert
-into a table with indexes, or its first index build, until it ends, replay holds one buffer to find a step's keys among those
-already in memory, whether or not a step needs it, across every table it replays: room for the
-longest key the indexes accept, plus a record of the keys it found so they are not encoded again
-(about 55 KiB for a text secondary index, 64 KiB for a text primary key; the widest table's). It
-counts in the peak. A step of up to
-2,048 rows is sized exactly by its rows' bytes, its index keys as they are encoded (a key shared
-by several rows once, inserted or deleted, a key the index already holds in memory as one more
-entry for it, a row with a NULL in any key column not at all, however long its other values),
-and each buffer as
-it grows, in the order its values arrive (a NULL among text values grows no text buffer; a block's
-columns grow one after another, each beside the ones before it at their final size; a step that
-fills the newest block of rows and starts the next grows the first block's buffers before the next
-block's; the index keys of the rows it
-inserts go in once those rows are in, one index after another, each index growing beside the
-ones filled before it), but for three
-parts sized at their most: the buffer that encodes its index keys (up to 1.5 MiB, when its parts
-peak apart), the index leaves its rows may split (per index, about 1.2 MiB, plus 16 bytes for
-every 32 entries the index already holds in memory: about 1.6 MiB at a million), and the list of
-NULLs a block of rows makes at its first NULL (256 bytes a column for each block the step adds
-rows to, counted even when no NULL arrives, except in a BIGINT, TIME, TIMESTAMP, NUMERIC or
-INTERVAL column, which counts it only when the step brings it a NULL). So a cap a
-little above the peak can still be refused, by at most that much. Reads that replay makes from
-stored rows (an index build's) read one stored group at a time, each with no more memory than it
-was given; when one runs out of that memory it is tried again with more, so the amount a refusal
-names is no more than the replay needs. Nothing is
-lost: the log is untouched, and opening with a larger memory cap replays every row. Aborting the
-open's signal while replay waits stops it the same way; the next open replays from the start.
+In-memory deletion marks are held in a table of 16-byte slots that is at most three quarters full and doubles as it grows. A table's first mark costs 512 bytes: the table's 128, its slot array's 256 and eight slots. At steady state, a mark costs from about 21 to 43 bytes depending on how recently the table doubled. A table whose marks were partly pruned keeps its capacity until compaction retires the table's deleted runs.
 
-## The buffer pool
+## Cancelling queries and writes
 
-Separately from execution, decoded blocks are cached so a warm scan does not re-read and
-re-decompress storage:
+Pass an `AbortSignal` to any `query()`, `execute()`, `cursor()`, `transaction()`, or batch write call:
 
 ```ts
-const db = new MinnowDatabase(store, { bufferPoolBytes: 64 * 1024 * 1024 });
-db.bufferPoolStats(); // what is resident right now
+const ac = new AbortController();
+setTimeout(() => ac.abort(), 5_000);
+
+try {
+  const res = await db.query(`SELECT * FROM orders ORDER BY total DESC`, [], {
+    signal: ac.signal,
+  });
+  console.log(res.rowCount);
+} catch (error) {
+  if (error instanceof Error && error.name === "AbortError") {
+    console.log("Query timed out");
+  }
+}
 ```
 
-It holds decoded blocks, ready-to-read column batches, recorded value ranges, and reusable
-subquery results. Every entry belongs to an exact block or table version, so the cache cannot serve
-old data as new. Replaced entries simply stop matching and age out of the size-limited cache.
+- Aborting stops execution cooperatively on the worker (SQLSTATE `57014`) and returns its memory immediately.
+- If a write already reached its commit point before the cancel arrived, the promise resolves cleanly instead of pretending the commit didn't happen.
 
-The modeled pool charge includes each artifact's payload, its key at two bytes per character,
-and fixed entry overhead. Long SQL and plan identities therefore consume the same budget as the
-results they identify. This is a residency model, not a measurement of the JavaScript heap.
-Queries that read volatile functions or the clock, including through nested views, do not reuse
-result memos.
+## Inspecting live memory usage
 
-Derived results, including window output, build their column vectors directly from result rows
-without retaining an intermediate value array for every column. Window execution also omits
-peer buffers when all functions sharing an ordering can operate by row position alone.
-Keyed reads use the pool's block vectors directly; they add no separate row cache or index.
-Eligible keyed UPDATEs load the selected row through the bounded point reader, then
-evaluate assignments through the ordinary query kernel. This path retains the usual predicate,
-visibility and type checks.
-
-`0` disables it, which is the right setting for a one-shot import that will never re-read what it
-writes.
-
-## Spill cleanup
-
-Spilled pages are owned by a lease that is renewed while the query runs, so a tab that disappears
-mid-query leaves pages that a later session can identify as abandoned and reclaim:
+Call `db.memoryStats()` at any time to monitor usage or build a diagnostics view:
 
 ```ts
-await db.cleanupQuerySpill();
+const stats = await db.memoryStats();
+console.log({
+  usedMiB: (stats.usedBytes / (1024 * 1024)).toFixed(1),
+  capMiB: (stats.capBytes / (1024 * 1024)).toFixed(1),
+  memtableBytes: stats.memtableBytes,
+  frozenMemtableBytes: stats.frozenMemtableBytes,
+});
 ```
-
-Worth calling at startup in a long-lived application. It is bounded work and safe to run
-concurrently with queries.
-
-## Choosing numbers
-
-The defaults — a 64 MiB buffer pool and a separate 64 MiB per-statement execution budget — suit an
-application working over tens of megabytes of data. Lower either on a constrained device or when
-many databases are open at once. Set the database-wide default with
-`new MinnowDatabase(store, { executionMemoryBudgetBytes })`; pass `null` there only when an
-application deliberately accepts unbounded execution memory. The same database default applies
-to mutation selection, triggers, subqueries, and read-your-writes scopes, not only public SELECTs.
-
-Window execution reserves result, sort, peer, and aggregate buffers against the query budget.
-Database window passes yield to allow cancellation. These working buffers currently require
-resident memory; they do not spill. Result memos use bounded dependency-table generations and a
-structural schema identity, so unrelated-table writes preserve warm results. Missing commit
-history invalidates the memo rather than guessing.
-
-The rebuild's internal index reader exposes `planRange(range, direction)` for query-wide
-admission. Planning holds no new native buffers or leases. Its `minimumBytes` covers merge
-heads, key copies, run navigation and bounded I/O, including a memtable publishing before
-opening. Range bounds must remain immutable for the plan and cursor's lifetime.
-
-A caller must include that minimum in its atomic query admission, then call
-`plan.open({ budget, signal })` with a dedicated grant. A plan opens once. The cursor does
-not admit more memory, grow the grant or borrow shared progress credit. Closing it cancels
-pending work and releases its scratch after that work settles; the caller then closes the
-grant. Eligible primary-key ordered queries include this cursor in their complete execution
-minimum. Stored bytes are unchanged.
-
-A separate optional resident-range preparation retains one existing native index delta.
-Its arrays remain charged to their original owner through staging or publication; preparation
-allocates no new native buffers or query grant. The caller closes this input lease even when
-the plan never opens. The admitted cursor needs only its bounded heads and key copies. When
-SQL LIMIT is exactly one, the cursor supplies at most one locator, so its query omits the
-physical-order restore sort and sizes locator scratch for one row. The fetched row can
-occupy any physical slot in a batch, so its ordinal vector and scan position lists
-retain their full batch capacities in the admitted minimum.
-
-For a small native table, an execution can retain its existing resident chunk while it reads.
-A read by key does the same in a table of any size when the rows it selects all lie in one
-in-memory chunk of 2,048 rows and it is the query's only read of that table: it retains that
-chunk when it is sized. The query pays at sizing for the small record of what it retains (its
-column references), and releases it when the query ends. A read builds a table's segment
-wrappers one at a time, only for the segments it reads, so the cost does not grow with the
-number of stored groups. A key whose memory has already been written to a stored group retains
-nothing, and nothing is built for it. The chunk itself stays charged to the writer, also when the writer publishes it
-while the read runs: publication then lends the chunk until the read ends. A read whose keys
-span chunks or stored groups, or a table read by several parts of the query, sizes as before. A
-table with a single segment is retained whole, charged what that keeps: about 2.5 KB for a
-two-column table, plus 8 bytes a column, or about 4.8 KB once its memory has been written to a
-stored group. Retaining a key's chunk up front is opportunistic. A read retains it only when the
-memory for it is free at once, and never waits for it: otherwise it reads as it would without
-retention. A read sized over the cap is retried with its single-segment table retained whole, as
-before. That retention is what the read needs, so it waits its turn for the memory like the rest
-of the read, and a read another has just crowded is served once that one is done. Because the
-whole recipe is now charged, such a read can need about 2.5 KB more than it did, and within that
-much of the cap it is refused at once with 53200 rather than served. What a read retained goes
-when the part of the query that read it is done, so a later phase, such as an aggregate's, does
-not keep it, unless a later part of the query reads the same table again. A
-query whose preparation has to wait for memory waits holding nothing: it lets the chunk go first,
-and when it resumes the table may have been written to a stored group meanwhile, which it then
-reads instead.
-A transaction keeps only the memory chunks
-its statements still borrow, not the statements' table views or other state, so a long
-read-only transaction does not grow with the number of statements it runs.
-This avoids reserving publication and decoder buffers that the retained read will never
-need. The union of hints covering a complete source bounds every output subinterval; a partial source keeps its
-conservative byte target. LIMIT and column widths choose real bounded read batches, while
-measured oversized values still determine the required progress space. A one-row sort loan
-retries one row before requesting another step. These internal 1.0 paths remain unpublished;
-released 0.x execution behavior is unchanged.

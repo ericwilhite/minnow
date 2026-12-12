@@ -25,6 +25,8 @@ import {
   type Binding,
 } from "./bindings.js";
 import { BOOL, batchOf, cmp, col, compileFor, decimals, numbers, texts } from "./test-support.js";
+import { compileExpr } from "./compile.js";
+import { OutputArena } from "./vectors.js";
 import { arrayElementTag, encodeArrayValue } from "../../vector/array-value.js";
 
 const SQL_TYPES: readonly SqlType[] = [
@@ -179,6 +181,51 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
   it.each(ENTRIES)("%s: a kernel that evaluates, or a refusal", (_name, fn, overload) => {
     const binding = bindingOf(fn, overload);
     if (binding === undefined) throw new Error("unbound (see the first test)");
+    if (fn === "nextval" || fn === "currval") {
+      const int8: PhysicalType = { kind: "int64" };
+      const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 8);
+      let counter = 0n;
+      const lastBySeq = new Map<number, bigint>();
+      const sequences = {
+        next(
+          _id: number,
+          count: number,
+          out: { repr: "safe" | "int64"; values: Float64Array | BigInt64Array },
+          offset: number,
+        ) {
+          for (let i = 0; i < count; i++) {
+            counter += 1n;
+            if (out.repr === "safe") (out.values as Float64Array)[offset + i] = Number(counter);
+            else (out.values as BigInt64Array)[offset + i] = counter;
+          }
+          return 1;
+        },
+        set() {
+          return 1;
+        },
+      };
+      const sequenceSession = {
+        current: (id: number) => lastBySeq.get(id) ?? 1n,
+        last: () => counter,
+        record: (id: number, v: bigint) => {
+          lastBySeq.set(id, v);
+        },
+      };
+      try {
+        const expr: ScalarExpr = { op: "call", fn, args: [col(0, int8)], type: int8 };
+        const compiled = compileExpr(expr, {
+          arena,
+          input: [int8],
+          params: { slots: [] },
+          sequences,
+          sequenceSession,
+        });
+        expect(() => compiled.evaluate(batchOf([numbers(int8, [1, 1])]), null)).not.toThrow();
+      } finally {
+        arena.close();
+      }
+      return;
+    }
     if (fn === "array_construct" || fn === "array_at" || fn === "array_any" || fn === "array_all") {
       const int4: PhysicalType = { kind: "int32", bits: 32 };
       const textType: PhysicalType = { kind: "text" };

@@ -1,4 +1,4 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import type { ConfirmRequest } from "../confirm.js";
 import type { EditableTarget } from "../target.js";
 import { describeValue } from "../values.js";

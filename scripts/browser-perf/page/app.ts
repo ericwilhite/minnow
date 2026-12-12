@@ -14,8 +14,8 @@ import {
   type PointTable,
 } from "../point-sql.ts";
 import * as duckdb from "@duckdb/duckdb-wasm";
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { deleteOpfsDatabase } from "@minnowdb/core/storage/opfs";
+import { MinnowDatabaseClient } from "../../../packages/core/dist/engine/client.js";
+import { deleteOpfsDatabase } from "../../../packages/core/dist/storage/opfs/index.js";
 import * as arrow from "apache-arrow";
 import { commerceEntities, generateEntityBatch } from "../../../apps/site/bench/benchmark.ts";
 import { STAR_TABLES, type EngineId, type MinnowVariant } from "../catalogue.ts";

@@ -1,1 +1,4 @@
-{ "title": "Engine", "pages": ["index", "transactions", "rekeying", "workers", "errors", "memory"] }
+{
+  "title": "Engine & Concurrency",
+  "pages": ["index", "workers", "transactions", "memory", "errors"]
+}

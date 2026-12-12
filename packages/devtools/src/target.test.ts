@@ -11,7 +11,6 @@ import {
   runsOffMainThread,
   type DevtoolsTarget,
   type NativeDevtoolsAttachable,
-  type SnapshotTarget,
 } from "./target.js";
 
 function stubTarget(): DevtoolsTarget {
@@ -79,11 +78,12 @@ describe("isSnapshotTarget", () => {
     ).toBe(false);
   });
 
-  it("is satisfied by the real database and the worker client", () => {
-    // Type-level only: the capability is declared structurally so both classes qualify as they
-    // are. If either signature drifts, this stops compiling.
-    const fromDatabase: (database: MinnowDatabase) => SnapshotTarget = (database) => database;
-    const fromClient: (client: MinnowDatabaseClient) => SnapshotTarget = (client) => client;
+  it("is satisfied by the real 1.0 database and the worker client", () => {
+    // Type-level only: both classes satisfy NativeDevtoolsAttachable and resolve to a SnapshotTarget.
+    const fromDatabase: (database: MinnowDatabase) => NativeDevtoolsAttachable = (database) =>
+      database;
+    const fromClient: (client: MinnowDatabaseClient) => NativeDevtoolsAttachable = (client) =>
+      client;
     expect([fromDatabase, fromClient].every((narrow) => typeof narrow === "function")).toBe(true);
   });
 });

@@ -1,213 +1,58 @@
 ---
-title: Snapshots
-description: Copy one committed version out as a portable file, and load it back into any store.
+title: Portable snapshots
+description: Export a complete database to a portable file or stream, and import it into OPFS, IndexedDB, or memory.
 ---
 
-A snapshot is one committed version of a database in a portable streamed container. It is how you
-back a database up, seed a test fixture from real data, ship a prepared database as a static asset,
-or hand a colleague exactly what you were looking at. IndexedDB, OPFS, and memory use the same
-container.
+Portable snapshots capture a consistent point-in-time copy of an entire database — tables, rows, schemas, views, enums, sequences, `CHECK` constraints, triggers, indexes, and full-text indexes — in a single compressed, checksummed binary stream.
 
-## From the database
+Use snapshots to:
 
-The byte-array helpers are convenient for small and medium snapshots:
+- **Back up and restore** a user's local database as a downloadable file.
+- **Seed an app** with a prebuilt dataset built in CI or a worker.
+- **Move data** cleanly between OPFS, IndexedDB, and in-memory databases.
 
-```ts
-const bytes = await db.exportSnapshot();
-
-const restored = new MinnowDatabase(new MemoryBlockStore());
-await restored.importSnapshot(bytes);
-```
-
-Both take an `onProgress` callback, and both work the same way through the
-[worker client](/docs/engine/workers). `exportSnapshot()` necessarily retains the finished file
-and is limited to 4 GiB by its `Uint8Array` result. To check a snapshot before importing it:
+## Exporting a snapshot
 
 ```ts
-import { readSnapshotSummary } from "@minnowdb/core/storage/snapshots";
-
-const summary = await readSnapshotSummary(bytes);
-// { formatVersion, version, createdAt, tableCount, blockCount, payloadBytes, byteLength }
-```
-
-The summary helper validates the canonical header and its CRC without walking the body. It is for
-confirmation UI, not a substitute for import's complete frame, footer, reference, and block
-validation.
-
-Use the stream APIs for large databases or to write directly to a file or upload body:
-
-```ts
-const writable = await fileHandle.createWritable();
-for await (const chunk of db.exportSnapshotStream({ signal })) {
-  await writable.write(chunk);
-}
-await writable.close();
-
-await restored.importSnapshotStream(file.stream(), { signal });
-```
-
-Each export chunk is at most 1 MiB. Export is pull-driven and keeps at most one payload block plus
-that chunk in the container layer. A direct import source may partition its bytes into non-empty
-`Uint8Array` chunks of any size; the decoder still allocates frame payloads only within the fixed
-metadata and block limits. Adapter metadata planning is bounded separately: IndexedDB's largest
-authoritative UNIQUE merge retains at most one 2 MiB part from the base and each of 16 tails plus
-one 2 MiB output part, a conservative 36 MiB peak. Import acknowledges bounded batches before
-asking for more. Across a worker, transport is re-chunked to at most 1 MiB and the same
-pull/acknowledgement boundary applies to the message channel, so a slow file or upload cannot turn
-into an unbounded main-thread or worker queue. The streamed container may exceed 4 GiB.
-
-Cancelling an export releases its backup lease in `finally`. Cancelling an import with its
-`AbortSignal` removes the matching unpublished staging session. On a durable adapter, a quota
-error, killed tab, or other non-cancellation failure deliberately leaves that session resumable:
-replay the exact same snapshot to continue. A different identity is refused while that owner is
-live. After its bounded lease expires, the durable adapters may atomically clear the unpublished
-prefix and let a different snapshot take over; a failed takeover leaves the old prefix intact.
-
-That is also what the devtools' **Download database** button does; see
-[the devtools](/docs/devtools#downloading-the-database).
-
-## Loading and resuming
-
-Create an empty target store and import through its database:
-
-```ts
-const store = await IndexedDbBlockStore.open({ name: "seeded" });
-const restored = new MinnowDatabase(store);
-
-await restored.importSnapshotStream(response.body!, {
-  signal,
-  onProgress: ({ writtenBytes, totalBytes }) => {
-    setProgress(writtenBytes / totalBytes);
-  },
+// Export to a single Uint8Array (great for small-to-medium databases)
+const bytes = await db.exportSnapshot({
+  onProgress: ({ phase, transferredBytes }) =>
+    console.log(`Export ${phase}: ${transferredBytes} bytes`),
 });
+
+// Or stream directly to disk / upload without buffering the whole file in RAM:
+const stream = db.exportSnapshotStream();
 ```
 
-The target must be empty. Import never merges histories. Before accepting the first frame, the
-adapter durably claims the snapshot identity and owner. It stages bounded, contiguous frame
-batches and publishes the manifest pointer only after the verified footer arrives. A crash,
-quota refusal, or lost response cannot publish a prefix.
+Exporting pins a read snapshot, so your app can keep reading and writing normally while the export runs.
 
-Retry the exact same file to continue an interrupted import. A repeated sequence is accepted only
-when every persisted byte matches; changed bytes, a different identity, an expired owner, or a
-store that has since published are refused. Ordinary catalog writes are refused while an import
-owns the empty target.
-
-To abandon an interrupted import deliberately:
+## Importing a snapshot
 
 ```ts
-const interrupted = await restored.inspectInterruptedImport();
-if (interrupted !== null) {
-  await restored.abortInterruptedImport(interrupted.identity);
-}
+await db.importSnapshot(bytes, {
+  onProgress: ({ phase, writtenBytes }) => console.log(`Import ${phase}: ${writtenBytes} bytes`),
+});
+
+// Or import from a ReadableStream<Uint8Array> (for example, fetch(url).body):
+const response = await fetch("/datasets/starter.minnow");
+await db.importSnapshotStream(response.body!);
 ```
 
-Cancellation is an identity-checked removal of the unpublished session and every staged byte. It
-does not delete a database that has already been published.
+## Inspecting a snapshot header
 
-## What it carries
+Use `readSnapshotSummary(bytes)` from `@minnowdb/core/snapshots` to inspect a snapshot's format version and metadata in O(1) time before importing it (without loading the full archive into a database):
 
-Everything needed to read the data and to keep writing correctly afterwards:
+```ts
+import { readSnapshotSummary } from "@minnowdb/core/snapshots";
 
-- The block bytes the current manifest points at — verbatim, already compressed.
-- One bounded manifest summary and its complete live block membership, the table catalog, the
-  live segments, and the committed transactions that segment visibility resolves through.
-- The row-id and auto-increment counters, so later writes continue past the high-water mark
-  instead of colliding with rows that are there but hidden.
-- Unique-key membership, so an insert that duplicates an existing key still conflicts.
-- Ready full-text and secondary-index bases, when they exactly cover the exported version and fit
-  the adapter's bounded export merge.
+const summary = readSnapshotSummary(bytes);
+console.log(summary);
+```
 
-And what it deliberately drops: leases, query spill pages, garbage-collection and compaction job
-records, in-flight transactions, and **version history**. A database with ten thousand commits
-behind it loads as one clean version. Superseded blocks a compaction left behind are not copied,
-so a snapshot is usually smaller than the database it came from.
+## How snapshot import behaves
 
-A full-text or secondary index that does not already cover the exported version is marked for
-rebuild rather than shipped stale. Both durable adapters apply a 64 MiB ordered-read fuse to each
-generation, and OPFS additionally caps the merge at 65,536 retained row IDs. If an exact merged
-generation exceeds its fuse, export omits the whole generation and marks its catalog state
-invalid; it never emits a partial ready accelerator. These indexes are pruning accelerators that
-scans re-verify, so either case costs a rebuild, never a wrong answer.
-
-## The framed container
-
-A snapshot is a bounded frame stream, not one database-sized metadata object. Format 2 is format
-1 with one addition: it may carry the engine's internal key-forwards table, which records where
-each [rekeyed](/docs/engine/rekeying) row now lives. The engine creates that table on the first
-rekey — even one that fails — and keeps it, so from then on every snapshot of that database is
-format 2. Format 3 is format 1 with a column declared `TIMESTAMP` (without time zone): it carries
-that kind, so the restored column renders its text without a zone. A snapshot is written at the
-lowest format its tables need, so one without either record is format 1, byte for byte, and older
-builds still import it. Core 0.14.1 and older refuse format 2, and core 0.16.0 and older refuse
-format 3.
-All integers in envelopes are little-endian.
-
-The file starts with a 20-byte prefix:
-
-| Offset | Width | Field                                |
-| -----: | ----: | ------------------------------------ |
-|      0 |     8 | ASCII magic `MINSNAP1`               |
-|      8 |     4 | snapshot format version (`1` or `2`) |
-|     12 |     4 | canonical header byte length         |
-|     16 |     4 | CRC-32 of the header bytes           |
-
-The header is at most 64 KiB of canonical UTF-8 JSON. It contains only the database version,
-creation time, and exact frame/item/byte totals for six ordered families:
-`catalog-page`, `segment-page`, `transaction-page`, `unique-page`, `posting-page`, and `block`.
-It never contains row keys, posting lists, block descriptors, or another database-sized array.
-
-Each body frame has a fixed 40-byte envelope followed by its optional block ID and payload:
-
-| Offset | Width | Field                         |
-| -----: | ----: | ----------------------------- |
-|      0 |     4 | frame marker                  |
-|      4 |     4 | frame-kind ordinal            |
-|      8 |     8 | global sequence               |
-|     16 |     4 | item count                    |
-|     20 |     4 | block-ID byte length, or zero |
-|     24 |     8 | payload byte length           |
-|     32 |     4 | CRC-32 of the exact payload   |
-|     36 |     4 | reserved zero                 |
-
-Metadata frames use Minnow's canonical binary wire encoding and hold exactly one semantic item,
-up to 4 MiB. A block frame holds exactly one ID and one complete block-format-2 value. Metadata batches
-are capped at 64 frames and 16 MiB; a block is acknowledged alone when needed. Lengths, item
-counts, sequence, family order, canonical strings and timestamps, cross-record references,
-counters, and checksums are validated before publication.
-
-A fixed 40-byte footer records the total frame count, item count, stored payload bytes, and a
-rolling CRC over every frame envelope, key, and payload. The decoder also rejects a missing
-footer, trailing bytes, a family/header-total mismatch, and integer totals outside JavaScript's
-exact safe range. Every embedded block independently checks its envelope, stored payload, and
-logical payload, so corruption is localized before a query can observe it.
-
-CRC-32 detects accidental corruption; it does not authenticate hostile input. Sign or
-authenticate snapshots received across a trust boundary.
-
-## Exporting safely
-
-Export begin atomically captures one version and creates a backup lease, persisted by the durable
-adapters. Metadata is emitted in bounded pages; block membership is walked by cursor, and payload
-bytes are read and verified one block at a time. A concurrent commit lands wholly before or after
-the captured version. Garbage collection cannot reclaim the pinned version until export closes or
-its bounded lease expires.
-
-At most one export and one unpublished import session may exist in a store. Pull-driven export
-creates no unbounded producer queue, and stopping the iterator releases its session in `finally`.
-`exportSnapshot()` deliberately collects that stream into one `Uint8Array` and therefore has a
-4,294,967,295-byte ceiling; `exportSnapshotStream()` does not have a whole-file size ceiling.
-
-Full-text and secondary-index generations are included only when their exact coverage can be
-proved and one exact merged generation fits the adapter's ordered-read fuse. Both durable
-adapters cap that merge at 64 MiB; OPFS also caps it at 65,536 retained row IDs. Otherwise the
-restored catalog marks the accelerator for rebuild. That can make its first query slower, but
-cannot change the answer. UNIQUE membership is authoritative rather than optional: IndexedDB
-exports it in deterministic lexical chunks through the fixed 36 MiB merge bound and restore
-re-enables duplicate enforcement before publication.
-
-Snapshot formats 1 and 2 and their embedded block-format-2 bytes are frozen by fixtures and opened
-on every test run. A future incompatible writer uses a new format number; it does not reinterpret
-these bytes. The compatibility check compares compressed blocks by their canonical uncompressed
-payload because native gzip encoders may emit different valid stored streams. A snapshot is still
-only as durable as the media and origin that holds it, so keep independent copies for
-data that must survive loss of that origin or device.
+- **Atomic replacement:** Minnow validates every checksum, closed-set enum, `CHECK` constraint, and FTS index _before_ publishing. If the snapshot is truncated, corrupt, or invalid (`SnapshotFormatError`), or written by Minnow 0.x (`LegacySnapshotError`), the existing database stays completely untouched.
+- **Exact publish outcome reporting:** If storage fails while publishing the replacement root, Minnow verifies which root is live and throws `ImportNotPublishedError` when the old database is proven intact, or `ImportOutcomeUnknownError` (`40003`) if the deciding read also failed (reconnect to read whichever database is live).
+- **Triggers don't fire during import:** Trigger definitions round-trip intact into the restored catalog without firing on imported rows, and fire normally on subsequent writes.
+- **Notifies other tabs cleanly:** Once a snapshot replaces the database, existing live queries and open transactions on other tabs receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your UI knows to refresh against the new dataset.
+- **Bounded memory & cancellation:** Pass `{ signal?: AbortSignal }` to cancel an export or import cleanly at any time; snapshot processing stays inside your `memoryLimitBytes` cap.

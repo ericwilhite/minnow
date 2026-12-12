@@ -1,5 +1,5 @@
-import type { CompactionJobProgress } from "@minnowdb/core";
-import { rehydrateError, type SerializedError } from "@minnowdb/core/worker-protocol";
+import type { CompactionJobProgress } from "../src/index.js";
+import { rehydrateError, type SerializedError } from "../src/worker-protocol/index.js";
 
 interface Result {
   published: CompactionJobProgress;

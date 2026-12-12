@@ -1,4 +1,4 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { byteaHex, formatArrayValue } from "../values.js";
 
 export interface RowSort {

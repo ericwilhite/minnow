@@ -1,4 +1,4 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { dateIsoString, dateMilliseconds } from "../date-value.js";
 import { sqlIdentifier, sqlLiteral } from "../sql/literal.js";
 import { byteaHex, formatArrayValue } from "../values.js";

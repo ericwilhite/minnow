@@ -8,14 +8,12 @@ import type {
   QueryOptions,
   QueryResult,
   QueryRow,
+  SnapshotExportProgress,
+  SnapshotLoadProgress,
   TableDefinition,
   UpdateBatchInput,
   UpdateBatchResult,
-} from "@minnowdb/core";
-import type {
-  SnapshotExportProgress,
-  SnapshotLoadProgress,
-} from "@minnowdb/core/storage/snapshots";
+} from "./types.js";
 import type { LiveSet } from "./live.js";
 
 /** Diagnostic lowered plan returned by 1.0 `explain()`. */
@@ -748,7 +746,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
         nativeRow[column] = toNativeParam(value);
       }
       const result = await native.insert(tableName, [nativeRow]);
-      return { rowCount: result.affectedRows ?? 1, version: 0 } as unknown as InsertBatchResult;
+      return { rowCount: result.affectedRows ?? 1, version: 0 };
     };
     target.updateBatch = async (
       tableName: string,
@@ -783,7 +781,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
         return {
           updatedRowCount,
           version: 0,
-        } as unknown as UpdateBatchResult;
+        };
       }
       const rows = input.keys.map((key, index) => {
         const row: Record<string, NativeParam> = {
@@ -798,7 +796,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       return {
         updatedRowCount: result.affectedRows ?? rows.length,
         version: 0,
-      } as unknown as UpdateBatchResult;
+      };
     };
     target.deleteBatch = async (
       tableName: string,
@@ -816,12 +814,13 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       return {
         deletedRowCount: result.affectedRows ?? keys.length,
         version: 0,
-      } as unknown as DeleteBatchResult;
+      };
     };
   }
   // An in-page 1.0 `MinnowDatabase` subclasses `MinnowDatabaseClient` and inherits `ready()`,
   // so only expose `ready` on worker-hosted clients (which actually run off the main thread).
   const isInPageNative =
+    Boolean((native as unknown as Record<symbol, unknown>)[Symbol.for("minnow.inPageDatabase")]) ||
     (native as { constructor?: { name?: string } }).constructor?.name === "MinnowDatabase";
   if (typeof native.ready === "function" && !isInPageNative) {
     target.ready = async () => {

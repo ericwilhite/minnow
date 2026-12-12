@@ -1,10 +1,10 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
 
 type StoreKind = "indexeddb" | "opfs";
 
 function openClient(store: { kind: StoreKind; name: string }): MinnowDatabaseClient {
   return new MinnowDatabaseClient(
-    new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" }),
+    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
     // Zero commit retries: a retry would hide a writer that did not get its turn.
     { store, databaseOptions: { maxCommitRetries: 0 } },
   );
@@ -64,7 +64,7 @@ let sharedStalls = 0;
 /** Opens this tab's own published worker over a database other tabs share. */
 export async function openShared(kind: StoreKind, name: string): Promise<void> {
   shared = new MinnowDatabaseClient(
-    new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" }),
+    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
     {
       store: { kind, name },
       databaseOptions: { maxCommitRetries: 0 },
@@ -284,7 +284,7 @@ export async function benchmarkBurst(options: {
 }> {
   const store = { kind: options.kind, name: `bench-${crypto.randomUUID()}` };
   const client = new MinnowDatabaseClient(
-    new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" }),
+    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
     { store, databaseOptions: { maxCommitRetries: 0 } },
   );
   let callbacks = 0;

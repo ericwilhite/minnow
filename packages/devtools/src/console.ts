@@ -1,4 +1,4 @@
-import type { ExecuteResult, QueryResult } from "@minnowdb/core";
+import type { ExecuteResult, QueryResult } from "./types.js";
 import type { ConfirmLayer, ConfirmRequest } from "./confirm.js";
 import { button, el, icon, icons } from "./dom.js";
 import { downloadText } from "./download.js";

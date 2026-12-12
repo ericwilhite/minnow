@@ -1,4 +1,4 @@
-import type { QueryResult, QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryResult, QueryRow, QueryValue } from "../types.js";
 import type { ConfirmLayer } from "../confirm.js";
 import { button, el } from "../dom.js";
 import { messageOf } from "../errors.js";

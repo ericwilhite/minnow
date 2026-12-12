@@ -1,5 +1,5 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { parseRpcRequest, parseRpcResponse } from "@minnowdb/core/worker-protocol";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
+import { parseRpcRequest, parseRpcResponse } from "../src/worker-protocol/index.js";
 
 let client: MinnowDatabaseClient;
 let worker: Worker;
@@ -8,7 +8,7 @@ let commitRequest: string | undefined;
 let faultObserved = false;
 
 export async function open(name: string, kind: "indexeddb" | "opfs"): Promise<void> {
-  worker = new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  worker = new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   fault = undefined;
   commitRequest = undefined;
   faultObserved = false;

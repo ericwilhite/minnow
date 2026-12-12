@@ -153,6 +153,18 @@ export class QueryRuntime {
   } | null = null;
   modifyOutput: ((writer: Operator) => Operator) | null = null;
   readonly counts = { inserted: 0, updated: 0, deleted: 0 };
+  sequenceLsn = 0;
+  #onSequenceLsn: ((lsn: number) => void) | null = null;
+  onSequenceLsn(listener: (lsn: number) => void): void {
+    this.#onSequenceLsn = listener;
+    if (this.sequenceLsn > 0) listener(this.sequenceLsn);
+  }
+  recordSequenceLsn(lsn: number): void {
+    if (lsn > this.sequenceLsn) {
+      this.sequenceLsn = lsn;
+      this.#onSequenceLsn?.(lsn);
+    }
+  }
   #phaseCapable = false;
   #handoff = false;
   #scope: ResourcePhase | null = null;
@@ -2169,7 +2181,7 @@ export class QueryExecution implements Execution {
       this.plan.columns.map((c) => c.type),
       grant,
       this.results,
-      runtime.view.observedLsn,
+      Math.max(runtime.view.observedLsn, runtime.sequenceLsn),
       { deferEnd: true, maxRows: this.request.resultFrameRows ?? null },
     );
     this.#bind(runtime, grant);
@@ -2286,6 +2298,7 @@ export class QueryExecution implements Execution {
   /** Connects a (fresh) runtime to this execution's result grant and sink. */
   #bind(runtime: QueryRuntime, grant: Grant): void {
     runtime.resultGrant(grant);
+    runtime.onSequenceLsn((lsn) => this.#sink?.requireLsn(lsn));
     runtime.resultAllocator((bytes) => {
       const sink = this.#sink;
       if (sink === null) throw new Error("Missing result sink");
@@ -2366,7 +2379,7 @@ export class QueryExecution implements Execution {
             ? this.#sink.rowCount
             : runtime.counts.inserted + runtime.counts.updated + runtime.counts.deleted,
         counts: { ...runtime.counts },
-        requiresLsn: runtime.view.observedLsn,
+        requiresLsn: Math.max(runtime.view.observedLsn, runtime.sequenceLsn),
         profile: runtime.summary(!this.#async),
       };
       this.#state = "executed";

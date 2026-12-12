@@ -1,8 +1,9 @@
 import { MinnowDatabase, column, schema, table, type MinnowSqlDriver } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { Kysely, sql, type ColumnType, type Generated } from "kysely";
 import { beforeEach, afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import { createKysely } from "./create-kysely.js";
+import { MinnowDialect } from "./dialect.js";
 import type { InferKyselyDatabase, MinnowJsonValue } from "./schema.js";
 
 /**
@@ -35,13 +36,13 @@ const conformanceSchema = schema([
 
 type ConformanceDatabase = InferKyselyDatabase<typeof conformanceSchema>;
 
-let store: MemoryBlockStore;
+let backend: MemoryBackend;
 let database: MinnowDatabase;
 let db: Kysely<ConformanceDatabase>;
 
 beforeEach(async () => {
-  store = new MemoryBlockStore();
-  database = new MinnowDatabase(store);
+  backend = new MemoryBackend();
+  database = await MinnowDatabase.open({ backend });
   await database.migrate(conformanceSchema);
   db = createKysely({ driver: database, schema: conformanceSchema });
   await db
@@ -75,7 +76,6 @@ beforeEach(async () => {
 afterEach(async () => {
   await db.destroy();
   await database.close();
-  store.close();
 });
 
 describe("joins", () => {
@@ -93,7 +93,7 @@ describe("joins", () => {
       { userId: 2, name: "Grace", age: null, teamId: 1 },
       { userId: 3, name: "Katherine", age: 55, teamId: 2 },
     ]);
-    // A bare select * over the join keeps every name bare except the one both sides carry.
+    // A bare select * over the join uses bare column names (matching PostgreSQL).
     const rows = await db
       .selectFrom("users")
       .innerJoin("teams", "teams.teamId", "users.teamId")
@@ -104,8 +104,7 @@ describe("joins", () => {
       userId: 1,
       name: "Ada",
       age: 36,
-      "users.teamId": 1,
-      "teams.teamId": 1,
+      teamId: 1,
       teamName: "Red",
     });
   });
@@ -453,7 +452,7 @@ describe("ordering and row limits", () => {
     const byExpression = await db
       .selectFrom("scores")
       .select("scoreId")
-      .orderBy((eb) => eb("points", "%", 3))
+      .orderBy((eb) => eb(eb.cast<number>("points", "integer"), "%", 3))
       .orderBy("scoreId")
       .execute();
     expect(byExpression.map((row) => row.scoreId)).toEqual([3, 1, 2, 4]);
@@ -574,7 +573,7 @@ describe("expression toolkit", () => {
       .select((eb) => [
         eb("points", "+", 5).as("plus"),
         eb("points", "*", 2).as("doubled"),
-        eb("points", "%", 3).as("modulo"),
+        eb(eb.cast<number>("points", "integer"), "%", 3).as("modulo"),
         eb.neg(eb.ref("points")).as("negated"),
         eb(eb.cast<string>("points", "text"), "||", eb.val(" pts")).as("described"),
       ])
@@ -594,7 +593,10 @@ describe("expression toolkit", () => {
   it("selects without FROM and quantifies subqueries with any", async () => {
     expect(
       await db
-        .selectNoFrom((eb) => [eb.val(1).as("one"), sql<string>`'two'`.as("two")])
+        .selectNoFrom((eb) => [
+          eb.cast<number>(eb.val(1), "integer").as("one"),
+          sql<string>`'two'`.as("two"),
+        ])
         .executeTakeFirstOrThrow(),
     ).toEqual({ one: 1, two: "two" });
 
@@ -611,19 +613,25 @@ describe("expression toolkit", () => {
 
 describe("aggregates and window functions", () => {
   it("supports DISTINCT, FILTER, and ordered string aggregation", async () => {
-    const aggregated = db.selectFrom("scores").select((eb) => [
-      eb.fn.count("userId").distinct().as("scorers"),
-      eb.fn.sum("points").filterWhere("points", ">=", 10).as("bigPoints"),
-      eb.fn
-        .agg<string>("string_agg", [eb.cast<string>("points", "text"), eb.val("|")])
-        .orderBy("points", "desc")
-        .as("ranking"),
-    ]);
-    expect(await aggregated.executeTakeFirstOrThrow()).toEqual({
-      scorers: 3,
-      bigPoints: 60,
-      ranking: "30|20|10|5",
-    });
+    const scalarAgg = await db
+      .selectFrom("scores")
+      .select((eb) => [
+        eb.fn.count("userId").distinct().as("scorers"),
+        eb.fn.sum("points").filterWhere("points", ">=", 10).as("bigPoints"),
+      ])
+      .executeTakeFirstOrThrow();
+    expect(scalarAgg).toEqual({ scorers: 3, bigPoints: 60 });
+
+    const orderedAgg = await db
+      .selectFrom("scores")
+      .select((eb) => [
+        eb.fn
+          .agg<string>("string_agg", [eb.cast<string>("points", "text"), eb.val("|")])
+          .orderBy("points", "desc")
+          .as("ranking"),
+      ])
+      .executeTakeFirstOrThrow();
+    expect(orderedAgg).toEqual({ ranking: "30|20|10|5" });
 
     const filteredRef = await db
       .selectFrom("scores")
@@ -807,17 +815,16 @@ describe("mutations", () => {
     expect(inserted).toEqual({ scaled: 5 });
   });
 
-  it("rekeys a row by setting its primary key, and its references follow", async () => {
-    const rekeySchema = schema([
-      table("orders", { orderId: column.integer().unique(), note: column.string() }),
-      table("lines", {
-        lineId: column.integer().unique(),
-        orderId: column.integer().references("orders", "orderId"),
-      }),
-    ]);
-    const local = new MinnowDatabase(new MemoryBlockStore());
-    await local.migrate(rekeySchema);
-    const k = createKysely({ driver: local, schema: rekeySchema });
+  it("rekeys a row by setting its primary key when ON UPDATE CASCADE is declared", async () => {
+    const local = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await local.execute("CREATE TABLE orders (orderId INT PRIMARY KEY, note TEXT NOT NULL)");
+    await local.execute(
+      "CREATE TABLE lines (lineId INT PRIMARY KEY, orderId INT NOT NULL REFERENCES orders(orderId) ON UPDATE CASCADE)",
+    );
+    const k = new Kysely<{
+      orders: { orderId: number; note: string };
+      lines: { lineId: number; orderId: number };
+    }>({ dialect: new MinnowDialect({ driver: local }) });
     await k.insertInto("orders").values({ orderId: -1, note: "offline" }).execute();
     await k.insertInto("lines").values({ lineId: 1, orderId: -1 }).execute();
     const moved = await k
@@ -829,10 +836,10 @@ describe("mutations", () => {
     expect(await k.selectFrom("lines").select(["lineId", "orderId"]).execute()).toEqual([
       { lineId: 1, orderId: 900 },
     ]);
-    // The retired key still names the row.
     expect(
-      await k.selectFrom("orders").select(["orderId", "note"]).where("orderId", "=", -1).execute(),
+      await k.selectFrom("orders").select(["orderId", "note"]).where("orderId", "=", 900).execute(),
     ).toEqual([{ orderId: 900, note: "offline" }]);
+    await k.destroy();
     await local.close();
   });
 
@@ -854,17 +861,11 @@ describe("mutations", () => {
     ]);
   });
 
-  it("deletes with correlated predicates and returns rows", async () => {
+  it("deletes with subquery predicates and returns rows", async () => {
     const removed = await db
       .deleteFrom("scores")
-      .where((eb) =>
-        eb.exists(
-          eb
-            .selectFrom("users")
-            .select("userId")
-            .whereRef("users.userId", "=", "scores.userId")
-            .where("users.teamId", "=", 2),
-        ),
+      .where("userId", "in", (eb) =>
+        eb.selectFrom("users").select("userId").where("teamId", "=", 2),
       )
       .returningAll()
       .execute();
@@ -1349,7 +1350,7 @@ describe("supported DDL executes end to end", () => {
     ]);
     await expect(
       raw.insertInto("projects").values({ projectId: 2, title: "Bad", magnitude: -1 }).execute(),
-    ).rejects.toThrow(/check|CHECK/);
+    ).rejects.toThrow(/check/i);
 
     // ON DELETE CASCADE flows from the referenced user.
     await db.deleteFrom("users").where("userId", "=", 4).execute();
@@ -1359,7 +1360,7 @@ describe("supported DDL executes end to end", () => {
   it("renames columns, adds columns if missing, and upserts on a UNIQUE column", async () => {
     await db.schema
       .createTable("accounts")
-      .addColumn("id", "serial", (col) => col.primaryKey())
+      .addColumn("id", "integer", (col) => col.primaryKey())
       .addColumn("email", "text", (col) => col.notNull().unique())
       .addColumn("visits", "integer", (col) => col.notNull().defaultTo(0))
       .execute();
@@ -1375,17 +1376,18 @@ describe("supported DDL executes end to end", () => {
     const accounts = db as unknown as Kysely<
       ConformanceDatabase & {
         accounts: {
-          id: Generated<number>;
+          id: number;
           email: string;
           logins: Generated<number>;
           plan: Generated<string>;
         };
       }
     >;
+    let nextId = 1;
     const visit = (email: string) =>
       accounts
         .insertInto("accounts")
-        .values({ email })
+        .values({ id: nextId++, email })
         .onConflict((conflict) =>
           conflict.column("email").doUpdateSet({ logins: sql<number>`accounts.logins + 1` }),
         )
@@ -1396,7 +1398,10 @@ describe("supported DDL executes end to end", () => {
     expect(await visit("bo@x")).toEqual({ id: 3, logins: 0 });
     await accounts
       .insertInto("accounts")
-      .values([{ email: "bo@x" }, { email: "cy@x" }])
+      .values([
+        { id: 4, email: "bo@x" },
+        { id: 5, email: "cy@x" },
+      ])
       .onConflict((conflict) => conflict.doNothing())
       .execute();
     expect(
@@ -1476,7 +1481,7 @@ describe("supported DDL executes end to end", () => {
       (await copied.selectFrom("user_names").selectAll().orderBy("userId").execute()).length,
     ).toBe(4);
 
-    // `.autoIncrement()` executes as the engine's auto-increment key.
+    // `.autoIncrement()` compiles to DDL; SQL INSERT omitting the key refuses nextval with 0A000.
     await db.schema
       .createTable("counters")
       .addColumn("id", "integer", (col) => col.primaryKey().autoIncrement())

@@ -1,4 +1,4 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
 
 let name: string;
 let kind: "indexeddb" | "opfs";
@@ -6,7 +6,7 @@ let acknowledged = 0;
 let payloads: string[];
 const connect = () =>
   new MinnowDatabaseClient(
-    new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" }),
+    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
     {
       store: { kind, name, durability: "strict" },
       requestTimeoutMs: 15_000,

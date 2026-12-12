@@ -1,5 +1,5 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { deleteOpfsDatabase } from "@minnowdb/core/storage/opfs";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
+import { deleteOpfsDatabase } from "../src/storage/opfs/index.js";
 import { autoStoreTestHooks, forgetStoreChoice, openAutoStore } from "../dist/engine/auto-store.js";
 
 /** Abort a real choice transaction after its add request succeeds, before it can commit. */
@@ -75,7 +75,7 @@ export async function openAutoStoreThroughWorker(): Promise<{
   rows: unknown[];
 }> {
   const name = `auto-open-${crypto.randomUUID()}`;
-  const worker = new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   const client = new MinnowDatabaseClient(worker, { store: { kind: "auto", name } });
   let storeKind: string | undefined;
   try {

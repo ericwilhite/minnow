@@ -452,6 +452,11 @@ function compareText(left: string, right: string): number {
 /** Renders one value with the original SQLite SQLLogicTest adapter rules. */
 export function renderSqlLogicValue(value: QueryValue, type: SqlLogicType | undefined): string {
   if (value === null) return "NULL";
+  const raw: unknown = value;
+  if (typeof raw === "bigint") {
+    if (type === "R") return Number(raw).toFixed(3);
+    return raw.toString();
+  }
   if (type === "I") {
     const numeric = typeof value === "boolean" ? Number(value) : Number(value);
     if (!Number.isFinite(numeric)) return "0";

@@ -1,0 +1,453 @@
+import { PGlite } from "@electric-sql/pglite";
+import { describe, expect, it } from "vitest";
+import type { SequenceAccess } from "../access/write-path.js";
+import { SequenceExhaustedError } from "../access/write-path.js";
+import { createExecutor } from "../exec/create.js";
+import { EXECUTOR_COSTS } from "../exec/executor.js";
+import { chunkReads } from "../exec/scan.js";
+import { createLowerer } from "../lower/create.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { decodeResult } from "../owner/result.js";
+import { MemorySpillService } from "../spill/memory-spill.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { autocommit, column, Harness } from "../write/test-support.js";
+
+function normalize(value: unknown): unknown {
+  if (typeof value === "bigint") {
+    return Number.isSafeInteger(Number(value)) ? Number(value) : value.toString();
+  }
+  if (Array.isArray(value)) return value.map(normalize);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, normalize(v)]),
+    );
+  }
+  return value;
+}
+
+async function createPair(): Promise<{
+  minnow: MinnowDatabase;
+  pg: PGlite;
+  close(): Promise<void>;
+}> {
+  const minnow = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  const pg = await PGlite.create();
+  return {
+    minnow,
+    pg,
+    async close() {
+      await minnow.close();
+      await pg.close();
+    },
+  };
+}
+
+async function execBoth(
+  pair: { minnow: MinnowDatabase; pg: PGlite },
+  sql: string,
+): Promise<{ minnow: unknown[]; pg: unknown[] }> {
+  const mRes = await pair.minnow.execute(sql);
+  const pRes = await pair.pg.query(sql);
+  return {
+    minnow: normalize(mRes.rows()) as unknown[],
+    pg: normalize(pRes.rows) as unknown[],
+  };
+}
+
+describe("1.0 sequences against PGlite 18.3", () => {
+  it("evaluates multi-sequence projections and INSERT ... SELECT in row-by-row left-to-right order", async () => {
+    const pair = await createPair();
+    try {
+      await execBoth(pair, "CREATE SEQUENCE s");
+      await execBoth(pair, "CREATE TABLE src (k INT)");
+      await execBoth(pair, "INSERT INTO src VALUES (1), (2), (3)");
+      await execBoth(pair, "CREATE TABLE dst (a BIGINT, b BIGINT)");
+      await execBoth(pair, "INSERT INTO dst SELECT nextval('s'), currval('s') FROM src ORDER BY k");
+
+      const dst = await execBoth(pair, "SELECT a, b FROM dst ORDER BY a");
+      expect(dst.minnow).toEqual([
+        { a: 1, b: 1 },
+        { a: 2, b: 2 },
+        { a: 3, b: 3 },
+      ]);
+      expect(dst.minnow).toEqual(dst.pg);
+
+      const twoNext = await execBoth(
+        pair,
+        "SELECT nextval('s') AS x, nextval('s') AS y FROM src ORDER BY k",
+      );
+      expect(twoNext.minnow).toEqual([
+        { x: 4, y: 5 },
+        { x: 6, y: 7 },
+        { x: 8, y: 9 },
+      ]);
+      expect(twoNext.minnow).toEqual(twoNext.pg);
+
+      const summed = await execBoth(
+        pair,
+        "SELECT nextval('s') + nextval('s') AS total FROM src ORDER BY k",
+      );
+      expect(summed.minnow).toEqual([{ total: 21 }, { total: 25 }, { total: 29 }]);
+      expect(summed.minnow).toEqual(summed.pg);
+    } finally {
+      await pair.close();
+    }
+  });
+
+  it("supports volatile sequence evaluation alongside textcat, ::text casts, and JSON expressions", async () => {
+    const pair = await createPair();
+    try {
+      await execBoth(pair, "CREATE TABLE serial_t (id SERIAL PRIMARY KEY, v TEXT)");
+      await execBoth(pair, "CREATE TABLE src (k INT, a TEXT)");
+      await execBoth(pair, "INSERT INTO src VALUES (1, 'alpha'), (2, 'beta')");
+
+      await execBoth(pair, "INSERT INTO serial_t (v) SELECT a || '!' FROM src ORDER BY k");
+      await execBoth(pair, "INSERT INTO serial_t (v) SELECT k::text FROM src ORDER BY k");
+      const rows = await execBoth(pair, "SELECT id, v FROM serial_t ORDER BY id");
+      expect(rows.minnow).toEqual([
+        { id: 1, v: "alpha!" },
+        { id: 2, v: "beta!" },
+        { id: 3, v: "1" },
+        { id: 4, v: "2" },
+      ]);
+      expect(rows.minnow).toEqual(rows.pg);
+
+      await execBoth(pair, "CREATE SEQUENCE s");
+      const projected = await execBoth(
+        pair,
+        "SELECT nextval('s')::text || '!' AS label FROM src ORDER BY k",
+      );
+      expect(projected.minnow).toEqual([{ label: "1!" }, { label: "2!" }]);
+      expect(projected.minnow).toEqual(projected.pg);
+
+      const filtered = await execBoth(
+        pair,
+        "SELECT k FROM src WHERE nextval('s')::text = '4' ORDER BY k",
+      );
+      expect(filtered.minnow).toEqual([{ k: 2 }]);
+      expect(filtered.minnow).toEqual(filtered.pg);
+    } finally {
+      await pair.close();
+    }
+  });
+
+  it("supports nextval/currval in RETURNING, ON CONFLICT DO UPDATE, and MERGE", async () => {
+    const pair = await createPair();
+    try {
+      await execBoth(pair, "CREATE SEQUENCE s");
+      await execBoth(pair, "CREATE TABLE t (k INT PRIMARY KEY, v TEXT)");
+
+      const insRet = await execBoth(
+        pair,
+        "INSERT INTO t (k, v) VALUES (1, 'a'), (2, 'b') RETURNING k, nextval('s') AS n, currval('s') AS c",
+      );
+      expect(insRet.minnow).toEqual([
+        { k: 1, n: 1, c: 1 },
+        { k: 2, n: 2, c: 2 },
+      ]);
+      expect(insRet.minnow).toEqual(insRet.pg);
+
+      const updRet = await execBoth(
+        pair,
+        "UPDATE t SET v = v || '!' WHERE k = 1 RETURNING k, v, nextval('s') AS n, currval('s') AS c",
+      );
+      expect(updRet.minnow).toEqual([{ k: 1, v: "a!", n: 3, c: 3 }]);
+      expect(updRet.minnow).toEqual(updRet.pg);
+
+      await execBoth(pair, "CREATE TABLE kv (k INT PRIMARY KEY, n BIGINT)");
+      await execBoth(pair, "INSERT INTO kv VALUES (1, 100)");
+      const upsertRet = await execBoth(
+        pair,
+        "INSERT INTO kv VALUES (1, 0), (2, 200) ON CONFLICT (k) DO UPDATE SET n = nextval('s') RETURNING k, n, currval('s') AS c",
+      );
+      expect(upsertRet.minnow).toEqual([
+        { k: 1, n: 4, c: 4 },
+        { k: 2, n: 200, c: 4 },
+      ]);
+      expect(upsertRet.minnow).toEqual(upsertRet.pg);
+
+      await execBoth(
+        pair,
+        "MERGE INTO kv AS target USING (SELECT 1 AS k UNION ALL SELECT 3 AS k) AS u ON target.k = u.k " +
+          "WHEN MATCHED THEN UPDATE SET n = nextval('s') " +
+          "WHEN NOT MATCHED THEN INSERT (k, n) VALUES (u.k, nextval('s'))",
+      );
+      const afterMerge = await execBoth(pair, "SELECT k, n FROM kv ORDER BY k");
+      expect(afterMerge.minnow).toEqual(afterMerge.pg);
+    } finally {
+      await pair.close();
+    }
+  });
+
+  it("normalizes sequence names (::regclass, public., case folding, quotes, NULL)", async () => {
+    const pair = await createPair();
+    try {
+      await execBoth(pair, "CREATE SEQUENCE s");
+      await execBoth(pair, 'CREATE SEQUENCE "MixedSeq"');
+
+      for (const sql of [
+        "SELECT nextval('s'::regclass) AS v",
+        "SELECT nextval('public.s') AS v",
+        "SELECT nextval('PUBLIC.S') AS v",
+        `SELECT nextval('"public"."s"') AS v`,
+        "SELECT nextval('S') AS v",
+        `SELECT nextval('"s"') AS v`,
+        "SELECT currval('public.s'::regclass) AS v",
+        `SELECT nextval('"MixedSeq"') AS v`,
+        `SELECT nextval('public."MixedSeq"'::regclass) AS v`,
+        `SELECT currval('"MixedSeq"'::regclass) AS v`,
+        "SELECT nextval(NULL) AS v",
+        "SELECT nextval(NULL::regclass) AS v",
+        "SELECT currval(NULL::regclass) AS v",
+      ]) {
+        const res = await execBoth(pair, sql);
+        expect(res.minnow, sql).toEqual(res.pg);
+      }
+
+      await expect(pair.minnow.execute("SELECT nextval('other.s')")).rejects.toMatchObject({
+        sqlState: "42P01",
+      });
+      await expect(pair.minnow.execute("SELECT nextval('')")).rejects.toMatchObject({
+        sqlState: "42602",
+      });
+    } finally {
+      await pair.close();
+    }
+  });
+
+  it("resets owned sequences on TRUNCATE ... RESTART IDENTITY and persists across reopen", async () => {
+    const backend = new MemoryBackend();
+    const minnow = await MinnowDatabase.open({ backend });
+    const pg = await PGlite.create();
+    try {
+      const pair = { minnow, pg };
+      await execBoth(pair, "CREATE TABLE items (id SERIAL PRIMARY KEY, label TEXT)");
+      await execBoth(pair, "INSERT INTO items (label) VALUES ('a'), ('b')");
+      await execBoth(pair, "TRUNCATE items RESTART IDENTITY");
+      await execBoth(pair, "INSERT INTO items (label) VALUES ('after')");
+      const restarted = await execBoth(pair, "SELECT id, label FROM items ORDER BY id");
+      expect(restarted.minnow).toEqual([{ id: 1, label: "after" }]);
+      expect(restarted.minnow).toEqual(restarted.pg);
+
+      await execBoth(pair, "TRUNCATE items CONTINUE IDENTITY");
+      await execBoth(pair, "INSERT INTO items (label) VALUES ('cont')");
+      const continued = await execBoth(pair, "SELECT id, label FROM items ORDER BY id");
+      expect(continued.minnow).toEqual([{ id: 2, label: "cont" }]);
+      expect(continued.minnow).toEqual(continued.pg);
+
+      await minnow.execute("TRUNCATE items RESTART IDENTITY");
+    } finally {
+      await minnow.close();
+      await pg.close();
+    }
+
+    const reopened = await MinnowDatabase.open({ backend });
+    try {
+      await reopened.execute("INSERT INTO items (label) VALUES ('reopened')");
+      const rows = (await reopened.query("SELECT id, label FROM items ORDER BY id")).rows();
+      expect(rows).toEqual([{ id: 1, label: "reopened" }]);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it("consumes remaining values up to MAXVALUE before raising 2200H mid-batch", async () => {
+    const pair = await createPair();
+    try {
+      await execBoth(pair, "CREATE SEQUENCE tiny MAXVALUE 3");
+      await execBoth(pair, "CREATE TABLE src (k INT)");
+      await execBoth(pair, "INSERT INTO src VALUES (1), (2), (3), (4), (5)");
+      await execBoth(pair, "CREATE TABLE dst (n BIGINT)");
+
+      await expect(
+        pair.minnow.execute("INSERT INTO dst SELECT nextval('tiny') FROM src"),
+      ).rejects.toMatchObject({ sqlState: "2200H" });
+      await expect(
+        pair.pg.query("INSERT INTO dst SELECT nextval('tiny') FROM src"),
+      ).rejects.toThrow();
+
+      // Sequence must stay exhausted at MAXVALUE (3), never rolled back to 1.
+      await expect(pair.minnow.execute("SELECT nextval('tiny')")).rejects.toMatchObject({
+        sqlState: "2200H",
+      });
+      await expect(pair.pg.query("SELECT nextval('tiny')")).rejects.toThrow();
+    } finally {
+      await pair.close();
+    }
+  });
+
+  it("handles forced-async PendingSequenceError in Filter and Project without double-advancing and sets frame.requiresLsn", async () => {
+    const harness = new Harness("strict", "memory");
+    await harness.open();
+    const spill = new MemorySpillService();
+    try {
+      await autocommit(harness.path, async (stmt) => {
+        await stmt.changeCatalog({
+          kind: "createTable",
+          table: {
+            name: "nums",
+            columns: [column("k", { kind: "int32", bits: 32 }, false)],
+            primaryKey: null,
+            unique: [],
+            checks: [],
+            foreignKeys: [],
+          },
+        });
+      });
+      await autocommit(harness.path, async (stmt) => {
+        await stmt.changeCatalog({
+          kind: "createSequence",
+          sequence: {
+            name: "s",
+            increment: 1n,
+            min: 1n,
+            max: 1000n,
+            start: 1n,
+            cycle: false,
+            ownedBy: null,
+          },
+        });
+      });
+      await autocommit(harness.path, async (insStmt) => {
+        const table = insStmt.view.catalog.tables.find((t) => t.name === "nums");
+        if (!table) throw new Error("missing nums");
+        await insStmt.table(table.id).insert(
+          {
+            length: 3,
+            selection: null,
+            columns: [
+              {
+                form: "flat",
+                type: { kind: "int32", bits: 32 },
+                length: 3,
+                validity: null,
+                data: { layout: "i32", values: Int32Array.of(10, 20, 30) },
+              },
+            ],
+          },
+          null,
+        );
+      });
+
+      const lowerer = createLowerer();
+      const executor = createExecutor();
+      const lastBySeq = new Map<number, bigint>();
+      let lastVal: bigint | undefined;
+      const session = {
+        record(id: number, value: bigint) {
+          lastBySeq.set(id, value);
+          lastVal = value;
+        },
+        current(id: number): bigint {
+          const val = lastBySeq.get(id);
+          if (val === undefined) throw new Error("currval not yet defined");
+          return val;
+        },
+        last(): bigint {
+          if (lastVal === undefined) throw new Error("lastval not yet defined");
+          return lastVal;
+        },
+      };
+      let counter = 1n;
+      let reservedLsn = 500;
+      const asyncSequences: SequenceAccess = {
+        next(_id, count, out, offset) {
+          return Promise.resolve().then(() => {
+            if (counter + BigInt(count) - 1n > 1000n) throw new SequenceExhaustedError(_id);
+            for (let i = 0; i < count; i++) {
+              const v = counter++;
+              if (out.repr === "safe") out.values[offset + i] = Number(v);
+              else out.values[offset + i] = v;
+            }
+            reservedLsn += 1;
+            return reservedLsn;
+          });
+        },
+        set: () => Promise.resolve(++reservedLsn),
+      };
+
+      const runQuery = async (sql: string) => {
+        const snapshot = harness.path.pin();
+        try {
+          const lowered = lowerer.lower(sql, {
+            catalog: snapshot.catalog,
+            statistics: { table: () => null },
+            costs: EXECUTOR_COSTS,
+          });
+          if (lowered.kind !== "query") throw new Error("expected query plan");
+          const prepared = executor.prepare(lowered.plan);
+          const exec = prepared.execute({
+            snapshot,
+            statement: null,
+            reads: chunkReads,
+            parameters: [],
+            governor: harness.governor,
+            spill,
+            statementTime: BigInt(Date.now()) * 1000n,
+            queryId: 1,
+            resultWindowBytes: 1024 * 1024,
+            returning: "atExecuted",
+            sequences: asyncSequences,
+            sequenceSession: session,
+          });
+          const frameLsns: number[] = [];
+          const rows: unknown[][] = [];
+          const wireCols = prepared.columns.map((c) => ({
+            name: c.name,
+            type: c.type,
+            nullable: c.nullable,
+            sqlType: c.type.kind === "int64" ? "bigint" : "integer",
+            render: c.type.kind === "int64" ? ("bigint" as const) : ("number" as const),
+          }));
+          for (;;) {
+            const frame = await exec.results.next();
+            if (frame === null) break;
+            frameLsns.push(frame.requiresLsn);
+            const decoded = decodeResult({
+              columns: wireCols,
+              frames: [frame.payload],
+              summary: {
+                command: "SELECT",
+                rowCount: frame.payload.rowCount,
+                counts: null,
+                lsn: null,
+                replayed: false,
+                closedEarly: false,
+                transaction: "idle",
+                catalogVersion: snapshot.catalog.version,
+              },
+            });
+            rows.push(...decoded.tuples());
+            frame.release();
+          }
+          const summary = await exec.executed;
+          return { rows, frameLsns, summary, observedLsn: snapshot.observedLsn };
+        } finally {
+          snapshot.release();
+        }
+      };
+
+      // P1-2: ProjectOperator forced-async multi-sequence retry must NOT double-advance column 0.
+      const proj = await runQuery("SELECT nextval('s'), nextval('s'), currval('s')");
+      expect(proj.rows).toEqual([[1n, 2n, 2n]]);
+      // P1-3: ResultFrame.requiresLsn must reflect the sequence reservation LSN (> observedLsn).
+      expect(proj.frameLsns.length).toBeGreaterThan(0);
+      expect(Math.max(...proj.frameLsns)).toBeGreaterThan(proj.observedLsn);
+      expect(Math.max(...proj.frameLsns)).toBe(proj.summary.requiresLsn);
+
+      // P1-2: FilterOperator forced-async single-sequence predicate must NOT leak PendingSequenceError.
+      // counter is at 3; next 3 rows get 3, 4, 5 -> > 3 matches rows k=20 (4) and k=30 (5).
+      const filt1 = await runQuery("SELECT k FROM nums WHERE nextval('s') > 3 ORDER BY k");
+      expect(filt1.rows).toEqual([[20], [30]]);
+
+      // P1-2: FilterOperator forced-async multi-sequence predicate runs row-by-row without double-advance.
+      // counter is at 6; rows get (6,6), (7,7), (8,8) -> currval % 2 = 0 matches k=10 (6) and k=30 (8).
+      const filt2 = await runQuery(
+        "SELECT k FROM nums WHERE nextval('s') > 0 AND currval('s') % 2 = 0 ORDER BY k",
+      );
+      expect(filt2.rows).toEqual([[10], [30]]);
+    } finally {
+      await harness.close();
+    }
+  });
+});

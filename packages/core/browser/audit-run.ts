@@ -1,11 +1,11 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import type { DatabaseRow } from "@minnowdb/core";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
+import type { DatabaseRow } from "../src/index.js";
 
 function open(
   kind: "indexeddb" | "opfs",
   name: string,
 ): { client: MinnowDatabaseClient; worker: Worker; diagnostics: string[] } {
-  const worker = new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   const diagnostics: string[] = [];
   const client = new MinnowDatabaseClient(worker, {
     store: { kind, name, durability: "strict" },

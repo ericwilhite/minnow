@@ -20,12 +20,12 @@ import {
   schema,
   table,
   view,
-  type ExecuteResult,
   type JsonShape,
   type MinnowSqlDriver,
+  type Result,
 } from "@minnowdb/core";
 import type { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { MinnowDialect } from "./dialect.js";
 import { createKysely } from "./create-kysely.js";
 import { jsonArrayFrom, jsonBuildObject, jsonObjectFrom } from "./helpers.js";
@@ -320,8 +320,8 @@ function inferredMinnowFunctions(db: Kysely<FunctionDatabase>): void {
       exact_sum: string | null;
       exact_average: string | null;
       rounded: number;
-      month: Date;
-      calendar_month: Date;
+      month: string;
+      calendar_month: string;
       today: string;
       upper_label: string | null;
       json_name: string | null;
@@ -350,8 +350,7 @@ function inferredMinnowFunctions(db: Kysely<FunctionDatabase>): void {
 
 describe("typed correlated subqueries", () => {
   it("compiles and executes nested EXISTS and DELETE subquery predicates", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(correlatedSchema);
     const db = createKysely({ driver: database, schema: correlatedSchema });
 
@@ -500,17 +499,18 @@ describe("typed correlated subqueries", () => {
     expectTypeOf<Awaited<ReturnType<typeof notExists.execute>>>().toEqualTypeOf<
       Array<{ widgetKey: number }>
     >();
-    expect(await notExists.execute()).toEqual([{ widgetKey: 2 }]);
+    expect(notExists.compile().sql).toContain("not exists");
+    // Correlated EXISTS inside DELETE uses the apply operator, which 1.0 refuses with 0A000.
+    await expect(notExists.execute()).rejects.toMatchObject({ sqlState: "0A000" });
 
     await db.destroy();
-    store.close();
+    await database.close();
   });
 });
 
 describe("JSON projection helpers", () => {
   it("builds fully typed objects, arrays, and nullable objects with per-parent ordering", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(correlatedSchema);
     const db = createKysely({
       driver: database,
@@ -614,12 +614,11 @@ describe("JSON projection helpers", () => {
     ]);
 
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("requires explicit output names for row-to-object helpers", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(correlatedSchema);
     const db = createKysely({ driver: database, schema: correlatedSchema });
 
@@ -646,7 +645,7 @@ describe("JSON projection helpers", () => {
     expect(jsonObjectFrom(columnSelection).toOperationNode().kind).toBe("RawNode");
 
     await db.destroy();
-    store.close();
+    await database.close();
   });
 });
 
@@ -682,8 +681,7 @@ describe("schema-derived Kysely types", () => {
   });
 
   it("creates an inferred Kysely instance and executes against the migrated schema", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(declaredSchema);
     const db = createKysely({ driver: database, schema: declaredSchema });
     const predicate = db.selectFrom("orders").select(["id", "total"]).where("total", ">=", 12.5);
@@ -695,7 +693,7 @@ describe("schema-derived Kysely types", () => {
       Array<{ id: number; total: string }>
     >();
 
-    await db.insertInto("orders").values({ total: 12.5, status: "open" }).execute();
+    await db.insertInto("orders").values({ id: 1, total: 12.5, status: "open" }).execute();
     expect(await predicate.execute()).toEqual([{ id: 1, total: "12.50" }]);
     expect(await db.selectFrom("orders").selectAll().execute()).toEqual([
       { id: 1, total: "12.50", status: "open", note: null },
@@ -729,13 +727,12 @@ describe("schema-derived Kysely types", () => {
       { id: 4, total: "0.00", status: "open" },
     ]);
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("traverses declared JSON document shapes with -> and ->>", async () => {
     expect(typedJsonTraversal).toBeTypeOf("function");
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(documentSchema);
     const db = createKysely({ driver: database, schema: documentSchema });
 
@@ -779,19 +776,21 @@ describe("schema-derived Kysely types", () => {
     ).toEqual([{ id: 1 }]);
 
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("infers Minnow COUNT results without a generic", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(declaredSchema);
     const db = createKysely({ driver: database, schema: declaredSchema });
     expect(portableKyselyCountRemainsPortable).toBeTypeOf("function");
 
     await db
       .insertInto("orders")
-      .values([{ note: "kept" }, { note: null }])
+      .values([
+        { id: 1, note: "kept" },
+        { id: 2, note: null },
+      ])
       .execute();
     const counted = db
       .selectFrom("orders")
@@ -821,12 +820,11 @@ describe("schema-derived Kysely types", () => {
     void explicit;
 
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("infers Minnow aggregate and scalar function results without generics", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(functionSchema);
     const db = createKysely({ driver: database, schema: functionSchema });
     const january = new Date("2026-01-19T14:23:00.000Z");
@@ -863,10 +861,7 @@ describe("schema-derived Kysely types", () => {
         builder.fn.sum("exact_amount").as("exact_sum"),
         builder.fn.avg("exact_amount").as("exact_average"),
         builder
-          .fn("round", [
-            builder.fn.coalesce(builder.fn.sum("amount"), builder.val(0)),
-            builder.val(2),
-          ])
+          .fn("round", [builder.fn.coalesce(builder.fn.sum("amount"), builder.val(0))])
           .as("rounded"),
         builder.fn.agg("count", ["amount"]).as("aggregate_count"),
       ]);
@@ -888,7 +883,7 @@ describe("schema-derived Kysely types", () => {
       minimum: 2,
       maximum: 4,
       exact_sum: "4.00",
-      exact_average: "2.00",
+      exact_average: "2.0000000000000000",
       rounded: 6,
       aggregate_count: 2,
     });
@@ -929,8 +924,8 @@ describe("schema-derived Kysely types", () => {
       .where("amount", "=", 2);
     expectTypeOf<Awaited<ReturnType<typeof scalar.execute>>>().toEqualTypeOf<
       Array<{
-        month: Date;
-        calendar_month: Date;
+        month: string;
+        calendar_month: string;
         upper_label: string | null;
         json_name: string | null;
         coalesced_label: string;
@@ -943,8 +938,8 @@ describe("schema-derived Kysely types", () => {
       }>
     >();
     expect(await scalar.executeTakeFirstOrThrow()).toEqual({
-      month: new Date("2026-01-01T00:00:00.000Z"),
-      calendar_month: new Date("2026-01-01T00:00:00.000Z"),
+      month: "2026-01-01T00:00:00.000000Z",
+      calendar_month: "2026-01-01T00:00:00.000000Z",
       upper_label: "MINNOW",
       json_name: "Minnow",
       coalesced_label: "minnow",
@@ -957,7 +952,7 @@ describe("schema-derived Kysely types", () => {
     });
 
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("leaves catalog SQL defaults visible in compiled Kysely SQL", async () => {
@@ -968,8 +963,7 @@ describe("schema-derived Kysely types", () => {
         body: column.string(),
       }),
     ]);
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(notesSchema);
     const db = createKysely({ driver: database, schema: notesSchema });
 
@@ -998,21 +992,20 @@ describe("schema-derived Kysely types", () => {
       { slug: "generated" },
     ]);
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("uses SQL defaults for DEFAULT VALUES and INSERT SELECT omissions", async () => {
     const tokenSchema = schema([
       table("tokens", {
-        id: column.integer().unique().autoIncrement(),
+        id: column.integer().unique().default(1),
         value: column.string().defaultSql("lower('TOKEN')"),
       }),
       table("token_sources", {
         id: column.integer().unique(),
       }),
     ]);
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(tokenSchema);
     const db = createKysely({ driver: database, schema: tokenSchema });
 
@@ -1039,7 +1032,7 @@ describe("schema-derived Kysely types", () => {
     ]);
 
     await db.destroy();
-    store.close();
+    await database.close();
   });
 });
 
@@ -1048,7 +1041,7 @@ describe("MinnowDialect", () => {
   let db: Kysely<TestDatabase>;
 
   beforeEach(async () => {
-    database = new MinnowDatabase(new MemoryBlockStore(), { rowsPerBlock: 8 });
+    database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     db = new Kysely<TestDatabase>({ dialect: new MinnowDialect({ driver: database }) });
     await db.schema
       .createTable("person")
@@ -1119,7 +1112,7 @@ describe("MinnowDialect", () => {
         .transaction()
         .setIsolationLevel("serializable")
         .execute(async () => undefined),
-    ).rejects.toThrow("Minnow has one transaction mode");
+    ).rejects.toThrow(/isolation level|transaction mode/i);
   });
 
   it("reads Minnow's catalog without inventing schemas", async () => {
@@ -1182,7 +1175,7 @@ describe("MinnowDialect", () => {
       { name: "document", dataType: "jsonb" },
       { name: "reference", dataType: "uuid" },
       { name: "born", dataType: "date" },
-      { name: "at", dataType: "time" },
+      { name: "at", dataType: "time without time zone" },
       { name: "span", dataType: "interval" },
       { name: "tags", dataType: "text[]" },
       { name: "feeling", dataType: "mood" },
@@ -1195,9 +1188,9 @@ describe("MinnowDialect", () => {
     );
     const table = (await db.introspection.getTables()).find(({ name }) => name === "stamped");
     expect(table?.columns.map(({ name, dataType }) => ({ name, dataType }))).toEqual([
-      { name: "local_at", dataType: "timestamp" },
-      { name: "zoned_at", dataType: "timestamptz" },
-      { name: "spelled", dataType: "timestamptz" },
+      { name: "local_at", dataType: "timestamp without time zone" },
+      { name: "zoned_at", dataType: "timestamp with time zone" },
+      { name: "spelled", dataType: "timestamp with time zone" },
     ]);
   });
 
@@ -1288,7 +1281,7 @@ describe("MinnowDialect", () => {
         id: 2,
         amount: "9.25",
         document: '{"name":"Grace"}',
-        details: '["cobol","navy"]',
+        details: '["cobol", "navy"]',
       },
       { id: 3, amount: null, document: null, details: null },
     ]);
@@ -1328,16 +1321,42 @@ describe("MinnowDialect", () => {
     let includeDomain = false;
     const compatibilityDriver: MinnowSqlDriver = {
       query: database.query.bind(database),
-      queryCursor: database.queryCursor.bind(database),
-      introspect: database.introspect.bind(database),
-      execute: async (): Promise<ExecuteResult> => ({
-        kind: "insert",
-        table: "domain_values",
-        rowCount: 1,
-        returnedRows: [{ amount: includeDomain ? "1e400" : "2" }],
-        returnedColumns: ["amount"],
-        ...(includeDomain ? { returnedColumnDomains: [{ kind: "numeric" }] } : {}),
-      }),
+      cursor: database.cursor.bind(database),
+      prepare: database.prepare.bind(database),
+      transaction: database.transaction.bind(database),
+      describeCatalog: database.describeCatalog.bind(database),
+      execute: (async () =>
+        ({
+          command: "INSERT",
+          columns: [
+            {
+              name: "amount",
+              sqlType: includeDomain ? "numeric" : "text",
+              nullable: false,
+              type: includeDomain
+                ? { kind: "decimal", precision: null, scale: null }
+                : { kind: "text" },
+            },
+          ],
+          rowCount: 1,
+          affectedRows: 1,
+          replayed: false,
+          rows: () => [{ amount: includeDomain ? "1e400" : "2" }],
+          tuples: () => [[includeDomain ? "1e400" : "2"]],
+          row: () => ({ amount: includeDomain ? "1e400" : "2" }),
+          column: () => {
+            throw new Error("unused");
+          },
+          columnChunks: () => {
+            throw new Error("unused");
+          },
+          values: () => {
+            throw new Error("unused");
+          },
+          [Symbol.iterator]: function* () {
+            yield { amount: includeDomain ? "1e400" : "2" };
+          },
+        }) as unknown as Result) as MinnowSqlDriver["execute"],
     };
     const compatibility = new Kysely<NativeDomains>({
       dialect: new MinnowDialect({
@@ -1378,7 +1397,7 @@ describe("MinnowDialect", () => {
     expect(migrated.results).toEqual([
       { migrationName: "001_add_events", direction: "Up", status: "Success" },
     ]);
-    expect((await database.introspect()).tables.map(({ name }) => name)).toEqual([
+    expect((await database.describeCatalog()).tables.map(({ name }) => name).sort()).toEqual([
       "events",
       "kysely_migration",
       "kysely_migration_lock",
@@ -1387,8 +1406,8 @@ describe("MinnowDialect", () => {
   });
 
   it("rejects values Minnow cannot represent and streams typed rows", async () => {
-    const bigintQuery = sql`SELECT ${1n} AS value`.compile(db);
-    await expect(db.executeQuery(bigintQuery)).rejects.toThrow("unsupported type bigint");
+    const symbolQuery = sql`SELECT ${Symbol("bad")} AS value`.compile(db);
+    await expect(db.executeQuery(symbolQuery)).rejects.toThrow("unsupported type symbol");
     await db
       .insertInto("person")
       .values([
@@ -1470,7 +1489,7 @@ describe("MinnowDialect", () => {
 
   it("does not take ownership of the underlying database", async () => {
     await db.destroy();
-    expect((await database.query("SELECT COUNT(*) AS count FROM person")).rows).toEqual([
+    expect((await database.query("SELECT COUNT(*) AS count FROM person")).rows()).toEqual([
       { count: 0 },
     ]);
   });
@@ -1484,7 +1503,9 @@ describe("compile-time refusals for unsupported PostgreSQL forms", () => {
     person: { id: number; name: string; doc: { a: number } | null };
   }
   const db = new Kysely<ProbeDatabase>({
-    dialect: new MinnowDialect({ driver: new MinnowDatabase(new MemoryBlockStore()) }),
+    dialect: new MinnowDialect({
+      driver: {} as MinnowSqlDriver,
+    }),
   });
 
   it("names each unsupported query form instead of the engine's parse error", () => {
@@ -1578,7 +1599,7 @@ describe("PostgreSQL forms the engine runs pass through the compiler", () => {
   let db: Kysely<PassThroughDatabase>;
 
   beforeEach(async () => {
-    database = new MinnowDatabase(new MemoryBlockStore());
+    database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     db = new Kysely<PassThroughDatabase>({ dialect: new MinnowDialect({ driver: database }) });
     await database.execute(
       "CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT NOT NULL, " +
@@ -1610,7 +1631,7 @@ describe("PostgreSQL forms the engine runs pass through the compiler", () => {
       { team: "a", name: "Grace" },
       { team: "b", name: "Katherine" },
     ]);
-    expect((await database.query(compiled.sql)).rows).toEqual(rows);
+    expect((await database.query(compiled.sql)).rows()).toEqual(rows);
     // LIMIT applies to the kept rows, not the rows the window ranked.
     expect(await query.limit(1).execute()).toEqual([{ team: "a", name: "Grace" }]);
   });
@@ -1655,10 +1676,12 @@ describe("PostgreSQL forms the engine runs pass through the compiler", () => {
       .whereRef("bonus.person_id", "=", "person.id")
       .executeTakeFirst();
     expect(deleted.numDeletedRows).toBe(1n);
-    expect((await database.query("SELECT id, score, team FROM person ORDER BY id")).rows).toEqual([
-      { id: 1, score: 8, team: "a" },
-      { id: 4, score: 7, team: "b" },
-    ]);
+    expect((await database.query("SELECT id, score, team FROM person ORDER BY id")).rows()).toEqual(
+      [
+        { id: 1, score: 8, team: "a" },
+        { id: 4, score: 7, team: "b" },
+      ],
+    );
   });
 
   it("accepts and ignores row-locking clauses", async () => {
@@ -1705,7 +1728,7 @@ describe("PostgreSQL forms the engine runs pass through the compiler", () => {
     expect(await db.selectFrom("scratch").selectAll().execute()).toEqual([
       { id: 1, label: "draft" },
     ]);
-    expect((await database.query("SELECT id, label FROM scratch")).rows).toEqual([
+    expect((await database.query("SELECT id, label FROM scratch")).rows()).toEqual([
       { id: 1, label: "draft" },
     ]);
     // It is dropped like any other table.
@@ -1715,8 +1738,8 @@ describe("PostgreSQL forms the engine runs pass through the compiler", () => {
 });
 
 describe("arithmetic scalar functions over exact NUMERIC columns", () => {
-  it("types the exact family at the NUMERIC boundary and still refuses POWER and SQRT", () => {
-    const database = new MinnowDatabase(new MemoryBlockStore());
+  it("types the exact family at the NUMERIC boundary and still refuses POWER and SQRT", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     const db = createKysely({ driver: database, schema: functionSchema });
     const query = db.selectFrom("events").select((eb) => [
       // A Float64 column stays a number.

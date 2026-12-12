@@ -3,8 +3,7 @@
  * Cross-cutting worker plumbing: progress emission, cancellation, and small
  * IndexedDB/arithmetic helpers.
  */
-import { protocolVersion } from "@minnowdb/core/worker-protocol";
-import { engineIds } from "../protocol";
+import { engineIds, protocolVersion } from "../protocol";
 import type { EngineId, ProgressResponse, WorkProgress } from "../protocol";
 
 export const cancelledRuns = new Set<string>();

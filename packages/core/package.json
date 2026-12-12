@@ -1,6 +1,6 @@
 {
   "name": "@minnowdb/core",
-  "version": "0.20.1",
+  "version": "1.0.0",
   "description": "A columnar SQL database for the browser: PostgreSQL-style SQL over durable IndexedDB or OPFS data, with no server or WebAssembly module.",
   "license": "MIT",
   "author": "Eric Wilhite",
@@ -25,36 +25,66 @@
     "query-engine"
   ],
   "type": "module",
-  "sideEffects": [
-    "./dist/engine/worker.js",
-    "./dist/engine/worker-indexeddb.js",
-    "./dist/engine/worker-opfs.js",
-    "./dist/engine/worker-memory.js",
-    "./dist/engine/worker-auto.js"
-  ],
+  "sideEffects": false,
   "scripts": {
     "prepack": "node ../../scripts/prepare-package.mjs --strip-comments"
   },
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
-    },
-    "./plan": {
-      "types": "./dist/plan/index.d.ts",
-      "default": "./dist/plan/index.js"
+      "types": "./dist/next/owner/entries/index.d.ts",
+      "default": "./dist/next/owner/entries/index.js"
     },
     "./client": {
-      "types": "./dist/engine/client.d.ts",
-      "default": "./dist/engine/client.js"
+      "types": "./dist/next/owner/entries/client.d.ts",
+      "default": "./dist/next/owner/entries/client.js"
     },
-    "./query": {
-      "types": "./dist/engine/query-api.d.ts",
-      "default": "./dist/engine/query-api.js"
+    "./broker": {
+      "types": "./dist/next/owner/entries/broker.d.ts",
+      "default": "./dist/next/owner/entries/broker.js"
     },
     "./live": {
-      "types": "./dist/engine/live-api.d.ts",
-      "default": "./dist/engine/live-api.js"
+      "types": "./dist/next/owner/entries/live.d.ts",
+      "default": "./dist/next/owner/entries/live.js"
+    },
+    "./snapshots": {
+      "types": "./dist/next/owner/entries/snapshots.d.ts",
+      "default": "./dist/next/owner/entries/snapshots.js"
+    },
+    "./storage/auto": {
+      "types": "./dist/next/owner/entries/storage/auto.d.ts",
+      "default": "./dist/next/owner/entries/storage/auto.js"
+    },
+    "./storage/opfs": {
+      "types": "./dist/next/owner/entries/storage/opfs.d.ts",
+      "default": "./dist/next/owner/entries/storage/opfs.js"
+    },
+    "./storage/indexeddb": {
+      "types": "./dist/next/owner/entries/storage/indexeddb.d.ts",
+      "default": "./dist/next/owner/entries/storage/indexeddb.js"
+    },
+    "./storage/memory": {
+      "types": "./dist/next/owner/entries/storage/memory.d.ts",
+      "default": "./dist/next/owner/entries/storage/memory.js"
+    },
+    "./storage/contracts": {
+      "types": "./dist/next/owner/entries/storage/contracts.d.ts",
+      "default": "./dist/next/owner/entries/storage/contracts.js"
+    },
+    "./worker/auto": {
+      "types": "./dist/next/owner/entries/worker/auto.d.ts",
+      "default": "./dist/next/owner/entries/worker/auto.js"
+    },
+    "./worker/opfs": {
+      "types": "./dist/next/owner/entries/worker/opfs.d.ts",
+      "default": "./dist/next/owner/entries/worker/opfs.js"
+    },
+    "./worker/indexeddb": {
+      "types": "./dist/next/owner/entries/worker/indexeddb.d.ts",
+      "default": "./dist/next/owner/entries/worker/indexeddb.js"
+    },
+    "./worker/memory": {
+      "types": "./dist/next/owner/entries/worker/memory.d.ts",
+      "default": "./dist/next/owner/entries/worker/memory.js"
     },
     "./schema": {
       "types": "./dist/engine/schema.d.ts",
@@ -64,81 +94,13 @@
       "types": "./dist/engine/schema-wire.d.ts",
       "default": "./dist/engine/schema-wire.js"
     },
-    "./worker": {
-      "types": "./dist/engine/worker.d.ts",
-      "default": "./dist/engine/worker.js"
-    },
-    "./worker/indexeddb": {
-      "types": "./dist/engine/worker-indexeddb.d.ts",
-      "default": "./dist/engine/worker-indexeddb.js"
-    },
-    "./worker/opfs": {
-      "types": "./dist/engine/worker-opfs.d.ts",
-      "default": "./dist/engine/worker-opfs.js"
-    },
-    "./worker/memory": {
-      "types": "./dist/engine/worker-memory.d.ts",
-      "default": "./dist/engine/worker-memory.js"
-    },
-    "./worker/auto": {
-      "types": "./dist/engine/worker-auto.d.ts",
-      "default": "./dist/engine/worker-auto.js"
-    },
-    "./worker-host": {
-      "types": "./dist/engine/worker-host.d.ts",
-      "default": "./dist/engine/worker-host.js"
-    },
-    "./storage": {
-      "types": "./dist/storage/index.d.ts",
-      "default": "./dist/storage/index.js"
-    },
-    "./storage/contracts": {
-      "types": "./dist/storage/types.d.ts",
-      "default": "./dist/storage/types.js"
-    },
-    "./storage/snapshots": {
-      "types": "./dist/storage/snapshot.d.ts",
-      "default": "./dist/storage/snapshot.js"
-    },
-    "./storage/indexeddb": {
-      "types": "./dist/storage/indexeddb.d.ts",
-      "default": "./dist/storage/indexeddb.js"
-    },
-    "./storage/memory": {
-      "types": "./dist/storage/memory.d.ts",
-      "default": "./dist/storage/memory.js"
-    },
-    "./storage/opfs": {
-      "types": "./dist/storage/opfs/index.d.ts",
-      "default": "./dist/storage/opfs/index.js"
-    },
-    "./storage/persistence": {
-      "types": "./dist/storage/persistence.d.ts",
-      "default": "./dist/storage/persistence.js"
-    },
-    "./storage/toolkit": {
-      "types": "./dist/storage/toolkit/index.d.ts",
-      "default": "./dist/storage/toolkit/index.js"
-    },
-    "./block-format": {
-      "types": "./dist/block-format/index.d.ts",
-      "default": "./dist/block-format/index.js"
-    },
     "./json": {
       "types": "./dist/block-format/json-parse.d.ts",
       "default": "./dist/block-format/json-parse.js"
     },
-    "./transactions": {
-      "types": "./dist/transactions/index.d.ts",
-      "default": "./dist/transactions/index.js"
-    },
-    "./worker-protocol": {
-      "types": "./dist/worker-protocol/index.d.ts",
-      "default": "./dist/worker-protocol/index.js"
-    },
-    "./testing": {
-      "types": "./dist/testing/index.d.ts",
-      "default": "./dist/testing/index.js"
+    "./query": {
+      "types": "./dist/next/owner/entries/query.d.ts",
+      "default": "./dist/next/owner/entries/query.js"
     },
     "./postgres-feature-profile.json": "./postgres-feature-profile.json",
     "./sql-feature-matrix.json": "./sql-feature-matrix.json",
@@ -148,19 +110,35 @@
     "dist",
     "!dist/**/*.test.*",
     "!dist/**/*.test-support.*",
+    "!dist/**/test-support.*",
+    "!dist/**/*-test-support.*",
+    "!dist/**/*-test-helpers.*",
+    "!dist/**/*-fixture-files.*",
+    "!dist/**/*.bench.*",
     "!dist/**/*.spec.*",
     "!dist/**/*.map",
+    "!dist/**/*-fixtures.*",
+    "!dist/next/testing/**",
+    "!dist/next/spill/chaos-workload.*",
+    "!dist/next/storage/sim-idb.*",
+    "!dist/next/**/*.json",
+    "!dist/storage/opfs/**",
+    "!dist/storage/toolkit/**",
+    "!dist/storage/indexeddb.*",
+    "!dist/storage/memory.*",
     "!dist/storage/fixture-shape.*",
+    "!dist/worker-protocol/**",
+    "!dist/transactions/**",
+    "!dist/engine/database.*",
+    "!dist/engine/client.*",
+    "!dist/engine/worker.*",
+    "!dist/engine/worker-host.*",
+    "!dist/engine/worker-server.*",
+    "!dist/engine/live.*",
+    "!dist/engine/typed-live.*",
     "!dist/engine/storage-test-helpers.*",
     "!dist/engine/line-comments-0x.fixture.*",
-    "!dist/testing/seeds.*",
-    "!dist/testing/oracle.*",
-    "!dist/testing/reach.*",
-    "!dist/testing/reach-union.*",
-    "!dist/testing/reach-unions.*",
-    "!dist/testing/live-publication.*",
-    "!dist/testing/semantic-corpus.*",
-    "!dist/testing/maintenance-diagnostics.*",
+    "!dist/testing/**",
     "!dist/engine/client-audit-harness.*",
     "!dist/storage/indexeddb-audit-helpers.*",
     "!dist/storage/opfs/power-loss-model.*",
@@ -168,12 +146,7 @@
     "!dist/*.tsbuildinfo",
     "sql-feature-matrix.json",
     "postgres-feature-profile.json",
-    "!dist/testing/fault-sweep.*",
     "!dist/block-format/property-campaign.*",
-    "!dist/block-format/frozen-vectors.*",
-    "!dist/testing/differential-*",
-    "!dist/testing/conformance-source.*",
-    "!dist/testing/live-write-source.*",
-    "!dist/next/**"
+    "!dist/block-format/frozen-vectors.*"
   ]
 }

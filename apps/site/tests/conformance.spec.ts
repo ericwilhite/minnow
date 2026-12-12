@@ -3,15 +3,13 @@ import { expect, test } from "@playwright/test";
 test("the SQL compatibility page explains its checks", async ({ page }) => {
   await page.goto("/docs/conformance/");
   await expect(page.locator("h1")).toHaveText("SQL compatibility checks");
-  const executorClaim = page
+  const pgliteClaim = page
     .getByRole("listitem")
-    .filter({ hasText: "Every supported read example runs through both query executors." });
-  await expect(executorClaim).toContainText(
-    "Their rows and output-column metadata are compared even when the result is empty.",
+    .filter({ hasText: "PostgreSQL differential testing (PGlite):" });
+  await expect(pgliteClaim).toContainText(
+    "checked row-for-row and type-for-type, including error SQLSTATEs.",
   );
-  await expect(
-    page.getByText(/SQLLogicTest adds thousands of database-neutral queries/),
-  ).toBeVisible();
+  await expect(page.getByText(/Thousands of database-neutral queries/)).toBeVisible();
 
   const sidebar = page.locator("#nd-sidebar");
   await expect(

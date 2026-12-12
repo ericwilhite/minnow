@@ -15,7 +15,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { MinnowDatabaseClient } from "@minnowdb/core/client";
 import { PLAYGROUND_DATABASE, isLoaded, loadRetailDataset } from "@/lib/dataset/load";
 import { retailSizes } from "@/lib/dataset/retail";
-import { retailDefinition } from "@/lib/dataset/schema";
 import { SqlConsole } from "./sql-console";
 import { TypeScriptConsole } from "./typescript-console";
 import { useSiteTheme } from "./use-site-theme";
@@ -46,7 +45,6 @@ function format(value: number): string {
 
 export function PlaygroundConsole({ height = 620 }: { height?: number }) {
   const client = useRef<MinnowDatabaseClient | undefined>(undefined);
-  const worker = useRef<Worker | undefined>(undefined);
   const [status, setStatus] = useState<Status>({ kind: "starting" });
   const [scale, setScale] = useState(0.25);
   const [build, setBuild] = useState({ generation: 0, force: false });
@@ -70,41 +68,36 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
   useEffect(() => {
     let cancelled = false;
     let attemptClient: MinnowDatabaseClient | undefined;
-    let attemptWorker: Worker | undefined;
     // Read through a call rather than the variable: TypeScript keeps a narrowed local narrowed
     // across awaits, which would quietly turn every later cancellation check into dead code.
     const stopped = (): boolean => cancelled;
 
     const releaseAttempt = (): void => {
       const connection = attemptClient;
-      const spawned = attemptWorker;
       attemptClient = undefined;
-      attemptWorker = undefined;
       if (client.current === connection) client.current = undefined;
-      if (worker.current === spawned) worker.current = undefined;
-      if (connection === undefined) {
-        spawned?.terminate();
-        return;
-      }
-      // close() always terminates in its finally block. The fallback covers a transport that
-      // throws before the close promise can observe its own worker.
-      void connection.close({ terminateWorker: true }).catch(() => spawned?.terminate());
+      void connection?.close().catch(() => undefined);
     };
 
     async function start(): Promise<void> {
-      const { MinnowDatabaseClient: Client } = await import("@minnowdb/core/client");
+      const { connectNativeWorkerClient } = await import("@minnowdb/core/client");
       if (stopped()) return;
 
-      const spawned = new Worker(new URL("./minnow-worker.ts", import.meta.url), {
-        type: "module",
-      });
-      attemptWorker = spawned;
-      worker.current = spawned;
-      const connection = new Client(spawned, {
-        store: { kind: "indexeddb", name: PLAYGROUND_DATABASE },
-        // The declaration types the client's batch API; the same object is what the TypeScript
-        // console hands its snippets as `database`, so the editor and the runtime agree.
-        schema: retailDefinition,
+      const connection = connectNativeWorkerClient({
+        database: PLAYGROUND_DATABASE,
+        locks: navigator.locks,
+        openBroker: null,
+        createOwnerWorker: () =>
+          new Worker(new URL("./minnow-worker.ts", import.meta.url), {
+            type: "module",
+          }),
+        context: () => ({
+          kind: "page",
+          visible: document.visibilityState !== "hidden",
+          platform: { mobile: false },
+          superseded: false,
+        }),
+        platform: { mobile: false },
       });
       attemptClient = connection;
       client.current = connection;
@@ -280,8 +273,8 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
 
       <p className="text-xs text-fd-muted-foreground">
         {status.kind === "ready" && !status.fresh
-          ? "Opened from IndexedDB — this database was already on your machine."
-          : "Everything here runs in your browser. The data is generated locally and stored in IndexedDB, so a reload opens it instantly."}
+          ? "Opened from browser storage — this database was already on your machine."
+          : "Everything here runs in your browser. The data is generated locally and persisted in OPFS (or IndexedDB), so a reload opens it instantly."}
       </p>
     </div>
   );

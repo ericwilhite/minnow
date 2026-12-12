@@ -756,7 +756,73 @@ await minnow.execute("CREATE INDEX orders_customer_id ON orders (customer_id)");
 for (let start = 0; start < orderRows.length; start += 50_000) {
   await minnow.insertBatch("orders", orderRows.slice(start, start + 50_000));
 }
-const kysely = new Kysely<BenchmarkDatabase>({ dialect: new MinnowDialect({ driver: minnow }) });
+const kyselyDriver = {
+  query: async (sql: string, params?: readonly unknown[]) => {
+    const res = await minnow.query(sql, params ? { params: params as never } : {});
+    return {
+      command: "SELECT",
+      columns: res.columns.map((name) => ({
+        name,
+        sqlType: "text",
+        nullable: true,
+        type: { kind: "text" as const },
+      })),
+      rowCount: res.rows.length,
+      affectedRows: null,
+      rows: () => res.rows,
+      tuples: () => res.rows.map((r) => res.columns.map((c) => r[c] ?? null)),
+      column: () => {
+        throw new Error("unused in perf-gate");
+      },
+      row: (i: number) => {
+        const r = res.rows[i];
+        if (!r) throw new RangeError(`row ${String(i)} out of range`);
+        return r;
+      },
+    };
+  },
+  execute: async (sql: string, params?: readonly unknown[]) => {
+    const res = await minnow.execute(sql, params as never);
+    const rows = res.kind === "rows" ? res.result.rows : [];
+    const cols = res.kind === "rows" ? res.result.columns : [];
+    return {
+      command: res.kind.toUpperCase(),
+      columns: cols.map((name) => ({
+        name,
+        sqlType: "text",
+        nullable: true,
+        type: { kind: "text" as const },
+      })),
+      rowCount: rows.length,
+      affectedRows: "rowCount" in res ? res.rowCount : null,
+      rows: () => rows,
+      tuples: () => rows.map((r) => cols.map((c) => r[c] ?? null)),
+      column: () => {
+        throw new Error("unused in perf-gate");
+      },
+      row: (i: number) => {
+        const r = rows[i];
+        if (!r) throw new RangeError(`row ${String(i)} out of range`);
+        return r;
+      },
+    };
+  },
+  transaction: () => {
+    throw new Error("unused in perf-gate");
+  },
+  describeCatalog: () => {
+    throw new Error("unused in perf-gate");
+  },
+  cursor: () => {
+    throw new Error("unused in perf-gate");
+  },
+  prepare: () => {
+    throw new Error("unused in perf-gate");
+  },
+};
+const kysely = new Kysely<BenchmarkDatabase>({
+  dialect: new MinnowDialect({ driver: kyselyDriver as never }),
+});
 
 const DOMAIN_ROWS = 20_000;
 const domainRows = Array.from({ length: DOMAIN_ROWS }, (_, index) => {

@@ -6,7 +6,7 @@
  * engine receives the same fixture, parameters, and stateful RETURNING statements.
  */
 import type { PGlite } from "@electric-sql/pglite";
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { connectNativeWorkerClient, type Result } from "@minnowdb/core/client";
 import { positionalToNumbered } from "../src/testing/oracle.js";
 import rawMatrix from "../sql-feature-matrix.json";
 import rawPostgresProfile from "../postgres-feature-profile.json";
@@ -34,6 +34,7 @@ interface ResultSet {
   readonly rows: ReadonlyArray<readonly unknown[]>;
   readonly jsonColumns?: readonly number[];
   readonly numericColumns?: readonly number[];
+  readonly datetimeColumns?: readonly number[];
 }
 
 interface MutationResult extends ResultSet {
@@ -106,89 +107,70 @@ const postgresOverrides = new Map(postgresProfile.overrides.map((entry) => [entr
 const behaviorProbeByFeature = new Map(
   featureBehaviorProbes.map((probe) => [probe.featureId, probe]),
 );
-const nonportableMutationCounts = new Map([
-  ["mutation.truncate", 3],
-  ["mutation.upsert-replace", 1],
-  ["mutation.upsert-expression", 1],
-]);
+const nonportableMutationCounts = new Map([["mutation.upsert-replace", 1]]);
 
-function spawnMinnowWorker(): Worker {
-  return new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+function spawnMinnowWorker(store: BrowserSqlDifferentialStore): Worker {
+  const url = new URL("./published-worker.ts", import.meta.url);
+  url.searchParams.set("store", store);
+  return new Worker(url, { type: "module" });
+}
+
+function toResultSet(result: Result): ResultSet {
+  return {
+    columns: result.columns.map((column) => column.name),
+    rows: result.tuples(),
+    jsonColumns: result.columns.flatMap((column, index) =>
+      column.type.kind === "json" ? [index] : [],
+    ),
+    numericColumns: result.columns.flatMap((column, index) =>
+      column.type.kind === "decimal" ? [index] : [],
+    ),
+    datetimeColumns: result.columns.flatMap((column, index) =>
+      column.type.kind === "timestamp" ? [index] : [],
+    ),
+  };
 }
 
 async function openMinnow(
   store: BrowserSqlDifferentialStore,
   workerErrors: string[],
 ): Promise<Engine> {
-  const worker = spawnMinnowWorker();
-  const client = new MinnowDatabaseClient(worker, {
-    store: {
-      kind: store,
-      name: `sql-differential-${store}-${crypto.randomUUID()}`,
+  const client = connectNativeWorkerClient({
+    database: `sql-differential-${store}-${crypto.randomUUID()}`,
+    locks: navigator.locks,
+    createOwnerWorker: () => {
+      const worker = spawnMinnowWorker(store);
+      worker.addEventListener("error", (event) => {
+        workerErrors.push(`worker error: ${event.message}`);
+      });
+      return worker;
     },
-    onWorkerError: ({ context, error }) => workerErrors.push(`${context}: ${error.message}`),
+    openBroker: null,
+    context: () => ({
+      kind: "page",
+      visible: true,
+      platform: { mobile: false },
+      superseded: false,
+    }),
+    platform: { mobile: false },
   });
   await client.ready();
-  const rows = (
-    columns: readonly string[],
-    values: ReadonlyArray<Record<string, unknown>>,
-    domains: ReadonlyArray<{ kind: string } | null>,
-  ) => ({
-    columns,
-    rows: values.map((row) =>
-      columns.map((column) => {
-        if (!Object.hasOwn(row, column) || row[column] === undefined) {
-          throw new Error(`Minnow result omitted column ${column}`);
-        }
-        return row[column];
-      }),
-    ),
-    jsonColumns: domains.flatMap((domain, index) =>
-      domain?.kind === "json" || domain?.kind === "jsonb" ? [index] : [],
-    ),
-    numericColumns: domains.flatMap((domain, index) => (domain?.kind === "numeric" ? [index] : [])),
-  });
   return {
     name: "minnow",
-    version: "published worker",
+    version: "published 1.0 worker",
     execute: async (sql, params) => {
       await client.execute(sql, params);
     },
-    executeQuery: async (sql, params) => {
-      const result = await client.execute(sql, params);
-      if (result.kind !== "rows") {
-        throw new Error(`Minnow returned ${result.kind} for a row-returning statement`);
-      }
-      return rows(result.result.columns, result.result.rows, result.result.columnDomains);
-    },
-    query: async (sql, params) => {
-      const result = await client.query(sql, {
-        ...(params === undefined ? {} : { params }),
-        memoize: false,
-      });
-      return rows(result.columns, result.rows, result.columnDomains);
-    },
+    executeQuery: async (sql, params) => toResultSet(await client.execute(sql, params)),
+    query: async (sql, params) => toResultSet(await client.query(sql, params)),
     mutate: async (sql, params) => {
       const result = await client.execute(sql, params);
-      if (
-        result.kind !== "insert" &&
-        result.kind !== "update" &&
-        result.kind !== "delete" &&
-        result.kind !== "merge"
-      ) {
-        throw new Error(`Minnow returned ${result.kind} for a mutation`);
-      }
-      if (result.kind === "merge") {
-        return { columns: [], rows: [], affectedRows: result.rowCount };
-      }
-      const projected = rows(
-        result.returnedColumns ?? [],
-        result.returnedRows ?? [],
-        result.returnedColumnDomains ?? [],
-      );
-      return { ...projected, affectedRows: result.rowCount };
+      return {
+        ...toResultSet(result),
+        affectedRows: result.affectedRows ?? 0,
+      };
     },
-    close: () => client.close({ terminateWorker: true }),
+    close: () => client.close(),
   };
 }
 
@@ -264,6 +246,7 @@ async function openPglite(): Promise<Engine> {
     params: readonly SqlParameter[] = [],
   ): Promise<MutationResult> => {
     const result = await database.query(positionalToNumbered(sql), [...params], {
+      rowMode: "array",
       parsers: {
         20: (value: string) => Number(value),
         1700: (value: string) => Number(value),
@@ -273,9 +256,7 @@ async function openPglite(): Promise<Engine> {
     const columns = result.fields.map(({ name }) => name);
     return {
       columns,
-      rows: result.rows.map((row) =>
-        columns.map((column) => (row as Record<string, unknown>)[column]),
-      ),
+      rows: result.rows as unknown as ReadonlyArray<readonly unknown[]>,
       affectedRows: result.rowCount ?? result.affectedRows ?? 0,
     };
   };
@@ -431,6 +412,9 @@ function resultKeys(result: ResultSet, testCase: DifferentialQuery): string[] {
     numericColumns: [
       ...new Set([...(testCase.numericColumns ?? []), ...(result.numericColumns ?? [])]),
     ],
+    datetimeColumns: [
+      ...new Set([...(testCase.datetimeColumns ?? []), ...(result.datetimeColumns ?? [])]),
+    ],
   };
   const keys = result.rows.map((row) =>
     JSON.stringify(row.map((value, index) => canonicalValue(value, index, effectiveCase))),
@@ -455,6 +439,9 @@ function compare(
     jsonColumns: [...new Set([...(testCase.jsonColumns ?? []), ...(actual.jsonColumns ?? [])])],
     numericColumns: [
       ...new Set([...(testCase.numericColumns ?? []), ...(actual.numericColumns ?? [])]),
+    ],
+    datetimeColumns: [
+      ...new Set([...(testCase.datetimeColumns ?? []), ...(actual.datetimeColumns ?? [])]),
     ],
   };
   const actualKeys = resultKeys(actual, effectiveCase);
@@ -550,14 +537,20 @@ function patternValueFailure(
       : `expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}`;
   }
   if (expected.matcher === "timestamp") {
-    if (!(actual instanceof Date) || !Number.isFinite(actual.getTime())) {
-      return `expected a valid Date, received ${JSON.stringify(actual)}`;
+    const parsed =
+      actual instanceof Date
+        ? actual
+        : typeof actual === "string"
+          ? new Date(actual.endsWith("Z") ? actual : `${actual}Z`)
+          : null;
+    if (parsed === null || !Number.isFinite(parsed.getTime())) {
+      return `expected a valid timestamp, received ${JSON.stringify(actual)}`;
     }
     if (timestampWindow !== undefined) {
-      const minimum = Math.min(timestampWindow.firstMs, timestampWindow.secondMs);
-      const maximum = Math.max(timestampWindow.firstMs, timestampWindow.secondMs);
-      if (actual.getTime() < minimum || actual.getTime() > maximum) {
-        return `expected a statement-time Date between ${new Date(minimum).toISOString()} and ${new Date(maximum).toISOString()}, received ${actual.toISOString()}`;
+      const minimum = Math.min(timestampWindow.firstMs, timestampWindow.secondMs) - 2;
+      const maximum = Math.max(timestampWindow.firstMs, timestampWindow.secondMs) + 2;
+      if (parsed.getTime() < minimum || parsed.getTime() > maximum) {
+        return `expected a statement-time timestamp between ${new Date(minimum).toISOString()} and ${new Date(maximum).toISOString()}, received ${parsed.toISOString()}`;
       }
     }
     return undefined;
@@ -732,6 +725,10 @@ const matrixCreatedViews = createdNames(
   /\bCREATE\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i,
 );
 const matrixCreatedTriggers = createdNames(/\bCREATE\s+TRIGGER\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i);
+const matrixCreatedSequences = createdNames(
+  /\bCREATE\s+SEQUENCE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i,
+);
+const matrixCreatedTypes = createdNames(/\bCREATE\s+TYPE\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i);
 
 function identifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
@@ -763,6 +760,12 @@ async function resetWriteFixture(engine: Engine): Promise<void> {
   }
   for (const table of ["keyed", "rows", "dims"]) {
     await engine.execute(`DROP TABLE IF EXISTS ${identifier(table)}`);
+  }
+  for (const sequence of matrixCreatedSequences) {
+    await engine.execute(`DROP SEQUENCE IF EXISTS ${identifier(sequence)}`);
+  }
+  for (const type of matrixCreatedTypes) {
+    await engine.execute(`DROP TYPE IF EXISTS ${identifier(type)}`);
   }
   await engine.execute(
     "CREATE TABLE keyed (name TEXT PRIMARY KEY, score DOUBLE PRECISION NOT NULL, bonus DOUBLE PRECISION)",

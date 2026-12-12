@@ -1,92 +1,78 @@
 ---
 title: A browser native SQL database
-description: Run PostgreSQL-style SQL over durable browser-local data.
+description: Run PostgreSQL-style SQL over durable browser-local data with no server or WebAssembly.
 ---
 
-Minnow is a columnar SQL database for the browser. It stores data in IndexedDB or OPFS and runs
-queries on the device, so an application can filter, join, aggregate, and update local data
-without a server round trip.
+Minnow is a columnar SQL database built for the browser. It stores data locally in OPFS or IndexedDB and runs PostgreSQL-style queries right on the user's device — no server round trips, no WebAssembly binary, and no `SharedArrayBuffer` headers to configure.
 
 ```ts
-import { MinnowDatabase } from "@minnowdb/core";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
+import { connectNativeWorkerClient } from "@minnowdb/core/client";
 
-const db = new MinnowDatabase(await IndexedDbBlockStore.open({ name: "shop" }));
+const db = connectNativeWorkerClient({
+  database: "shop",
+  locks: navigator.locks,
+  createOwnerWorker: () =>
+    new Worker(new URL("./minnow-worker.ts", import.meta.url), { type: "module" }),
+  openBroker: () =>
+    new SharedWorker(new URL("./minnow-broker.ts", import.meta.url), { type: "module" }).port,
+  context: () => ({
+    kind: "page",
+    visible: document.visibilityState === "visible",
+    platform: { mobile: false },
+    superseded: false,
+  }),
+  platform: { mobile: false },
+});
 
-await db.execute(`CREATE TABLE orders (
-  order_id INTEGER PRIMARY KEY,
-  customer_id INTEGER NOT NULL,
-  total NUMERIC(12, 2) NOT NULL,
-  placed_at TIMESTAMPTZ NOT NULL
-)`);
+await db.ready();
 
-const { rows } = await db.query(`
+await db.execute(`
+  CREATE TABLE IF NOT EXISTS orders (
+    order_id INTEGER PRIMARY KEY,
+    customer_id INTEGER NOT NULL,
+    total NUMERIC(12, 2) NOT NULL,
+    placed_at TIMESTAMPTZ NOT NULL
+  )
+`);
+
+const result = await db.query(`
   SELECT DATE_TRUNC('month', placed_at) AS month, SUM(total) AS revenue
   FROM orders
   GROUP BY DATE_TRUNC('month', placed_at)
   ORDER BY month DESC
 `);
+
+console.log(result.rows());
 ```
 
-<Callout type="warn" title="Experimental">
-  Minnow is in 0.x, so minor releases can include API and SQL breaking changes. Stored data is
-  stable: block format 2, snapshot formats 1 to 3, IndexedDB schema 8, and OPFS layout 13 are
-  versioned separately and locked — an incompatible future writer must use a new format number. Pin
-  exact package versions. The [versioning guide](/docs/reference/versioning) explains the policy,
-  and the [changelog](/docs/changelog) lists breaking changes and migrations. Supported storage
-  upgrades, including IndexedDB schemas 1–7 to 8 and OPFS layouts 6–12 to 13, run automatically on
-  open; see the [OPFS guide](/docs/storage/opfs#what-it-creates).
-</Callout>
+## Why developers pick Minnow
 
-## Why use Minnow
+- **Familiar PostgreSQL-style SQL.** Joins, CTEs, window functions, grouping sets, upserts, `RETURNING`, triggers, stored generated columns, full-text search, exact `NUMERIC`, `JSON`/`JSONB`, `ARRAY`, `ENUM`, `UUID`, sequences, and savepoints. Check the [PostgreSQL compatibility matrix](/docs/sql/feature-matrix) for the complete list.
+- **Fast local analytics and point lookups.** Data is stored in compressed columns, queries read only the columns they need, and secondary indexes speed up selective filters and sorted views.
+- **Lock-free concurrent reads across tabs.** A single elected worker owns storage while every tab reads from MVCC snapshots without waiting behind writes or other queries. Failover and recovery happen automatically when a tab closes or reloads.
+- **Plain JavaScript — zero Wasm ceremony.** No `.wasm` downloads, no compile pause, and no `COOP`/`COEP` response headers.
+- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (128 MiB by default) covers the whole engine. Large sorts, joins, and window functions spill cleanly to storage instead of crashing the tab.
+- **Reactive and type-safe.** Subscribe to SQL queries with `liveQuery()`, plug straight into `@minnowdb/react` hooks, or build type-safe queries with `@minnowdb/kysely`.
 
-- **PostgreSQL-style SQL.** Use familiar parameters, joins, CTEs, window functions, grouping sets,
-  upserts, `RETURNING`, triggers, stored generated columns, exact decimals, JSON/JSONB, zoneless DATE, arrays, enums, sequences, and
-  savepoints. The [feature matrix](/docs/sql/feature-matrix) names the exact supported forms and
-  every deliberate difference.
-- **Fast scans over local application data.** Minnow stores compressed columns, reads only the
-  columns a query uses, and skips blocks that cannot match. Secondary indexes speed up selective
-  filters and ordered reads.
-- **Durable and safe across tabs.** Writes publish atomically to IndexedDB or OPFS. Each query sees
-  one stable version, even while another tab commits.
-- **No server or Wasm setup.** Minnow is plain JavaScript. There is no database process, Wasm
-  module, compile delay, `SharedArrayBuffer`, or special response header to configure.
-- **Works off the UI thread.** The worker client exposes the same query, write, catalog, index,
-  migration, snapshot, and maintenance calls as the direct engine.
-- **Handles larger working sets.** Queries run in batches. Sorts and grouped results can spill to
-  storage when they exceed the configured execution budget; pull-driven cursors transfer one
-  bounded page at a time.
-- **Reactive, typed views.** Kysely live queries preserve inferred rows and result plugins, with
-  keyed changes, ordered windows, and Suspense/SWR-friendly React hooks.
+## Two ways to query
 
-## Choose how you query
+Both interfaces share the same engine and can run side by side on one database:
 
-Both interfaces use the same SQL engine and can share one database.
+| Interface                                   | Best when you want                                                            |
+| ------------------------------------------- | ----------------------------------------------------------------------------- |
+| [`@minnowdb/core`](/docs/sql)               | Direct SQL, columnar results, and the smallest dependency footprint.          |
+| [`@minnowdb/kysely`](/docs/adapters/kysely) | Type-safe query building with Kysely's PostgreSQL API and inferred row types. |
 
-| Interface                                   | Use it when                                               |
-| ------------------------------------------- | --------------------------------------------------------- |
-| [`MinnowDatabase`](/docs/sql)               | You want direct SQL and the smallest dependency set.      |
-| [`@minnowdb/kysely`](/docs/adapters/kysely) | You want Kysely's type-safe PostgreSQL query-builder API. |
+## Where Minnow fits best
 
-## Where Minnow fits
+Minnow shines in offline-first apps, local dashboards, data explorers, and browser tools that store and query relational data on the device.
 
-Minnow works well for offline tools, local dashboards, data explorers, and applications that keep
-their own relational data on the device. It supports both day-to-day keyed reads and writes and
-analytical queries over the data that accumulates.
+Minnow is a single-device local database, not a server or sync engine. If you need multi-user replication, exact SQLite file compatibility, or a full Postgres server, see [Compare alternatives](/docs/comparison).
 
-Minnow is not a server database or a sync service. It works on one device, inside one browser's
-storage quota. If you need replication, multi-user access, exact SQLite file compatibility, or
-the full PostgreSQL server, see the [comparison guide](/docs/comparison).
+## Where to go next
 
-## Start here
-
-- **[Installation](/docs/installation)** — install the engine and choose a storage adapter.
-- **[Your first query](/docs/first-query)** — create tables, write rows, and run a grouped query.
-- **[SQL](/docs/sql)** — statement APIs, supported reads and writes, full-text search, and plans.
-- **[Schema and migrations](/docs/schema)** — define tables in TypeScript and evolve them without
-  rewriting stored data.
-- **[Client adapters](/docs/adapters)** — connect Kysely to Minnow's SQL engine.
-- **[Extensions](/docs/extensions)** — live queries, React, cursors, CSV, and NDJSON.
-- **[Workers and engine options](/docs/engine)** — keep work off the main thread and tune memory.
-- **[Storage](/docs/storage)** — IndexedDB, OPFS, memory, snapshots, and custom adapters.
-- **[Changelog](/docs/changelog)** — release notes, migrations, and storage compatibility.
+- **[Installation](/docs/installation)** — install packages and wire up your worker in a minute.
+- **[Quickstart](/docs/first-query)** — create tables, insert rows, run queries, and try the live console.
+- **[SQL](/docs/sql)** — querying, writes, batch CRUD, DDL, triggers, full-text search, and query plans.
+- **[Workers & multi-tab](/docs/engine/workers)** — how multi-tab ownership, failover, and bundlers work.
+- **[Storage](/docs/storage)** — OPFS, IndexedDB, memory, durability, integrity checks, and snapshots.

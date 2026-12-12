@@ -1,5 +1,5 @@
-import { OpfsBlockStore } from "@minnowdb/core/storage/opfs";
-import { serializeError } from "@minnowdb/core/worker-protocol";
+import { OpfsBlockStore } from "../src/storage/opfs/index.js";
+import { serializeError } from "../src/worker-protocol/index.js";
 import { OpfsLeader } from "../dist/storage/opfs/leader.js";
 
 type Mode = "prefix" | "replay";

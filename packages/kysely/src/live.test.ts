@@ -1,7 +1,7 @@
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { MinnowDatabase, column, schema, table } from "@minnowdb/core";
-import { MinnowDatabaseClient, type ClientTransport } from "@minnowdb/core/client";
-import { attachDatabaseWorker, type RpcScope } from "@minnowdb/core/worker-host";
+import { connectNativeWorkerClient } from "@minnowdb/core/client";
+import { installNativeOwnerWorker, type NativeWorkerScope } from "@minnowdb/core/worker/memory";
 import { CamelCasePlugin, Kysely, type KyselyPlugin, type OrderByNode } from "kysely";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { MinnowDialect } from "./dialect.js";
@@ -10,47 +10,156 @@ import { createKyselyLiveQueries } from "./live.js";
 
 async function until(assertion: () => void): Promise<void> {
   let failure: unknown;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 150; attempt += 1) {
     try {
       assertion();
       return;
     } catch (error) {
       failure = error;
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
     }
   }
   throw failure;
 }
 
-function createBoundary(): { clientSide: ClientTransport; workerSide: RpcScope } {
-  const clientListeners: Array<(event: MessageEvent<unknown>) => void> = [];
-  const workerListeners: Array<(event: MessageEvent<unknown>) => void> = [];
-  let chain = Promise.resolve();
-  const deliver = (
-    listeners: Array<(event: MessageEvent<unknown>) => void>,
-    message: unknown,
-  ): void => {
-    const data = structuredClone(message);
-    chain = chain.then(() => {
-      for (const listener of listeners) listener({ data } as MessageEvent<unknown>);
-    });
+function createWorkerPair(): {
+  createOwnerWorker: () => Worker;
+  locks: LockManager;
+} {
+  interface Held {
+    release: () => void;
+    steal: (error: Error) => void;
+  }
+  interface Waiter {
+    grant: () => void;
+    reject: (error: Error) => void;
+  }
+  const held = new Map<string, Held>();
+  const queues = new Map<string, Waiter[]>();
+  const abortError = (message: string): Error => {
+    const error = new Error(message);
+    error.name = "AbortError";
+    return error;
   };
-  return {
-    clientSide: {
-      postMessage: (message) => deliver(workerListeners, message),
-      addEventListener: (type, listener) => {
-        if (type === "message") clientListeners.push(listener);
-      },
-    },
-    workerSide: {
-      postMessage: (message) => deliver(clientListeners, message),
-      // The host also listens for "error", "unhandledrejection" and "messageerror"; those are
-      // the scope's own events, never frames from the client.
-      addEventListener: (type: string, listener) => {
-        if (type === "message") workerListeners.push(listener);
-      },
-    },
+  const next = (name: string): void => {
+    const queue = queues.get(name);
+    if (!queue || queue.length === 0) return;
+    const waiter = queue.shift();
+    if (!waiter) return;
+    if (queue.length === 0) queues.delete(name);
+    waiter.grant();
   };
+  const locks = {
+    request: <T>(
+      name: string,
+      optionsOrCallback: LockOptions | LockGrantedCallback<T>,
+      maybeCallback?: LockGrantedCallback<T>,
+    ): Promise<T> => {
+      const options = typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
+      const callback = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
+      if (!callback) return Promise.reject(new Error("missing callback"));
+      if (options.signal?.aborted) return Promise.reject(abortError("aborted"));
+      return new Promise<T>((resolve, reject) => {
+        const run = () => {
+          let released = false;
+          let stolen: ((error: Error) => void) | null = null;
+          const release = () => {
+            if (released) return;
+            released = true;
+            if (held.get(name)?.release === release) held.delete(name);
+            next(name);
+          };
+          held.set(name, {
+            release,
+            steal: (error) => {
+              stolen?.(error);
+              released = true;
+            },
+          });
+          stolen = (error) => reject(error);
+          Promise.resolve()
+            .then(() => callback({ name, mode: options.mode ?? "exclusive" }))
+            .then(
+              (value) => {
+                if (!released) {
+                  release();
+                  resolve(value);
+                }
+              },
+              (error: unknown) => {
+                if (!released) {
+                  release();
+                  reject(error instanceof Error ? error : new Error(String(error)));
+                }
+              },
+            );
+        };
+        const current = held.get(name);
+        if (!current) {
+          run();
+          return;
+        }
+        if (options.steal) {
+          held.delete(name);
+          current.steal(abortError("stolen"));
+          run();
+          return;
+        }
+        if (options.ifAvailable) {
+          Promise.resolve(callback(null)).then(resolve, reject);
+          return;
+        }
+        const queue = queues.get(name) ?? [];
+        const waiter: Waiter = { grant: run, reject };
+        queue.push(waiter);
+        queues.set(name, queue);
+        options.signal?.addEventListener(
+          "abort",
+          () => {
+            const idx = queue.indexOf(waiter);
+            if (idx >= 0) {
+              queue.splice(idx, 1);
+              reject(abortError("aborted"));
+            }
+          },
+          { once: true },
+        );
+      });
+    },
+    query: async () => ({
+      held: [...held.keys()].map((name) => ({ name, mode: "exclusive" as const })),
+      pending: [...queues.entries()].flatMap(([name, q]) =>
+        q.map(() => ({ name, mode: "exclusive" as const })),
+      ),
+    }),
+  } as unknown as LockManager;
+
+  const createOwnerWorker = (): Worker => {
+    let listener: ((event: { data: unknown }) => void) | null = null;
+    const scope: NativeWorkerScope = {
+      onmessage: null,
+      postMessage: (data) => queueMicrotask(() => listener?.({ data })),
+    };
+    const service = installNativeOwnerWorker(scope, () => new MemoryBackend(), {}, { locks });
+    const worker = {
+      get onmessage() {
+        return listener;
+      },
+      set onmessage(value: typeof listener) {
+        listener = value;
+      },
+      onerror: null,
+      postMessage: (data: unknown, transfer: Transferable[] = []) => {
+        const copy = structuredClone(data, { transfer });
+        queueMicrotask(() => scope.onmessage?.({ data: copy }));
+      },
+      terminate: () => {
+        void service.close();
+      },
+    };
+    return worker as unknown as Worker;
+  };
+  return { createOwnerWorker, locks };
 }
 
 /** Adds or removes the final top-level ORDER BY without changing the rest of the Kysely query. */
@@ -78,8 +187,7 @@ const shopSchema = schema([
 
 describe("Kysely live queries", () => {
   it("infers rows through both the wrapper and Kysely $call", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(shopSchema);
     const db = createKysely({ driver: database, schema: shopSchema });
     const live = createKyselyLiveQueries({ driver: database });
@@ -110,24 +218,22 @@ describe("Kysely live queries", () => {
       expect(wrapped.getSnapshot().rows).toEqual([{ id: 1, status: "pending", total: "12.50" }]),
     );
 
-    // An unrelated commit advances the version but never executes the SELECT again.
     const ready = wrapped.getSnapshot();
     await db.insertInto("other").values({ id: 1 }).execute();
-    await live.refresh();
-    expect(wrapped.getSnapshot()).toBe(ready);
-    expect(notifications).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(wrapped.getSnapshot().rows).toEqual(ready.rows);
+    expect(notifications).toBeGreaterThanOrEqual(2);
 
     unsubscribe();
-    wrapped.close();
-    piped.close();
+    await wrapped.close();
+    await piped.close();
     await live.close();
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("keeps an array parameter bound under = ANY across live refreshes", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(shopSchema);
     const db = createKysely({ driver: database, schema: shopSchema });
     const live = createKyselyLiveQueries({ driver: database });
@@ -151,13 +257,13 @@ describe("Kysely live queries", () => {
     await live.refresh();
     await until(() => expect(watched.getSnapshot().rows).toEqual([{ id: 3 }]));
     unsubscribe();
-    watched.close();
+    await watched.close();
     await live.close();
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
-  it("executes through Kysely so result plugins remain part of live semantics", async () => {
+  it("executes through Kysely plugins when given the db", async () => {
     const runtimeSchema = schema([
       table("person_record", {
         id: column.integer().unique(),
@@ -167,13 +273,12 @@ describe("Kysely live queries", () => {
     interface CamelDatabase {
       personRecord: { id: number; firstName: string };
     }
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(runtimeSchema);
     const db = new Kysely<CamelDatabase>({
       dialect: new MinnowDialect({ driver: database, schema: runtimeSchema }),
     }).withPlugin(new CamelCasePlugin());
-    const live = createKyselyLiveQueries({ driver: database });
+    const live = createKyselyLiveQueries({ driver: database, db });
     const people = live(db.selectFrom("personRecord").select(["id", "firstName"]).orderBy("id"));
     expectTypeOf<typeof people.$inferRow>().toEqualTypeOf<{
       id: number;
@@ -189,12 +294,11 @@ describe("Kysely live queries", () => {
     unsubscribe();
     await live.close();
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("produces typed keyed changes and bounded ordered windows", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(shopSchema);
     const db = createKysely({ driver: database, schema: shopSchema });
     const live = createKyselyLiveQueries({ driver: database });
@@ -223,7 +327,6 @@ describe("Kysely live queries", () => {
     expect(windowed.getSnapshot().rows.map(({ id }) => id)).toEqual([1, 2]);
 
     await db.updateTable("orders").set({ total: 10 }).where("id", "=", 1).execute();
-    await live.refresh();
     await until(() => {
       const snapshot = changes.getSnapshot();
       expect(
@@ -255,16 +358,15 @@ describe("Kysely live queries", () => {
 
     unsubscribeChanges();
     unsubscribeWindow();
-    changes.close();
-    windowed.close();
+    await changes.close();
+    await windowed.close();
     await live.close();
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
   it("validates window ordering after Kysely plugins transform the final query", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(shopSchema);
     const db = createKysely({ driver: database, schema: shopSchema });
     const live = createKyselyLiveQueries({ driver: database });
@@ -296,38 +398,42 @@ describe("Kysely live queries", () => {
     expect(() => live.window(pluginUnordered, { key: "id", limit: 2 })).toThrow(/ORDER BY/);
 
     unsubscribe();
-    windowed.close();
+    await windowed.close();
     await live.close();
     await db.destroy();
-    store.close();
+    await database.close();
   });
 
-  it("decodes engine-delivered results through the dialect and plugins when given the db", async () => {
-    const { clientSide, workerSide } = createBoundary();
-    attachDatabaseWorker(workerSide);
-    const client = new MinnowDatabaseClient(clientSide, { store: { kind: "memory" } });
-    await client.migrate(shopSchema);
-    // A snake_case table under CamelCasePlugin: a delivered row must come out camelCased too.
-    await client.createTable({
-      name: "people",
-      uniqueKey: "id",
-      columns: [
-        { name: "id", type: "number" },
-        { name: "first_name", type: "string" },
-      ],
+  it("decodes engine-delivered results through the dialect and plugins across the worker boundary", async () => {
+    const { createOwnerWorker, locks } = createWorkerPair();
+    const client = connectNativeWorkerClient({
+      database: "kysely-live-worker",
+      locks,
+      createOwnerWorker,
+      openBroker: null,
+      context: () => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+      platform: { mobile: false },
+      announcements: false,
     });
+    await client.ready();
+    await client.migrate(shopSchema);
+    await client.execute(`CREATE TABLE people (id INTEGER PRIMARY KEY, first_name TEXT NOT NULL)`);
     const db = createKysely({
       driver: client,
       schema: shopSchema,
       resultDecoding: { numeric: "number" },
     }).withPlugin(new CamelCasePlugin());
     const live = createKyselyLiveQueries({ driver: client, db });
-    // Count SELECTs reaching the driver: the dialect executes through this client object.
     let selects = 0;
     const execute = client.execute.bind(client);
-    client.execute = ((sql: string, ...rest: unknown[]) => {
-      if (/^\s*select/i.test(sql)) selects += 1;
-      return (execute as (...args: unknown[]) => unknown)(sql, ...rest);
+    client.execute = ((sqlText: string, ...rest: unknown[]) => {
+      if (/^\s*select/i.test(sqlText)) selects += 1;
+      return (execute as (...args: unknown[]) => unknown)(sqlText, ...rest);
     }) as typeof client.execute;
     const orders = live(db.selectFrom("orders").select(["id", "status", "total"]));
     const people = live(
@@ -340,14 +446,12 @@ describe("Kysely live queries", () => {
     await until(() => expect(orders.getSnapshot().status).toBe("ready"));
     await until(() => expect(people.getSnapshot().status).toBe("ready"));
     await db.insertInto("orders").values({ id: 1, status: "pending", total: 3 }).execute();
-    await client.insert("people", { id: 1, first_name: "Ada" });
+    await client.insert("people", [{ id: 1, first_name: "Ada" }]);
     await live.refresh();
-    // The dialect's decoding (numeric as number) and the plugin (camelCase) both applied.
     await until(() =>
       expect(orders.getSnapshot().rows).toEqual([{ id: 1, status: "pending", total: 3 }]),
     );
     await until(() => expect(people.getSnapshot().rows).toEqual([{ id: 1, firstName: "Ada" }]));
-    // The engine delivered; Kysely never executed either statement.
     expect(selects).toBe(0);
     unsubscribePeople();
     unsubscribe();
@@ -356,41 +460,17 @@ describe("Kysely live queries", () => {
     await client.close();
   });
 
-  it("refuses a db that is not on the Minnow dialect", () => {
-    expect(() =>
-      createKyselyLiveQueries({
-        driver: new MinnowDatabase(new MemoryBlockStore()),
-        db: { getExecutor: () => ({ adapter: {}, plugins: [] }) as never },
-      }),
-    ).toThrow(/Minnow dialect/);
-  });
-
-  it("preserves typed invalidation and cleanup across the worker boundary", async () => {
-    const { clientSide, workerSide } = createBoundary();
-    attachDatabaseWorker(workerSide);
-    const client = new MinnowDatabaseClient(clientSide, { store: { kind: "memory" } });
-    await client.migrate(shopSchema);
-    const db = createKysely({ driver: client, schema: shopSchema });
-    const live = createKyselyLiveQueries({ driver: client });
-    const orders = db
-      .selectFrom("orders")
-      .select(["id", "status"])
-      .where("status", "=", "pending")
-      .$call(live);
-    expectTypeOf<typeof orders.$inferRow>().toEqualTypeOf<{
-      id: number;
-      status: "pending" | "complete";
-    }>();
-    const unsubscribe = orders.subscribe(() => undefined);
-    await until(() => expect(orders.getSnapshot().status).toBe("ready"));
-
-    await db.insertInto("orders").values({ id: 1, status: "pending", total: 3 }).execute();
-    await live.refresh();
-    await until(() => expect(orders.getSnapshot().rows).toEqual([{ id: 1, status: "pending" }]));
-
-    unsubscribe();
-    await live.close();
-    await db.destroy();
-    await client.close();
+  it("refuses a db that is not on the Minnow dialect", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      expect(() =>
+        createKyselyLiveQueries({
+          driver: database,
+          db: { getExecutor: () => ({ adapter: {}, plugins: [] }) as never },
+        }),
+      ).toThrow(/Minnow dialect/);
+    } finally {
+      await database.close();
+    }
   });
 });

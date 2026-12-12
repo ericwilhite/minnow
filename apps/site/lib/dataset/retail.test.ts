@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { MinnowDatabase } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
-import { retailBatches, retailEstimatedRows, retailSchema, type Row } from "./retail";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
+import {
+  retailBatches,
+  retailDefinition,
+  retailEstimatedRows,
+  retailSchema,
+  type Row,
+} from "./retail";
 
 /** One small build, loaded once and shared: every assertion below reads the same database. */
 async function build(scale = 0.25): Promise<{
@@ -9,20 +15,14 @@ async function build(scale = 0.25): Promise<{
   counts: Record<string, number>;
   total: number;
 }> {
-  const database = new MinnowDatabase(new MemoryBlockStore());
-  for (const table of retailSchema) {
-    await database.createTable({
-      name: table.name,
-      uniqueKey: table.uniqueKey,
-      columns: table.columns,
-    });
-  }
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await database.migrate(retailDefinition);
   const counts: Record<string, number> = {};
   let total = 0;
   for (const batch of retailBatches({ scale })) {
     counts[batch.table] = (counts[batch.table] ?? 0) + batch.rows.length;
     total += batch.rows.length;
-    await database.insertBatch(batch.table, batch.rows);
+    await database.insert(batch.table, batch.rows);
   }
   return { database, counts, total };
 }
@@ -38,8 +38,8 @@ function collect(scale: number): Map<string, Row[]> {
 }
 
 const scalar = async (database: MinnowDatabase, sql: string): Promise<number> => {
-  const result = await database.query(sql, { memoize: false });
-  const value = Object.values(result.rows[0] ?? {})[0];
+  const result = await database.query(sql);
+  const value = Object.values(result.rows()[0] ?? {})[0];
   return typeof value === "number" ? value : Number(value);
 };
 
@@ -95,13 +95,13 @@ describe("retail dataset", () => {
       `SELECT orders_placed, COUNT(*) AS customers FROM (
          SELECT customer_id, COUNT(*) AS orders_placed FROM orders GROUP BY customer_id
        ) AS per_customer GROUP BY orders_placed ORDER BY orders_placed`,
-      { memoize: false },
     );
-    const buckets = spread.rows.map((row) => Number(row.customers));
+    const spreadRows = spread.rows();
+    const buckets = spreadRows.map((row) => Number(row.customers));
     expect(buckets[0]).toBeGreaterThan(buckets[1] ?? 0);
     expect(buckets[1]).toBeGreaterThan(buckets[2] ?? 0);
     // A real tail: somebody has ordered many times.
-    expect(spread.rows.at(-1)?.orders_placed).toBeGreaterThan(15);
+    expect(spreadRows.at(-1)?.orders_placed).toBeGreaterThan(15);
 
     // And a real population who signed up and never bought anything.
     const dormant = await scalar(
@@ -118,11 +118,11 @@ describe("retail dataset", () => {
       `SELECT p.category, SUM(i.line_total) AS revenue
        FROM order_items i JOIN products p ON p.product_id = i.product_id
        GROUP BY p.category ORDER BY revenue DESC`,
-      { memoize: false },
     );
-    const revenues = mix.rows.map((row) => Number(row.revenue));
+    const mixRows = mix.rows();
+    const revenues = mixRows.map((row) => Number(row.revenue));
     const total = revenues.reduce((sum, value) => sum + value, 0);
-    expect(mix.rows.length).toBeGreaterThanOrEqual(6);
+    expect(mixRows.length).toBeGreaterThanOrEqual(6);
     expect((revenues[0] ?? 0) / total).toBeLessThan(0.4);
   });
 
@@ -131,9 +131,8 @@ describe("retail dataset", () => {
     const byMonth = await database.query(
       `SELECT EXTRACT(month FROM placed_at) AS month, COUNT(*) AS orders
        FROM orders GROUP BY EXTRACT(month FROM placed_at) ORDER BY month`,
-      { memoize: false },
     );
-    const orders = new Map(byMonth.rows.map((row) => [Number(row.month), Number(row.orders)]));
+    const orders = new Map(byMonth.rows().map((row) => [Number(row.month), Number(row.orders)]));
     expect(orders.get(12) ?? 0).toBeGreaterThan((orders.get(7) ?? 0) * 1.2);
   });
 
@@ -176,8 +175,8 @@ describe("retail dataset", () => {
         database,
         `SELECT COUNT(*) AS n FROM (
            SELECT o.order_id, o.item_count, o.subtotal, o.discount, COUNT(i.order_item_id) AS lines,
-                  ROUND(SUM(i.unit_price * i.quantity), 2) AS gross,
-                  ROUND(SUM(i.discount), 2) AS off
+                  ROUND(SUM(i.unit_price * i.quantity)::NUMERIC, 2) AS gross,
+                  ROUND(SUM(i.discount)::NUMERIC, 2) AS off
            FROM orders o JOIN order_items i ON i.order_id = o.order_id
            GROUP BY o.order_id, o.item_count, o.subtotal, o.discount
          ) AS checked

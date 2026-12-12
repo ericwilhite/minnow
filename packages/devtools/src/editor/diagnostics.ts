@@ -1,5 +1,4 @@
-import { SqlCompileError } from "@minnowdb/core";
-import { compileStatement } from "@minnowdb/core/query";
+import { SqlCompileError, compileStatement } from "@minnowdb/core/query";
 import { buildFailureIndex, describeUnsupported, lookupFailure } from "../sql/feature-matrix.js";
 import { unsupportedFeatures } from "../sql/unsupported-features.js";
 

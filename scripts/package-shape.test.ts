@@ -104,33 +104,32 @@ describe("published package shape", () => {
     ) as { files?: string[] };
     expect(manifest.files).toContain("!dist/storage/fixture-shape.*");
     expect(manifest.files).toContain("!dist/engine/storage-test-helpers.*");
-    expect(manifest.files).toContain("!dist/testing/seeds.*");
-    expect(manifest.files).toContain("!dist/testing/oracle.*");
-    expect(manifest.files).toContain("!dist/testing/semantic-corpus.*");
-    expect(manifest.files).toContain("!dist/testing/maintenance-diagnostics.*");
+    expect(manifest.files).toContain("!dist/testing/**");
+    expect(manifest.files).toContain("!dist/next/testing/**");
     expect(manifest.files).toContain("!dist/engine/client-audit-harness.*");
     expect(manifest.files).toContain("!dist/storage/indexeddb-audit-helpers.*");
     expect(manifest.files).toContain("!dist/storage/opfs/power-loss-model.*");
     expect(manifest.files).toContain("!dist/storage/opfs/leader-test-helpers.*");
   });
 
-  it("keeps the unreleased rebuild core (src/next) out of the tarball until cut-over", async () => {
+  it("ships the 1.0 engine (src/next) while keeping its test harnesses out of the tarball", async () => {
     const manifest = JSON.parse(
       await readFile(join(repoRoot, "packages", "core", "package.json"), "utf8"),
     ) as { files?: string[]; exports?: Record<string, unknown> };
-    expect(manifest.files).toContain("!dist/next/**");
+    expect(manifest.files).toContain("!dist/next/testing/**");
+    expect(manifest.files).not.toContain("!dist/next/**");
     expect(Object.keys(manifest.exports ?? {}).filter((path) => path.includes("next"))).toEqual([]);
   });
 
-  it("boots browser tests through published package subpaths", async () => {
+  it("boots 1.0 browser conformance tests through published package subpaths", async () => {
     const workerEntry = await readFile(
       join(repoRoot, "packages", "core", "browser", "published-worker.ts"),
       "utf8",
     );
-    expect(workerEntry).toContain('import "@minnowdb/core/worker"');
-    for (const file of ["run.ts", "worker-run.ts", "opfs-run.ts"]) {
+    expect(workerEntry).toContain('"@minnowdb/core/worker/auto"');
+    for (const file of ["sql-differential-run.ts", "sqllogictest-run.ts"]) {
       const source = await readFile(join(repoRoot, "packages", "core", "browser", file), "utf8");
-      expect(source, file).not.toContain('from "../src/');
+      expect(source, file).toContain('"@minnowdb/core/client"');
     }
   });
 
@@ -143,9 +142,9 @@ describe("published package shape", () => {
       join(repoRoot, "apps", "site", "components", "playground", "console.tsx"),
       "utf8",
     );
-    expect(wrapper).toContain('import "@minnowdb/core/worker"');
+    expect(wrapper).toContain('"@minnowdb/core/worker/auto"');
     expect(consoleSource).toContain('new URL("./minnow-worker.ts", import.meta.url)');
-    expect(consoleSource).not.toContain('new URL("@minnowdb/core/worker"');
+    expect(consoleSource).not.toContain('new URL("@minnowdb/core/worker');
   });
 });
 
@@ -239,8 +238,8 @@ describe("published core tarball", () => {
       expect(report?.files.map(({ path }) => path)).not.toContain(
         "dist/testing/maintenance-diagnostics.js",
       );
-      expect(report?.files.map(({ path }) => path)).toContain("dist/engine/query.d.ts");
-      expect(report?.files.filter(({ path }) => path.startsWith("dist/next/"))).toEqual([]);
+      expect(report?.files.map(({ path }) => path)).toContain("dist/next/owner/entries/index.d.ts");
+      expect(report?.files.filter(({ path }) => path.startsWith("dist/next/testing/"))).toEqual([]);
       expect(report?.files.filter(({ path }) => path.includes(".test-support."))).toEqual([]);
       // prepare-package.mjs strips only the JavaScript it expects to ship; every shipped file
       // must come out stripped, so a too-wide skip rule fails here.
@@ -339,8 +338,10 @@ describe("published core tarball", () => {
       // #221 1.0 Schema DSL full parity + #222 1.0 MERGE/DDL recordDeclaredTypes hooks
       // (engine/schema.js, engine/schema-wire.js, engine/database.js, engine/query.js,
       // engine/catalog-ddl-sources.js); next/ stays excluded.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_048_000);
-      expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_535_000);
+      // Minnow 1.0 published tarball budgets (1.0 engine + shared SQL front end + declarations;
+      // 0.x storage/worker/client runtimes and all test harnesses excluded).
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(3_100_000);
+      expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(13_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");
       expect(emitted).not.toMatch(/^\s*\/\//mu);

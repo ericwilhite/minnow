@@ -1,4 +1,4 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
 
 export let lastDatabaseName = "";
 export let lastMeasurements: unknown;
@@ -52,7 +52,7 @@ export async function run(
   lastMeasurements = undefined;
   const connect = () =>
     new MinnowDatabaseClient(
-      new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" }),
+      new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
       {
         store: { kind, name, durability: "strict" },
         requestTimeoutMs: 30_000,

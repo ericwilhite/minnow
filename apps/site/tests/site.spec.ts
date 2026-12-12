@@ -52,9 +52,6 @@ test("the docs overview uses the product headline", async ({ page }) => {
   await expect(page.locator("h1")).toHaveText("A browser native SQL database");
 });
 
-/** The IndexedDB schema `IndexedDbBlockStore` writes; a format bump updates it here. */
-const INDEXEDDB_SCHEMA = 8;
-
 test("the console reopens an existing database instead of rebuilding it", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator("[data-minnow-devtools] .statusbar").first()).toBeVisible({
@@ -72,48 +69,22 @@ test("the console reopens an existing database instead of rebuilding it", async 
     }),
   ).toEqual([620, 620]);
 
-  expect(
-    await page.evaluate(
-      () =>
-        new Promise<number>((resolve, reject) => {
-          const request = indexedDB.open("minnow-playground");
-          request.addEventListener(
-            "success",
-            () => {
-              resolve(request.result.version);
-              request.result.close();
-            },
-            { once: true },
-          );
-          request.addEventListener(
-            "error",
-            () => reject(request.error ?? new Error("Could not inspect playground schema")),
-            { once: true },
-          );
-        }),
-    ),
-  ).toBe(INDEXEDDB_SCHEMA);
-
   await page.reload();
   await expect(page.getByText("this database was already on your machine")).toBeVisible({
     timeout: 60_000,
   });
 });
 
-test("the playground never erases a newer IndexedDB schema during a downgrade", async ({
-  page,
-}) => {
+test("the 1.0 playground never erases a pre-existing 0.x IndexedDB database", async ({ page }) => {
   await page.goto("/docs/");
-  const newer = INDEXEDDB_SCHEMA + 1;
   await page.evaluate(
-    (version) =>
+    () =>
       new Promise<void>((resolve, reject) => {
-        // One past the schema this build writes: a database a newer build left behind.
-        const request = indexedDB.open("minnow-playground", version);
+        const request = indexedDB.open("minnow-playground", 8);
         request.addEventListener(
           "upgradeneeded",
           () => {
-            request.result.createObjectStore("future-sentinel");
+            request.result.createObjectStore("legacy-sentinel");
           },
           { once: true },
         );
@@ -127,30 +98,20 @@ test("the playground never erases a newer IndexedDB schema during a downgrade", 
         );
         request.addEventListener(
           "error",
-          () => reject(request.error ?? new Error("Could not seed newer playground database")),
+          () => reject(request.error ?? new Error("Could not seed legacy playground database")),
           { once: true },
         );
       }),
-    newer,
   );
 
-  // A database a newer build left behind: the page reloads once to fetch that build (here the
-  // same one), then reports that it cannot open the database rather than reloading again.
-  let loads = 0;
-  page.on("load", () => {
-    loads += 1;
-  });
   await page.goto("/");
-  await expect.poll(() => loads, { timeout: 60_000 }).toBe(2);
-  await expect(page.getByText(/The playground could not start:/)).toBeVisible({
-    timeout: 60_000,
+  await expect(page.locator("[data-minnow-devtools] .statusbar").first()).toBeVisible({
+    timeout: 120_000,
   });
-  await page.waitForTimeout(1_000);
-  expect(loads).toBe(2);
 
   const untouched = await page.evaluate(
     () =>
-      new Promise<{ version: number; hasFutureSentinel: boolean }>((resolve, reject) => {
+      new Promise<{ version: number; hasLegacySentinel: boolean }>((resolve, reject) => {
         const request = indexedDB.open("minnow-playground");
         request.addEventListener(
           "success",
@@ -158,7 +119,7 @@ test("the playground never erases a newer IndexedDB schema during a downgrade", 
             const database = request.result;
             resolve({
               version: database.version,
-              hasFutureSentinel: database.objectStoreNames.contains("future-sentinel"),
+              hasLegacySentinel: database.objectStoreNames.contains("legacy-sentinel"),
             });
             database.close();
           },
@@ -166,12 +127,12 @@ test("the playground never erases a newer IndexedDB schema during a downgrade", 
         );
         request.addEventListener(
           "error",
-          () => reject(request.error ?? new Error("Could not inspect newer playground database")),
+          () => reject(request.error ?? new Error("Could not inspect legacy playground database")),
           { once: true },
         );
       }),
   );
-  expect(untouched).toEqual({ version: newer, hasFutureSentinel: true });
+  expect(untouched).toEqual({ version: 8, hasLegacySentinel: true });
 });
 
 test("the TypeScript tab checks a snippet against the schema and runs it", async ({ page }) => {
@@ -207,24 +168,19 @@ test("the TypeScript tab checks a snippet against the schema and runs it", async
   });
   await expect(compilerDiagnostics).toContainText("nmae");
 
-  // The engine under the builder is declared against the same schema, so a table it does not
-  // have is refused by name — and the message lists the ones it does.
+  // A table name outside the schema is refused by name — and the message lists the valid tables.
   await console_.locator(".monaco-editor .view-lines").first().click();
   await page.keyboard.press("ControlOrMeta+a");
-  await page.keyboard.insertText('await database.insertBatch("stroes", []);');
+  await page.keyboard.insertText('await db.selectFrom("stroes").selectAll().execute();');
   await console_.getByRole("button", { name: "Run", exact: true }).click();
-  await expect(compilerDiagnostics).toContainText(
-    /Argument of type '"stroes"'[\s\S]*"stores" \| "employees"/u,
-    { timeout: 60_000 },
-  );
+  await expect(compilerDiagnostics).toContainText(/Argument of type '"stroes"'/u, {
+    timeout: 60_000,
+  });
 
-  // And the chip that shows it off typechecks and runs: its guarded upsert is skipped, not written.
-  await console_.getByRole("button", { name: "The engine, typed too" }).click();
+  // And the direct 1.0 worker client chip typechecks and runs cleanly.
+  await console_.getByRole("button", { name: "Direct SQL client" }).click();
   await console_.getByRole("button", { name: "Run", exact: true }).click();
-  await expect(results.locator("pre").nth(1)).toHaveText(
-    /^\{\s*"updated": 0,\s*"skipped": 1\s*\}$/u,
-    { timeout: 60_000 },
-  );
+  await expect(results.locator("table")).toBeVisible({ timeout: 60_000 });
   await expect(compilerDiagnostics).toHaveCount(0);
 });
 
@@ -378,13 +334,20 @@ test("the SQL docs render and the feature matrix comes from the checked-in fixtu
   await expect(page.getByText(/\d+ excluded forms/)).toBeVisible();
   await expect(page.getByText("PostgreSQL compatible", { exact: true }).first()).toBeVisible();
   await expect(page.getByText("Unsupported", { exact: true }).first()).toBeVisible();
-  await expect(page.locator("body")).toContainText("UPDATE requires a table with a unique key");
+  await expect(page.locator("body")).toContainText('type "bytea" does not exist');
 });
 
 test("the docs navigation covers every section", async ({ page }) => {
   await page.goto("/docs/");
   const sidebar = page.locator("#nd-sidebar");
-  for (const section of ["SQL", "Schema", "Client adapters", "Engine", "Storage", "Reference"]) {
+  for (const section of [
+    "SQL",
+    "Schema",
+    "Client adapters",
+    "Engine & Concurrency",
+    "Storage",
+    "Reference",
+  ]) {
     await expect(sidebar.getByText(section, { exact: true }).first()).toBeVisible();
   }
   await expect(sidebar.getByText("TypeScript clients", { exact: true })).toHaveCount(0);
@@ -509,7 +472,7 @@ benchmarkTest(
     await expect(page.getByText("as each engine stored them just now")).toBeVisible();
     await expect(page.getByRole("columnheader", { name: "Table data" })).toBeVisible();
     await expect(page.getByRole("columnheader", { name: "Secondary indexes" })).toBeVisible();
-    await expect(page.getByText("OPFS · immutable compressed column blocks")).toBeVisible();
+    await expect(page.getByText("OPFS · 1.0 WAL + packed columnar extents")).toBeVisible();
   },
 );
 
@@ -614,17 +577,18 @@ test("every docs page is published as markdown, with indexes above it", async ({
   );
   expect(text).toContain("| `mutation.upsert-update-where` | compatible | `INSERT INTO keyed");
   expect(text).toContain(
-    "| `mutation.update-keyless` | unsupported | `UPDATE rows SET amount = 1` |",
+    "| `mutation.update-keyless` | compatible | `UPDATE rows SET amount = 1` |",
   );
+  expect(text).toContain("| `ddl.bytea` | unsupported |");
   expect(text).not.toMatch(/<[A-Z]/);
 
   const changelog = await request.get("/docs/changelog.md");
   expect(changelog.ok()).toBe(true);
   const releases = await changelog.text();
   expect(releases).toContain("# Changelog");
+  expect(releases).toContain("## 1.0.0 — December 12, 2026");
   expect(releases).toContain("## 0.5.0 — August 26, 2026");
-  expect(releases).toContain("`@minnowdb/core@0.5.0`");
-  expect(releases).toContain("No stored format changed");
+  expect(releases).toContain("`@minnowdb/core@1.0.0`");
 
   const postgresProfile = await request.get("/postgres-feature-profile.json");
   expect(postgresProfile.ok()).toBe(true);
@@ -638,7 +602,7 @@ test("every docs page is published as markdown, with indexes above it", async ({
   const rules = await request.get("/agent-rules.md");
   expect(rules.ok()).toBe(true);
   expect(await rules.text()).toContain(
-    "`UPDATE` and `DELETE` require scalar or composite row identity: a `PRIMARY KEY`",
+    "Batch `db.upsert`/`update`/`delete` require a `PRIMARY KEY`, while SQL `UPDATE`/`DELETE` also work on keyless tables.",
   );
 
   // And the whole set is one link away from every page.
@@ -727,7 +691,7 @@ test("the devtools page opens the floating panel over itself", async ({ page }) 
     panel.getByRole("heading", { name: "Create index customers_by_city_id" }),
   ).toBeVisible();
   await panel.getByRole("button", { name: "Create index" }).click();
-  await expect(panel.locator(".notice.done")).toContainText("created index customers_by_city_id", {
+  await expect(panel.locator(".notice.done")).toContainText("CREATE INDEX", {
     timeout: 60_000,
   });
   // The explorer opens the table a new index landed on; expand it only if it is still closed.

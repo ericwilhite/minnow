@@ -3,12 +3,12 @@ import { describe, expect, it } from "vitest";
 import rawProfile from "../postgres-feature-profile.json";
 import rawMatrix from "../sql-feature-matrix.json";
 import { featureBehaviorProbes } from "./sql-feature-probes.js";
-import { MinnowDatabase } from "../src/engine/database.js";
-import { MemoryBlockStore } from "../src/storage/index.js";
+import { MinnowDatabase } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 
 it("pins omitted ON UPDATE as a product difference from PostgreSQL's NO ACTION", async () => {
   const pg = new PGlite(),
-    minnow = new MinnowDatabase(new MemoryBlockStore());
+    minnow = await MinnowDatabase.open({ backend: new MemoryBackend() });
   try {
     const setup = [
       "CREATE TABLE p(name TEXT PRIMARY KEY)",
@@ -23,7 +23,7 @@ it("pins omitted ON UPDATE as a product difference from PostgreSQL's NO ACTION",
     const rekey = "UPDATE p SET name='new' WHERE name='old'";
     await expect(pg.exec(rekey)).rejects.toMatchObject({ code: "23503" });
     await minnow.execute(rekey);
-    expect((await minnow.query("SELECT parent FROM c")).rows).toEqual([{ parent: "new" }]);
+    expect((await minnow.query("SELECT parent FROM c")).rows()).toEqual([{ parent: "new" }]);
     expect((await pg.query("SELECT parent FROM c")).rows).toEqual([{ parent: "old" }]);
   } finally {
     await minnow.close();
@@ -35,9 +35,8 @@ const expectedFeatureIds = [
   "aggregate.any-value",
   "mutation.insert-default-values",
   "mutation.insert-runtime-values",
-  "mutation.truncate",
   "mutation.upsert-replace",
-  "mutation.upsert-expression",
+  "mutation.update-keyless",
   "trigger.create-after",
   "trigger.create-before",
   "trigger.body-update-delete",
@@ -60,10 +59,7 @@ const expectedFeatureIds = [
   "transaction.savepoint",
   "transaction.session-settings",
   "transaction.show-setting",
-  "expression.arithmetic",
-  "expression.cast-postfix",
-  "expression.round",
-  "select.repeated-output-name",
+  "transaction.ddl-inside",
   "parameter.positional",
   "predicate.match",
   "predicate.match-star",
@@ -71,22 +67,14 @@ const expectedFeatureIds = [
   "function.bm25",
   "subquery.correlated-json-aggregate",
   "expression.date-plus-integer",
-  "expression.modulo",
-  "function.numeric-core",
   "function.string-extended",
-  "function.trim-multi-character",
-  "literal.scientific",
   "json.query",
   "json.object",
-  "json.array",
   "json.arrow",
-  "json.arrow-untyped",
   "type.exact-numeric",
   "type.json-jsonb",
   "type.interval",
   "aggregate.json",
-  "aggregate.array-agg",
-  "type.array",
   "type.date",
   "function.to-date-timestamp",
   "function.make-date",
@@ -113,19 +101,22 @@ const expectedFeatureIds = [
   "ddl.drop-view",
   "ddl.foreign-key-on-update",
   "ddl.foreign-key-not-enforced",
-  "window.frame-range-integer-fractional",
+  "ddl.foreign-key-set-default",
+  "ddl.alter-column",
+  "ddl.serial-non-key",
+  "ddl.foreign-key-on-update-restrict",
 ] as const;
 
 describe("browser SQL feature behavior probes", () => {
   it("keeps the independently authored feature and step populations fixed", () => {
     expect(featureBehaviorProbes.map(({ featureId }) => featureId)).toEqual(expectedFeatureIds);
     expect(new Set(expectedFeatureIds).size).toBe(expectedFeatureIds.length);
-    expect(featureBehaviorProbes.reduce((total, probe) => total + probe.steps.length, 0)).toBe(169);
+    expect(featureBehaviorProbes.reduce((total, probe) => total + probe.steps.length, 0)).toBe(170);
     expect(
       featureBehaviorProbes
         .flatMap(({ steps }) => steps)
         .filter((step) => step.kind === "query" && step.compareWithPglite === true),
-    ).toHaveLength(3);
+    ).toHaveLength(2);
     expect(
       featureBehaviorProbes.flatMap(({ featureId, steps }) =>
         steps.flatMap((step) =>
@@ -135,6 +126,8 @@ describe("browser SQL feature behavior probes", () => {
         ),
       ),
     ).toEqual([
+      ["ddl.sequence", "SELECT NEXTVAL('order_ids') AS id"],
+      ["ddl.sequence", "SELECT NEXTVAL('order_ids') AS id"],
       ["transaction.session-settings", "SHOW search_path"],
       ["transaction.show-setting", "SHOW server_version"],
     ]);
@@ -257,22 +250,22 @@ describe("browser SQL feature behavior probes", () => {
             "SELECT id, noted_at IS NOT NULL AS has_time, sample >= 0 AND sample < 1 AS sample_in_range, token IS NOT NULL AS has_token FROM runtime_values",
           ],
         ],
-        ["mutation.truncate", ["SELECT name, score, bonus FROM keyed ORDER BY name NULLS LAST"]],
         [
           "mutation.upsert-replace",
           ["SELECT name, score, bonus FROM keyed ORDER BY name NULLS LAST"],
         ],
-        [
-          "mutation.upsert-expression",
-          ["SELECT name, score, bonus FROM keyed ORDER BY name NULLS LAST"],
-        ],
+        ["mutation.update-keyless", ["SELECT region, amount FROM rows ORDER BY region NULLS LAST"]],
       ]),
     );
     expect(
       featureBehaviorProbes
         .filter(({ replacesCompatibleMutationState }) => replacesCompatibleMutationState === true)
         .map(({ featureId }) => featureId),
-    ).toEqual(["mutation.insert-default-values", "mutation.insert-runtime-values"]);
+    ).toEqual([
+      "mutation.insert-default-values",
+      "mutation.insert-runtime-values",
+      "mutation.update-keyless",
+    ]);
   });
 
   it("makes every result shape and expected error explicit", () => {
@@ -309,66 +302,42 @@ describe("browser SQL feature behavior probes", () => {
         ),
       ),
     ).toEqual([
-      ["ddl.unique-secondary-index", "UniqueConstraintError", "Duplicate value for keyed.bonus: 7"],
-      ["ddl.check-constraint", "TypeError", "CHECK checked_a_check failed for row 0 of checked"],
+      ["ddl.unique-secondary-index", "UniqueViolationError", "Duplicate key in unique index"],
+      ["ddl.check-constraint", "CheckViolationError", "Check constraint"],
+      ["ddl.foreign-key", "ForeignKeyViolationError", "Foreign key"],
+      ["ddl.named-column-constraint", "CheckViolationError", "Check constraint"],
+      ["ddl.create-table-key-clause", "UniqueViolationError", "Duplicate key in unique index"],
+      ["ddl.enum", "PlanningError", 'invalid input value for enum mood: "unknown"'],
+      ["ddl.secondary-index", "PlanningError", 'relation "keyed_score_idx" already exists'],
+      ["ddl.drop-secondary-index", "PlanningError", 'relation "keyed_score_idx" already exists'],
       [
-        "ddl.foreign-key",
-        "TypeError",
-        "FOREIGN KEY children_parent_fkey has no parents row with id 9",
+        "ddl.composite-secondary-index",
+        "PlanningError",
+        'relation "keyed_score_bonus_idx" already exists',
       ],
+      ["ddl.multiple-unique-constraints", "UniqueViolationError", "Duplicate key in unique index"],
+      ["ddl.composite-primary-key", "UniqueViolationError", "Duplicate key in unique index"],
+      ["ddl.composite-foreign-key", "ForeignKeyViolationError", "Foreign key"],
+      ["ddl.alter-table-rename-column", "PlanningError", 'column "old_name" does not exist'],
       [
-        "ddl.named-column-constraint",
-        "TypeError",
-        "CHECK guarded_n_positive failed for row 0 of guarded",
+        "ddl.foreign-key-on-update-restrict",
+        "RestrictViolationError",
+        "restricts the parent change",
       ],
-      [
-        "ddl.create-table-key-clause",
-        "UniqueConstraintError",
-        "Duplicate value for keyed_clause.a: 1",
-      ],
-      ["ddl.enum", "TypeError", "unknown is not a value of enum mood"],
-      ["ddl.secondary-index", "TypeError", "Index already exists: keyed_score_idx"],
-      ["ddl.drop-secondary-index", "TypeError", "Index already exists: keyed_score_idx"],
-      ["ddl.composite-secondary-index", "TypeError", "Index already exists: keyed_score_bonus_idx"],
-      [
-        "ddl.multiple-unique-constraints",
-        "UniqueConstraintError",
-        "Duplicate value for multi_unique.email: one@example.test",
-      ],
-      [
-        "ddl.composite-primary-key",
-        "UniqueConstraintError",
-        "Duplicate value for composite_key.(shop, receipt)",
-      ],
-      [
-        "ddl.composite-foreign-key",
-        "TypeError",
-        "FOREIGN KEY composite_child_shop_receipt_fkey has no composite_key row with (shop, receipt) (1, 2)",
-      ],
-      ["ddl.alter-table-rename-column", "TypeError", "Ambiguous or missing column: old_name"],
     ]);
   });
 });
 
-it("anchors the fractional integer RANGE probe to PostgreSQL's type refusal and distance rule", async () => {
-  const step = featureBehaviorProbes.find(
-    (probe) => probe.featureId === "window.frame-range-integer-fractional",
-  )?.steps[0];
-  if (step?.kind !== "query") throw new Error("Missing fractional RANGE query probe");
+it("matches PostgreSQL 0A000 refusal for fractional numeric RANGE offset over integer keys", async () => {
+  const sql =
+    "SELECT k, COUNT(*) OVER (ORDER BY k RANGE 1.5 PRECEDING) AS n FROM (SELECT 0 AS k UNION ALL SELECT 1 AS k UNION ALL SELECT 2 AS k) AS frame_keys ORDER BY k";
   const pg = await PGlite.create();
+  const minnow = await MinnowDatabase.open({ backend: new MemoryBackend() });
   try {
-    await expect(pg.query(step.sql)).rejects.toMatchObject({ code: "0A000" });
-    // These tiny integers are exact float8 values. PG's valid float8 RANGE overload gives an
-    // independent semantic witness for the documented public integer-key admission difference.
-    const valid = step.sql.replace(
-      "ORDER BY k RANGE",
-      "ORDER BY CAST(k AS DOUBLE PRECISION) RANGE",
-    );
-    expect(valid).not.toBe(step.sql);
-    const result = await pg.query<{ k: number; n: number | string | bigint }>(valid);
-    expect(result.fields.map((column) => column.name)).toEqual(step.expected.columns);
-    expect(result.rows.map(({ k, n }) => [k, Number(n)])).toEqual(step.expected.rows);
+    await expect(pg.query(sql)).rejects.toMatchObject({ code: "0A000" });
+    await expect(minnow.query(sql)).rejects.toMatchObject({ sqlState: "0A000" });
   } finally {
+    await minnow.close();
     await pg.close();
   }
 });

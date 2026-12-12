@@ -1,4 +1,4 @@
-import { SqlCompileError } from "@minnowdb/core";
+import { SqlCompileError } from "@minnowdb/core/query";
 import { describe, expect, it } from "vitest";
 import {
   changesCatalog,

@@ -182,6 +182,7 @@ import {
 import {
   compileExpr,
   DeferredInitPlanError,
+  PendingSequenceError,
   type CompileContext,
   type CallResolver,
 } from "./kernels/compile.js";
@@ -422,6 +423,7 @@ export function measureCompilerBuffers<T>(
           input,
           params: { slots: plan.parameters.map(nullParameter) },
           resolveCall: plan.resolveCall,
+          measuring: true,
         },
         charge,
       );
@@ -492,6 +494,9 @@ function instantiate<T>(
               input,
               ...(runtime.resolveCall === undefined ? {} : { resolveCall: runtime.resolveCall }),
               resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
+              sequences: runtime.request.sequences,
+              sequenceSession: runtime.request.sequenceSession,
+              recordSequenceLsn: (lsn) => runtime.recordSequenceLsn(lsn),
             },
             grant,
           );
@@ -1298,8 +1303,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const hybridDescendants = new Set<number>();
   const findPhases = (rel: Rel): { readonly json: boolean; readonly hybrid: boolean } => {
     let json =
-      (rel.op === "project" && rel.exprs.some(expandingJsonExpression)) ||
-      (rel.op === "filter" && expandingJsonExpression(rel.predicate)) ||
+      (!plan.volatile &&
+        ((rel.op === "project" && rel.exprs.some(expandingJsonExpression)) ||
+          (rel.op === "filter" && expandingJsonExpression(rel.predicate)))) ||
       (rel.op === "aggregate" && rel.aggregates.some(isJsonAggregate));
     let hybrid = potentialHybridIds.has(rel.id);
     if ("input" in rel) {
@@ -1612,6 +1618,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   input: shape.types,
                   params: { slots: [] },
                   resolveCall,
+                  sequences: runtime.request.sequences,
+                  sequenceSession: runtime.request.sequenceSession,
+                  recordSequenceLsn: (lsn) => runtime.recordSequenceLsn(lsn),
                 };
                 let writer: UpsertWriter | ReturningWriter | MergeWriter;
                 try {
@@ -2111,12 +2120,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         },
                       };
                     } catch (error) {
-                      if (!(error instanceof DeferredInitPlanError)) throw error;
+                      if (
+                        !(error instanceof DeferredInitPlanError) &&
+                        !(error instanceof PendingSequenceError)
+                      )
+                        throw error;
                       return (async () => {
-                        let nextSlot = error.slot;
+                        let next: DeferredInitPlanError | PendingSequenceError = error;
                         for (;;) {
                           arena.retireVarlen();
-                          await runtime.resolveInitPlan(nextSlot);
+                          if (next instanceof DeferredInitPlanError)
+                            await runtime.resolveInitPlan(next.slot);
+                          else await next.wait;
                           try {
                             return {
                               batch: {
@@ -2126,8 +2141,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                               },
                             };
                           } catch (retryError) {
-                            if (retryError instanceof DeferredInitPlanError) {
-                              nextSlot = retryError.slot;
+                            if (
+                              retryError instanceof DeferredInitPlanError ||
+                              retryError instanceof PendingSequenceError
+                            ) {
+                              next = retryError;
                               continue;
                             }
                             throw retryError;
@@ -2156,6 +2174,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         arena.retireVarlen();
                         if (error instanceof DeferredInitPlanError) {
                           await runtime.resolveInitPlan(error.slot);
+                          continue;
+                        }
+                        if (error instanceof PendingSequenceError) {
+                          await error.wait;
                           continue;
                         }
                         if (!(error instanceof ExpressionMemoryError)) throw error;
@@ -2420,14 +2442,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 ? canonicalJsonText(rel.predicate, rel.input)
                 : rel.predicate
               : [];
-        if (
+        const hasJsonExpr =
           rel.op !== "limit" &&
-          (Array.isArray(exprs) ? exprs.some(jsonExpression) : jsonExpression(exprs as ScalarExpr))
-        ) {
-          if (plan.volatile)
-            throw new UnsupportedPlanError("JSON expressions mixed with volatile evaluation", {
-              construct: "function",
-            });
+          (Array.isArray(exprs) ? exprs.some(jsonExpression) : jsonExpression(exprs as ScalarExpr));
+        if (hasJsonExpr && !plan.volatile) {
           const paramSlots = new Set<number>();
           if (
             rel.op === "project"
@@ -2624,11 +2642,21 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           grant?: Grant,
           stops: readonly Stop[] = [],
         ) => {
+          const rowHost = hasJsonExpr
+            ? ensureRowExpressionHost(context.arena, {
+                signal: runtime?.signal,
+                grow: grant ? grantGrow(grant) : undefined,
+              })
+            : null;
+          if (rowHost !== null && grant !== undefined && rel.op === "filter") {
+            rowHost.useSyncProgressFallback(grant);
+          }
           const progress =
             runtime && grant
               ? {
                   signal: runtime.signal,
                   available: () => runtime.projectionAvailable(grant),
+                  ...(rowHost !== null ? { host: rowHost } : {}),
                   releaseIdle: () => {
                     const idle = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
                     if (idle > 0) grant.release(idle);
@@ -2679,7 +2707,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           return (
             fts.expressions(actualExprs, context, sink, runtime, progress, stops) ??
             (rel.op === "filter"
-              ? new FilterOperator(actualExprs as ScalarExpr, context, sink)
+              ? new FilterOperator(actualExprs as ScalarExpr, context, sink, rowHost)
               : rel.op === "project"
                 ? new Project(actualExprs as readonly ScalarExpr[], context, sink, progress)
                 : new LimitOperator(null, 0, context.arena, sink))

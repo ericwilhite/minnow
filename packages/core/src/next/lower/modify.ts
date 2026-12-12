@@ -806,7 +806,8 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
 
 export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWrite {
   const table = targetTable(statement.table, builder);
-  if (statement.truncate === true) return lowerTruncate(table, builder);
+  if (statement.truncate === true)
+    return lowerTruncate(table, builder, statement.restartIdentity === true);
   const target = targetRows(table, statement.alias, statement.predicates, statement.from, builder);
   const { returning, passthrough } = returningWithSources(statement, table, target, builder);
   const oldRow =
@@ -1281,7 +1282,11 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
  * TRUNCATE: the `truncate` modify kind (ir.ts), which removes every row. A table another table's
  * foreign key references is refused as PostgreSQL refuses it without CASCADE (0A000).
  */
-function lowerTruncate(table: TableDef, builder: PlanBuilder): LoweredWrite {
+function lowerTruncate(
+  table: TableDef,
+  builder: PlanBuilder,
+  restartIdentity: boolean,
+): LoweredWrite {
   const referenced = builder.catalog.tables.find(
     (other) =>
       other.id !== table.id && other.foreignKeys.some((key) => key.parentTableId === table.id),
@@ -1292,6 +1297,7 @@ function lowerTruncate(table: TableDef, builder: PlanBuilder): LoweredWrite {
       "0A000",
     );
   builder.read(table);
+  if (restartIdentity) builder.state.sequences = true;
   return {
     rel: {
       op: "modify",
@@ -1303,6 +1309,7 @@ function lowerTruncate(table: TableDef, builder: PlanBuilder): LoweredWrite {
       onRepeat: "error",
       onConflict: null,
       returning: null,
+      ...(restartIdentity ? { restartIdentity: true } : {}),
       output: [],
     },
     columns: [],

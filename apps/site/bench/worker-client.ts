@@ -2,8 +2,12 @@
  * Thin request/response client for the benchmark worker. Correlates responses by
  * requestId and forwards progress messages.
  */
-import { protocolVersion } from "@minnowdb/core/worker-protocol";
-import type { WorkerOperation, WorkerResponse, WorkProgress } from "./protocol";
+import {
+  protocolVersion,
+  type WorkerOperation,
+  type WorkerResponse,
+  type WorkProgress,
+} from "./protocol";
 
 interface PendingRequest {
   resolve: (value: unknown) => void;

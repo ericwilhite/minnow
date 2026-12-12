@@ -1,4 +1,13 @@
 {
   "title": "SQL",
-  "pages": ["index", "select", "dml", "ddl", "full-text-search", "plans", "feature-matrix"]
+  "pages": [
+    "index",
+    "select",
+    "dml",
+    "ddl",
+    "triggers",
+    "full-text-search",
+    "plans",
+    "feature-matrix"
+  ]
 }

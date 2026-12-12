@@ -1,4 +1,4 @@
-import type { QueryResult } from "@minnowdb/core";
+import type { QueryResult } from "./types.js";
 import type { DevtoolsTarget } from "./target.js";
 
 /**

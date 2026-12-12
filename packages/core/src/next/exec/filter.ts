@@ -21,7 +21,10 @@ import type { PageColumnMap, ScanPageColumn } from "./page-consumer.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import {
   compileExpr,
+  countSequenceCalls,
   DeferredInitPlanError,
+  hasNextvalCall,
+  PendingSequenceError,
   selectTrue,
   type CompileContext,
 } from "./kernels/compile.js";
@@ -95,10 +98,23 @@ class TransferHold {
   }
 }
 
+function isTrivialWithSequence(expr: ScalarExpr): boolean {
+  return (
+    expr.op === "column" ||
+    expr.op === "literal" ||
+    expr.op === "param" ||
+    (expr.op === "call" &&
+      (expr.fn === "nextval" || expr.fn === "currval") &&
+      expr.args.every((arg) => arg.op === "literal"))
+  );
+}
+
 export class FilterOperator implements Operator {
   readonly #predicate: Predicate;
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
   readonly #hold = new TransferHold();
+  readonly #sequenceAttempt: { value: number } | null;
+  readonly #rowByRowSequences: boolean;
   #pending: Promise<void> | null = null;
   #aborted = false;
   #reason: unknown;
@@ -106,22 +122,21 @@ export class FilterOperator implements Operator {
     predicate: ScalarExpr,
     readonly context: CompileContext,
     readonly downstream: Operator,
+    readonly rowHost?: RowExpressionHost | null,
   ) {
-    this.#predicate = new Predicate(predicate, context);
+    const seqCalls = countSequenceCalls(predicate);
+    this.#sequenceAttempt = seqCalls > 0 ? (context.sequenceAttempt ?? { value: 0 }) : null;
+    this.#rowByRowSequences =
+      seqCalls > 1 || (hasNextvalCall(predicate) && conjuncts(predicate).length > 1);
+    const compileContext =
+      this.#sequenceAttempt !== null && context.sequenceAttempt === undefined
+        ? { ...context, sequenceAttempt: this.#sequenceAttempt }
+        : context;
+    this.#predicate = new Predicate(predicate, compileContext);
     context.ownOperator?.(this);
   }
-  push(batch: Batch, transfer?: Transfer): PushResult {
-    this.#pending = null;
-    let selection: Selection;
-    try {
-      selection = this.#predicate.select(batch);
-    } catch (error) {
-      if (error instanceof ExpressionMemoryError)
-        throw new MemoryAdmissionError("filter expression", error.bytes, 0);
-      if (!dataError(error)) throw error;
-      this.#pending = this.#precise(batch).finally(() => transfer?.release());
-      return "blocked";
-    }
+  #deliver(batch: Batch, selection: Selection, transfer?: Transfer): PushResult {
+    if (this.rowHost) this.context.arena.retireVarlen();
     if (selection.count === 0) {
       transfer?.release();
       return "ready";
@@ -134,6 +149,94 @@ export class FilterOperator implements Operator {
     });
     return this.#hold.after(result, transfer);
   }
+  push(batch: Batch, transfer?: Transfer): PushResult {
+    this.#pending = null;
+    if (this.#rowByRowSequences) {
+      this.#pending = this.#precise(batch).finally(() => transfer?.release());
+      return "blocked";
+    }
+    if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
+    let selection: Selection;
+    try {
+      selection = this.#predicate.select(batch);
+    } catch (error) {
+      if (
+        (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) ||
+        error instanceof PendingSequenceError
+      ) {
+        this.context.arena.retireVarlen();
+        const resolve = this.context.resolveInitPlan;
+        this.#pending = (async () => {
+          let next: DeferredInitPlanError | PendingSequenceError = error;
+          for (;;) {
+            if (next instanceof DeferredInitPlanError) {
+              if (resolve === undefined) throw next;
+              await resolve(next.slot);
+            } else {
+              await next.wait;
+            }
+            if (this.#aborted) throw this.#reason;
+            try {
+              const sel = this.#predicate.select(batch);
+              const delivered = this.#deliver(batch, sel, transfer);
+              if (delivered === "blocked") await this.#hold.ready(this.downstream);
+              return;
+            } catch (retryError) {
+              if (
+                (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
+                retryError instanceof PendingSequenceError
+              ) {
+                this.context.arena.retireVarlen();
+                next = retryError;
+                continue;
+              }
+              if (retryError instanceof ExpressionMemoryError) {
+                if (this.rowHost && (batch.selection?.count ?? batch.length) > 1) {
+                  this.rowHost.consumeDenied();
+                  this.context.arena.retireVarlen();
+                  try {
+                    await this.#precise(batch);
+                  } finally {
+                    transfer?.release();
+                  }
+                  return;
+                }
+                throw new MemoryAdmissionError("filter expression", retryError.bytes, 0);
+              }
+              if (dataError(retryError)) {
+                this.context.arena.retireVarlen();
+                try {
+                  await this.#precise(batch);
+                } finally {
+                  transfer?.release();
+                }
+                return;
+              }
+              throw retryError;
+            }
+          }
+        })();
+        return "blocked";
+      }
+      if (error instanceof ExpressionMemoryError) {
+        if (this.rowHost && (batch.selection?.count ?? batch.length) > 1) {
+          this.rowHost.consumeDenied();
+          this.context.arena.retireVarlen();
+          this.#pending = this.#precise(batch).finally(() => transfer?.release());
+          return "blocked";
+        }
+        throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+      }
+      if (!dataError(error)) throw error;
+      this.context.arena.retireVarlen();
+      this.#pending = this.#precise(batch).finally(() => transfer?.release());
+      return "blocked";
+    }
+    return this.#deliver(batch, selection, transfer);
+  }
+  #check(): void {
+    if (this.#aborted) throw this.#reason;
+  }
   async #precise(batch: Batch): Promise<void> {
     const arena = this.context.arena;
     arena.retireVarlen();
@@ -142,19 +245,40 @@ export class FilterOperator implements Operator {
     try {
       const rows = batch.selection?.rows ?? IDENTITY;
       for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
-        if (this.#aborted) throw this.#reason;
+        this.#check();
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
+        if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
         let selection: Selection;
-        try {
-          selection = this.#predicate.select(one);
-        } catch (error) {
-          if (error instanceof ExpressionMemoryError)
-            throw new MemoryAdmissionError("filter expression", error.bytes, 0);
-          throw error;
+        for (;;) {
+          this.#check();
+          try {
+            selection =
+              this.rowHost && this.rowHost.nodeCount > 0
+                ? await this.rowHost.evalAsync(() => this.#predicate.select(one))
+                : this.#predicate.select(one);
+            break;
+          } catch (error) {
+            if (
+              error instanceof DeferredInitPlanError &&
+              this.context.resolveInitPlan !== undefined
+            ) {
+              arena.retireVarlen();
+              await this.context.resolveInitPlan(error.slot);
+              continue;
+            }
+            if (error instanceof PendingSequenceError) {
+              arena.retireVarlen();
+              await error.wait;
+              continue;
+            }
+            if (error instanceof ExpressionMemoryError)
+              throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+            throw error;
+          }
         }
+        arena.retireVarlen();
         if (selection.count && this.downstream.push({ ...one, selection }) === "blocked")
           await this.downstream.ready();
-        arena.retireVarlen();
         if (this.#slice.due()) {
           await yieldTask();
           afterYield(this.#slice.clock);
@@ -194,6 +318,8 @@ export class ProjectOperator implements Operator {
   readonly #columns: Vector[];
   readonly types: readonly PhysicalType[];
   readonly #hold = new TransferHold();
+  readonly #sequenceAttempt: { value: number } | null;
+  readonly #rowByRowSequences: boolean;
   constructor(
     exprs: readonly ScalarExpr[],
     context: CompileContext,
@@ -207,7 +333,15 @@ export class ProjectOperator implements Operator {
     },
   ) {
     this.#step = progress ? projectionStep(exprs, context.params) : null;
-    this.#context = context;
+    const seqCalls = countSequenceCalls(exprs);
+    this.#sequenceAttempt = seqCalls > 0 ? (context.sequenceAttempt ?? { value: 0 }) : null;
+    this.#rowByRowSequences =
+      seqCalls > 1 || (hasNextvalCall(exprs) && !exprs.every(isTrivialWithSequence));
+    const compileContext =
+      this.#sequenceAttempt !== null && context.sequenceAttempt === undefined
+        ? { ...context, sequenceAttempt: this.#sequenceAttempt }
+        : context;
+    this.#context = compileContext;
     this.#columnsOnly = exprs.every(
       (expr) =>
         expr.op === "column" ||
@@ -228,7 +362,7 @@ export class ProjectOperator implements Operator {
     })
       ? exprs.map((expr) => (expr.op === "column" ? expr.index : -1))
       : null;
-    this.#exprs = exprs.map((expr) => compileExpr(expr, context));
+    this.#exprs = exprs.map((expr) => compileExpr(expr, compileContext));
     this.#columns = new Array<Vector>(exprs.length);
     this.types = this.#exprs.map((expr) => expr.type);
     context.ownOperator?.(this);
@@ -268,17 +402,30 @@ export class ProjectOperator implements Operator {
       cols.length = map.length;
       return this.#deliver(batch, transfer);
     }
+    if (this.#rowByRowSequences) {
+      this.#pending = this.#precise(batch).finally(() => transfer?.release());
+      return "blocked";
+    }
     if (this.progress?.host) this.#context.arena.retireVarlen();
+    if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
     try {
       this.#evaluate(batch);
     } catch (error) {
-      if (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) {
+      if (
+        (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) ||
+        error instanceof PendingSequenceError
+      ) {
         this.#context.arena.retireVarlen();
         const resolve = this.#context.resolveInitPlan;
         this.#pending = (async () => {
-          let nextSlot = error.slot;
+          let next: DeferredInitPlanError | PendingSequenceError = error;
           for (;;) {
-            await resolve(nextSlot);
+            if (next instanceof DeferredInitPlanError) {
+              if (resolve === undefined) throw next;
+              await resolve(next.slot);
+            } else {
+              await next.wait;
+            }
             this.#check();
             try {
               this.#evaluate(batch);
@@ -286,9 +433,12 @@ export class ProjectOperator implements Operator {
               if (delivered === "blocked") await this.#hold.ready(this.downstream);
               return;
             } catch (retryError) {
-              if (retryError instanceof DeferredInitPlanError) {
+              if (
+                (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
+                retryError instanceof PendingSequenceError
+              ) {
                 this.#context.arena.retireVarlen();
-                nextSlot = retryError.slot;
+                next = retryError;
                 continue;
               }
               if (
@@ -361,32 +511,62 @@ export class ProjectOperator implements Operator {
     arena.exactVarlenGrowth = true;
     try {
       const rows = batch.selection?.rows ?? IDENTITY;
+      const progress = this.progress;
       for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
         this.#check();
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
-        // Row first, then target-list order. A row is offered only after every expression
-        // succeeded, and its borrow expires before evaluating the next row.
-        for (;;) {
-          try {
-            this.#evaluate(one);
-            break;
-          } catch (error) {
-            if (
-              error instanceof DeferredInitPlanError &&
-              this.#context.resolveInitPlan !== undefined
-            ) {
-              arena.retireVarlen();
-              await this.#context.resolveInitPlan(error.slot);
-              continue;
+        if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
+        const guard = progress?.grow ? retryGuard("projection expression") : null;
+        let need = 0;
+        let loan: Loan | null = null;
+        try {
+          // Row first, then target-list order. A row is offered only after every expression
+          // succeeded, and its borrow expires before evaluating the next row.
+          for (;;) {
+            this.#check();
+            try {
+              if (progress?.host && progress.host.nodeCount > 0)
+                await progress.host.evalAsync(() => this.#evaluate(one));
+              else this.#evaluate(one);
+              break;
+            } catch (error) {
+              if (
+                error instanceof DeferredInitPlanError &&
+                this.#context.resolveInitPlan !== undefined
+              ) {
+                arena.retireVarlen();
+                await this.#context.resolveInitPlan(error.slot);
+                continue;
+              }
+              if (error instanceof PendingSequenceError) {
+                arena.retireVarlen();
+                await error.wait;
+                continue;
+              }
+              if (error instanceof ExpressionMemoryError) {
+                const denied = Math.max(error.bytes, progress?.host?.consumeDenied() ?? 0);
+                arena.retireVarlen();
+                loan?.repay();
+                loan = null;
+                if (progress?.grow && guard) {
+                  need = need === 0 ? denied : Math.max(need + Math.max(4096, denied), denied);
+                  guard.round(need);
+                  const borrowed = await progress.grow(need);
+                  loan = borrowed ?? null;
+                  continue;
+                }
+                throw new MemoryAdmissionError("projection expression", denied, 0);
+              }
+              throw error;
             }
-            if (error instanceof ExpressionMemoryError)
-              throw new MemoryAdmissionError("projection expression", error.bytes, 0);
-            throw error;
           }
+          if (this.#deliver(one) === "blocked") await this.#hold.ready(this.downstream);
+        } finally {
+          this.#columns.length = 0;
+          arena.retireVarlen();
+          loan?.repay();
+          progress?.releaseIdle?.();
         }
-        if (this.#deliver(one) === "blocked") await this.#hold.ready(this.downstream);
-        this.#columns.length = 0;
-        arena.retireVarlen();
         if (this.#slice.due()) {
           await yieldTask();
           afterYield(this.#slice.clock);
@@ -423,6 +603,7 @@ export class ProjectOperator implements Operator {
         let part: Batch;
         let preciseDone = false;
         let loan: Loan | null = null;
+        if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
         try {
           for (;;) {
             this.#check();
@@ -440,6 +621,11 @@ export class ProjectOperator implements Operator {
               ) {
                 arena.retireVarlen();
                 await this.#context.resolveInitPlan(error.slot);
+                continue;
+              }
+              if (error instanceof PendingSequenceError) {
+                arena.retireVarlen();
+                await error.wait;
                 continue;
               }
               if (error instanceof ExpressionMemoryError) {
@@ -528,7 +714,7 @@ export class PageProjectOperator extends ProjectOperator {
     exprs: readonly ScalarExpr[],
     context: CompileContext,
     downstream: Operator,
-    progress?: { available(): number; readonly signal: AbortSignal },
+    progress?: ConstructorParameters<typeof ProjectOperator>[3],
   ) {
     super(exprs, context, downstream, progress);
     this.#pageColumnsOnly = exprs.every((expr) => {

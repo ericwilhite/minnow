@@ -1,123 +1,110 @@
 ---
 title: Installation
-description: Install Minnow, choose direct SQL or Kysely, and open a database.
+description: Install Minnow packages, check browser requirements, and set up your database worker.
 ---
 
-Install the engine for direct SQL:
+## Packages
+
+Start with `@minnowdb/core`. Add companion packages only when you need them:
+
+| Package              | What it adds                                                                                              |
+| -------------------- | --------------------------------------------------------------------------------------------------------- |
+| `@minnowdb/core`     | The SQL engine, worker client, multi-tab broker, schema DSL, storage backends, and live queries.          |
+| `@minnowdb/kysely`   | Kysely dialect, typed JSON helpers, full-text search helpers, and typed live queries.                     |
+| `@minnowdb/react`    | React hooks (`useLiveQuery`, `useSuspenseLiveQuery`, `useLiveSelector`) backed by `useSyncExternalStore`. |
+| `@minnowdb/devtools` | Drop-in floating SQL console, table explorer, query history, and snapshot panel.                          |
+| `@minnowdb/export`   | Streaming CSV and NDJSON `ReadableStream` exporters over query cursors.                                   |
 
 ```bash
 npm install @minnowdb/core
 ```
 
-Minnow is plain JavaScript. It has no post-install step, native binary, or WebAssembly module to
-fetch at runtime.
-
-Add the Kysely adapter if you want a type-safe query builder:
+Add optional packages as needed:
 
 ```bash
 npm install @minnowdb/kysely kysely
+npm install @minnowdb/react
+npm install @minnowdb/devtools
+npm install @minnowdb/export
 ```
-
-Reactive React views and streaming files are separate, optional packages:
-
-```bash
-npm install @minnowdb/react @minnowdb/export
-```
-
-| Interface            | What it provides                                                          |
-| -------------------- | ------------------------------------------------------------------------- |
-| `@minnowdb/core`     | Direct SQL, pull-driven cursors, and the live-query foundation.           |
-| `@minnowdb/kysely`   | Kysely dialect, inferred schema types, streaming, and typed live queries. |
-| `@minnowdb/react`    | React external-store hooks with optional Suspense and stale refreshes.    |
-| `@minnowdb/export`   | Streaming CSV and NDJSON over direct or worker query cursors.             |
-| `@minnowdb/devtools` | Embeddable SQL console panel — floating in dev, inline in a page.         |
-
-Minnow is 0.x, so breaking changes can land in minor releases: pin exact `@minnowdb` versions
-and upgrade them together. Engine-dependent
-adapters declare the compatible core range for npm; the React hook is structurally typed and has
-no core runtime dependency. See [Versioning](/docs/reference/versioning).
-
-## Open a database
-
-A database combines the SQL engine with a storage adapter. Start with IndexedDB for durable data
-in any supported browser:
-
-```ts
-import { MinnowDatabase } from "@minnowdb/core";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
-
-const store = await IndexedDbBlockStore.open({ name: "shop" });
-const db = new MinnowDatabase(store);
-```
-
-Use OPFS in a worker for synchronous file access and log-based persistence:
-
-```ts
-import { OpfsBlockStore } from "@minnowdb/core/storage/opfs";
-
-const db = new MinnowDatabase(await OpfsBlockStore.open({ name: "shop" }));
-```
-
-Use memory for tests and disposable data:
-
-```ts
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
-
-const db = new MinnowDatabase(new MemoryBlockStore());
-```
-
-See [Storage](/docs/storage) for the availability, durability, and performance trade-offs.
-
-## Run it in a worker
-
-Most interactive applications should put the engine in a worker so query execution does not
-compete with rendering. `MinnowDatabaseClient` exposes the same query, cursor, write, catalog,
-index, migration, live-query, snapshot, and maintenance calls on the main thread.
-
-The [worker guide](/docs/engine/workers) includes the ready-made worker entry and bundler setup.
-
-OPFS database deletion additionally requires Web Locks. Close every connection, including tabs
-running an older build, before deleting a store; see [OPFS storage](/docs/storage/opfs).
 
 ## Browser requirements
 
-Minnow needs `CompressionStream` and `DecompressionStream` plus a storage adapter. Current Chrome,
-Firefox, Safari, and Edge support IndexedDB in a window or worker. OPFS requires a dedicated worker and is
-unavailable in Firefox and Safari private browsing.
+Minnow runs in modern browsers (Chrome, Edge, Firefox, and Safari). It needs:
 
-Minnow targets browsers. It does not ship a Node.js engine build. Use `MemoryBlockStore` or
-`fake-indexeddb` for Node-based tests. The [v1 support policy](/docs/reference/support#browser-support)
-defines the tested browser line, OPFS qualification, and release-candidate checks.
+- **Web Workers** and **Web Locks** (`navigator.locks`) for durable multi-tab storage.
+- **OPFS** (default when available) or **IndexedDB** (automatic fallback, including Safari and Firefox private browsing).
+- **CompressionStream** / **DecompressionStream** for optional columnar page gzip compression.
 
-## Package entry points
+Minnow does **not** require `SharedArrayBuffer`, `COOP`/`COEP` headers, or WebAssembly. It is a browser database — there is no Node.js runtime build, though `MemoryBackend` runs cleanly in Node-based test runners like Vitest.
 
-| Import                                          | What it contains                                                                          |
-| ----------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `@minnowdb/core`                                | `MinnowDatabase`, schema management, catalog access, errors, and engine types.            |
-| `@minnowdb/core/storage`                        | IndexedDB, OPFS, and memory stores plus the shared `BlockStore` interface.                |
-| `@minnowdb/core/storage/indexeddb`              | IndexedDB adapter only; prefer this in application bundles.                               |
-| `@minnowdb/core/storage/opfs`                   | OPFS adapter only; prefer this in application bundles.                                    |
-| `@minnowdb/core/storage/memory`                 | In-memory adapter only.                                                                   |
-| `@minnowdb/core/storage/contracts`              | Storage interfaces, records, limits, and errors without an adapter.                       |
-| `@minnowdb/core/storage/snapshots`              | Portable snapshot framing and streaming helpers.                                          |
-| `@minnowdb/core/storage/persistence`            | Origin-persistence policy without loading a storage adapter.                              |
-| `@minnowdb/core/client`                         | `MinnowDatabaseClient`, the main-thread API for a worker-hosted engine.                   |
-| `@minnowdb/core/query`                          | SQL compilation, standalone execution, binding, and plan inspection.                      |
-| `@minnowdb/core/live`                           | Typed, keyed, and low-level live-query APIs.                                              |
-| `@minnowdb/core/schema`                         | Schema DSL, typed-table renderer, and migration planning, with no engine or SQL compiler. |
-| `@minnowdb/core/schema-wire`                    | Schema serialization for worker and adapter tooling.                                      |
-| `@minnowdb/core/worker-host`                    | Manual worker-host wiring for custom worker entry points.                                 |
-| `@minnowdb/core/worker`                         | The ready-made worker entry.                                                              |
-| `@minnowdb/core/worker/{indexeddb,opfs,memory}` | A worker entry bundling one store only, for bundlers that cannot split worker code.       |
-| `@minnowdb/core/worker/auto`                    | A worker entry bundling the two durable stores, for `{ kind: "auto" }`.                   |
-| `@minnowdb/core/plan`                           | Low-level plan-building tools for custom query layers.                                    |
-| `@minnowdb/core/storage/toolkit`                | Reusable parts for [custom storage adapters](/docs/storage/custom).                       |
-| `@minnowdb/core/testing`                        | Fault injection, deterministic simulation, SQLLogicTest, and the storage test kit.        |
-| `@minnowdb/core/block-format`                   | The stored block encoding for tools that inspect blocks directly.                         |
-| `@minnowdb/core/transactions`                   | Low-level snapshots, transactions, and recovery tools.                                    |
-| `@minnowdb/core/worker-protocol`                | Worker request, response, and event types.                                                |
-| `@minnowdb/kysely`                              | The optional Kysely dialect and schema-to-Kysely type inference.                          |
-| `@minnowdb/kysely/helpers`                      | Typed nested JSON projection helpers for Minnow SQL.                                      |
-| `@minnowdb/react`                               | React hook for typed live queries and keyed changes.                                      |
-| `@minnowdb/export`                              | Backpressure-aware CSV and NDJSON query streams.                                          |
-| `@minnowdb/devtools`                            | The optional SQL console and data browser.                                                |
+<Callout title="Upgrading from 0.x">
+  Minnow 1.0 introduces a brand-new stored format. Opening a 0.x database name with 1.0 refuses with
+  `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching your 0.x data. Starting from 1.0, every
+  future format change upgrades automatically on open. See [Support &
+  versioning](/docs/reference/versioning).
+</Callout>
+
+## Standard browser setup (recommended)
+
+In a browser app, keep the database engine in a dedicated worker and let a lightweight SharedWorker broker route multiple tabs to one elected owner:
+
+**1. Create your owner worker (`minnow-worker.ts`):**
+
+```ts
+import {
+  chooseBackend,
+  installNativeOwnerWorker,
+  type NativeWorkerScope,
+} from "@minnowdb/core/worker/auto";
+
+installNativeOwnerWorker(
+  self as unknown as NativeWorkerScope,
+  async (database) => (await chooseBackend(database, globalThis)).backend,
+  {},
+  { locks: navigator.locks },
+);
+```
+
+**2. Create your multi-tab broker (`minnow-broker.ts`):**
+
+```ts
+import { installNativeBroker } from "@minnowdb/core/broker";
+
+installNativeBroker(self as unknown as SharedWorkerGlobalScope, navigator.locks);
+```
+
+**3. Connect from your app:**
+
+```ts
+import { connectNativeWorkerClient } from "@minnowdb/core/client";
+
+export const db = connectNativeWorkerClient({
+  database: "my-app",
+  locks: navigator.locks,
+  createOwnerWorker: () =>
+    new Worker(new URL("./minnow-worker.ts", import.meta.url), { type: "module" }),
+  openBroker: () =>
+    new SharedWorker(new URL("./minnow-broker.ts", import.meta.url), { type: "module" }).port,
+  context: () => ({
+    kind: "page",
+    visible: document.visibilityState === "visible",
+    platform: { mobile: false },
+    superseded: false,
+  }),
+  platform: { mobile: false },
+});
+
+await db.ready();
+```
+
+If your app only ever needs a single tab or runs inside an isolated test, you can skip the broker (`openBroker: null`) or open an in-memory database directly:
+
+```ts
+import { MinnowDatabase } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
+
+const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+```
+
+See [Workers & multi-tab](/docs/engine/workers) for bundler tips (Vite, Webpack, Next.js), lifecycle events, and failover behavior, or check the [API reference](/docs/reference/api) for the complete subpath list.

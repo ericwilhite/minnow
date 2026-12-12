@@ -11,7 +11,13 @@ import { rowValueError, UnsupportedPlanError } from "./errors.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
-import { compileExpr, type CompileContext } from "./kernels/compile.js";
+import {
+  compileExpr,
+  countSequenceCalls,
+  hasNextvalCall,
+  PendingSequenceError,
+  type CompileContext,
+} from "./kernels/compile.js";
 import { pushAndWait, type Operator, type Transfer } from "./pipeline.js";
 import { ProjectOperator } from "./filter.js";
 import { ExpressionMemoryError, type Compiled } from "./kernels/vectors.js";
@@ -55,6 +61,8 @@ export const returningMetadata = (rel: ModifyRel): number =>
 export class ReturningProjector {
   readonly #project: ProjectOperator | null;
   readonly #exprs: readonly Compiled[] | null;
+  readonly #sequenceAttempt: { value: number } | null;
+  readonly #rowByRowSequences: boolean;
   readonly #one: Selection = { rows: new Uint16Array(1), count: 1 };
   constructor(
     exprs: readonly ScalarExpr[],
@@ -66,9 +74,18 @@ export class ReturningProjector {
     readonly rowHost?: RowExpressionHost,
   ) {
     if (rowHost) {
-      this.#exprs = exprs.map((expr) => compileExpr(expr, context));
+      const seqCalls = countSequenceCalls(exprs);
+      this.#sequenceAttempt = seqCalls > 0 ? (context.sequenceAttempt ?? { value: 0 }) : null;
+      this.#rowByRowSequences = seqCalls > 1 || hasNextvalCall(exprs);
+      const compileContext =
+        this.#sequenceAttempt !== null && context.sequenceAttempt === undefined
+          ? { ...context, sequenceAttempt: this.#sequenceAttempt }
+          : context;
+      this.#exprs = exprs.map((expr) => compileExpr(expr, compileContext));
       this.#project = null;
     } else {
+      this.#sequenceAttempt = null;
+      this.#rowByRowSequences = false;
       this.#exprs = null;
       this.#project = new ProjectOperator(exprs, context, output, {
         signal,
@@ -86,23 +103,33 @@ export class ReturningProjector {
     if (!exprs) return;
     const count = batch.selection?.count ?? batch.length;
     if (count === 0) return;
-    if (!host || host.nodeCount === 0) {
-      try {
-        const columns = exprs.map((expr) => expr.evaluate(batch, batch.selection));
-        await pushAndWait(this.output, {
-          length: batch.length,
-          columns,
-          selection: batch.selection,
-        });
-        return;
-      } catch (error) {
-        if (!expressionDataError(error) && !(error instanceof ExpressionMemoryError)) throw error;
-        this.context.arena.retireVarlen();
+    if (!this.#rowByRowSequences && (!host || host.nodeCount === 0)) {
+      if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
+      for (;;) {
+        try {
+          const columns = exprs.map((expr) => expr.evaluate(batch, batch.selection));
+          await pushAndWait(this.output, {
+            length: batch.length,
+            columns,
+            selection: batch.selection,
+          });
+          return;
+        } catch (error) {
+          if (error instanceof PendingSequenceError) {
+            this.context.arena.retireVarlen();
+            await error.wait;
+            continue;
+          }
+          if (!expressionDataError(error) && !(error instanceof ExpressionMemoryError)) throw error;
+          this.context.arena.retireVarlen();
+          break;
+        }
       }
     }
     for (let k = 0; k < count; k++) {
       this.signal.throwIfAborted();
       this.#one.rows[0] = batch.selection?.rows[k] ?? k;
+      if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
       const guard = retryGuard("returning expression");
       let columns: Vector[];
       let need = 0;
@@ -119,6 +146,10 @@ export class ReturningProjector {
           break;
         } catch (error) {
           this.context.arena.retireVarlen();
+          if (error instanceof PendingSequenceError) {
+            await error.wait;
+            continue;
+          }
           if (!(error instanceof ExpressionMemoryError)) throw error;
           const denied = Math.max(error.bytes, host?.consumeDenied() ?? 0);
           need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);

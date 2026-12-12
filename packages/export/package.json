@@ -1,6 +1,6 @@
 {
   "name": "@minnowdb/export",
-  "version": "0.1.1",
+  "version": "1.0.0",
   "description": "Backpressure-aware CSV and NDJSON streams for Minnow queries.",
   "license": "MIT",
   "author": "Eric Wilhite",
@@ -35,7 +35,7 @@
     "!dist/*.tsbuildinfo"
   ],
   "dependencies": {
-    "@minnowdb/core": ">=0.9.0 <1.0.0"
+    "@minnowdb/core": ">=1.0.0 <2.0.0"
   },
   "scripts": {
     "prepack": "node ../../scripts/prepare-package.mjs"
