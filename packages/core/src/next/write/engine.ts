@@ -165,6 +165,7 @@ import {
   type PinOptions,
   type ReindexOptions,
   type ReindexReport,
+  type SequenceAccess,
   type TableSummary,
   type WritePath,
   type WritePathStats,
@@ -3382,7 +3383,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   advanceIdentity(sequenceId: number, atLeast: bigint): MaybePromise<void> {
-    const result = this.sequences.advance(sequenceId, atLeast);
+    const result = this.sequences.advanceFor(this.#holder, sequenceId, atLeast);
     return result instanceof Promise ? result.then(() => undefined) : undefined;
   }
 
@@ -5675,8 +5676,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     next.resolve();
   }
 
-  beginSequenceReset(sequenceId: number, start: bigint): bigint | undefined {
-    return this.sequences.beginTxReset(sequenceId, start);
+  beginSequenceReset(owner: object, sequenceId: number, start: bigint): bigint | undefined {
+    return this.sequences.beginTxReset(owner, sequenceId, start);
   }
 
   undoSequenceReset(sequenceId: number, previous: bigint | undefined): void {
@@ -5688,6 +5689,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     readonly reservedThrough: bigint;
   }> {
     return this.sequences.txResetEffects();
+  }
+
+  transactionSequences(owner: object): SequenceAccess {
+    return this.sequences.forTransaction(owner);
   }
 
   release(tx: TransactionImpl): void {

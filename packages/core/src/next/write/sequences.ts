@@ -24,6 +24,7 @@ import { need } from "./bytes.js";
 
 export const MAX_BLOCK = 1024;
 export const ADAPT_MS = 1000;
+const RETRY_TX_RESET = -1;
 
 interface SequenceState {
   def: SequenceDef;
@@ -46,8 +47,13 @@ export interface SequenceHost {
 
 export class Sequences implements SequenceAccess {
   readonly #states = new Map<number, SequenceState>();
-  /** Transaction-local sequence resets (TRUNCATE … RESTART IDENTITY), rolled back on undo. */
+  /** Transaction-local sequence resets (TRUNCATE … RESTART IDENTITY), visible only to `#txOwner`. */
   readonly #txResets = new Map<number, bigint>();
+  #txOwner: object | null = null;
+  /** True once commit encoding starts reading `#txResets`, preventing concurrent mutation until commit installs them. */
+  #txResetsLocked = false;
+  /** Resolved once `#txResets` empties (commit, rollback, or savepoint rollback past the reset). */
+  #txWait: { readonly promise: Promise<void>; readonly resolve: () => void } | null = null;
   #pending: Promise<number> | null = null;
 
   /** Serializes only the pressure lane; fitting calls keep their synchronous result. */
@@ -163,10 +169,47 @@ export class Sequences implements SequenceAccess {
     this.#history.delete(sequenceId);
     this.#pendingRestore.delete(sequenceId);
     this.#txResets.delete(sequenceId);
+    this.#notifyTxResetSettled();
+  }
+
+  #mustWaitForTxReset(owner: object | null, sequenceId: number): boolean {
+    return this.#txResets.has(sequenceId) && (owner !== this.#txOwner || this.#txResetsLocked);
+  }
+
+  #waitForTxReset(): Promise<void> {
+    if (this.#txWait === null) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      this.#txWait = { promise, resolve };
+    }
+    return this.#txWait.promise;
+  }
+
+  #notifyTxResetSettled(): void {
+    if (this.#txResets.size > 0) return;
+    this.#txOwner = null;
+    this.#txResetsLocked = false;
+    const wait = this.#txWait;
+    this.#txWait = null;
+    wait?.resolve();
+  }
+
+  /** Sequence handle bound to one open write transaction so only its owner sees `#txResets`. */
+  forTransaction(owner: object): SequenceAccess {
+    return {
+      next: (sequenceId, count, out, offset) => this.nextFor(owner, sequenceId, count, out, offset),
+      set: (sequenceId, value, isCalled) => this.setFor(owner, sequenceId, value, isCalled),
+    };
   }
 
   /** Begins a transactional sequence reset (TRUNCATE … RESTART IDENTITY); returns prior overlay. */
-  beginTxReset(sequenceId: number, start: bigint): bigint | undefined {
+  beginTxReset(owner: object, sequenceId: number, start: bigint): bigint | undefined {
+    if (this.#txOwner !== null && this.#txOwner !== owner) {
+      throw new Error("Concurrent transactional sequence reset from a second transaction");
+    }
+    this.#txOwner = owner;
     const previous = this.#txResets.get(sequenceId);
     this.#txResets.set(sequenceId, start);
     return previous;
@@ -176,6 +219,7 @@ export class Sequences implements SequenceAccess {
   undoTxReset(sequenceId: number, previous: bigint | undefined): void {
     if (previous === undefined) this.#txResets.delete(sequenceId);
     else this.#txResets.set(sequenceId, previous);
+    this.#notifyTxResetSettled();
   }
 
   /** Sequence effects to include atomically in the committing transaction's WAL frame. */
@@ -184,6 +228,7 @@ export class Sequences implements SequenceAccess {
     readonly reservedThrough: bigint;
   }> {
     if (this.#txResets.size === 0) return [];
+    this.#txResetsLocked = true;
     const out: Array<{ readonly sequenceId: number; readonly reservedThrough: bigint }> = [];
     for (const [sequenceId, reservedThrough] of this.#txResets) {
       if (this.host.definition(sequenceId) === undefined) continue;
@@ -194,7 +239,10 @@ export class Sequences implements SequenceAccess {
 
   /** Installs committed transactional sequence resets at `lsn` and clears the overlay. */
   commitTxResets(lsn: number): void {
-    if (this.#txResets.size === 0) return;
+    if (this.#txResets.size === 0) {
+      this.#notifyTxResetSettled();
+      return;
+    }
     const now = this.host.now();
     for (const [sequenceId, next] of this.#txResets) {
       if (this.host.definition(sequenceId) === undefined) continue;
@@ -207,11 +255,13 @@ export class Sequences implements SequenceAccess {
       this.#remember(sequenceId, lsn, next);
     }
     this.#txResets.clear();
+    this.#notifyTxResetSettled();
   }
 
   /** Clears any active transactional overlay on rollback or failed commit. */
   clearTxResets(): void {
     this.#txResets.clear();
+    this.#notifyTxResetSettled();
   }
 
   #state(sequenceId: number): SequenceState {
@@ -258,30 +308,66 @@ export class Sequences implements SequenceAccess {
   }
 
   next(sequenceId: number, count: number, out: Int64Values, offset: number): MaybePromise<number> {
-    return this.#run(() => this.#next(sequenceId, count, out, offset));
+    return this.nextFor(null, sequenceId, count, out, offset);
+  }
+
+  nextFor(
+    owner: object | null,
+    sequenceId: number,
+    count: number,
+    out: Int64Values,
+    offset: number,
+  ): MaybePromise<number> {
+    if (this.#mustWaitForTxReset(owner, sequenceId)) {
+      return this.#waitForTxReset().then(() => {
+        this.host.check();
+        return this.nextFor(owner, sequenceId, count, out, offset);
+      });
+    }
+    if (
+      owner !== null &&
+      owner === this.#txOwner &&
+      !this.#txResetsLocked &&
+      this.#txResets.has(sequenceId)
+    ) {
+      this.host.check();
+      return this.#nextFromOverlay(sequenceId, count, out, offset);
+    }
+    const res = this.#run(() => {
+      if (this.#txResets.has(sequenceId)) return RETRY_TX_RESET;
+      return this.#next(sequenceId, count, out, offset);
+    });
+    if (res instanceof Promise) {
+      return res.then((lsn) =>
+        lsn === RETRY_TX_RESET ? this.nextFor(owner, sequenceId, count, out, offset) : lsn,
+      );
+    }
+    return res === RETRY_TX_RESET ? this.nextFor(owner, sequenceId, count, out, offset) : res;
+  }
+
+  #nextFromOverlay(sequenceId: number, count: number, out: Int64Values, offset: number): number {
+    const txNext = this.#txResets.get(sequenceId);
+    if (txNext === undefined) throw new RangeError(`Missing tx overlay for ${String(sequenceId)}`);
+    const def = this.host.definition(sequenceId);
+    if (def === undefined) throw new RangeError(`Sequence ${String(sequenceId)} does not exist`);
+    const values = this.#planFrom(def, txNext, count);
+    if (values === null) throw new SequenceExhaustedError(sequenceId);
+    if (out.repr === "safe")
+      for (const value of values)
+        if (value > BigInt(MAX_SAFE) || value < -BigInt(MAX_SAFE))
+          throw new RangeError("A sequence value is outside the f64-safe range; widen to int64");
+    for (let k = 0; k < values.length; k++) {
+      const value = need(values[k]);
+      if (out.repr === "safe") out.values[offset + k] = Number(value);
+      else out.values[offset + k] = value;
+    }
+    if (values.length > 0) {
+      this.#txResets.set(sequenceId, need(values[values.length - 1]) + def.increment);
+    }
+    return 0;
   }
 
   #next(sequenceId: number, count: number, out: Int64Values, offset: number): MaybePromise<number> {
-    const txNext = this.#txResets.get(sequenceId);
-    if (txNext !== undefined) {
-      const def = this.host.definition(sequenceId);
-      if (def === undefined) throw new RangeError(`Sequence ${String(sequenceId)} does not exist`);
-      const values = this.#planFrom(def, txNext, count);
-      if (values === null) throw new SequenceExhaustedError(sequenceId);
-      if (out.repr === "safe")
-        for (const value of values)
-          if (value > BigInt(MAX_SAFE) || value < -BigInt(MAX_SAFE))
-            throw new RangeError("A sequence value is outside the f64-safe range; widen to int64");
-      for (let k = 0; k < values.length; k++) {
-        const value = need(values[k]);
-        if (out.repr === "safe") out.values[offset + k] = Number(value);
-        else out.values[offset + k] = value;
-      }
-      if (values.length > 0) {
-        this.#txResets.set(sequenceId, need(values[values.length - 1]) + def.increment);
-      }
-      return 0;
-    }
     const state = this.#state(sequenceId);
     const values = this.#plan(state, count);
     if (values === null) throw new SequenceExhaustedError(sequenceId);
@@ -339,34 +425,91 @@ export class Sequences implements SequenceAccess {
   }
 
   set(sequenceId: number, value: bigint, isCalled: boolean): MaybePromise<number> {
-    return this.#run(() => this.#set(sequenceId, value, isCalled));
+    return this.setFor(null, sequenceId, value, isCalled);
+  }
+
+  setFor(
+    owner: object | null,
+    sequenceId: number,
+    value: bigint,
+    isCalled: boolean,
+  ): MaybePromise<number> {
+    if (this.#mustWaitForTxReset(owner, sequenceId)) {
+      return this.#waitForTxReset().then(() => {
+        this.host.check();
+        return this.setFor(owner, sequenceId, value, isCalled);
+      });
+    }
+    if (
+      owner !== null &&
+      owner === this.#txOwner &&
+      !this.#txResetsLocked &&
+      this.#txResets.has(sequenceId)
+    ) {
+      this.host.check();
+      return this.#setOverlay(sequenceId, value, isCalled);
+    }
+    const res = this.#run(() => {
+      if (this.#txResets.has(sequenceId)) return RETRY_TX_RESET;
+      return this.#set(sequenceId, value, isCalled);
+    });
+    if (res instanceof Promise) {
+      return res.then((lsn) =>
+        lsn === RETRY_TX_RESET ? this.setFor(owner, sequenceId, value, isCalled) : lsn,
+      );
+    }
+    return res === RETRY_TX_RESET ? this.setFor(owner, sequenceId, value, isCalled) : res;
   }
 
   /** DSL explicit values only move a counter forward, serialized with next/set under pressure. */
   advance(sequenceId: number, atLeast: bigint): MaybePromise<number> {
-    return this.#run(() => {
+    return this.advanceFor(null, sequenceId, atLeast);
+  }
+
+  advanceFor(owner: object | null, sequenceId: number, atLeast: bigint): MaybePromise<number> {
+    if (this.#mustWaitForTxReset(owner, sequenceId)) {
+      return this.#waitForTxReset().then(() => {
+        this.host.check();
+        return this.advanceFor(owner, sequenceId, atLeast);
+      });
+    }
+    if (
+      owner !== null &&
+      owner === this.#txOwner &&
+      !this.#txResetsLocked &&
+      this.#txResets.has(sequenceId)
+    ) {
+      this.host.check();
       const txNext = this.#txResets.get(sequenceId);
-      if (txNext !== undefined) {
-        if (txNext >= atLeast) return 0;
-        return this.#set(sequenceId, atLeast - 1n, true);
-      }
+      if (txNext !== undefined && txNext >= atLeast) return 0;
+      return this.#setOverlay(sequenceId, atLeast - 1n, true);
+    }
+    const res = this.#run(() => {
+      if (this.#txResets.has(sequenceId)) return RETRY_TX_RESET;
       const state = this.#state(sequenceId);
       if (state.next >= atLeast) return state.blockLsn;
       return this.#set(sequenceId, atLeast - 1n, true);
     });
+    if (res instanceof Promise) {
+      return res.then((lsn) =>
+        lsn === RETRY_TX_RESET ? this.advanceFor(owner, sequenceId, atLeast) : lsn,
+      );
+    }
+    return res === RETRY_TX_RESET ? this.advanceFor(owner, sequenceId, atLeast) : res;
+  }
+
+  #setOverlay(sequenceId: number, value: bigint, isCalled: boolean): number {
+    const def = this.host.definition(sequenceId);
+    if (def === undefined) throw new RangeError(`Sequence ${String(sequenceId)} does not exist`);
+    const { increment, min, max } = def;
+    if (value < min || value > max)
+      throw new RangeError(`setval: ${value.toString()} is outside the sequence's bounds`);
+    const next = isCalled ? value + increment : value;
+    this.#txResets.set(sequenceId, next);
+    return 0;
   }
 
   #set(sequenceId: number, value: bigint, isCalled: boolean): MaybePromise<number> {
-    const def = this.host.definition(sequenceId);
-    if (def === undefined) throw new RangeError(`Sequence ${String(sequenceId)} does not exist`);
-    if (this.#txResets.has(sequenceId)) {
-      const { increment, min, max } = def;
-      if (value < min || value > max)
-        throw new RangeError(`setval: ${value.toString()} is outside the sequence's bounds`);
-      const next = isCalled ? value + increment : value;
-      this.#txResets.set(sequenceId, next);
-      return 0;
-    }
     const state = this.#state(sequenceId);
     const { increment, min, max } = state.def;
     if (value < min || value > max)

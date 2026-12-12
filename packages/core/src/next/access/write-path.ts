@@ -302,6 +302,8 @@ export interface WriteTransaction {
   readonly holderChain: HolderChain;
   /** Committed catalog plus this transaction's DDL. */
   readonly catalog: CatalogView;
+  /** Sequence access bound to this transaction (sees this transaction's uncommitted RESTART IDENTITY resets). */
+  readonly sequences?: SequenceAccess;
   readonly state: "open" | "committing" | "committed" | "rolledBack" | "failed";
   /** Starts the next statement. One statement at a time: the previous one must have ended. */
   statement(options: StatementOptions): Statement;

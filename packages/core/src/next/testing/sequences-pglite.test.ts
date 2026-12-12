@@ -6,8 +6,11 @@ import { createExecutor } from "../exec/create.js";
 import { EXECUTOR_COSTS } from "../exec/executor.js";
 import { chunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
+import { ProtocolClient } from "../owner/client.js";
+import { composeEngine } from "../owner/compose.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { decodeResult } from "../owner/result.js";
+import { OwnerServer } from "../owner/server.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { autocommit, column, Harness } from "../write/test-support.js";
@@ -573,6 +576,103 @@ describe("1.0 sequences against PGlite 18.3", () => {
       );
       expect(filt2.rows).toEqual([[10], [30]]);
     } finally {
+      await harness.close();
+    }
+  });
+
+  it("isolates uncommitted TRUNCATE ... RESTART IDENTITY across concurrent connections (rollback + savepoint)", async () => {
+    const harness = new Harness("strict", "memory");
+    await harness.open();
+    const engine = composeEngine({
+      planner: createLowerer(),
+      writePath: harness.path,
+      governor: harness.governor,
+      reads: chunkReads,
+      spill: new MemorySpillService(),
+    });
+    const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test" });
+    const connA = new ProtocolClient();
+    const connB = new ProtocolClient();
+    const connC = new ProtocolClient();
+    const chA = new MessageChannel();
+    const chB = new MessageChannel();
+    const chC = new MessageChannel();
+    server.accept(chA.port1);
+    server.accept(chB.port1);
+    server.accept(chC.port1);
+    await connA.connect(chA.port2);
+    await connB.connect(chB.port2);
+    await connC.connect(chC.port2);
+    const waitTick = () => new Promise<void>((resolve) => setTimeout(resolve, 25));
+    const run = async (client: ProtocolClient, sql: string) =>
+      normalize(decodeResult(await client.query(sql)).rows());
+
+    try {
+      await run(connA, "CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT)");
+      await run(connA, "CREATE SEQUENCE other_seq");
+      await run(connA, "INSERT INTO t (v) VALUES ('a'), ('b'), ('c')");
+
+      // Case 1: rollback collision — B must wait while A holds an uncommitted RESTART IDENTITY,
+      // unrelated sequence C must NOT block, and after A rolls back B must receive 4 (never 1).
+      await run(connA, "BEGIN");
+      await run(connA, "TRUNCATE t RESTART IDENTITY");
+
+      let bResolved = false;
+      const bNext1 = run(connB, "SELECT nextval('t_id_seq') AS n").then((rows) => {
+        bResolved = true;
+        return rows;
+      });
+      await waitTick();
+      expect(bResolved).toBe(false);
+
+      // Unrelated sequence on C proceeds immediately without blocking on A's truncate.
+      const cOther = await run(connC, "SELECT nextval('other_seq') AS n");
+      expect(cOther).toEqual([{ n: 1 }]);
+      expect(bResolved).toBe(false);
+
+      await run(connA, "ROLLBACK");
+      const bRes1 = await bNext1;
+      expect(bRes1).toEqual([{ n: 4 }]);
+      await run(connB, "INSERT INTO t (id, v) VALUES (4, 'from-B')");
+
+      // Case 2: savepoint double-handout — A truncates, takes savepoint, truncates again;
+      // B waits; A rolls back to savepoint (outer reset still active, so B keeps waiting),
+      // inserts id=1 and commits; B wakes up and receives 2 (value 1 is never handed out twice).
+      await run(connA, "BEGIN");
+      await run(connA, "TRUNCATE t RESTART IDENTITY");
+      await run(connA, "SAVEPOINT sp");
+      await run(connA, "TRUNCATE t RESTART IDENTITY");
+
+      let bResolved2 = false;
+      const bNext2 = run(connB, "SELECT nextval('t_id_seq') AS n").then((rows) => {
+        bResolved2 = true;
+        return rows;
+      });
+      await waitTick();
+      expect(bResolved2).toBe(false);
+
+      await run(connA, "ROLLBACK TO SAVEPOINT sp");
+      await waitTick();
+      expect(bResolved2).toBe(false);
+
+      const aIns = await run(connA, "INSERT INTO t (v) VALUES ('from-A') RETURNING id");
+      expect(aIns).toEqual([{ id: 1 }]);
+      expect(bResolved2).toBe(false);
+
+      await run(connA, "COMMIT");
+      const bRes2 = await bNext2;
+      expect(bRes2).toEqual([{ n: 2 }]);
+    } finally {
+      connA.close();
+      connB.close();
+      connC.close();
+      const stop = server.quiesce("closing");
+      await stop.drained;
+      stop.finish();
+      for (const port of [chA.port1, chA.port2, chB.port1, chB.port2, chC.port1, chC.port2]) {
+        port.close();
+      }
+      await engine.close();
       await harness.close();
     }
   });

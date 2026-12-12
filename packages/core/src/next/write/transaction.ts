@@ -60,6 +60,7 @@ import {
   type CommitReceipt,
   type CommitRequest,
   type Savepoint,
+  type SequenceAccess,
   type WriteTransaction,
 } from "../access/write-path.js";
 import type { BodyEffect } from "../format/log-frame.js";
@@ -175,12 +176,13 @@ export interface EngineHooks {
   truncateTableState(tableId: number, seq: number): unknown;
   restoreTableState(tableId: number, replaced: unknown): void;
   /** Transaction-local sequence resets for TRUNCATE … RESTART IDENTITY. */
-  beginSequenceReset(sequenceId: number, start: bigint): bigint | undefined;
+  beginSequenceReset(owner: object, sequenceId: number, start: bigint): bigint | undefined;
   undoSequenceReset(sequenceId: number, previous: bigint | undefined): void;
   txSequenceResets(): ReadonlyArray<{
     readonly sequenceId: number;
     readonly reservedThrough: bigint;
   }>;
+  transactionSequences(owner: object): SequenceAccess;
   /** Adds an index's delta to the table's live memtable (createIndex). */
   addIndexDelta(tableId: number, indexId: number): Memtable;
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
@@ -399,6 +401,7 @@ export class TransactionImpl implements WriteTransaction {
   }
   /** Requested on the transaction by the engine at commit. */
   readonly hooks: EngineHooks;
+  readonly sequences: SequenceAccess;
   get holderChain(): HolderChain {
     return this.hooks.shared.holderChain;
   }
@@ -406,6 +409,7 @@ export class TransactionImpl implements WriteTransaction {
   constructor(hooks: EngineHooks, baseLsn: number) {
     this.hooks = hooks;
     this.baseLsn = baseLsn;
+    this.sequences = hooks.transactionSequences(this);
     this.catalog = hooks.committedCatalog();
   }
 
@@ -1520,7 +1524,7 @@ export class StatementImpl implements Statement {
                 if (change.kind === "truncateTable" && change.restartIdentity === true) {
                   for (const seq of catalog.sequences) {
                     if (seq.ownedBy?.tableId !== entry.tableId) continue;
-                    const previous = this.tx.hooks.beginSequenceReset(seq.id, seq.start);
+                    const previous = this.tx.hooks.beginSequenceReset(this.tx, seq.id, seq.start);
                     this.tx.undo.push({
                       kind: "sequenceReset",
                       statement: this.ordinal,

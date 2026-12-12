@@ -1052,7 +1052,13 @@ class ComposedSession implements EngineSession {
 
   constructor(engine: ComposedEngine, generation: number, sessionId: string) {
     this.#engine = engine;
-    this.#sequenceAccess = guardedSequences(engine.writePath.sequences, () => this.#modes.readOnly);
+    const sessionSequences: SequenceAccess = {
+      next: (id, count, out, offset) =>
+        (this.#tx?.sequences ?? engine.writePath.sequences).next(id, count, out, offset),
+      set: (id, value, isCalled) =>
+        (this.#tx?.sequences ?? engine.writePath.sequences).set(id, value, isCalled),
+    };
+    this.#sequenceAccess = guardedSequences(sessionSequences, () => this.#modes.readOnly);
     this.#readSequences = guardedSequences(engine.writePath.sequences, () => true);
     this.ledgerSession = { sessionId, generation };
   }
@@ -1688,7 +1694,10 @@ class ComposedSession implements EngineSession {
         spill: options.spill,
         queryId,
         statementTime: this.#statementTime(),
-        sequences: this.#sequenceAccess,
+        sequences: guardedSequences(
+          tx.sequences ?? this.#engine.writePath.sequences,
+          () => this.#modes.readOnly,
+        ),
         sequenceSession: this.sequences,
         returning: "atExecuted",
         ...(batchInput === undefined ? {} : { input: batchInput }),
