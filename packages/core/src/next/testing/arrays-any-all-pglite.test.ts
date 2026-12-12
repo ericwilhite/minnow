@@ -64,6 +64,17 @@ async function minnowSqlState(
   }
 }
 
+async function pgSqlState(sql: string, params: unknown[] = []): Promise<string> {
+  try {
+    await pg.query(sql, params);
+    throw new Error(`Expected PGlite to fail on: ${sql}`);
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (typeof code !== "string") throw err;
+    return code;
+  }
+}
+
 describe("1.0 ARRAY constructors and subscripting", () => {
   it("matches PGlite on ARRAY[...], multi-dimensional, NULL sub-arrays, mixed nested, and subscripts", async () => {
     const db = await openMinnow();
@@ -112,7 +123,7 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
         `SELECT '2024-01-01 00:00'::timestamp = ANY(ds) FROM (SELECT ARRAY['2024-01-01'::date] AS ds) s`,
         // 2-D array inside ANY(ARRAY[...]) and PostgreSQL array text literals.
         `SELECT 3 = ANY(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]), 5 = ANY(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]), 5 <> ALL(ARRAY[ARRAY[1, 2], ARRAY[3, 4]])`,
-        `SELECT 1 = ANY('{1,3}'), 2 = ANY('{1,3}'), 1 = ANY('{2,NULL}'), 'a' = ANY('{"a","b,c"}'), 1 = ANY('{}'), 1 = ANY('{{1,2},{3,4}}'), 5 = ANY('{{1,2},{3,4}}'), 1.00::numeric = ANY('{1.0,2.5}'), 1.50::numeric = ANY(ARRAY[1.5, 2.0]), 'NaN'::numeric = ANY(ARRAY['NaN'::numeric, 1.0]), '-0.0'::numeric = ANY(ARRAY[0::numeric])`,
+        `SELECT 1 = ANY('{1,3}'), 2 = ANY('{1,3}'), 1 = ANY('{2,NULL}'), 'a' = ANY('{"a","b,c"}'), 1 = ANY('{}'), 1 = ANY('{{}}'), 1 = ANY('{{},{}}'), 1 = ANY('{{1,2},{3,4}}'), 5 = ANY('{{1,2},{3,4}}'), 1.00::numeric = ANY('{1.0,2.5}'), 1.50::numeric = ANY(ARRAY[1.5, 2.0]), 'NaN'::numeric = ANY(ARRAY['NaN'::numeric, 1.0]), '-0.0'::numeric = ANY(ARRAY[0::numeric])`,
         `SELECT '1 day'::interval = ANY(ivs), '3 days'::interval <> ALL(ivs) FROM (SELECT ARRAY['24 hours'::interval, '2 days'::interval] AS ivs) s`,
       ];
       for (const sql of queries) {
@@ -123,10 +134,28 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
         await pgCells("SELECT NULL::int = ANY($1::int[]), NULL::int = ALL($1::int[])", [[]]),
       );
 
-      // Non-array RHS -> 42809; 3 IN (ARRAY[1,2]) -> 42883; ragged 2D literal -> 2202E; >6-dim param -> 54000.
-      expect(await minnowSqlState(db, "SELECT 1 = ANY(1)")).toBe("42809");
-      expect(await minnowSqlState(db, "SELECT 3 IN (ARRAY[1, 2])")).toBe("42883");
-      expect(await minnowSqlState(db, "SELECT 1 = ANY('{{1,2},{3}}')")).toBe("2202E");
+      // Non-array RHS -> 42809; 3 IN (ARRAY[1,2]) -> 42883; malformed/ragged/mixed-depth text literals -> 22P02 (matching PG); >6-dim param -> 54000.
+      expect(await minnowSqlState(db, "SELECT 1 = ANY(1)")).toBe(
+        await pgSqlState("SELECT 1 = ANY(1)"),
+      );
+      expect(await minnowSqlState(db, "SELECT 3 IN (ARRAY[1, 2])")).toBe(
+        await pgSqlState("SELECT 3 IN (ARRAY[1, 2])"),
+      );
+      for (const badLit of [
+        "{{1,2},{3}}",
+        "{{1,2},3}",
+        "{1,{2}}",
+        "{{{1}},{2}}",
+        "{{1},{{2}}}",
+        "{{{1,2}},{{3}}}",
+        "{{1},2}",
+        "{{},{1}}",
+        "{{1},{}}",
+      ]) {
+        const sql = `SELECT 1 = ANY('${badLit}')`;
+        expect(await minnowSqlState(db, sql), sql).toBe(await pgSqlState(sql));
+        expect(await minnowSqlState(db, sql), sql).toBe("22P02");
+      }
       expect(await minnowSqlState(db, "SELECT 1 = ANY($1)", [[[[[[[[1]]]]]]]])).toBe("54000");
     } finally {
       await db.close();

@@ -243,6 +243,7 @@ function parsePgArrayLiteral(
   };
   const dimensions: number[] = [];
   const rawElements: Array<{ readonly text: string; readonly quoted: boolean } | null> = [];
+  let leafDepth: number | null = null;
 
   const parseGroup = (depth: number): void => {
     if (depth >= MAX_ARRAY_DIMENSIONS)
@@ -254,25 +255,35 @@ function parsePgArrayLiteral(
       throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
     pos++;
     skipWs();
-    if (trimmed[pos] === "}")
-      throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+    if (trimmed[pos] === "}") {
+      pos++;
+      if (leafDepth === null) leafDepth = depth;
+      else if (leafDepth !== depth)
+        throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+      if (dimensions[depth] === undefined) dimensions[depth] = 0;
+      else if (dimensions[depth] !== 0)
+        throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+      return;
+    }
     let count = 0;
     const expectSub = trimmed[pos] === "{";
+    if (expectSub) {
+      if (leafDepth !== null && depth >= leafDepth)
+        throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+    } else {
+      if (leafDepth === null) leafDepth = depth;
+      else if (leafDepth !== depth)
+        throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
+    }
     for (;;) {
       skipWs();
       if (expectSub) {
         if (trimmed[pos] !== "{")
-          throw new PlanningError(
-            "multidimensional arrays must have array expressions with matching dimensions",
-            "2202E",
-          );
+          throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
         parseGroup(depth + 1);
       } else {
         if (trimmed[pos] === "{")
-          throw new PlanningError(
-            "multidimensional arrays must have array expressions with matching dimensions",
-            "2202E",
-          );
+          throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
         if (trimmed[pos] === '"') {
           pos++;
           let out = "";
@@ -331,10 +342,7 @@ function parsePgArrayLiteral(
     }
     if (dimensions[depth] === undefined) dimensions[depth] = count;
     else if (dimensions[depth] !== count)
-      throw new PlanningError(
-        "multidimensional arrays must have array expressions with matching dimensions",
-        "2202E",
-      );
+      throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
   };
 
   parseGroup(0);
@@ -406,9 +414,10 @@ function parsePgArrayLiteral(
     }
   });
 
+  const finalDims = elements.length === 0 ? [] : dimensions;
   const bytes = encodeArrayValue(elemType, {
-    dimensions,
-    lowerBounds: dimensions.map(() => 1),
+    dimensions: finalDims,
+    lowerBounds: finalDims.map(() => 1),
     elements,
   });
   return {
