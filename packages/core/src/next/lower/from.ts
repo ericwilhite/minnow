@@ -814,21 +814,15 @@ export function lowerFrom(
         );
       if (join.on !== undefined) {
         // Outer joins (including MERGE's LEFT JOIN) evaluate ON inside the join before any
-        // FROM-level subquery apply columns exist: strip scope.subquery so uncorrelated scalar
-        // subqueries lower to initPlans while EXISTS/IN/correlated subqueries refuse with 0A000.
-        const onScope: Scope =
-          join.kind === "inner"
-            ? scope
-            : {
-                column: (ref) => scope.column(ref),
-                ...(scope.columnParts === undefined
-                  ? {}
-                  : { columnParts: (parts) => scope.columnParts?.(parts) }),
-                ...(scope.knowsQualifier === undefined
-                  ? {}
-                  : { knowsQualifier: (q) => scope.knowsQualifier?.(q) ?? false }),
-                ...(scope.match === undefined ? {} : { match: (e) => scope.match?.(e) }),
-              };
+        // FROM-level subquery apply columns exist: drop only `subquery` so FTS/row hooks stay
+        // intact, uncorrelated scalar subqueries lower to initPlans, and EXISTS/IN/correlated
+        // subqueries refuse with 0A000.
+        let onScope: Scope = scope;
+        if (join.kind !== "inner") {
+          const copy: Scope = { ...scope };
+          delete copy.subquery;
+          onScope = copy;
+        }
         for (const condition of conjunctsOf(
           asBool(lowerExpression(join.on, onScope, builder.state), builder.state),
         ))

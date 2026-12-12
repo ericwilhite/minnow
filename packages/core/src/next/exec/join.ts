@@ -1514,6 +1514,8 @@ class Prober {
   #chain = 0;
   /** Pairs carried into the next pair batch (a byte-bounded output took fewer). */
   #carry = 0;
+  /** InitPlan slots already resolved for the current probe batch (prevents infinite retry loops). */
+  readonly #resolvedInitSlots = new Set<number>();
   #groupsLooked = false;
   #candidate = 0;
   #candidateCursor = 0;
@@ -1570,6 +1572,7 @@ class Prober {
     this.#pk = 0;
     this.#chain = 0;
     this.#carry = 0;
+    this.#resolvedInitSlots.clear();
     this.#groupsLooked = false;
     this.#candidate = 0;
     this.#candidateCursor = 0;
@@ -3202,6 +3205,13 @@ class Prober {
             error instanceof DeferredInitPlanError &&
             shared.context.resolveInitPlan !== undefined
           ) {
+            if (this.#resolvedInitSlots.has(error.slot)) {
+              throw new Error(
+                `DeferredInitPlanError rethrown after resolving slot ${String(error.slot)}`,
+                { cause: error },
+              );
+            }
+            this.#resolvedInitSlots.add(error.slot);
             this.#carry = n;
             return shared.context.resolveInitPlan(error.slot);
           }
@@ -3301,6 +3311,13 @@ class Prober {
       }
     } catch (error) {
       if (error instanceof DeferredInitPlanError && shared.context.resolveInitPlan !== undefined) {
+        if (this.#resolvedInitSlots.has(error.slot)) {
+          throw new Error(
+            `DeferredInitPlanError rethrown after resolving slot ${String(error.slot)}`,
+            { cause: error },
+          );
+        }
+        this.#resolvedInitSlots.add(error.slot);
         this.#carry = n;
         return shared.context.resolveInitPlan(error.slot);
       }

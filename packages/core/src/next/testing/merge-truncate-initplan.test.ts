@@ -730,6 +730,28 @@ describe("Wave 9 Lane 3: initPlan scalar subqueries, WITH ... DML, and Upsert", 
         `),
       ).rejects.toMatchObject({ sqlState: "0A000" });
 
+      // Outer join ON preserves FTS scope hook (MATCH ... AGAINST works in LEFT/RIGHT/FULL JOIN ON)
+      await h.db.execute("CREATE TABLE fts_docs (id INTEGER PRIMARY KEY, body TEXT)");
+      await h.db.execute(
+        "INSERT INTO fts_docs VALUES (1, 'alpha beta'), (2, 'gamma delta'), (3, 'alpha omega')",
+      );
+      const leftFts = await h.db.query(
+        "SELECT js.id AS sid, fts_docs.id AS did FROM js LEFT JOIN fts_docs ON fts_docs.id = js.id AND MATCH(fts_docs.body) AGAINST 'alpha' ORDER BY js.id",
+      );
+      expect(leftFts.rows()).toEqual([
+        { sid: 1, did: 1 },
+        { sid: 2, did: null },
+        { sid: 3, did: 3 },
+      ]);
+      const rightFts = await h.db.query(
+        "SELECT js.id AS sid, fts_docs.id AS did FROM js RIGHT JOIN fts_docs ON fts_docs.id = js.id AND MATCH(fts_docs.body) AGAINST 'alpha' ORDER BY fts_docs.id",
+      );
+      expect(rightFts.rows()).toEqual([
+        { sid: 1, did: 1 },
+        { sid: null, did: 2 },
+        { sid: 3, did: 3 },
+      ]);
+
       // 9. When actually reached, cardinality (21000) and division by zero (22012) still fire
       await expect(h.db.query("SELECT (SELECT id FROM two) AS v")).rejects.toMatchObject({
         sqlState: "21000",
