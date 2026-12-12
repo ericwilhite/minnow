@@ -416,7 +416,7 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
           expect(r1Again.steps).toEqual([]);
 
           await client.execute(
-            "INSERT INTO users (id, email, legacyNote) VALUES (1, 'a@b.c', 'hi')",
+            "INSERT INTO users (id, email, \"legacyNote\") VALUES (1, 'a@b.c', 'hi')",
           );
           // Also create an unmanaged table via raw SQL to test schemaOwnsDatabase.
           await client.execute("CREATE TABLE extra_sql (id INT PRIMARY KEY)");

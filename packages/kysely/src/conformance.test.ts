@@ -817,9 +817,9 @@ describe("mutations", () => {
 
   it("rekeys a row by setting its primary key when ON UPDATE CASCADE is declared", async () => {
     const local = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    await local.execute("CREATE TABLE orders (orderId INT PRIMARY KEY, note TEXT NOT NULL)");
+    await local.execute('CREATE TABLE orders ("orderId" INT PRIMARY KEY, note TEXT NOT NULL)');
     await local.execute(
-      "CREATE TABLE lines (lineId INT PRIMARY KEY, orderId INT NOT NULL REFERENCES orders(orderId) ON UPDATE CASCADE)",
+      'CREATE TABLE lines ("lineId" INT PRIMARY KEY, "orderId" INT NOT NULL REFERENCES orders("orderId") ON UPDATE CASCADE)',
     );
     const k = new Kysely<{
       orders: { orderId: number; note: string };

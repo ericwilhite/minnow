@@ -286,7 +286,47 @@ export class MemoryCatalog {
         const previous = view.table(change.tableId);
         if (previous === undefined)
           throw new CatalogChangeError(`No table ${String(change.tableId)}`);
-        const table = this.#table(change.table, previous);
+        const initial = this.#table(change.table, previous);
+        const columns = initial.columns.map((column, i) => {
+          const identity = change.table.columns[i]?.identity;
+          if (!identity) return column;
+          const id = this.#id();
+          const range =
+            column.type.kind === "int32"
+              ? column.type.bits === 16
+                ? { min: -32768n, max: 32767n }
+                : { min: -2147483648n, max: 2147483647n }
+              : { min: -(1n << 63n), max: (1n << 63n) - 1n };
+          sequences = [
+            ...sequences,
+            {
+              id,
+              name: ownedSequenceName(
+                identity.sequenceTableName ?? initial.name,
+                identity.sequenceColumnName ?? column.name,
+                (name) =>
+                  this.#nameTaken(name) || sequences.some((sequence) => sequence.name === name),
+              ),
+              increment: identity.increment,
+              min: identity.increment > 0n ? 1n : range.min,
+              max: identity.increment > 0n ? range.max : -1n,
+              start: identity.start,
+              cycle: false,
+              ownedBy: { tableId: initial.id, columnId: column.id },
+            },
+          ];
+          return {
+            ...column,
+            identitySequence: id,
+            defaultDependencies: { dialectVersion: 1, columnIds: [], sequenceIds: [id] },
+          };
+        });
+        const table = { ...initial, columns };
+        sequences = sequences.filter(
+          (sequence) =>
+            sequence.ownedBy?.tableId !== table.id ||
+            table.columns.some((column) => column.identitySequence === sequence.id),
+        );
         tables = tables.map((entry) => (entry.id === table.id ? table : entry));
         break;
       }

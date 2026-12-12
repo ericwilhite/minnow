@@ -2405,7 +2405,9 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
   let index = 1;
   const upperAt = (at: number): string | undefined => {
     const word = words[at];
-    return word?.kind === "identifier" ? word.text.toUpperCase() : undefined;
+    return word?.kind === "identifier" && word.quoted !== true
+      ? word.text.toUpperCase()
+      : undefined;
   };
   if (upperAt(index) === "TABLE") index += 1;
   if (upperAt(index) === "ONLY") index += 1;
@@ -2433,7 +2435,7 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
   return recordDeclaredTypes
     ? {
         kind: "delete",
-        table: table.text,
+        table: table.quoted === true ? table.text : table.text.toLowerCase(),
         predicates: [],
         truncate: true,
         ...(restartIdentity ? { restartIdentity: true as const } : {}),
@@ -2447,7 +2449,7 @@ function parseTransactionStatement(keyword: string, tokens: Token[]): CompiledSt
     if (token?.kind !== "identifier") {
       throw new TypeError(`Expected savepoint name, found ${token?.text ?? "end of input"}`);
     }
-    return token.text;
+    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
   };
   if (keyword === "SAVEPOINT") {
     const name = identifierAt(1);
@@ -2725,7 +2727,7 @@ function parseCreateView(
   const body = tokens[cursor + 3];
   if (body === undefined || body.kind === "eof")
     throw new TypeError("CREATE VIEW requires a query");
-  const view = name.text;
+  const view = recordDeclaredTypes && name.quoted !== true ? name.text.toLowerCase() : name.text;
   const text = sql.slice(body.start).trim();
   // Compiling now means a broken view fails where it is written, not on the first read.
   compileQueryInternal(text, {}, legacy);
@@ -2748,7 +2750,7 @@ function parseCreateTrigger(
     const token = tokens[cursor];
     if (token?.kind !== "identifier") throw new TypeError(`Expected ${what}`);
     cursor += 1;
-    return token.text;
+    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
   };
   const name = identifier("a trigger name");
   let timing: "before" | "after";
@@ -2974,7 +2976,10 @@ function compileStatementInternal(
         if (tokens[3]?.kind !== "eof") {
           throw new TypeError("CREATE SEQUENCE options are not supported yet");
         }
-        return { kind: "create-sequence", name: name.text };
+        return {
+          kind: "create-sequence",
+          name: recordDeclaredTypes && name.quoted !== true ? name.text.toLowerCase() : name.text,
+        };
       }
       const viewAt = second?.text.toUpperCase() === "OR" ? 3 : 1;
       if (tokens[viewAt]?.kind === "identifier" && tokens[viewAt].text.toUpperCase() === "VIEW") {
@@ -9731,7 +9736,7 @@ class Parser {
         }
         if (this.#isKeyword("NULL")) {
           this.#keyword("NULL");
-          if (recordDeclaredTypes && identityDeclared)
+          if (recordDeclaredTypes && (identityDeclared || serial === true))
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           explicitNull = true;
           nullable = true;
@@ -10130,6 +10135,8 @@ class Parser {
   parseAlterTable(): CompiledStatement {
     this.#keyword("ALTER");
     this.#keyword("TABLE");
+    const tableToken = this.#peek();
+    const tableQuoted = tableToken.quoted === true;
     const table = this.#identifier();
     if (this.#isKeyword("RENAME")) {
       this.#keyword("RENAME");
@@ -10181,14 +10188,40 @@ class Parser {
       this.#keyword("EXISTS");
       ifNotExists = true;
     }
+    const colToken = this.#peek();
+    const colQuoted = colToken.quoted === true;
     const name = this.#identifier();
-    const columnType = this.#columnType();
-    let nullable = true;
-    let defaultValue: ColumnDefault | undefined;
+    const { serial, ...columnType } = this.#columnType();
+    let nullable = serial !== true;
+    let defaultValue: ColumnDefault | undefined =
+      serial === true ? { kind: "autoincrement" } : undefined;
+    let generatedValue: ColumnGenerated | undefined;
+    let identityDeclared = false;
+    let explicitNull = false;
     for (;;) {
       if (this.#isKeyword("DEFAULT")) {
+        if (recordDeclaredTypes && identityDeclared)
+          throw new TypeError(`Conflicting identity declarations for column ${name}`);
         this.#keyword("DEFAULT");
         defaultValue = this.#columnDefault(columnType.sqlDomain);
+        continue;
+      }
+      if (recordDeclaredTypes && this.#isKeyword("GENERATED")) {
+        const identity = this.#identityClause();
+        if (identity) {
+          if (defaultValue !== undefined || generatedValue !== undefined || explicitNull)
+            throw new TypeError(`Conflicting identity declarations for column ${name}`);
+          identityDeclared = true;
+          defaultValue = { kind: "autoincrement" };
+          if (identity.mode === "always") rememberAlwaysIdentity(defaultValue);
+          if (identity.optionsText !== undefined)
+            rememberIdentityOptionsText(defaultValue, identity.optionsText);
+          nullable = false;
+          continue;
+        }
+        if (identityDeclared)
+          throw new TypeError(`Conflicting identity declarations for column ${name}`);
+        generatedValue = this.#generatedColumn();
         continue;
       }
       if (this.#isKeyword("NOT")) {
@@ -10199,6 +10232,9 @@ class Parser {
       }
       if (this.#isKeyword("NULL")) {
         this.#keyword("NULL");
+        if (recordDeclaredTypes && (identityDeclared || serial === true))
+          throw new TypeError(`Conflicting identity declarations for column ${name}`);
+        explicitNull = true;
         nullable = true;
         continue;
       }
@@ -10209,7 +10245,7 @@ class Parser {
     // also what lets the column be NOT NULL. An expression default (NOW(), nextval) is evaluated
     // per write, so it fills only the rows written afterwards.
     const backfill = defaultValue?.kind === "literal" ? defaultValue.value : undefined;
-    return {
+    const added: CompiledStatement = {
       kind: "add-column",
       table,
       column: {
@@ -10217,11 +10253,15 @@ class Parser {
         ...columnType,
         ...(nullable ? { nullable: true } : {}),
         ...(defaultValue === undefined ? {} : { defaultValue }),
+        ...(generatedValue === undefined ? {} : { generatedValue }),
         ...(backfill === undefined ? {} : { backfill }),
       },
       ...(backfill === undefined ? {} : { allowNonNullableWithBackfill: true }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
+    if (recordDeclaredTypes)
+      rememberIdentifierSource(added, [table, name], [tableQuoted, colQuoted]);
+    return added;
   }
 
   /** A type name's precision, scale, or width: plain digits, as PostgreSQL requires there. */
@@ -14370,7 +14410,8 @@ class Parser {
   }
 
   #identifier(): string {
-    return this.#take("identifier").text;
+    const token = this.#take("identifier");
+    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
   }
 
   #isKeyword(value: string): boolean {
