@@ -197,10 +197,9 @@ function sqlTypeToLogical(sqlType: string): ColumnType {
   const normalized = sqlType.trim().toLowerCase();
   if (normalized.endsWith("[]")) return "string";
   if (normalized === "boolean" || normalized === "bool") return "boolean";
-  // Only true timestamp instants map to JS Date; TIME and DATE stay exact strings so editing
-  // `"12:00:00"` or `"2026-01-01"` never fails or shifts across time zones.
-  if (normalized.startsWith("timestamp")) return "datetime";
-  // Keep BIGINT and NUMERIC/DECIMAL as exact strings so editing never truncates through Number().
+  // Keep BIGINT, NUMERIC/DECIMAL, and temporal types (TIMESTAMP/TIMESTAMPTZ/DATE/TIME) as exact
+  // strings on 1.0 targets so editing, filtering, and keyset paging never truncate precision or
+  // shift zone-less timestamps through the browser's local time zone.
   if (
     /^(?:smallint|integer|int|int2|int4|real|float4|double precision|float8|serial)\b/.test(
       normalized,

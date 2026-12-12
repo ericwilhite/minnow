@@ -529,6 +529,9 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
         }
         if (
           parsed.value === from ||
+          (typeof from === "bigint" &&
+            typeof parsed.value === "string" &&
+            parsed.value === String(from)) ||
           (parsed.value instanceof Date &&
             from instanceof Date &&
             parsed.value.getTime() === from.getTime())

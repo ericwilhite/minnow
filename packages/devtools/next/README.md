@@ -4,8 +4,9 @@ This internal module provides the low-level session-scoped binding (`bindNativeD
 native tests and staged for the 1.0 package cutover. The released `@minnowdb/devtools` panel now
 also accepts 1.0 `MinnowDatabase` and `MinnowDatabaseClient` targets directly via structural
 adaptation in `src/target.ts` (preserving duplicate columns via `Result.tuples()`, keeping `BIGINT`,
-`NUMERIC`, and `TIME` values as exact strings, and surfacing 1.0 `memoryStats`, `storageStats`,
-on-demand `checkIntegrity`, and confirmed `reindex` in the Storage tab).
+`NUMERIC`, `TIMESTAMP`, `TIMESTAMPTZ`, `DATE`, and `TIME` values as exact strings without `Number()`
+or `Date` precision/time-zone loss, and surfacing 1.0 `memoryStats`, `storageStats`, on-demand
+`checkIntegrity`, and confirmed `reindex` in the Storage tab).
 
 `bindNativeDevtools` uses the real native SQL facade, session-scoped catalog descriptions and
 logical explain; the existing grid renders the canonical values through ordinal keys. Duplicate

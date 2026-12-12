@@ -434,13 +434,13 @@ describe("1.0 native target adaptation", () => {
     const tables = await adapted.listTables();
     const items = tables.find((t) => t.name === "items");
     expect(items?.uniqueKey).toBe("id");
-    // BIGINT, NUMERIC, TIME stay exact strings; TIMESTAMPTZ is datetime.
+    // BIGINT, NUMERIC, TIME, and TIMESTAMPTZ stay exact strings on 1.0 targets.
     expect(items?.columns.map((c) => [c.name, c.type])).toEqual([
       ["id", "number"],
       ["big_id", "string"],
       ["amount", "string"],
       ["at_time", "string"],
-      ["created_at", "datetime"],
+      ["created_at", "string"],
     ]);
     // Composite PK never falls back to a secondary unique index.
     expect(tables.find((t) => t.name === "composite_pk")?.uniqueKey).toBeUndefined();

@@ -408,7 +408,8 @@ describe("1.0 explain viewer, ARIA roles, Escape handling, and destroy teardown"
     expect(asked).toHaveLength(0);
     expect(importSnapshot).not.toHaveBeenCalled();
 
-    // 2. Valid 1.0 portable snapshot shows real footer facts and survives destroy() mid-import.
+    // 2. Valid 1.0 portable snapshot (matching core's snapshot1 framing: catalogBegin=1, catalogPart=2, footer=255)
+    // shows real footer facts and survives destroy() mid-import.
     const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
       let v = n;
       for (let b = 0; b < 8; b += 1) v = (v >>> 1) ^ ((v & 1) === 0 ? 0 : 0xedb88320);
@@ -419,7 +420,8 @@ describe("1.0 explain viewer, ARIA roles, Escape handling, and destroy teardown"
       for (const byte of bytes) v = (v >>> 8) ^ (crcTable[(v ^ byte) & 255] ?? 0);
       return (v ^ 0xffffffff) >>> 0;
     };
-    const archive = new Uint8Array(64 + 48 + 128);
+    const catPartFrameSize = 48; // 40 header + 4 payload + 4 crc
+    const archive = new Uint8Array(64 + 48 + catPartFrameSize + 128);
     const hv = new DataView(archive.buffer, 0, 64);
     hv.setUint32(0, 0x4e534e4d, true);
     hv.setUint16(4, 1, true);
@@ -429,6 +431,7 @@ describe("1.0 explain viewer, ARIA roles, Escape handling, and destroy teardown"
     hv.setUint32(32, 77, true);
     hv.setUint32(60, crc32(archive.subarray(0, 60)), true);
 
+    // Frame 0: catalogBegin (kind=1, ordinal=0, objectId=1, partIndex=0, payload=0)
     const fv1 = new DataView(archive.buffer, 64, 48);
     fv1.setUint32(0, 0x46534e4d, true);
     archive[68] = 1;
@@ -436,17 +439,34 @@ describe("1.0 explain viewer, ARIA roles, Escape handling, and destroy teardown"
     fv1.setUint32(36, crc32(archive.subarray(64, 100)), true);
     fv1.setUint32(40, crc32(archive.subarray(64, 104)), true);
 
-    const fEnd = new DataView(archive.buffer, 112, 128);
+    // Frame 1: catalogPart (kind=2, ordinal=1, objectId=1, partIndex=1, payload=4)
+    const fv2 = new DataView(archive.buffer, 112, catPartFrameSize);
+    fv2.setUint32(0, 0x46534e4d, true);
+    archive[116] = 2;
+    fv2.setUint32(8, 1, true); // ordinal = 1
+    fv2.setUint32(16, 1, true); // objectId = 1
+    fv2.setUint32(24, 1, true); // partIndex = 1
+    fv2.setUint32(28, 4, true); // payloadBytes = 4
+    fv2.setUint32(36, crc32(archive.subarray(112, 148)), true);
+    fv2.setUint32(40, 0x01020304, true);
+    fv2.setUint32(44, crc32(archive.subarray(112, 156)), true);
+
+    // Frame 3: footer (kind=255, ordinal=3, objectId=2, partIndex=0, payload=80)
+    const footerAt = 64 + 48 + catPartFrameSize;
+    const fEnd = new DataView(archive.buffer, footerAt, 128);
     fEnd.setUint32(0, 0x46534e4d, true);
-    archive[116] = 9;
-    fEnd.setUint32(16, 2, true);
+    archive[footerAt + 4] = 255;
+    fEnd.setUint32(8, 3, true); // ordinal === frames (3)
+    fEnd.setUint32(16, 2, true); // objectId === objects + 1 (2)
     fEnd.setUint32(28, 80, true);
-    fEnd.setUint32(36, crc32(archive.subarray(112, 148)), true);
-    archive.fill(0xab, 152, 168);
+    fEnd.setUint32(36, crc32(archive.subarray(footerAt, footerAt + 36)), true);
+    archive.fill(0xab, footerAt + 40, footerAt + 56);
     fEnd.setUint32(40 + 16, 77, true);
+    fEnd.setUint32(40 + 32, 3, true); // frames = 3
+    fEnd.setUint32(40 + 40, 1, true); // objects = 1
     fEnd.setUint32(40 + 48, 3, true); // tableCount = 3
     fEnd.setUint32(40 + 56, 42, true); // rowCount = 42
-    fEnd.setUint32(120, crc32(archive.subarray(112, 232)), true);
+    fEnd.setUint32(120, crc32(archive.subarray(footerAt, footerAt + 120)), true);
 
     const validFile = new File([archive], "snap.minnow");
     Object.defineProperty(picker, "files", { configurable: true, value: [validFile] });

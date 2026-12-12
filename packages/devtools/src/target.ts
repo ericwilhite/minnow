@@ -437,7 +437,8 @@ function sqlTypeToColumnType(sqlType: string): TableDefinition["columns"][number
   const normalized = sqlType.trim().toLowerCase();
   if (normalized.endsWith("[]")) return "string";
   if (normalized === "boolean" || normalized === "bool") return "boolean";
-  if (normalized.startsWith("timestamp")) return "datetime";
+  // Keep BIGINT, NUMERIC/DECIMAL, and temporal text (TIMESTAMP/TIMESTAMPTZ/DATE/TIME) as exact
+  // strings so editing and keyset paging preserve microseconds and never shift local time zones.
   if (
     /^(?:smallint|integer|int|int2|int4|real|float4|double precision|float8|serial)\b/.test(
       normalized,
