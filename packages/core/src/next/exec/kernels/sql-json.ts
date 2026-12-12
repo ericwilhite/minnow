@@ -2,9 +2,10 @@
  * Self-contained SQL/JSON 2023 scalar kernels (`json_value`, `json_query`, `json_exists`,
  * `is_json`) matching PostgreSQL 18 semantics, canonical JSONB formatting, and SQLSTATEs.
  */
+import { parseSqlJsonPath, type ParsedSqlJsonPath } from "../../ir/json-path.js";
 import type { PhysicalType } from "../../types.js";
 import type { Batch, Selection, Vector, VectorData } from "../../vector/vector.js";
-import { ExecutionError } from "../errors.js";
+import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { MAX_TEXT_OUTPUT_BYTES, utf8ByteLength, VarlenTextOut } from "./text.js";
 import {
   countIn,
@@ -16,7 +17,6 @@ import {
   type OutputArena,
 } from "./vectors.js";
 
-const MAX_PATH_CHARS = 16_384;
 const UTF8_DECODER = new TextDecoder();
 const UTF8_ENCODER = new TextEncoder();
 const HEX = "0123456789abcdef";
@@ -489,104 +489,16 @@ function serializeJsonb(root: JsonNode): string {
   return parts.join("");
 }
 
-type PathMode = "lax" | "strict";
-type PathStep =
-  | { readonly kind: "member"; readonly name: string }
-  | { readonly kind: "index"; readonly index: number }
-  | { readonly kind: "wildcardMember" }
-  | { readonly kind: "wildcardIndex" }
-  | { readonly kind: "nonIntIndex" };
-
-interface CompiledPath {
-  readonly mode: PathMode;
-  readonly steps: readonly PathStep[];
-}
-
-function invalidPath(message: string): never {
-  throw new ExecutionError(message, "MINNOW_JSON_PATH", "42601");
-}
-
-function parsePath(raw: string, caller: string): CompiledPath {
-  let text = raw.trim();
-  if (text.length > MAX_PATH_CHARS)
-    throw new ExecutionError(`${caller} path exceeds maximum length`, "MINNOW_JSON_PATH", "54000");
-  let mode: PathMode = "lax";
-  const modeMatch = /^(lax|strict)\s+(.*)$/isu.exec(text);
-  if (modeMatch?.[1] !== undefined && modeMatch[2] !== undefined) {
-    mode = modeMatch[1].toLowerCase() === "strict" ? "strict" : "lax";
-    text = modeMatch[2].trim();
-  }
-  if (!text.startsWith("$")) invalidPath(`${caller} paths must start with $`);
-  const steps: PathStep[] = [];
-  let i = 1;
-  while (i < text.length) {
-    while (i < text.length && /\s/u.test(text[i] ?? "")) i += 1;
-    if (i >= text.length) break;
-    if (text[i] === ".") {
-      i += 1;
-      while (i < text.length && /\s/u.test(text[i] ?? "")) i += 1;
-      if (text[i] === "*") {
-        i += 1;
-        steps.push({ kind: "wildcardMember" });
-        continue;
-      }
-      if (text[i] === '"') {
-        const start = i;
-        i += 1;
-        let escaped = false;
-        while (i < text.length) {
-          const ch = text[i];
-          if (escaped) {
-            escaped = false;
-            i += 1;
-          } else if (ch === "\\") {
-            escaped = true;
-            i += 1;
-          } else if (ch === '"') {
-            i += 1;
-            break;
-          } else {
-            i += 1;
-          }
-        }
-        let member: string;
-        try {
-          member = JSON.parse(text.slice(start, i)) as string;
-        } catch {
-          invalidPath(`invalid ${caller} path`);
-        }
-        steps.push({ kind: "member", name: member });
-        continue;
-      }
-      const start = i;
-      while (i < text.length && /[A-Za-z0-9_$]/u.test(text[i] ?? "")) i += 1;
-      if (i === start) invalidPath(`${caller} path expects a member name after .`);
-      steps.push({ kind: "member", name: text.slice(start, i) });
-      continue;
-    }
-    if (text[i] === "[") {
-      const close = text.indexOf("]", i);
-      if (close === -1) invalidPath(`${caller} path has an unclosed subscript`);
-      const inner = text.slice(i + 1, close).trim();
-      i = close + 1;
-      if (inner === "*") {
-        steps.push({ kind: "wildcardIndex" });
-        continue;
-      }
-      if (/^\d+$/u.test(inner)) {
-        steps.push({ kind: "index", index: Number(inner) });
-        continue;
-      }
-      if (/^"(?:[^"\\]|\\.)*"$/u.test(inner)) {
-        // Valid jsonpath string literal inside array subscript: evaluates to non-integer index (empty in lax mode).
-        steps.push({ kind: "nonIntIndex" });
-        continue;
-      }
-      invalidPath(`${caller} path subscript is invalid: ${inner}`);
-    }
-    invalidPath(`invalid ${caller} path: ${text}`);
-  }
-  return { mode, steps };
+function parsePath(raw: string, caller: string): ParsedSqlJsonPath {
+  const parsed = parseSqlJsonPath(raw, caller);
+  if (parsed.ok) return parsed.path;
+  if (parsed.kind === "unsupported")
+    throw new UnsupportedPlanError(parsed.message, { construct: "function" });
+  throw new ExecutionError(
+    parsed.message,
+    "MINNOW_JSON_PATH",
+    parsed.kind === "limit" ? "54000" : "42601",
+  );
 }
 
 /**
@@ -594,7 +506,7 @@ function parsePath(raw: string, caller: string): CompiledPath {
  * - `lax` member access unwraps one level of array before accessing object members.
  * - `lax` subscript access wraps a non-array item as a 1-element array (`[0]` selects the item).
  */
-function evalPath(root: JsonNode, path: CompiledPath): JsonNode[] {
+function evalPath(root: JsonNode, path: ParsedSqlJsonPath): JsonNode[] {
   let current: JsonNode[] = [root];
   for (const step of path.steps) {
     if (current.length === 0) return current;
@@ -676,8 +588,8 @@ export function compileSqlJson(
     throw new TypeError(`${fn} expects 2 arguments`);
 
   let cachedPathText: string | undefined;
-  let cachedPath: CompiledPath | undefined;
-  const getPath = (path: string, caller: string): CompiledPath => {
+  let cachedPath: ParsedSqlJsonPath | undefined;
+  const getPath = (path: string, caller: string): ParsedSqlJsonPath => {
     if (cachedPath !== undefined && cachedPathText === path) return cachedPath;
     const parsed = parsePath(path, caller);
     cachedPathText = path;

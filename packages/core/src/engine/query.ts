@@ -13310,7 +13310,7 @@ class Parser {
       // The path is fixed at compile time, so a malformed one fails here rather than per row.
       if (name === "JSON_VALUE" || name === "JSON_QUERY" || name === "JSON_EXISTS") {
         const path = args[1];
-        if (path?.kind === "literal" && typeof path.value === "string") {
+        if (!recordDeclaredTypes && path?.kind === "literal" && typeof path.value === "string") {
           parseJsonPath(path.value, name);
         }
       }

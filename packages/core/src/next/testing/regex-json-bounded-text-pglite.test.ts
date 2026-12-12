@@ -101,6 +101,7 @@ describe("1.0 bounded text casts (VARCHAR(n); CHAR(n) refused)", () => {
       await db.execute("CREATE TABLE bp (id INT PRIMARY KEY, c CHAR(3))");
       expect(await minnowSqlState(db, "INSERT INTO bp VALUES (1, 'a')")).toBe("0A000");
       expect(await minnowSqlState(db, "SELECT CAST('ab' AS CHAR(5))")).toBe("0A000");
+      expect(await minnowSqlState(db, "SELECT CAST('abc' AS VARCHAR(0))")).toBe("22023");
     } finally {
       await db.close();
     }
@@ -114,21 +115,22 @@ describe("1.0 POSIX regex and SIMILAR TO", () => {
       const queries = [
         `SELECT 'west' ~ '^w', 'west' !~* 'EAST$', 'west' ~* 'W.ST', 'east' ~ '^w', NULL::text ~ 'a', 'a' ~ NULL::text`,
         `SELECT 'A19!' ~ '^[[:alpha:]][[:digit:]]+[[:punct:]]$', 'a_1' ~ '^[[:word:]]+$', 'abc' ~ '^[[:lower:]]+$', 'ABC' ~ '^[[:upper:]]+$', '1aF' ~ '^[[:xdigit:]]+$'`,
-        // Unicode POSIX classes, ASCII-only whitespace, and PG 1:1 case folding ('ſ' !~* 's').
-        `SELECT 'é' ~ '[[:alpha:]]', 'é' ~ '\\w', 'é' ~ '[[:lower:]]', 'É' ~ '[[:upper:]]', 'é' ~* 'É', 'ſ' ~* 's', chr(160) ~ '[[:space:]]', chr(160) ~ '\\s', '—' ~ '[[:punct:]]'`,
-        // Non-alphanumeric escapes, literal '{', ARE escapes (\A, \Z, \x41, \a, \e, \y, \m, \M).
+        // Unicode POSIX classes, PG UTF-8 whitespace (NEL/LS/ideographic space, excluding NBSP/NNBSP), titlecase, print, and 1:1 case folding.
+        `SELECT 'é' ~ '[[:alpha:]]', 'é' ~ '\\w', 'é' ~ '[[:lower:]]', 'É' ~ '[[:upper:]]', 'é' ~* 'É', 'ſ' ~* 's', chr(160) ~ '[[:space:]]', chr(160) ~ '\\s', chr(133) ~ '[[:space:]]', chr(8232) ~ '\\s', chr(12288) ~ '[[:space:]]', chr(8239) ~ '\\s', 'ǅ' ~ '[[:upper:]]', 'ǅ' ~ '[[:lower:]]', 'ǅ' ~* 'ǆ', chr(173) ~ '[[:print:]]', '—' ~ '[[:punct:]]'`,
+        // Non-alphanumeric escapes, literal '{', ARE escapes (\A, \Z, \x41, \u0041, \U00000041, \0, \a, \e, \y, \m, \M).
         `SELECT 'a-b' ~ 'a\\-b', 'a_b' ~ 'a\\_b', '50%' ~ '50\\%', 'a b' ~ 'a\\ b', 'a,b' ~ 'a\\,b', 'a-b' ~ 'a[\\-]b', 'a{' ~ 'a{', 'a{b}' ~ 'a{b}', 'a{,1}' ~ 'a{,1}'`,
-        `SELECT 'ab' ~ '\\Aa', 'ab' ~ 'b\\Z', 'A' ~ '\\x41', chr(7) ~ '\\a', chr(27) ~ '\\e', 'foo bar' ~ '\\mbar\\M', 'foobar' ~ '\\mbar\\M', 'foo bar' ~ '\\ybar\\y'`,
-        // Flags q, s, x, t and leftmost-longest captures.
+        `SELECT 'ab' ~ '\\Aa', 'ab' ~ 'b\\Z', 'A' ~ '\\x41', 'A' ~ '\\u0041', 'A' ~ '\\U00000041', 'A' ~ '\\0101', chr(7) ~ '\\a', chr(27) ~ '\\e', 'foo bar' ~ '\\mbar\\M', 'foobar' ~ '\\mbar\\M', 'foo bar' ~ '\\ybar\\y'`,
+        // Flags q, s, x, t, leftmost-longest captures, and repeated/nested capture group resets.
         `SELECT REGEXP_REPLACE('a.b', '.', 'X', 'q'), REGEXP_REPLACE('a' || chr(10) || 'b', 'a.b', 'X', 's'), REGEXP_REPLACE('ab', 'a b # comment', 'X', 'x'), REGEXP_REPLACE('ab', 'a b', 'X', 't')`,
         `SELECT SUBSTRING('abc' FROM 'a|ab'), SUBSTRING('foobar' FROM 'foo|foobar'), SUBSTRING('west' FROM '(e.)'), SUBSTRING('west' FROM 'z+'), SUBSTRING('abc' FROM '(a)(b)'), SUBSTRING('ac' FROM 'a(b)?c')`,
+        `SELECT REGEXP_REPLACE('ab','(a*)+b','[\\1]'), REGEXP_REPLACE('abcd','((a)|b)+','[\\1|\\2]'), REGEXP_REPLACE('aba','(a(b)?)+','[\\1|\\2]'), REGEXP_REPLACE('aa','(a|())+','[\\1|\\2]'), REGEXP_REPLACE('abc','(a|ab)(c|bc)','[\\1|\\2]'), REGEXP_REPLACE('aaa','a*(a+)','[\\1]')`,
         // Unknown replacement escapes preserve backslash.
         `SELECT REGEXP_REPLACE('west', 'e+', 'E'), REGEXP_REPLACE('west', '[aeiou]', '_', 'g'), REGEXP_REPLACE('abc', '(a)(b)', '\\2\\1'), REGEXP_REPLACE('abc', '(a)(b)', '\\&!'), REGEXP_REPLACE('AaA', 'a', 'b', 'gi'), REGEXP_REPLACE('ab', '', '-', 'g'), REGEXP_REPLACE('abc', 'b', '[\\0\\x\\&\\\\\\1]')`,
         // SIMILAR TO edge cases (escapes, escape + quote, trailing escape).
         `SELECT 'west' SIMILAR TO 'w%', 'west' SIMILAR TO 'w_st', 'west' SIMILAR TO '(we|ea)st', 'west' SIMILAR TO 'w', 'west' NOT SIMILAR TO 'e%', 'a.b' SIMILAR TO 'a.b', 'axb' SIMILAR TO 'a.b', 'a%b' SIMILAR TO 'a!%b' ESCAPE '!', NULL::text SIMILAR TO 'w%'`,
         `SELECT 'a-b' SIMILAR TO 'a\\-b', 'a-b' SIMILAR TO 'a#-b' ESCAPE '#', 'ab' SIMILAR TO 'a\\b', ('a' || chr(8)) SIMILAR TO 'a\\b', 'abc' SIMILAR TO 'a#"b#"c' ESCAPE '#', 'a!' SIMILAR TO 'a!' ESCAPE '!', 'a' SIMILAR TO 'a!' ESCAPE '!'`,
-        // Large linear inputs must not hit false 54000 limits.
-        `SELECT repeat('x', 70000) ~ '.*y', repeat('x', 70000) SIMILAR TO '%y%', repeat('x', 200000) ~ 'needle', length(REGEXP_REPLACE(repeat('a b ', 50000), '\\s+', ' ', 'g')), length(SUBSTRING(repeat('a', 20000) FROM '(a*)(a*)')), length(SUBSTRING(repeat('ab', 25000) FROM '(ab)+'))`,
+        // Large linear inputs and wide bounded quantifiers must stay fast O(N*S) with no false 54000.
+        `SELECT repeat('x', 70000) ~ '.*y', repeat('x', 70000) SIMILAR TO '%y%', repeat('x', 200000) ~ 'needle', length(REGEXP_REPLACE(repeat('a b ', 50000), '\\s+', ' ', 'g')), length(SUBSTRING(repeat('a', 20000) FROM '(a*)(a*)')), length(SUBSTRING(repeat('ab', 25000) FROM '(ab)+')), length(REGEXP_REPLACE(repeat('a', 20000), '[a-z]{1,200}c', 'x'))`,
         // > 32 capture groups are accepted without an artificial 32-group cap.
         `SELECT 'a' ~ '()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()a'`,
       ];
@@ -136,12 +138,14 @@ describe("1.0 POSIX regex and SIMILAR TO", () => {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
       }
 
-      // Invalid regex (2201B, including >255 repetition), invalid flags (22023), unsupported PG ARE (0A000).
+      // Invalid regex (2201B, including >255 repetition, [[:alpha:]-z], SIMILAR TO (?:)), invalid flags (22023), unsupported PG ARE (0A000).
       for (const badRegex of [
         "SELECT 'a' ~ '[unclosed'",
         "SELECT 'a' ~ 'a{256}'",
         "SELECT 'a' ~ 'a{1001}'",
         "SELECT 'a' ~ 'a{1,b}'",
+        "SELECT 'a' ~ '[[:alpha:]-z]'",
+        "SELECT 'ab' SIMILAR TO '(?:a)b'",
       ]) {
         expect(await minnowSqlState(db, badRegex), badRegex).toBe(await pgSqlState(badRegex));
         expect(await minnowSqlState(db, badRegex), badRegex).toBe("2201B");
@@ -153,6 +157,8 @@ describe("1.0 POSIX regex and SIMILAR TO", () => {
         "SELECT 'ab' ~ 'a(?=b)'",
         "SELECT 'a' ~ '(?i)A'",
         "SELECT 'a' ~ '***:a'",
+        "SELECT 'b' ~ '[[.b.]]'",
+        "SELECT 'b' ~ '[[=b=]]'",
       ]) {
         expect(await minnowSqlState(db, unsupported), unsupported).toBe("0A000");
       }
@@ -171,6 +177,8 @@ describe("1.0 SQL/JSON 2023 scalar functions", () => {
         `SELECT JSON_VALUE('{"a": {"b": ["x", "y"]}}'::jsonb, '$.a.b[1]'), JSON_VALUE('{"a": {"b": ["x", "y"]}}'::json, '$.a.b[0]')`,
         // Default lax mode: 1-level array unwrap, scalar/object auto-wrap, multi-match -> NULL / true, strict mode via runtime path.
         `SELECT JSON_VALUE('[{"a":1}]', '$.a'), JSON_EXISTS('[{"a":1}]', '$.a'), JSON_VALUE('"x"', '$[0]'), JSON_EXISTS('{"a":1}', '$[0]'), JSON_VALUE('[{"a":1},{"a":2}]', '$.a'), JSON_EXISTS('[{"a":1},{"a":2}]', '$.a'), JSON_VALUE('[[{"a":1}]]', '$.a'), JSON_VALUE('{"a":1}', '$["a"]'), JSON_EXISTS('{"a":1}', '$["a"]')`,
+        // Literal strict/lax modes, wildcards, chained subscripts, quoted members, whitespace around '.'.
+        `SELECT JSON_VALUE('[{"a":1}]', 'strict $.a'), JSON_VALUE('[{"a":1}]', 'lax $.a'), JSON_EXISTS('[1, 2]', '$[*]'), JSON_EXISTS('{"a": 1}', '$.*'), JSON_VALUE('[[99]]', '$[0][0]'), JSON_VALUE('{"a b": 7}', '$."a b"'), JSON_VALUE('{"a": 5}', '$ .a')`,
         `SELECT JSON_VALUE('[{"a":1}]', p), JSON_QUERY('[{"a":1}]', p)::text, JSON_EXISTS('[{"a":1}]', p) FROM (VALUES ('strict $.a'), ('lax $.a')) t(p)`,
         // JSON number normalization from text/json matches PostgreSQL JSONB.
         `SELECT JSON_VALUE('1e20', '$'), JSON_VALUE('1E+2', '$'), JSON_VALUE('-0', '$'), JSON_VALUE('0.1e1', '$'), JSON_VALUE('1.0e-3', '$')`,
@@ -204,9 +212,20 @@ describe("1.0 SQL/JSON 2023 scalar functions", () => {
         ["SELECT JSON_VALUE('\"\\ud800\"', '$')", "22P02"],
         ["SELECT JSON_VALUE('\"\\u0000\"', '$')", "22P05"],
         ["SELECT JSON_VALUE('{\"a\":1}', p) FROM (VALUES ('bad')) t(p)", "42601"],
+        ["SELECT JSON_VALUE('{\"a\":1}', 'bad')", "42601"],
       ] as const) {
         expect(await minnowSqlState(db, sql), sql).toBe(await pgSqlState(sql));
         expect(await minnowSqlState(db, sql), sql).toBe(expectedState);
+      }
+
+      // Valid PostgreSQL jsonpath constructs not yet implemented raise honest 0A000.
+      for (const unsupported of [
+        "SELECT JSON_VALUE('[1,2]', '$[last]')",
+        "SELECT JSON_QUERY('[1,2,3]', '$[1 to 2]')",
+        "SELECT JSON_EXISTS('[1,2]', '$[*] ? (@ > 1)')",
+        "SELECT JSON_VALUE('[1,2]', '$.size()')",
+      ]) {
+        expect(await minnowSqlState(db, unsupported), unsupported).toBe("0A000");
       }
     } finally {
       await db.close();

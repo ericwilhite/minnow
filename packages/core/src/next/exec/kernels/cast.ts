@@ -878,6 +878,12 @@ export function compileCast(
   if (type.kind === "text" && type.maxLength !== undefined) {
     if (type.fixed === true)
       throw new UnsupportedPlanError("blank-padded CHAR(n) cast", { construct: "cast" });
+    if (type.maxLength < 1)
+      throw new ExecutionError(
+        `length for type varchar must be at least 1`,
+        "MINNOW_INVALID_TYPMOD",
+        "22023",
+      );
     const asText =
       input.type.kind === "text" ? input : compileCast({ kind: "text" }, input, arena, false);
     return new BoundedTextCast(type, asText, assignment, arena);

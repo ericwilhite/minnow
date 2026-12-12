@@ -70,7 +70,7 @@ export function expressionInputBytes(
       const first = expr.args[0];
       if (["upper", "lower"].includes(expr.fn))
         return first ? expressionInputBytes(first, input, sizes, 3 * coefficient) : 0;
-      if (["nullif", "json_get", "json_get_text", "json_query", "json_value"].includes(expr.fn))
+      if (["nullif", "json_get", "json_get_text"].includes(expr.fn))
         return first ? expressionInputBytes(first, input, sizes, coefficient) : 0;
       if (expr.fn === "coalesce") {
         const values: Array<number | null> = [];

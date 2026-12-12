@@ -14,6 +14,7 @@ import { invalidNumericTarget } from "../../engine/catalog-ddl-sources.js";
  */
 import type { CatalogView } from "../access/catalog.js";
 import { NON_STRICT_FUNCTIONS, VOLATILE_FUNCTIONS, sqlTypeOf } from "../ir/functions.js";
+import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
@@ -1290,6 +1291,16 @@ function lowerCall(
       state,
       first.nullable,
     );
+  }
+  if (fn === "json_value" || fn === "json_query" || fn === "json_exists") {
+    const pathArg = args[1];
+    if (pathArg?.kind === "literal" && typeof pathArg.value === "string") {
+      const parsed = parseSqlJsonPath(pathArg.value, name);
+      if (!parsed.ok) {
+        if (parsed.kind === "unsupported") throw unsupported("function", parsed.message);
+        throw new PlanningError(parsed.message, parsed.kind === "limit" ? "54000" : "42601");
+      }
+    }
   }
   if (fn === "concat" || fn === "num_nonnulls" || fn === "num_nulls")
     return callFunction(fn, lowered, state, false);
