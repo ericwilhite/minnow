@@ -315,7 +315,7 @@ describe("1.0 math kernels vs PGlite", () => {
     // Large integer exponents run fast and accurately via exponentiation by squaring.
     // Measure Minnow's own execution time separately from PGlite Wasm's reference query.
     const bigPowerSql =
-      "SELECT LENGTH(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT)) AS len, LEFT(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT), 20) AS head, RIGHT(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT), 20) AS tail";
+      "WITH p AS (SELECT CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT) AS s) SELECT LENGTH(s) AS len, LEFT(s, 20) AS head, RIGHT(s, 20) AS tail FROM p";
     const start = performance.now();
     const res = await db.query(
       "SELECT LENGTH(CAST(POWER(CAST(10.0 AS NUMERIC), CAST(50000 AS NUMERIC)) AS TEXT)) AS len",
