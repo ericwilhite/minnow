@@ -734,30 +734,19 @@ export function lowerBlock(
   }
   const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
   const outputScope = grouping?.scope() ?? source;
-  const isGroupingSetBlock = block.sql === "(grouping set)";
-  const groupingSetScope: Scope | null = isGroupingSetBlock
-    ? {
-        ...outputScope,
-        match: (expr) => {
-          if (
-            rewriteSource(expr) === 5 &&
-            expr.kind === "call" &&
-            expr.arguments[0] !== undefined
-          ) {
-            const typed = settle(
-              lowerExpression(expr.arguments[0], source, state),
-              builder.parameters,
-            );
-            return { expr: nullLiteral(typed.expr.type), nullable: true, big: typed.big };
-          }
-          return outputScope.match?.(expr);
-        },
+  const groupingSetScope: Scope = {
+    ...outputScope,
+    match: (expr) => {
+      if (rewriteSource(expr) === 5 && expr.kind === "call" && expr.arguments[0] !== undefined) {
+        const typed = settle(lowerExpression(expr.arguments[0], source, state), builder.parameters);
+        return { expr: nullLiteral(typed.expr.type), nullable: true, big: typed.big };
       }
-    : null;
+      return outputScope.match?.(expr);
+    },
+  };
   const earlyHaving = diagnostic ? null : lowerHaving(outputScope);
   const raw = select.map((item) => {
     if (
-      groupingSetScope !== null &&
       rewriteSource(item.expression) === 4 &&
       item.expression.kind === "call" &&
       item.expression.arguments[0] !== undefined
