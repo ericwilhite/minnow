@@ -312,16 +312,21 @@ describe("1.0 math kernels vs PGlite", () => {
         CAST(RADIANS(CAST(3 AS DOUBLE PRECISION)) AS TEXT) AS rad_3
     `);
 
-    // Large integer exponents run fast and accurately via exponentiation by squaring
+    // Large integer exponents run fast and accurately via exponentiation by squaring.
+    // Measure Minnow's own execution time separately from PGlite Wasm's reference query.
+    const bigPowerSql =
+      "WITH p AS (SELECT CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT) AS s) SELECT LENGTH(s) AS len, LEFT(s, 20) AS head, RIGHT(s, 20) AS tail FROM p";
     const start = performance.now();
     const res = await db.query(
       "SELECT LENGTH(CAST(POWER(CAST(10.0 AS NUMERIC), CAST(50000 AS NUMERIC)) AS TEXT)) AS len",
     );
     expect(res.rows()).toEqual([{ len: 50003 }]);
-    await expectSameText(
-      "SELECT LENGTH(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT)) AS len, LEFT(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT), 20) AS head, RIGHT(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT), 20) AS tail",
-    );
+    const bigPower = await db.query(bigPowerSql);
     expect(performance.now() - start).toBeLessThan(2000);
+    const pgBigPower = await pg.query<Record<string, unknown>>(bigPowerSql);
+    expect(bigPower.rows().map((row) => Object.values(row).map(asText))).toEqual(
+      pgBigPower.rows.map((row) => Object.values(row).map(asText)),
+    );
   });
 
   it.each(seedsFor("math-pglite-power-int", [314159]))(

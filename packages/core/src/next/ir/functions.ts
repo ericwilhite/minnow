@@ -311,6 +311,32 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   quote_ident: [{ args: ["text"], result: "text" }],
   num_nonnulls: [{ args: ["any"], result: "int4", variadic: true }],
   num_nulls: [{ args: ["any"], result: "int4", variadic: true }],
+  regex_match: [{ args: ["text", "text", "text"], result: "bool" }],
+  regexp_substr: [{ args: ["text", "text"], result: "text" }],
+  regexp_replace: [
+    { args: ["text", "text", "text"], result: "text" },
+    { args: ["text", "text", "text", "text"], result: "text" },
+  ],
+  json_value: [
+    { args: ["text", "text"], result: "text" },
+    { args: ["json", "text"], result: "text" },
+    { args: ["jsonb", "text"], result: "text" },
+  ],
+  json_query: [
+    { args: ["text", "text"], result: "jsonb" },
+    { args: ["json", "text"], result: "jsonb" },
+    { args: ["jsonb", "text"], result: "jsonb" },
+  ],
+  json_exists: [
+    { args: ["text", "text"], result: "bool" },
+    { args: ["json", "text"], result: "bool" },
+    { args: ["jsonb", "text"], result: "bool" },
+  ],
+  is_json: [
+    { args: ["text", "text"], result: "bool" },
+    { args: ["json", "text"], result: "bool" },
+    { args: ["jsonb", "text"], result: "bool" },
+  ],
 
   // Conditional expressions (non-strict, see `NON_STRICT_FUNCTIONS`).
   coalesce: [{ args: ["T"], result: "T", variadic: true }],

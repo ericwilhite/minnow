@@ -35,6 +35,8 @@ export type CallKernel =
   | "temporalExtract"
   | "temporalFn"
   | "json"
+  | "sqlJson"
+  | "regex"
   | "array"
   | "fts"
   | "concat"
@@ -249,6 +251,13 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   quote_ident: { kernel: "text" },
   num_nonnulls: { kernel: "text" },
   num_nulls: { kernel: "text" },
+  regex_match: { kernel: "regex" },
+  regexp_substr: { kernel: "regex" },
+  regexp_replace: { kernel: "regex" },
+  json_value: { kernel: "sqlJson" },
+  json_query: { kernel: "sqlJson" },
+  json_exists: { kernel: "sqlJson" },
+  is_json: { kernel: "sqlJson" },
 
   coalesce: { kernel: "coalesce", kinds: CASE_RESULT_KINDS },
   nullif: { kernel: "nullif", kinds: COMPARABLE_KINDS },

@@ -113,7 +113,13 @@ export function jsonInputsBounded(
         ].includes(source.fn)
       )
         return source.args.every((arg) => jsonInputsBounded(arg, rel, parameterSlots));
-      if (source.fn === "json_get" || source.fn === "json_get_text" || source.fn === "nullif")
+      if (
+        source.fn === "json_get" ||
+        source.fn === "json_get_text" ||
+        source.fn === "json_query" ||
+        source.fn === "json_value" ||
+        source.fn === "nullif"
+      )
         return source.args[0] !== undefined && origin(source.args[0], rel);
       if (source.fn === "coalesce") return source.args.every((arg) => origin(arg, rel));
     }

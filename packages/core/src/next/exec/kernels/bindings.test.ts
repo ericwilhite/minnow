@@ -264,6 +264,13 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
                 return numbers(type, [2026, 2024]);
               if ((fn === "make_date" || fn === "make_timestamp") && (index === 1 || index === 2))
                 return numbers(type, [1, 2]);
+              if (fn === "regex_match" && index === 2) return texts(["i", ""]);
+              if (fn === "regexp_replace" && index === 3) return texts(["g", "i"]);
+              if (fn === "json_value" || fn === "json_query" || fn === "json_exists") {
+                if (index === 0 && type.kind === "text") return texts(['{"a":1}', '{"a":2}']);
+                if (index === 1) return texts(["$.a", "$.a"]);
+              }
+              if (fn === "is_json" && index === 1) return texts(["object", "value"]);
               return sample(type);
             }),
           ),
@@ -355,16 +362,24 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
     }
   });
 
-  it("refuses a bounded text cast until the text kernels (no silent non-truncation)", () => {
-    const input = texts(["abc"]);
-    refusedWith(
-      () =>
-        compileFor(
-          { op: "cast", input: col(0, input.type), type: { kind: "text", maxLength: 2 } },
-          [input.type],
-        ),
-      "cast",
+  it("enforces bounded text casts (truncates explicit, raises 22001 on assignment)", () => {
+    const input = texts(["abcd", "ab  "]);
+    const explicit = compileFor(
+      { op: "cast", input: col(0, input.type), type: { kind: "text", maxLength: 2 } },
+      [input.type],
     );
+    const out = explicit.evaluate(batchOf([input]), null);
+    expect(out.type).toEqual({ kind: "text", maxLength: 2 });
+    const assign = compileFor(
+      {
+        op: "cast",
+        input: col(0, input.type),
+        type: { kind: "text", maxLength: 2 },
+        assignment: true,
+      },
+      [input.type],
+    );
+    expect(() => assign.evaluate(batchOf([input]), null)).toThrow(/value too long/u);
   });
 
   it.each([...COMPARABLE_KINDS])("compare over %s", (kind) => {

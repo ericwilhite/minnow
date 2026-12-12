@@ -50,11 +50,13 @@ import { compileArrayElementCast } from "./array.js";
 import { compileTextOutput } from "./text-output.js";
 import { compileTemporalText } from "./temporal-text.js";
 import { compileTextInputCast, compileTimestampToTime } from "./text-input.js";
+import { VarlenTextOut } from "./text.js";
 import { castRefusal } from "./bindings.js";
 import { EnumCast } from "./enum.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
 import {
   IDENTITY,
+  isValidSlot,
   nullConstant,
   countIn,
   rowsIn,
@@ -805,15 +807,88 @@ class Retype implements Compiled {
   }
 }
 
+/** Enforces VARCHAR(n) / CHAR(n) code-point limits (truncation on explicit cast, 22001 on assignment). */
+class BoundedTextCast implements Compiled {
+  readonly #out: VarlenTextOut;
+  readonly #maxLength: number;
+  readonly #fixed: boolean;
+  constructor(
+    readonly type: Extract<PhysicalType, { kind: "text" }>,
+    private readonly input: Compiled,
+    private readonly assignment: boolean,
+    arena: OutputArena,
+  ) {
+    this.#maxLength = type.maxLength ?? 0;
+    this.#fixed = type.fixed === true;
+    this.#out = new VarlenTextOut(type, arena);
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const src = this.input.evaluate(batch, rows);
+    const max = this.#maxLength;
+    const assign = this.assignment;
+    const fixed = this.#fixed;
+    return this.#out.build(batch.length, rows, "cast", (row) => {
+      if (!isValidSlot(src, row)) return null;
+      const [flat, slot] = slotOf(src, row);
+      if (flat.data.layout !== "varlen") throw new TypeError("BoundedTextCast expects varlen text");
+      const start = flat.data.offsets[slot] ?? 0;
+      const end = flat.data.offsets[slot + 1] ?? 0;
+      const bytes = flat.data.bytes;
+      const byteLen = end - start;
+      // Fast path: UTF-8 byte length is always >= Unicode code point count.
+      if (byteLen <= max) return bytes.subarray(start, end);
+      let cp = 0;
+      let cut = start;
+      while (cut < end && cp < max) {
+        const b = bytes[cut] ?? 0;
+        cut += b < 0x80 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+        cp += 1;
+      }
+      if (cut >= end) return bytes.subarray(start, end);
+      if (assign) {
+        for (let i = cut; i < end; i++) {
+          if (bytes[i] !== 32) {
+            const label = fixed ? `character(${String(max)})` : `character varying(${String(max)})`;
+            throw new ExecutionError(
+              `value too long for type ${label}`,
+              "MINNOW_STRING_LENGTH",
+              "22001",
+            );
+          }
+        }
+      }
+      return bytes.subarray(start, cut);
+    });
+  }
+}
+
 const NUMERIC = new Set(["int32", "int64", "float64", "float32", "decimal"]);
 
 /**
  * The kernel for `CAST(input AS type)`: the pairs ir/functions.ts allows minus bindings.ts
- * `CAST_REFUSALS` (bindings.test.ts checks every pair). Assignment casts (`cast.assignment`) use
- * the same kernels: numeric range and precision errors are the same, and the one difference,
- * 22001 for an over-long text, is refused with the bounded text casts until the text kernels.
+ * `CAST_REFUSALS` (bindings.test.ts checks every pair). Assignment casts (`assignment = true`)
+ * enforce PostgreSQL's 22001 length limit on bounded text types (trimming trailing ASCII spaces)
+ * while explicit casts truncate to `maxLength` Unicode code points.
  */
-export function compileCast(type: PhysicalType, input: Compiled, arena: OutputArena): Compiled {
+export function compileCast(
+  type: PhysicalType,
+  input: Compiled,
+  arena: OutputArena,
+  assignment = false,
+): Compiled {
+  if (type.kind === "text" && type.maxLength !== undefined) {
+    if (type.fixed === true)
+      throw new UnsupportedPlanError("blank-padded CHAR(n) cast", { construct: "cast" });
+    if (type.maxLength < 1)
+      throw new ExecutionError(
+        `length for type varchar must be at least 1`,
+        "MINNOW_INVALID_TYPMOD",
+        "22023",
+      );
+    const asText =
+      input.type.kind === "text" ? input : compileCast({ kind: "text" }, input, arena, false);
+    return new BoundedTextCast(type, asText, assignment, arena);
+  }
   const from = input.type;
   // First: no refusal applies between numeric kinds, and a bound NUMERIC parameter compiles
   // one of these per value.
@@ -888,8 +963,6 @@ export function compileCast(type: PhysicalType, input: Compiled, arena: OutputAr
   // Same stored value: the session time zone is UTC (types.ts), so zoned ↔ unzoned relabels.
   if (from.kind === "timestamp" && type.kind === "timestamp") return new Retype(type, input);
   if (type.kind === "text" && from.kind === "text") {
-    if (type.maxLength !== undefined)
-      throw refuse("bounded text (truncation and 22001 come with the text kernels)");
     return new Retype(type, input);
   }
   if (from.kind === "array" && type.kind === "array") {

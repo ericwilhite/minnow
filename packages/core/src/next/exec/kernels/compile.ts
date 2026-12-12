@@ -33,6 +33,8 @@ import { compileCase, compileCoalesce } from "./case.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
 import { compileJson } from "./json.js";
+import { compileRegex } from "./regex.js";
+import { compileSqlJson } from "./sql-json.js";
 import { compileArray } from "./array.js";
 import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
@@ -218,7 +220,7 @@ export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled
       return new ParamNode(expr.type, expr.slot, context.params);
     case "cast":
       if (expr.jsonCanonical) return new RetypeNode(expr.type, sub(expr.input));
-      return compileCast(expr.type, sub(expr.input), arena);
+      return compileCast(expr.type, sub(expr.input), arena, expr.assignment === true);
     case "compare":
       return compileCompare(expr.cmp, sub(expr.left), sub(expr.right), expr.collation, arena);
     case "distinctFrom":
@@ -284,6 +286,10 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       return compileConcat(expr.fn, expr.type, args, arena);
     case "json":
       return compileJson(expr.type, expr.fn, args, arena);
+    case "sqlJson":
+      return compileSqlJson(expr.fn, expr.type, args, arena);
+    case "regex":
+      return compileRegex(expr.fn, expr.type, args, arena);
     case "array":
       return compileArray(expr.fn, expr.type, args, arena);
     case "arith": {

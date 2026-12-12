@@ -14,6 +14,7 @@ import { invalidNumericTarget } from "../../engine/catalog-ddl-sources.js";
  */
 import type { CatalogView } from "../access/catalog.js";
 import { NON_STRICT_FUNCTIONS, VOLATILE_FUNCTIONS, sqlTypeOf } from "../ir/functions.js";
+import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
@@ -216,6 +217,13 @@ const FUNCTION_NAMES: Readonly<Record<string, string>> = {
   QUOTE_IDENT: "quote_ident",
   NUM_NONNULLS: "num_nonnulls",
   NUM_NULLS: "num_nulls",
+  MINNOW_REGEX_MATCH: "regex_match",
+  REGEXP_SUBSTR: "regexp_substr",
+  REGEXP_REPLACE: "regexp_replace",
+  JSON_VALUE: "json_value",
+  JSON_QUERY: "json_query",
+  JSON_EXISTS: "json_exists",
+  IS_JSON: "is_json",
   COALESCE: "coalesce",
   NULLIF: "nullif",
   GREATEST: "greatest",
@@ -1424,8 +1432,23 @@ function lowerCall(
       first.nullable,
     );
   }
+  if (fn === "json_value" || fn === "json_query" || fn === "json_exists") {
+    const pathArg = args[1];
+    if (pathArg?.kind === "literal" && typeof pathArg.value === "string") {
+      const parsed = parseSqlJsonPath(pathArg.value, name);
+      if (!parsed.ok) {
+        if (parsed.kind === "unsupported") throw unsupported("function", parsed.message);
+        throw new PlanningError(
+          parsed.message,
+          parsed.kind === "limit" ? "54000" : parsed.kind === "empty" ? "22P02" : "42601",
+        );
+      }
+    }
+  }
   if (fn === "concat" || fn === "num_nonnulls" || fn === "num_nulls")
     return callFunction(fn, lowered, state, false);
+  if (fn === "regexp_substr" || fn === "json_value" || fn === "json_query")
+    return { ...callFunction(fn, lowered, state), nullable: true };
   return callFunction(fn, lowered, state);
 }
 
