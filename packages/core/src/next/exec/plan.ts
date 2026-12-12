@@ -2772,6 +2772,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         )
           throw new UnsupportedPlanError("array group key", { construct: "aggregate" });
         if (
+          !aggregate.aggregates.some(isJsonAggregate) &&
           aggregate.aggregates.some(
             (call) => call.distinct && call.args.some((arg) => arg.type.kind === "array"),
           )
