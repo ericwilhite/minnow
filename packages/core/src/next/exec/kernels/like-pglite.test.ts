@@ -580,7 +580,7 @@ it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
             }
             expect(safeLikePattern(expr), `${pattern} ESCAPE ${String(escape)}`).toBe(owed);
             // A plan the kernel cannot answer as PostgreSQL does is refused, never answered.
-            if (mode === "similar" || collation === "en_US")
+            if (collation === "en_US")
               expect(() =>
                 evaluate(expr, {
                   length: 1,
