@@ -1,6 +1,6 @@
 /** Real-worker proofs for graceful, bounded, and already-failed client cleanup. */
-import { MinnowDatabaseClient, type ClientTransport } from "@minnowdb/core/client";
-import { serializeError, type SerializedError } from "@minnowdb/core/worker-protocol";
+import { MinnowDatabaseClient, type ClientTransport } from "../src/engine/client.js";
+import { serializeError, type SerializedError } from "../src/worker-protocol/index.js";
 
 type Mode = "slow" | "stuck" | "init-failure";
 

@@ -1,5 +1,5 @@
 import { MinnowDatabase } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { describe, expect, it } from "vitest";
 import {
   commerceEntities,
@@ -93,8 +93,7 @@ describe("benchmark scenarios", () => {
         },
       ],
     };
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       await database.execute(createTableSql(parent));
       await database.execute(createTableSql(child));
@@ -102,18 +101,18 @@ describe("benchmark scenarios", () => {
 
       await createSecondaryIndexes([parent, child], (sql) => database.execute(sql));
 
-      const table = (await store.listTables()).find(({ name }) => name === "children");
-      const index = Object.values(table?.secondaryIndexes ?? {}).find(
-        ({ name }) => name === "idx_children_parent_id",
-      );
+      const catalog = await database.describeCatalog();
+      const table = catalog.tables.find(({ name }) => name === "children");
+      const index = table?.indexes.find(({ name }) => name === "idx_children_parent_id");
       expect(index).toMatchObject({
         name: "idx_children_parent_id",
         state: "ready",
       });
-      expect(index?.columnId).toBe(table?.columns.find(({ name }) => name === "parent_id")?.id);
+      expect(index?.columnIds).toEqual([
+        table?.columns.find(({ name }) => name === "parent_id")?.id,
+      ]);
     } finally {
       await database.close();
-      store.close();
     }
   });
 });

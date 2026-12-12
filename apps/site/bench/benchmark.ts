@@ -1,4 +1,11 @@
-import type { ColumnValues, LogicalType } from "@minnowdb/core/block-format";
+export type LogicalType = "boolean" | "number" | "string" | "datetime";
+
+export interface ColumnValues {
+  boolean: boolean;
+  number: number;
+  string: string;
+  datetime: Date;
+}
 
 export type DurabilityMode = "relaxed" | "strict";
 

@@ -1,11 +1,12 @@
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it, vi } from "vitest";
-import rawProfile from "../../postgres-feature-profile.json";
-import rawMatrix from "../../sql-feature-matrix.json";
-import { MemoryBlockStore } from "../storage/index.js";
-import { MinnowDatabase, type ExecuteResult } from "./database.js";
-import { positionalToNumbered } from "../testing/oracle.js";
-import { heavyTestTimeout } from "./storage-test-helpers.js";
+import rawProfile from "../../../postgres-feature-profile.json";
+import rawMatrix from "../../../sql-feature-matrix.json";
+import { MinnowDatabase } from "../owner/database.js";
+import type { Result } from "../owner/api.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { positionalToNumbered } from "../../testing/oracle.js";
+import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
@@ -75,40 +76,31 @@ async function createFixture(database: PGlite, schema: string): Promise<void> {
 
 async function createMinnowMutationFixture(): Promise<{
   database: MinnowDatabase;
-  store: MemoryBlockStore;
 }> {
-  const store = new MemoryBlockStore();
-  const database = new MinnowDatabase(store, { rowsPerBlock: 8 });
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
   await database.execute(
     "CREATE TABLE keyed (name TEXT PRIMARY KEY, score DOUBLE PRECISION NOT NULL, bonus DOUBLE PRECISION)",
   );
   await database.execute("INSERT INTO keyed VALUES ('x', 1, NULL), ('y', -1, NULL)");
-  return { database, store };
+  await database.execute("CREATE TABLE rows (region TEXT, amount DOUBLE PRECISION)");
+  await database.execute("INSERT INTO rows VALUES ('west', 1), ('east', 2)");
+  await database.execute("CREATE TABLE dims (region TEXT, label TEXT, amount DOUBLE PRECISION)");
+  await database.execute(
+    "INSERT INTO dims VALUES ('west', 'West Coast', 1), ('north', 'North', 2)",
+  );
+  return { database };
 }
 
-function affectedRows(result: ExecuteResult): number | undefined {
-  return result.kind === "insert" ||
-    result.kind === "update" ||
-    result.kind === "delete" ||
-    result.kind === "merge"
-    ? result.rowCount
-    : undefined;
+function affectedRows(result: Result): number {
+  return result.affectedRows ?? 0;
 }
 
-function returnedRows(result: ExecuteResult): Array<Record<string, unknown>> {
-  if (result.kind === "rows") return result.result.rows;
-  if (result.kind === "insert" || result.kind === "update" || result.kind === "delete") {
-    return result.returnedRows ?? [];
-  }
-  return [];
+function returnedRows(result: Result): Array<Record<string, unknown>> {
+  return result.rows();
 }
 
-function returnedColumns(result: ExecuteResult): string[] {
-  if (result.kind === "rows") return result.result.columns;
-  if (result.kind === "insert" || result.kind === "update" || result.kind === "delete") {
-    return result.returnedColumns ?? [];
-  }
-  return [];
+function returnedColumns(result: Result): string[] {
+  return result.columns.map(({ name }) => name);
 }
 
 describe("PostgreSQL feature profile", () => {
@@ -220,7 +212,7 @@ describe("PostgreSQL feature profile", () => {
             (feature.params ?? []) as unknown[],
           );
           expect(affectedRows(minnowResult), `${feature.id}: affected rows`).toBe(
-            postgresResult.affectedRows,
+            postgresResult.affectedRows ?? 0,
           );
           expect(returnedRows(minnowResult), `${feature.id}: returned rows`).toEqual(
             postgresResult.rows,
@@ -233,7 +225,7 @@ describe("PostgreSQL feature profile", () => {
               await minnow.database.query(
                 "SELECT name, score, bonus FROM keyed ORDER BY name NULLS LAST",
               )
-            ).rows,
+            ).rows(),
             `${feature.id}: resulting keyed table`,
           ).toEqual(
             (await postgres.query("SELECT name, score, bonus FROM keyed ORDER BY name NULLS LAST"))
@@ -243,7 +235,6 @@ describe("PostgreSQL feature profile", () => {
           failures.push(`${feature.id}: ${String(error)}`);
         } finally {
           await minnow.database.close();
-          minnow.store.close();
         }
       }
     } finally {

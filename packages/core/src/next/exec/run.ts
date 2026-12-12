@@ -153,6 +153,10 @@ export class QueryRuntime {
   } | null = null;
   modifyOutput: ((writer: Operator) => Operator) | null = null;
   readonly counts = { inserted: 0, updated: 0, deleted: 0 };
+  sequenceLsn = 0;
+  recordSequenceLsn(lsn: number): void {
+    if (lsn > this.sequenceLsn) this.sequenceLsn = lsn;
+  }
   #phaseCapable = false;
   #handoff = false;
   #scope: ResourcePhase | null = null;
@@ -2366,7 +2370,7 @@ export class QueryExecution implements Execution {
             ? this.#sink.rowCount
             : runtime.counts.inserted + runtime.counts.updated + runtime.counts.deleted,
         counts: { ...runtime.counts },
-        requiresLsn: runtime.view.observedLsn,
+        requiresLsn: Math.max(runtime.view.observedLsn, runtime.sequenceLsn),
         profile: runtime.summary(!this.#async),
       };
       this.#state = "executed";

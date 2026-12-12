@@ -1,4 +1,4 @@
-import type { QueryValue } from "@minnowdb/core";
+import type { QueryValue } from "../types.js";
 import { button, el } from "../dom.js";
 import { formatForInput, inputHint, parseInput } from "../values.js";
 import type { ColumnInfo, TableInfo } from "./catalog.js";

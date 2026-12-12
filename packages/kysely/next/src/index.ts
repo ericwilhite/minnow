@@ -39,7 +39,11 @@ class Introspector implements DatabaseIntrospector {
   async getTables(
     options: DatabaseMetadataOptions = { withInternalKyselyTables: false },
   ): Promise<TableMetadata[]> {
-    const catalog = object(await (this.config.catalog?.() ?? this.config.driver.catalog())),
+    const catalog = object(
+        await (this.config.catalog?.() ??
+          this.config.driver.catalog?.() ??
+          this.config.driver.describeCatalog()),
+      ),
       tables: TableMetadata[] = [];
     const hidden = new Set([DEFAULT_MIGRATION_TABLE, DEFAULT_MIGRATION_LOCK_TABLE]);
     for (const isView of [false, true])

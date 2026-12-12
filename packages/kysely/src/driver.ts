@@ -1,5 +1,5 @@
 import { parseJson } from "@minnowdb/core/json";
-import type { ExecuteResult, MinnowSqlDriver, QueryValue } from "@minnowdb/core";
+import type { MinnowSqlDriver, Result, ResultColumn, SqlExecutor, Value } from "@minnowdb/core";
 import {
   IdentifierNode,
   RawNode,
@@ -22,44 +22,18 @@ export interface MinnowResultDecoding {
   readonly json?: "parse";
 }
 
-function affectedRows(result: ExecuteResult): number | undefined {
-  return result.kind === "insert" ||
-    result.kind === "update" ||
-    result.kind === "delete" ||
-    result.kind === "merge"
-    ? result.rowCount
-    : undefined;
-}
-
-function returnedResult(result: ExecuteResult): {
-  rows: Array<Record<string, QueryValue>>;
-  columns: readonly string[];
-  columnDomains: ReadonlyArray<{ readonly kind: string } | null>;
-} {
-  if (result.kind === "rows") return result.result;
-  if (result.kind === "insert" || result.kind === "update" || result.kind === "delete") {
-    const rows = result.returnedRows ?? [];
-    const columns = result.returnedColumns ?? Object.keys(rows[0] ?? {});
-    return {
-      rows,
-      columns,
-      columnDomains: result.returnedColumnDomains ?? columns.map(() => null),
-    };
-  }
-  return { rows: [], columns: [], columnDomains: [] };
-}
-
 /** Rows as the dialect hands them to Kysely: domain values decoded per `resultDecoding`. */
 export function decodedRows<R>(
-  rows: Array<Record<string, QueryValue>>,
-  columns: readonly string[],
-  columnDomains: ReadonlyArray<{ readonly kind: string } | null>,
+  rows: ReadonlyArray<Record<string, Value>>,
+  columns: readonly ResultColumn[],
   decoding: MinnowResultDecoding,
 ): R[] {
-  if (decoding.numeric === undefined && decoding.json === undefined) return rows as R[];
-  const decoders = columnDomains.map((domain) => {
-    if (domain?.kind === "numeric" && decoding.numeric === "number") {
-      return (value: QueryValue | undefined): unknown => {
+  if (decoding.numeric === undefined && decoding.json === undefined) {
+    return rows as unknown as R[];
+  }
+  const decoders = columns.map((column) => {
+    if (column.type.kind === "decimal" && decoding.numeric === "number") {
+      return (value: Value | undefined): unknown => {
         if (value === null || value === undefined) return value;
         if (typeof value !== "string") return value;
         const decoded = Number(value);
@@ -69,8 +43,8 @@ export function decodedRows<R>(
         return decoded;
       };
     }
-    if ((domain?.kind === "json" || domain?.kind === "jsonb") && decoding.json === "parse") {
-      return (value: QueryValue | undefined): unknown => {
+    if (column.type.kind === "json" && decoding.json === "parse") {
+      return (value: Value | undefined): unknown => {
         if (value === null || value === undefined) return value;
         if (typeof value !== "string") return value;
         return parseJson(value);
@@ -78,51 +52,71 @@ export function decodedRows<R>(
     }
     return undefined;
   });
-  if (decoders.every((decoder) => decoder === undefined)) return rows as R[];
+  if (decoders.every((decoder) => decoder === undefined)) return rows as unknown as R[];
   return rows.map((row) => {
     let decoded: Record<string, unknown> = row;
     columns.forEach((column, index) => {
       const decode = decoders[index];
       if (decode === undefined) return;
-      const before = row[column];
+      const before = row[column.name];
       const after = decode(before);
       if (after === before) return;
       if (decoded === row) decoded = { ...row };
-      decoded[column] = after;
+      decoded[column.name] = after;
     });
     return decoded as R;
   });
 }
 
-class MinnowKyselyConnection implements DatabaseConnection {
+function decodeResultRows<R>(result: Result, decoding: MinnowResultDecoding): R[] {
+  return decodedRows<R>(result.rows(), result.columns, decoding);
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve(value: T): void;
+  reject(error: unknown): void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const rollbackSentinel = new Error("minnow kysely rollback");
+
+class MinnowAcquiredConnection implements DatabaseConnection {
   readonly #driver: MinnowSqlDriver;
   readonly #resultDecoding: MinnowResultDecoding;
+  #executor: MinnowSqlDriver | SqlExecutor;
+  #transaction: { end: Deferred<"commit" | "rollback">; settled: Promise<void> } | null = null;
+  #release: (() => void) | undefined;
 
-  constructor(driver: MinnowSqlDriver, resultDecoding: MinnowResultDecoding) {
+  constructor(driver: MinnowSqlDriver, resultDecoding: MinnowResultDecoding, release: () => void) {
     this.#driver = driver;
     this.#resultDecoding = resultDecoding;
+    this.#executor = driver;
+    this.#release = release;
   }
 
   async executeQuery<R>(
     compiledQuery: CompiledQuery,
     options?: AbortableOperationOptions,
   ): Promise<QueryResult<R>> {
-    const result = await this.#driver.execute(
+    const result = await this.#executor.execute(
       compiledQuery.sql,
       kyselyQueryValues(compiledQuery.parameters),
       options?.signal === undefined ? undefined : { signal: options.signal },
     );
-    const count = affectedRows(result);
-    const returned = returnedResult(result);
-    const rows = decodedRows<R>(
-      returned.rows,
-      returned.columns,
-      returned.columnDomains,
-      this.#resultDecoding,
-    );
+    const rows = decodeResultRows<R>(result, this.#resultDecoding);
     return {
       rows,
-      ...(count === undefined ? {} : { numAffectedRows: BigInt(count) }),
+      ...(result.affectedRows === null ? {} : { numAffectedRows: BigInt(result.affectedRows) }),
     };
   }
 
@@ -131,29 +125,95 @@ class MinnowKyselyConnection implements DatabaseConnection {
     chunkSize: number,
     options?: AbortableOperationOptions,
   ): AsyncIterableIterator<QueryResult<R>> {
+    if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+      throw new RangeError("Query batch rows must be a positive whole number");
+    }
     if (!SelectQueryNode.is(compiledQuery.query)) {
-      // Minnow's cursor reads SELECT statements only. Kysely also streams INSERT, UPDATE, and
-      // DELETE builders with RETURNING, so a mutation runs buffered and hands its returned rows
-      // out in chunks, as PostgreSQL's cursor-backed dialect would.
-      // Validate before execution: a bad chunk size must never commit a mutation first and fail
-      // (or silently yield the wrong rows) afterward.
-      if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
-        throw new RangeError("Query batch rows must be a positive whole number");
-      }
       const result = await this.executeQuery<R>(compiledQuery, options);
       for (let start = 0; start < result.rows.length; start += chunkSize) {
         yield { rows: result.rows.slice(start, start + chunkSize) };
       }
       return;
     }
-    for await (const batch of this.#driver.queryCursor(compiledQuery.sql, {
-      params: kyselyQueryValues(compiledQuery.parameters),
-      batchRows: chunkSize,
-      ...(options?.signal === undefined ? {} : { signal: options.signal }),
-    })) {
-      yield {
-        rows: decodedRows<R>(batch.rows, batch.columns, batch.columnDomains, this.#resultDecoding),
-      };
+    for await (const frame of this.#executor.cursor(
+      compiledQuery.sql,
+      kyselyQueryValues(compiledQuery.parameters),
+      {
+        frameRows: chunkSize,
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      },
+    )) {
+      yield { rows: decodeResultRows<R>(frame, this.#resultDecoding) };
+    }
+  }
+
+  async begin(settings: TransactionSettings): Promise<void> {
+    const levels = new Set([
+      "read uncommitted",
+      "read committed",
+      "repeatable read",
+      "serializable",
+    ]);
+    if (settings.isolationLevel !== undefined && !levels.has(settings.isolationLevel)) {
+      throw new TypeError("Unsupported isolation level");
+    }
+    if (!new Set<unknown>([undefined, "read only", "read write"]).has(settings.accessMode)) {
+      throw new TypeError("Unsupported access mode");
+    }
+    const ready = deferred<undefined>();
+    const end = deferred<"commit" | "rollback">();
+    const task = this.#driver.transaction(
+      async (tx) => {
+        if (settings.isolationLevel !== undefined) {
+          await tx.execute(`SET TRANSACTION ISOLATION LEVEL ${settings.isolationLevel}`);
+        }
+        this.#executor = tx;
+        ready.resolve(undefined);
+        if ((await end.promise) === "rollback") throw rollbackSentinel;
+      },
+      { readOnly: settings.accessMode === "read only" },
+    );
+    const settled = task.then(
+      () => undefined,
+      (error: unknown) => {
+        if (error !== rollbackSentinel) throw error;
+      },
+    );
+    void settled.catch(() => undefined);
+    this.#transaction = { end, settled };
+    try {
+      await Promise.race([
+        ready.promise,
+        settled.then(() => {
+          throw new TypeError("Transaction ended before BEGIN");
+        }),
+      ]);
+    } catch (error) {
+      this.#transaction = null;
+      this.#executor = this.#driver;
+      throw error;
+    }
+  }
+
+  async finish(action: "commit" | "rollback"): Promise<void> {
+    const tx = this.#transaction;
+    if (tx === null) return;
+    this.#transaction = null;
+    tx.end.resolve(action);
+    try {
+      await tx.settled;
+    } finally {
+      this.#executor = this.#driver;
+    }
+  }
+
+  async release(): Promise<void> {
+    const release = this.#release;
+    this.#release = undefined;
+    try {
+      await this.finish("rollback");
+    } finally {
+      release?.();
     }
   }
 }
@@ -167,64 +227,16 @@ function savepointCommand(command: string, savepointName: string): RawNode {
 }
 
 /**
- * One acquisition of the driver's single logical connection. Kysely hands this exact object back
- * to `releaseConnection` and the transaction hooks, so each hold can release itself exactly once:
- * `beginTransaction` frees a hold it is about to strand (Kysely's controlled-transaction builder
- * has no catch around BEGIN, so a thrown begin would otherwise leave the FIFO mutex held
- * forever), and the later `releaseConnection` from a callback transaction's `finally` finds the
- * hold already empty instead of freeing a successor's.
- */
-class MinnowAcquiredConnection implements DatabaseConnection {
-  readonly #inner: MinnowKyselyConnection;
-  #release: (() => void) | undefined;
-
-  constructor(inner: MinnowKyselyConnection, release: () => void) {
-    this.#inner = inner;
-    this.#release = release;
-  }
-
-  executeQuery<R>(
-    compiledQuery: CompiledQuery,
-    options?: AbortableOperationOptions,
-  ): Promise<QueryResult<R>> {
-    return this.#inner.executeQuery(compiledQuery, options);
-  }
-
-  streamQuery<R>(
-    compiledQuery: CompiledQuery,
-    chunkSize: number,
-    options?: AbortableOperationOptions,
-  ): AsyncIterableIterator<QueryResult<R>> {
-    return this.#inner.streamQuery(compiledQuery, chunkSize, options);
-  }
-
-  release(): void {
-    const release = this.#release;
-    this.#release = undefined;
-    release?.();
-  }
-}
-
-/**
- * Kysely's single logical connection over a Minnow SQL driver.
- *
- * The engine binds an open SQL transaction to the database instance, so a statement that ran
- * beside an open transaction would silently join it and roll back with it. `acquireConnection`
- * therefore hands out the one connection through a FIFO mutex: each caller waits until the
- * previous holder releases. Kysely acquires per statement outside transactions and holds the
- * connection across a transaction or stream, so concurrent work queues instead of interleaving.
- * The trade-off matches Kysely's own single-connection dialects: awaiting a `db`-level query
- * inside a transaction callback deadlocks, because it waits for the connection the transaction
- * holds. Use the transaction's own handle inside the callback.
+ * Kysely's single logical connection over a Minnow 1.0 SQL driver.
  */
 export class MinnowKyselyDriver implements Driver {
   readonly #driver: MinnowSqlDriver;
-  readonly #connection: MinnowKyselyConnection;
+  readonly #resultDecoding: MinnowResultDecoding;
   #queueTail: Promise<void> = Promise.resolve();
 
   constructor(driver: MinnowSqlDriver, resultDecoding: MinnowResultDecoding = {}) {
     this.#driver = driver;
-    this.#connection = new MinnowKyselyConnection(driver, resultDecoding);
+    this.#resultDecoding = resultDecoding;
   }
 
   init(): Promise<void> {
@@ -238,56 +250,33 @@ export class MinnowKyselyDriver implements Driver {
       release = resolve;
     });
     await previous;
-    return new MinnowAcquiredConnection(this.#connection, release);
+    return new MinnowAcquiredConnection(this.#driver, this.#resultDecoding, release);
   }
 
   async beginTransaction(
     connection: DatabaseConnection,
     settings: TransactionSettings,
   ): Promise<void> {
-    // A begin that throws strands its connection: `startTransaction()` never releases after a
-    // failed BEGIN, which would wedge the mutex for the life of the Kysely instance. No
-    // transaction opened, so freeing this hold is always sound; the release is one-shot, so the
-    // callback path's own `finally` release stays a no-op rather than freeing a successor.
-    const abandon = (error: unknown): never => {
-      if (connection instanceof MinnowAcquiredConnection) connection.release();
-      throw error;
-    };
-    if (settings.accessMode !== undefined || settings.isolationLevel !== undefined) {
-      abandon(
-        new TypeError(
-          "Minnow has one transaction mode; access mode and isolation settings are not supported",
-        ),
-      );
+    if (!(connection instanceof MinnowAcquiredConnection)) {
+      throw new TypeError("Foreign Minnow Kysely connection");
     }
     try {
-      await this.#driver.execute("BEGIN");
+      await connection.begin(settings);
     } catch (error) {
-      abandon(error);
+      await connection.release();
+      throw error;
     }
   }
 
-  async commitTransaction(): Promise<void> {
-    await this.#driver.execute("COMMIT");
+  async commitTransaction(connection: DatabaseConnection): Promise<void> {
+    if (connection instanceof MinnowAcquiredConnection) {
+      await connection.finish("commit");
+    }
   }
 
-  async rollbackTransaction(): Promise<void> {
-    try {
-      await this.#driver.execute("ROLLBACK");
-    } catch (error) {
-      // A failed COMMIT closes the engine transaction, so the documented recovery — catch, then
-      // `trx.rollback()` — meets a transaction that is already gone. That is the state ROLLBACK
-      // exists to reach; treating it as success lets the rollback command release its connection
-      // instead of wedging the instance. The engine's wording is matched by name and message
-      // because a worker client rehydrates the TypeError as a plain Error named "TypeError".
-      if (
-        error instanceof Error &&
-        error.name === "TypeError" &&
-        error.message.includes("ROLLBACK without an open transaction")
-      ) {
-        return;
-      }
-      throw error;
+  async rollbackTransaction(connection: DatabaseConnection): Promise<void> {
+    if (connection instanceof MinnowAcquiredConnection) {
+      await connection.finish("rollback");
     }
   }
 
@@ -321,9 +310,10 @@ export class MinnowKyselyDriver implements Driver {
     );
   }
 
-  releaseConnection(connection: DatabaseConnection): Promise<void> {
-    if (connection instanceof MinnowAcquiredConnection) connection.release();
-    return Promise.resolve();
+  async releaseConnection(connection: DatabaseConnection): Promise<void> {
+    if (connection instanceof MinnowAcquiredConnection) {
+      await connection.release();
+    }
   }
 
   /** Destroying Kysely never closes the caller-owned Minnow database. */

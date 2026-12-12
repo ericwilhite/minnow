@@ -10,12 +10,12 @@ import {
   type SimulatedExecuteResult,
   type SimulatedQueryResult,
   type SimulationDriver,
-} from "@minnowdb/core/testing";
+} from "../src/testing/index.js";
 import {
   rehydrateError,
   serializeError,
   type SerializedError,
-} from "@minnowdb/core/worker-protocol";
+} from "../src/worker-protocol/index.js";
 import { requireWorkerOpfs, test } from "./fixtures.js";
 
 /**

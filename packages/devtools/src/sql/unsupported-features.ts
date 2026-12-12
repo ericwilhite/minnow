@@ -11,12 +11,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "The two-argument statistical aggregates (corr, covar_pop, covar_samp, regr_*) are not supported; VAR_POP, VAR_SAMP, STDDEV_POP, and STDDEV_SAMP are.",
   },
   {
-    id: "array.concat",
-    error: "PostgreSQL array concatenation (||) is not supported",
-    notes:
-      "PostgreSQL's array || array and array || element are structural concatenation. Minnow refuses || whenever either operand is an array rather than inventing a text concatenation PostgreSQL does not have.",
-  },
-  {
     id: "catalog.information-schema",
     error: "Expected eof, found .",
     notes:
@@ -27,11 +21,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     error: "Expected eof, found CHECK",
     notes:
       "ADD CONSTRAINT and DROP CONSTRAINT are not supported; constraints are declared in CREATE TABLE.",
-  },
-  {
-    id: "ddl.alter-column",
-    error: "Expected ADD, found ALTER",
-    notes: "ALTER COLUMN forms are not supported; see ddl.alter-table-rename.",
   },
   {
     id: "ddl.alter-table-rename",
@@ -47,13 +36,13 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "ddl.bytea",
-    error: "Unsupported column type: BYTEA",
+    error: 'type "bytea" does not exist',
     notes:
       "BYTEA columns and bytea literals, casts, and functions (encode, decode, sha256) are not supported; store binary data as base64 or hex TEXT.",
   },
   {
     id: "ddl.create-table-like",
-    error: "Unsupported column type: keyed",
+    error: 'type "keyed" does not exist',
     notes:
       "CREATE TABLE … (LIKE other) is not supported; spell the columns out, or CREATE TABLE AS SELECT for a data copy.",
   },
@@ -82,18 +71,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "ddl.expression-index",
     error: "Expected )",
     notes: "Expression indexes are not supported; index a stored generated column instead.",
-  },
-  {
-    id: "ddl.foreign-key-on-update-restrict",
-    error: "a rekey always moves its references",
-    notes:
-      "ON UPDATE RESTRICT, NO ACTION, SET NULL, and SET DEFAULT are refused: a reference always follows its parent's rekey. Use ON UPDATE CASCADE or leave the clause out.",
-  },
-  {
-    id: "ddl.foreign-key-set-default",
-    error: "SET DEFAULT is not supported; use SET NULL or CASCADE",
-    notes:
-      "SET DEFAULT would rewrite orphaned references to the column's default value at delete time; Minnow implements RESTRICT, CASCADE, and SET NULL. The statement is rejected at parse, before touching the catalog.",
   },
   {
     id: "ddl.function",
@@ -127,13 +104,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "ddl.sequence-functions",
     error: "Unsupported function: setval",
     notes:
-      "setval, currval, and ALTER SEQUENCE are not supported; nextval and CREATE SEQUENCE are.",
-  },
-  {
-    id: "ddl.serial-non-key",
-    error: "Auto-increment requires the unique key column: seq",
-    notes:
-      "SERIAL and GENERATED … AS IDENTITY are supported on the primary key only; a sequence-fed non-key column is refused.",
+      "setval and ALTER SEQUENCE are not supported; CREATE SEQUENCE, nextval, and currval are.",
   },
   {
     id: "ddl.view-column-list",
@@ -155,13 +126,13 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "expression.interval-values",
-    error: "Date arithmetic requires a date or datetime value",
+    error: "The executor does not support add(interval, interval)",
     notes:
       "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, date ± integer, and a date or timestamp ± an interval are; see expression.timestamp-minus-timestamp.",
   },
   {
     id: "expression.row-constructor-value",
-    error: "Unsupported function: ROW",
+    error: "Not supported yet (function): bare record output",
     notes:
       "A row constructor as a value is not supported; row comparisons ((a, b) = (1, 2), (a, b) IN (…)) are.",
   },
@@ -196,8 +167,14 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "The desugaring swaps the two sources, which would reorder a wildcard's output columns. Name the output columns explicitly, or write the mirrored LEFT JOIN.",
   },
   {
+    id: "json.arrow-untyped",
+    error: "function json_get(unknown, unknown) is not unique",
+    notes:
+      "PostgreSQL requires a typed JSON or JSONB document for -> and ->>; cast text literals to JSON or JSONB first.",
+  },
+  {
     id: "json.concat",
-    error: "PostgreSQL JSONB concatenation (||) is not supported",
+    error: "Not supported yet (function): JSONB concatenation",
     notes:
       "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || whenever either operand is JSONB rather than inventing a text concatenation PostgreSQL does not have.",
   },
@@ -218,12 +195,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     error: "Unsupported function: jsonb_set",
     notes:
       "jsonb_set, jsonb_insert, jsonb_strip_nulls, and json_extract_path_text are not supported; rebuild the document with JSON_OBJECT / json_build_object and read members with -> and ->>.",
-  },
-  {
-    id: "json.object-agg",
-    error: "Unsupported function: json_object_agg",
-    notes:
-      "json_object_agg / jsonb_object_agg are not supported; json_agg of json_build_object pairs is the usual substitute.",
   },
   {
     id: "json.path-operators",
@@ -254,12 +225,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "PostgreSQL's RETURNING may also read the sources UPDATE … FROM and DELETE … USING join; Minnow's RETURNING reads the target's rows only. Select the source values in a separate query.",
   },
   {
-    id: "mutation.update-keyless",
-    error: "UPDATE requires a table with a unique key",
-    notes:
-      "Deliberate: mutation segments address rows by unique key, so tables without one cannot be updated or deleted through any API.",
-  },
-  {
     id: "mutation.update-row-value-subquery",
     error: "UPDATE SET (columns) = (SELECT …) is not supported",
     notes:
@@ -279,19 +244,19 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "predicate.regex-backreferences",
-    error: "pattern backreferences are unsupported",
+    error: "The executor does not support regular expression backreference",
     notes:
       "Pattern backreferences are refused explicitly; numbered backreferences remain supported in REGEXP_REPLACE replacement text.",
   },
   {
     id: "predicate.regex-lookaround",
-    error: "lookaround and inline flags are unsupported",
+    error: "The executor does not support regular expression lookaround or inline flag",
     notes:
       "Lookaround and inline regex flags are refused. Use the supported function flags or rewrite the predicate.",
   },
   {
     id: "predicate.regex-nongreedy",
-    error: "repeated or non-greedy quantifiers are unsupported",
+    error: "The executor does not support regular expression non-greedy quantifier",
     notes:
       "Non-greedy regex quantifiers are refused. Supported matching chooses the leftmost, longest result.",
   },
@@ -328,12 +293,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "ARRAY(subquery) is not supported; a scalar subquery with json_agg builds the same list as a JSON document.",
   },
   {
-    id: "transaction.ddl-inside",
-    error: "CREATE TABLE is not allowed inside a transaction",
-    notes:
-      "Schema statements are refused inside BEGIN … COMMIT: the catalog commits outside the scope, so a rollback could not take them back. Run DDL outside a transaction; migration tools that wrap migrations in one need that step split out.",
-  },
-  {
     id: "transaction.isolation-level",
     error:
       "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE is not supported: the engine has one isolation level",
@@ -348,7 +307,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "type.interval-arithmetic",
-    error: "Date arithmetic requires a date or datetime value",
+    error: "The executor does not support add(interval, interval)",
     notes:
       "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates and timestamps, but an interval + interval result is refused.",
   },
@@ -360,15 +319,16 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "window.frame-negative-offset",
-    error: "frame starting offset must not be negative",
+    error: "frame offset must not be negative or NaN",
     notes:
-      'Negative RANGE offsets are rejected at parse time, including empty or NULL-only input and LIMIT 0. PostgreSQL validates during non-NULL key comparison and can return without error if none is needed. Minnow says "frame starting offset must not be negative"; PostgreSQL says "invalid preceding or following size in window function" (22013). PostgreSQL uses 22004 for NULL offsets. When a window executes, both reject negative ROWS/GROUPS offsets before reading input. PostgreSQL can avoid that initialization under LIMIT 0; Minnow still validates the literals while parsing.',
+      "Negative or NaN window frame offsets are rejected with SQLSTATE 22013, matching PostgreSQL.",
   },
   {
-    id: "window.frame-parameter-offset",
-    error: "Expected number, found 1",
+    id: "window.frame-range-integer-fractional",
+    error:
+      "RANGE with offset PRECEDING/FOLLOWING is not supported for column type integer and offset type numeric",
     notes:
-      "Public frame offsets must be numeric literals. PostgreSQL accepts a bound parameter here; Minnow refuses it at parse time, before parameter binding. This also applies to RANGE and GROUPS offsets.",
+      "PostgreSQL rejects a fractional numeric RANGE offset over an integer ordering key with 0A000; Minnow 1.0 refuses it the same way.",
   },
   {
     id: "window.frame-range-interval-offset",
@@ -378,7 +338,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "window.frame-range-offset-double-precision",
-    error: "RANGE frame offsets outside double precision are not supported",
+    error: "RANGE offset is out of range for double precision",
     notes:
       "A positive RANGE offset must fit a double: one past its range (1e400) or nearer zero than it can hold (1e-400) is refused, never rounded to infinity or zero. Over a NUMERIC key PostgreSQL runs both. Over a DOUBLE PRECISION key PostgreSQL 18 raises 22003 (out of range for double precision) for both signs; Minnow raises this refusal for a positive offset and 'frame starting offset must not be negative' (22013) for a negative one.",
   },

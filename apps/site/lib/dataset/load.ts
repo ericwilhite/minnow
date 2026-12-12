@@ -3,7 +3,7 @@
  *
  * The rows are generated on the main thread — 590,000 of them in about a third of a second — and
  * handed to a worker-hosted database in batches. Everything expensive after that (encoding,
- * compression, the IndexedDB writes) happens in the worker, so the page keeps painting while a
+ * compression, OPFS/IndexedDB writes) happens in the worker, so the page keeps painting while a
  * database is being built underneath it. That is also exactly how an application would do this,
  * which is the point of doing it this way rather than the convenient way.
  */
@@ -12,11 +12,10 @@ import {
   schema,
   table,
   type AnySchema,
-  type BatchRow,
-  type InsertBatchInput,
-  type MigrateOptions,
-  type QueryOptions,
-  type QueryResult,
+  type CatalogDescription,
+  type MigrationOptions,
+  type Result,
+  type WriteInput,
 } from "@minnowdb/core";
 import { retailBatches, retailEstimatedRows, retailSchema, retailTables } from "./retail";
 
@@ -27,8 +26,8 @@ export interface LoadProgress {
   estimatedRows: number;
 }
 
-/** Stable IndexedDB name owned only by the disposable generated playground dataset. */
-export const PLAYGROUND_DATABASE = "minnow-playground";
+/** Stable database name owned only by the disposable generated playground dataset. */
+export const PLAYGROUND_DATABASE = "minnow-playground-v1";
 
 const DATASET_REVISION = 2;
 const RECEIPT_TABLE = "__minnow_playground_dataset";
@@ -42,18 +41,11 @@ const playgroundDefinition = schema([...retailTables, receiptTable]);
 const emptyDefinition = schema([]);
 const playgroundTables = [...retailSchema.map(({ name }) => name), RECEIPT_TABLE] as const;
 
-/**
- * The small shared surface used by both the worker client and in-memory lifecycle tests. Method
- * signatures on purpose: the loader addresses tables by runtime name, including its private load
- * receipt, and a client declared against the retail schema must still satisfy this — which its
- * generic, table-name-typed methods do only under method bivariance.
- */
 interface DatasetClient {
-  listTables(): Promise<Array<{ name: string }>>;
-  migrate(definition: AnySchema, options?: MigrateOptions): Promise<unknown>;
-  insertBatch(tableName: string, input: InsertBatchInput): Promise<unknown>;
-  insert(tableName: string, row: BatchRow): Promise<unknown>;
-  query(sql: string, options?: QueryOptions): Promise<QueryResult>;
+  describeCatalog(): Promise<CatalogDescription>;
+  migrate(definition: AnySchema, options?: MigrationOptions): Promise<unknown>;
+  insert(tableName: string, input: WriteInput): Promise<unknown>;
+  query(sql: string): Promise<Result>;
 }
 
 export interface LoadedDataset {
@@ -65,13 +57,13 @@ export async function isLoaded(
   client: DatasetClient,
   scale: number,
 ): Promise<LoadedDataset | undefined> {
-  const tables = await client.listTables();
-  const present = new Set(tables.map((table) => table.name));
+  const catalog = await client.describeCatalog();
+  const present = new Set(catalog.tables.map((entry) => entry.name));
   if (!playgroundTables.every((name) => present.has(name))) return undefined;
 
   const receipt = (
     await client.query(`SELECT revision, scale, row_count FROM ${RECEIPT_TABLE} WHERE id = 1`)
-  ).rows[0];
+  ).rows()[0];
   if (
     receipt?.revision !== DATASET_REVISION ||
     receipt.scale !== scale ||
@@ -89,8 +81,8 @@ export async function loadRetailDataset(
   options: { scale: number; onProgress?: (progress: LoadProgress) => void },
 ): Promise<number> {
   const estimatedRows = retailEstimatedRows(options.scale);
-  const report = (phase: LoadProgress["phase"], table: string, rows: number): void => {
-    options.onProgress?.({ phase, table, rows, estimatedRows });
+  const report = (phase: LoadProgress["phase"], tableName: string, rows: number): void => {
+    options.onProgress?.({ phase, table: tableName, rows, estimatedRows });
   };
 
   report("schema", "", 0);
@@ -103,11 +95,10 @@ export async function loadRetailDataset(
 
   let rows = 0;
   for (const batch of retailBatches({ scale: options.scale })) {
-    await client.insertBatch(batch.table, batch.rows);
+    await client.insert(batch.table, batch.rows);
     rows += batch.rows.length;
     report("rows", batch.table, rows);
-    // One frame between batches. The insert itself is already off-thread; this is what lets the
-    // progress bar actually paint rather than jumping from 0 to 100 at the end.
+    // One frame between batches so the progress bar paints smoothly while the worker writes.
     await new Promise((resolve) => {
       setTimeout(resolve, 0);
     });
@@ -115,12 +106,15 @@ export async function loadRetailDataset(
 
   // This is the commit marker for the whole build. Table existence is not sufficient because all
   // tables are created before the first row batch and a browser can close at any await above.
-  await client.insert(RECEIPT_TABLE, {
-    id: 1,
-    revision: DATASET_REVISION,
-    scale: options.scale,
-    row_count: rows,
-  });
+  await client.insert(RECEIPT_TABLE, [
+    {
+      id: 1,
+      revision: DATASET_REVISION,
+      scale: options.scale,
+      row_count: rows,
+    },
+  ]);
+
   report("ready", "", rows);
   return rows;
 }

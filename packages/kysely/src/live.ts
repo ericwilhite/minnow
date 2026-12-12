@@ -1,12 +1,10 @@
-import {
-  KeyedLiveQuery,
-  LiveQueryManager,
-  type LiveKeyOf,
-  type LiveQuery,
-  type LiveQueryDriver,
-  type LiveQueryManagerOptions,
+import type {
+  LiveKeyOf,
+  NativeKeyedLiveStore,
+  NativeLiveDriver,
+  NativeLiveStore,
 } from "@minnowdb/core/live";
-import type { QueryResult } from "@minnowdb/core";
+import type { Result } from "@minnowdb/core";
 import type {
   AbortableQueryOptions,
   CompiledQuery,
@@ -32,32 +30,34 @@ export type KyselyLiveRow<TQuery extends KyselyLiveSelectable> = Awaited<
   ReturnType<TQuery["execute"]>
 >[number];
 
-export interface CreateKyselyLiveQueriesConfig extends LiveQueryManagerOptions {
+export interface CreateKyselyLiveQueriesConfig {
   /** An in-thread Minnow database or worker-backed client. */
-  readonly driver: LiveQueryDriver;
+  readonly driver: NativeLiveDriver;
   /**
    * The Kysely instance the live queries are built from. With it, the engine delivers a changed
    * result to the page and the wrapper decodes it the way the dialect would — its result
    * decoding, then every plugin's `transformResult` — so a change costs one execution in the
-   * engine and one transfer, with no round trip back to re-execute. Without it, a change is an
-   * invalidation that the query answers by executing again through Kysely. Plugins must be on
-   * this instance; a plugin added to one builder with `withPlugin` is not applied to delivered
-   * results.
+   * engine and one transfer, with no round trip back to re-execute.
    */
   readonly db?: QueryExecutorProvider;
 }
 
 /** Callable wrapper; Kysely's `$call(live)` and direct `live(query)` are equivalent. */
 export interface KyselyLiveQueries {
-  <TQuery extends KyselyLiveSelectable>(query: TQuery): LiveQuery<KyselyLiveRow<TQuery>>;
+  <TQuery extends KyselyLiveSelectable>(query: TQuery): NativeLiveStore<KyselyLiveRow<TQuery>>;
   changes<TQuery extends KyselyLiveSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
     query: TQuery,
-    options: { readonly key: TKey },
-  ): KeyedLiveQuery<KyselyLiveRow<TQuery>, TKey>;
+    options: { readonly key: TKey; readonly table?: string },
+  ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
   window<TQuery extends KyselyWindowSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
     query: TQuery,
-    options: { readonly key: TKey; readonly limit: number; readonly offset?: number },
-  ): KeyedLiveQuery<KyselyLiveRow<TQuery>, TKey>;
+    options: {
+      readonly key: TKey;
+      readonly limit: number;
+      readonly offset?: number;
+      readonly table?: string;
+    },
+  ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
   refresh(): Promise<void>;
   close(): Promise<void>;
 }
@@ -65,7 +65,7 @@ export interface KyselyLiveQueries {
 /** The dialect's decoding and plugin chain, resolved once from the Kysely instance. */
 function resultDecoder(
   db: QueryExecutorProvider,
-): (result: QueryResult, compiled: CompiledQuery) => Promise<readonly object[]> {
+): (result: Result<unknown>, compiled: CompiledQuery) => Promise<readonly object[]> {
   const executor: QueryExecutor = db.getExecutor();
   const adapter: unknown = executor.adapter;
   if (!(adapter instanceof MinnowKyselyAdapter)) {
@@ -77,9 +77,8 @@ function resultDecoder(
   return async (result, compiled) => {
     let transformed = {
       rows: decodedRows<Record<string, unknown>>(
-        result.rows,
+        result.rows() as ReadonlyArray<Record<string, import("@minnowdb/core").Value>>,
         result.columns,
-        result.columnDomains,
         decoding,
       ),
     };
@@ -94,36 +93,53 @@ function resultDecoder(
 }
 
 export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): KyselyLiveQueries {
-  const manager = new LiveQueryManager(config.driver, {
-    ...(config.channelName === undefined ? {} : { channelName: config.channelName }),
-    ...(config.pollIntervalMs === undefined ? {} : { pollIntervalMs: config.pollIntervalMs }),
-  });
   const decode = config.db === undefined ? undefined : resultDecoder(config.db);
+  const stores = new Set<NativeLiveStore<object>>();
+
+  const track = <TStore extends NativeLiveStore<object>>(store: TStore): TStore => {
+    stores.add(store);
+    return store;
+  };
+
+  const makeDecode = <TQuery extends KyselyLiveSelectable>(compiled: CompiledQuery) =>
+    decode === undefined
+      ? undefined
+      : (result: Result<KyselyLiveRow<TQuery>>) =>
+          decode(result, compiled) as Promise<ReadonlyArray<KyselyLiveRow<TQuery>>>;
+
   const live = <TQuery extends KyselyLiveSelectable>(
     query: TQuery,
-  ): LiveQuery<KyselyLiveRow<TQuery>> => {
+  ): NativeLiveStore<KyselyLiveRow<TQuery>> => {
     const compiled = query.compile();
-    const statement = {
-      kind: "sql-query" as const,
-      sql: compiled.sql,
-      params: kyselyQueryValues(compiled.parameters),
-    };
-    return manager.watch({
-      query: statement,
-      execute: async (signal) => query.execute(signal === undefined ? {} : { signal }),
-      ...(decode === undefined
-        ? {}
-        : {
-            decode: (result: QueryResult) =>
-              decode(result, compiled) as Promise<ReadonlyArray<KyselyLiveRow<TQuery>>>,
-          }),
-    });
+    const decodeRows = makeDecode<TQuery>(compiled);
+    return track(
+      config.driver.liveQuery<KyselyLiveRow<TQuery>>(
+        compiled.sql,
+        kyselyQueryValues(compiled.parameters),
+        decodeRows === undefined ? {} : { decode: decodeRows },
+      ),
+    );
   };
+
   return Object.assign(live, {
     changes: <TQuery extends KyselyLiveSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
       query: TQuery,
       options: { readonly key: TKey; readonly table?: string },
-    ) => new KeyedLiveQuery(live(query), options),
+    ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
+      const compiled = query.compile();
+      const decodeRows = makeDecode<TQuery>(compiled);
+      return track(
+        config.driver.liveQuery<KyselyLiveRow<TQuery>>(
+          compiled.sql,
+          kyselyQueryValues(compiled.parameters),
+          {
+            key: options.key,
+            ...(options.table === undefined ? {} : { table: options.table }),
+            ...(decodeRows === undefined ? {} : { decode: decodeRows }),
+          },
+        ),
+      ) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
+    },
     window: <TQuery extends KyselyWindowSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
       query: TQuery,
       options: {
@@ -132,7 +148,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         readonly offset?: number;
         readonly table?: string;
       },
-    ) => {
+    ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
       if (!Number.isSafeInteger(options.limit) || options.limit <= 0) {
         throw new RangeError("Live query window limit must be a positive whole number");
       }
@@ -142,9 +158,6 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       ) {
         throw new RangeError("Live query window offset must be a non-negative whole number");
       }
-      // Kysely's compiled query carries the final RootOperationNode after every plugin has
-      // transformed it. Inspect that source of truth instead of reparsing the emitted SQL: it
-      // preserves plugin semantics and keeps Minnow's complete SQL parser out of this adapter.
       const root = query.compile().query;
       if (
         root.kind !== "SelectQueryNode" ||
@@ -155,13 +168,28 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       }
       let windowed = query.limit(options.limit);
       if (options.offset !== undefined) windowed = windowed.offset(options.offset);
-      return new KeyedLiveQuery(live(windowed as TQuery), {
-        key: options.key,
-        maxRows: options.limit,
-        ...(options.table === undefined ? {} : { table: options.table }),
-      });
+      const compiled = windowed.compile();
+      const decodeRows = makeDecode<TQuery>(compiled);
+      return track(
+        config.driver.liveQuery<KyselyLiveRow<TQuery>>(
+          compiled.sql,
+          kyselyQueryValues(compiled.parameters),
+          {
+            key: options.key,
+            maxRows: options.limit,
+            ...(options.table === undefined ? {} : { table: options.table }),
+            ...(decodeRows === undefined ? {} : { decode: decodeRows }),
+          },
+        ),
+      ) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
     },
-    refresh: () => manager.refresh(),
-    close: () => manager.close(),
+    refresh: async () => {
+      await Promise.all([...stores].map((store) => store.refresh()));
+    },
+    close: async () => {
+      const current = [...stores];
+      stores.clear();
+      await Promise.all(current.map((store) => store.close()));
+    },
   });
 }

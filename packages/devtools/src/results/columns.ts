@@ -1,4 +1,4 @@
-import type { QueryResult, QueryValue } from "@minnowdb/core";
+import type { QueryResult, QueryValue } from "../types.js";
 import { domainLabel } from "../explorer/catalog.js";
 import type { GridColumn } from "./grid.js";
 

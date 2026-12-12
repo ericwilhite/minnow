@@ -39,3 +39,7 @@ export class MinnowDatabase extends MinnowDatabaseClient {
     }
   }
 }
+
+Object.defineProperty(MinnowDatabase.prototype, Symbol.for("minnow.inPageDatabase"), {
+  value: true,
+});

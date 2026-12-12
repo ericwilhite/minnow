@@ -1,88 +1,91 @@
 ---
-title: Storage adapters
-description: The shared storage interface, and choosing between IndexedDB, OPFS, and memory.
+title: Storage & reliability
+description: Choose OPFS, IndexedDB, or in-memory storage, protect against crashes and corruption, and run integrity checks or online reindex().
 ---
 
-A database is an engine plus a store. The engine decides what to write; the store decides where it
-goes. Minnow includes three adapters, all using the same `BlockStore` interface, so swapping one
-for another changes nothing else about your code.
+Minnow 1.0 stores every database in the same crash-safe extent space and write-ahead log (WAL), backed by whichever browser storage API fits the user's environment.
 
-| Adapter                                          | Import                             | Survives a reload | Use it for                                         |
-| ------------------------------------------------ | ---------------------------------- | ----------------- | -------------------------------------------------- |
-| [`IndexedDbBlockStore`](/docs/storage/indexeddb) | `@minnowdb/core/storage/indexeddb` | Yes               | Applications.                                      |
-| [`OpfsBlockStore`](/docs/storage/opfs)           | `@minnowdb/core/storage/opfs`      | Yes               | Applications, where OPFS exists (worker required). |
-| [`MemoryBlockStore`](/docs/storage/memory)       | `@minnowdb/core/storage/memory`    | No                | Tests, scratch work, throwaway analysis.           |
+## Backends at a glance
 
-The two durable adapters hold the same block format, and a [snapshot](/docs/storage/snapshots)
-moves a database between them. OPFS uses synchronous file access in a worker, while IndexedDB
-uses browser transactions. Their relative speed depends on the workload and browser; use the
-[benchmarks page](/benchmarks) to measure both. Where OPFS is unavailable — notably
-Firefox and Safari private browsing — use IndexedDB, which remains the default.
+| Backend                                  | Best for                                               | Speed                                 | Persists across reloads | Multi-tab safe |
+| ---------------------------------------- | ------------------------------------------------------ | ------------------------------------- | ----------------------- | -------------- |
+| **OPFS** (`createOpfsBackend`)           | Default for browser apps                               | Fastest (sync file handles in worker) | Yes                     | Yes            |
+| **IndexedDB** (`createIndexedDbBackend`) | Automatic fallback (Firefox / Safari private browsing) | Fast                                  | Yes                     | Yes            |
+| **Memory** (`MemoryBackend`)             | Unit tests, ephemeral analysis, building snapshots     | Fastest (RAM only)                    | No                      | Single context |
 
-Both durable adapters default to strict per-commit flushing. Browser quota eviction is a separate
-origin-level decision: call `ensureOriginPersistence("required")` before opening a store when the
-application cannot safely recreate its local data, and keep an export or remote copy when the user
-must not be the only person capable of deleting it.
+### Automatic selection (`chooseBackend`)
 
-## What a store holds
+In your owner worker, use `chooseBackend(database, globalThis)` from `@minnowdb/core/worker/auto`. It picks **OPFS** whenever the browser supports worker sync access handles, falls back to **IndexedDB** when OPFS is unavailable (such as Firefox or Safari private-browsing windows), and falls back to **Memory** when neither persistent store is available (such as Safari Lockdown Mode).
 
-Not rows. The engine hands the store immutable, compressed, self-describing **blocks** — one
-column's values for one row group — plus the records that say which blocks are live:
+If the browser supports OPFS but a 1.0 database with the same name already exists in IndexedDB (for example, created in a context where OPFS was unavailable), `chooseBackend` refuses with `StoreConflictError` (`MINNOW_STORE_CONFLICT`) rather than silently opening an empty OPFS store over your existing data.
 
-- **Blocks** — the data, keyed by an immutable id.
-- **Manifest summaries and membership provenance** — one bounded summary per version plus the
-  ordered add/remove interval for each block. Publishing the next summary and its membership
-  changes is what makes a commit visible; no commit clones the complete live block-ID set.
-- **Segments** — which blocks belong to which table, and which row ids they cover.
-- **Transactions** — the commit each segment belongs to, which is how visibility resolves.
-- **Catalog** — tables, columns, counters, unique-key membership, full-text index state.
-- **Leases, temp pages, and job records** — reader pins, query spill, and the cursors that let
-  compaction and collection resume.
+## Deleting a database
 
-Because published blocks are immutable and membership at a version is resolved from durable
-intervals, a reader can hold a version open while writers keep committing. Fixed pinned-history
-ceilings eventually backpressure new writes rather than reclaiming bytes a live reader still
-needs. That is the whole concurrency story — a property of the layout, not of locks.
-
-Cold history walks are cursor-paged. Manifest membership, retired provenance, segments,
-transactions, leases, temporary owners, and maintenance jobs all expose bounded pages rather than
-an API that materializes the database's retained history. The engine's public
-`listVisibleSegmentPage()` adds a stable version and table identity to its cursor, so concurrent
-writes cannot turn later pages into a mixed-version scan.
-
-## Writing your own
-
-`BlockStore` is a public, documented interface. Its TSDoc explains each method, and
-`blockStoreConformanceCases` from `@minnowdb/core/testing` checks that an adapter follows the same
-rules as the included stores. Implement it for React Native storage, an object store, the Node
-filesystem, or an encrypted wrapper, and the engine needs no changes. You do not have to start
-from scratch: `@minnowdb/core/storage/toolkit` includes the record engine and log tools used by
-the included adapters.
-[Writing a storage adapter](/docs/storage/custom) is the guide.
-
-## Moving data between stores
-
-A [snapshot](/docs/storage/snapshots) streams one committed version into a single portable file
-and loads it into any store — memory to IndexedDB, one browser to another, or a build script to a
-published asset.
-
-## Inspecting durability and growth
-
-The durable adapters expose the same explicit diagnostics. These calls scan storage and are not on
-query or commit hot paths:
+Use the lock-coordinated deletion helpers to remove a 1.0 database safely without racing an active tab:
 
 ```ts
-const quick = await store.checkIntegrity({ mode: "metadata" });
-const complete = await store.checkIntegrity({ mode: "full", maxIssues: 100 });
-const stats = await store.getStorageStats();
+import { deleteDatabase } from "@minnowdb/core/storage/auto";
+
+await deleteDatabase("my-app");
 ```
 
-Metadata mode validates control-record shapes, manifest chains, references, and accounting. Full
-mode additionally reads and checksum-verifies every live payload. Reports bound their retained
-issue list while preserving the total count. Ordinary reads and writes do not wait for this audit:
-they validate the control data they consume and throw `StorageCorruptionError` rather than treating
-malformed persisted state as empty or absent.
+- `deleteDatabase(name, platform?, options?)` removes 1.0 data from every available persistent backend (OPFS `minnow-core/<encoded>` and/or IndexedDB `minnow-core:<name>`).
+- Backend-specific helpers `deleteOpfsDatabase` (`@minnowdb/core/storage/opfs`) and `deleteIndexedDbDatabase` (`@minnowdb/core/storage/indexeddb`) are also available.
+- Each helper acquires the host Web Lock (`minnow:<name>:host`) and checks that no owner or client locks are active before deleting. If another tab still holds the database open past `inUseTimeoutMs`, deletion refuses cleanly instead of corrupting an active session.
+- Deletion only targets 1.0 namespaces — any 0.x database under the same name is never modified.
 
-`getStorageStats()` separates live logical bytes from obsolete blocks, temporary spill, WAL, and
-checkpoints. OPFS can also report actual file allocation and orphan bytes; IndexedDB has no browser
-API for a single database's physical allocation, so that field is `null` rather than a guess.
+## Built-in crash safety & self-healing
+
+You don't need to configure manual compaction jobs, garbage collection timers, or WAL checkpoints:
+
+- **Automatic background maintenance:** Memtable flushes, index run merges, log recycling, and freed-space reclamation all happen automatically in bounded background steps.
+- **Dual redundant root & log-header slots:** Every durable publication alternates between two checksummed root slots and two log-header slots. If a sudden power loss or crash leaves one slot torn or oversized, Minnow automatically falls back to the intact sibling on the next open.
+- **Non-destructive refusal on unrecoverable damage:** If _both_ slots are corrupt, Minnow refuses immediately with `StoreCorruptionError` (`MINNOW_STORE_CORRUPT`) without mutating a single byte.
+- **0.x legacy store protection:** Opening a 0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching the old store.
+- **Quota self-healing:** If the browser's origin quota fills up (`StoreQuotaError`), the owner steps down cleanly instead of wedging, and recovers automatically once space is freed (including letting you `DELETE` rows).
+
+## Requesting persistent storage
+
+Browsers can evict origin storage under disk pressure unless persistence is granted. Ask the browser for persistent storage during app setup:
+
+```ts
+if (navigator.storage?.persist) {
+  const granted = await navigator.storage.persist();
+  console.log("Persistent storage:", granted);
+}
+```
+
+## Checking integrity (`checkIntegrity()`)
+
+Run a live, non-blocking storage and logical index check at any time — even while other tabs are reading and writing:
+
+```ts
+const report = await db.checkIntegrity();
+
+if (!report.ok) {
+  console.warn("Integrity issues:", {
+    storageOk: report.storageOk,
+    invalidIndexes: report.invalidIndexes,
+    corruptIndexes: report.corruptIndexes,
+    issues: report.issues,
+  });
+}
+```
+
+`checkIntegrity()` verifies storage health and streams every valid index against live table rows within your memory cap (pass `{ verifyIndexes: false }` for a fast storage-only check).
+
+## Rebuilding secondary indexes online (`reindex()`)
+
+If a non-unique secondary index was invalidated (for example, by a single oversized key > 2 KiB) or you want to rebuild a standalone secondary index after fixing data, call `db.reindex()`:
+
+```ts
+// Rebuild all invalid secondary indexes across the database:
+const report = await db.reindex();
+
+// Or rebuild one specific secondary index:
+const single = await db.reindex("docs", "idx_docs_body");
+console.log(single.rebuilt, single.stillInvalid);
+```
+
+- `reindex()` runs inside an atomic DDL transaction — concurrent readers stay online and the rebuilt index survives close and reopen.
+- Primary-key, unique-constraint, and foreign-key support indexes cannot be dropped/rebuilt via `reindex()` (calling it explicitly on one refuses cleanly with SQLSTATE `2BP01`).

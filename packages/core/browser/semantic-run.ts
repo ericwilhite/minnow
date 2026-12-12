@@ -1,8 +1,8 @@
 import { closeSemanticResources, semanticRunFailure } from "./semantic-cleanup.js";
-import { MinnowDatabase } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { deleteOpfsDatabase } from "@minnowdb/core/storage/opfs";
+import { MinnowDatabase } from "../src/index.js";
+import { MemoryBlockStore } from "../src/storage/memory.js";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
+import { deleteOpfsDatabase } from "../src/storage/opfs/index.js";
 import {
   semanticCorpus,
   semanticOutcome,
@@ -11,7 +11,7 @@ import {
 
 /** The same published engine on both sides: memory here, native worker storage over RPC there. */
 export async function runSemanticEquivalence(kind: "indexeddb" | "opfs") {
-  const worker = new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   const name = `semantics-${crypto.randomUUID()}`;
   const client = new MinnowDatabaseClient(worker, {
     store: { kind, name },

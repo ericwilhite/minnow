@@ -71,7 +71,9 @@ type DecodedSelectValue<
         ? MinnowJsonValue
         : DeclaredJsonShape<ColumnMetadata<TColumn>["select"]>
       : ColumnMetadata<TColumn>["select"]
-    : ColumnMetadata<TColumn>["select"];
+    : ColumnMetadata<TColumn>["select"] extends Date
+      ? string
+      : ColumnMetadata<TColumn>["select"];
 
 type SelectValue<TColumn, TDecoding extends MinnowResultDecoding | undefined> = TColumn extends {
   readonly isNullable: infer TNullable;
@@ -299,21 +301,15 @@ type MinnowFixedScalarBaseOutput<
           | "CURRVAL"
           | "RANDOM"
       ? number
-      : Uppercase<TName> extends "CURRENT_DATE"
+      : Uppercase<TName> extends "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "DATE_TRUNC" | "DATE_ADD"
         ? string
-        : Uppercase<TName> extends "CURRENT_TIMESTAMP" | "DATE_TRUNC"
-          ? Date
-          : Uppercase<TName> extends "DATE_ADD"
-            ? Date extends Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>
-              ? Date
+        : Uppercase<TName> extends "JSON_EXISTS"
+          ? SqlBool
+          : Uppercase<TName> extends "JSON_QUERY" | "JSON_OBJECT" | "JSON_ARRAY"
+            ? DecodesJson<DB> extends true
+              ? MinnowJsonValue
               : string
-            : Uppercase<TName> extends "JSON_EXISTS"
-              ? SqlBool
-              : Uppercase<TName> extends "JSON_QUERY" | "JSON_OBJECT" | "JSON_ARRAY"
-                ? DecodesJson<DB> extends true
-                  ? MinnowJsonValue
-                  : string
-                : string;
+            : string;
 
 type MinnowAlwaysNonNullScalarFunction =
   | "CURRENT_DATE"
@@ -445,7 +441,7 @@ type MinnowCastBaseOutput<TDataType extends MinnowCastDataType> = TDataType exte
             | `timestamp(${number})`
             | "timestamptz"
             | `timestamptz(${number})`
-        ? Date
+        ? string
         : string;
 
 type MinnowDecodedCastBaseOutput<DB, TDataType extends MinnowCastDataType> = TDataType extends

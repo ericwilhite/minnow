@@ -22,6 +22,7 @@ import type { Batch, Selection, Vector } from "../vector/vector.js";
 import {
   compileExpr,
   DeferredInitPlanError,
+  PendingSequenceError,
   selectTrue,
   type CompileContext,
 } from "./kernels/compile.js";
@@ -272,13 +273,21 @@ export class ProjectOperator implements Operator {
     try {
       this.#evaluate(batch);
     } catch (error) {
-      if (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) {
+      if (
+        (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) ||
+        error instanceof PendingSequenceError
+      ) {
         this.#context.arena.retireVarlen();
         const resolve = this.#context.resolveInitPlan;
         this.#pending = (async () => {
-          let nextSlot = error.slot;
+          let next: DeferredInitPlanError | PendingSequenceError = error;
           for (;;) {
-            await resolve(nextSlot);
+            if (next instanceof DeferredInitPlanError) {
+              if (resolve === undefined) throw next;
+              await resolve(next.slot);
+            } else {
+              await next.wait;
+            }
             this.#check();
             try {
               this.#evaluate(batch);
@@ -286,9 +295,12 @@ export class ProjectOperator implements Operator {
               if (delivered === "blocked") await this.#hold.ready(this.downstream);
               return;
             } catch (retryError) {
-              if (retryError instanceof DeferredInitPlanError) {
+              if (
+                (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
+                retryError instanceof PendingSequenceError
+              ) {
                 this.#context.arena.retireVarlen();
-                nextSlot = retryError.slot;
+                next = retryError;
                 continue;
               }
               if (
@@ -379,6 +391,11 @@ export class ProjectOperator implements Operator {
               await this.#context.resolveInitPlan(error.slot);
               continue;
             }
+            if (error instanceof PendingSequenceError) {
+              arena.retireVarlen();
+              await error.wait;
+              continue;
+            }
             if (error instanceof ExpressionMemoryError)
               throw new MemoryAdmissionError("projection expression", error.bytes, 0);
             throw error;
@@ -440,6 +457,11 @@ export class ProjectOperator implements Operator {
               ) {
                 arena.retireVarlen();
                 await this.#context.resolveInitPlan(error.slot);
+                continue;
+              }
+              if (error instanceof PendingSequenceError) {
+                arena.retireVarlen();
+                await error.wait;
                 continue;
               }
               if (error instanceof ExpressionMemoryError) {

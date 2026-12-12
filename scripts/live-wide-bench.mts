@@ -24,7 +24,7 @@
  */
 import { MessageChannel, Worker } from "node:worker_threads";
 import { Session } from "node:inspector/promises";
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { connectNativeWorkerClient, type MinnowDatabaseClient } from "@minnowdb/core/client";
 import { MinnowDialect, createKyselyLiveQueries } from "@minnowdb/kysely";
 import { CompiledQuery, Kysely, type KyselyPlugin } from "kysely";
 import { startAllocationSampling, type AllocationReport } from "./lib/allocation-sampling.mts";
@@ -197,7 +197,7 @@ async function seed_(client: MinnowDatabaseClient): Promise<void> {
       lookup.table,
       rows.map((row) => row[lookup.keyColumn] as string),
     );
-    await client.insertBatch(lookup.table, rows);
+    await client.insert(lookup.table, rows);
   }
   const haulers = keys.get("haulers") ?? [];
   await client.execute(
@@ -212,7 +212,7 @@ async function seed_(client: MinnowDatabaseClient): Promise<void> {
     "trucks",
     trucks.map((truck) => truck.truckKey),
   );
-  await client.insertBatch("trucks", trucks);
+  await client.insert("trucks", trucks);
 
   await client.execute(
     `CREATE TABLE "loadTickets" ("ticketKey" TEXT PRIMARY KEY, "batchNum" INTEGER, ` +
@@ -263,9 +263,9 @@ async function seed_(client: MinnowDatabaseClient): Promise<void> {
     }
   }
   for (let offset = 0; offset < tickets.length; offset += 4000) {
-    await client.insertBatch("loadTickets", tickets.slice(offset, offset + 4000));
+    await client.insert("loadTickets", tickets.slice(offset, offset + 4000));
   }
-  await client.insertBatch("loadTicketAdjustments", adjustments);
+  await client.insert("loadTicketAdjustments", adjustments);
 }
 
 const object = (
@@ -359,10 +359,45 @@ const workerCommand = (command: "start" | "stop"): Promise<unknown> =>
   });
 
 databaseChannel.port2.start();
-const client = new MinnowDatabaseClient(
-  databaseChannel.port2 as unknown as ConstructorParameters<typeof MinnowDatabaseClient>[0],
-  { store: { kind: "memory" } },
-);
+const fakeLocks: LockManager = {
+  request: async (_name: string, optsOrCb: unknown, maybeCb?: unknown) => {
+    const cb = (typeof optsOrCb === "function" ? optsOrCb : maybeCb) as (
+      lock: Lock,
+    ) => Promise<unknown>;
+    return cb({ name: _name, mode: "exclusive" });
+  },
+  query: async () => ({ held: [], pending: [] }),
+};
+const client = connectNativeWorkerClient({
+  database: "live-wide-bench",
+  locks: fakeLocks,
+  createOwnerWorker: () =>
+    ({
+      onmessage: null as ((event: MessageEvent) => void) | null,
+      postMessage: (data: unknown, transfer?: Transferable[]) => {
+        databaseChannel.port2.postMessage(data, transfer as never);
+      },
+      terminate: () => {
+        databaseChannel.port2.close();
+      },
+      addEventListener: (type: string, listener: (event: MessageEvent) => void) => {
+        if (type === "message") {
+          databaseChannel.port2.on("message", (data: unknown) => {
+            listener({ data, ports: [] } as unknown as MessageEvent);
+          });
+        }
+      },
+      removeEventListener: () => undefined,
+    }) as unknown as globalThis.Worker,
+  openBroker: null,
+  context: () => ({
+    kind: "page",
+    visible: true,
+    platform: { mobile: false },
+    superseded: false,
+  }),
+  platform: { mobile: false },
+});
 await client.ready();
 await seed_(client);
 

@@ -703,6 +703,12 @@ export function lowerBlock(
   if (block.pendingSelectShape !== undefined && !diagnostic)
     throw new PlanningError("unbound select shape", "XX000");
   const state = builder.state;
+  for (const parameter of block.limitValidationParameters ?? []) {
+    builder.parameters.fix(parameter, INT8);
+  }
+  for (const parameter of block.offsetValidationParameters ?? []) {
+    builder.parameters.fix(parameter, INT8);
+  }
   const from = lowerFrom(block.base, block.joins, builder, {
     ...(outer === undefined ? {} : { outer }),
     lowerBlock,

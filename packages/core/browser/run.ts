@@ -1,6 +1,6 @@
-import { WriteConflictError, type BlockStore } from "@minnowdb/core/storage/contracts";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
-import { FaultInjectingBlockStore } from "@minnowdb/core/testing";
+import { WriteConflictError, type BlockStore } from "../src/storage/types.js";
+import { IndexedDbBlockStore } from "../src/storage/indexeddb.js";
+import { FaultInjectingBlockStore } from "../src/testing/index.js";
 import {
   MinnowDatabase,
   QueryMemoryBudgetError,
@@ -10,8 +10,8 @@ import {
   type SnapshotSession,
   type VisibleSegment,
   type VisibleSegmentPageCursor,
-} from "@minnowdb/core";
-import { TransactionManager } from "@minnowdb/core/transactions";
+} from "../src/index.js";
+import { TransactionManager } from "../src/transactions/index.js";
 
 async function allVisibleSegments(
   database: MinnowDatabase,

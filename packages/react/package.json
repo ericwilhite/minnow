@@ -1,6 +1,6 @@
 {
   "name": "@minnowdb/react",
-  "version": "0.2.2",
+  "version": "1.0.0",
   "description": "React hooks for Minnow live queries.",
   "license": "MIT",
   "author": "Eric Wilhite",

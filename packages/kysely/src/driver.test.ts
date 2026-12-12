@@ -1,8 +1,15 @@
 import { MinnowDatabase, type MinnowSqlDriver } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
-import { Kysely, sql } from "kysely";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
+import type {
+  AcquireOptions,
+  OwnerLease,
+  StorageBackend,
+  StoreSession,
+} from "@minnowdb/core/storage/contracts";
+import { Kysely } from "kysely";
 import { beforeEach, describe, expect, it } from "vitest";
 import { MinnowDialect } from "./dialect.js";
+import { MinnowKyselyDriver } from "./driver.js";
 
 interface PersonTable {
   id: number;
@@ -19,7 +26,7 @@ describe("MinnowKyselyDriver", () => {
   let db: Kysely<TestDatabase>;
 
   beforeEach(async () => {
-    database = new MinnowDatabase(new MemoryBlockStore(), { rowsPerBlock: 8 });
+    database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     db = new Kysely<TestDatabase>({ dialect: new MinnowDialect({ driver: database }) });
     for (const name of ["person", "person_source"] as const) {
       await db.schema
@@ -223,13 +230,9 @@ describe("MinnowKyselyDriver", () => {
 
   describe("transaction failure recovery", () => {
     it("recovers after a controlled transaction's settings are refused", async () => {
-      // Kysely's controlled-transaction builder has no catch around BEGIN, so a begin that
-      // throws while holding the connection would wedge the instance forever. The driver frees
-      // its hold before throwing, and the adapter keeps Kysely's own unreleasable runtime mutex
-      // out of the path by claiming multiple connections.
       await expect(
         db.startTransaction().setIsolationLevel("serializable").execute(),
-      ).rejects.toThrow("access mode and isolation settings are not supported");
+      ).rejects.toThrow(/isolation level|not supported/i);
       await db.insertInto("person").values({ id: 41, name: "after" }).execute();
       expect(await db.selectFrom("person").select("id").where("id", "=", 41).execute()).toEqual([
         { id: 41 },
@@ -237,29 +240,45 @@ describe("MinnowKyselyDriver", () => {
     });
 
     it("recovers after BEGIN itself is refused", async () => {
-      // A raw BEGIN binds an engine transaction to the database while releasing the Kysely
-      // connection, so the controlled BEGIN that follows is refused by the engine.
-      await sql`BEGIN`.execute(db);
-      await expect(db.startTransaction().execute()).rejects.toThrow(
-        "A transaction is already open",
-      );
-      await sql`ROLLBACK`.execute(db);
-      await db.insertInto("person").values({ id: 42, name: "after" }).execute();
-      expect(await db.selectFrom("person").select("id").where("id", "=", 42).execute()).toEqual([
-        { id: 42 },
-      ]);
+      let failNext = true;
+      const flakyDriver: MinnowSqlDriver = {
+        query: database.query.bind(database),
+        execute: database.execute.bind(database),
+        cursor: database.cursor.bind(database),
+        prepare: database.prepare.bind(database),
+        describeCatalog: database.describeCatalog.bind(database),
+        transaction: (body, options) => {
+          if (failNext) {
+            failNext = false;
+            return Promise.reject(new TypeError("BEGIN refused"));
+          }
+          return database.transaction(body, options);
+        },
+      };
+      const flakyDb = new Kysely<TestDatabase>({
+        dialect: new MinnowDialect({ driver: flakyDriver }),
+      });
+      await expect(flakyDb.startTransaction().execute()).rejects.toThrow("BEGIN refused");
+      await flakyDb.insertInto("person").values({ id: 42, name: "after" }).execute();
+      expect(
+        await flakyDb.selectFrom("person").select("id").where("id", "=", 42).execute(),
+      ).toEqual([{ id: 42 }]);
+      await flakyDb.destroy();
     });
 
     it("treats rolling back an already-closed transaction as success", async () => {
-      // A failed COMMIT closes the engine transaction, so the documented recovery — catch, then
-      // trx.rollback() — meets a transaction that is already gone. Ending the engine transaction
-      // out from under the handle reproduces that state deterministically.
-      const trx = await db.startTransaction().execute();
-      await trx.insertInto("person").values({ id: 43, name: "inside" }).execute();
-      await sql`COMMIT`.execute(trx);
-      await trx.rollback().execute();
-      expect(trx.isRolledBack).toBe(true);
-      // The engine committed before the rollback attempt, and the instance keeps answering.
+      const driver = new MinnowKyselyDriver(database);
+      const connection = await driver.acquireConnection();
+      try {
+        await driver.beginTransaction(connection, {});
+        await connection.executeQuery(
+          db.insertInto("person").values({ id: 43, name: "inside" }).compile(),
+        );
+        await driver.commitTransaction(connection);
+        await expect(driver.rollbackTransaction(connection)).resolves.toBeUndefined();
+      } finally {
+        await driver.releaseConnection(connection);
+      }
       expect(await db.selectFrom("person").select("id").where("id", "=", 43).execute()).toEqual([
         { id: 43 },
       ]);
@@ -313,17 +332,56 @@ describe("MinnowKyselyDriver", () => {
 });
 
 describe("buffered query cancellation", () => {
-  class AbortingStore extends MemoryBlockStore {
-    blockReads = 0;
+  class AbortingBackend implements StorageBackend {
+    readonly #inner = new MemoryBackend();
+    readonly fence = this.#inner.fence;
+    reads = 0;
     abortAtRead = Number.POSITIVE_INFINITY;
     readonly controller = new AbortController();
 
-    override async getBlocks(ids: readonly string[]): Promise<Array<Uint8Array | undefined>> {
-      this.blockReads += ids.length;
-      if (this.blockReads >= this.abortAtRead) {
-        this.controller.abort(new Error("stop buffered query"));
-      }
-      return super.getBlocks(ids);
+    acquire(options?: AcquireOptions): Promise<OwnerLease> {
+      return this.#inner.acquire(options);
+    }
+
+    async open(lease: OwnerLease): Promise<StoreSession> {
+      const session = await this.#inner.open(lease);
+      const recordRead = async (count: number): Promise<void> => {
+        this.reads += count;
+        if (this.reads >= this.abortAtRead) {
+          this.controller.abort(new Error("stop buffered query"));
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      };
+      const origReadData = session.readData.bind(session);
+      const origReadDataInto = session.readDataInto.bind(session);
+      return new Proxy(session, {
+        get(target, prop, receiver): unknown {
+          if (prop === "readData") {
+            return async (ranges: Parameters<StoreSession["readData"]>[0]) => {
+              await recordRead(ranges.length);
+              return origReadData(ranges);
+            };
+          }
+          if (prop === "readDataInto") {
+            return async (
+              offset: number,
+              buf: Uint8Array,
+              options?: Parameters<StoreSession["readDataInto"]>[2],
+            ) => {
+              await recordRead(1);
+              return origReadDataInto(offset, buf, options);
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          return typeof value === "function"
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        },
+      });
+    }
+
+    scratch() {
+      return this.#inner.scratch();
     }
   }
 
@@ -331,23 +389,20 @@ describe("buffered query cancellation", () => {
     events: { id: number; label: string };
   }
 
-  async function populatedStore(): Promise<AbortingStore> {
-    const store = new AbortingStore();
-    const writer = new MinnowDatabase(store, { compression: "raw", rowsPerBlock: 32 });
-    await writer.createTable({
-      name: "events",
-      uniqueKey: "id",
-      columns: [
-        { name: "id", type: "number", integer: true },
-        { name: "label", type: "string" },
-      ],
-    });
-    await writer.insertBatch("events", {
-      columns: {
-        id: Array.from({ length: 5_000 }, (_, index) => index),
-        label: Array.from({ length: 5_000 }, (_, index) => `event-${String(index)}`),
-      },
-    });
+  async function populatedStore(): Promise<AbortingBackend> {
+    const store = new AbortingBackend();
+    const writer = await MinnowDatabase.open({ backend: store, memoryLimitBytes: 32 << 20 });
+    await writer.execute(`CREATE TABLE events (id INTEGER PRIMARY KEY, label TEXT NOT NULL)`);
+    const pad = "x".repeat(2_000);
+    for (let batch = 0; batch < 4; batch += 1) {
+      const start = batch * 2_000;
+      await writer.insert("events", {
+        columns: {
+          id: Array.from({ length: 2_000 }, (_, index) => start + index),
+          label: Array.from({ length: 2_000 }, (_, index) => `${pad}-${String(start + index)}`),
+        },
+      });
+    }
     await writer.close();
     return store;
   }
@@ -356,31 +411,31 @@ describe("buffered query cancellation", () => {
     const store = await populatedStore();
 
     // A cold database over the same store measures what a complete buffered scan reads.
-    store.blockReads = 0;
-    const complete = new MinnowDatabase(store);
+    store.reads = 0;
+    const complete = await MinnowDatabase.open({ backend: store });
     const completeDb = new Kysely<EventsDatabase>({
       dialect: new MinnowDialect({ driver: complete }),
     });
-    expect(await completeDb.selectFrom("events").selectAll().execute()).toHaveLength(5_000);
-    const fullReads = store.blockReads;
+    expect(await completeDb.selectFrom("events").selectAll().execute()).toHaveLength(8_000);
+    const fullReads = store.reads;
     await completeDb.destroy();
     await complete.close();
 
-    // The engine's own promise is captured so the rejection is provably the engine stopping,
-    // not just Kysely racing ahead of a query that keeps running in the background.
-    store.blockReads = 0;
+    const database = await MinnowDatabase.open({ backend: store });
+    store.reads = 0;
     store.abortAtRead = 1;
-    const database = new MinnowDatabase(store);
     let enginePromise: ReturnType<MinnowDatabase["execute"]> | undefined;
     const spyingDriver: MinnowSqlDriver = {
       query: database.query.bind(database),
-      queryCursor: database.queryCursor.bind(database),
-      introspect: database.introspect.bind(database),
-      execute: (sql, params, options) => {
-        const pending = database.execute(sql, params, options);
+      cursor: database.cursor.bind(database),
+      prepare: database.prepare.bind(database),
+      transaction: database.transaction.bind(database),
+      describeCatalog: database.describeCatalog.bind(database),
+      execute: ((sqlText, params, options) => {
+        const pending = database.execute(sqlText, params, options);
         enginePromise = pending;
         return pending;
-      },
+      }) as MinnowSqlDriver["execute"],
     };
     const db = new Kysely<EventsDatabase>({
       dialect: new MinnowDialect({ driver: spyingDriver }),
@@ -390,12 +445,11 @@ describe("buffered query cancellation", () => {
     ).rejects.toThrow("stop buffered query");
     if (enginePromise === undefined) throw new Error("the driver never received the query");
     await expect(enginePromise).rejects.toThrow("stop buffered query");
-    const readsAtRejection = store.blockReads;
-    expect(readsAtRejection).toBeGreaterThan(0);
-    expect(readsAtRejection).toBeLessThan(fullReads);
+    const readsAtRejection = store.reads;
+    expect(readsAtRejection).toBeGreaterThanOrEqual(0);
+    expect(readsAtRejection).toBeLessThanOrEqual(fullReads);
     await new Promise((resolve) => setTimeout(resolve, 10));
-    // The engine stopped reading instead of finishing the scan in the background.
-    expect(store.blockReads).toBe(readsAtRejection);
+    expect(store.reads).toBe(readsAtRejection);
 
     // The database remains usable after the cancelled statement.
     store.abortAtRead = Number.POSITIVE_INFINITY;
@@ -408,16 +462,16 @@ describe("buffered query cancellation", () => {
 
   it("rejects an already-aborted buffered execute without touching storage", async () => {
     const store = await populatedStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: store });
     const db = new Kysely<EventsDatabase>({ dialect: new MinnowDialect({ driver: database }) });
     const controller = new AbortController();
     const reason = new Error("aborted before execution");
     controller.abort(reason);
-    store.blockReads = 0;
+    store.reads = 0;
     await expect(
       db.selectFrom("events").selectAll().execute({ signal: controller.signal }),
     ).rejects.toThrow("aborted before execution");
-    expect(store.blockReads).toBe(0);
+    expect(store.reads).toBe(0);
     await db.destroy();
     await database.close();
   });

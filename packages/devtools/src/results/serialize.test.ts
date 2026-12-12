@@ -1,4 +1,4 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { describe, expect, it } from "vitest";
 import { describeValue, formatForInput } from "../values.js";
 import { rowToJson, toCsv, toInsertSql, toJson } from "./serialize.js";

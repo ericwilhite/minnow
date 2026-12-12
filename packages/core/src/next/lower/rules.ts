@@ -10,8 +10,8 @@ import type { ScalarExpr } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import {
   childExpressions,
-  compileCheckExpression,
-  compileDefaultExpression,
+  compileNativeCheckExpression,
+  compileNativeDefaultExpression,
   compileWithDeclaredTypes,
 } from "../../engine/query.js";
 import type { Expression } from "../../plan/model.js";
@@ -64,7 +64,9 @@ function parseRule(sql: string, check: string | null): Expression {
   let parsed = parsedRules.get(key);
   if (parsed === undefined) {
     parsed = compileWithDeclaredTypes(() =>
-      check === null ? compileDefaultExpression(sql) : compileCheckExpression(sql, check),
+      check === null
+        ? compileNativeDefaultExpression(sql)
+        : compileNativeCheckExpression(sql, check),
     );
     if (parsedRules.size > 4096) parsedRules.clear();
     parsedRules.set(key, parsed);

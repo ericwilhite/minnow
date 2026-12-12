@@ -3,6 +3,15 @@
  * the owner, the client) throws and recognizes the same class and `code`.
  */
 
+/** Raised when a persisted durable format header or feature flag is unsupported. */
+export class DurableFormatError extends Error {
+  readonly code = "MINNOW_FORMAT_UNSUPPORTED";
+  constructor(message: string) {
+    super(message);
+    this.name = "DurableFormatError";
+  }
+}
+
 /**
  * The database owner did not respond in time: a frozen or hung owner still holds the storage
  * fence (storage/fence.ts acquisition), or did not answer a client (owner/client protocol). The

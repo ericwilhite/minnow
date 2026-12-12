@@ -1,7 +1,7 @@
-import { MinnowDatabase } from "@minnowdb/core";
-import { decodeBlock } from "@minnowdb/core/block-format";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
-import { OpfsBlockStore } from "@minnowdb/core/storage/opfs";
+import { MinnowDatabase } from "../src/index.js";
+import { decodeBlock } from "../src/block-format/index.js";
+import { IndexedDbBlockStore } from "../src/storage/indexeddb.js";
+import { OpfsBlockStore } from "../src/storage/opfs/index.js";
 import { MinnowDatabase as Layout10Database } from "@minnowdb/core-layout10";
 import { IndexedDbBlockStore as Layout10IndexedDb } from "@minnowdb/core-layout10/storage/indexeddb";
 import { OpfsBlockStore as Layout10Store } from "@minnowdb/core-layout10/storage/opfs";

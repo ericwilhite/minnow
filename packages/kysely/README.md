@@ -1,8 +1,7 @@
 # @minnowdb/kysely
 
-Run Kysely queries against Minnow's browser-local SQL engine. The dialect uses Kysely's PostgreSQL
-compiler and works with an in-thread `MinnowDatabase` or a worker-backed
-`MinnowDatabaseClient`.
+Run type-safe [Kysely](https://kysely.dev/) queries against Minnow's browser-local SQL engine.
+Works with both a worker-backed `MinnowDatabaseClient` and a local `MinnowDatabase`.
 
 ```bash
 npm install @minnowdb/core @minnowdb/kysely kysely
@@ -19,36 +18,22 @@ const appSchema = schema([
   }),
 ]);
 
-await minnowDatabase.migrate(appSchema);
+await minnowDb.migrate(appSchema);
+
 const db = createKysely({
-  driver: minnowDatabase,
+  driver: minnowDb,
   schema: appSchema,
   resultDecoding: { numeric: "number", json: "parse" },
 });
 ```
 
-- **Types from your schema.** `createKysely` — and the exported `InferKyselyDatabase` for
-  applications that construct `Kysely` themselves — derives the full `DB` type from the same
-  schema declaration Minnow migrates: insert optionality, enum literals, composite keys,
-  read-only view columns, and the results of Minnow aggregates and built-ins such as `count`,
-  `sum`, `avg`, `round`, and `date_trunc`, without output generics. Raw SQL and custom functions
-  still need an explicit output type.
-- **Faithful values.** Exact `NUMERIC` results are lossless strings and JSON/JSONB is text by
-  default; `resultDecoding` converts them to numbers and parsed objects, and the inferred select
-  types follow. Zoneless `DATE` values are canonical `YYYY-MM-DD` strings; timestamps are `Date`.
-- **Catalog-owned defaults.** Literal and SQL-expression defaults and `.generatedSql()` stored
-  columns run inside Minnow, so they hold for Kysely, raw SQL, batches, workers, and other tabs.
-- **Full surface, named refusals.** Reads, writes, `RETURNING`, transactions with nested
-  savepoints, schema DDL, streaming, typed live queries, and catalog introspection are supported.
-  Forms Kysely can build that Minnow does not run — PostgreSQL features outside its profile, and
-  MySQL, SQLite, and T-SQL spellings such as `replaceInto()` or update `LIMIT` — are refused when
-  the query compiles, with the feature named and an alternative offered.
-- **Search and JSON helpers.** `search.match(eb, columns, query)` and `search.rank(...)` expose
-  Minnow's `MATCH` and BM25 SQL. `jsonBuildObject`, `jsonArrayFrom`, and `jsonObjectFrom` from
-  `@minnowdb/kysely/helpers` build fully typed nested JSON projections.
-
-Minnow is an embedded database, so there are no PostgreSQL schemas, configurable isolation
-levels, roles, or grants. The adapter supports Kysely 0.29.5 and later 0.29.x releases.
+- **Types from your schema:** `createKysely` and `InferKyselyDatabase` derive full table, view,
+  insert, and aggregate types directly from your Minnow schema.
+- **Exact 1.0 value types:** `BIGINT` → `bigint`, `NUMERIC` → exact `string` (or `number` with
+  `resultDecoding`), `TIMESTAMP`/`TIMESTAMPTZ` → ISO 8601 microsecond `string`, `BYTEA` →
+  `Uint8Array`, arrays → JS arrays.
+- **Helpers included:** `jsonBuildObject`, `jsonArrayFrom`, `jsonObjectFrom`, `search.match()`,
+  `search.rank()`, cursor `.stream()`, transactions/savepoints, and `createKyselyLiveQueries()`.
 
 Full guide: [minnowdb.com/docs/adapters/kysely](https://minnowdb.com/docs/adapters/kysely/).
 

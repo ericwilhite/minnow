@@ -20,13 +20,8 @@ import type { PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
 import { isAggregateCall, isUnaryMinus } from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
-import {
-  intervalDomainParts,
-  intervalDomainValue,
-  externalSqlDomainValue,
-} from "../../engine/sql-domains.js";
 import { timestampLiteralSources } from "../../date-value.js";
-import { parseDate, timestampFromDate } from "../temporal.js";
+import { parseDate, parseIntervalFields, timestampFromDate } from "../temporal.js";
 import { parseTimestampLiteral } from "./timestamp-literals.js";
 import {
   baseType,
@@ -361,7 +356,7 @@ function signedNumberLiteral(expression: Expression): Typed | null {
       const text = sign(operand.exactText);
       return numberLiteral(Number(text), text, false);
     }
-    const parsed = parseDecimalText(String(externalSqlDomainValue(operand.value)));
+    const parsed = parseDecimalText(String(stripDomainPrefix(operand.value)));
     if (parsed !== null)
       return {
         expr: decimalLiteral(negative ? -parsed.coefficient : parsed.coefficient, parsed.scale),
@@ -372,11 +367,43 @@ function signedNumberLiteral(expression: Expression): Typed | null {
   return null;
 }
 
-function nativeInterval(fields: readonly [number, number, number]): ScalarExpr {
-  const [months, days, micros] = fields;
-  if (months < -2147483648 || months > 2147483647 || days < -2147483648 || days > 2147483647)
-    throw new PlanningError("interval out of range", "22015");
-  return intervalLiteral(months, days, BigInt(micros));
+const DOMAIN_PREFIX = "\u0000minnow-domain:";
+
+function stripDomainPrefix(value: unknown): unknown {
+  if (typeof value !== "string" || !value.startsWith(DOMAIN_PREFIX)) return value;
+  const body = value.slice(DOMAIN_PREFIX.length);
+  const sep = body.indexOf(":");
+  if (sep === -1) return value;
+  const kind = body.slice(0, sep);
+  const rest = body.slice(sep + 1);
+  if (kind === "numeric") {
+    const colon = rest.indexOf(":");
+    return colon === -1 ? rest : rest.slice(colon + 1);
+  }
+  return rest;
+}
+
+function parseNativeInterval(text: string): ScalarExpr {
+  const fields = parseIntervalFields(text);
+  if (fields === "overflow") throw new PlanningError("interval out of range", "22015");
+  return intervalLiteral(fields.months, fields.days, fields.micros);
+}
+
+function parseIntervalFromDomainValue(value: unknown): ScalarExpr {
+  if (typeof value === "string" && value.startsWith(`${DOMAIN_PREFIX}interval:`)) {
+    const body = value.slice(`${DOMAIN_PREFIX}interval:`.length);
+    const tagged = /^(-?\d+),(-?\d+),(-?\d+)$/u.exec(body);
+    if (tagged !== null) {
+      const months = Number(tagged[1]);
+      const days = Number(tagged[2]);
+      const micros = BigInt(tagged[3] ?? "0");
+      if (months < -2147483648 || months > 2147483647 || days < -2147483648 || days > 2147483647)
+        throw new PlanningError("interval out of range", "22015");
+      return intervalLiteral(months, days, micros);
+    }
+    return parseNativeInterval(body);
+  }
+  return parseNativeInterval(String(stripDomainPrefix(value)));
 }
 
 function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typed {
@@ -393,7 +420,7 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
     return { expr: timestampLiteral(micros, zoned), nullable: false, big: false };
   }
   if (expression.internalSqlValue === true && expression.sqlDomain !== undefined) {
-    const text = String(externalSqlDomainValue(value));
+    const text = String(stripDomainPrefix(value));
     const domain = expression.sqlDomain;
     switch (domain.kind) {
       case "numeric": {
@@ -416,9 +443,7 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
         // normalizer. It cannot supply their original number spelling to the raw JSON core.
         throw unsupported("function", "front-end materialized JSON without source spelling");
       case "interval": {
-        const fields = intervalDomainParts(value);
-        if (fields === undefined) throw unsupported("function", "interval without exact fields");
-        return { expr: nativeInterval(fields), nullable: false, big: false };
+        return { expr: parseIntervalFromDomainValue(value), nullable: false, big: false };
       }
       case "time":
       case "uuid": {
@@ -1214,13 +1239,11 @@ function lowerCall(
       const source = elapsed === undefined ? undefined : intervalArithmeticSource(elapsed);
       if (source === undefined || value === undefined)
         throw unsupported("function", "date_add without operator provenance");
-      const fields = intervalDomainParts(intervalDomainValue(source.text));
-      if (fields === undefined) throw unsupported("function", "interval without exact fields");
       return callFunction(
         source.subtract ? "sub" : "add",
         [
           lowerExpression(value, scope, state),
-          { expr: nativeInterval(fields), nullable: false, big: false },
+          { expr: parseNativeInterval(source.text), nullable: false, big: false },
         ],
         state,
       );

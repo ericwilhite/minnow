@@ -40,7 +40,8 @@ export type CallKernel =
   | "array"
   | "fts"
   | "concat"
-  | "volatile";
+  | "volatile"
+  | "sequence";
 
 export type Binding =
   | {
@@ -292,8 +293,8 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   to_date: { kernel: "temporalFn" },
   to_timestamp: { kernel: "temporalFn" },
 
-  nextval: refuse("sequences (come with DML)"),
-  currval: refuse("sequences (come with DML)"),
+  nextval: { kernel: "sequence" },
+  currval: { kernel: "sequence" },
   random: { kernel: "volatile" },
   gen_random_uuid: { kernel: "volatile" },
 };

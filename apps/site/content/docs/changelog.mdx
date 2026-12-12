@@ -4,9 +4,49 @@ description: Release notes, migration steps, and storage compatibility for every
 ---
 
 Release notes are listed newest first. Each entry names the packages published from that release
-commit; an omitted package did not change. Minnow is still in 0.x, so read an entry's migration
-notes before changing a pinned version. The [versioning guide](/docs/reference/versioning) explains the
-compatibility policy and release process.
+commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
+for the semver and stored-format compatibility policy.
+
+## 1.0.0 — December 12, 2026
+
+Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/react@1.0.0`,
+`@minnowdb/devtools@1.0.0`, `@minnowdb/export@1.0.0`.
+
+- **New 1.0 columnar engine & unified extent-space storage:** Replaces the 0.x block-store engine
+  with a single elected owner worker + SharedWorker broker, WAL + dual checksummed root and
+  log-header slots across OPFS (default) and IndexedDB (automatic fallback), lock-free MVCC
+  concurrent reads across and within tabs, automatic failover with an on-disk exactly-once request
+  ledger, and a single `memoryLimitBytes` governor (128 MiB default) with automatic disk spilling
+  for sorts, joins, aggregates, and windows.
+- **Expanded PostgreSQL 18.3 SQL parity (336 supported matrix forms, 15 fewer divergences):** Added
+  full `MERGE INTO`, `TRUNCATE TABLE`, `CREATE TABLE ... AS SELECT`, transactional DDL,
+  `ALTER TABLE ... ALTER COLUMN`, keyless SQL `UPDATE`/`DELETE`, `VARCHAR(n)` length enforcement,
+  POSIX regex & `SIMILAR TO`, SQL/JSON 2023 (`JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`,
+  `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`), arrays with 1-based subscripts,
+  `||` concatenation, and O(1) `= ANY($1)` / `> ALL($1)`, `GROUPING SETS`/`ROLLUP`/`CUBE`, general
+  recursive CTEs, ordered-set aggregates, `SERIAL` / `IDENTITY` / `nextval` / `currval` sequences,
+  and PostgreSQL-verified math, text, cast, and temporal/timezone functions.
+- **Stored-format reset (breaking):** 1.0 starts a new stored-format chain. Opening a 0.x database
+  name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without mutating
+  the 0.x store. Starting with 1.0.0, all future format changes upgrade automatically on open.
+- **Columnar-first `Result` & exact JS types (breaking):** `query()` / `execute()` take positional
+  `params` as the second argument and return `Result` (`.rows()`, `.tuples()`, `.column()`).
+  `BIGINT` returns `bigint` (`COUNT(*)` returns `number`), `TIMESTAMP`/`TIMESTAMPTZ` returns
+  microsecond ISO 8601 `string`, `BYTEA` (declared via `column.bytea()` in the schema DSL) returns
+  `Uint8Array`, and SQL arrays return JS arrays.
+- **Direct batch CRUD, triggers, integrity, deletion & snapshots:** Added `insert`/`upsert`/`update`/`delete`
+  batch methods with `ColumnarInput`, inline `BEGIN ... END` row triggers with PostgreSQL `AFTER`
+  - FK ordering, live `checkIntegrity()` (storage + streaming logical index verification), online
+    atomic `reindex()`, `memoryStats()`, `storageStats()`, wire-serialized `migrate()`, streaming
+    portable snapshots (`exportSnapshot`/`importSnapshot` + O(1) `readSnapshotSummary()`), and
+    lock-coordinated 1.0 storage deletion helpers (`deleteDatabase`, `deleteOpfsDatabase`,
+    `deleteIndexedDbDatabase`) plus `StoreConflictError` protection.
+- **Clean 1.0 exports & removed 0.x features:** Retired 0.x-only subpaths and `keyForwardRetentionMs`
+  / `mergeKey` / `resolveKey` — `UPDATE` on primary keys still cascades declared foreign keys
+  atomically — and removed manual 0.x compaction/GC configuration knobs. Added parser-only
+  `@minnowdb/core/query` for client-side SQL syntax diagnostics.
+
+---
 
 ## 0.20.1 — December 10, 2026
 

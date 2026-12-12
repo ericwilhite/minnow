@@ -23,6 +23,7 @@
     "opfs-run.ts",
     "live-run.ts",
     "published-worker.ts",
+    "legacy-worker.ts",
     "resilience.ts",
     "checkout-recovery.ts",
     "frozen-worker.ts",

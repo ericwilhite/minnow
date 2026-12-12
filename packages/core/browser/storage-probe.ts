@@ -1,9 +1,9 @@
 import { autoStoreTestHooks, forgetStoreChoice, openAutoStore } from "../dist/engine/auto-store.js";
-import { MinnowDatabase } from "@minnowdb/core";
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
-import { deleteOpfsDatabase, opfsDatabaseExists } from "@minnowdb/core/storage/opfs";
+import { MinnowDatabase } from "../src/index.js";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
+import { IndexedDbBlockStore } from "../src/storage/indexeddb.js";
+import { MemoryBlockStore } from "../src/storage/memory.js";
+import { deleteOpfsDatabase, opfsDatabaseExists } from "../src/storage/opfs/index.js";
 import { admitWriter } from "../dist/engine/write-coordinator.js";
 
 interface StorageProbeResult {
@@ -329,7 +329,7 @@ export async function runFailedStorageProbe(): Promise<StorageProbeResult> {
   const name = `probe-${crypto.randomUUID()}`;
   const root = await navigator.storage.getDirectory();
   const spawn = () =>
-    new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   let shadow: IndexedDbBlockStore | undefined;
   let seeded: MinnowDatabaseClient | undefined;
   let verifier: MinnowDatabaseClient | undefined;
@@ -392,7 +392,7 @@ export async function runFailedStorageProbe(): Promise<StorageProbeResult> {
 export async function runFailedIndexedDbProbe(): Promise<IndexedDbProbeResult> {
   const name = `idb-probe-${crypto.randomUUID()}`;
   const spawn = () =>
-    new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   try {
     const seeded = new MinnowDatabaseClient(spawn(), { store: { kind: "indexeddb", name } });
     try {
@@ -536,7 +536,7 @@ export async function runNativeIndexedDbGarbageCollectionRace(): Promise<Garbage
 export async function runNativeIndexedDbSequenceReopen(): Promise<IndexedDbSequenceResult> {
   const name = `sequence-${crypto.randomUUID()}`;
   const spawn = () =>
-    new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   let firstClient: MinnowDatabaseClient | undefined;
   let secondClient: MinnowDatabaseClient | undefined;
   let inspector: IndexedDbBlockStore | undefined;

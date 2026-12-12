@@ -182,6 +182,7 @@ import {
 import {
   compileExpr,
   DeferredInitPlanError,
+  PendingSequenceError,
   type CompileContext,
   type CallResolver,
 } from "./kernels/compile.js";
@@ -422,6 +423,7 @@ export function measureCompilerBuffers<T>(
           input,
           params: { slots: plan.parameters.map(nullParameter) },
           resolveCall: plan.resolveCall,
+          measuring: true,
         },
         charge,
       );
@@ -492,6 +494,9 @@ function instantiate<T>(
               input,
               ...(runtime.resolveCall === undefined ? {} : { resolveCall: runtime.resolveCall }),
               resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
+              sequences: runtime.request.sequences,
+              sequenceSession: runtime.request.sequenceSession,
+              recordSequenceLsn: (lsn) => runtime.recordSequenceLsn(lsn),
             },
             grant,
           );
@@ -2111,12 +2116,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         },
                       };
                     } catch (error) {
-                      if (!(error instanceof DeferredInitPlanError)) throw error;
+                      if (
+                        !(error instanceof DeferredInitPlanError) &&
+                        !(error instanceof PendingSequenceError)
+                      )
+                        throw error;
                       return (async () => {
-                        let nextSlot = error.slot;
+                        let next: DeferredInitPlanError | PendingSequenceError = error;
                         for (;;) {
                           arena.retireVarlen();
-                          await runtime.resolveInitPlan(nextSlot);
+                          if (next instanceof DeferredInitPlanError)
+                            await runtime.resolveInitPlan(next.slot);
+                          else await next.wait;
                           try {
                             return {
                               batch: {
@@ -2126,8 +2137,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                               },
                             };
                           } catch (retryError) {
-                            if (retryError instanceof DeferredInitPlanError) {
-                              nextSlot = retryError.slot;
+                            if (
+                              retryError instanceof DeferredInitPlanError ||
+                              retryError instanceof PendingSequenceError
+                            ) {
+                              next = retryError;
                               continue;
                             }
                             throw retryError;
@@ -2156,6 +2170,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         arena.retireVarlen();
                         if (error instanceof DeferredInitPlanError) {
                           await runtime.resolveInitPlan(error.slot);
+                          continue;
+                        }
+                        if (error instanceof PendingSequenceError) {
+                          await error.wait;
                           continue;
                         }
                         if (!(error instanceof ExpressionMemoryError)) throw error;

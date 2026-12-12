@@ -1,4 +1,4 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
 import { OPFS_LAYOUT_VERSION } from "../dist/storage/opfs/upgrades.js";
 
 type Kind = "indexeddb" | "opfs";
@@ -9,7 +9,7 @@ const EVENT_KEY = "supersede-run:event";
  * writer accepted but has not written — its limits would hold them for ten minutes.
  */
 export async function openOlderTab(kind: Kind, name: string): Promise<void> {
-  const worker = new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   const client = new MinnowDatabaseClient(worker, {
     store: { kind, name },
     databaseOptions: { autoCompact: false, autoCollect: false },
@@ -65,7 +65,7 @@ export async function afterReload(
   const event = sessionStorage.getItem(EVENT_KEY);
   const guarded = sessionStorage.getItem(`minnowdb:superseded-reload:${name}`) !== null;
   if (kind !== "opfs") return { event, guarded, rows: null };
-  const worker = new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   const client = new MinnowDatabaseClient(worker, { store: { kind, name } });
   try {
     const result = await client.query("SELECT COUNT(*) AS n FROM items");

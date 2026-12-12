@@ -1,7 +1,7 @@
 # @minnowdb/devtools
 
-An embeddable SQL console and database explorer for Minnow. Mount it as a floating development
-panel or an inline playground.
+An embeddable SQL console, table explorer, and snapshot panel for Minnow. Mount it as a floating
+drawer in development or inline inside an app.
 
 ```bash
 npm install @minnowdb/devtools
@@ -13,32 +13,16 @@ import { mountMinnowDevtools } from "@minnowdb/devtools";
 if (import.meta.env.DEV) mountMinnowDevtools(db);
 ```
 
-The panel can attach to `MinnowDatabase` or `MinnowDatabaseClient`.
-
-- Browse tables and views: columns with their declared SQL types, keys, indexes, foreign keys,
-  checks, and triggers.
-- Filter and sort with typed controls, cursor paging, and a live mode that updates the loaded
-  rows in place, keeping your scroll position and selection, whenever a commit changes them.
-- Follow a foreign key from a cell to its parent row, or from a row to the rows that reference
-  it, and read any row in full beside the grid.
-- Insert, edit, duplicate, and delete rows, with enum and boolean menus, and a confirmation that
-  spells out every change first.
-- Run SQL with catalog completion, inline diagnostics, scripts, run-the-selection, a row cap,
-  cancel, query plans, and results you can sort by clicking a header.
-- Copy or download results as CSV, JSON, or INSERT statements; save queries beside the history.
-- Read storage and maintenance statistics, and export or restore database snapshots.
-- Use `permissions: { write: false }` for a read-only panel.
-- Mount in React, Vue, Svelte, Solid, Astro, or plain HTML through the
-  `<minnow-devtools>` custom element.
-
-Keep the floating mount behind a development check so the package stays out of production builds.
-Use `mode: "inline"` when the panel is part of the application or documentation.
+- Attaches to any `MinnowDatabaseClient` or `MinnowDatabase`.
+- Interactive SQL editor with diagnostics, `EXPLAIN`, sortable results, CSV/JSON export, and query
+  history.
+- Table explorer with filtering, sorting, foreign-key navigation, live updates, and inline row
+  editing.
+- Live `storageStats()` inspection and portable snapshot export/restore.
+- Framework-agnostic `<minnow-devtools>` custom element (`defineMinnowDevtools()`),
+  `mode: "inline"`, and `permissions: { write: false }` read-only mode.
 
 Full guide and live demo: [minnowdb.com/docs/devtools](https://minnowdb.com/docs/devtools/).
-
-## Demo
-
-`packages/devtools/demo/` contains a small page backed by an in-memory database.
 
 ## License
 

@@ -1,153 +1,88 @@
 ---
-title: React
-description: Read Minnow live-query snapshots with React's concurrent external-store API.
+title: React hooks
+description: Bind Minnow live queries to React components with useLiveQuery, useSuspenseLiveQuery, and useLiveSelector.
 ---
 
-`@minnowdb/react` is a small adapter over the framework-neutral store implemented by every typed
-live query and keyed live query.
+`@minnowdb/react` gives you lightweight React hooks built on `useSyncExternalStore`. They work directly with both `db.liveQuery()` and `@minnowdb/kysely`'s live queries.
 
 ```bash
 npm install @minnowdb/react
 ```
 
-Create the query once, then pass it to `useLiveQuery`:
+## `useLiveQuery`
+
+Read the latest snapshot (`status`, `rows`, `error`) and re-render automatically when underlying tables change:
 
 ```tsx
-import { useEffect, useMemo } from "react";
+import { useMemo } from "react";
 import { useLiveQuery } from "@minnowdb/react";
+import { db } from "./db";
 
-function OpenOrders() {
-  const query = useMemo(
+export function PendingOrders() {
+  const store = useMemo(
     () =>
-      db
-        .selectFrom("orders")
-        .select(["order_id", "customer_id", "total"])
-        .where("status", "=", "open")
-        .$call(live),
+      db.liveQuery<{ order_id: number; total: string }>(
+        `SELECT order_id, total FROM orders WHERE status = 'pending' ORDER BY placed_at DESC LIMIT 50`,
+        [],
+        { key: "order_id" },
+      ),
     [],
   );
-  useEffect(() => () => query.close(), [query]);
 
-  const snapshot = useLiveQuery(query);
-  if (snapshot.status === "loading") return <p>Loading…</p>;
-  if (snapshot.status === "error") return <p>Could not refresh this view.</p>;
+  const snap = useLiveQuery(store);
+
+  if (snap.status === "loading") return <p>Loading orders…</p>;
+  if (snap.status === "error") return <p>Error: {snap.error.message}</p>;
+
   return (
     <ul>
-      {snapshot.rows.map((row) => (
-        <li key={row.order_id}>{row.customer_id}</li>
+      {snap.rows.map((order) => (
+        <li key={order.order_id}>
+          Order #{order.order_id}: ${order.total}
+        </li>
       ))}
     </ul>
   );
 }
 ```
 
-The hook uses React's concurrent-safe external-store primitive and the same stable snapshot for
-server rendering. Observation starts with the first subscriber and stops one task after the last
-cleanup, so StrictMode's unsubscribe and resubscribe on mount reuse the same engine subscription;
-duplicate subscriptions are independent leases. Keep the live manager and query stable across
-renders so a render does not create a new database subscription.
+<Callout title="Close stores when parameters change">
+  If a component creates a live store dynamically per prop (like `customerId`), close the previous
+  store in a `useEffect` cleanup so its subscription is freed on the worker.
+</Callout>
 
-## Suspense and stale-while-revalidate
+## Keeping previous rows while parameters change
 
-For a Suspense boundary, use the dedicated hook:
+Pass `{ staleWhileRevalidate: true }` to avoid loading flashes when the user switches filters or search terms:
 
 ```tsx
-import { Suspense } from "react";
+const snap = useLiveQuery(store, { staleWhileRevalidate: true });
+```
+
+While the new store is `"loading"`, `snap` keeps showing the previous store's rows until the new result arrives.
+
+## `useSuspenseLiveQuery`
+
+Use `useSuspenseLiveQuery` inside a `<Suspense>` boundary when you want React to suspend during the initial `"loading"` state. The returned snapshot is always settled (`"ready"` or `"error"`):
+
+```tsx
 import { useSuspenseLiveQuery } from "@minnowdb/react";
 
-function OpenOrders() {
-  const snapshot = useSuspenseLiveQuery(query);
-  if (snapshot.status === "error") return <p>Could not refresh this view.</p>;
-  return <OrderList rows={snapshot.rows} />;
-}
-
-function Page() {
-  return (
-    <Suspense fallback={<p>Loading…</p>}>
-      <OpenOrders />
-    </Suspense>
-  );
+function OrderCount({ store }: { store: typeof countStore }) {
+  const snap = useSuspenseLiveQuery(store);
+  if (snap.status === "error") return <span>Error loading count</span>;
+  return <span>{snap.rows[0]?.count ?? 0} orders</span>;
 }
 ```
 
-It calls the store's `refresh()` once per cold load and throws that shared promise until the query
-settles. The engine subscription that loaded the query is kept for the component when it commits,
-so the query runs and its result crosses from the worker once, not again on commit. A render that
-never commits releases that subscription after 30 seconds. Its return type excludes the `loading` snapshot. The equivalent lower-level call is
-`useLiveQuery(query, { suspense: true })`; a query used this way must implement `refresh()`.
+## `useLiveSelector`
 
-When switching between stable query objects, keep the last settled snapshot on screen while the
-new one loads:
-
-```tsx
-const snapshot = useLiveQuery(query, { staleWhileRevalidate: true });
-```
-
-The stale value is local to that hook instance and disappears as soon as the new query publishes
-`ready` or `error`. The options compose, so `{ suspense: true, staleWhileRevalidate: true }` keeps
-settled UI during a switch but still suspends on the first-ever load.
-
-`useLiveQuery` is generic over the query snapshot, so keyed changes require no second hook:
-
-```tsx
-const snapshot = useLiveQuery(orderChanges);
-if (snapshot.status === "ready") applyChanges(snapshot.changes);
-```
-
-## Rendering only what changed
-
-A live query keeps the object of every row that did not change between snapshots, and keeps the
-`rows` array itself when nothing changed. A list whose items are memoized on the row object
-re-renders only the rows that differ:
-
-```tsx
-const OrderRow = memo(function OrderRow({ row }: { row: typeof query.$inferRow }) {
-  return <li>{row.customer_id}</li>;
-});
-
-function OpenOrders() {
-  const snapshot = useLiveQuery(query);
-  if (snapshot.status !== "ready") return null;
-  return (
-    <ul>
-      {snapshot.rows.map((row) => (
-        <OrderRow key={row.order_id} row={row} />
-      ))}
-    </ul>
-  );
-}
-```
-
-For a component that needs one thing from a snapshot — a count, one row by key, the ids of a
-list — `useLiveSelector` re-renders only when that thing changes:
+Subscribe to a derived slice of a live query so a component only re-renders when its selected value changes (pass an optional `isEqual` comparer when returning derived objects or arrays):
 
 ```tsx
 import { useLiveSelector } from "@minnowdb/react";
 
-function OpenOrderCount() {
-  const count = useLiveSelector(query, {
-    select: (snapshot) => (snapshot.status === "ready" ? snapshot.rows.length : null),
-  });
-  return <span>{count ?? "…"}</span>;
-}
+const totalPending = useLiveSelector(ordersStore, {
+  select: (snap) => (snap.status === "ready" ? snap.rows.length : 0),
+});
 ```
-
-The selection is compared with `Object.is` by default. Pass `isEqual` when `select` builds a new
-value each time, such as an array of ids, so an equal selection keeps the previous value and the
-component stays put. The selector runs synchronously against the snapshot and may be an inline
-function; a new function re-selects, and `isEqual` decides whether the result counts as a change.
-
-Commits that change a table without changing a query's rows never reach the component at all: the
-engine compares before it invalidates, so neither hook sees a new snapshot.
-
-A commit that changes several queries updates them in the same turn, so a component reading a list
-and a detail view renders once with both up to date. That holds for queries whose adapter decodes
-the engine's result, such as the Kysely wrapper given its `db`; a query that re-executes itself
-updates when its own run finishes. After a rekey, a detail view can keep
-querying by the key it holds: `WHERE order_id = ?` with the old key still returns the row, and the
-row's `order_id` is the new key. See [Offline sync and rekeying](/docs/engine/rekeying). The
-planned 1.0 frees the old key at once, as PostgreSQL does, so a view that must work after the 1.0
-cutover switches to the new key when the rekey runs.
-
-See [Live queries](/docs/extensions/live-queries) for query construction, errors, keyed changes,
-windows, and teardown.

@@ -565,6 +565,9 @@ export async function runIndexAccess(
     input: rel.output.slice(0, rel.columns.length).map((c) => c.type),
     params: runtime.params,
     resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
+    sequences: runtime.request.sequences,
+    sequenceSession: runtime.request.sequenceSession,
+    recordSequenceLsn: (lsn) => runtime.recordSequenceLsn(lsn),
   };
   const keyGrant = await keyBudget();
   let keyLoan: Loan | null = null;

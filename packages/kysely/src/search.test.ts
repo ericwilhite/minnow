@@ -1,5 +1,5 @@
 import { MinnowDatabase, column, schema, table } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import type { Kysely } from "kysely";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { createKysely } from "./create-kysely.js";
@@ -34,8 +34,7 @@ function invalidSearchesAreRejected(db: Kysely<Catalogue>): void {
 
 describe("Kysely full-text search", () => {
   it("checks columns, binds query text, and returns a numeric rank", async () => {
-    const store = new MemoryBlockStore();
-    const database = new MinnowDatabase(store);
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(catalogueSchema);
     const db = createKysely({ driver: database, schema: catalogueSchema });
     expect(invalidSearchesAreRejected).toBeTypeOf("function");
@@ -92,6 +91,6 @@ describe("Kysely full-text search", () => {
     expect(await byPrice.execute()).toEqual([{ id: 1 }]);
 
     await db.destroy();
-    store.close();
+    await database.close();
   });
 });

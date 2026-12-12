@@ -28,7 +28,7 @@
       "id": "select.distinct-on",
       "status": "supported",
       "example": "SELECT DISTINCT ON (region) region, amount FROM rows ORDER BY region, amount DESC",
-      "notes": "PostgreSQL's DISTINCT ON (expressions) keeps the first row of each group in ORDER BY order. It lowers to ROW_NUMBER() OVER (PARTITION BY expressions ORDER BY \u2026) = 1 over the block, so ORDER BY may name output aliases and columns the select list omits, and LIMIT and OFFSET apply to the kept rows."
+      "notes": "PostgreSQL's DISTINCT ON (expressions) keeps the first row of each group in ORDER BY order. It lowers to ROW_NUMBER() OVER (PARTITION BY expressions ORDER BY …) = 1 over the block, so ORDER BY may name output aliases and columns the select list omits, and LIMIT and OFFSET apply to the kept rows."
     },
     {
       "id": "select.locking-clause",
@@ -46,7 +46,7 @@
       "id": "literal.string-spellings",
       "status": "supported",
       "example": "SELECT E'tab\\\\there' AS escaped, $$dollar 'quoted'$$ AS plain, 5. AS five, .5 AS half FROM rows",
-      "notes": "E'\u2026' strings take C-style backslash escapes (\\\\n, \\\\t, \\\\xHH, \\\\uHHHH, octal), $tag$\u2026$tag$ strings are taken verbatim, and 5. and .5 spell 5.0 and 0.5, as in PostgreSQL."
+      "notes": "E'…' strings take C-style backslash escapes (\\\\n, \\\\t, \\\\xHH, \\\\uHHHH, octal), $tag$…$tag$ strings are taken verbatim, and 5. and .5 spell 5.0 and 0.5, as in PostgreSQL."
     },
     {
       "id": "predicate.like-operators",
@@ -84,8 +84,8 @@
     {
       "id": "expression.round",
       "status": "supported",
-      "example": "SELECT ROUND(amount / 3, 2) AS thirds FROM rows",
-      "notes": "Over a double, precision truncates to an integer and clamps to 0..30, and halfway values round away from zero, matching SQLite. Over an exact NUMERIC the result is PostgreSQL's numeric ROUND: exact, half away from zero, a negative digit count rounds left of the decimal point, and a literal digit count is the result's display scale."
+      "example": "SELECT ROUND(CAST(amount AS NUMERIC) / 3, 2) AS thirds FROM rows",
+      "notes": "Matches PostgreSQL ROUND: 1-argument ROUND over double precision (ties to even) and 1- or 2-argument exact NUMERIC ROUND (half away from zero; negative digits round left of the decimal point)."
     },
     {
       "id": "literal.string",
@@ -334,13 +334,13 @@
       "id": "mutation.update-from",
       "status": "supported",
       "example": "UPDATE keyed SET score = r.amount FROM (SELECT 'x' AS name, 5 AS amount) r WHERE r.name = keyed.name",
-      "notes": "UPDATE \u2026 FROM joins extra sources \u2014 tables, views, or derived tables \u2014 to the target as PostgreSQL does; the assignments and predicates may read them. A target row matched by several source rows is updated once, from its first match."
+      "notes": "UPDATE … FROM joins extra sources — tables, views, or derived tables — to the target as PostgreSQL does; the assignments and predicates may read them. A target row matched by several source rows is updated once, from its first match."
     },
     {
       "id": "mutation.delete-using",
       "status": "supported",
       "example": "DELETE FROM keyed USING (SELECT 'y' AS name) gone WHERE gone.name = keyed.name",
-      "notes": "DELETE \u2026 USING joins extra sources to the target as PostgreSQL does; a target row matched by several source rows is deleted once."
+      "notes": "DELETE … USING joins extra sources to the target as PostgreSQL does; a target row matched by several source rows is deleted once."
     },
     {
       "id": "mutation.delete-any-parameter",
@@ -690,17 +690,17 @@
     },
     {
       "id": "window.frame-range-integer-fractional",
-      "status": "supported",
+      "status": "unsupported",
       "example": "SELECT COUNT(*) OVER (ORDER BY CAST(amount AS INTEGER) RANGE 1.5 PRECEDING) AS recent FROM rows",
-      "notes": "Public RANGE distances use double precision and accept a fractional numeric literal over an integer ordering key. PostgreSQL rejects this numeric-offset/integer-key combination with 0A000. Exact NUMERIC RANGE execution belongs only to the unexported rebuild core."
+      "notes": "PostgreSQL rejects a fractional numeric RANGE offset over an integer ordering key with 0A000; Minnow 1.0 refuses it the same way.",
+      "error": "RANGE with offset PRECEDING/FOLLOWING is not supported for column type integer and offset type numeric"
     },
     {
       "id": "window.frame-parameter-offset",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT COUNT(*) OVER (ORDER BY amount ROWS $1 PRECEDING) AS recent FROM rows",
       "params": [1],
-      "error": "Expected number, found 1",
-      "notes": "Public frame offsets must be numeric literals. PostgreSQL accepts a bound parameter here; Minnow refuses it at parse time, before parameter binding. This also applies to RANGE and GROUPS offsets."
+      "notes": "Parameterized ROWS, RANGE, and GROUPS frame offsets are bound at execution time, matching PostgreSQL."
     },
     {
       "id": "window.frame-range-interval-offset",
@@ -719,15 +719,15 @@
     {
       "id": "window.frame-negative-offset",
       "status": "unsupported",
-      "example": "SELECT amount, SUM(amount) OVER (ORDER BY amount RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) AS windowed FROM rows WHERE amount < 0",
-      "error": "frame starting offset must not be negative",
-      "notes": "Negative RANGE offsets are rejected at parse time, including empty or NULL-only input and LIMIT 0. PostgreSQL validates during non-NULL key comparison and can return without error if none is needed. Minnow says \"frame starting offset must not be negative\"; PostgreSQL says \"invalid preceding or following size in window function\" (22013). PostgreSQL uses 22004 for NULL offsets. When a window executes, both reject negative ROWS/GROUPS offsets before reading input. PostgreSQL can avoid that initialization under LIMIT 0; Minnow still validates the literals while parsing."
+      "example": "SELECT amount, SUM(amount) OVER (ORDER BY amount RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) AS windowed FROM rows",
+      "error": "frame offset must not be negative or NaN",
+      "notes": "Negative or NaN window frame offsets are rejected with SQLSTATE 22013, matching PostgreSQL."
     },
     {
       "id": "window.frame-range-offset-double-precision",
       "status": "unsupported",
       "example": "SELECT amount, SUM(amount) OVER (ORDER BY amount RANGE BETWEEN 1e400 PRECEDING AND CURRENT ROW) AS windowed FROM rows",
-      "error": "RANGE frame offsets outside double precision are not supported",
+      "error": "RANGE offset is out of range for double precision",
       "notes": "A positive RANGE offset must fit a double: one past its range (1e400) or nearer zero than it can hold (1e-400) is refused, never rounded to infinity or zero. Over a NUMERIC key PostgreSQL runs both. Over a DOUBLE PRECISION key PostgreSQL 18 raises 22003 (out of range for double precision) for both signs; Minnow raises this refusal for a positive offset and 'frame starting offset must not be negative' (22013) for a negative one."
     },
     {
@@ -837,10 +837,9 @@
     },
     {
       "id": "mutation.update-keyless",
-      "status": "unsupported",
+      "status": "supported",
       "example": "UPDATE rows SET amount = 1",
-      "error": "UPDATE requires a table with a unique key",
-      "notes": "Deliberate: mutation segments address rows by unique key, so tables without one cannot be updated or deleted through any API."
+      "notes": "SQL UPDATE and DELETE work on both keyed and keyless tables via internal row identity."
     },
     {
       "id": "trigger.create-after",
@@ -892,7 +891,7 @@
       "id": "expression.integer-division",
       "status": "supported",
       "example": "SELECT 7 / 2 AS quotient, -7 / 2 AS negative, 7.0 / 2 AS exact, CAST(amount AS INTEGER) / 2 AS half FROM rows",
-      "notes": "Non-constant integer addition, subtraction, and multiplication throw RangeError outside the JavaScript safe-integer range. SUM and AVG over integer-typed arguments refuse an unsafe partial sum, including windows. DOUBLE PRECISION arguments retain approximate floating-point accumulation even for whole-valued inputs. Cast inputs to NUMERIC for larger exact results. Division follows PostgreSQL's typing. Two integer operands \u2014 INTEGER, BIGINT, or SMALLINT columns, integer constants, COUNT, integer CASTs, and integer arithmetic or aggregates over them \u2014 divide as integers, truncating toward zero: 7 / 2 is 3 and -7 / 2 is -3. A double, NUMERIC, or decimal constant operand makes the quotient fractional: 7.0 / 2 is 3.5. A bound parameter takes the type of its integer partner, so id / $1 truncates when $1 is bound to an integer."
+      "notes": "Non-constant integer addition, subtraction, and multiplication throw RangeError outside the JavaScript safe-integer range. SUM and AVG over integer-typed arguments refuse an unsafe partial sum, including windows. DOUBLE PRECISION arguments retain approximate floating-point accumulation even for whole-valued inputs. Cast inputs to NUMERIC for larger exact results. Division follows PostgreSQL's typing. Two integer operands — INTEGER, BIGINT, or SMALLINT columns, integer constants, COUNT, integer CASTs, and integer arithmetic or aggregates over them — divide as integers, truncating toward zero: 7 / 2 is 3 and -7 / 2 is -3. A double, NUMERIC, or decimal constant operand makes the quotient fractional: 7.0 / 2 is 3.5. A bound parameter takes the type of its integer partner, so id / $1 truncates when $1 is bound to an integer."
     },
     {
       "id": "expression.untyped-arithmetic",
@@ -903,8 +902,8 @@
     {
       "id": "expression.modulo",
       "status": "supported",
-      "example": "SELECT amount % 3 AS remainder FROM rows",
-      "notes": "Division and remainder by zero are NULL, matching SQLite."
+      "example": "SELECT CAST(amount AS INTEGER) % 3 AS remainder FROM rows",
+      "notes": "Integer and exact NUMERIC remainder; remainder by zero raises 22012, matching PostgreSQL."
     },
     {
       "id": "expression.cast",
@@ -963,8 +962,8 @@
     {
       "id": "function.numeric-core",
       "status": "supported",
-      "example": "SELECT NULLIF(amount, 3) AS n, GREATEST(amount, 5) AS g, LEAST(amount, 5) AS l, FLOOR(amount) AS f, CEILING(amount) AS c, MOD(amount, 4) AS m, POWER(2, 3) AS p, SQRT(16) AS s FROM rows",
-      "notes": "GREATEST/LEAST ignore NULL arguments, matching PostgreSQL."
+      "example": "SELECT NULLIF(amount, 3) AS n, GREATEST(amount, 5) AS g, LEAST(amount, 5) AS l, FLOOR(amount) AS f, CEILING(amount) AS c, MOD(CAST(amount AS INTEGER), 4) AS m, POWER(2, 3) AS p, SQRT(16) AS s FROM rows",
+      "notes": "GREATEST/LEAST ignore NULL arguments and numeric overloads follow PostgreSQL typing."
     },
     {
       "id": "function.string-extended",
@@ -975,7 +974,7 @@
       "id": "function.extract",
       "status": "supported",
       "example": "SELECT EXTRACT(year FROM joined) AS y, EXTRACT(dow FROM joined) AS d FROM rows WHERE joined IS NOT NULL",
-      "notes": "Fields: year, quarter, month, week (ISO), day, hour, minute, second, epoch, dow \u2014 all in UTC. SQLite spells this strftime."
+      "notes": "Fields: year, quarter, month, week (ISO), day, hour, minute, second, epoch, dow — all in UTC. SQLite spells this strftime."
     },
     {
       "id": "aggregate.distinct-argument",
@@ -1029,7 +1028,7 @@
       "status": "supported",
       "setup": ["INSERT INTO keyed (name, score, bonus) VALUES ('z', 5, NULL)"],
       "example": "MERGE INTO keyed k USING (SELECT 'z' AS name, 9 AS score) s ON k.name = s.name WHEN MATCHED THEN UPDATE SET score = s.score WHEN NOT MATCHED THEN INSERT (name, score) VALUES (s.name, s.score)",
-      "notes": "One pass over the source decides each row's branch, and the branches apply as batched writes inside a single write scope \u2014 atomic, and firing the same triggers the equivalent INSERT, UPDATE, and DELETE would. The match must equate the target's unique key with a source value, which is how rows are addressed. Matching PostgreSQL, two source rows cannot act on one target row. MATCHED BY SOURCE, MATCHED BY TARGET, and RETURNING are not supported."
+      "notes": "One pass over the source decides each row's branch, and the branches apply as batched writes inside a single write scope — atomic, and firing the same triggers the equivalent INSERT, UPDATE, and DELETE would. The match must equate the target's unique key with a source value, which is how rows are addressed. Matching PostgreSQL, two source rows cannot act on one target row. MATCHED BY SOURCE, MATCHED BY TARGET, and RETURNING are not supported."
     },
     {
       "id": "transaction.begin",
@@ -1055,13 +1054,13 @@
       "id": "transaction.session-settings",
       "status": "supported",
       "example": "SET search_path TO public",
-      "notes": "SET [SESSION | LOCAL] name TO value, SET TRANSACTION \u2026, and RESET name are accepted and ignored: an embedded single-session engine has no search path, timeouts, encodings, or isolation levels to configure, and drivers and migration tools issue these on every connection. SET TIME ZONE accepts only UTC, because every datetime is an instant in UTC; another zone is refused rather than silently ignored."
+      "notes": "SET [SESSION | LOCAL] name TO value, SET TRANSACTION …, and RESET name are accepted and ignored: an embedded single-session engine has no search path, timeouts, encodings, or isolation levels to configure, and drivers and migration tools issue these on every connection. SET TIME ZONE accepts only UTC, because every datetime is an instant in UTC; another zone is refused rather than silently ignored."
     },
     {
       "id": "transaction.show-setting",
       "status": "supported",
       "example": "SHOW server_version",
-      "notes": "SHOW returns the engine's fixed answer for the settings drivers and tools read on connection \u2014 search_path, server_version, timezone, transaction_isolation, client_encoding, and the like \u2014 as one row. An unknown setting is an error, as in PostgreSQL."
+      "notes": "SHOW returns the engine's fixed answer for the settings drivers and tools read on connection — search_path, server_version, timezone, transaction_isolation, client_encoding, and the like — as one row. An unknown setting is an error, as in PostgreSQL."
     },
     {
       "id": "transaction.commit",
@@ -1206,7 +1205,7 @@
       "id": "datetime.localtime",
       "status": "supported",
       "example": "SELECT LOCALTIME IS NOT NULL AS ticking",
-      "notes": "LOCALTIME reads as an 'HH:MM:SS' string of the current UTC time, like SQLite's CURRENT_TIME \u2014 Minnow has no session time zone, where PostgreSQL renders the session-local wall clock."
+      "notes": "LOCALTIME reads as an 'HH:MM:SS' string of the current UTC time, like SQLite's CURRENT_TIME — Minnow has no session time zone, where PostgreSQL renders the session-local wall clock."
     },
     {
       "id": "predicate.row-comparison",
@@ -1237,7 +1236,7 @@
       "id": "literal.exact-decimal",
       "status": "supported",
       "example": "SELECT 1.000000000000000000000000 / 3 = CAST('0.333333333333333333333333' AS NUMERIC) AS exact_thirds",
-      "notes": "Decimal constants keep their exact digits, as PostgreSQL's NUMERIC typing does. Arithmetic among constants is exact \u2014 0.1 + 0.2 is 0.3 \u2014 and a quotient's scale follows the operands' written scales. A result that reads back identically from a JavaScript number is returned as a number; one the number boundary would visibly round is returned as an exact decimal string."
+      "notes": "Decimal constants keep their exact digits, as PostgreSQL's NUMERIC typing does. Arithmetic among constants is exact — 0.1 + 0.2 is 0.3 — and a quotient's scale follows the operands' written scales. A result that reads back identically from a JavaScript number is returned as a number; one the number boundary would visibly round is returned as an exact decimal string."
     },
     {
       "id": "literal.big-integer",
@@ -1339,7 +1338,7 @@
       "id": "json.row-reference",
       "status": "supported",
       "example": "SELECT r.region, JSON_AGG(r ORDER BY r.amount) AS rows_doc, JSON_AGG(ROW_TO_JSON(r) ORDER BY r.amount) AS row_docs FROM (SELECT region, amount FROM rows) r GROUP BY r.region",
-      "notes": "A table alias used as a value is the row as a JSON object with the source's columns in order, as PostgreSQL treats it \u2014 the shape json_agg(agg) and to_json(obj) take in Kysely's jsonArrayFrom and jsonObjectFrom. Datetime members render as to_json renders them: ISO 8601, with a +00:00 offset for a TIMESTAMPTZ column and none for a TIMESTAMP column."
+      "notes": "A table alias used as a value is the row as a JSON object with the source's columns in order, as PostgreSQL treats it — the shape json_agg(agg) and to_json(obj) take in Kysely's jsonArrayFrom and jsonObjectFrom. Datetime members render as to_json renders them: ISO 8601, with a +00:00 offset for a TIMESTAMPTZ column and none for a TIMESTAMP column."
     },
     {
       "id": "json.value",
@@ -1394,9 +1393,10 @@
     },
     {
       "id": "json.arrow-untyped",
-      "status": "supported",
+      "status": "unsupported",
       "example": "SELECT '{\"a\": {\"b\": [\"x\", \"y\"]}}' -> 'a' -> 'b' ->> 1 AS second_item",
-      "notes": "Like Minnow's SQL/JSON functions, the arrows accept ordinary JSON text and stored JSON/JSONB values directly; PostgreSQL requires a json-typed document to resolve the operator."
+      "notes": "PostgreSQL requires a typed JSON or JSONB document for -> and ->>; cast text literals to JSON or JSONB first.",
+      "error": "function json_get(unknown, unknown) is not unique"
     },
     {
       "id": "ddl.create-table-if-not-exists",
@@ -1459,7 +1459,7 @@
       "id": "type.interval-arithmetic",
       "status": "unsupported",
       "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total",
-      "error": "Date arithmetic requires a date or datetime value",
+      "error": "The executor does not support add(interval, interval)",
       "notes": "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates and timestamps, but an interval + interval result is refused."
     },
     {
@@ -1522,8 +1522,8 @@
     {
       "id": "mutation.upsert-expression",
       "status": "supported",
-      "example": "INSERT INTO keyed (name, score) VALUES ('x', 2) ON CONFLICT (name) DO UPDATE SET score = score + EXCLUDED.score",
-      "notes": "Assignments may read the stored target row, the proposed EXCLUDED row, parameters, constants, CASE, and scalar functions. All conflicting updates and fresh inserts execute in one write scope; one statement cannot affect the same existing key twice. Aggregates, windows, subqueries, and conflict-key reassignment are rejected."
+      "example": "INSERT INTO keyed (name, score) VALUES ('x', 2) ON CONFLICT (name) DO UPDATE SET score = keyed.score + EXCLUDED.score",
+      "notes": "Target columns in DO UPDATE are qualified by the target table name alongside EXCLUDED, matching PostgreSQL."
     },
     {
       "id": "mutation.upsert-update-where",
@@ -1540,11 +1540,10 @@
     },
     {
       "id": "transaction.ddl-inside",
-      "status": "unsupported",
+      "status": "supported",
       "setup": ["BEGIN"],
       "example": "CREATE TABLE inside (id INTEGER PRIMARY KEY)",
-      "error": "CREATE TABLE is not allowed inside a transaction",
-      "notes": "Schema statements are refused inside BEGIN \u2026 COMMIT: the catalog commits outside the scope, so a rollback could not take them back. Run DDL outside a transaction; migration tools that wrap migrations in one need that step split out."
+      "notes": "Schema changes run inside BEGIN … COMMIT and roll back atomically on ROLLBACK."
     },
     {
       "id": "transaction.lock-table",
@@ -1632,7 +1631,7 @@
       "id": "aggregate.ordered-set",
       "status": "supported",
       "example": "SELECT region, percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median, percentile_disc(0.5) WITHIN GROUP (ORDER BY amount DESC) AS upper_median, mode() WITHIN GROUP (ORDER BY active) AS usual FROM rows GROUP BY region",
-      "notes": "PERCENTILE_CONT(f) interpolates between the two inputs around position f \u00d7 (n \u2212 1) and returns a double; PERCENTILE_DISC(f) returns the first input at or past fraction f of the sorted group; MODE() returns the most frequent input, a tie going to the one that sorts first. NULL inputs are ignored, an empty group is NULL, and a fraction outside 0..1 is an error. The array-of-fractions forms, FILTER, and hypothetical-set aggregates (rank(x) WITHIN GROUP) are not supported."
+      "notes": "PERCENTILE_CONT(f) interpolates between the two inputs around position f × (n − 1) and returns a double; PERCENTILE_DISC(f) returns the first input at or past fraction f of the sorted group; MODE() returns the most frequent input, a tie going to the one that sorts first. NULL inputs are ignored, an empty group is NULL, and a fraction outside 0..1 is an error. The array-of-fractions forms, FILTER, and hypothetical-set aggregates (rank(x) WITHIN GROUP) are not supported."
     },
     {
       "id": "aggregate.corr",
@@ -1661,24 +1660,22 @@
     },
     {
       "id": "array.concat",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT ARRAY[1, 2] || ARRAY[3] AS combined",
-      "error": "PostgreSQL array concatenation (||) is not supported",
-      "notes": "PostgreSQL's array || array and array || element are structural concatenation. Minnow refuses || whenever either operand is an array rather than inventing a text concatenation PostgreSQL does not have."
+      "notes": "Array concatenation (||) supports array || array and element concatenation, matching PostgreSQL."
     },
     {
       "id": "json.concat",
       "status": "unsupported",
       "example": "SELECT CAST('{\"a\":1}' AS JSONB) || CAST('{\"b\":2}' AS JSONB) AS merged",
-      "error": "PostgreSQL JSONB concatenation (||) is not supported",
+      "error": "Not supported yet (function): JSONB concatenation",
       "notes": "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || whenever either operand is JSONB rather than inventing a text concatenation PostgreSQL does not have."
     },
     {
       "id": "json.object-agg",
-      "status": "unsupported",
-      "example": "SELECT json_object_agg(region, amount) AS doc FROM rows",
-      "error": "Unsupported function: json_object_agg",
-      "notes": "json_object_agg / jsonb_object_agg are not supported; json_agg of json_build_object pairs is the usual substitute."
+      "status": "supported",
+      "example": "SELECT json_object_agg(region, amount) AS doc FROM dims",
+      "notes": "Aggregates key/value pairs into a JSON object; NULL keys raise 22004, matching PostgreSQL."
     },
     {
       "id": "json.mutation-functions",
@@ -1744,7 +1741,7 @@
       "status": "supported",
       "setup": ["CREATE TABLE doomed (a INTEGER)"],
       "example": "DROP TABLE doomed",
-      "notes": "Takes the table's rows, catalog record, full-text index, and triggers. The blocks are retired through the commit rather than deleted, so a reader pinned to an older version keeps resolving them and the lease-aware collector reclaims them later. Refused while a view reads the table or another table's trigger writes to it \u2014 both would be left pointing at something that is not there. DROP TABLE CASCADE is refused too: nothing cascades, because there are no dependent objects to reach."
+      "notes": "Takes the table's rows, catalog record, full-text index, and triggers. The blocks are retired through the commit rather than deleted, so a reader pinned to an older version keeps resolving them and the lease-aware collector reclaims them later. Refused while a view reads the table or another table's trigger writes to it — both would be left pointing at something that is not there. DROP TABLE CASCADE is refused too: nothing cascades, because there are no dependent objects to reach."
     },
     {
       "id": "ddl.create-view",
@@ -1762,7 +1759,7 @@
       "id": "ddl.check-constraint",
       "status": "supported",
       "example": "CREATE TABLE checked (a INTEGER NOT NULL CHECK (a > 0), CONSTRAINT small CHECK (a < 100))",
-      "notes": "A row condition over the table's own columns, evaluated by the writer on every path that writes a row \u2014 insert, upsert, and update, which is checked against its post-image. A constraint fails only when it evaluates to false, so SQL's unknown passes: NULL satisfies CHECK (a > 0) unless the column is also NOT NULL."
+      "notes": "A row condition over the table's own columns, evaluated by the writer on every path that writes a row — insert, upsert, and update, which is checked against its post-image. A constraint fails only when it evaluates to false, so SQL's unknown passes: NULL satisfies CHECK (a > 0) unless the column is also NOT NULL."
     },
     {
       "id": "expression.cast-postfix",
@@ -1828,8 +1825,8 @@
       "id": "expression.interval-values",
       "status": "unsupported",
       "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total FROM rows",
-      "error": "Date arithmetic requires a date or datetime value",
-      "notes": "Interval-valued arithmetic between intervals \u2014 interval + interval, interval * number, justify_days \u2014 is not supported. timestamp - timestamp, date - date, date \u00b1 integer, and a date or timestamp \u00b1 an interval are; see expression.timestamp-minus-timestamp."
+      "error": "The executor does not support add(interval, interval)",
+      "notes": "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, date ± integer, and a date or timestamp ± an interval are; see expression.timestamp-minus-timestamp."
     },
     {
       "id": "expression.date-minus-date",
@@ -1873,8 +1870,8 @@
       "id": "expression.row-constructor-value",
       "status": "unsupported",
       "example": "SELECT ROW(1, 2) AS pair FROM rows",
-      "error": "Unsupported function: ROW",
-      "notes": "A row constructor as a value is not supported; row comparisons ((a, b) = (1, 2), (a, b) IN (\u2026)) are."
+      "error": "Not supported yet (function): bare record output",
+      "notes": "A row constructor as a value is not supported; row comparisons ((a, b) = (1, 2), (a, b) IN (…)) are."
     },
     {
       "id": "function.math-extended",
@@ -2020,7 +2017,7 @@
       "id": "mutation.insert-do-nothing-any-key",
       "status": "supported",
       "example": "INSERT INTO keyed (name, score) VALUES ('x', 9), ('z', 1) ON CONFLICT DO NOTHING",
-      "notes": "A DO NOTHING without a conflict target skips rows that collide on any unique constraint \u2014 the key or a UNIQUE column \u2014 including an earlier row of the same statement, as PostgreSQL does; Kysely's onConflict((oc) => oc.doNothing()) emits this spelling. DO UPDATE still names its target."
+      "notes": "A DO NOTHING without a conflict target skips rows that collide on any unique constraint — the key or a UNIQUE column — including an earlier row of the same statement, as PostgreSQL does; Kysely's onConflict((oc) => oc.doNothing()) emits this spelling. DO UPDATE still names its target."
     },
     {
       "id": "select.wildcard-with-expressions",
@@ -2117,15 +2114,15 @@
       "id": "mutation.update-row-value-subquery",
       "status": "unsupported",
       "example": "UPDATE keyed SET (score, bonus) = (SELECT 1, 2) WHERE name = 'x'",
-      "error": "UPDATE SET (columns) = (SELECT \u2026) is not supported",
-      "notes": "A row-value assignment from a sub-SELECT is not supported; assign each column from its own scalar subquery, or join the source with UPDATE \u2026 FROM."
+      "error": "UPDATE SET (columns) = (SELECT …) is not supported",
+      "notes": "A row-value assignment from a sub-SELECT is not supported; assign each column from its own scalar subquery, or join the source with UPDATE … FROM."
     },
     {
       "id": "mutation.returning-source-columns",
       "status": "unsupported",
       "example": "UPDATE keyed SET score = r.amount FROM (SELECT 'x' AS name, 5 AS amount) r WHERE r.name = keyed.name RETURNING keyed.name, r.amount",
       "error": "RETURNING qualifier must name the target table",
-      "notes": "PostgreSQL's RETURNING may also read the sources UPDATE \u2026 FROM and DELETE \u2026 USING join; Minnow's RETURNING reads the target's rows only. Select the source values in a separate query."
+      "notes": "PostgreSQL's RETURNING may also read the sources UPDATE … FROM and DELETE … USING join; Minnow's RETURNING reads the target's rows only. Select the source values in a separate query."
     },
     {
       "id": "mutation.text-assignment",
@@ -2171,11 +2168,10 @@
     },
     {
       "id": "ddl.foreign-key-set-default",
-      "status": "unsupported",
+      "status": "supported",
       "setup": ["CREATE TABLE default_parents (id INTEGER PRIMARY KEY, label TEXT NOT NULL)"],
       "example": "CREATE TABLE default_children (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES default_parents(id) ON DELETE SET DEFAULT)",
-      "error": "SET DEFAULT is not supported; use SET NULL or CASCADE",
-      "notes": "SET DEFAULT would rewrite orphaned references to the column's default value at delete time; Minnow implements RESTRICT, CASCADE, and SET NULL. The statement is rejected at parse, before touching the catalog."
+      "notes": "ON DELETE SET DEFAULT rewrites orphaned child references to the column default."
     },
     {
       "id": "ddl.alter-table-rename",
@@ -2192,10 +2188,9 @@
     },
     {
       "id": "ddl.alter-column",
-      "status": "unsupported",
+      "status": "supported",
       "example": "ALTER TABLE keyed ALTER COLUMN score SET DEFAULT 7",
-      "error": "Expected ADD, found ALTER",
-      "notes": "ALTER COLUMN forms are not supported; see ddl.alter-table-rename."
+      "notes": "ALTER TABLE … ALTER COLUMN SET/DROP DEFAULT and SET/DROP NOT NULL are supported."
     },
     {
       "id": "ddl.add-constraint",
@@ -2214,21 +2209,20 @@
       "id": "ddl.create-table-like",
       "status": "unsupported",
       "example": "CREATE TABLE copied (LIKE keyed)",
-      "error": "Unsupported column type: keyed",
-      "notes": "CREATE TABLE \u2026 (LIKE other) is not supported; spell the columns out, or CREATE TABLE AS SELECT for a data copy."
+      "error": "type \"keyed\" does not exist",
+      "notes": "CREATE TABLE … (LIKE other) is not supported; spell the columns out, or CREATE TABLE AS SELECT for a data copy."
     },
     {
       "id": "ddl.serial-non-key",
-      "status": "unsupported",
+      "status": "supported",
       "example": "CREATE TABLE ticketed (id INTEGER PRIMARY KEY, seq SERIAL)",
-      "error": "Auto-increment requires the unique key column: seq",
-      "notes": "SERIAL and GENERATED \u2026 AS IDENTITY are supported on the primary key only; a sequence-fed non-key column is refused."
+      "notes": "SERIAL and GENERATED … AS IDENTITY are supported on both primary key and non-key columns."
     },
     {
       "id": "ddl.bytea",
       "status": "unsupported",
       "example": "CREATE TABLE blobs (id INTEGER PRIMARY KEY, body BYTEA)",
-      "error": "Unsupported column type: BYTEA",
+      "error": "type \"bytea\" does not exist",
       "notes": "BYTEA columns and bytea literals, casts, and functions (encode, decode, sha256) are not supported; store binary data as base64 or hex TEXT."
     },
     {
@@ -2239,10 +2233,9 @@
     },
     {
       "id": "ddl.foreign-key-on-update-restrict",
-      "status": "unsupported",
+      "status": "supported",
       "example": "CREATE TABLE child (id INTEGER PRIMARY KEY, parent TEXT REFERENCES keyed (name) ON UPDATE RESTRICT)",
-      "error": "a rekey always moves its references",
-      "notes": "ON UPDATE RESTRICT, NO ACTION, SET NULL, and SET DEFAULT are refused: a reference always follows its parent's rekey. Use ON UPDATE CASCADE or leave the clause out."
+      "notes": "Explicit ON UPDATE RESTRICT, NO ACTION, SET NULL, SET DEFAULT, and CASCADE are all supported."
     },
     {
       "id": "ddl.foreign-key-not-enforced",
@@ -2297,14 +2290,14 @@
       "status": "unsupported",
       "example": "SELECT setval('numbering', 10) FROM rows",
       "error": "Unsupported function: setval",
-      "notes": "setval, currval, and ALTER SEQUENCE are not supported; nextval and CREATE SEQUENCE are."
+      "notes": "setval and ALTER SEQUENCE are not supported; CREATE SEQUENCE, nextval, and currval are."
     },
     {
       "id": "ddl.alter-type",
       "status": "unsupported",
       "example": "ALTER TYPE mood ADD VALUE 'meh'",
       "error": "Expected TABLE, found TYPE",
-      "notes": "ALTER TYPE and DROP TYPE are not supported; CREATE TYPE \u2026 AS ENUM is, and the schema DSL widens enum values through migrate()."
+      "notes": "ALTER TYPE and DROP TYPE are not supported; CREATE TYPE … AS ENUM is, and the schema DSL widens enum values through migrate()."
     },
     {
       "id": "ddl.domain",
@@ -2332,7 +2325,7 @@
       "status": "unsupported",
       "example": "CREATE FUNCTION one() RETURNS integer AS $$ SELECT 1 $$ LANGUAGE sql",
       "error": "Expected TABLE, found FUNCTION",
-      "notes": "CREATE FUNCTION and CREATE TRIGGER \u2026 EXECUTE FUNCTION are not supported; triggers take an inline BEGIN \u2026 END body of INSERT, UPDATE, and DELETE statements."
+      "notes": "CREATE FUNCTION and CREATE TRIGGER … EXECUTE FUNCTION are not supported; triggers take an inline BEGIN … END body of INSERT, UPDATE, and DELETE statements."
     },
     {
       "id": "ddl.exclude-constraint",
@@ -2379,21 +2372,21 @@
       "id": "predicate.regex-backreferences",
       "status": "unsupported",
       "example": "SELECT 'aa' ~ '(a)\\1'",
-      "error": "pattern backreferences are unsupported",
+      "error": "The executor does not support regular expression backreference",
       "notes": "Pattern backreferences are refused explicitly; numbered backreferences remain supported in REGEXP_REPLACE replacement text."
     },
     {
       "id": "predicate.regex-lookaround",
       "status": "unsupported",
       "example": "SELECT 'ab' ~ '(?=a)a'",
-      "error": "lookaround and inline flags are unsupported",
+      "error": "The executor does not support regular expression lookaround or inline flag",
       "notes": "Lookaround and inline regex flags are refused. Use the supported function flags or rewrite the predicate."
     },
     {
       "id": "predicate.regex-nongreedy",
       "status": "unsupported",
       "example": "SELECT 'aaa' ~ 'a+?'",
-      "error": "repeated or non-greedy quantifiers are unsupported",
+      "error": "The executor does not support regular expression non-greedy quantifier",
       "notes": "Non-greedy regex quantifiers are refused. Supported matching chooses the leftmost, longest result."
     }
   ]

@@ -7,7 +7,6 @@ import {
   SnapshotSourceChangedError,
 } from "../snapshot-errors.js";
 import { WritePathFailedError } from "../access/write-path.js";
-import { DurableFormatError } from "../durable-format.js";
 import { ManifestCorruptionError } from "../format/bytes.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 /**
@@ -34,17 +33,121 @@ import {
   StoreConflictError,
 } from "../storage-errors.js";
 import {
+  DurableFormatError,
   OwnerUnresponsiveError,
   RequestExpiredError,
   SessionLostError,
   DatabaseReplacedError,
 } from "../errors.js";
-import {
-  rehydrateError,
-  serializeError,
-  type ErrorRegistry,
-  type SerializedError,
-} from "../../worker-protocol/index.js";
+export interface WireError {
+  name: string;
+  message: string;
+  stack?: string;
+  props?: Record<string, unknown>;
+  domException?: true;
+  cause?: WireError;
+}
+
+export type ErrorRegistry = ReadonlyMap<string, new (...args: never[]) => Error>;
+
+const MAX_SERIALIZED_CAUSE_DEPTH = 8;
+
+const builtinErrorNames = new Set([
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "EvalError",
+  "URIError",
+  "AggregateError",
+]);
+
+function serializeWireError(error: unknown, depth = 0): WireError {
+  if (typeof DOMException !== "undefined" && error instanceof DOMException) {
+    return {
+      name: error.name,
+      message: error.message,
+      domException: true,
+      ...(typeof error.stack === "string" ? { stack: error.stack } : {}),
+    };
+  }
+  if (!(error instanceof Error)) {
+    return { name: "Error", message: String(error) };
+  }
+  const props: Record<string, unknown> = {};
+  for (const key of Object.keys(error)) {
+    if (key === "name" || key === "message" || key === "stack" || key === "cause") continue;
+    const value = (error as unknown as Record<string, unknown>)[key];
+    try {
+      structuredClone(value);
+      props[key] = value;
+    } catch {
+      // Drop non-cloneable fields so postMessage succeeds.
+    }
+  }
+  const cause =
+    error.cause === undefined || depth >= MAX_SERIALIZED_CAUSE_DEPTH
+      ? undefined
+      : serializeWireError(error.cause, depth + 1);
+  return {
+    name: error.name,
+    message: error.message,
+    ...(error.stack === undefined ? {} : { stack: error.stack }),
+    ...(Object.keys(props).length === 0 ? {} : { props }),
+    ...(cause === undefined ? {} : { cause }),
+  };
+}
+
+function rehydrateWireError(serialized: WireError, registry: ErrorRegistry): Error {
+  const cause =
+    serialized.cause === undefined ? undefined : rehydrateWireError(serialized.cause, registry);
+  if (serialized.domException === true) {
+    const exception = new DOMException(serialized.message, serialized.name);
+    if (cause !== undefined) {
+      Object.defineProperty(exception, "cause", {
+        value: cause,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return exception;
+  }
+  const constructor = registry.get(serialized.name);
+  let error: Error;
+  if (constructor !== undefined) {
+    error = Object.create(constructor.prototype as object) as Error;
+  } else if (builtinErrorNames.has(serialized.name)) {
+    const builtin = (globalThis as Record<string, unknown>)[serialized.name];
+    error =
+      typeof builtin === "function"
+        ? (Object.create((builtin as { prototype: object }).prototype) as Error)
+        : new Error(serialized.message);
+  } else {
+    error = new Error(serialized.message);
+  }
+  Object.defineProperty(error, "message", {
+    value: serialized.message,
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(error, "name", {
+    value: serialized.name,
+    writable: true,
+    configurable: true,
+  });
+  if (serialized.stack !== undefined) {
+    Object.defineProperty(error, "stack", {
+      value: serialized.stack,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (cause !== undefined) {
+    Object.defineProperty(error, "cause", { value: cause, writable: true, configurable: true });
+  }
+  if (serialized.props !== undefined) Object.assign(error, serialized.props);
+  return error;
+}
 
 /** Defined once for every track (next/errors.ts, next/storage-errors.ts); re-exported for the client API. */
 export {
@@ -64,11 +167,9 @@ export {
   StoreConflictError,
 };
 
-export type WireError = SerializedError;
-
-export const toWireError = (error: unknown): WireError => serializeError(error);
+export const toWireError = (error: unknown): WireError => serializeWireError(error);
 export const fromWireError = (error: WireError, registry: ErrorRegistry): Error =>
-  rehydrateError(error, registry);
+  rehydrateWireError(error, registry);
 
 /**
  * The write had already committed (its reply was lost with a connection, and the retry was

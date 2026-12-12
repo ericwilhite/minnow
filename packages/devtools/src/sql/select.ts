@@ -1,4 +1,4 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { findColumn, type TableInfo } from "../explorer/catalog.js";
 import { renderFilters, type Filter } from "../explorer/filters.js";
 import { sqlColumn, sqlIdentifier, sqlLiteral } from "./literal.js";

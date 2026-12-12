@@ -6,7 +6,8 @@ import { benchmarkErrorMessage } from "../cleanup";
  * deterministic, so oracles run over tables regenerated in memory rather than rows read
  * back from any engine — the same inputs every engine received.
  */
-import type { DatabaseRow } from "@minnowdb/core";
+import type { Value } from "@minnowdb/core";
+type DatabaseRow = Record<string, Value | Date>;
 import { commerceEntities, generateEntityBatch, type EntityDefinition } from "../benchmark";
 import { loadDriver, requireMaterialization, type EngineSession } from "../engines/session";
 import type {

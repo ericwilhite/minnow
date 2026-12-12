@@ -1,7 +1,7 @@
-import { MinnowDatabase } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
-import { StorageUnresponsiveError } from "@minnowdb/core/storage/contracts";
-import { attachDatabaseWorker, exposeDatabase } from "@minnowdb/core/worker-host";
+import { MinnowDatabase } from "../src/index.js";
+import { MemoryBlockStore } from "../src/storage/memory.js";
+import { StorageUnresponsiveError } from "../src/storage/types.js";
+import { attachDatabaseWorker, exposeDatabase } from "../src/engine/worker-host.js";
 
 class SlowClosingDatabase extends MinnowDatabase {
   override async close(): Promise<void> {

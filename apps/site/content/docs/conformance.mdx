@@ -1,68 +1,31 @@
 ---
 title: SQL compatibility checks
-description: How Minnow verifies supported PostgreSQL forms and database behavior.
+description: How Minnow verifies SQL accuracy, PostgreSQL compatibility, crash safety, and multi-tab resilience.
 ---
 
-Minnow keeps SQL support in machine-readable files that drive both the
-[PostgreSQL compatibility page](/docs/sql/feature-matrix) and the test suite. A documented example
-cannot pass in the docs while failing in the engine.
+Minnow doesn't rely on hand-picked unit tests alone. Every change runs against differential oracles, randomized state-machine simulators, and real browsers across both OPFS and IndexedDB.
 
-## SQL checks
+## How we test Minnow
 
-- Every supported read example runs through both query executors. Their rows and output-column
-  metadata are compared even when the result is empty.
-- PostgreSQL-compatible reads are compared with PGlite. SQLite provides a second comparison where
-  its syntax and behavior match.
-- PostgreSQL-compatible writes replay a seeded mutation script against both SQLite and PGlite,
-  comparing statement outcomes, affected-row counts, `RETURNING`, trigger effects, and the final
-  table after every statement.
-- Compatible DDL must execute in Minnow and parse in PostgreSQL.
-- Every excluded form must fail with its documented error.
-- Forms neither external engine can represent have explicit expected-result checks instead of a
-  silent oracle exemption.
-- Every SQL fence in the SELECT, DML, DDL, full-text, transaction, and schema guides executes
-  exactly as published against its required schema.
-- SQLLogicTest adds thousands of database-neutral queries for joins, expressions, ordering, NULL
-  behavior, and result checking — in Node, and again inside Chromium, Firefox, and WebKit over
-  real IndexedDB and OPFS.
-- A seeded interaction-plan simulator drives DDL, DML, transactions, indexes, concurrent rounds,
-  faults, reopens, and maintenance across several connections against a shadow model, in Node
-  over every store and across real browser tabs.
+- **Machine-readable compatibility matrix:** Every supported and unsupported SQL feature is tracked in `@minnowdb/core/sql-feature-matrix.json` and rendered on the [PostgreSQL compatibility](/docs/sql/feature-matrix) page.
+- **PostgreSQL differential testing (PGlite):** SQL queries, DML, constraints, triggers, JSONB, and window functions are executed against PGlite and checked row-for-row and type-for-type, including error SQLSTATEs.
+- **SQLLogicTest:** Thousands of database-neutral queries run in Node and in real Chromium, Firefox, and WebKit browsers over both OPFS and IndexedDB.
+- **Randomized interaction simulator:** Seeded property tests (`fast-check` + shadow model) interleave reads, writes, rollbacks, savepoints, schema migrations, index invalidations, and tight memory caps — every failure reproduces deterministically with `MINNOW_SEED`.
+- **Crash, corruption, and multi-tab failover suites:** Real-browser Playwright suites exercise abrupt worker kills, hung-owner recovery, 3+ tab failover storms, torn root slots, corrupted log headers, concurrent `checkIntegrity()`/`reindex()`, and 0.x legacy database refusal on both OPFS and IndexedDB.
+- **Live documentation checks:** The SQL examples in [Reading data](/docs/sql/select) and the home-page console run directly against the retail dataset in CI, and the TypeScript playground snippets compile and run against the published `.d.ts` declarations.
 
-Each matrix entry describes one checked form. It does not promise every PostgreSQL variation.
-Differences such as exact decimals and JSON values returning strings are named in the
-[compatibility page](/docs/sql/feature-matrix) and its JSON profile.
+## Running the test suites locally
 
-## Database checks
+If you're contributing to Minnow or verifying a build from source:
 
-SQL results are one part of database correctness. Separate suites cover:
+| Command                                                                           | What it runs                                                                                  |
+| --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `npm run check:fast`                                                              | Static checks + unit tests affected by your diff (also runs on `git push`).                   |
+| `npm run check`                                                                   | Full format, typecheck, lint, build, API contract, SQLLogicTest, and unit test suite.         |
+| `npm run typecheck`                                                               | Full monorepo TypeScript build + `scripts`, `browser`, and `browser-tests` checks.            |
+| `npm run test:browser:library`                                                    | Real-browser Playwright library & differential suites.                                        |
+| `npx playwright test --config playwright.next-owner.config.ts --project chromium` | Real-browser multi-tab failover, concurrency stress, and storage resiliency/integrity suites. |
+| `npm run api:check`                                                               | Verifies every public package export matches the checked declaration snapshot.                |
+| `npm run version:check`                                                           | Verifies workspace versions, `versions.json`, and `changelog.mdx` stay in sync.               |
 
-- concurrent writes, crashes, compaction, and garbage collection;
-- stored block and snapshot compatibility;
-- storage faults and quota failures;
-- IndexedDB, OPFS, workers, and package entry points in Chromium, Firefox, and WebKit;
-- every packed library installed in an isolated TypeScript/Vite consumer and run in Chromium;
-- memory and storage convergence;
-- seeded performance regression checks.
-
-The [browser benchmarks](/benchmarks) check every answer before measuring it. They run on the
-visitor's machine and do not use published result captures.
-
-## Run the checks
-
-```bash
-npm test
-npm run test:sql:standard
-npm run test:sql:full
-npm run test:simulator:full
-npm run simulate:interactions
-npm run benchmark:gate
-npm run soak:memory
-npm run test:browser
-npm run test:consumer
-npm run check:release
-```
-
-Use [Testing and benchmarks](/docs/reference/testing) for the purpose and scope of every command.
-The [v1 support policy](/docs/reference/support) turns those checks into the API, browser,
-stored-data, and performance contract for a stable release.
+Want to measure performance on your own hardware? Run the live browser benchmarks at [/benchmarks](/benchmarks).

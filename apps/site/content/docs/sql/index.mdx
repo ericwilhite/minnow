@@ -1,209 +1,117 @@
 ---
 title: Running SQL
-description: The four calls that execute statements, how parameters bind, and what comes back.
+description: Run queries, writes, cursors, and prepared statements with parameterized PostgreSQL-style SQL.
 ---
 
-Minnow accepts PostgreSQL-style SQL for one embedded database. Every statement goes through
-one of four methods. They differ in what they return, not in what they can run. The executable
-[feature matrix](/docs/sql/feature-matrix) lists the exact compatible surface, differences, and
-extensions.
+Every database handle (`MinnowDatabaseClient` and `MinnowDatabase`) exposes the same SQL methods, whether it runs locally in memory or talks to a shared owner worker across tabs.
 
-| Call                               | Use it for                                    | Returns                                  |
-| ---------------------------------- | --------------------------------------------- | ---------------------------------------- |
-| `query(sql, options?)`             | `SELECT`                                      | `{ rows, columns, columnDomains }`       |
-| `execute(sql, params?, options?)`  | Any statement, including DDL and writes       | A result whose `kind` says what happened |
-| `explain(sql)`                     | Understanding a plan                          | The optimized plan as text               |
-| `runStatement(compiled, options?)` | Re-running a statement compiled ahead of time | Same as `execute`                        |
+## Choose the right method
 
-## Reading
+| Method                               | Use it for                                                                                            | Returns                                        |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `db.query(sql, params?, options?)`   | Read-only `SELECT` queries. Runs lock-free in parallel alongside writes and other reads.              | `Promise<Result<TRow>>`                        |
+| `db.execute(sql, params?, options?)` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE`, `ALTER`, `DROP`, and `RETURNING` writes. | `Promise<Result<TRow>>`                        |
+| `db.cursor(sql, params?, options?)`  | Streaming large `SELECT` results one bounded frame at a time without loading everything into memory.  | `Cursor<TRow>` (`AsyncIterable<Result<TRow>>`) |
+| `db.prepare(sql, options?)`          | Compiling a statement once and running it many times with different parameters.                       | `Promise<PreparedStatement>`                   |
+| `db.explain(sql, options?)`          | Inspecting the query plan before optimizing a query.                                                  | `Promise<ExplainDescription>`                  |
+
+<Callout title="Use query() for reads">
+  `query()` rejects non-read statements and bypasses your session's write queue so reads never wait
+  behind autocommit batch writes or other queries. See [Transactions &
+  concurrency](/docs/engine/transactions).
+</Callout>
+
+## Parameters (`$1`, `$2`, ...)
+
+Always pass values through positional parameters rather than building SQL strings:
 
 ```ts
-const { rows, columns } = await db.query(`
-  SELECT category, ROUND(SUM(line_total)::NUMERIC, 2) AS revenue
-  FROM order_items i
-  JOIN products p ON p.product_id = i.product_id
-  GROUP BY category
-  ORDER BY revenue DESC
-`);
+const result = await db.query(
+  `SELECT order_id, total
+   FROM orders
+   WHERE customer_id = $1 AND status = ANY($2)
+   ORDER BY placed_at DESC`,
+  [42, ["completed", "shipped"]],
+);
 ```
 
-`rows` is an array of plain objects in result order. Values arrive as their JavaScript
-equivalents: numbers as `number`, `TIMESTAMPTZ` and `TIMESTAMP` as `Date`, `BOOLEAN` as `boolean`, and SQL `NULL`
-as `null`. Exact decimals, JSON/JSONB, UUIDs, arrays, `DATE`, `TIME`, intervals, and enums arrive
-as strings so no precision or domain value is lost. `columns` lists the result names, and the
-positionally aligned `columnDomains` identifies logical domains such as JSON, UUID, and DATE —
-enough to render headers or parse JSON without inspecting a single value.
+- Parameters are 1-indexed (`$1`, `$2`, …) and can be reused multiple times in the same query.
+- Accepted parameter values (`Param`): `null`, `boolean`, `number`, `bigint`, `string`, `Date` (converted to UTC microsecond timestamp), `Uint8Array`, and nested arrays of these values.
+- Use `= ANY($1)` to match against an array parameter cleanly.
 
-`query` accepts only statements that produce rows. Hand it an `INSERT` and it throws rather than
-silently writing.
+## Working with `Result` (columnar-first)
 
-## Parameters
-
-PostgreSQL-style placeholders are `$1`, `$2` by position. Minnow also accepts `?` in order as an
-adapter-friendly extension. Bind through `params`; never concatenate values into the text.
+Results arrive as zero-copy columnar frames. Row objects are only materialized when you ask for them:
 
 ```ts
-await db.query("SELECT * FROM orders WHERE status = $1 AND total >= $2", {
-  params: ["completed", 50],
-});
-
-await db.execute("UPDATE orders SET status = $2 WHERE order_id = $1", [1001, "refunded"]);
-```
-
-This matters for speed as well as safety. Compiled plans are cached on the statement text, so a
-parameterized statement is parsed, planned, and optimized once and then re-bound per execution.
-Interpolating values produces a new statement string every time and throws that work away.
-
-A statement's placeholders must all be bound: passing too few or too many is an error, not a
-silently-null column.
-
-A value is `null`, a boolean, a number, a string, or a `Date`. An IN list of any length binds to
-one placeholder as a JavaScript array, through PostgreSQL's `= ANY($1)`:
-
-```ts
-await db.query("SELECT order_id, total FROM orders WHERE order_id = ANY($1)", {
-  params: [[1001, 1002, 1005]],
-});
-
-await db.execute("DELETE FROM carts WHERE cart_id = ANY($1::int[])", [staleCartIds]);
-```
-
-The statement text stays the same whatever the list's length, so its plan is cached once, and the
-members bind exactly as `order_id IN (1001, 1002, 1005)` would: a key or index lookup, block
-pruning, and the vectorized membership test all apply. `<> ALL($1)` is `NOT IN`, and the other
-comparisons (`> ANY`, `<= ALL`, …) work too. An empty array matches nothing under `ANY` and
-everything under `ALL`; a `null` array compares as `NULL`. An array binds only as the operand of
-`ANY` or `ALL`, and its members must be scalars — a nested array is refused.
-
-## Fixed compilation and value limits
-
-SQL compilation happens before a query has an execution-memory account, and scalar functions can
-allocate before a sort or join gets a chance to spill. Minnow therefore refuses these inputs at a
-fixed boundary:
-
-| Input                                                 |                                                                 Limit |
-| ----------------------------------------------------- | --------------------------------------------------------------------: |
-| SQL text                                              |                                                  1,048,576 characters |
-| Tokens in one statement                               |                                                                16,384 |
-| Nested SQL syntax                                     |                                                            128 levels |
-| Parameter positions                                   |                                                                 4,096 |
-| `LIKE` / `SIMILAR TO` / regex / full-text search text |                                                     16,384 characters |
-| Work in one `LIKE` / `SIMILAR TO` / regex match       |                                         8,388,608 deterministic steps |
-| A NUMERIC input significand or precision              |                                                        100,000 digits |
-| A string created by a scalar function                 |                                                  1,048,576 characters |
-| A JSON, JSONB, or ARRAY value                         | 65,536 values and names, 128 levels, and 1,048,576 encoded characters |
-| A value tokenized for full-text search                |                                                     16,384 characters |
-
-These are safety limits, not cache tuning. Inputs are checked before tokenization, structural pattern
-compilation, JSON parsing, padding, or other expanding work. Pattern matching uses a glob walker or
-Thompson NFA for LIKE/SIMILAR TO. Boolean regex checks walk capture-free states and share
-failed states across possible match starts within the existing memory ceiling. Completed-start
-cache entries can be dropped when that ceiling is reached. Regex substring and replacement use a bounded interpreter with
-leftmost-longest selection. Both paths charge every transition against the same fixed work
-ceiling. Regex also limits compiled and visited states to 65,536, capture groups to 32, and
-repetition bounds to 1,000.
-Exceeding any bound throws instead of hanging or returning an approximate answer. Plain selection and cursor streaming do not apply the scalar-result
-limit to an existing stored string. All accepted SQL, pattern, JSON, and full-text strings must also
-be well-formed Unicode; an unpaired UTF-16 surrogate is rejected instead of being silently replaced
-during UTF-8 persistence.
-
-The corresponding `MAX_SQL_*` constants are exported from `@minnowdb/core` so an application can
-validate editor or API input without copying the numbers.
-
-Compilation cannot create lifetime growth either. The plan and statement caches each retain at
-most 512 entries per database, and catalog-state, pattern, full-text-term, collation, and compiled-check
-caches have smaller fixed entry or byte ceilings. Accepted SQL or constraint text longer than
-16,384 characters is compiled normally but not cached. Closing the database clears its
-per-database resident caches; process-global helper caches remain within their fixed bounds.
-
-## Writing
-
-`execute` returns a tagged union, so the result tells you what the statement did:
-
-```ts
-const result = await db.execute(
-  "UPDATE orders SET status = 'refunded' WHERE order_id = $1 RETURNING order_id, total",
-  [1001],
+const res = await db.query<{ order_id: number; total: string }>(
+  `SELECT order_id, total FROM orders LIMIT 100`,
 );
 
-if (result.kind === "update") {
-  result.rowCount; // rows changed
-  result.version; // the version this commit published
-  result.returnedRows; // present because of RETURNING
+// 1. Plain row objects (lazy & cached)
+const rows = res.rows(); // [{ order_id: 1, total: "42.50" }, ...]
+
+// 2. Positional row arrays (great when two columns share a name)
+const tuples = res.tuples(); // [[1, "42.50"], ...]
+
+// 3. Zero-copy columnar view (fastest for charts, grids, and numeric work)
+const orderIds = res.column("order_id"); // { kind: "int32", values: Int32Array, validity }
+
+// Metadata
+console.log(res.command); // "SELECT"
+console.log(res.rowCount); // 100
+console.log(res.affectedRows); // null for SELECT, number for INSERT/UPDATE/DELETE
+console.log(res.columns); // [{ name: "order_id", sqlType: "integer", nullable: false, type }, ...]
+```
+
+If a query returns two columns with the same name, `res.column(name)` and `res.values(name)` throw `AmbiguousResultColumnError`, while `res.rows()` keeps the last column with that name — alias duplicates with `AS` or read them by position with `res.tuples()` or `res.column(index)`.
+
+## Streaming with cursors
+
+When a query might return tens of thousands of rows, iterate frame by frame with `cursor()`:
+
+```ts
+const cursor = db.cursor<{ order_id: number; total: string }>(
+  `SELECT order_id, total FROM orders ORDER BY order_id`,
+  [],
+  { frameRows: 1000 },
+);
+
+for await (const frame of cursor) {
+  for (const row of frame.rows()) {
+    processRow(row);
+  }
 }
 ```
 
-The kinds are `rows`, `insert`, `update`, `delete`, `merge`, `transaction`, `set`, `create-table`,
-`create-type`, `create-sequence`, `add-column`, `drop-column`, `drop-table`, `create-index`, `drop-index`,
-`create-view`, `drop-view`, `create-trigger`, and `drop-trigger`.
-Row-writing kinds carry `rowCount` and the published `version`; `returnedRows` appears only when
-the statement had a `RETURNING` clause. `TRUNCATE` reports as a `delete`; `SET` and `RESET`
-return `{ kind: "set", action, name }`, and `SHOW` returns `rows`.
+Breaking out of `for await` closes the cursor automatically on the owner and releases its memory.
 
-`execute` also takes the engine controls a `query` does, as a third optional argument:
-`execute(sql, params?, { signal?, onStats?, memoize?, executionMemoryBudgetBytes? })`. A SELECT
-honors all of them through the query pipeline; every other statement checks `signal` once before
-it starts running, so an already-aborted `execute` never mutates anything.
+## Prepared statements
 
-## Compiling once, running many times
-
-When the same statement runs in a loop, compile it once and skip even the plan-cache lookup:
+When you run the same query repeatedly in a loop, prepare it once so parsing and planning happen upfront:
 
 ```ts
-import { bindStatementParameters, compileStatement } from "@minnowdb/core/query";
-
-const statement = compileStatement("INSERT INTO events (id, kind) VALUES ($1, $2)");
-for (const event of batch) {
-  await db.runStatement(bindStatementParameters(statement, [event.id, event.kind]));
-}
-```
-
-For bulk loading, prefer [`insertBatch`](/docs/engine#bulk-writes), which takes rows or columns
-directly and never touches the parser.
-
-## Result caching, and turning it off
-
-A statement re-run over data that has not changed is answered from a memo rather than executed
-again. The memo is validated against the catalog before it is served, so it can never return a
-stale answer — a commit anywhere in the tables the statement reads invalidates it. Statements
-that are not a function of the data are never memoized: those reading the clock
-(`CURRENT_TIMESTAMP`, `NOW()`), `RANDOM()` or `GEN_RANDOM_UUID()`, or a sequence (`NEXTVAL`,
-`CURRVAL`), and any query run with an explicit `version`, memory budget, or spill option.
-
-That is what you want in an application and exactly what you do not want in a benchmark:
-
-```ts
-// Measures execution. Without `memoize: false` a timing loop measures the cache.
-await db.query(sql, { memoize: false });
-```
-
-## Multiple statements
-
-One call runs one statement. To make several SQL statements land together — or fail together —
-open a transaction:
-
-```ts
-await db.execute("BEGIN");
+const stmt = await db.prepare(`SELECT name, price FROM products WHERE sku = $1`);
 try {
-  await db.execute("UPDATE stock SET on_hand = on_hand - $1 WHERE sku = $2", [1, sku]);
-  await db.execute("INSERT INTO shipments (sku, shipped_at) VALUES ($1, $2)", [sku, new Date()]);
-  await db.execute("COMMIT");
-} catch (error) {
-  await db.execute("ROLLBACK");
-  throw error;
+  const a = await stmt.query(["SKU-100"]);
+  const b = await stmt.query(["SKU-200"]);
+} finally {
+  stmt.close();
 }
 ```
 
-Statements inside see earlier writes from the same transaction. `ROLLBACK` discards them all.
-Schema changes are refused inside a transaction, and one left untouched for 30 seconds rolls back
-automatically. When you are using the batch APIs instead of SQL, a
-[`write()` scope](/docs/engine/transactions#batch-write-scopes) gives you the same all-or-nothing
-result and ends with its callback.
+Prepared statements automatically re-prepare after a worker failover or schema change.
 
-## What the language covers
+## Cancellation
 
-Joins, subqueries, recursive CTEs, window functions, set operations, grouping sets, `RETURNING`,
-upserts, triggers, and full-text search. The [PostgreSQL compatibility page](/docs/sql/feature-matrix)
-lists every documented supported form, difference, extension, and exclusion. Each example runs in
-the engine's test suite. [SQL compatibility checks](/docs/conformance) explains the comparisons
-with PGlite, SQLite, and SQLLogicTest.
+Every SQL method accepts `{ signal?: AbortSignal }`:
+
+```ts
+const controller = new AbortController();
+const promise = db.query(`SELECT * FROM orders ORDER BY total DESC`, [], {
+  signal: controller.signal,
+});
+controller.abort();
+```
+
+Aborting stops execution promptly on the worker and frees its memory grant.

@@ -26,9 +26,10 @@ import {
 } from "./literals.js";
 import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
-import { compileCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
+import { compileNativeCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
 import { identityOptionsText } from "../../engine/catalog-ddl-sources.js";
-import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
+import type { ColumnDefault, SimpleDataType, SqlDomain } from "../../storage/types.js";
+import { dateMilliseconds } from "../../date-value.js";
 import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-source.js";
 import {
   ENUM_LABEL_LIMIT,
@@ -119,7 +120,7 @@ function checkColumns(
   name: string,
   columns: ReadonlyArray<{ readonly name: string }>,
 ): number[] {
-  const expression = compileWithDeclaredTypes(() => compileCheckExpression(sql, name));
+  const expression = compileWithDeclaredTypes(() => compileNativeCheckExpression(sql, name));
   const names = [...new Set(ruleReferences(expression).map((reference) => reference.name))];
   return positionsOf(names, columns, `CHECK ${name}`);
 }
@@ -271,7 +272,7 @@ export function tableInput(
     )
       throw new PlanningError("identity column type must be smallint, integer, or bigint", "22023");
     if (source === "schema" && front.defaultValue !== undefined)
-      validateColumnDefault(
+      validateSchemaColumnDefault(
         {
           ...front,
           nullable: front.nullable === true,
@@ -1713,4 +1714,67 @@ export function tryLowerNativeDdl(
   }
 
   return null;
+}
+
+function validateSchemaColumnDefault(
+  column: {
+    name: string;
+    type: SimpleDataType;
+    integer?: true;
+    sqlDomain?: SqlDomain;
+    nullable: boolean;
+    isUniqueKey: boolean;
+    enumValues?: readonly string[];
+  },
+  defaultValue: ColumnDefault,
+): void {
+  switch (defaultValue.kind) {
+    case "autoincrement":
+      if (column.type !== "number")
+        throw new TypeError(`Auto-increment requires a number column: ${column.name}`);
+      if (!column.isUniqueKey)
+        throw new TypeError(`Auto-increment requires the unique key column: ${column.name}`);
+      return;
+    case "expression":
+      if (
+        typeof defaultValue.sql !== "string" ||
+        defaultValue.sql.length === 0 ||
+        defaultValue.sql.trim() !== defaultValue.sql
+      )
+        throw new TypeError(`Default SQL must be a trimmed non-empty expression: ${column.name}`);
+      return;
+    case "literal": {
+      const value = defaultValue.value;
+      const numericDomain = column.sqlDomain?.kind === "numeric";
+      const correctType =
+        column.type === "datetime"
+          ? value instanceof Date && Number.isFinite(dateMilliseconds(value))
+          : numericDomain
+            ? typeof value === "number" || typeof value === "string"
+            : typeof value === column.type;
+      if (!correctType)
+        throw new TypeError(`Default literal must be a ${column.type}: ${column.name}`);
+      if (typeof value === "number" && !Number.isFinite(value))
+        throw new TypeError(`Default literal must be finite: ${column.name}`);
+      if (column.integer === true && !Number.isSafeInteger(value))
+        throw new TypeError(`Default literal must be a safe integer: ${column.name}`);
+      if (
+        column.enumValues !== undefined &&
+        typeof value === "string" &&
+        !column.enumValues.includes(value)
+      )
+        throw new TypeError(`Default must be one of the enum values: ${column.name}`);
+      if (
+        column.sqlDomain?.kind === "enum" &&
+        typeof value === "string" &&
+        !column.sqlDomain.values.includes(value)
+      )
+        throw new TypeError(`Default must be one of the enum values: ${column.name}`);
+      return;
+    }
+    default:
+      throw new TypeError(
+        `Unknown default kind: ${String((defaultValue as { kind?: unknown }).kind)}`,
+      );
+  }
 }

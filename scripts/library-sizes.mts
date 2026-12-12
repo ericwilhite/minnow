@@ -34,9 +34,9 @@ export const ENGINES: EngineSpec[] = [
     entry: "@minnowdb/core",
     entrySource:
       'export { MinnowDatabase } from "@minnowdb/core"; ' +
-      'export { OpfsBlockStore } from "@minnowdb/core/storage/opfs";',
+      'export { createOpfsBackend } from "@minnowdb/core/storage/opfs";',
     runtimeAssets: [],
-    note: "The main engine plus its larger durable adapter (OPFS). Plain JavaScript; nothing else to fetch.",
+    note: "The 1.0 engine plus its OPFS durable backend. Plain JavaScript; no Wasm or runtime data files to fetch.",
   },
   {
     id: "sqlite",

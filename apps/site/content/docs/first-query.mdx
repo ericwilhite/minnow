@@ -1,9 +1,9 @@
 ---
-title: Your first query
-description: Create a table, write rows, and read them back — all in SQL.
+title: Quickstart
+description: Open a database, create a table, insert rows, run a grouped query, and inspect the query plan.
 ---
 
-Everything below runs in a browser tab. Nothing is sent anywhere.
+You can try every SQL example in these docs right now in the [home-page console](/#console) — it comes preloaded with a sample retail dataset. Or follow the five steps below in your own app.
 
 <Steps>
 
@@ -11,122 +11,114 @@ Everything below runs in a browser tab. Nothing is sent anywhere.
 
 ### Open a database
 
+For quick experiments or tests, open an in-memory database. For real browser apps, use the [worker setup](/docs/installation#standard-browser-setup-recommended) so storage stays durable and off the UI thread.
+
 ```ts
 import { MinnowDatabase } from "@minnowdb/core";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 
-const db = new MinnowDatabase(await IndexedDbBlockStore.open({ name: "shop" }));
+const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
 ```
 
 </Step>
 
 <Step>
 
-### Create tables
+### Create a table
 
-DDL is SQL like everything else. `PRIMARY KEY` declares the table's row-addressing unique key —
-the column that `UPDATE`, `DELETE`, and upserts address rows through. One inline `UNIQUE` column
-can serve the same role.
+Use `execute()` for DDL (`CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`) and writes.
 
 ```ts
-await db.execute(`CREATE TABLE customers (
-  customer_id INTEGER PRIMARY KEY,
-  name VARCHAR(80) NOT NULL,
-  city VARCHAR(80),
-  signed_up_on TIMESTAMPTZ NOT NULL
-)`);
-
-await db.execute(`CREATE TABLE orders (
-  order_id INTEGER PRIMARY KEY,
-  customer_id INTEGER NOT NULL,
-  status VARCHAR(20) NOT NULL,
-  total DOUBLE PRECISION NOT NULL,
-  placed_at TIMESTAMPTZ NOT NULL
-)`);
+await db.execute(`
+  CREATE TABLE orders (
+    order_id INTEGER PRIMARY KEY,
+    customer TEXT NOT NULL,
+    status TEXT NOT NULL,
+    total NUMERIC(12, 2) NOT NULL,
+    placed_at TIMESTAMPTZ NOT NULL
+  )
+`);
 ```
+
+If you prefer defining tables in TypeScript with automatic migrations, see [Schema & migrations](/docs/schema).
 
 </Step>
 
 <Step>
 
-### Write rows
+### Insert rows
 
-`execute` runs any statement. Bind values with PostgreSQL-style `$1` parameters rather than
-building SQL strings — the compiled plan is cached on the statement text and re-bound per
-execution, so parameters are faster as well as safer.
+Pass user values as `$1, $2, ...` parameters — never interpolate strings into SQL. You can write with SQL `INSERT` or with typed batch helpers like `db.insert()`:
 
 ```ts
-await db.execute(
-  `INSERT INTO customers (customer_id, name, city, signed_up_on)
-   VALUES ($1, $2, $3, $4)`,
-  [1, "Ada Lovelace", "London", new Date("2024-03-02")],
-);
-
 const inserted = await db.execute(
-  `INSERT INTO orders (order_id, customer_id, status, total, placed_at)
-   VALUES ($1, $2, 'completed', $3, $4)
+  `INSERT INTO orders (order_id, customer, status, total, placed_at)
+   VALUES
+     (1, $1, 'completed', 42.50, '2026-04-01T10:15:00Z'),
+     (2, $2, 'completed', 18.00, '2026-04-02T14:30:00Z'),
+     (3, $1, 'returned',  25.00, '2026-04-03T09:00:00Z')
    RETURNING order_id, total`,
-  [1001, 1, 24.5, new Date("2025-11-14")],
+  ["Ada", "Grace"],
 );
-// inserted.kind === "insert", inserted.returnedRows === [{ order_id: 1001, total: 24.5 }]
+
+console.log(inserted.affectedRows); // 3
+console.log(inserted.rows()); // [{ order_id: 1, total: "42.50" }, ...]
 ```
 
-For loading a lot of rows at once, [`insertBatch`](/docs/engine#bulk-writes) takes them
-columnar and skips the parser entirely.
+For bulk imports, `db.insert("orders", rows)` skips SQL parsing and accepts either an array of row objects or columnar typed arrays. See [Batch writes & options](/docs/engine).
 
 </Step>
 
 <Step>
 
-### Query
+### Query your data
+
+Use `query()` for `SELECT` statements. Results are columnar-first: call `.rows()` for plain objects, `.tuples()` for row arrays, or `.column("name")` for zero-copy typed arrays.
 
 ```ts
-const { rows, columns, columnDomains } = await db.query(
-  `SELECT c.name, COUNT(*) AS orders, ROUND(SUM(o.total)::NUMERIC, 2) AS revenue
-   FROM customers c
-   JOIN orders o ON o.customer_id = c.customer_id
-   WHERE o.status = $1
-   GROUP BY c.name
-   ORDER BY revenue DESC
-   LIMIT 10`,
-  { params: ["completed"] },
+const result = await db.query(
+  `SELECT customer, COUNT(*) AS orders, SUM(total) AS spent
+   FROM orders
+   WHERE status = $1
+   GROUP BY customer
+   ORDER BY spent DESC`,
+  ["completed"],
 );
+
+console.log(result.rows());
+// [{ customer: "Ada", orders: 1, spent: "42.50" }, { customer: "Grace", orders: 1, spent: "18.00" }]
 ```
 
-`rows` are plain objects — numbers are numbers, `TIMESTAMPTZ` and `TIMESTAMP` columns come back as `Date`. `columns`
-carries the result names; positionally aligned `columnDomains` carries logical types such as
-JSON/JSONB, UUID, exact numeric, and DATE. A grid can render headers without inspecting values,
-and a generic consumer can parse JSON text without knowing the query in advance.
+<Callout title="How SQL types map to JavaScript">
+  `NUMERIC`, `DATE`, `TIME`, and `TIMESTAMP`/`TIMESTAMPTZ` (ISO 8601 with microsecond precision)
+  return exact `string` values so nothing loses precision. `BIGINT` returns `bigint`, `COUNT(*)`
+  returns `number`, `BYTEA` returns `Uint8Array`, and SQL arrays return JavaScript arrays.
+</Callout>
 
 </Step>
 
 <Step>
 
-### See what it decided to do
+### Check the query plan and close cleanly
+
+Call `explain()` to see which indexes, pushdowns, or spill strategies the planner chose:
 
 ```ts
-console.log(await db.explain("SELECT * FROM orders WHERE order_id = 1001"));
-```
+const plan = await db.explain(
+  `SELECT customer, SUM(total) FROM orders WHERE status = 'completed' GROUP BY customer`,
+);
+console.log(plan.text);
 
-The plan shows how Minnow will read the data, where filters run, and which
-joins were reordered. [Query plans](/docs/sql/plans) reads one line by line.
+await db.close();
+```
 
 </Step>
 
 </Steps>
 
-## Try it without installing anything
+## Next steps
 
-The [console on the home page](/#console) is this, already set up: a generated retailer's
-database of around 590,000 rows, built in your browser and kept in IndexedDB. Every query on this
-site runs against it for real.
-
-## Where to go next
-
-- [Running SQL](/docs/sql) — the full statement API, parameters, and result shapes.
-- [Writing data](/docs/sql/dml) — inserts, updates, deletes, upserts, `RETURNING`.
-- [Schema & migrations](/docs/schema) — declare those tables in TypeScript instead, and evolve them
-  safely as the application changes.
-- [Client adapters](/docs/adapters) — use Kysely instead of SQL strings.
-- [Transactions](/docs/engine/transactions) — atomic multi-statement writes and stable reads.
-- [Workers](/docs/engine/workers) — moving the engine off the main thread.
+- **[Running SQL](/docs/sql)** — `query()`, `execute()`, `cursor()`, `prepare()`, and `Result` views.
+- **[Kysely adapter](/docs/adapters/kysely)** — type-safe queries with inferred row types.
+- **[Live queries](/docs/extensions/live-queries)** & **[React hooks](/docs/extensions/react)** — reactive UI updates whenever tables change.
+- **[Devtools](/docs/devtools)** — drop a live SQL console and table explorer straight into your app.

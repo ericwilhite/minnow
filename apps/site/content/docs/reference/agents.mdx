@@ -1,425 +1,56 @@
 ---
-title: AI agents & LLMs
-description: Machine-readable documentation, and the rules to give an agent writing Minnow code.
+title: AI & LLMs
+description: Machine-readable docs (/llms.txt, /llms-full.txt, .md pages) and a copy-paste rules block for coding agents.
 ---
 
-Everything on this site is published twice: once as a page, and once as the markdown it was
-written from. An agent reading the second one gets the sentences without the navigation tree, the
-search dialog, or the syntax highlighter's markup around every keyword.
+Every page on this site is also published as plain Markdown so coding agents and tools can read it cleanly without HTML noise:
 
-## Machine-readable documentation
+- **Index:** [/llms.txt](/llms.txt)
+- **Full documentation bundle:** [/llms-full.txt](/llms-full.txt)
+- **Copy-paste agent rules:** [/agent-rules.md](/agent-rules.md)
+- **Any page as Markdown:** replace the trailing `/` with `.md` (for example, [/docs/sql/select.md](/docs/sql/select.md))
+- **SQL capability fixture:** [PostgreSQL compatibility](/docs/sql/feature-matrix) (from `@minnowdb/core/sql-feature-matrix.json`)
 
-| URL                                                                | What it is                                                                     |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| [`/llms.txt`](/llms.txt)                                           | Every page, titled and described, linked to its markdown. Follows llmstxt.org. |
-| [`/llms-full.txt`](/llms-full.txt)                                 | The whole documentation set in one file.                                       |
-| `/docs/<page>.md`                                                  | The markdown twin of any page: drop the trailing slash and add `.md`.          |
-| [`/sql-feature-matrix.json`](/sql-feature-matrix.json)             | Tracked SQL forms, runnable examples, errors, and boundary notes.              |
-| [`/postgres-feature-profile.json`](/postgres-feature-profile.json) | PostgreSQL-compatible forms, differences, extensions, and embedded exclusions. |
-| [`/versions.json`](/versions.json)                                 | Which versions are published, and the path each one is served at.              |
-| [`/sitemap.xml`](/sitemap.xml)                                     | Every page on the site.                                                        |
+## Agent rules (`/agent-rules.md`)
 
-Each page also declares its markdown twin in its head, as
-`<link rel="alternate" type="text/markdown">`, so a crawler finds it without being told the rule.
-
-Point an agent at the feature matrix when it writes SQL. The engine tests every example and checks
-every excluded form for its recorded error. Excluded forms conflict with the embedded database
-model, and narrower supported forms carry a boundary note. See
-[PostgreSQL compatibility](/docs/sql/feature-matrix).
-
-Each of these is versioned with the docs it belongs to. `minnowdb.com/llms.txt` describes the
-current release; an archived major line serves its own at `minnowdb.com/v0/llms.txt`. Point an
-agent at the version your project pins, read its [changelog](/docs/changelog), and see
-[Versioning](/docs/reference/versioning).
-
-## Rules for an agent writing Minnow code
-
-Paste this into `AGENTS.md`, `CLAUDE.md`, or your editor's rules file. It is also served on its
-own at [`/agent-rules.md`](/agent-rules.md), so you can fetch it directly:
-
-```bash
-curl -o AGENTS-minnow.md https://minnowdb.com/agent-rules.md
-```
+Paste this block into your repository's `AGENTS.md` or cursor/assistant rules so AI tools write idiomatic Minnow 1.0 code on the first try:
 
 ```md
-# Minnow
+# MinnowDB 1.0 Rules
 
-Minnow (`@minnowdb/core`) is a columnar SQL database that runs in the browser. Documentation for
-machines: https://minnowdb.com/llms.txt
+## Environment & Setup
 
-- Browser only. It needs `CompressionStream` and `DecompressionStream` plus one durable store —
-  IndexedDB, or OPFS in a worker — and there is no Node build. In Node tests, use `MemoryBlockStore` from
-  `@minnowdb/core/storage/memory`, or `fake-indexeddb`.
-- Open a database with `new MinnowDatabase(await IndexedDbBlockStore.open({ name: "shop" }))` —
-  `MinnowDatabase` from `@minnowdb/core`, `IndexedDbBlockStore` from
-  `@minnowdb/core/storage/indexeddb`.
-  `OpfsBlockStore.open({ name })` is the same call for OPFS, inside a worker only; OPFS does not
-  exist in Firefox or Safari private browsing. Through the worker client, `{ kind: "auto", name }` picks
-  OPFS where the worker can hold it and falls back automatically to IndexedDB where OPFS is
-  unavailable (including Firefox and Safari private windows), remembering the choice per name.
-  An unexpected failure while probing an existing database rejects; it must never select an empty replacement store.
-- Durable adapters default to `durability: "strict"`. Use `strict` whenever losing an acknowledged
-  write is unacceptable. Use `"relaxed"` only when every acknowledged write can be reconstructed,
-  replayed, or recovered from another durable source. For browser-local data that must be preserved,
-  call `ensureOriginPersistence("required")` from `@minnowdb/core/storage/persistence` before
-  opening the store; this prevents automatic quota eviction when granted, not deliberate site-data
-  clearing or device loss, so those risks still need an independent synchronized or exported copy.
-- Minnow is 0.x: breaking changes land in minor releases, so pin exact `@minnowdb/*` versions and
-  upgrade them together. Engine-dependent adapters declare ranges that make npm reject an incompatible
-  core; the structurally typed React hook has no core runtime dependency.
-- `db.query(sql, { params })` runs `SELECT` and returns `{ rows, columns, columnDomains }`.
-  `columnDomains` is positionally aligned with `columns`; use it to generically parse declared or
-  aliased JSON/JSONB text. It throws on a statement that writes, rather than writing.
-- `db.queryCursor(sql, { params, batchRows, signal })` pulls bounded result pages. Single-table,
-  unordered scans stream directly; blocking sorts, groups, joins, and derived sources page the
-  ordinary completed result. The worker transfers one columnar page per pull.
-- `db.execute(sql, params, options?)` runs any statement. Check `result.kind` to see what happened
-  (`rows`, `insert`, `update`, `delete`, `merge`, `transaction`, `set`, `create-table`, `add-column`,
-  `create-type`, `create-sequence`, `drop-column`, `drop-table`, `create-index`, `drop-index`,
-  `create-view`, `drop-view`, `create-trigger`, or `drop-trigger`) before reading `rowCount`,
-  `version`, or `returnedRows`.
-  The optional third argument takes `{ signal?, onStats?, memoize?, executionMemoryBudgetBytes? }`:
-  a SELECT honors all of them; other statements check `signal` once before running.
-- Write PostgreSQL-style SQL and bind parameters with `$1`, `$2` by position. `?` in order is
-  also accepted as a Minnow extension. Never concatenate values into SQL: a parameterized
-  statement is parsed and planned once and only re-bound per call. Minnow recognizes some inlined
-  literals (comparison operands, IN-list items) and shares their plan, but every other inlined
-  value still makes a new statement that is parsed and planned from scratch.
-- Treat Minnow's fixed SQL safety limits as input validation, not tuning: one statement is capped
-  at 1,048,576 characters, 16,384 tokens, 4,096 parameter positions, and 128 syntax levels. Pattern,
-  JSON/array, numeric, scalar-result, and full-text inputs have their own documented ceilings in
-  https://minnowdb.com/docs/sql/. Keep the 64 MiB execution budget unless the application has a
-  measured reason to change it; `null` explicitly opts into unbounded execution memory.
-- `UPDATE` and `DELETE` require scalar or composite row identity: a `PRIMARY KEY`, or the
-  single inline `UNIQUE` form. A table without one can only be appended to.
-- A primary key can change. For a record created offline under a temporary key, run
-  `UPDATE t SET id = <server key> WHERE id = <temporary key>` when it syncs: declared references
-  follow in the same commit, and the old key keeps reading and writing the row for 10 days
-  (`keyForwardRetentionMs`). Join stored rows on the primary key; a second stable-id column or
-  application-maintained relation map is unnecessary for declared references. A session map for
-  synchronous UI state is valid: populate it from `await client.onKeyChanges(listener)` and
-  resolve persisted keys with `resolveKey` or `resolveKeys` on startup. Notifications cover all
-  tables independently of query deliveries and deduplicate overlapping live sets. The first
-  observing set batches its notices before its results; use one set for queries that must update
-  together. They do not replay history or replace an authoritative
-  lookup. Re-register after client `reopen()` and unsubscribe when finished. Use temporary keys
-  that can never equal a server key (negative numbers, or an `o:` prefix), declare references with `.references(...)` (`{ enforced: false }` when the parent may
-  not be present), and give every referencing table a primary key. A keyed live list that should
-  keep a rekeyed row's component passes `table`: `live.changes(query, { key: "id", table: "t" })`.
-- If a temporary row and its known server identity both exist, use `mergeKey(table, from, to)`.
-  It preserves the target row, moves declared references, deletes the source, and writes the
-  forward atomically. Ordinary `UPDATE` still refuses occupied keys. Child-key collisions or
-  failed constraints abort the merge. A retry whose source already forwards to the target is a
-  no-op while that forward remains valid. Root and `write()` session APIs support the operation.
-- Use `resolveKeys(table, keys)` for many held keys: one worker request, one forward generation,
-  ordered results including duplicates; composite inputs are arrays of arrays. An unchanged key
-  does not prove row existence. External outboxes must account for forwarding retention; a UI
-  map or an event subscription does not extend it.
-- The planned 1.0 removes key forwarding, `keyForwardRetentionMs`, `resolveKey`, `resolveKeys`,
-  `onKeyChanges`, and `mergeKey`, and frees an old key at once, as PostgreSQL does. Code that must
-  survive the 1.0 cutover should switch every held key (UI state, outboxes, queued requests) when
-  the rekey runs, and merge a temporary row into an existing server row by updating its references
-  to the server key, then deleting the temporary row, in one write scope.
-- One `migrate()` can create mutually referencing tables, enforced or informational. Tables are
-  created before references are attached; rerun an interrupted migration before allowing app
-  writes. New enforced references validate existing rows before attachment. Existing enforced
-  references cannot change enforcement, target, or deletion policy, or be dropped by migration.
-- Non-constant integer `+`, `-`, and `*` throw `RangeError` outside the safe-integer range.
-  `SUM` and `AVG` over integer-typed arguments also throw if any partial sum leaves that
-  range (including grouped, live, and window queries). Cast the input to `NUMERIC` for larger
-  exact results. `DOUBLE PRECISION` aggregates retain approximate arithmetic, including whole-valued inputs. Sequence expressions and SQL defaults use the same integer checks. `DIV` and `WIDTH_BUCKET` also refuse unsafe whole-number results. Constant arithmetic retains the decimal-string rule below.
-- `INTEGER`, `BIGINT`, and `SMALLINT` accept only JavaScript safe integers, and `/` between two
-  integers (columns, constants, `COUNT`, integer aggregates) truncates toward zero as in
-  PostgreSQL: `7 / 2` is `3`. Divide by `2.0` or a `DOUBLE PRECISION`/`NUMERIC` operand for a
-  fractional quotient. `NUMERIC` and
-  `DECIMAL` are exact and return decimal strings, rendered at the column's declared scale like
-  PostgreSQL (`'1.50'` from `NUMERIC(10, 2)`). Exact `+`, `-`, `*`, `%`, `ROUND`, and `TRUNC`
-  carry PostgreSQL's display scale (`'8.00'` from `NUMERIC(10, 2) + 1`); a bare `NUMERIC` and a
-  division result render canonically, without trailing fractional zeros. Use `DOUBLE PRECISION`
-  only when approximation is intended. Numeric constants in SQL are exact, as in PostgreSQL: `0.1 + 0.2` is `0.3`, and a
-  constant or constant-arithmetic result that would not read back identically from a JavaScript
-  number (24-digit decimals, integers beyond 2^53) comes back as a decimal string rather than a
-  rounded number or an error.
-  JSON/JSONB, UUID, arrays, `DATE`, `TIME`, intervals, and enum values also return strings at the
-  JavaScript boundary. `DATE` is canonical `YYYY-MM-DD` calendar text, not a JavaScript `Date`.
-- Use a column builder's `.generatedSql("expression")` or SQL `GENERATED ALWAYS AS (...) STORED` for a
-  value derived from sibling columns. Omit it from inserts and updates; Minnow recomputes it.
-  Adding a new generated column to an existing table is refused, while adopting generation on an
-  existing column scans and verifies its values.
-- The schema DSL never parses SQL. An invalid `checks` condition, `.defaultSql()`, or
-  `.generatedSql()` expression throws from `migrate()`, before it changes anything, not from
-  `table()`; a test that migrates the schema into a `MemoryBlockStore` database catches one.
-- Load many rows with `db.insertBatch(table, rows)`, not one `INSERT` per row.
-- Construct the engine or client with the declaration — `new MinnowDatabase(store, { schema })`,
-  `new MinnowDatabaseClient(worker, { store, schema })` — then call `migrate()` with no
-  argument. Every batch method is then typed by table name: rows, keys, update changes,
-  `conflictWhere`, `readTable` results and `write()` scopes all follow the declared columns, and
-  a misspelled table or column fails to compile. Without `schema` those methods take plain strings.
-- Use `db.upsertBatch(table, rows, { conflictWhere: { column, operator, value } })` when an
-  existing target row must satisfy a guard before replacement. Inserts still land; inspect
-  `skippedRowCount` for rejected conflicts. The same `conflictWhere` option works on
-  `tx.upsertBatch` inside a `db.write()` scope, so a guarded upsert can compose atomically with
-  other staged mutations in one commit.
-- A database has one writer at a time, across engines, workers, and tabs: every `write()`,
-  batch write, SQL mutation, `BEGIN` transaction, migration, and DDL statement takes its turn
-  before reading anything and holds it until its outcome is known. Issue concurrent writes
-  freely from any number of tabs; do not add an application queue, a serializer, or a
-  contention-retry loop, and do not pass `coordinateWrites` (removed in 0.12.0). Use the
-  supplied `tx` for writes inside a callback; another write on the same database awaited from
-  inside the callback waits on the callback itself and is reported through `onBackgroundError`
-  after ten seconds. Keep network requests outside scopes. Callbacks are never replayed.
-- On teardown, `await db.close()` before `store.close()` for a direct engine. For a worker,
-  `await client.close({ terminateWorker: true })` when the worker is dedicated to the database.
-  This rolls back open SQL transactions, stops live-query timers and maintenance scheduling,
-  releases reader leases, and drops resident caches.
-  Never split a write across commits to suit the engine: commit the whole batch in one `write()`
-  scope. Inside it, several `insertBatch`/`upsertBatch` calls (for wide imports, build input in
-  pieces of about 5,000 rows to keep your own arrays small), single-row inserts, updates, deletes,
-  upserts, and keyed constant `UPDATE`/`DELETE` statements coalesce into a few segments per
-  table. Separate scopes only multiply commits. Worker calls have a 60-second default `requestTimeoutMs` that counts
-  silence, not wall time; close has a five-second default silence `timeoutMs` and the same
-  ten-timeout absolute cap. An unknown mutation outcome requires reconciliation by durable
-  application ID, never blind replay. Deploy matching client/worker builds: the wire protocol
-  is versioned and refuses a mismatch on every call.
-- An idle SQL transaction rolls back and rejects subsequent statements with
-  `TransactionExpiredError` until explicit `ROLLBACK` or `BEGIN`. The 30-second default counts from
-  the connection's last statement, and no other connection's crash, reopen, or maintenance ends
-  your transaction. `WriteConflictError` only comes from a writer that did not take a turn (an
-  older build in another tab); a `COMMIT` that loses that way publishes nothing and leaves
-  nothing to acknowledge: rerun the whole transaction. Keep transaction callbacks
-  short; readers use renewable leases, and a scope suspended past an expired lease fails explicitly
-  (a single-statement write or a fold starts again with a fresh lease instead).
-- For anything interactive, run the engine in a worker. Put
-  `import "@minnowdb/core/worker"` in a local `db-worker.ts`, then pass
-  `new Worker(new URL("./db-worker.ts", import.meta.url), { type: "module" })` to
-  `MinnowDatabaseClient` with `{ store: { kind: "auto", name: "app-db" } }` — OPFS where
-  available, else IndexedDB, chosen once per name — or name `indexeddb` or `opfs` outright.
-  `client.storeKind()` reports what opened. Import the client from
-  `@minnowdb/core/client`. Queries, writes, migrations, cursors, live queries, snapshots, and
-  maintenance use the same calls as `MinnowDatabase`.
-- When the worker always opens one kind of store, import `@minnowdb/core/worker/indexeddb`,
-  `@minnowdb/core/worker/opfs`, or `@minnowdb/core/worker/memory` instead of
-  `@minnowdb/core/worker`: it bundles that store alone, which matters under Vite's default
-  `iife` worker format, where the generic entry carries all three. It refuses any other store
-  kind in the client's options.
-- Live queries stay fast only when the engine can maintain them incrementally: one base
-  table with a unique key, at most one inner or left join whose `ON` is a single equality on
-  the joined table's unique key, no subquery, `DISTINCT`, or window function. Anything else re-executes on every relevant
-  commit. Add `CREATE INDEX` for every non-key column a live query filters on. Aggregate in
-  SQL (`COUNT`, `SUM`, `GROUP BY`) rather than reducing a live result in application code. A
-  live list with `ORDER BY` and no `LIMIT` should be `live.window()`. Do not set
-  `pollIntervalMs` with a built-in store; commit hints already cross tabs. Never create
-  per-run tables inside a sync; DDL bumps the schema epoch and conflicts every open scope.
-  `explain(sql)` ends with a `-- live:` line saying whether the statement is maintained and
-  why not; `liveSet.stats().groups` reports the same per statement with rerun counts.
-- For typed Kysely live queries, create one `createKyselyLiveQueries({ driver, db })` manager
-  and wrap a selectable query with `query.$call(live)` or `live(query)`. Prefer `live.window()`
-  with a unique result key, `ORDER BY`, and a limit for UI lists: single-table statements with a
-  unique key are maintained incrementally from each commit's rows rather than re-executed. Close
-  queries and then the manager. One subscription per component is fine: unchanged rows keep
-  their object identity across snapshots, so memoize list items on the row and use
-  `useLiveSelector` for a derived value.
-- A Kysely DB derived from the Minnow schema infers `count()` / `countAll()` as `number`, numeric
-  `sum()` / `avg()` from the column domain, and fixed-return Minnow functions through `fn` /
-  `fn.agg`; supported `cast()` targets are inferred too. Do not add redundant output generics.
-  Preserve `InferKyselyDatabase` when constructing Kysely manually. Only arbitrary function names
-  and raw SQL strings need an explicit result type. All aggregates except `count` include `null`
-  for empty input; use inferred `fn.coalesce()` when the query supplies a fallback.
-- Set Kysely's `resultDecoding: { numeric: "number", json: "parse" }` when native Float64 and
-  parsed JSON results are preferred to core's lossless strings. The option covers buffered,
-  streamed, and `RETURNING` rows; omit numeric decoding when decimal precision must remain exact.
-- Kysely builder forms outside Minnow's profile — MySQL/SQLite/T-SQL spellings such as
-  `replaceInto()`, `orIgnore()`, `.top()`, `identity()`, and update/delete `LIMIT`, plus SQL
-  `EXPLAIN`, data-modifying CTEs, the JSON path operators `->$`/`->>$`, and `ALTER TABLE` beyond
-  add/drop column — are refused when the query compiles, with the alternative named in the
-  error. Follow that alternative instead of retrying the same form. `distinctOn()`,
-  `updateTable().from()`, `deleteFrom().using()`, the row-locking modifiers (`forUpdate()`,
-  `forShare()`, `skipLocked()`; no locks are taken, but a lock targeting a table or view
-  is refused in `READ ONLY`), and `createTable().temporary()` pass
-  through to the engine; `onCommit()` and `dropTable().temporary()` are refused.
-- Full-text search is `MATCH(column) AGAINST $1`, ranked with `BM25(column) AGAINST $1`. Pass the
-  search text as a parameter. There is no full-text index DDL to write; that index builds itself.
-  With Kysely, use `search.match(eb, columns, query)` and `search.rank(eb, columns, query)` so the
-  non-empty column list is checked against the query's visible tables and aliases.
-- With Kysely, import `jsonBuildObject`, `jsonArrayFrom`, and `jsonObjectFrom` from
-  `@minnowdb/kysely/helpers`; the `kysely/helpers/postgres` versions also run, but Minnow's are
-  the typed default. Enable
-  `resultDecoding: { json: "parse" }` and use explicit named selections in row-to-object
-  subqueries.
-- Declare a JSON column's document shape in the schema — `column.jsonb<Shape>()` — so the derived
-  Kysely DB types `eb.ref(column, "->>")` traversal with `.key()` / `.at()`. The shape is a
-  compile-time promise only: reads and writes stay JSON text unless `json: "parse"` decoding is
-  set, and `->>` leaves are always text at runtime.
-- `CREATE INDEX name ON table(a, b DESC)` creates a durable scalar or composite accelerator.
-  Leftmost equality/`IN` prefixes and the next range prune candidates. A nullable trailing column
-  still prunes: its NULL rows are indexed under the non-null prefix, and no comparison matches
-  them. `CREATE UNIQUE INDEX`
-  enforces additional candidate keys atomically; any NULL component does not conflict. It returns
-  once the index enforces; if writes land during the build, it finishes holding the write turn.
-  `CREATE [UNIQUE] INDEX IF NOT EXISTS` is safe to run in every tab at start-up: it returns only
-  once that index is ready (UNIQUE: enforcing), waiting for another tab's build, and fails if
-  that build finds a duplicate.
-  `DROP INDEX name` removes the catalog, postings, and unique membership. A matching non-null index
-  can satisfy `ORDER BY` (and cover the query) on a keyless append-only table; other shapes sort.
-  Logical domains such as exact NUMERIC and enum use indexes for equality, but scan/sort for ranges.
-- SQL transactions support `SAVEPOINT name`, `ROLLBACK TO SAVEPOINT name`, and
-  `RELEASE SAVEPOINT name`. A second `BEGIN` is rejected; use a savepoint for nested work.
-- For two-argument `ROUND`, cast a plain-number input to `NUMERIC`: `ROUND(value::NUMERIC, digits)`.
-  PostgreSQL refuses `ROUND(float8, int4)` with `42883`; Minnow's legacy overload is planned for
-  removal when the rebuilt engine becomes the default.
-- `db.explain(sql)` returns the optimized plan as text.
-- Check https://minnowdb.com/sql-feature-matrix.json before using an unfamiliar SQL form, and
-  https://minnowdb.com/postgres-feature-profile.json before assuming PostgreSQL behavior. They
-  list the tracked supported and rejected forms plus deliberate differences and extensions.
-- Supported PostgreSQL forms include exact NUMERIC/DECIMAL, JSON/JSONB, UUID, arrays, DATE, TIME,
-  intervals, enums, sequences, multiple/composite keys, savepoints, filtered upserts, correlated
-  IN/NOT IN/ANY/ALL and EXISTS/NOT EXISTS at nested expression depth, correlated scalar JSON
-  projections with multiple qualified outer-column references and per-probe ordering/limits,
-  subquery predicates in UPDATE/DELETE,
-  range-correlated LATERAL, ordered STRING_AGG/JSON_ARRAYAGG, the ordered-set aggregates
-  PERCENTILE_CONT/PERCENTILE_DISC/MODE `WITHIN GROUP (ORDER BY …)`, `generate_series` over
-  integers and timestamps in FROM, `date - date` (an integer count of days, so `/` truncates),
-  `date ± integer`, `timestamp - timestamp` (an interval), SIMILAR TO, COLLATE, constant
-  JSON_TABLE, the `->`/`->>` JSON operators (which also accept plain JSON text, and error on
-  a non-JSON document), `DISTINCT ON`, `JOIN … USING` and `NATURAL JOIN` with merged join
-  columns, `UPDATE … FROM` and `DELETE … USING`, `TRUNCATE`,
-  PostgreSQL's `json_agg`/`json_build_object`/`to_json`/`row_to_json` spellings with a table
-  alias as a row value (Kysely's `jsonArrayFrom`/`jsonObjectFrom`), integer division that
-  truncates, `GROUP BY` a primary key with the row's other columns ungrouped, case-insensitive
-  unquoted identifiers, `SET`/`RESET`/`SHOW` session settings (accepted and ignored, except a
-  non-UTC time zone), `FOR UPDATE` (no locks taken; table/view targets are refused in
-  `READ ONLY`, including through FROM subqueries; outer CTE-reference locks are allowed; CTE bodies with positive reference counts count even through unused referrers; zero-reference CTEs do not; a recursive declaration retains both base and step, and self-reference alone does not count), and `E'…'`/`$$…$$` strings.
-- Array values use canonical JSON text. Scalar subscripts, ARRAY_AGG, typed UNNEST over
-  ARRAY constructors, and `ANY`/`ALL` over arrays are supported. Pass an IN list as one array
-  parameter — `WHERE id = ANY($1)` with `params: [[1, 2, 3]]`, or `$1::int[]` — rather than
-  building `IN ($1, $2, …)` per length; it binds to the same plan as the IN list. An array binds
-  only under ANY/ALL. Numeric RANGE offsets need one numeric ordering expression. A positive offset must remain
-  finite and nonzero when converted to a double, even over a NUMERIC key.
-  FULL JOIN supports grouping, DISTINCT, wildcards, and compound ON in its sole-join form.
-- A datetime cast or concatenated to text is PostgreSQL's text in UTC: `2026-01-02 03:04:05+00`
-  for a `TIMESTAMPTZ` column (`column.datetime()`, and every datetime column core 0.16.0 or
-  earlier wrote), and no `+00` for a `TIMESTAMP` column (`column.timestamp()`), literal, or cast;
-  `"2026-01-02T03:04:05+00:00"` against `"2026-01-02T03:04:05"` in JSON. Both kinds hold the same
-  UTC instant and compare alike. Timestamp literals and values in the current engine keep
-  millisecond precision: fractional digits beyond the first three are discarded before
-  comparisons, arithmetic, or text output. For example,
-  `TIMESTAMP '2000-02-29 12:34:56.123400'::text` returns `2000-02-29 12:34:56.123`,
-  while PostgreSQL returns `2000-02-29 12:34:56.1234`.
-  INTERVAL values read and render as `1 day 02:00:00`. Query
-  results return datetimes as `Date` objects; use those rather than parsing SQL text.
-- Transaction modes use PostgreSQL's admission rules: a changed isolation level requires
-  no earlier query and no savepoint; the same requested level is always allowed.
-  `[NOT] DEFERRABLE` requires no earlier query and no savepoint even when unchanged.
-  Accepted weaker isolation levels still execute with the engine's fixed snapshot.
-- Unsupported: keyless `UPDATE`/`DELETE`, `GRANT`, `SERIALIZABLE` isolation, `LOCK TABLE`, DDL
-  inside `BEGIN … COMMIT`, several statements in one call, range-correlated LATERAL
-  grouping/order/limit, correlated JSON_TABLE documents, array slices and multidimensional access,
-  `ARRAY(SELECT …)`, UNNEST outside ARRAY constructor sources, `generate_series` with
-  arguments from another FROM item or over decimals, `||` on array or JSONB operands and the
-  `#>`/`@>`/`?` operators,
-  `jsonb_set`/`jsonb_typeof`/`json_object_agg`, `regexp_match` and the other array-returning
-  regex functions, `ROW(…)` as a value, bit-string literals, arithmetic between intervals such
-  as interval-plus-interval, `AT TIME ZONE`, `version()` and other
-  server introspection, `TABLESAMPLE`, `SET (a, b) = (SELECT …)` in `UPDATE`, `RETURNING` a
-  column of an `UPDATE … FROM` or `DELETE … USING` source, data-modifying CTEs, `ALTER TABLE`
-  beyond ADD/RENAME/DROP COLUMN (no table rename), `CREATE TABLE … (LIKE …)`,
-  `SERIAL` on a non-key column, `ON UPDATE` actions other than `CASCADE`, `DEFERRABLE`
-  foreign keys, partial and
-  expression indexes, `ON CONFLICT ON CONSTRAINT`, `DROP TABLE a, b`, view column
-  lists and materialized views, `setval`, domains, functions, `EXCLUDE` constraints, schemas,
-  schema-qualified names, and `information_schema`, `EXPLAIN`/`VACUUM`/`ANALYZE`, `corr` and
-  the other two-argument statistical aggregates, bitwise operators, `bytea`, enum evolution,
-  sequence options, `RIGHT JOIN` or
-  `FULL JOIN` beside another join, `RIGHT JOIN` combined with `SELECT *`, temporal interval
-  `RANGE` frame offsets, `DISTINCT` window aggregates, windows in WHERE/GROUP BY/HAVING, and
-  `ON DELETE SET DEFAULT`. Every rejected form is an `unsupported` row of the feature matrix
-  with its exact error; check each supported entry's note before assuming every PostgreSQL
-  variant.
-- Within the 0.x line, supported stored-format upgrades run automatically through ordinary open/load, including
-  IndexedDB schemas 1–7 to 8 and OPFS layouts 6–12 to 13. Do not add a required export/import
-  step. Every format change needs frozen
-  older-writer fixtures and data-preservation, continued-write/reopen, interruption/power-loss,
-  corruption-refusal, concurrent-open and older-writer-barrier tests. Close older connections
-  if they block an upgrade; quota/I/O failures must report an error and remain retryable.
-- The planned 1.0 rebuild starts a fresh format chain. It refuses 0.x databases unchanged with
-  `MINNOW_LEGACY_DATA`; use a new database name or explicitly delete the old database.
-  There is no 0.x-to-1.0 converter. Automatic-upgrade and frozen-fixture obligations for the
-  new chain start at its first released 1.0 format, not its unreleased development formats.
-- OPFS coordination exhaustion and queue overload throw `OpfsCoordinationError` from
-  `@minnowdb/core`; `instanceof` survives worker RPC. Retry boot/migrate with bounded backoff;
-  never delete a database merely because migration rejected. Established live queries retain
-  their last good result and retry coordination errors automatically. An
-  `OpfsUncertainOutcomeError` needs reconciliation because its mutation may have committed; it
-  can mean a lost leader reply the recovered log cannot resolve, an acknowledgement flush that
-  failed, or a connection closed with a mutation already posted. A graceful handover, a slow
-  write, or an ordinary failover is resolved from the log. A pre-commit storage step that cannot
-  publish reports `WriteNotPublishedError` instead; repeating the write is safe. A closed store
-  reports `StorageConnectionClosedError`; `reason: "superseded"` means a newer build took the
-  database over. By default the worker client then reloads the page once (after finishing calls
-  and buffered rows it accepted). Pass `whenSuperseded: "prompt"` and `onSuperseded` to show
-  your own reload prompt instead. Do not add app-level "close your other tabs" logic for
-  upgrades. Only `StorageUpgradeBlockedError` (a frozen or pre-0.19 tab did not answer) needs a
-  message: close or reload the other tabs, then retry.
-- Pass `onWorkerError` to `MinnowDatabaseClient` to hear worker failures that belong to no call
-  (uncaught errors, unhandled rejections, failed maintenance, coordination errors); without it
-  they go to `console.error`. They are not fatal. `DatabaseWorkerFailedError` is: it means the
-  Worker itself raised an unhandled error or an unreadable frame, and the client must be
-  replaced.
-- Never call `worker.terminate()` yourself; `client.close({ terminateWorker: true })` disposes the
-  store first on a healthy connection. After initialization or the transport already failed, the
-  original `ready()` or operation reports that error; close removes local listeners and requests
-  termination because the unusable channel cannot confirm store disposal. Without a terminable
-  transport, server-side release cannot be confirmed. A worker terminated while one of its
-  IndexedDB transactions is still queued behind another can leave WebKit holding that
-  transaction, even after its tab reloads, and every transaction that overlaps it — in new
-  connections and other tabs too — blocks meanwhile. The engine bounds that wait and throws
-  `StorageUnresponsiveError` after its silence budget (thirty seconds by default), from `open` and
-  `ready()` too; the remedy is to close the site's tabs and open it again, not `reopen()`, which
-  opens the same wedged database.
-  On an open connection with work outstanding, request/transaction responses (`success`,
-  `error`, `complete`, `abort`) and awaited request/transaction settlements reset this clock,
-  including bulk requests, cursor continuation and prevented request errors. `versionchange`
-  starts superseding/closing without resetting it; open-request `blocked` notifications use
-  the separate open/upgrade wait policy. Enqueueing work does not count as a response.
-- OPFS deletion requires Web Locks and all connections closed. `OpfsDatabaseInUseError` refuses
-  deletion while a current client is open; a client just closed is waited for, not refused. Close
-  pre-0.9.0 clients too: they do not participate in the deletion lock protocol.
+- Minnow is a browser-native columnar SQL database (OPFS default, automatic IndexedDB fallback, `MemoryBackend` for tests). There is no Node.js durable storage build, and no Wasm or `SharedArrayBuffer` / COOP / COEP setup.
+- In browser apps, run the engine in a dedicated Web Worker (`@minnowdb/core/worker/auto` -> `installNativeOwnerWorker` + `chooseBackend`) with a SharedWorker broker (`@minnowdb/core/broker` -> `installNativeBroker(self, navigator.locks)`), and connect pages with `connectNativeWorkerClient` from `@minnowdb/core/client`.
+- In tests or ephemeral scripts, open locally with `await MinnowDatabase.open({ backend: new MemoryBackend() })`.
+- To delete a 1.0 database safely without racing active tabs or touching 0.x stores, use `deleteDatabase` (`@minnowdb/core/storage/auto`), `deleteOpfsDatabase`, or `deleteIndexedDbDatabase`.
+- Never use 0.x APIs (`IndexedDbBlockStore`, `OpfsBlockStore`, `MemoryBlockStore`, `new MinnowDatabase(store)`, `insertBatch`, `columnDomains`, `keyForwardRetentionMs`, `mergeKey`).
+
+## Querying & Writing
+
+- Use `db.query(sql, params, options)` for read-only `SELECT`s — it runs lock-free in parallel alongside autocommit writes and other reads.
+- Use `db.execute(sql, params, options)` for `INSERT`, `UPDATE`, `DELETE`, and DDL.
+- Always pass values as positional `$1, $2, ...` parameters (second argument array, NOT `{ params }`). Use `= ANY($1)` for array filters.
+- `Result` is columnar-first: call `result.rows()` for objects, `result.tuples()` for arrays, or `result.column("name")` for zero-copy typed arrays (`column(name)` throws `AmbiguousResultColumnError` on duplicate names; use `tuples()` or ordinal index). `result.affectedRows` gives modified row counts.
+- Use `db.cursor(sql, params, { frameRows })` for streaming large reads, `db.prepare(sql)` for hot loops (`stmt.close()` is sync), and `db.insert`/`upsert`/`update`/`delete` for bulk typed writes (`ColumnarInput` takes `{ columns: { ... } }` with no `rowCount`, and `returning` takes `string[]`).
+- Use `db.transaction(async (tx) => { ... })` for multi-statement atomic writes (`{ readOnly: true }` for consistent multi-query snapshots). `db.query()` on the outer `db` handle stays unblocked while `tx` runs.
+
+## SQL Dialect, Schema DSL & JS Types
+
+- PostgreSQL-style SQL (including `MERGE`, `TRUNCATE`, `CTAS`, `GROUPING SETS`/`ROLLUP`/`CUBE`, recursive CTEs, ordered-set aggregates, POSIX regex / `SIMILAR TO`, SQL/JSON 2023, and arrays). Batch `db.upsert`/`update`/`delete` require a `PRIMARY KEY`, while SQL `UPDATE`/`DELETE` also work on keyless tables.
+- JS return types: `BIGINT` -> `bigint` (`COUNT(*)` -> `number`), `NUMERIC` -> exact `string`, `TIMESTAMP`/`TIMESTAMPTZ` -> ISO 8601 microsecond `string` (`Date` accepted on input), `BYTEA` (`column.bytea()` in schema DSL) -> `Uint8Array`, SQL arrays -> JS arrays.
+- Triggers use inline `BEGIN ... END` bodies (`BEFORE`/`AFTER` + one of `INSERT`/`UPDATE`/`DELETE`, `INSERT ... VALUES` into keyless tables or `UPDATE`/`DELETE` on keyed tables, no self-table writes, dropped via `DROP TRIGGER name`).
+- Full-text search uses `MATCH(col) AGAINST $1`, `BM25(col) AGAINST $1`, and trailing `*` prefix search — no manual FTS index creation needed.
+- Schema DSL (`@minnowdb/core`): `schema([tables], { views })`, `table(name, cols, { primaryKey?, foreignKeys?, checks? })`, `column.integer().unique().autoIncrement()`, `column.string()`, `column.numeric({ precision, scale })`, `column.datetime()`, `references("table", "col")`. Apply with `await db.migrate(appSchema)`.
+- Inspect schemas with `await db.describeCatalog()` (there is no `pg_catalog`).
+
+## Memory, Live Queries, Snapshots & Companion Packages
+
+- One `memoryLimitBytes` cap (128 MiB default) governs the engine; large sorts, joins, aggregates, and windows spill to disk automatically. Pass `{ signal: AbortSignal }` to cancel long queries.
+- Live queries: `const store = db.liveQuery(sql, params, { key: "col_name" })` (`key` is a column property name, not a callback) or `createKyselyLiveQueries({ driver: db, db: kysely })` (`live(q)`, `live.changes(q, { key })`, `live.window(q, { key, limit, offset })`). Pass stores to `useLiveQuery`, `useSuspenseLiveQuery`, or `useLiveSelector(store, { select, isEqual? })` from `@minnowdb/react`. Always call `store.close()` when unmounting dynamic subscriptions.
+- Streaming exports: `streamCsv` and `streamNdjson` from `@minnowdb/export`.
+- Devtools: `mountMinnowDevtools(db, { mode: "launcher" | "inline", defaultOpen, theme })` (cleanup with `devtools.destroy()`) or `defineMinnowDevtools()` for `<minnow-devtools>`.
+- Snapshots: `db.exportSnapshot` / `exportSnapshotStream` (`onProgress: ({ phase, transferredBytes, totalBytes })`), `db.importSnapshot` / `importSnapshotStream` (`onProgress: ({ phase, writtenBytes, totalBytes })`), and O(1) `readSnapshotSummary(bytes)` from `@minnowdb/core/snapshots`.
+- Diagnostics: `db.checkIntegrity()`, `db.reindex()`, `db.memoryStats()`, `db.storageStats()`.
+- Errors survive the worker boundary with `instanceof` (import from `@minnowdb/core/client`) and stable `.code` / `.sqlState`: check `MemoryAdmissionError` (`53200`), `StoreQuotaError`, `StoreConflictError`, `SessionLostError` (`err.effect`: `"none"` vs `"unknown"`), `CommittedWithoutResultError`, `DatabaseReplacedError`, `ImportNotPublishedError`, `ImportOutcomeUnknownError`, and `LegacyDataError` / `LegacySnapshotError` (0.x data refused without mutation).
 ```
-
-## Why those rules
-
-They are the mistakes a model makes with Minnow specifically — the places where a habit learned
-from Postgres or SQLite produces code that fails, or code that works but is ten times slower than
-it needs to be.
-
-- **`query` versus `execute`.** Handing a write to `query` throws instead of writing, which is a
-  confusing failure if you assumed one entry point. See [Running SQL](/docs/sql).
-- **Parameters.** A parameterized statement is parsed, planned, and catalog-rewritten once, then
-  only re-bound. Interpolated values make a new statement string per call; Minnow shares the plan
-  of literals it can prove are plain values (comparison operands, IN-list items), but a literal
-  anywhere else — LIMIT, a function argument, a cast, a LIKE pattern — still costs a full parse
-  and plan, and even a shared literal pays a scan of the text first.
-- **The unique key.** Mutations address rows by unique key, so `UPDATE` and `DELETE` are rejected
-  outright on a keyless table. This is the rejection agents hit most. See
-  [Writing data](/docs/sql/dml).
-- **Batch writes.** `insertBatch` skips the parser entirely and writes columns as columns. A loop
-  of `INSERT` statements is the single most common performance mistake. See
-  [The database API](/docs/engine).
-- **Workers.** Query execution on the main thread competes with rendering. Everyday application
-  calls are the same on either side, so there is no reason to start on the main thread and move
-  later. See [Workers & multi-tab](/docs/engine/workers).
-- **The SQL surface.** It is broad but not complete. The matrix lists every documented exclusion
-  and the limits on narrower supported forms. Checking it first avoids generating SQL the engine
-  will reject.
-- **The store choice.** Both durable stores use the same interface and file format, so this
-  is a deployment decision, not an architecture one. The OPFS store's synchronous handles exist
-  only in workers, and OPFS itself is absent in Firefox and Safari private browsing — which is why the rule
-  says worker-only and names the fallback.
-
-## Verifying what an agent wrote
-
-The [console on the home page](/#console) runs a real database of about 590,000 rows in the
-browser, so a query can be pasted in and run against a schema that already exists. In an
-application, the
-[devtools console](/docs/devtools) does the same against your own data, and its **Plan** tab shows
-what the optimizer made of the statement.

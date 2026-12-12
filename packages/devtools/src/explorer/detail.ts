@@ -1,5 +1,5 @@
 import { parseJson } from "@minnowdb/core/json";
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { button, el, iconButton, icons } from "../dom.js";
 import { dateIsoString } from "../date-value.js";
 import { rowToJson, toInsertSql } from "../results/serialize.js";
