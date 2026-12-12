@@ -197,15 +197,12 @@ function sqlTypeToLogical(sqlType: string): ColumnType {
   const normalized = sqlType.trim().toLowerCase();
   if (normalized.endsWith("[]")) return "string";
   if (normalized === "boolean" || normalized === "bool") return "boolean";
+  // Only true timestamp instants map to JS Date; TIME and DATE stay exact strings so editing
+  // `"12:00:00"` or `"2026-01-01"` never fails or shifts across time zones.
+  if (normalized.startsWith("timestamp")) return "datetime";
+  // Keep BIGINT and NUMERIC/DECIMAL as exact strings so editing never truncates through Number().
   if (
-    normalized === "date" ||
-    normalized.startsWith("timestamp") ||
-    normalized.startsWith("time")
-  ) {
-    return "datetime";
-  }
-  if (
-    /^(?:smallint|integer|int|int2|int4|bigint|int8|real|float4|double precision|float8|numeric|decimal|serial|bigserial)\b/.test(
+    /^(?:smallint|integer|int|int2|int4|real|float4|double precision|float8|serial)\b/.test(
       normalized,
     )
   ) {
@@ -262,12 +259,9 @@ export function toCatalogFromDescription(description: DevtoolsCatalogDescription
     const primaryKey = pkIndex?.columnIds
       .map((id) => columnById.get(id))
       .filter((name): name is string => name !== undefined);
-    const singleUnique =
-      primaryKey?.length === 1
-        ? primaryKey[0]
-        : table.indexes
-            .find((index) => index.unique && index.columnIds.length === 1)
-            ?.columnIds.map((id) => columnById.get(id))[0];
+    // 1.0 keyed batch writes (`native.update` / `native.delete`) address rows solely by primary
+    // key — never fall back to a secondary unique index when a table has a composite or missing PK.
+    const singleUnique = primaryKey?.length === 1 ? primaryKey[0] : undefined;
 
     const columns: ColumnInfo[] = table.columns.map((column) => ({
       name: column.name,

@@ -419,7 +419,15 @@ export function createGrid(deps: GridDeps = {}): Grid {
   }
 
   function render(): void {
-    if (columns.length === 0 || rows.length === 0) return;
+    if (columns.length === 0 || rows.length === 0) {
+      for (let slot = 0; slot < pool.length; slot += 1) {
+        slotRow[slot] = -1;
+        const node = pool[slot];
+        if (node !== undefined && !node.hidden) node.hidden = true;
+      }
+      syncTabStop();
+      return;
+    }
     const visible = Math.ceil(viewport.clientHeight / rowHeight);
     const overscan = Math.max(minOverscan, Math.ceil(visible / 2));
     firstShown = Math.min(Math.max(0, rows.length - 1), Math.floor(viewport.scrollTop / rowHeight));

@@ -8,7 +8,12 @@ import type {
   DevtoolsReindexReport,
   DevtoolsStorageStats,
 } from "../target.js";
-import { createStorageView, isStorageTarget, type StorageTarget } from "./storage-view.js";
+import {
+  createStorageView,
+  describeStat,
+  isStorageTarget,
+  type StorageTarget,
+} from "./storage-view.js";
 
 function sampleMemory(overrides: Partial<DevtoolsMemoryStats> = {}): DevtoolsMemoryStats {
   return {
@@ -102,7 +107,16 @@ describe("isStorageTarget", () => {
     expect(
       isStorageTarget(
         makeTarget({
-          checkIntegrity: async () => ({ ok: true }),
+          checkIntegrityNative: async () => ({
+            ok: true,
+            storageOk: true,
+            storageError: null,
+            invalidIndexes: [],
+            corruptIndexes: [],
+            issues: [],
+            checkedTables: 0,
+            checkedIndexes: 0,
+          }),
         }),
       ),
     ).toBe(true);
@@ -131,7 +145,7 @@ describe("Storage & Diagnostics view", () => {
     const target = makeTarget({
       memoryStats: async () => sampleMemory({ waitingRequests: 3, waitingBytes: 2048 }),
       storageStats: async () => sampleStorage(),
-      checkIntegrity,
+      checkIntegrityNative: checkIntegrity,
     });
     const view = createStorageView(target);
     document.body.append(view.node);
@@ -182,7 +196,7 @@ describe("Storage & Diagnostics view", () => {
     };
     const checkIntegrity = vi.fn(async () => report);
     const target = makeTarget({
-      checkIntegrity,
+      checkIntegrityNative: checkIntegrity,
     });
     const view = createStorageView(target);
     document.body.append(view.node);
@@ -227,7 +241,7 @@ describe("Storage & Diagnostics view", () => {
     // 1. Read-only mode disables reindex actions and never calls target.reindex()
     const readOnlyView = createStorageView(
       makeTarget({
-        checkIntegrity,
+        checkIntegrityNative: checkIntegrity,
         reindex,
       }),
       { write: false },
@@ -268,7 +282,7 @@ describe("Storage & Diagnostics view", () => {
     const onCatalogChange = vi.fn(async () => undefined);
     const writeView = createStorageView(
       makeTarget({
-        checkIntegrity,
+        checkIntegrityNative: checkIntegrity,
         reindex,
       }),
       { confirm: confirmed.confirm, write: true, onCatalogChange },
@@ -280,12 +294,101 @@ describe("Storage & Diagnostics view", () => {
     });
     buttonByText(writeView.node, "Reindex").click();
     await vi.waitFor(() => {
-      expect(reindex).toHaveBeenCalledWith("orders", "idx_orders_note", expect.anything());
+      expect(reindex).toHaveBeenCalledWith("orders", "idx_orders_note");
     });
     expect(confirmed.asked[0]?.title).toBe("Reindex orders.idx_orders_note");
     expect(writeView.node.textContent).toContain("1 rebuilt");
     expect(onCatalogChange).toHaveBeenCalledTimes(1);
     writeView.destroy();
+  });
+
+  it("prevents Check Integrity from cancelling an in-flight reindex and prevents double confirmation prompts", async () => {
+    let resolveConfirm: ((ok: boolean) => void) | undefined;
+    let askCount = 0;
+    const confirm: ConfirmLayer = {
+      node: el("div"),
+      ask: () => {
+        askCount += 1;
+        return new Promise<boolean>((resolve) => {
+          resolveConfirm = resolve;
+        });
+      },
+      dismiss: () => undefined,
+    };
+    let resolveReindex: ((report: DevtoolsReindexReport) => void) | undefined;
+    const reindex = vi.fn(
+      () =>
+        new Promise<DevtoolsReindexReport>((resolve) => {
+          resolveReindex = resolve;
+        }),
+    );
+    const checkIntegrity = vi.fn(async (): Promise<DevtoolsIntegrityReport> => ({
+      ok: true,
+      storageOk: true,
+      storageError: null,
+      invalidIndexes: [],
+      corruptIndexes: [],
+      issues: [],
+      checkedTables: 1,
+      checkedIndexes: 1,
+    }));
+    const onCatalogChange = vi.fn(async () => undefined);
+    const view = createStorageView(makeTarget({ checkIntegrityNative: checkIntegrity, reindex }), {
+      confirm,
+      write: true,
+      onCatalogChange,
+    });
+    document.body.append(view.node);
+
+    const reindexBtn = buttonByText(view.node, "Reindex all");
+    const checkBtn = buttonByText(view.node, "Check Integrity");
+
+    // Double-click while confirmation dialog is open -> only one dialog, Check Integrity disabled.
+    reindexBtn.click();
+    reindexBtn.click();
+    expect(askCount).toBe(1);
+    expect(reindexBtn.disabled).toBe(true);
+    expect(checkBtn.disabled).toBe(true);
+
+    // Approve confirmation; while reindex runs, Check Integrity stays disabled and cannot abort it.
+    resolveConfirm?.(true);
+    await vi.waitFor(() => {
+      expect(reindex).toHaveBeenCalledTimes(1);
+    });
+    expect(checkBtn.disabled).toBe(true);
+    checkBtn.click();
+    expect(checkIntegrity).not.toHaveBeenCalled();
+
+    // Finish reindex -> result renders, onCatalogChange runs, buttons re-enable.
+    resolveReindex?.({
+      rebuilt: [{ table: "orders", index: "idx_orders_note", tableId: 1, indexId: 3 }],
+      stillInvalid: [],
+      changedTableIds: [1],
+    });
+    await vi.waitFor(() => {
+      expect(view.node.textContent).toContain("1 rebuilt");
+      expect(onCatalogChange).toHaveBeenCalledTimes(1);
+      expect(checkBtn.disabled).toBe(false);
+      expect(reindexBtn.disabled).toBe(false);
+    });
+    view.destroy();
+  });
+
+  it("formats camelCase Ms keys as durations without misformatting words ending in ms, and guards capBytes=0 ARIA", async () => {
+    expect(describeStat("items", 42)).toBe("42");
+    expect(describeStat("streams", 7)).toBe("7");
+    expect(describeStat("ageMs", 42)).toBe("42ms");
+
+    const view = createStorageView(
+      makeTarget({
+        memoryStats: async () => ({ ...sampleMemory(), capBytes: 0, usedBytes: 0 }),
+      }),
+    );
+    await view.refresh();
+    const meter = view.node.querySelector('[role="progressbar"]');
+    expect(meter?.getAttribute("aria-valuemax")).toBe("1");
+    expect(meter?.getAttribute("aria-valuenow")).toBe("0");
+    view.destroy();
   });
 
   it("aborts in-flight diagnostic calls on destroy without mutating detached DOM", async () => {

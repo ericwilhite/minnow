@@ -35,7 +35,10 @@ function percent(done: number, total: number): string {
  * sorts by. The date is the snapshot's own UTC day, so the name matches what is inside the file
  * rather than the time zone of whoever clicked.
  */
-export function snapshotFileName(summary: SnapshotSummary, at: Date): string {
+export function snapshotFileName(
+  summary: Pick<DevtoolsSnapshotSummary, "version">,
+  at: Date,
+): string {
   const day = dateIsoString(Number.isFinite(dateMilliseconds(at)) ? at : new Date(0)).slice(0, 10);
   return `minnow-v${String(summary.version)}-${day}${SNAPSHOT_EXTENSION}`;
 }
@@ -58,48 +61,180 @@ export function describeLoad(progress: SnapshotLoadProgress): string {
   return `wrote ${formatBytes(progress.totalBytes)}`;
 }
 
+/** Unified summary for either a 0.x snapshot (`createdAt`) or a 1.0 portable snapshot (`sourceLsn`). */
+export type DevtoolsSnapshotSummary =
+  | SnapshotSummary
+  | {
+      readonly format: "portable-1.0";
+      readonly version: number;
+      readonly tableCount: number;
+      readonly rowCount: number;
+      readonly sourceLsn: number;
+      readonly byteLength: number;
+    };
+
 /**
  * The confirmation copy. Everything shown here comes from the file's own header, which is read
  * without decoding a single block, so a person is told exactly what they picked before any of it
  * is loaded.
  */
-export function confirmRestore(fileName: string, summary: SnapshotSummary): ConfirmRequest {
+export function confirmRestore(fileName: string, summary: DevtoolsSnapshotSummary): ConfirmRequest {
+  const facts: Array<[string, string]> =
+    "format" in summary
+      ? [
+          ["file", fileName],
+          ["size", formatBytes(summary.byteLength)],
+          ["version", String(summary.version)],
+          ["tables", String(summary.tableCount)],
+          ["rows", String(summary.rowCount)],
+          ["LSN", String(summary.sourceLsn)],
+          ["call", "importSnapshot(bytes)"],
+        ]
+      : [
+          ["file", fileName],
+          ["size", formatBytes(summary.byteLength)],
+          ["version", String(summary.version)],
+          ["tables", String(summary.tableCount)],
+          ["taken", summary.createdAt],
+          ["call", "importSnapshot(bytes)"],
+        ];
   return {
     title: "Restore this database from a snapshot",
-    facts: [
-      ["file", fileName],
-      ["size", formatBytes(summary.byteLength)],
-      ["version", String(summary.version)],
-      ["tables", String(summary.tableCount)],
-      ["taken", summary.createdAt],
-      ["call", "importSnapshot(bytes)"],
-    ],
+    facts,
     confirmLabel: "Restore database",
     warning:
       "The database has to be empty. One that already holds data refuses the load rather than merging two histories.",
   };
 }
 
+const PORTABLE_SNAPSHOT_MAGIC = 0x4e534e4d; // "MNSN"
+const PORTABLE_FRAME_MAGIC = 0x46534e4d; // "MNSF"
+const PORTABLE_HEADER_BYTES = 64;
+const PORTABLE_CATALOG_BEGIN_FRAME_BYTES = 48;
+const PORTABLE_FOOTER_FRAME_BYTES = 128;
+
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
+  let value = n;
+  for (let bit = 0; bit < 8; bit += 1) {
+    value = (value >>> 1) ^ ((value & 1) === 0 ? 0 : 0xedb88320);
+  }
+  return value >>> 0;
+});
+
+function crc32(bytes: Uint8Array): number {
+  let value = 0xffffffff;
+  for (const byte of bytes) {
+    value = (value >>> 8) ^ (CRC_TABLE[(value ^ byte) & 255] ?? 0);
+  }
+  return (value ^ 0xffffffff) >>> 0;
+}
+
+function readU53(view: DataView, offset: number): number {
+  const value = view.getUint32(offset, true) + view.getUint32(offset + 4, true) * 2 ** 32;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error("Invalid 1.0 snapshot integer");
+  }
+  return value;
+}
+
+/**
+ * Inspects a 1.0 portable snapshot's header, opening catalog frame, and footer without importing.
+ * Validates magic, version, CRCs, and footer identity so corrupt or truncated archives are refused
+ * before the confirmation dialog appears.
+ */
+function readPortableSnapshotSummary(bytes: Uint8Array): DevtoolsSnapshotSummary {
+  if (
+    bytes.byteLength <
+    PORTABLE_HEADER_BYTES + PORTABLE_CATALOG_BEGIN_FRAME_BYTES + PORTABLE_FOOTER_FRAME_BYTES
+  ) {
+    throw new Error("Truncated 1.0 snapshot archive");
+  }
+  const headerView = new DataView(bytes.buffer, bytes.byteOffset, PORTABLE_HEADER_BYTES);
+  const version = headerView.getUint16(4, true);
+  if (
+    headerView.getUint32(0, true) !== PORTABLE_SNAPSHOT_MAGIC ||
+    version !== 1 ||
+    headerView.getUint32(8, true) !== PORTABLE_HEADER_BYTES ||
+    headerView.getUint32(12, true) !== 1 ||
+    headerView.getUint32(60, true) !== crc32(bytes.subarray(0, 60))
+  ) {
+    throw new Error("Invalid 1.0 snapshot header");
+  }
+  const headerId = bytes.subarray(16, 32);
+  const sourceLsn = readU53(headerView, 32);
+
+  // Verify the opening catalog-begin frame header and CRC.
+  const firstFrame = bytes.subarray(
+    PORTABLE_HEADER_BYTES,
+    PORTABLE_HEADER_BYTES + PORTABLE_CATALOG_BEGIN_FRAME_BYTES,
+  );
+  const firstView = new DataView(firstFrame.buffer, firstFrame.byteOffset, firstFrame.byteLength);
+  if (
+    firstView.getUint32(0, true) !== PORTABLE_FRAME_MAGIC ||
+    firstFrame[4] !== 1 ||
+    firstView.getUint32(28, true) !== 0 ||
+    firstView.getUint32(36, true) !== crc32(firstFrame.subarray(0, 36)) ||
+    firstView.getUint32(40, true) !== crc32(firstFrame.subarray(0, 40))
+  ) {
+    throw new Error("Invalid 1.0 snapshot catalog framing");
+  }
+
+  // Verify the trailing footer frame header, CRC, padding, and identity match.
+  const footerOffset = bytes.byteLength - PORTABLE_FOOTER_FRAME_BYTES;
+  const footerFrame = bytes.subarray(footerOffset);
+  const footerFrameView = new DataView(
+    footerFrame.buffer,
+    footerFrame.byteOffset,
+    footerFrame.byteLength,
+  );
+  if (
+    footerFrameView.getUint32(0, true) !== PORTABLE_FRAME_MAGIC ||
+    footerFrame[4] !== 9 ||
+    footerFrameView.getUint32(28, true) !== 80 ||
+    footerFrameView.getUint32(36, true) !== crc32(footerFrame.subarray(0, 36)) ||
+    footerFrameView.getUint32(120, true) !== crc32(footerFrame.subarray(0, 120)) ||
+    footerFrameView.getUint32(124, true) !== 0
+  ) {
+    throw new Error("Invalid or truncated 1.0 snapshot footer");
+  }
+  const footerPayload = footerFrame.subarray(40, 120);
+  const footerView = new DataView(
+    footerPayload.buffer,
+    footerPayload.byteOffset,
+    footerPayload.byteLength,
+  );
+  for (let i = 0; i < 16; i += 1) {
+    if (footerPayload[i] !== headerId[i]) {
+      throw new Error("1.0 snapshot footer identity mismatch");
+    }
+  }
+  if (readU53(footerView, 16) !== sourceLsn) {
+    throw new Error("1.0 snapshot footer LSN mismatch");
+  }
+  return {
+    format: "portable-1.0",
+    version,
+    tableCount: readU53(footerView, 48),
+    rowCount: readU53(footerView, 56),
+    sourceLsn,
+    byteLength: bytes.byteLength,
+  };
+}
+
 /**
  * The header reader rides in with the snapshot stream codec, which nothing else in the panel
- * needs; it is fetched the first time a snapshot moves rather than at mount.
+ * needs; it is fetched the first time a snapshot moves rather than at mount. Never fabricates a
+ * summary when reading fails: corrupt or unrecognized files are refused before confirmation.
  */
-async function summaryOf(bytes: Uint8Array): Promise<SnapshotSummary> {
-  try {
-    const { readSnapshotSummary } = await import("@minnowdb/core/storage/snapshots");
-    return await readSnapshotSummary(bytes);
-  } catch {
-    // Portable 1.0 snapshots use the 1.0 envelope header rather than the 0.x codec header.
-    return {
-      formatVersion: 1,
-      version: 1,
-      createdAt: new Date().toISOString(),
-      tableCount: 0,
-      blockCount: 0,
-      payloadBytes: bytes.byteLength,
-      byteLength: bytes.byteLength,
-    };
+async function summaryOf(bytes: Uint8Array): Promise<DevtoolsSnapshotSummary> {
+  if (
+    bytes.byteLength >= 4 &&
+    new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === PORTABLE_SNAPSHOT_MAGIC
+  ) {
+    return readPortableSnapshotSummary(bytes);
   }
+  const { readSnapshotSummary } = await import("@minnowdb/core/storage/snapshots");
+  return readSnapshotSummary(bytes);
 }
 
 export interface SnapshotActionsDeps {
@@ -137,7 +272,7 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
   let busy = false;
   let destroyed = false;
   const isDestroyed = (): boolean => destroyed;
-  let controller: AbortController | undefined;
+  let exportController: AbortController | undefined;
   let fade: ReturnType<typeof setTimeout> | undefined;
 
   /** A finished save or restore says so for a few seconds; progress and failures stay up. */
@@ -166,7 +301,7 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
     if (busy || isDestroyed()) return;
     setBusy(true);
     const aborter = new AbortController();
-    controller = aborter;
+    exportController = aborter;
     try {
       const bytes = await deps.target.exportSnapshot({
         signal: aborter.signal,
@@ -189,7 +324,7 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
     } catch (error) {
       if (!isDestroyed()) setStatus(messageOf(error), " warn");
     } finally {
-      if (controller === aborter) controller = undefined;
+      if (exportController === aborter) exportController = undefined;
       setBusy(false);
     }
   }
@@ -197,8 +332,6 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
   async function restoreFrom(chosen: File): Promise<void> {
     if (busy || isDestroyed()) return;
     setBusy(true);
-    const aborter = new AbortController();
-    controller = aborter;
     try {
       setStatus(`reading ${chosen.name}`);
       const bytes = new Uint8Array(await chosen.arrayBuffer());
@@ -211,8 +344,8 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
         return;
       }
       if (isDestroyed()) return;
+      // Once confirmed and sent, do not cancel an in-flight restore if the panel unmounts.
       await deps.target.importSnapshot(bytes, {
-        signal: aborter.signal,
         onProgress: (progress) => {
           setStatus(describeLoad(progress));
         },
@@ -223,7 +356,6 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
     } catch (error) {
       if (!isDestroyed()) setStatus(messageOf(error), " warn");
     } finally {
-      if (controller === aborter) controller = undefined;
       setBusy(false);
     }
   }
@@ -249,8 +381,8 @@ export function createSnapshotActions(deps: SnapshotActionsDeps): SnapshotAction
       destroyed = true;
       clearTimeout(fade);
       fade = undefined;
-      controller?.abort();
-      controller = undefined;
+      exportController?.abort();
+      exportController = undefined;
     },
   };
 }

@@ -196,6 +196,7 @@ export interface DevtoolsNativeResult {
   readonly rowCount: number;
   readonly affectedRows: number | null;
   rows(): Array<Record<string, unknown>>;
+  tuples?(): unknown[][];
 }
 
 /** Structural slice of 1.0 `NativeLiveStore`. */
@@ -225,7 +226,9 @@ export interface DevtoolsTarget {
     readonly signal?: AbortSignal;
   }): Promise<DevtoolsCatalogDescription>;
   query(sql: string, options?: QueryOptions): Promise<QueryResult>;
-  explain(sql: string): Promise<string | DevtoolsExplainDescription>;
+  explain(sql: string): Promise<string>;
+  /** Structured logical plan when the target exposes the 1.0 explain API. */
+  explainNative?(sql: string): Promise<DevtoolsExplainDescription>;
   execute(sql: string): Promise<ExecuteResult>;
   /** Governor and write-path memory accounting snapshot (1.0). */
   memoryStats?(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsMemoryStats>;
@@ -233,8 +236,8 @@ export interface DevtoolsTarget {
   storageStats?(options?: { readonly signal?: AbortSignal }): Promise<object>;
   /** Background maintenance status (0.x). */
   maintenanceStatus?(): Promise<object> | object;
-  /** On-demand storage and index integrity audit (0.x or 1.0). */
-  checkIntegrity?(options?: never): Promise<object>;
+  /** On-demand storage and index integrity audit (1.0). */
+  checkIntegrityNative?(options?: DevtoolsCheckIntegrityOptions): Promise<DevtoolsIntegrityReport>;
   /** Rebuild invalid or named standalone secondary indexes (1.0). */
   reindex?(
     tableName?: string,
@@ -248,16 +251,24 @@ export interface DevtoolsTarget {
  * `createDevtools`, `mountMinnowDevtools`, and `<minnow-devtools>` and adapted internally into a
  * `DevtoolsTarget` so the panel can drive 1.0 engines without breaking 0.x callers.
  */
+type NativeParam = null | boolean | number | bigint | string | Uint8Array;
+
+function toNativeParam(value: unknown): NativeParam {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  return value as NativeParam;
+}
+
 export interface NativeDevtoolsAttachable {
   describeCatalog(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsCatalogDescription>;
   query(
     sql: string,
-    params?: readonly [],
+    params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
   ): Promise<DevtoolsNativeResult>;
   execute(
     sql: string,
-    params?: readonly [],
+    params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
   ): Promise<DevtoolsNativeResult>;
   explain(
@@ -266,26 +277,26 @@ export interface NativeDevtoolsAttachable {
   ): Promise<DevtoolsExplainDescription>;
   cursor?(
     sql: string,
-    params?: readonly [],
+    params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
   ): AsyncIterable<DevtoolsNativeResult>;
   queryCursor?(
     sql: string,
-    params?: readonly [],
+    params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
   ): AsyncIterable<DevtoolsNativeResult>;
-  liveQuery?(sql: string, params?: readonly []): DevtoolsNativeLiveStore;
+  liveQuery?(sql: string, params?: readonly NativeParam[]): DevtoolsNativeLiveStore;
   insert?(
     table: string,
-    rows: ReadonlyArray<Readonly<Record<string, null | boolean | number | string | Date>>>,
+    rows: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
   ): Promise<DevtoolsNativeResult>;
   update?(
     table: string,
-    rows: ReadonlyArray<Readonly<Record<string, null | boolean | number | string | Date>>>,
+    rows: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
   ): Promise<DevtoolsNativeResult>;
   delete?(
     table: string,
-    keys: ReadonlyArray<Readonly<Record<string, null | boolean | number | string | Date>>>,
+    keys: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
   ): Promise<DevtoolsNativeResult>;
   exportSnapshot?(options?: {
     onProgress?: (progress: SnapshotExportProgress) => void;
@@ -426,15 +437,9 @@ function sqlTypeToColumnType(sqlType: string): TableDefinition["columns"][number
   const normalized = sqlType.trim().toLowerCase();
   if (normalized.endsWith("[]")) return "string";
   if (normalized === "boolean" || normalized === "bool") return "boolean";
+  if (normalized.startsWith("timestamp")) return "datetime";
   if (
-    normalized === "date" ||
-    normalized.startsWith("timestamp") ||
-    normalized.startsWith("time")
-  ) {
-    return "datetime";
-  }
-  if (
-    /^(?:smallint|integer|int|int2|int4|bigint|int8|real|float4|double precision|float8|numeric|decimal|serial|bigserial)\b/.test(
+    /^(?:smallint|integer|int|int2|int4|real|float4|double precision|float8|serial)\b/.test(
       normalized,
     )
   ) {
@@ -443,12 +448,63 @@ function sqlTypeToColumnType(sqlType: string): TableDefinition["columns"][number
   return "string";
 }
 
-function nativeResultToQueryResult(result: DevtoolsNativeResult): QueryResult {
+function quoteIdentifier(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+/**
+ * Produces unique object-row keys for duplicate SQL output headers (`id`, `id_2`, …) so positional
+ * tuple values from 1.0 `Result.tuples()` never overwrite earlier columns.
+ */
+function disambiguateColumns(rawNames: readonly string[]): string[] {
+  const used = new Set<string>();
+  const result: string[] = [];
+  for (const raw of rawNames) {
+    if (!used.has(raw)) {
+      used.add(raw);
+      result.push(raw);
+      continue;
+    }
+    let suffix = 2;
+    while (used.has(`${raw}_${String(suffix)}`)) suffix += 1;
+    const unique = `${raw}_${String(suffix)}`;
+    used.add(unique);
+    result.push(unique);
+  }
+  return result;
+}
+
+function extractResultRows(result: DevtoolsNativeResult): {
+  columns: string[];
+  columnDomains: Array<SqlDomain | null>;
+  rows: QueryRow[];
+} {
+  const rawNames = result.columns.map((column) => column.name);
+  const columnDomains = result.columns.map((column) => sqlTypeToDomain(column.sqlType));
+  if (typeof result.tuples === "function") {
+    const columns = disambiguateColumns(rawNames);
+    const tuples = result.tuples();
+    const rows: QueryRow[] = new Array<QueryRow>(tuples.length);
+    for (let rowIndex = 0; rowIndex < tuples.length; rowIndex += 1) {
+      const tuple = tuples[rowIndex] ?? [];
+      const row: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+      for (let colIndex = 0; colIndex < columns.length; colIndex += 1) {
+        const key = columns[colIndex];
+        if (key !== undefined) row[key] = tuple[colIndex] ?? null;
+      }
+      rows[rowIndex] = row as QueryRow;
+    }
+    return { columns, columnDomains, rows };
+  }
   return {
-    columns: result.columns.map((column) => column.name),
-    columnDomains: result.columns.map((column) => sqlTypeToDomain(column.sqlType)),
+    columns: rawNames,
+    columnDomains,
     rows: result.rows() as QueryRow[],
   };
+}
+
+function nativeResultToQueryResult(result: DevtoolsNativeResult): QueryResult {
+  return extractResultRows(result);
 }
 
 function nativeResultToExecuteResult(result: DevtoolsNativeResult): ExecuteResult {
@@ -460,13 +516,15 @@ function nativeResultToExecuteResult(result: DevtoolsNativeResult): ExecuteResul
   const count = result.affectedRows ?? result.rowCount;
   if (command === "INSERT" || command === "UPDATE" || command === "DELETE" || command === "MERGE") {
     const kind = command.toLowerCase() as "insert" | "update" | "delete" | "merge";
-    const returning = hasColumns
-      ? {
-          returnedColumns: result.columns.map((column) => column.name),
-          returnedColumnDomains: result.columns.map((column) => sqlTypeToDomain(column.sqlType)),
-          returnedRows: result.rows() as QueryRow[],
-        }
-      : {};
+    const extracted = hasColumns ? extractResultRows(result) : undefined;
+    const returning =
+      extracted !== undefined
+        ? {
+            returnedColumns: extracted.columns,
+            returnedColumnDomains: extracted.columnDomains,
+            returnedRows: extracted.rows,
+          }
+        : {};
     const payload = {
       kind,
       table: "",
@@ -498,6 +556,8 @@ function adaptNativeLiveQueries(native: NativeDevtoolsAttachable): () => LiveSet
         stores.add(store);
         let closed = false;
         let lastSnapshot: unknown;
+        let lastColumns: string[] = [];
+        let lastColumnDomains: Array<SqlDomain | null> = [];
         const deliver = (): void => {
           if (closed) return;
           const snapshot = store.getSnapshot();
@@ -505,13 +565,23 @@ function adaptNativeLiveQueries(native: NativeDevtoolsAttachable): () => LiveSet
           lastSnapshot = snapshot;
           if (snapshot.status === "ready") {
             if (snapshot.result !== undefined) {
-              options.onChange(nativeResultToQueryResult(snapshot.result));
+              const converted = nativeResultToQueryResult(snapshot.result);
+              if (converted.columns.length > 0) {
+                lastColumns = converted.columns;
+                lastColumnDomains = converted.columnDomains;
+              }
+              options.onChange(converted);
             } else {
               const first = snapshot.rows[0];
-              const columns = first === undefined ? [] : Object.keys(first);
+              const columns = first === undefined ? lastColumns : Object.keys(first);
+              if (first !== undefined) {
+                lastColumns = columns;
+                lastColumnDomains = columns.map(() => null);
+              }
               options.onChange({
                 columns,
-                columnDomains: columns.map(() => null),
+                columnDomains:
+                  columns === lastColumns ? lastColumnDomains : columns.map(() => null),
                 rows: [...snapshot.rows] as QueryRow[],
               });
             }
@@ -556,15 +626,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
         const name = colName.get(pkIndex.columnIds[0] ?? -1);
         if (name !== undefined) {
           primaryKeys.set(table.name, name);
-          continue;
         }
-      }
-      const uniqueIndex = table.indexes.find(
-        (index) => index.unique && index.columnIds.length === 1,
-      );
-      if (uniqueIndex !== undefined) {
-        const name = colName.get(uniqueIndex.columnIds[0] ?? -1);
-        if (name !== undefined) primaryKeys.set(table.name, name);
       }
     }
   }
@@ -596,7 +658,8 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       const callOptions = options?.signal === undefined ? {} : { signal: options.signal };
       return nativeResultToQueryResult(await native.query(sql, [], callOptions));
     },
-    explain: async (sql) => native.explain(sql),
+    explain: async (sql) => (await native.explain(sql)).text,
+    explainNative: async (sql) => native.explain(sql),
     execute: async (sql) => nativeResultToExecuteResult(await native.execute(sql)),
   };
 
@@ -617,7 +680,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
     };
   }
   if (typeof native.checkIntegrity === "function") {
-    target.checkIntegrity = async (options?: DevtoolsCheckIntegrityOptions) => {
+    target.checkIntegrityNative = async (options?: DevtoolsCheckIntegrityOptions) => {
       if (typeof native.checkIntegrity !== "function") {
         throw new TypeError("checkIntegrity is unavailable");
       }
@@ -679,7 +742,11 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
   ) {
     target.insert = async (tableName: string, row: BatchRow): Promise<InsertBatchResult> => {
       if (typeof native.insert !== "function") throw new TypeError("insert is unavailable");
-      const result = await native.insert(tableName, [row]);
+      const nativeRow: Record<string, NativeParam> = {};
+      for (const [column, value] of Object.entries(row)) {
+        nativeRow[column] = toNativeParam(value);
+      }
+      const result = await native.insert(tableName, [nativeRow]);
       return { rowCount: result.affectedRows ?? 1, version: 0 } as unknown as InsertBatchResult;
     };
     target.updateBatch = async (
@@ -691,12 +758,38 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       if (keyName === undefined) {
         throw new TypeError(`Cannot update ${tableName} without a single-column primary key`);
       }
+      const changedColumns = Object.entries(input.changes);
+      // Editing the primary key itself cannot go through `native.update()` (which locates rows by
+      // the primary key field in the row payload); execute a parameterized SQL UPDATE instead.
+      if (Object.prototype.hasOwnProperty.call(input.changes, keyName)) {
+        let updatedRowCount = 0;
+        const quotedTable = quoteIdentifier(tableName);
+        const quotedKey = quoteIdentifier(keyName);
+        for (let index = 0; index < input.keys.length; index += 1) {
+          const oldKey = toNativeParam(input.keys[index]);
+          const params: NativeParam[] = [];
+          const assignments = changedColumns.map(([column, values]) => {
+            params.push(toNativeParam(values[index] ?? null));
+            return `${quoteIdentifier(column)} = $${String(params.length)}`;
+          });
+          params.push(oldKey);
+          const result = await native.execute(
+            `UPDATE ${quotedTable} SET ${assignments.join(", ")} WHERE ${quotedKey} = $${String(params.length)}`,
+            params,
+          );
+          updatedRowCount += result.affectedRows ?? 0;
+        }
+        return {
+          updatedRowCount,
+          version: 0,
+        } as unknown as UpdateBatchResult;
+      }
       const rows = input.keys.map((key, index) => {
-        const row: Record<string, null | boolean | number | string | Date> = {
-          [keyName]: key,
+        const row: Record<string, NativeParam> = {
+          [keyName]: toNativeParam(key),
         };
-        for (const [column, values] of Object.entries(input.changes)) {
-          row[column] = values[index] ?? null;
+        for (const [column, values] of changedColumns) {
+          row[column] = toNativeParam(values[index] ?? null);
         }
         return row;
       });
@@ -716,7 +809,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
         throw new TypeError(`Cannot delete from ${tableName} without a single-column primary key`);
       }
       const keys = input.keys.map((key) => ({
-        [keyName]: key,
+        [keyName]: toNativeParam(key),
       }));
       const result = await native.delete(tableName, keys);
       return {
@@ -725,7 +818,11 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       } as unknown as DeleteBatchResult;
     };
   }
-  if (typeof native.ready === "function") {
+  // An in-page 1.0 `MinnowDatabase` subclasses `MinnowDatabaseClient` and inherits `ready()`,
+  // so only expose `ready` on worker-hosted clients (which actually run off the main thread).
+  const isInPageNative =
+    (native as { constructor?: { name?: string } }).constructor?.name === "MinnowDatabase";
+  if (typeof native.ready === "function" && !isInPageNative) {
     target.ready = async () => {
       if (typeof native.ready !== "function") return;
       return native.ready();
@@ -760,7 +857,12 @@ export function resolveTarget(value: unknown): DevtoolsTarget {
     const unwrapped = tryResolveObject(driver);
     if (unwrapped !== undefined) return unwrapped;
   }
-  const missing = missingMethods(value, requiredLegacyMethods);
+  const looksNative =
+    typeof (value as { describeCatalog?: unknown }).describeCatalog === "function";
+  const missing = missingMethods(
+    value,
+    looksNative ? requiredNativeMethods : requiredLegacyMethods,
+  );
   throw new TypeError(
     `Minnow devtools cannot use this object; it is missing: ${missing.join(", ")}`,
   );

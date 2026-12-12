@@ -20,7 +20,7 @@ export interface StorageTarget extends DevtoolsTarget {
   memoryStats?(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsMemoryStats>;
   storageStats?(options?: { readonly signal?: AbortSignal }): Promise<object>;
   maintenanceStatus?(): Promise<object> | object;
-  checkIntegrity?(options?: never): Promise<object>;
+  checkIntegrityNative?(options?: DevtoolsCheckIntegrityOptions): Promise<DevtoolsIntegrityReport>;
   reindex?(
     tableName?: string,
     indexName?: string,
@@ -33,14 +33,14 @@ export function isStorageTarget(target: DevtoolsTarget): target is StorageTarget
     memoryStats?: unknown;
     storageStats?: unknown;
     maintenanceStatus?: unknown;
-    checkIntegrity?: unknown;
+    checkIntegrityNative?: unknown;
     reindex?: unknown;
   };
   return (
     typeof candidate.memoryStats === "function" ||
     typeof candidate.storageStats === "function" ||
     typeof candidate.maintenanceStatus === "function" ||
-    typeof candidate.checkIntegrity === "function" ||
+    typeof candidate.checkIntegrityNative === "function" ||
     typeof candidate.reindex === "function"
   );
 }
@@ -72,7 +72,7 @@ export function describeStat(key: string, value: unknown): string {
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (typeof value === "number") {
     if (/bytes$/i.test(key)) return formatBytes(value);
-    if (/ms$/i.test(key)) return formatDuration(value);
+    if (key.endsWith("Ms") || key === "ms") return formatDuration(value);
     return formatCount(value);
   }
   if (typeof value === "string") return value;
@@ -111,32 +111,9 @@ function isNativeIntegrityReport(value: unknown): value is DevtoolsIntegrityRepo
   );
 }
 
-function normalizeIntegrityReport(raw: unknown): DevtoolsIntegrityReport {
+function assertIntegrityReport(raw: unknown): DevtoolsIntegrityReport {
   if (isNativeIntegrityReport(raw)) return raw;
-  const record = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
-  const rawIssues = Array.isArray(record.issues) ? record.issues : [];
-  const issues = rawIssues.map((item) => {
-    if (typeof item === "string") return item;
-    if (typeof item === "object" && item !== null) {
-      const msg = (item as { message?: unknown }).message;
-      const code = (item as { code?: unknown }).code;
-      if (typeof msg === "string") {
-        return typeof code === "string" ? `[${code}] ${msg}` : msg;
-      }
-    }
-    return JSON.stringify(item);
-  });
-  const ok = typeof record.ok === "boolean" ? record.ok : issues.length === 0;
-  return {
-    ok,
-    storageOk: ok,
-    storageError: ok ? null : (issues[0] ?? "integrity issues detected"),
-    invalidIndexes: [],
-    corruptIndexes: [],
-    issues,
-    checkedTables: typeof record.checkedTables === "number" ? record.checkedTables : 0,
-    checkedIndexes: typeof record.checkedIndexes === "number" ? record.checkedIndexes : 0,
-  };
+  throw new TypeError("Unexpected integrity report returned by target");
 }
 function isWritePathStats(value: unknown): value is DevtoolsStorageStats {
   if (typeof value !== "object" || value === null) return false;
@@ -214,8 +191,8 @@ function renderMemorySection(stats: DevtoolsMemoryStats): HTMLElement {
         role: "progressbar",
         "aria-label": "Memory usage",
         "aria-valuemin": "0",
-        "aria-valuemax": String(stats.capBytes),
-        "aria-valuenow": String(stats.usedBytes),
+        "aria-valuemax": String(Math.max(1, stats.capBytes)),
+        "aria-valuenow": String(stats.capBytes > 0 ? Math.min(stats.usedBytes, stats.capBytes) : 0),
         "aria-valuetext": `${formatBytes(stats.usedBytes)} of ${formatBytes(stats.capBytes)} (${String(Math.round(usedPct))}%)`,
       },
     },
@@ -364,7 +341,7 @@ export function createStorageView(
   const canWrite = options.write !== false;
   const hasDiagnostics =
     target.memoryStats !== undefined ||
-    target.checkIntegrity !== undefined ||
+    target.checkIntegrityNative !== undefined ||
     target.reindex !== undefined;
 
   const refresh = button("btn mini", "Refresh");
@@ -392,7 +369,7 @@ export function createStorageView(
   const isDestroyed = (): boolean => destroyed;
   let loading = false;
   let metricsController: AbortController | undefined;
-  let actionController: AbortController | undefined;
+  let integrityController: AbortController | undefined;
   let integrityBusy = false;
   let reindexBusy = false;
 
@@ -408,6 +385,16 @@ export function createStorageView(
   let checkButton: HTMLButtonElement | undefined;
   let verifyCheckbox: HTMLInputElement | undefined;
   let reindexAllButton: HTMLButtonElement | undefined;
+  let perIndexReindexButtons: HTMLButtonElement[] = [];
+
+  function syncActionButtons(): void {
+    const busy = integrityBusy || reindexBusy;
+    if (checkButton !== undefined) checkButton.disabled = busy;
+    if (reindexAllButton !== undefined) reindexAllButton.disabled = !canWrite || busy;
+    for (const btn of perIndexReindexButtons) {
+      btn.disabled = !canWrite || busy;
+    }
+  }
 
   async function askConfirmation(tableName?: string, indexName?: string): Promise<boolean> {
     if (options.confirm === undefined) return true;
@@ -475,29 +462,38 @@ export function createStorageView(
   }
 
   async function runReindex(tableName?: string, indexName?: string): Promise<void> {
-    if (isDestroyed() || reindexBusy || target.reindex === undefined || !canWrite) return;
-    const confirmed = await askConfirmation(tableName, indexName);
-    if (isDestroyed() || !confirmed) {
-      if (!isDestroyed()) status.textContent = "reindex cancelled";
+    if (
+      isDestroyed() ||
+      reindexBusy ||
+      integrityBusy ||
+      target.reindex === undefined ||
+      !canWrite
+    ) {
       return;
     }
+    // Set busy BEFORE the confirmation prompt so a double-click cannot open two dialogs or
+    // start an overlapping integrity check while the prompt is open.
     reindexBusy = true;
-    if (reindexAllButton !== undefined) reindexAllButton.disabled = true;
-    actionController?.abort();
-    const controller = new AbortController();
-    actionController = controller;
-    status.textContent = "reindexing…";
-    const started = performance.now();
+    syncActionButtons();
     try {
-      const report = await target.reindex(tableName, indexName, { signal: controller.signal });
-      if (isDestroyed() || controller.signal.aborted) return;
+      const confirmed = await askConfirmation(tableName, indexName);
+      if (isDestroyed() || !confirmed) {
+        if (!isDestroyed()) status.textContent = "reindex cancelled";
+        return;
+      }
+      status.textContent = "reindexing…";
+      const started = performance.now();
+      // Never pass an abort signal tied to integrity checks or panel teardown: once a write is
+      // sent to the owner, let it settle cleanly and only skip late DOM updates if destroyed.
+      const report = await target.reindex(tableName, indexName);
+      if (isDestroyed()) return;
       renderReindexResult(report);
       status.textContent = `reindexed ${formatCount(report.rebuilt.length)} ${report.rebuilt.length === 1 ? "index" : "indexes"} · ${String(Math.round(performance.now() - started))}ms`;
       if (report.rebuilt.length > 0 || report.changedTableIds.length > 0) {
         await options.onCatalogChange?.();
       }
     } catch (error) {
-      if (isDestroyed() || controller.signal.aborted) return;
+      if (isDestroyed()) return;
       const msg = messageOf(error);
       reindexResultSlot.replaceChildren(
         el("div", {
@@ -508,9 +504,8 @@ export function createStorageView(
       );
       status.textContent = "reindex failed";
     } finally {
-      if (actionController === controller) actionController = undefined;
       reindexBusy = false;
-      if (reindexAllButton !== undefined) reindexAllButton.disabled = !canWrite;
+      syncActionButtons();
     }
   }
 
@@ -558,6 +553,7 @@ export function createStorageView(
       el("div", { class: "plate" }, summaryRows),
     ];
 
+    perIndexReindexButtons = [];
     if (report.invalidIndexes.length > 0) {
       children.push(
         el("div", { class: "diag-subhead", text: "Invalid indexes" }),
@@ -573,10 +569,11 @@ export function createStorageView(
                   ? `Rebuild ${label}`
                   : "Writes are turned off (permissions.write is false)",
               });
-              rebuild.disabled = !canWrite;
+              rebuild.disabled = !canWrite || integrityBusy || reindexBusy;
               rebuild.addEventListener("click", () => {
                 void runReindex(item.table, item.index);
               });
+              perIndexReindexButtons.push(rebuild);
               controls.push(rebuild);
             }
             return el("div", { class: "plate-row diag-index-row" }, controls);
@@ -620,25 +617,29 @@ export function createStorageView(
   }
 
   async function runCheckIntegrity(): Promise<void> {
-    if (isDestroyed() || integrityBusy || target.checkIntegrity === undefined) return;
+    if (
+      isDestroyed() ||
+      integrityBusy ||
+      reindexBusy ||
+      target.checkIntegrityNative === undefined
+    ) {
+      return;
+    }
     integrityBusy = true;
-    if (checkButton !== undefined) checkButton.disabled = true;
-    actionController?.abort();
+    syncActionButtons();
+    integrityController?.abort();
     const controller = new AbortController();
-    actionController = controller;
+    integrityController = controller;
     status.textContent = "checking integrity…";
     const started = performance.now();
     try {
       const verifyIndexes = verifyCheckbox?.checked ?? true;
-      const checkTarget = target as {
-        checkIntegrity(options?: DevtoolsCheckIntegrityOptions): Promise<unknown>;
-      };
-      const rawReport = await checkTarget.checkIntegrity({
+      const rawReport = await target.checkIntegrityNative({
         verifyIndexes,
         signal: controller.signal,
       });
       if (isDestroyed() || controller.signal.aborted) return;
-      const report = normalizeIntegrityReport(rawReport);
+      const report = assertIntegrityReport(rawReport);
       renderIntegrityReport(report);
       status.textContent = `${report.ok ? "integrity ok" : "integrity failed"} · ${String(Math.round(performance.now() - started))}ms`;
     } catch (error) {
@@ -653,15 +654,15 @@ export function createStorageView(
       );
       status.textContent = "integrity check failed";
     } finally {
-      if (actionController === controller) actionController = undefined;
+      if (integrityController === controller) integrityController = undefined;
       integrityBusy = false;
-      if (checkButton !== undefined) checkButton.disabled = false;
+      syncActionButtons();
     }
   }
 
-  if (target.checkIntegrity !== undefined || target.reindex !== undefined) {
+  if (target.checkIntegrityNative !== undefined || target.reindex !== undefined) {
     const controls: HTMLElement[] = [];
-    if (target.checkIntegrity !== undefined) {
+    if (target.checkIntegrityNative !== undefined) {
       checkButton = button("btn mini primary", "Check Integrity", {
         title: "Run an on-demand storage and index integrity audit",
       });
@@ -774,8 +775,8 @@ export function createStorageView(
       destroyed = true;
       metricsController?.abort();
       metricsController = undefined;
-      actionController?.abort();
-      actionController = undefined;
+      integrityController?.abort();
+      integrityController = undefined;
     },
   };
 }

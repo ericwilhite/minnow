@@ -41,6 +41,9 @@ function compare(a: Exclude<QueryValue, null>, b: Exclude<QueryValue, null>): nu
     (typeof rawA === "number" || typeof rawA === "bigint") &&
     (typeof rawB === "number" || typeof rawB === "bigint")
   ) {
+    const aNan = typeof rawA === "number" && Number.isNaN(rawA);
+    const bNan = typeof rawB === "number" && Number.isNaN(rawB);
+    if (aNan || bNan) return aNan === bNan ? 0 : aNan ? 1 : -1;
     return rawA < rawB ? -1 : rawA > rawB ? 1 : 0;
   }
   if (typeof rawA === "boolean" && typeof rawB === "boolean") {

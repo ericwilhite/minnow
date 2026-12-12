@@ -152,15 +152,21 @@ function returnedResult(result: ExecuteResult): QueryResult | undefined {
 function fallbackNativeIntent(sql: string): StatementIntent {
   const stripped = sql.replace(/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/u, "").trimStart();
   const verb = /^([A-Za-z]+)/.exec(stripped)?.[1]?.toUpperCase() ?? "";
+  const hasLimit = /\bLIMIT\b/i.test(stripped);
   if (verb === "SELECT" || verb === "VALUES" || verb === "TABLE") {
+    return { kind: "select", limited: hasLimit };
+  }
+  if (verb === "EXPLAIN") {
     return { kind: "select", limited: true };
   }
   if (verb === "WITH") {
     const mutating = /\b(?:INSERT|UPDATE|DELETE|MERGE)\b/i.test(stripped);
-    if (!mutating) return { kind: "select", limited: true };
+    if (!mutating) return { kind: "select", limited: hasLimit };
   }
   if (verb === "SHOW") return { kind: "session", operation: "show" };
-  if (verb === "SET" || verb === "RESET") return { kind: "session", operation: "set" };
+  if (verb === "SET" || verb === "RESET" || verb === "ROLLBACK") {
+    return { kind: "session", operation: "set" };
+  }
   if (
     verb === "BEGIN" ||
     verb === "START" ||
@@ -179,12 +185,10 @@ function fallbackNativeIntent(sql: string): StatementIntent {
       confirm: false,
     };
   }
-  const destructive =
-    verb === "DROP" || verb === "DELETE" || verb === "TRUNCATE" || verb === "ROLLBACK";
-  const ddl = verb === "CREATE" || verb === "DROP" || verb === "ALTER";
+  const destructive = verb === "DROP" || verb === "DELETE" || verb === "TRUNCATE";
   return {
     kind: "execute",
-    operation: ddl ? "create-table" : "merge",
+    operation: verb === "MERGE" ? "merge" : "native-statement",
     summary: {
       title: `Run ${verb.length > 0 ? verb : "statement"}`,
       facts: [["statement", verb.length > 0 ? verb : "SQL"]],
@@ -486,13 +490,19 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
           return;
         }
       }
-      const explanation = await deps.target.explain(only.sql);
-      if (destroyed || token !== planGeneration) return;
-      if (isExplainDescription(explanation)) {
+      if (deps.target.explainNative !== undefined) {
+        const explanation = await deps.target.explainNative(only.sql);
+        if (destroyed || token !== planGeneration) return;
         renderExplainDescription(explanation);
       } else {
-        planMeta.hidden = true;
-        planText.textContent = explanation;
+        const explanation = await deps.target.explain(only.sql);
+        if (destroyed || token !== planGeneration) return;
+        if (isExplainDescription(explanation)) {
+          renderExplainDescription(explanation);
+        } else {
+          planMeta.hidden = true;
+          planText.textContent = explanation;
+        }
       }
     } catch (error) {
       if (destroyed || token !== planGeneration) return;

@@ -2,6 +2,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDevtools } from "./devtools.js";
 import { messageOf } from "./errors.js";
+import { createSnapshotActions } from "./panel/snapshot.js";
+import { sortRows } from "./results/sort.js";
+import type { ConfirmLayer, ConfirmRequest } from "./confirm.js";
 import type {
   DevtoolsCatalogDescription,
   DevtoolsExplainDescription,
@@ -350,5 +353,135 @@ describe("1.0 explain viewer, ARIA roles, Escape handling, and destroy teardown"
     } finally {
       globalThis.ResizeObserver = origResizeObserver;
     }
+  });
+
+  it("refuses corrupt snapshots before confirmation and does not abort an in-flight restore on destroy", async () => {
+    const asked: ConfirmRequest[] = [];
+    const confirm: ConfirmLayer = {
+      node: document.createElement("div"),
+      ask: async (request) => {
+        asked.push(request);
+        return true;
+      },
+      dismiss: () => undefined,
+    };
+    let importSignal: AbortSignal | undefined;
+    let resolveImport: (() => void) | undefined;
+    const importSnapshot = vi.fn(
+      (_bytes: Uint8Array, options?: { readonly signal?: AbortSignal }) => {
+        importSignal = options?.signal;
+        return new Promise<void>((resolve) => {
+          resolveImport = resolve;
+        });
+      },
+    );
+    const snapshotTarget = {
+      listTables: async () => [],
+      query: async () => ({ columns: [], columnDomains: [], rows: [] }),
+      explain: async () => "",
+      execute: async () => ({
+        kind: "rows" as const,
+        result: { columns: [], columnDomains: [], rows: [] },
+      }),
+      exportSnapshot: async () => new Uint8Array(),
+      importSnapshot,
+    };
+    const actions = createSnapshotActions({
+      target: snapshotTarget,
+      confirm,
+      write: true,
+      onRestored: () => undefined,
+    });
+    const host = document.createElement("div");
+    host.append(...actions.nodes);
+    document.body.append(host);
+
+    // 1. Corrupt bytes must fail before confirmation (no fabricated summary).
+    const picker = host.querySelector<HTMLInputElement>("input.snap-file");
+    if (picker === null) throw new Error("Missing file picker");
+    const corrupt = new File([Uint8Array.of(0x4d, 0x4e, 0x53, 0x4e, 0, 0, 0, 0)], "bad.minnow");
+    Object.defineProperty(picker, "files", { configurable: true, value: [corrupt] });
+    picker.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(host.querySelector(".snap-status")?.textContent).toMatch(/Truncated|Invalid/i);
+    });
+    expect(asked).toHaveLength(0);
+    expect(importSnapshot).not.toHaveBeenCalled();
+
+    // 2. Valid 1.0 portable snapshot shows real footer facts and survives destroy() mid-import.
+    const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
+      let v = n;
+      for (let b = 0; b < 8; b += 1) v = (v >>> 1) ^ ((v & 1) === 0 ? 0 : 0xedb88320);
+      return v >>> 0;
+    });
+    const crc32 = (bytes: Uint8Array): number => {
+      let v = 0xffffffff;
+      for (const byte of bytes) v = (v >>> 8) ^ (crcTable[(v ^ byte) & 255] ?? 0);
+      return (v ^ 0xffffffff) >>> 0;
+    };
+    const archive = new Uint8Array(64 + 48 + 128);
+    const hv = new DataView(archive.buffer, 0, 64);
+    hv.setUint32(0, 0x4e534e4d, true);
+    hv.setUint16(4, 1, true);
+    hv.setUint32(8, 64, true);
+    hv.setUint32(12, 1, true);
+    archive.fill(0xab, 16, 32);
+    hv.setUint32(32, 77, true);
+    hv.setUint32(60, crc32(archive.subarray(0, 60)), true);
+
+    const fv1 = new DataView(archive.buffer, 64, 48);
+    fv1.setUint32(0, 0x46534e4d, true);
+    archive[68] = 1;
+    fv1.setUint32(16, 1, true);
+    fv1.setUint32(36, crc32(archive.subarray(64, 100)), true);
+    fv1.setUint32(40, crc32(archive.subarray(64, 104)), true);
+
+    const fEnd = new DataView(archive.buffer, 112, 128);
+    fEnd.setUint32(0, 0x46534e4d, true);
+    archive[116] = 9;
+    fEnd.setUint32(16, 2, true);
+    fEnd.setUint32(28, 80, true);
+    fEnd.setUint32(36, crc32(archive.subarray(112, 148)), true);
+    archive.fill(0xab, 152, 168);
+    fEnd.setUint32(40 + 16, 77, true);
+    fEnd.setUint32(40 + 48, 3, true); // tableCount = 3
+    fEnd.setUint32(40 + 56, 42, true); // rowCount = 42
+    fEnd.setUint32(120, crc32(archive.subarray(112, 232)), true);
+
+    const validFile = new File([archive], "snap.minnow");
+    Object.defineProperty(picker, "files", { configurable: true, value: [validFile] });
+    picker.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(importSnapshot).toHaveBeenCalledTimes(1);
+    });
+    expect(asked[0]?.facts).toEqual(
+      expect.arrayContaining([
+        ["tables", "3"],
+        ["rows", "42"],
+        ["LSN", "77"],
+      ]),
+    );
+    // Unmounting while restore is in flight must not abort the write.
+    actions.destroy();
+    expect(importSignal).toBeUndefined();
+    resolveImport?.();
+  });
+
+  it("sorts NaN values consistently after finite numbers", () => {
+    const rows = [
+      { n: Number.NaN },
+      { n: 2 },
+      { n: Number.NEGATIVE_INFINITY },
+      { n: 1 },
+      { n: Number.NaN },
+    ];
+    const asc = sortRows(rows, { column: "n", direction: "asc" }).map((r) => r.n);
+    expect(asc.slice(0, 3)).toEqual([Number.NEGATIVE_INFINITY, 1, 2]);
+    expect(Number.isNaN(asc[3])).toBe(true);
+    expect(Number.isNaN(asc[4])).toBe(true);
+    const desc = sortRows(rows, { column: "n", direction: "desc" }).map((r) => r.n);
+    expect(Number.isNaN(desc[0])).toBe(true);
+    expect(Number.isNaN(desc[1])).toBe(true);
+    expect(desc.slice(2)).toEqual([2, 1, Number.NEGATIVE_INFINITY]);
   });
 });

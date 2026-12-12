@@ -388,4 +388,23 @@ describe("large result-set performance", () => {
     expect(afterSort.every((node) => beforeSort.has(node))).toBe(true);
     view.destroy();
   });
+
+  it("hides all pooled rows when replaceRows([]) or removeRow() empties the grid", () => {
+    const { view } = tallGrid(3, 10);
+    const visibleCount = (): number =>
+      [...document.querySelectorAll<HTMLElement>(".grid-row")].filter((node) => !node.hidden)
+        .length;
+    expect(visibleCount()).toBe(3);
+
+    // 1. Live update to empty result via replaceRows([])
+    view.replaceRows([]);
+    expect(visibleCount()).toBe(0);
+
+    // 2. Restore one row, then delete the last remaining row via removeRow(0)
+    view.replaceRows([{ id: 1, name: "only" }]);
+    expect(visibleCount()).toBe(1);
+    view.removeRow(0);
+    expect(visibleCount()).toBe(0);
+    view.destroy();
+  });
 });
