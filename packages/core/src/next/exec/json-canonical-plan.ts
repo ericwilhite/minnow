@@ -12,7 +12,7 @@ function canonical(expr: ScalarExpr, input: Rel): boolean {
     );
   if (expr.op === "call")
     return (
-      ["to_jsonb", "jsonb_build_object", "jsonb_build_array"].includes(expr.fn) ||
+      ["to_jsonb", "jsonb_build_object", "jsonb_build_array", "json_query"].includes(expr.fn) ||
       (expr.fn === "coalesce" && expr.args.every((arg) => canonical(arg, input)))
     );
   if (expr.op === "case")

@@ -876,6 +876,8 @@ export function compileCast(
   assignment = false,
 ): Compiled {
   if (type.kind === "text" && type.maxLength !== undefined) {
+    if (type.fixed === true)
+      throw new UnsupportedPlanError("blank-padded CHAR(n) cast", { construct: "cast" });
     const asText =
       input.type.kind === "text" ? input : compileCast({ kind: "text" }, input, arena, false);
     return new BoundedTextCast(type, asText, assignment, arena);

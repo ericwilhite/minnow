@@ -1,6 +1,6 @@
 /**
  * PGlite 18.3 differential tests for Wave 10 Lane 1:
- * - Bounded text casts (VARCHAR(n) / CHAR(n): explicit truncation & assignment 22001)
+ * - Bounded text casts (VARCHAR(n) explicit truncation & assignment 22001; CHAR(n) refused 0A000)
  * - POSIX regular expressions (~, !~, ~*, !~*, SUBSTRING FROM, REGEXP_REPLACE, SIMILAR TO)
  * - SQL/JSON 2023 scalar functions (JSON_VALUE, JSON_QUERY, JSON_EXISTS, IS [NOT] JSON)
  */
@@ -63,12 +63,12 @@ async function minnowSqlState(db: MinnowDatabase, sql: string): Promise<string> 
   }
 }
 
-describe("1.0 bounded text casts (VARCHAR(n) / CHAR(n))", () => {
-  it("matches PGlite on explicit truncation and assignment 22001 across ASCII and Unicode", async () => {
+describe("1.0 bounded text casts (VARCHAR(n); CHAR(n) refused)", () => {
+  it("matches PGlite on explicit truncation and assignment 22001 across ASCII and Unicode, and refuses CHAR(n) honestly", async () => {
     const db = await openMinnow();
     try {
-      await db.execute("CREATE TABLE bounded (id INT PRIMARY KEY, v VARCHAR(3), c CHAR(3))");
-      await pg.exec("CREATE TEMP TABLE bounded (id INT PRIMARY KEY, v VARCHAR(3), c CHAR(3))");
+      await db.execute("CREATE TABLE bounded (id INT PRIMARY KEY, v VARCHAR(3))");
+      await pg.exec("CREATE TEMP TABLE bounded (id INT PRIMARY KEY, v VARCHAR(3))");
 
       // Explicit CAST truncates by Unicode code points (including 4-byte emoji) and converts non-text.
       const explicitSql = `SELECT
@@ -81,26 +81,26 @@ describe("1.0 bounded text casts (VARCHAR(n) / CHAR(n))", () => {
       expect(await queryCells(db, explicitSql)).toEqual(await pgCells(explicitSql));
 
       // Assignment cast allows exact fits and trims trailing ASCII spaces past maxLength.
-      await db.execute(
-        "INSERT INTO bounded VALUES (1, 'abc', 'xy'), (2, 'ab   ', 'a   '), (3, '😀😃', 'éà')",
-      );
-      await pg.exec(
-        "INSERT INTO bounded VALUES (1, 'abc', 'xy'), (2, 'ab   ', 'a   '), (3, '😀😃', 'éà')",
-      );
+      await db.execute("INSERT INTO bounded VALUES (1, 'abc'), (2, 'ab   '), (3, '😀😃')");
+      await pg.exec("INSERT INTO bounded VALUES (1, 'abc'), (2, 'ab   '), (3, '😀😃')");
       expect(await queryCells(db, "SELECT id, v FROM bounded ORDER BY id")).toEqual(
         await pgCells("SELECT id, v FROM bounded ORDER BY id"),
       );
 
-      // Assignment cast raises 22001 on non-space overflow for both VARCHAR(n) and CHAR(n).
+      // Assignment cast raises 22001 on non-space overflow for VARCHAR(n).
       for (const badSql of [
-        "INSERT INTO bounded VALUES (10, 'abcd', 'a')",
-        "INSERT INTO bounded VALUES (11, 'a', 'abcd')",
-        "INSERT INTO bounded VALUES (12, '😀😃😄😁', 'a')",
+        "INSERT INTO bounded VALUES (10, 'abcd')",
+        "INSERT INTO bounded VALUES (12, '😀😃😄😁')",
         "UPDATE bounded SET v = 'toolong' WHERE id = 1",
       ]) {
         expect(await minnowSqlState(db, badSql), badSql).toBe(await pgSqlState(badSql));
         expect(await minnowSqlState(db, badSql), badSql).toBe("22001");
       }
+
+      // Blank-padded CHAR(n) remains honestly refused (0A000) rather than silently storing unpadded values.
+      await db.execute("CREATE TABLE bp (id INT PRIMARY KEY, c CHAR(3))");
+      expect(await minnowSqlState(db, "INSERT INTO bp VALUES (1, 'a')")).toBe("0A000");
+      expect(await minnowSqlState(db, "SELECT CAST('ab' AS CHAR(5))")).toBe("0A000");
     } finally {
       await db.close();
     }
@@ -108,24 +108,54 @@ describe("1.0 bounded text casts (VARCHAR(n) / CHAR(n))", () => {
 });
 
 describe("1.0 POSIX regex and SIMILAR TO", () => {
-  it("matches PGlite on ~, !~, ~*, !~*, POSIX classes, leftmost-longest, SUBSTRING, REGEXP_REPLACE", async () => {
+  it("matches PGlite on ~, !~, ~*, !~*, POSIX classes, Unicode, flags, escapes, large inputs, and SIMILAR TO", async () => {
     const db = await openMinnow();
     try {
       const queries = [
         `SELECT 'west' ~ '^w', 'west' !~* 'EAST$', 'west' ~* 'W.ST', 'east' ~ '^w', NULL::text ~ 'a', 'a' ~ NULL::text`,
         `SELECT 'A19!' ~ '^[[:alpha:]][[:digit:]]+[[:punct:]]$', 'a_1' ~ '^[[:word:]]+$', 'abc' ~ '^[[:lower:]]+$', 'ABC' ~ '^[[:upper:]]+$', '1aF' ~ '^[[:xdigit:]]+$'`,
+        // Unicode POSIX classes, ASCII-only whitespace, and PG 1:1 case folding ('ſ' !~* 's').
+        `SELECT 'é' ~ '[[:alpha:]]', 'é' ~ '\\w', 'é' ~ '[[:lower:]]', 'É' ~ '[[:upper:]]', 'é' ~* 'É', 'ſ' ~* 's', chr(160) ~ '[[:space:]]', chr(160) ~ '\\s', '—' ~ '[[:punct:]]'`,
+        // Non-alphanumeric escapes, literal '{', ARE escapes (\A, \Z, \x41, \a, \e, \y, \m, \M).
+        `SELECT 'a-b' ~ 'a\\-b', 'a_b' ~ 'a\\_b', '50%' ~ '50\\%', 'a b' ~ 'a\\ b', 'a,b' ~ 'a\\,b', 'a-b' ~ 'a[\\-]b', 'a{' ~ 'a{', 'a{b}' ~ 'a{b}', 'a{,1}' ~ 'a{,1}'`,
+        `SELECT 'ab' ~ '\\Aa', 'ab' ~ 'b\\Z', 'A' ~ '\\x41', chr(7) ~ '\\a', chr(27) ~ '\\e', 'foo bar' ~ '\\mbar\\M', 'foobar' ~ '\\mbar\\M', 'foo bar' ~ '\\ybar\\y'`,
+        // Flags q, s, x, t and leftmost-longest captures.
+        `SELECT REGEXP_REPLACE('a.b', '.', 'X', 'q'), REGEXP_REPLACE('a' || chr(10) || 'b', 'a.b', 'X', 's'), REGEXP_REPLACE('ab', 'a b # comment', 'X', 'x'), REGEXP_REPLACE('ab', 'a b', 'X', 't')`,
         `SELECT SUBSTRING('abc' FROM 'a|ab'), SUBSTRING('foobar' FROM 'foo|foobar'), SUBSTRING('west' FROM '(e.)'), SUBSTRING('west' FROM 'z+'), SUBSTRING('abc' FROM '(a)(b)'), SUBSTRING('ac' FROM 'a(b)?c')`,
-        `SELECT REGEXP_REPLACE('west', 'e+', 'E'), REGEXP_REPLACE('west', '[aeiou]', '_', 'g'), REGEXP_REPLACE('abc', '(a)(b)', '\\2\\1'), REGEXP_REPLACE('abc', '(a)(b)', '\\&!'), REGEXP_REPLACE('AaA', 'a', 'b', 'gi'), REGEXP_REPLACE('ab', '', '-', 'g')`,
+        // Unknown replacement escapes preserve backslash.
+        `SELECT REGEXP_REPLACE('west', 'e+', 'E'), REGEXP_REPLACE('west', '[aeiou]', '_', 'g'), REGEXP_REPLACE('abc', '(a)(b)', '\\2\\1'), REGEXP_REPLACE('abc', '(a)(b)', '\\&!'), REGEXP_REPLACE('AaA', 'a', 'b', 'gi'), REGEXP_REPLACE('ab', '', '-', 'g'), REGEXP_REPLACE('abc', 'b', '[\\0\\x\\&\\\\\\1]')`,
+        // SIMILAR TO edge cases (escapes, escape + quote, trailing escape).
         `SELECT 'west' SIMILAR TO 'w%', 'west' SIMILAR TO 'w_st', 'west' SIMILAR TO '(we|ea)st', 'west' SIMILAR TO 'w', 'west' NOT SIMILAR TO 'e%', 'a.b' SIMILAR TO 'a.b', 'axb' SIMILAR TO 'a.b', 'a%b' SIMILAR TO 'a!%b' ESCAPE '!', NULL::text SIMILAR TO 'w%'`,
+        `SELECT 'a-b' SIMILAR TO 'a\\-b', 'a-b' SIMILAR TO 'a#-b' ESCAPE '#', 'ab' SIMILAR TO 'a\\b', ('a' || chr(8)) SIMILAR TO 'a\\b', 'abc' SIMILAR TO 'a#"b#"c' ESCAPE '#', 'a!' SIMILAR TO 'a!' ESCAPE '!', 'a' SIMILAR TO 'a!' ESCAPE '!'`,
+        // Large linear inputs must not hit false 54000 limits.
+        `SELECT repeat('x', 70000) ~ '.*y', repeat('x', 70000) SIMILAR TO '%y%', repeat('x', 200000) ~ 'needle', length(REGEXP_REPLACE(repeat('a b ', 50000), '\\s+', ' ', 'g')), length(SUBSTRING(repeat('a', 20000) FROM '(a*)(a*)')), length(SUBSTRING(repeat('ab', 25000) FROM '(ab)+'))`,
+        // > 32 capture groups are accepted without an artificial 32-group cap.
+        `SELECT 'a' ~ '()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()a'`,
       ];
       for (const sql of queries) {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
       }
 
-      // Invalid regex (2201B), invalid flags (22023), invalid SIMILAR TO escape (22025).
-      expect(await minnowSqlState(db, "SELECT 'a' ~ '[unclosed'")).toBe("2201B");
+      // Invalid regex (2201B, including >255 repetition), invalid flags (22023), unsupported PG ARE (0A000).
+      for (const badRegex of [
+        "SELECT 'a' ~ '[unclosed'",
+        "SELECT 'a' ~ 'a{256}'",
+        "SELECT 'a' ~ 'a{1001}'",
+        "SELECT 'a' ~ 'a{1,b}'",
+      ]) {
+        expect(await minnowSqlState(db, badRegex), badRegex).toBe(await pgSqlState(badRegex));
+        expect(await minnowSqlState(db, badRegex), badRegex).toBe("2201B");
+      }
       expect(await minnowSqlState(db, "SELECT REGEXP_REPLACE('a', 'a', 'b', 'z')")).toBe("22023");
-      expect(await minnowSqlState(db, "SELECT 'a' SIMILAR TO 'a!' ESCAPE '!'")).toBe("22025");
+      for (const unsupported of [
+        "SELECT 'aa' ~ '(a)\\1'",
+        "SELECT 'aa' ~ 'a+?'",
+        "SELECT 'ab' ~ 'a(?=b)'",
+        "SELECT 'a' ~ '(?i)A'",
+        "SELECT 'a' ~ '***:a'",
+      ]) {
+        expect(await minnowSqlState(db, unsupported), unsupported).toBe("0A000");
+      }
     } finally {
       await db.close();
     }
@@ -133,34 +163,50 @@ describe("1.0 POSIX regex and SIMILAR TO", () => {
 });
 
 describe("1.0 SQL/JSON 2023 scalar functions", () => {
-  it("matches PGlite on JSON_VALUE, JSON_QUERY, JSON_EXISTS, and IS [NOT] JSON", async () => {
+  it("matches PGlite on lax/strict paths, canonical jsonb interop, number normalization, Unicode & deep nesting", async () => {
     const db = await openMinnow();
     try {
-      const valueQueries = [
+      const queries = [
         `SELECT JSON_VALUE('{"a": 1}', '$.a'), JSON_VALUE('{"a": 1.50}', '$.a'), JSON_VALUE('{"a": "hi"}', '$.a'), JSON_VALUE('{"a": true}', '$.a'), JSON_VALUE('{"a": false}', '$.a'), JSON_VALUE('{"a": null}', '$.a'), JSON_VALUE('{"a": [1, 2]}', '$.a'), JSON_VALUE('{"a": 1}', '$.missing')`,
         `SELECT JSON_VALUE('{"a": {"b": ["x", "y"]}}'::jsonb, '$.a.b[1]'), JSON_VALUE('{"a": {"b": ["x", "y"]}}'::json, '$.a.b[0]')`,
+        // Default lax mode: 1-level array unwrap, scalar/object auto-wrap, multi-match -> NULL / true, strict mode via runtime path.
+        `SELECT JSON_VALUE('[{"a":1}]', '$.a'), JSON_EXISTS('[{"a":1}]', '$.a'), JSON_VALUE('"x"', '$[0]'), JSON_EXISTS('{"a":1}', '$[0]'), JSON_VALUE('[{"a":1},{"a":2}]', '$.a'), JSON_EXISTS('[{"a":1},{"a":2}]', '$.a'), JSON_VALUE('[[{"a":1}]]', '$.a'), JSON_VALUE('{"a":1}', '$["a"]'), JSON_EXISTS('{"a":1}', '$["a"]')`,
+        `SELECT JSON_VALUE('[{"a":1}]', p), JSON_QUERY('[{"a":1}]', p)::text, JSON_EXISTS('[{"a":1}]', p) FROM (VALUES ('strict $.a'), ('lax $.a')) t(p)`,
+        // JSON number normalization from text/json matches PostgreSQL JSONB.
+        `SELECT JSON_VALUE('1e20', '$'), JSON_VALUE('1E+2', '$'), JSON_VALUE('-0', '$'), JSON_VALUE('0.1e1', '$'), JSON_VALUE('1.0e-3', '$')`,
         `SELECT JSON_EXISTS('{"a": 1}', '$.a'), JSON_EXISTS('{"a": null}', '$.a'), JSON_EXISTS('{"a": 1}', '$.b'), JSON_EXISTS('{"a": [10, 20]}'::jsonb, '$.a[1]'), JSON_EXISTS('{"a": [10, 20]}'::jsonb, '$.a[5]')`,
-        `SELECT '{"a": 1}' IS JSON, '{"a": 1}' IS JSON OBJECT, '{"a": 1}' IS JSON ARRAY, '[1, 2]' IS JSON ARRAY, '123' IS JSON SCALAR, 'null' IS JSON SCALAR, '{bad' IS JSON, '{bad' IS NOT JSON, NULL::text IS JSON, NULL::text IS NOT JSON, ('{"a": 1}'::jsonb) IS JSON OBJECT`,
+        // IS JSON accepts \u0000, lone surrogates, and >1000 nesting depth just like PG.
+        `SELECT '{"a": 1}' IS JSON, '{"a": 1}' IS JSON OBJECT, '{"a": 1}' IS JSON ARRAY, '[1, 2]' IS JSON ARRAY, '123' IS JSON SCALAR, 'null' IS JSON SCALAR, '{bad' IS JSON, '{bad' IS NOT JSON, NULL::text IS JSON, NULL::text IS NOT JSON, ('{"a": 1}'::jsonb) IS JSON OBJECT, '"\\u0000"' IS JSON, '"\\ud800"' IS JSON, (repeat('[', 1100) || '1' || repeat(']', 1100)) IS JSON`,
+        // JSON_QUERY canonical JSONB interoperates directly with ::text and -> (and matches ::jsonb::text).
+        `SELECT JSON_QUERY('{"a": [1, 2]}', '$.a')::text, JSON_QUERY('{"b": 1, "a": 2}', '$')::text, JSON_QUERY('{"a": "hi"}', '$.a')::text, JSON_QUERY('{"a": null}', '$.a') IS NULL, JSON_QUERY('{"a": null}', '$.a')::text, JSON_QUERY('{"a": 1}', '$.missing')::text, JSON_QUERY('{"a": [1, 2]}', '$.a')::text = '[1, 2]'::jsonb::text, (JSON_QUERY('{"a": {"x": 42}}', '$.a') -> 'x')::text, JSON_QUERY('[{"a": 1}]', '$.a')::text, JSON_QUERY('[{"a": 1}, {"a": 2}]', '$.a')::text`,
       ];
-      for (const sql of valueQueries) {
+      for (const sql of queries) {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
       }
 
-      // JSON_QUERY: compact JSONB text matching parsed JSON value and SQL NULL distinction.
-      const qRows = await queryCells(
-        db,
-        `SELECT JSON_QUERY('{"a": [1, 2]}', '$.a'), JSON_QUERY('{"a": {"b": 1}}', '$.a'), JSON_QUERY('{"a": "hi"}', '$.a'), JSON_QUERY('{"a": null}', '$.a') IS NULL, JSON_QUERY('{"a": null}', '$.a'), JSON_QUERY('{"a": 1}', '$.missing')`,
+      // Stored JSON_QUERY result in a jsonb column stays in one canonical form.
+      await db.execute("CREATE TABLE jdocs (id INT PRIMARY KEY, d JSONB)");
+      await pg.exec("CREATE TEMP TABLE jdocs (id INT PRIMARY KEY, d JSONB)");
+      await db.execute(`INSERT INTO jdocs VALUES (1, JSON_QUERY('{"b": 1, "a": [1e2, -0]}', '$'))`);
+      await pg.exec(`INSERT INTO jdocs VALUES (1, JSON_QUERY('{"b": 1, "a": [1e2, -0]}', '$'))`);
+      expect(await queryCells(db, "SELECT id, d::text FROM jdocs")).toEqual(
+        await pgCells("SELECT id, d::text FROM jdocs"),
       );
-      expect(qRows).toEqual([["[1,2]", '{"b":1}', '"hi"', false, "null", null]]);
+      expect(await queryCells(db, "SELECT d, d::text FROM jdocs")).toEqual([
+        ['{"a": [100, 0], "b": 1}', '{"a": [100, 0], "b": 1}'],
+      ]);
 
-      // Invalid JSON throws 22P02 for JSON_VALUE / JSON_QUERY / JSON_EXISTS (matching PG 18.3).
-      for (const badSql of [
-        "SELECT JSON_VALUE('{bad', '$.a')",
-        "SELECT JSON_QUERY('{bad', '$.a')",
-        "SELECT JSON_EXISTS('{bad', '$.a')",
-      ]) {
-        expect(await minnowSqlState(db, badSql), badSql).toBe(await pgSqlState(badSql));
-        expect(await minnowSqlState(db, badSql), badSql).toBe("22P02");
+      // Error SQLSTATEs match PG 18.3: 22P02 invalid JSON / lone surrogate, 22P05 \u0000, 42601 bad path.
+      for (const [sql, expectedState] of [
+        ["SELECT JSON_VALUE('{bad', '$.a')", "22P02"],
+        ["SELECT JSON_QUERY('{bad', '$.a')", "22P02"],
+        ["SELECT JSON_EXISTS('{bad', '$.a')", "22P02"],
+        ["SELECT JSON_VALUE('\"\\ud800\"', '$')", "22P02"],
+        ["SELECT JSON_VALUE('\"\\u0000\"', '$')", "22P05"],
+        ["SELECT JSON_VALUE('{\"a\":1}', p) FROM (VALUES ('bad')) t(p)", "42601"],
+      ] as const) {
+        expect(await minnowSqlState(db, sql), sql).toBe(await pgSqlState(sql));
+        expect(await minnowSqlState(db, sql), sql).toBe(expectedState);
       }
     } finally {
       await db.close();

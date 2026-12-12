@@ -1,13 +1,14 @@
 /**
  * Self-contained POSIX regular expression and SIMILAR TO scalar kernels for 1.0 execution.
  *
- * Implements PostgreSQL's leftmost-longest POSIX alternation, POSIX character classes, capture
- * groups, bounded NFA work/state ceilings (no host RegExp backtracking on SQL input), and
- * governor-charged `VarlenTextOut` outputs with SQLSTATE 2201B / 22023 / 22025 / 54000 errors.
+ * Implements PostgreSQL ARE semantics: leftmost-longest POSIX alternation, UTF-8 POSIX character
+ * classes, capture groups, lockstep Thompson NFA / PikeVM execution (linear in input length with
+ * zero exponential backtracking), and governor-charged `VarlenTextOut` outputs with PostgreSQL
+ * SQLSTATEs (`2201B`, `22023`, `54000`, `0A000`).
  */
 import type { PhysicalType } from "../../types.js";
 import type { Batch, Selection, Vector, VectorData } from "../../vector/vector.js";
-import { ExecutionError } from "../errors.js";
+import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { MAX_TEXT_OUTPUT_BYTES, VarlenTextOut } from "./text.js";
 import {
   countIn,
@@ -21,9 +22,15 @@ import {
 
 const MAX_NESTING_DEPTH = 64;
 const MAX_PATTERN_CHARS = 16_384;
-const MAX_PATTERN_MATCH_STEPS = 1_000_000;
 const MAX_STATES = 65_536;
+const MAX_REPEAT = 255;
 const UTF8_DECODER = new TextDecoder();
+
+const ALPHA_NON_ASCII = /^\p{L}$/u;
+const LOWER_NON_ASCII = /^\p{Ll}$/u;
+const UPPER_NON_ASCII = /^\p{Lu}$/u;
+const PUNCT_NON_ASCII = /^[\p{P}\p{S}]$/u;
+const NON_CTRL_NON_ASCII = /^\P{C}$/u;
 
 type VarlenData = Extract<VectorData, { layout: "varlen" }>;
 
@@ -34,20 +41,132 @@ function readText(vector: Vector, row: number): string {
   return bytes.length === 0 ? "" : UTF8_DECODER.decode(bytes);
 }
 
+function isDigit(cp: number): boolean {
+  return cp >= 48 && cp <= 57;
+}
+
+function isSpace(cp: number): boolean {
+  return cp === 32 || (cp >= 9 && cp <= 13);
+}
+
+function isBlank(cp: number): boolean {
+  return cp === 32 || cp === 9;
+}
+
+function isCntrl(cp: number): boolean {
+  return (cp >= 0 && cp <= 0x1f) || cp === 0x7f;
+}
+
+function isXdigit(cp: number): boolean {
+  return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102);
+}
+
+function isAlpha(cp: number): boolean {
+  if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) return true;
+  if (cp < 0x80) return false;
+  return ALPHA_NON_ASCII.test(String.fromCodePoint(cp));
+}
+
+function isLower(cp: number): boolean {
+  if (cp >= 97 && cp <= 122) return true;
+  if (cp < 0x80) return false;
+  return LOWER_NON_ASCII.test(String.fromCodePoint(cp));
+}
+
+function isUpper(cp: number): boolean {
+  if (cp >= 65 && cp <= 90) return true;
+  if (cp < 0x80) return false;
+  return UPPER_NON_ASCII.test(String.fromCodePoint(cp));
+}
+
+function isAlnum(cp: number): boolean {
+  return isDigit(cp) || isAlpha(cp);
+}
+
+function isWord(cp: number): boolean {
+  return cp === 95 || isAlnum(cp);
+}
+
+function isPunct(cp: number): boolean {
+  if (
+    (cp >= 0x21 && cp <= 0x2f) ||
+    (cp >= 0x3a && cp <= 0x40) ||
+    (cp >= 0x5b && cp <= 0x60) ||
+    (cp >= 0x7b && cp <= 0x7e)
+  )
+    return true;
+  if (cp < 0x80) return false;
+  return PUNCT_NON_ASCII.test(String.fromCodePoint(cp));
+}
+
+function isGraph(cp: number): boolean {
+  if (cp >= 0x21 && cp <= 0x7e) return true;
+  if (cp < 0x80) return false;
+  return !isSpace(cp) && NON_CTRL_NON_ASCII.test(String.fromCodePoint(cp));
+}
+
+function isPrint(cp: number): boolean {
+  return cp === 0x20 || isGraph(cp);
+}
+
+/** 1:1 Unicode lowercase fold matching PostgreSQL (does NOT fold U+017F 'ſ' to 's'). */
+function foldLower(cp: number): number {
+  if (cp >= 65 && cp <= 90) return cp + 32;
+  if (cp < 0x80) return cp;
+  const s = String.fromCodePoint(cp);
+  const lower = s.toLowerCase();
+  if (lower === s) return cp;
+  const first = lower.codePointAt(0);
+  if (first === undefined) return cp;
+  const expectedLen = first > 0xffff ? 2 : 1;
+  return lower.length === expectedLen ? first : cp;
+}
+
+/** 1:1 Unicode uppercase fold matching PostgreSQL. */
+function foldUpper(cp: number): number {
+  if (cp >= 97 && cp <= 122) return cp - 32;
+  if (cp < 0x80) return cp;
+  const s = String.fromCodePoint(cp);
+  const upper = s.toUpperCase();
+  if (upper === s) return cp;
+  const first = upper.codePointAt(0);
+  if (first === undefined) return cp;
+  const expectedLen = first > 0xffff ? 2 : 1;
+  return upper.length === expectedLen ? first : cp;
+}
+
+type CharPredicate = (cp: number) => boolean;
+
+const POSIX_PREDICATES: Readonly<Record<string, CharPredicate>> = {
+  alnum: isAlnum,
+  alpha: isAlpha,
+  blank: isBlank,
+  cntrl: isCntrl,
+  digit: isDigit,
+  graph: isGraph,
+  lower: isLower,
+  print: isPrint,
+  punct: isPunct,
+  space: isSpace,
+  upper: isUpper,
+  word: isWord,
+  xdigit: isXdigit,
+};
+
 type Node =
-  | { readonly kind: "character"; readonly matches: (value: string) => boolean }
-  | { readonly kind: "assert"; readonly accepts: (input: string, position: number) => boolean }
+  | { readonly kind: "character"; readonly matches: CharPredicate }
+  | {
+      readonly kind: "assert";
+      readonly accepts: (input: string, position: number) => boolean;
+      readonly atZero?: true;
+    }
   | { readonly kind: "sequence"; readonly children: readonly Node[] }
   | { readonly kind: "alternative"; readonly children: readonly Node[] }
   | { readonly kind: "group"; readonly child: Node; readonly group: number }
   | { readonly kind: "repeat"; readonly child: Node; readonly min: number; readonly max: number };
 
 type Instruction =
-  | {
-      readonly kind: "character";
-      readonly matches: (value: string) => boolean;
-      readonly next: number;
-    }
+  | { readonly kind: "character"; readonly matches: CharPredicate; readonly next: number }
   | {
       readonly kind: "assert";
       readonly accepts: (input: string, position: number) => boolean;
@@ -63,23 +182,7 @@ function required<T>(value: T | undefined): T {
   return value;
 }
 
-const POSIX_CLASSES: Readonly<Record<string, string>> = {
-  alnum: "A-Za-z0-9",
-  alpha: "A-Za-z",
-  blank: " \\t",
-  cntrl: "\\x00-\\x1f\\x7f",
-  digit: "0-9",
-  graph: "\\x21-\\x7e",
-  lower: "a-z",
-  print: "\\x20-\\x7e",
-  punct: "!-/:-@\\[-`{-~",
-  space: "\\s",
-  upper: "A-Z",
-  word: "A-Za-z0-9_",
-  xdigit: "A-Fa-f0-9",
-};
-
-const VALID_FLAGS = new Set(["g", "i", "c", "n", "m", "p", "w"]);
+const VALID_FLAGS = new Set(["g", "i", "c", "n", "m", "p", "w", "s", "q", "x", "t"]);
 
 function invalidRegex(reason: string): never {
   throw new ExecutionError(
@@ -89,12 +192,19 @@ function invalidRegex(reason: string): never {
   );
 }
 
+function unsupportedRegex(feature: string): never {
+  throw new UnsupportedPlanError(`regular expression ${feature}`, { construct: "function" });
+}
+
 function limitExceeded(reason: string): never {
   throw new ExecutionError(reason, "MINNOW_REGEX_LIMIT", "54000");
 }
 
-/** POSIX leftmost-longest preference: longer whole match wins, then earlier group starts / longer groups. */
+/** POSIX leftmost-longest preference for two completed matches at the same start. */
 function preferredCaptures(candidate: readonly number[], current: readonly number[]): boolean {
+  const candStart = candidate[0] ?? -1;
+  const curStart = current[0] ?? -1;
+  if (candStart !== curStart) return candStart < curStart;
   const candEnd = candidate[1] ?? -1;
   const curEnd = current[1] ?? -1;
   if (candEnd !== curEnd) return candEnd > curEnd;
@@ -108,7 +218,35 @@ function preferredCaptures(candidate: readonly number[], current: readonly numbe
       if (os < 0) return true;
       return cs < os;
     }
-    if (ce !== oe) return ce > oe;
+    if (ce !== oe) {
+      if (ce < 0) return false;
+      if (oe < 0) return true;
+      return ce > oe;
+    }
+  }
+  return false;
+}
+
+/** POSIX thread preference at the same NFA instruction and input position. */
+function preferredThread(candidate: readonly number[], current: readonly number[]): boolean {
+  const candStart = candidate[0] ?? -1;
+  const curStart = current[0] ?? -1;
+  if (candStart !== curStart) return candStart < curStart;
+  for (let i = 2; i < candidate.length; i += 2) {
+    const cs = candidate[i] ?? -1;
+    const ce = candidate[i + 1] ?? -1;
+    const os = current[i] ?? -1;
+    const oe = current[i + 1] ?? -1;
+    if (cs !== os) {
+      if (cs < 0) return false;
+      if (os < 0) return true;
+      return cs < os;
+    }
+    if (ce !== oe) {
+      if (ce < 0) return false;
+      if (oe < 0) return true;
+      return ce > oe;
+    }
   }
   return false;
 }
@@ -125,17 +263,60 @@ function validateFlags(flags: string, allowGlobal: boolean): void {
   }
 }
 
+function codePointBefore(input: string, position: number): number {
+  if (position <= 0) return -1;
+  const low = input.charCodeAt(position - 1);
+  if (low >= 0xdc00 && low <= 0xdfff && position >= 2) {
+    const high = input.charCodeAt(position - 2);
+    if (high >= 0xd800 && high <= 0xdbff) {
+      return ((high - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+    }
+  }
+  return low;
+}
+
+function hexDigit(ch: string): number {
+  const c = ch.charCodeAt(0);
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 65 && c <= 70) return c - 55;
+  if (c >= 97 && c <= 102) return c - 87;
+  return -1;
+}
+
+function parseHexEscape(pattern: string, start: number): { cp: number; next: number } {
+  let cursor = start;
+  let value = 0;
+  let count = 0;
+  while (cursor < pattern.length && count < 8) {
+    const d = hexDigit(pattern[cursor] ?? "");
+    if (d < 0) break;
+    value = (value * 16 + d) & 0x7fffffff;
+    cursor += 1;
+    count += 1;
+  }
+  if (count === 0) invalidRegex("invalid escape (\\) sequence");
+  if (value > 0x10ffff) invalidRegex("invalid escape (\\) sequence");
+  return { cp: value, next: cursor };
+}
+
+function literalMatcher(cp: number, insensitive: boolean): CharPredicate {
+  if (!insensitive) return (c) => c === cp;
+  const low = foldLower(cp);
+  return (c) => c === cp || foldLower(c) === low;
+}
+
 export interface RegexMatchResult {
   readonly index: number;
   readonly groups: ReadonlyArray<string | undefined>;
 }
 
-/** Bounded POSIX ERE NFA VM with leftmost-longest alternation and capture groups. */
+/** Lockstep Thompson NFA / PikeVM implementing PostgreSQL POSIX ARE regular expressions. */
 export class PosixRegex {
   readonly #instructions: Instruction[] = [{ kind: "match" }];
   readonly #start: number;
   readonly #slots: number;
   readonly #global: boolean;
+  readonly #anchoredAtZero: boolean;
   readonly groupCount: number;
 
   constructor(pattern: string, flags: string, allowGlobal = true) {
@@ -144,150 +325,375 @@ export class PosixRegex {
     validateFlags(flags, allowGlobal);
     this.#global = flags.includes("g");
     const insensitive = flags.lastIndexOf("i") > flags.lastIndexOf("c");
-    const newlineDot = flags.includes("n") || flags.includes("m") || flags.includes("p");
-    const newlineAnchor = flags.includes("n") || flags.includes("m") || flags.includes("w");
-    let cursor = 0;
-    let groups = 0;
+    const quoteLiteral = flags.includes("q");
+    const expanded = !quoteLiteral && flags.lastIndexOf("x") > flags.lastIndexOf("t");
 
-    const character = (source: string): Node => {
-      let expression: RegExp;
-      try {
-        expression = new RegExp(`^(?:${source})$`, insensitive ? "iu" : "u");
-      } catch {
-        invalidRegex("invalid character or class");
+    // Newline-sensitivity flags: last of n, m, p, w, s wins (default s).
+    let newlineDot = false;
+    let newlineAnchor = false;
+    for (const ch of flags) {
+      if (ch === "n" || ch === "m") {
+        newlineDot = true;
+        newlineAnchor = true;
+      } else if (ch === "p") {
+        newlineDot = true;
+        newlineAnchor = false;
+      } else if (ch === "w") {
+        newlineDot = false;
+        newlineAnchor = true;
+      } else if (ch === "s") {
+        newlineDot = false;
+        newlineAnchor = false;
       }
-      return { kind: "character", matches: (value) => expression.test(value) };
-    };
+    }
 
-    const sequence = (depth: number): Node => {
+    let groups = 0;
+    let root: Node;
+
+    if (quoteLiteral) {
       const children: Node[] = [];
-      while (cursor < pattern.length && pattern[cursor] !== ")" && pattern[cursor] !== "|") {
-        const current = pattern[cursor++];
-        let node: Node;
-        if (current === "(") {
-          if (depth >= MAX_NESTING_DEPTH)
-            limitExceeded("regular expression nesting limit exceeded");
-          let capturing = true;
-          if (pattern[cursor] === "?") {
-            if (pattern.slice(cursor, cursor + 2) !== "?:")
-              invalidRegex("lookaround and inline flags are unsupported");
-            cursor += 2;
-            capturing = false;
-          }
-          const group = capturing ? ++groups : 0;
-          if (groups > 32) limitExceeded("regular expression capture limit is 32");
-          const child = alternative(depth + 1);
-          if (pattern[cursor++] !== ")") invalidRegex("parentheses () not balanced");
-          node = capturing ? { kind: "group", child, group } : child;
-        } else if (current === "[") {
-          let source = "[";
-          if (pattern[cursor] === "^") {
-            source += "^";
+      for (let i = 0; i < pattern.length;) {
+        const cp = pattern.codePointAt(i) ?? 0;
+        children.push({ kind: "character", matches: literalMatcher(cp, insensitive) });
+        i += cp > 0xffff ? 2 : 1;
+      }
+      root = { kind: "sequence", children };
+      this.#anchoredAtZero = false;
+    } else {
+      if (pattern.startsWith("***:") || pattern.startsWith("***="))
+        unsupportedRegex("director prefix");
+
+      let cursor = 0;
+
+      const skipExpanded = (): void => {
+        if (!expanded) return;
+        while (cursor < pattern.length) {
+          const ch = pattern[cursor];
+          if (
+            ch === " " ||
+            ch === "\t" ||
+            ch === "\n" ||
+            ch === "\r" ||
+            ch === "\f" ||
+            ch === "\v"
+          ) {
             cursor += 1;
+          } else if (ch === "#") {
+            while (cursor < pattern.length && pattern[cursor] !== "\n") cursor += 1;
+          } else {
+            break;
           }
-          if (pattern[cursor] === "]") {
-            source += "\\]";
+        }
+      };
+
+      const parseEscapeChar = (
+        inClass: boolean,
+      ): {
+        cp?: number;
+        pred?: CharPredicate;
+        assert?: (input: string, pos: number) => boolean;
+        atZero?: true;
+      } => {
+        const escaped = pattern[cursor];
+        if (escaped === undefined) invalidRegex("trailing backslash (\\)");
+        const cp = pattern.codePointAt(cursor) ?? 0;
+        cursor += cp > 0xffff ? 2 : 1;
+
+        switch (escaped) {
+          case "a":
+            return { cp: 0x07 };
+          case "b":
+            return { cp: 0x08 };
+          case "e":
+            return { cp: 0x1b };
+          case "f":
+            return { cp: 0x0c };
+          case "n":
+            return { cp: 0x0a };
+          case "r":
+            return { cp: 0x0d };
+          case "t":
+            return { cp: 0x09 };
+          case "v":
+            return { cp: 0x0b };
+          case "x": {
+            const parsed = parseHexEscape(pattern, cursor);
+            cursor = parsed.next;
+            return { cp: parsed.cp };
+          }
+          case "d":
+            return { pred: isDigit };
+          case "D":
+            return { pred: (c) => !isDigit(c) };
+          case "s":
+            return { pred: isSpace };
+          case "S":
+            return { pred: (c) => !isSpace(c) };
+          case "w":
+            return { pred: isWord };
+          case "W":
+            return { pred: (c) => !isWord(c) };
+          default:
+            break;
+        }
+        if (!inClass) {
+          if (escaped === "A") return { assert: (_input, pos) => pos === 0, atZero: true };
+          if (escaped === "Z") return { assert: (input, pos) => pos === input.length };
+          if (escaped === "y") {
+            return {
+              assert: (input, pos) => {
+                const prev = codePointBefore(input, pos);
+                const next = pos < input.length ? (input.codePointAt(pos) ?? -1) : -1;
+                return (prev >= 0 && isWord(prev)) !== (next >= 0 && isWord(next));
+              },
+            };
+          }
+          if (escaped === "m") {
+            return {
+              assert: (input, pos) => {
+                const prev = codePointBefore(input, pos);
+                const next = pos < input.length ? (input.codePointAt(pos) ?? -1) : -1;
+                return !(prev >= 0 && isWord(prev)) && next >= 0 && isWord(next);
+              },
+            };
+          }
+          if (escaped === "M") {
+            return {
+              assert: (input, pos) => {
+                const prev = codePointBefore(input, pos);
+                const next = pos < input.length ? (input.codePointAt(pos) ?? -1) : -1;
+                return prev >= 0 && isWord(prev) && !(next >= 0 && isWord(next));
+              },
+            };
+          }
+          if (escaped >= "1" && escaped <= "9") unsupportedRegex("backreference");
+        }
+        if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || escaped === "0") {
+          invalidRegex(`invalid escape \\${escaped}`);
+        }
+        return { cp };
+      };
+
+      const parseBracketClass = (): Node => {
+        let negated = false;
+        if (pattern[cursor] === "^") {
+          negated = true;
+          cursor += 1;
+        }
+        const preds: CharPredicate[] = [];
+        const literals: number[] = [];
+        const ranges: Array<readonly [number, number]> = [];
+        let first = true;
+
+        const readAtom = (): { cp?: number; pred?: CharPredicate } => {
+          if (pattern.slice(cursor, cursor + 2) === "[:") {
+            const end = pattern.indexOf(":]", cursor + 2);
+            const name = end < 0 ? "" : pattern.slice(cursor + 2, end);
+            const base = POSIX_PREDICATES[name];
+            if (base === undefined) invalidRegex("invalid character class");
+            cursor = end + 2;
+            if (insensitive && (name === "lower" || name === "upper")) return { pred: isAlpha };
+            return { pred: base };
+          }
+          if (pattern[cursor] === "\\") {
             cursor += 1;
+            const esc = parseEscapeChar(true);
+            return esc;
           }
-          while (cursor < pattern.length && pattern[cursor] !== "]") {
-            if (pattern.slice(cursor, cursor + 2) === "[:") {
-              const end = pattern.indexOf(":]", cursor + 2);
-              const name = end < 0 ? "" : pattern.slice(cursor + 2, end);
-              const expanded = POSIX_CLASSES[name];
-              if (expanded === undefined) invalidRegex("invalid character class");
-              source += expanded;
-              cursor = end + 2;
-            } else {
-              const member = pattern[cursor++];
-              if (member === "\\") {
-                const escaped = pattern[cursor++];
-                if (escaped === undefined) invalidRegex("invalid escape (\\) sequence");
-                source += `\\${escaped}`;
-              } else {
-                source += required(member);
-              }
+          const cp = pattern.codePointAt(cursor) ?? 0;
+          cursor += cp > 0xffff ? 2 : 1;
+          return { cp };
+        };
+
+        while (cursor < pattern.length && (first || pattern[cursor] !== "]")) {
+          first = false;
+          const left = readAtom();
+          if (
+            left.cp !== undefined &&
+            pattern[cursor] === "-" &&
+            cursor + 1 < pattern.length &&
+            pattern[cursor + 1] !== "]"
+          ) {
+            cursor += 1;
+            const right = readAtom();
+            if (right.cp === undefined) invalidRegex("invalid character range");
+            if (left.cp > right.cp) invalidRegex("invalid character range");
+            ranges.push([left.cp, right.cp]);
+          } else if (left.cp !== undefined) {
+            literals.push(left.cp);
+          } else if (left.pred !== undefined) {
+            preds.push(left.pred);
+          }
+        }
+        if (pattern[cursor++] !== "]") invalidRegex("brackets [] not balanced");
+        if (literals.length === 0 && ranges.length === 0 && preds.length === 0)
+          invalidRegex("empty character class");
+
+        const litSet = new Set<number>();
+        const litLowSet = insensitive ? new Set<number>() : null;
+        for (const cp of literals) {
+          litSet.add(cp);
+          if (litLowSet !== null) litLowSet.add(foldLower(cp));
+        }
+        const matchesInner = (cp: number): boolean => {
+          if (litSet.has(cp)) return true;
+          if (litLowSet?.has(foldLower(cp))) return true;
+          for (const range of ranges) {
+            const lo = range[0];
+            const hi = range[1];
+            if (cp >= lo && cp <= hi) return true;
+            if (insensitive) {
+              const fl = foldLower(cp);
+              if (fl >= lo && fl <= hi) return true;
+              const fu = foldUpper(cp);
+              if (fu >= lo && fu <= hi && foldLower(fu) === fl) return true;
             }
           }
-          if (pattern[cursor++] !== "]") invalidRegex("brackets [] not balanced");
-          if (source === "[" || source === "[^") invalidRegex("empty character class");
-          const predicate = character(`${source}]`);
-          node =
-            newlineDot && source.startsWith("[^") && predicate.kind === "character"
-              ? {
-                  kind: "character",
-                  matches: (value) => value !== "\n" && predicate.matches(value),
-                }
-              : predicate;
-        } else if (current === "^") {
-          node = {
-            kind: "assert",
-            accepts: (input, position) =>
-              position === 0 || (newlineAnchor && input[position - 1] === "\n"),
+          for (const pred of preds) {
+            if (pred(cp)) return true;
+          }
+          return false;
+        };
+
+        if (negated) {
+          return {
+            kind: "character",
+            matches: newlineDot
+              ? (cp) => cp !== 10 && !matchesInner(cp)
+              : (cp) => !matchesInner(cp),
           };
-        } else if (current === "$") {
-          node = {
-            kind: "assert",
-            accepts: (input, position) =>
-              position === input.length || (newlineAnchor && input[position] === "\n"),
-          };
-        } else if (current === ".") {
-          node = { kind: "character", matches: (value) => !newlineDot || value !== "\n" };
-        } else if (current === "\\") {
-          const escaped = pattern[cursor++];
-          if (escaped === undefined) invalidRegex("trailing backslash (\\)");
-          if (escaped >= "0" && escaped <= "9")
-            invalidRegex("pattern backreferences are unsupported");
-          if ("dDsSwW".includes(escaped)) node = character(`\\${escaped}`);
-          else if ("nrtfv".includes(escaped)) node = character(`\\${escaped}`);
-          else if (/[A-Za-z]/u.test(escaped)) invalidRegex(`invalid escape \\${escaped}`);
-          else node = character(`\\${escaped}`);
-        } else {
-          if (current === "*" || current === "+" || current === "?" || current === "{")
+        }
+        return { kind: "character", matches: matchesInner };
+      };
+
+      const sequence = (depth: number): Node => {
+        const children: Node[] = [];
+        for (;;) {
+          skipExpanded();
+          if (cursor >= pattern.length || pattern[cursor] === ")" || pattern[cursor] === "|") break;
+          const current = pattern[cursor++];
+          let node: Node;
+          if (current === "(") {
+            if (depth >= MAX_NESTING_DEPTH)
+              limitExceeded("regular expression nesting limit exceeded");
+            let capturing = true;
+            if (pattern[cursor] === "?") {
+              if (pattern.slice(cursor, cursor + 2) === "?:") {
+                cursor += 2;
+                capturing = false;
+              } else {
+                unsupportedRegex("lookaround or inline flag");
+              }
+            }
+            const group = capturing ? ++groups : 0;
+            const child = alternative(depth + 1);
+            if (pattern[cursor++] !== ")") invalidRegex("parentheses () not balanced");
+            node = capturing ? { kind: "group", child, group } : child;
+          } else if (current === "[") {
+            node = parseBracketClass();
+          } else if (current === "^") {
+            node = {
+              kind: "assert",
+              accepts: (input, position) =>
+                position === 0 || (newlineAnchor && input.charCodeAt(position - 1) === 10),
+              ...(newlineAnchor ? {} : { atZero: true as const }),
+            };
+          } else if (current === "$") {
+            node = {
+              kind: "assert",
+              accepts: (input, position) =>
+                position === input.length || (newlineAnchor && input.charCodeAt(position) === 10),
+            };
+          } else if (current === ".") {
+            node = { kind: "character", matches: newlineDot ? (cp) => cp !== 10 : () => true };
+          } else if (current === "\\") {
+            const esc = parseEscapeChar(false);
+            if (esc.assert !== undefined) {
+              node = {
+                kind: "assert",
+                accepts: esc.assert,
+                ...(esc.atZero ? { atZero: true as const } : {}),
+              };
+            } else if (esc.pred !== undefined) {
+              node = { kind: "character", matches: esc.pred };
+            } else if (esc.cp !== undefined) {
+              node = { kind: "character", matches: literalMatcher(esc.cp, insensitive) };
+            } else {
+              invalidRegex("invalid escape (\\) sequence");
+            }
+          } else if (current === "*" || current === "+" || current === "?") {
             invalidRegex("quantifier operand invalid");
-          const point = pattern.codePointAt(cursor - 1);
-          const literal = point === undefined ? "" : String.fromCodePoint(point);
-          cursor += literal.length - 1;
-          node = character(literal.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&"));
+          } else if (
+            current === "{" &&
+            cursor < pattern.length &&
+            isDigit(pattern.charCodeAt(cursor))
+          ) {
+            invalidRegex("quantifier operand invalid");
+          } else {
+            const point = pattern.codePointAt(cursor - 1) ?? 0;
+            if (point > 0xffff) cursor += 1;
+            node = { kind: "character", matches: literalMatcher(point, insensitive) };
+          }
+
+          skipExpanded();
+          const quantifier = pattern[cursor];
+          if (quantifier === "*" || quantifier === "+" || quantifier === "?") {
+            cursor += 1;
+            if (pattern[cursor] === "?") unsupportedRegex("non-greedy quantifier");
+            node = {
+              kind: "repeat",
+              child: node,
+              min: quantifier === "+" ? 1 : 0,
+              max: quantifier === "?" ? 1 : Infinity,
+            };
+          } else if (
+            quantifier === "{" &&
+            cursor + 1 < pattern.length &&
+            isDigit(pattern.charCodeAt(cursor + 1))
+          ) {
+            const match = /^\{(\d+)(?:,(\d*))?\}/u.exec(pattern.slice(cursor));
+            if (match === null) invalidRegex("invalid repetition count(s)");
+            const min = Number(match[1]);
+            const max =
+              match[2] === undefined ? min : match[2] === "" ? Infinity : Number(match[2]);
+            if (min > MAX_REPEAT || (max !== Infinity && max > MAX_REPEAT) || min > max)
+              invalidRegex("invalid repetition count(s)");
+            cursor += match[0].length;
+            if (pattern[cursor] === "?") unsupportedRegex("non-greedy quantifier");
+            node = { kind: "repeat", child: node, min, max };
+          }
+          skipExpanded();
+          const nextQuant = pattern[cursor] ?? "";
+          if (
+            nextQuant === "*" ||
+            nextQuant === "+" ||
+            nextQuant === "?" ||
+            (nextQuant === "{" &&
+              cursor + 1 < pattern.length &&
+              isDigit(pattern.charCodeAt(cursor + 1)))
+          )
+            invalidRegex("quantifier operand invalid");
+          children.push(node);
         }
-        const quantifier = pattern[cursor];
-        if (quantifier === "*" || quantifier === "+" || quantifier === "?") {
+        return { kind: "sequence", children };
+      };
+
+      const alternative = (depth: number): Node => {
+        const children = [sequence(depth)];
+        while (pattern[cursor] === "|") {
           cursor += 1;
-          node = {
-            kind: "repeat",
-            child: node,
-            min: quantifier === "+" ? 1 : 0,
-            max: quantifier === "?" ? 1 : Infinity,
-          };
-        } else if (quantifier === "{") {
-          const match = /^\{(\d+)(?:,(\d*))?\}/u.exec(pattern.slice(cursor));
-          if (match === null) invalidRegex("invalid repetition count(s)");
-          const min = Number(match[1]);
-          const max = match[2] === undefined ? min : match[2] === "" ? Infinity : Number(match[2]);
-          if (min > 1000 || (max !== Infinity && max > 1000))
-            limitExceeded("regular expression repetition limit is 1000");
-          if (min > max) invalidRegex("invalid repetition count(s)");
-          cursor += match[0].length;
-          node = { kind: "repeat", child: node, min, max };
+          children.push(sequence(depth));
         }
-        const nextQuant = pattern[cursor] ?? "";
-        if (nextQuant === "*" || nextQuant === "+" || nextQuant === "?" || nextQuant === "{")
-          invalidRegex("quantifier operand invalid");
-        children.push(node);
-      }
-      return { kind: "sequence", children };
-    };
+        return children.length === 1 ? required(children[0]) : { kind: "alternative", children };
+      };
 
-    const alternative = (depth: number): Node => {
-      const children = [sequence(depth)];
-      while (pattern[cursor] === "|") {
-        cursor += 1;
-        children.push(sequence(depth));
-      }
-      return children.length === 1 ? required(children[0]) : { kind: "alternative", children };
-    };
+      root = alternative(0);
+      skipExpanded();
+      if (cursor !== pattern.length) invalidRegex("parentheses () not balanced");
+      const firstChild = root.kind === "sequence" ? root.children[0] : root;
+      this.#anchoredAtZero = firstChild?.kind === "assert" && firstChild.atZero === true;
+    }
 
-    const root = alternative(0);
-    if (cursor !== pattern.length) invalidRegex("parentheses () not balanced");
     this.groupCount = groups;
     this.#slots = 2 * (groups + 1);
 
@@ -331,106 +737,277 @@ export class PosixRegex {
     this.#start = compile(root, 0);
   }
 
-  #spend(work: { remaining: number }): void {
-    if (--work.remaining < 0) limitExceeded("SQL pattern match exceeds its work limit");
-  }
-
-  #search(
-    input: string,
-    from: number,
-    capture: boolean,
-    work: { remaining: number },
-  ): RegexMatchResult | boolean | null {
+  /** Fast O(N * S) lockstep Thompson NFA boolean match (zero per-character heap allocations). */
+  test(input: string): boolean {
     if (input.length > MAX_TEXT_OUTPUT_BYTES)
       limitExceeded("regular expression input exceeds scalar size limit");
-    const visited = new Map<string | number, number>();
-    for (let start = from; start <= input.length;) {
-      if (capture) visited.clear();
-      const stack: Array<{ pc: number; position: number; captures: number[] | null }> = [
-        {
-          pc: this.#start,
-          position: start,
-          captures: capture ? new Array<number>(this.#slots).fill(-1) : null,
-        },
-      ];
-      let best: number[] | undefined;
-      while (stack.length > 0) {
-        const state = required(stack.pop());
-        let { pc, position } = state;
-        const captures = state.captures;
-        for (;;) {
-          this.#spend(work);
-          const key =
-            captures === null
-              ? position * MAX_STATES + pc
-              : `${String(pc)}:${String(position)}:${captures.join(",")}`;
-          if (visited.has(key)) break;
-          if (visited.size >= MAX_STATES) {
-            for (const [previous, owner] of visited) if (owner < start) visited.delete(previous);
-          }
-          if (visited.size >= MAX_STATES)
-            limitExceeded("regular expression match state limit exceeded");
-          visited.set(key, start);
-          const instruction = required(this.#instructions[pc]);
-          if (instruction.kind === "match") {
-            if (captures === null) return true;
-            captures[0] = start;
-            captures[1] = position;
-            if (best === undefined || preferredCaptures(captures, best)) best = captures;
-            break;
-          }
-          if (instruction.kind === "split") {
-            if (stack.length >= MAX_STATES)
-              limitExceeded("regular expression branch limit exceeded");
-            stack.push({
-              pc: instruction.second,
-              position,
-              captures: captures === null ? null : captures.slice(),
-            });
-            pc = instruction.first;
-          } else if (instruction.kind === "save") {
-            if (captures !== null) captures[instruction.slot] = position;
-            pc = instruction.next;
-          } else if (instruction.kind === "assert") {
-            if (!instruction.accepts(input, position)) break;
-            pc = instruction.next;
-          } else {
-            const point = input.codePointAt(position);
-            if (point === undefined) break;
-            const character = String.fromCodePoint(point);
-            if (!instruction.matches(character)) break;
-            position += character.length;
-            pc = instruction.next;
-          }
+    const ins = this.#instructions;
+    const nStates = ins.length;
+    const seen = new Int32Array(nStates);
+    const curr = new Int32Array(nStates);
+    const next = new Int32Array(nStates);
+    const epsStack = new Int32Array(nStates * 2 + 2);
+    let currLen = 0;
+    let gen = 0;
+
+    const addClosure = (startPc: number, inputStr: string, pos: number): boolean => {
+      let top = 0;
+      epsStack[top++] = startPc;
+      while (top > 0) {
+        const pc = epsStack[--top] ?? 0;
+        if (seen[pc] === gen) continue;
+        seen[pc] = gen;
+        const inst = ins[pc];
+        if (inst === undefined) continue;
+        if (inst.kind === "match") return true;
+        if (inst.kind === "split") {
+          epsStack[top++] = inst.second;
+          epsStack[top++] = inst.first;
+        } else if (inst.kind === "save") {
+          epsStack[top++] = inst.next;
+        } else if (inst.kind === "assert") {
+          if (inst.accepts(inputStr, pos)) epsStack[top++] = inst.next;
+        } else {
+          curr[currLen++] = pc;
         }
       }
-      if (best !== undefined) {
-        const groups: Array<string | undefined> = [];
-        for (let group = 0; group < best.length; group += 2) {
-          const begin = best[group] ?? -1;
-          const end = best[group + 1] ?? -1;
-          groups.push(begin < 0 || end < 0 ? undefined : input.slice(begin, end));
-        }
-        return { index: start, groups };
+      return false;
+    };
+
+    const len = input.length;
+    for (let pos = 0; ;) {
+      gen += 1;
+      const prevLen = currLen;
+      currLen = 0;
+      if (pos === 0 || !this.#anchoredAtZero) {
+        if (addClosure(this.#start, input, pos)) return true;
       }
-      if (start === input.length) break;
-      const point = input.codePointAt(start);
-      start += point !== undefined && point > 0xffff ? 2 : 1;
+      for (let i = 0; i < prevLen; i++) {
+        if (addClosure(next[i] ?? 0, input, pos)) return true;
+      }
+      if (pos >= len) return false;
+      if (currLen === 0 && this.#anchoredAtZero) return false;
+      const cp = input.codePointAt(pos) ?? 0;
+      const step = cp > 0xffff ? 2 : 1;
+      let nextLen = 0;
+      for (let i = 0; i < currLen; i++) {
+        const inst = ins[curr[i] ?? 0];
+        if (inst?.kind === "character" && inst.matches(cp)) {
+          next[nextLen++] = inst.next;
+        }
+      }
+      currLen = nextLen;
+      pos += step;
     }
-    return capture ? null : false;
   }
 
-  test(input: string): boolean {
-    return this.#search(input, 0, false, { remaining: MAX_PATTERN_MATCH_STEPS }) === true;
+  /** Fast O(N * S) ungrouped leftmost-longest search (no capture-array allocations). */
+  #execUngrouped(input: string, from: number): RegexMatchResult | null {
+    const ins = this.#instructions;
+    const nStates = ins.length;
+    const bestStartAt = new Int32Array(nStates);
+    const seenGen = new Int32Array(nStates);
+    const activePcs = new Int32Array(nStates);
+    const nextPcs = new Int32Array(nStates);
+    const nextStarts = new Int32Array(nStates);
+    const epsPcs: number[] = [];
+    const epsStarts: number[] = [];
+    let activeLen = 0;
+    let nextLen = 0;
+    let gen = 0;
+    let bestStart = -1;
+    let bestEnd = -1;
+
+    const addClosure = (startPc: number, threadStart: number, pos: number): void => {
+      epsPcs.length = 0;
+      epsStarts.length = 0;
+      epsPcs.push(startPc);
+      epsStarts.push(threadStart);
+      while (epsPcs.length > 0) {
+        const pc = epsPcs.pop() ?? 0;
+        const st = epsStarts.pop() ?? 0;
+        if (bestStart >= 0 && st > bestStart) continue;
+        if (seenGen[pc] === gen) {
+          if (st >= (bestStartAt[pc] ?? 0)) continue;
+          bestStartAt[pc] = st;
+        } else {
+          seenGen[pc] = gen;
+          bestStartAt[pc] = st;
+          const inst = ins[pc];
+          if (inst?.kind === "character") {
+            activePcs[activeLen++] = pc;
+          }
+        }
+        const inst = ins[pc];
+        if (inst === undefined) continue;
+        if (inst.kind === "match") {
+          if (bestStart < 0 || st < bestStart || (st === bestStart && pos > bestEnd)) {
+            bestStart = st;
+            bestEnd = pos;
+          }
+        } else if (inst.kind === "split") {
+          epsPcs.push(inst.second, inst.first);
+          epsStarts.push(st, st);
+        } else if (inst.kind === "save") {
+          epsPcs.push(inst.next);
+          epsStarts.push(st);
+        } else if (inst.kind === "assert") {
+          if (inst.accepts(input, pos)) {
+            epsPcs.push(inst.next);
+            epsStarts.push(st);
+          }
+        }
+      }
+    };
+
+    const len = input.length;
+    for (let pos = from; ;) {
+      gen += 1;
+      activeLen = 0;
+      if (bestStart < 0 && (pos === 0 || !this.#anchoredAtZero)) {
+        addClosure(this.#start, pos, pos);
+      }
+      for (let i = 0; i < nextLen; i++) {
+        addClosure(nextPcs[i] ?? 0, nextStarts[i] ?? 0, pos);
+      }
+      if (bestStart >= 0 && activeLen === 0) break;
+      if (pos >= len) break;
+      if (activeLen === 0 && this.#anchoredAtZero) break;
+      const cp = input.codePointAt(pos) ?? 0;
+      const step = cp > 0xffff ? 2 : 1;
+      nextLen = 0;
+      for (let i = 0; i < activeLen; i++) {
+        const pc = activePcs[i] ?? 0;
+        const st = bestStartAt[pc] ?? 0;
+        if (bestStart >= 0 && st > bestStart) continue;
+        const inst = ins[pc];
+        if (inst?.kind === "character" && inst.matches(cp)) {
+          nextPcs[nextLen] = inst.next;
+          nextStarts[nextLen] = st;
+          nextLen += 1;
+        }
+      }
+      pos += step;
+    }
+
+    if (bestStart < 0) return null;
+    return { index: bestStart, groups: [input.slice(bestStart, bestEnd)] };
   }
 
-  exec(input: string): RegexMatchResult | null {
-    const res = this.#search(input, 0, true, { remaining: MAX_PATTERN_MATCH_STEPS });
-    return typeof res === "boolean" ? null : res;
+  /** Lockstep PikeVM with exact POSIX leftmost-longest capture-group semantics. */
+  #execGrouped(input: string, from: number): RegexMatchResult | null {
+    const ins = this.#instructions;
+    const nStates = ins.length;
+    const slots = this.#slots;
+    const bestAtPos = new Array<number[] | undefined>(nStates);
+    const activePcs: number[] = [];
+    let nextPcs: number[] = [];
+    let nextCaps: number[][] = [];
+    const matchState: { best: number[] | null } = { best: null };
+
+    const addClosure = (startPc: number, startCaps: number[], pos: number): void => {
+      const workPcs: number[] = [startPc];
+      const workCaps: number[][] = [startCaps];
+      while (workPcs.length > 0) {
+        const pc = workPcs.pop() ?? 0;
+        const caps = workCaps.pop();
+        if (caps === undefined) continue;
+        const threadStart = caps[0] ?? 0;
+        if (matchState.best !== null && threadStart > (matchState.best[0] ?? 0)) continue;
+        const existing = bestAtPos[pc];
+        if (existing !== undefined) {
+          if (!preferredThread(caps, existing)) continue;
+          bestAtPos[pc] = caps;
+        } else {
+          bestAtPos[pc] = caps;
+          const inst = ins[pc];
+          if (inst?.kind === "character") activePcs.push(pc);
+        }
+        const inst = ins[pc];
+        if (inst === undefined) continue;
+        if (inst.kind === "match") {
+          const candidate = caps.slice();
+          candidate[1] = pos;
+          if (matchState.best === null || preferredCaptures(candidate, matchState.best))
+            matchState.best = candidate;
+        } else if (inst.kind === "split") {
+          workPcs.push(inst.second);
+          workCaps.push(caps);
+          workPcs.push(inst.first);
+          workCaps.push(caps);
+        } else if (inst.kind === "save") {
+          const updated = caps.slice();
+          updated[inst.slot] = pos;
+          if ((inst.slot & 1) === 0) updated[inst.slot + 1] = -1;
+          workPcs.push(inst.next);
+          workCaps.push(updated);
+        } else if (inst.kind === "assert") {
+          if (inst.accepts(input, pos)) {
+            workPcs.push(inst.next);
+            workCaps.push(caps);
+          }
+        }
+      }
+    };
+
+    const len = input.length;
+    for (let pos = from; ;) {
+      bestAtPos.fill(undefined);
+      activePcs.length = 0;
+      if (matchState.best === null && (pos === 0 || !this.#anchoredAtZero)) {
+        const fresh = new Array<number>(slots).fill(-1);
+        fresh[0] = pos;
+        addClosure(this.#start, fresh, pos);
+      }
+      for (let i = 0; i < nextPcs.length; i++) {
+        const npc = nextPcs[i];
+        const ncaps = nextCaps[i];
+        if (npc !== undefined && ncaps !== undefined) addClosure(npc, ncaps, pos);
+      }
+      if (matchState.best !== null && activePcs.length === 0) break;
+      if (pos >= len) break;
+      if (activePcs.length === 0 && this.#anchoredAtZero) break;
+      const cp = input.codePointAt(pos) ?? 0;
+      const step = cp > 0xffff ? 2 : 1;
+      const outPcs: number[] = [];
+      const outCaps: number[][] = [];
+      for (const pc of activePcs) {
+        const caps = bestAtPos[pc];
+        if (caps === undefined) continue;
+        if (matchState.best !== null && (caps[0] ?? 0) > (matchState.best[0] ?? 0)) continue;
+        const inst = ins[pc];
+        if (inst?.kind === "character" && inst.matches(cp)) {
+          outPcs.push(inst.next);
+          outCaps.push(caps);
+        }
+      }
+      nextPcs = outPcs;
+      nextCaps = outCaps;
+      pos += step;
+    }
+
+    const best = matchState.best;
+    if (best === null) return null;
+    const groups: Array<string | undefined> = [];
+    for (let group = 0; group < best.length; group += 2) {
+      const begin = best[group] ?? -1;
+      const end = best[group + 1] ?? -1;
+      groups.push(begin < 0 || end < 0 ? undefined : input.slice(begin, end));
+    }
+    return { index: best[0] ?? 0, groups };
+  }
+
+  exec(input: string, from = 0): RegexMatchResult | null {
+    if (input.length > MAX_TEXT_OUTPUT_BYTES)
+      limitExceeded("regular expression input exceeds scalar size limit");
+    return this.groupCount === 0
+      ? this.#execUngrouped(input, from)
+      : this.#execGrouped(input, from);
   }
 
   replace(input: string, replacement: string): string {
-    const work = { remaining: MAX_PATTERN_MATCH_STEPS };
+    if (input.length > MAX_TEXT_OUTPUT_BYTES)
+      limitExceeded("regular expression input exceeds scalar size limit");
     const parts: string[] = [];
     let cursor = 0;
     let from = 0;
@@ -454,7 +1031,8 @@ export class PosixRegex {
           } else if (next >= "1" && next <= "9") {
             out += groups[Number(next)] ?? "";
           } else {
-            out += next;
+            // PostgreSQL preserves the backslash for unrecognized escape sequences (\0, \x, etc.).
+            out += `\\${next}`;
           }
         } else {
           out += ch;
@@ -463,8 +1041,8 @@ export class PosixRegex {
       return out;
     };
     for (;;) {
-      const found = this.#search(input, from, true, work);
-      if (found === null || typeof found === "boolean") break;
+      const found = this.exec(input, from);
+      if (found === null) break;
       const matched = found.groups[0] ?? "";
       append(input.slice(cursor, found.index));
       append(expandReplacement(found.groups));
@@ -483,7 +1061,13 @@ export class PosixRegex {
   }
 }
 
-/** Translates a PostgreSQL SIMILAR TO pattern into an anchored POSIX regular expression. */
+/**
+ * Translates a PostgreSQL `SIMILAR TO` pattern into an anchored POSIX regular expression,
+ * matching PostgreSQL's `similar_to_escape` rules:
+ * - Trailing escape character is silently dropped.
+ * - `<escape>"` is skipped (SQL substring capture delimiter).
+ * - `<escape><ch>` emits `\<ch>` (interpreted by the POSIX ARE engine).
+ */
 export function compileSimilarTo(pattern: string, escapeChar: string): PosixRegex {
   if (pattern.length > MAX_PATTERN_CHARS)
     limitExceeded(`SIMILAR TO pattern exceeds ${String(MAX_PATTERN_CHARS)} characters`);
@@ -496,16 +1080,12 @@ export function compileSimilarTo(pattern: string, escapeChar: string): PosixRege
     const ch = pattern[i] ?? "";
     if (escLen > 0 && pattern.startsWith(esc, i)) {
       i += escLen;
-      if (i >= pattern.length)
-        throw new ExecutionError(
-          "SIMILAR TO pattern must not end with escape character",
-          "MINNOW_INVALID_ESCAPE",
-          "22025",
-        );
+      if (i >= pattern.length) break;
       const cp = pattern.codePointAt(i);
       const lit = cp === undefined ? "" : String.fromCodePoint(cp);
       i += lit.length;
-      out += /[\\^$.*+?()[\]{}|-]/u.test(lit) ? `\\${lit}` : lit;
+      if (!inClass && lit === '"') continue;
+      out += `\\${lit}`;
       continue;
     }
     if (inClass) {
@@ -528,8 +1108,10 @@ export function compileSimilarTo(pattern: string, escapeChar: string): PosixRege
         i += 1;
         continue;
       }
-      out += ch;
-      i += 1;
+      const cp = pattern.codePointAt(i);
+      const lit = cp === undefined ? "" : String.fromCodePoint(cp);
+      out += lit;
+      i += lit.length;
       continue;
     }
     if (ch === "[") {
