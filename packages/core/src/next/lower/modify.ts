@@ -632,7 +632,7 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
       expression: isUpdateDefaultAssignment(assignment.expression)
         ? { kind: "literal", value: null }
         : assignment.expression,
-      alias: `__update_${String(index)}`,
+      alias: `u${String(index)}`,
     })),
     predicates: [],
     groupBy: [],
