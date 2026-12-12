@@ -291,16 +291,56 @@ function compileSubNfa(root: Node): SubNfa {
   return { instructions, start, revEdges };
 }
 
-function forwardReachList(
+interface ForwardScratch {
+  readonly seen: Int32Array;
+  readonly curr: Int32Array;
+  readonly next: Int32Array;
+  readonly epsStack: Int32Array;
+  gen: number;
+}
+
+function makeForwardScratch(nStates: number): ForwardScratch {
+  return {
+    seen: new Int32Array(nStates),
+    curr: new Int32Array(nStates),
+    next: new Int32Array(nStates),
+    epsStack: new Int32Array(nStates * 2 + 2),
+    gen: 0,
+  };
+}
+
+interface LiveStateMask {
+  readonly live: Uint32Array;
+  readonly base: number;
+  readonly words: number;
+}
+
+const MAX_LIVE_MASK_WORDS = 4_000_000;
+
+/**
+ * Single O(M * S) backward Thompson NFA pass computing, for every position `pos` in `[begin, end]`,
+ * the exact bitset of `nfa` states that can reach `match` at some `mid >= pos` where `canRest` holds
+ * (or any `mid <= end` when `canRest === null`).
+ *
+ * Intersecting forward greedy `*` scans with this bitset guarantees that every live state reached at
+ * position `p` can extend to a valid completion `mid >= p`, so no character is ever re-scanned across
+ * iterations -> strictly O(M * S) total work even on `(.*z|.)*` or `(a[^z]*z|a)*`.
+ */
+function backwardLiveMask(
   nfa: SubNfa,
   input: string,
   begin: number,
   end: number,
+  canRest: Uint8Array | null,
   budget: { steps: number },
-): number[] {
-  const reached: number[] = [];
+): LiveStateMask | null {
   const ins = nfa.instructions;
   const nStates = ins.length;
+  const words = (nStates + 31) >>> 5;
+  const span = end - begin;
+  if ((span + 1) * words > MAX_LIVE_MASK_WORDS) return null;
+  const live = new Uint32Array((span + 1) * words);
+  const rev = nfa.revEdges;
   const seen = new Int32Array(nStates);
   const curr = new Int32Array(nStates);
   const next = new Int32Array(nStates);
@@ -308,7 +348,81 @@ function forwardReachList(
   let gen = 0;
   let currLen = 0;
 
+  const addRevClosure = (startPc: number, pos: number, rowBase: number): void => {
+    let top = 0;
+    epsStack[top++] = startPc;
+    while (top > 0) {
+      if (++budget.steps > MAX_WORK_STEPS)
+        limitExceeded("regular expression match work limit exceeded");
+      const pc = epsStack[--top] ?? 0;
+      if (seen[pc] === gen) continue;
+      seen[pc] = gen;
+      live[rowBase + (pc >>> 5)] = (live[rowBase + (pc >>> 5)] ?? 0) | (1 << (pc & 31));
+      const preds = rev[pc];
+      if (preds === undefined) continue;
+      for (const prevPc of preds) {
+        const inst = ins[prevPc];
+        if (inst === undefined) continue;
+        if (inst.kind === "character") {
+          curr[currLen++] = prevPc;
+        } else if (inst.kind === "assert") {
+          if (inst.accepts(input, pos)) epsStack[top++] = prevPc;
+        } else {
+          epsStack[top++] = prevPc;
+        }
+      }
+    }
+  };
+
+  gen = 1;
+  if (canRest === null || canRest[span] === 1) addRevClosure(0, end, span * words);
+  for (let pos = end; pos > begin;) {
+    const cp = codePointBefore(input, pos);
+    const step = cp > 0xffff ? 2 : 1;
+    const prevPos = pos - step;
+    if (prevPos < begin) break;
+    let nextLen = 0;
+    for (let i = 0; i < currLen; i++) {
+      const pc = curr[i] ?? 0;
+      const inst = ins[pc];
+      if (inst?.kind === "character" && inst.matches(cp)) {
+        next[nextLen++] = pc;
+      }
+    }
+    pos = prevPos;
+    gen += 1;
+    currLen = 0;
+    const rel = pos - begin;
+    const rowBase = rel * words;
+    if (canRest === null || canRest[rel] === 1) addRevClosure(0, pos, rowBase);
+    for (let i = 0; i < nextLen; i++) {
+      addRevClosure(next[i] ?? 0, pos, rowBase);
+    }
+  }
+  return { live, base: begin, words };
+}
+
+function forwardReachList(
+  nfa: SubNfa,
+  input: string,
+  begin: number,
+  end: number,
+  budget: { steps: number },
+  scratch?: ForwardScratch,
+  liveMask?: LiveStateMask | null,
+): number[] {
+  const reached: number[] = [];
+  const ins = nfa.instructions;
+  const nStates = ins.length;
+  const sc = scratch ?? makeForwardScratch(nStates);
+  const { seen, curr, next, epsStack } = sc;
+  const live = liveMask?.live ?? null;
+  const liveBase = liveMask?.base ?? 0;
+  const liveWords = liveMask?.words ?? 0;
+  let currLen = 0;
+
   const addClosure = (startPc: number, pos: number): boolean => {
+    const rowBase = live !== null ? (pos - liveBase) * liveWords : 0;
     let top = 0;
     epsStack[top++] = startPc;
     let matched = false;
@@ -316,8 +430,9 @@ function forwardReachList(
       if (++budget.steps > MAX_WORK_STEPS)
         limitExceeded("regular expression match work limit exceeded");
       const pc = epsStack[--top] ?? 0;
-      if (seen[pc] === gen) continue;
-      seen[pc] = gen;
+      if (seen[pc] === sc.gen) continue;
+      if (live !== null && ((live[rowBase + (pc >>> 5)] ?? 0) & (1 << (pc & 31))) === 0) continue;
+      seen[pc] = sc.gen;
       const inst = ins[pc];
       if (inst === undefined) continue;
       if (inst.kind === "match") {
@@ -336,7 +451,11 @@ function forwardReachList(
     return matched;
   };
 
-  gen = 1;
+  sc.gen += 1;
+  if (sc.gen >= 0x7fffffff) {
+    seen.fill(0);
+    sc.gen = 1;
+  }
   if (addClosure(nfa.start, begin)) reached.push(begin);
   for (let pos = begin; pos < end && currLen > 0;) {
     const cp = input.codePointAt(pos) ?? 0;
@@ -350,7 +469,11 @@ function forwardReachList(
     }
     pos += step;
     if (pos > end) break;
-    gen += 1;
+    sc.gen += 1;
+    if (sc.gen >= 0x7fffffff) {
+      seen.fill(0);
+      sc.gen = 1;
+    }
     currLen = 0;
     let matched = false;
     for (let i = 0; i < nextLen; i++) {
@@ -1228,13 +1351,23 @@ export class PosixRegex {
             return;
           }
           const childNfa = this.#subNfa(child);
+          const childScratch = makeForwardScratch(childNfa.instructions.length);
           if (max === Infinity) {
             const canRest = backwardReach(this.#subNfa(node), input, begin, end, budget);
+            const liveMask = backwardLiveMask(childNfa, input, begin, end, canRest, budget);
             let cur = begin;
             let lastStart = begin;
             let lastEnd = begin;
             while (cur < end) {
-              const cEnds = forwardReachList(childNfa, input, cur, end, budget);
+              const cEnds = forwardReachList(
+                childNfa,
+                input,
+                cur,
+                end,
+                budget,
+                childScratch,
+                liveMask,
+              );
               let mid = -1;
               for (let k = cEnds.length - 1; k >= 0; k--) {
                 const candidate = cEnds[k] ?? -1;
@@ -1251,12 +1384,21 @@ export class PosixRegex {
             if (lastEnd > lastStart) this.#dissect(child, input, lastStart, lastEnd, caps, budget);
             return;
           }
+          const liveMask = backwardLiveMask(childNfa, input, begin, end, null, budget);
           let cur = begin;
           let count = 0;
           let lastStart = begin;
           let lastEnd = begin;
           while (cur < end && count < max) {
-            const cEnds = forwardReachList(childNfa, input, cur, end, budget);
+            const cEnds = forwardReachList(
+              childNfa,
+              input,
+              cur,
+              end,
+              budget,
+              childScratch,
+              liveMask,
+            );
             if (cEnds.length > 0 && cEnds[cEnds.length - 1] === end) {
               lastStart = cur;
               lastEnd = end;

@@ -133,6 +133,8 @@ describe("1.0 POSIX regex and SIMILAR TO", () => {
         `SELECT 'a-b' SIMILAR TO 'a\\-b', 'a-b' SIMILAR TO 'a#-b' ESCAPE '#', 'ab' SIMILAR TO 'a\\b', ('a' || chr(8)) SIMILAR TO 'a\\b', 'abc' SIMILAR TO 'a#"b#"c' ESCAPE '#', 'a!' SIMILAR TO 'a!' ESCAPE '!', 'a' SIMILAR TO 'a!' ESCAPE '!'`,
         // Large linear inputs and wide bounded quantifiers must stay fast O(N*S) with no false 54000.
         `SELECT repeat('x', 70000) ~ '.*y', repeat('x', 70000) SIMILAR TO '%y%', repeat('x', 200000) ~ 'needle', length(REGEXP_REPLACE(repeat('a b ', 50000), '\\s+', ' ', 'g')), length(SUBSTRING(repeat('a', 20000) FROM '(a*)(a*)')), length(SUBSTRING(repeat('ab', 25000) FROM '(ab)+')), length(REGEXP_REPLACE(repeat('a', 20000), '[a-z]{1,200}c', 'x'))`,
+        // Dead-branch `*` dissection stays strictly linear O(N*S) via backward state-liveness pruning.
+        `SELECT SUBSTRING(repeat('a', 20000) FROM '(.*z|.)*'), SUBSTRING(repeat('a', 20000) FROM '(a[^z]*z|a)*'), SUBSTRING(repeat('a', 20000) FROM '((a[^z]*z|a)b?)*'), SUBSTRING(repeat('a', 60000) FROM '(.*z|.)*')`,
         // > 32 capture groups are accepted without an artificial 32-group cap.
         `SELECT 'a' ~ '()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()a'`,
       ];
