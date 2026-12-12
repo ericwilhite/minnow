@@ -24,7 +24,7 @@ export type SqlJsonPathParseResult =
   | { readonly ok: true; readonly path: ParsedSqlJsonPath }
   | {
       readonly ok: false;
-      readonly kind: "syntax" | "unsupported" | "limit";
+      readonly kind: "syntax" | "empty" | "unsupported" | "limit";
       readonly message: string;
     };
 
@@ -38,6 +38,7 @@ const UNSUPPORTED_METHODS = new Set([
   "bigint",
   "boolean",
   "date",
+  "datetime",
   "decimal",
   "integer",
   "number",
@@ -61,6 +62,13 @@ function skipWs(text: string, pos: number): number {
 
 export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseResult {
   let text = raw.trim();
+  if (text.length === 0) {
+    return {
+      ok: false,
+      kind: "empty",
+      message: `invalid input syntax for type jsonpath: "${raw}"`,
+    };
+  }
   if (text.length > MAX_SQL_JSON_PATH_CHARS) {
     return {
       ok: false,
@@ -69,7 +77,7 @@ export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseR
     };
   }
   let mode: SqlJsonPathMode = "lax";
-  const modeMatch = /^(lax|strict)\s+(.*)$/isu.exec(text);
+  const modeMatch = /^(lax|strict)(?:\s+|\s*(?=\$))(.*)$/isu.exec(text);
   if (modeMatch?.[1] !== undefined && modeMatch[2] !== undefined) {
     mode = modeMatch[1].toLowerCase() === "strict" ? "strict" : "lax";
     text = modeMatch[2].trim();
@@ -85,6 +93,9 @@ export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseR
     const ch = text[i];
     if (ch === "?") {
       return { ok: false, kind: "unsupported", message: "jsonpath filter expressions" };
+    }
+    if (ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%") {
+      return { ok: false, kind: "unsupported", message: "jsonpath arithmetic expressions" };
     }
     if (ch === ".") {
       i += 1;
@@ -126,7 +137,8 @@ export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseR
         continue;
       }
       const start = i;
-      while (i < text.length && /[A-Za-z0-9_$]/u.test(text[i] ?? "")) i += 1;
+      const identMatch = /^[\p{L}_][\p{L}\p{N}_]*/u.exec(text.slice(i));
+      if (identMatch !== null) i += identMatch[0].length;
       if (i === start) {
         return {
           ok: false,
@@ -160,9 +172,12 @@ export function parseSqlJsonPath(raw: string, caller: string): SqlJsonPathParseR
         steps.push({ kind: "wildcardIndex" });
         continue;
       }
-      if (/^\d+$/u.test(inner)) {
-        steps.push({ kind: "index", index: Number(inner) });
-        continue;
+      if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/u.test(inner)) {
+        const num = Number(inner);
+        if (Number.isFinite(num)) {
+          steps.push({ kind: "index", index: Math.trunc(num) });
+          continue;
+        }
       }
       if (/^"(?:[^"\\]|\\.)*"$/u.test(inner)) {
         steps.push({ kind: "nonIntIndex" });

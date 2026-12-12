@@ -1298,7 +1298,10 @@ function lowerCall(
       const parsed = parseSqlJsonPath(pathArg.value, name);
       if (!parsed.ok) {
         if (parsed.kind === "unsupported") throw unsupported("function", parsed.message);
-        throw new PlanningError(parsed.message, parsed.kind === "limit" ? "54000" : "42601");
+        throw new PlanningError(
+          parsed.message,
+          parsed.kind === "limit" ? "54000" : parsed.kind === "empty" ? "22P02" : "42601",
+        );
       }
     }
   }

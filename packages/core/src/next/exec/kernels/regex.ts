@@ -104,6 +104,7 @@ function isWord(cp: number): boolean {
 
 function isPunct(cp: number): boolean {
   if (
+    cp === 0x00ad ||
     (cp >= 0x21 && cp <= 0x2f) ||
     (cp >= 0x3a && cp <= 0x40) ||
     (cp >= 0x5b && cp <= 0x60) ||
@@ -115,7 +116,7 @@ function isPunct(cp: number): boolean {
 }
 
 function isGraph(cp: number): boolean {
-  if (cp >= 0x21 && cp <= 0x7e) return true;
+  if (cp === 0x00ad || (cp >= 0x21 && cp <= 0x7e)) return true;
   if (cp < 0x80) return false;
   return !isSpace(cp) && NON_CTRL_NON_ASCII.test(String.fromCodePoint(cp));
 }
@@ -226,8 +227,17 @@ function limitExceeded(reason: string): never {
   throw new ExecutionError(reason, "MINNOW_REGEX_LIMIT", "54000");
 }
 
-/** POSIX/PG leftmost-longest preference for two completed matches at the same start. */
-function preferredCaptures(candidate: readonly number[], current: readonly number[]): boolean {
+/**
+ * POSIX/PG leftmost-longest preference for two completed matches at the same start.
+ * PostgreSQL's Spencer engine breaks same-end capture ties per quantifier minimum:
+ * - min === 0 with repetition (`*`, `{0,n}` with n >= 2): prefer earlier start (fewest iterations, longest first).
+ * - min >= 1 or unquantified (`+`, `{m,n}` with m >= 1): prefer later start (later/more iterations).
+ */
+function preferredCaptures(
+  candidate: readonly number[],
+  current: readonly number[],
+  preferEarlierStart: readonly boolean[],
+): boolean {
   const candStart = candidate[0] ?? -1;
   const curStart = current[0] ?? -1;
   if (candStart !== curStart) return candStart < curStart;
@@ -245,13 +255,17 @@ function preferredCaptures(candidate: readonly number[], current: readonly numbe
       if (oe < 0) return true;
       return ce > oe;
     }
-    if (cs !== os) return cs > os;
+    if (cs !== os) return preferEarlierStart[i >> 1] === true ? cs < os : cs > os;
   }
   return false;
 }
 
 /** POSIX/PG thread preference at the same NFA instruction and input position. */
-function preferredThread(candidate: readonly number[], current: readonly number[]): boolean {
+function preferredThread(
+  candidate: readonly number[],
+  current: readonly number[],
+  preferEarlierStart: readonly boolean[],
+): boolean {
   const candStart = candidate[0] ?? -1;
   const curStart = current[0] ?? -1;
   if (candStart !== curStart) return candStart < curStart;
@@ -266,7 +280,7 @@ function preferredThread(candidate: readonly number[], current: readonly number[
       if (oe < 0) return true;
       return ce > oe;
     }
-    if (cs !== os) return cs > os;
+    if (cs !== os) return preferEarlierStart[i >> 1] === true ? cs < os : cs > os;
   }
   return false;
 }
@@ -320,6 +334,7 @@ function parseHexEscape(pattern: string, start: number): { cp: number; next: num
 }
 
 function literalMatcher(cp: number, insensitive: boolean): CharPredicate {
+  if (cp > 0x10ffff) return () => false;
   if (!insensitive) return (c) => c === cp;
   const low = foldLower(cp);
   return (c) => c === cp || foldLower(c) === low;
@@ -337,6 +352,7 @@ export class PosixRegex {
   readonly #slots: number;
   readonly #global: boolean;
   readonly #anchoredAtZero: boolean;
+  readonly #preferEarlierStart: readonly boolean[];
   readonly groupCount: number;
 
   constructor(pattern: string, flags: string, allowGlobal = true) {
@@ -368,6 +384,7 @@ export class PosixRegex {
     }
 
     let groups = 0;
+    const preferEarlierStart: boolean[] = [false];
     let root: Node;
 
     if (quoteLiteral) {
@@ -451,7 +468,6 @@ export class PosixRegex {
               if (d < 0) invalidRegex("invalid escape (\\) sequence");
               val = val * 16 + d;
             }
-            if (val > 0x10ffff) invalidRegex("invalid escape (\\) sequence");
             cursor += width;
             return { cp: val };
           }
@@ -532,6 +548,10 @@ export class PosixRegex {
         const readAtom = (): { cp?: number; pred?: CharPredicate } => {
           const two = pattern.slice(cursor, cursor + 2);
           if (two === "[." || two === "[=") {
+            const delim = two === "[." ? ".]" : "=]";
+            const closeInner = pattern.indexOf(delim, cursor + 2);
+            if (closeInner < 0 || !pattern.includes("]", closeInner + 2))
+              invalidRegex("brackets [] not balanced");
             unsupportedRegex("collating element or equivalence class");
           }
           if (two === "[:") {
@@ -580,6 +600,7 @@ export class PosixRegex {
         const litSet = new Set<number>();
         const litLowSet = insensitive ? new Set<number>() : null;
         for (const cp of literals) {
+          if (cp > 0x10ffff) continue;
           litSet.add(cp);
           if (litLowSet !== null) litLowSet.add(foldLower(cp));
         }
@@ -688,11 +709,15 @@ export class PosixRegex {
           if (quantifier === "*" || quantifier === "+" || quantifier === "?") {
             cursor += 1;
             if (pattern[cursor] === "?") unsupportedRegex("non-greedy quantifier");
+            const min = quantifier === "+" ? 1 : 0;
+            const max = quantifier === "?" ? 1 : Infinity;
+            if (node.kind === "group" && min === 0 && max > 1)
+              preferEarlierStart[node.group] = true;
             node = {
               kind: "repeat",
               child: node,
-              min: quantifier === "+" ? 1 : 0,
-              max: quantifier === "?" ? 1 : Infinity,
+              min,
+              max,
             };
           } else if (
             quantifier === "{" &&
@@ -708,6 +733,8 @@ export class PosixRegex {
               invalidRegex("invalid repetition count(s)");
             cursor += match[0].length;
             if (pattern[cursor] === "?") unsupportedRegex("non-greedy quantifier");
+            if (node.kind === "group" && min === 0 && max > 1)
+              preferEarlierStart[node.group] = true;
             node = { kind: "repeat", child: node, min, max };
           }
           skipExpanded();
@@ -743,6 +770,7 @@ export class PosixRegex {
     }
 
     this.groupCount = groups;
+    this.#preferEarlierStart = preferEarlierStart;
     this.#slots = 2 * (groups + 1);
 
     const emit = (instruction: Instruction): number => {
@@ -967,7 +995,7 @@ export class PosixRegex {
         const existing = bestAtPos[pc];
         if (existing !== undefined) {
           if (threadStart > (existing[0] ?? 0)) continue;
-          if (!preferredThread(caps, existing)) continue;
+          if (!preferredThread(caps, existing, this.#preferEarlierStart)) continue;
           bestAtPos[pc] = caps;
         } else {
           bestAtPos[pc] = caps;
@@ -979,7 +1007,10 @@ export class PosixRegex {
         if (inst.kind === "match") {
           const candidate = caps.slice();
           candidate[1] = pos;
-          if (matchState.best === null || preferredCaptures(candidate, matchState.best))
+          if (
+            matchState.best === null ||
+            preferredCaptures(candidate, matchState.best, this.#preferEarlierStart)
+          )
             matchState.best = candidate;
         } else if (inst.kind === "split") {
           workPcs.push(inst.second);

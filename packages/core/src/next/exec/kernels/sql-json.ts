@@ -497,7 +497,7 @@ function parsePath(raw: string, caller: string): ParsedSqlJsonPath {
   throw new ExecutionError(
     parsed.message,
     "MINNOW_JSON_PATH",
-    parsed.kind === "limit" ? "54000" : "42601",
+    parsed.kind === "limit" ? "54000" : parsed.kind === "empty" ? "22P02" : "42601",
   );
 }
 

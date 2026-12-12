@@ -115,15 +115,16 @@ describe("1.0 POSIX regex and SIMILAR TO", () => {
       const queries = [
         `SELECT 'west' ~ '^w', 'west' !~* 'EAST$', 'west' ~* 'W.ST', 'east' ~ '^w', NULL::text ~ 'a', 'a' ~ NULL::text`,
         `SELECT 'A19!' ~ '^[[:alpha:]][[:digit:]]+[[:punct:]]$', 'a_1' ~ '^[[:word:]]+$', 'abc' ~ '^[[:lower:]]+$', 'ABC' ~ '^[[:upper:]]+$', '1aF' ~ '^[[:xdigit:]]+$'`,
-        // Unicode POSIX classes, PG UTF-8 whitespace (NEL/LS/ideographic space, excluding NBSP/NNBSP), titlecase, print, and 1:1 case folding.
-        `SELECT 'é' ~ '[[:alpha:]]', 'é' ~ '\\w', 'é' ~ '[[:lower:]]', 'É' ~ '[[:upper:]]', 'é' ~* 'É', 'ſ' ~* 's', chr(160) ~ '[[:space:]]', chr(160) ~ '\\s', chr(133) ~ '[[:space:]]', chr(8232) ~ '\\s', chr(12288) ~ '[[:space:]]', chr(8239) ~ '\\s', 'ǅ' ~ '[[:upper:]]', 'ǅ' ~ '[[:lower:]]', 'ǅ' ~* 'ǆ', chr(173) ~ '[[:print:]]', '—' ~ '[[:punct:]]'`,
-        // Non-alphanumeric escapes, literal '{', ARE escapes (\A, \Z, \x41, \u0041, \U00000041, \0, \a, \e, \y, \m, \M).
+        // Unicode POSIX classes, PG UTF-8 whitespace (NEL/LS/ideographic space, excluding NBSP/NNBSP), titlecase, print/graph/punct, and 1:1 case folding.
+        `SELECT 'é' ~ '[[:alpha:]]', 'é' ~ '\\w', 'é' ~ '[[:lower:]]', 'É' ~ '[[:upper:]]', 'é' ~* 'É', 'ſ' ~* 's', chr(160) ~ '[[:space:]]', chr(160) ~ '\\s', chr(133) ~ '[[:space:]]', chr(8232) ~ '\\s', chr(12288) ~ '[[:space:]]', chr(8239) ~ '\\s', 'ǅ' ~ '[[:upper:]]', 'ǅ' ~ '[[:lower:]]', 'ǅ' ~* 'ǆ', chr(173) ~ '[[:print:]]', chr(173) ~ '[[:graph:]]', chr(173) ~ '[[:punct:]]', '—' ~ '[[:punct:]]'`,
+        // Non-alphanumeric escapes, literal '{', ARE escapes (\A, \Z, \x41, \u0041, \U00000041, \U00110000, \0, \a, \e, \y, \m, \M).
         `SELECT 'a-b' ~ 'a\\-b', 'a_b' ~ 'a\\_b', '50%' ~ '50\\%', 'a b' ~ 'a\\ b', 'a,b' ~ 'a\\,b', 'a-b' ~ 'a[\\-]b', 'a{' ~ 'a{', 'a{b}' ~ 'a{b}', 'a{,1}' ~ 'a{,1}'`,
-        `SELECT 'ab' ~ '\\Aa', 'ab' ~ 'b\\Z', 'A' ~ '\\x41', 'A' ~ '\\u0041', 'A' ~ '\\U00000041', 'A' ~ '\\0101', chr(7) ~ '\\a', chr(27) ~ '\\e', 'foo bar' ~ '\\mbar\\M', 'foobar' ~ '\\mbar\\M', 'foo bar' ~ '\\ybar\\y'`,
-        // Flags q, s, x, t, leftmost-longest captures, and repeated/nested capture group resets.
+        `SELECT 'ab' ~ '\\Aa', 'ab' ~ 'b\\Z', 'A' ~ '\\x41', 'A' ~ '\\u0041', 'A' ~ '\\U00000041', 'a' ~ '\\U00110000', 'A' ~ '\\0101', chr(7) ~ '\\a', chr(27) ~ '\\e', 'foo bar' ~ '\\mbar\\M', 'foobar' ~ '\\mbar\\M', 'foo bar' ~ '\\ybar\\y'`,
+        // Flags q, s, x, t, leftmost-longest captures, and per-quantifier repeated/nested capture group tie-breaking (* / {0,n} vs + / {1,n}).
         `SELECT REGEXP_REPLACE('a.b', '.', 'X', 'q'), REGEXP_REPLACE('a' || chr(10) || 'b', 'a.b', 'X', 's'), REGEXP_REPLACE('ab', 'a b # comment', 'X', 'x'), REGEXP_REPLACE('ab', 'a b', 'X', 't')`,
         `SELECT SUBSTRING('abc' FROM 'a|ab'), SUBSTRING('foobar' FROM 'foo|foobar'), SUBSTRING('west' FROM '(e.)'), SUBSTRING('west' FROM 'z+'), SUBSTRING('abc' FROM '(a)(b)'), SUBSTRING('ac' FROM 'a(b)?c')`,
-        `SELECT REGEXP_REPLACE('ab','(a*)+b','[\\1]'), REGEXP_REPLACE('abcd','((a)|b)+','[\\1|\\2]'), REGEXP_REPLACE('aba','(a(b)?)+','[\\1|\\2]'), REGEXP_REPLACE('aa','(a|())+','[\\1|\\2]'), REGEXP_REPLACE('abc','(a|ab)(c|bc)','[\\1|\\2]'), REGEXP_REPLACE('aaa','a*(a+)','[\\1]')`,
+        `SELECT SUBSTRING('foo bar baz' FROM '(\\w+ ?)*'), SUBSTRING('foo bar baz' FROM '(\\w+ ?)+'), SUBSTRING('aab' FROM '(a|aa)*b'), SUBSTRING('aab' FROM '(a|aa)+b'), SUBSTRING('aab' FROM '(a|aa){0,5}b'), SUBSTRING('aab' FROM '(a|aa){1,5}b'), SUBSTRING('a' FROM '(a*)*'), SUBSTRING('a' FROM '(a*)+'), SUBSTRING('xyz' FROM '(.?)*'), SUBSTRING('xyz' FROM '(.?)+'), length(SUBSTRING(repeat('a', 20000) FROM '((a|a)*)*'))`,
+        `SELECT REGEXP_REPLACE('ab','(a*)+b','[\\1]'), REGEXP_REPLACE('abcd','((a)|b)+','[\\1|\\2]'), REGEXP_REPLACE('aba','(a(b)?)+','[\\1|\\2]'), REGEXP_REPLACE('aa','(a|())+','[\\1|\\2]'), REGEXP_REPLACE('abc','(a|ab)(c|bc)','[\\1|\\2]'), REGEXP_REPLACE('aaa','a*(a+)','[\\1]'), REGEXP_REPLACE('aabb','((a|aa)+)*b','[\\1|\\2]'), REGEXP_REPLACE('aabb','((a|aa)*)+b','[\\1|\\2]')`,
         // Unknown replacement escapes preserve backslash.
         `SELECT REGEXP_REPLACE('west', 'e+', 'E'), REGEXP_REPLACE('west', '[aeiou]', '_', 'g'), REGEXP_REPLACE('abc', '(a)(b)', '\\2\\1'), REGEXP_REPLACE('abc', '(a)(b)', '\\&!'), REGEXP_REPLACE('AaA', 'a', 'b', 'gi'), REGEXP_REPLACE('ab', '', '-', 'g'), REGEXP_REPLACE('abc', 'b', '[\\0\\x\\&\\\\\\1]')`,
         // SIMILAR TO edge cases (escapes, escape + quote, trailing escape).
@@ -145,6 +146,7 @@ describe("1.0 POSIX regex and SIMILAR TO", () => {
         "SELECT 'a' ~ 'a{1001}'",
         "SELECT 'a' ~ 'a{1,b}'",
         "SELECT 'a' ~ '[[:alpha:]-z]'",
+        "SELECT 'a' ~ '[[.]'",
         "SELECT 'ab' SIMILAR TO '(?:a)b'",
       ]) {
         expect(await minnowSqlState(db, badRegex), badRegex).toBe(await pgSqlState(badRegex));
@@ -177,8 +179,8 @@ describe("1.0 SQL/JSON 2023 scalar functions", () => {
         `SELECT JSON_VALUE('{"a": {"b": ["x", "y"]}}'::jsonb, '$.a.b[1]'), JSON_VALUE('{"a": {"b": ["x", "y"]}}'::json, '$.a.b[0]')`,
         // Default lax mode: 1-level array unwrap, scalar/object auto-wrap, multi-match -> NULL / true, strict mode via runtime path.
         `SELECT JSON_VALUE('[{"a":1}]', '$.a'), JSON_EXISTS('[{"a":1}]', '$.a'), JSON_VALUE('"x"', '$[0]'), JSON_EXISTS('{"a":1}', '$[0]'), JSON_VALUE('[{"a":1},{"a":2}]', '$.a'), JSON_EXISTS('[{"a":1},{"a":2}]', '$.a'), JSON_VALUE('[[{"a":1}]]', '$.a'), JSON_VALUE('{"a":1}', '$["a"]'), JSON_EXISTS('{"a":1}', '$["a"]')`,
-        // Literal strict/lax modes, wildcards, chained subscripts, quoted members, whitespace around '.'.
-        `SELECT JSON_VALUE('[{"a":1}]', 'strict $.a'), JSON_VALUE('[{"a":1}]', 'lax $.a'), JSON_EXISTS('[1, 2]', '$[*]'), JSON_EXISTS('{"a": 1}', '$.*'), JSON_VALUE('[[99]]', '$[0][0]'), JSON_VALUE('{"a b": 7}', '$."a b"'), JSON_VALUE('{"a": 5}', '$ .a')`,
+        // Literal strict/lax modes (including strict$.a), wildcards, chained/negative/float subscripts, Unicode/quoted members, whitespace around '.'.
+        `SELECT JSON_VALUE('[{"a":1}]', 'strict $.a'), JSON_VALUE('{"a":1}', 'strict$.a'), JSON_VALUE('[{"a":1}]', 'lax $.a'), JSON_EXISTS('[1, 2]', '$[*]'), JSON_EXISTS('{"a": 1}', '$.*'), JSON_VALUE('[[99]]', '$[0][0]'), JSON_VALUE('{"a b": 7}', '$."a b"'), JSON_VALUE('{"é": 13}', '$.é'), JSON_VALUE('[1,2,3]', '$[-1]'), JSON_VALUE('{"a":[10,20,30]}', '$.a[1.5]'), JSON_VALUE('{"a":[10,20,30]}', '$.a[1e0]'), JSON_VALUE('{"a": 5}', '$ .a')`,
         `SELECT JSON_VALUE('[{"a":1}]', p), JSON_QUERY('[{"a":1}]', p)::text, JSON_EXISTS('[{"a":1}]', p) FROM (VALUES ('strict $.a'), ('lax $.a')) t(p)`,
         // JSON number normalization from text/json matches PostgreSQL JSONB.
         `SELECT JSON_VALUE('1e20', '$'), JSON_VALUE('1E+2', '$'), JSON_VALUE('-0', '$'), JSON_VALUE('0.1e1', '$'), JSON_VALUE('1.0e-3', '$')`,
@@ -213,6 +215,10 @@ describe("1.0 SQL/JSON 2023 scalar functions", () => {
         ["SELECT JSON_VALUE('\"\\u0000\"', '$')", "22P05"],
         ["SELECT JSON_VALUE('{\"a\":1}', p) FROM (VALUES ('bad')) t(p)", "42601"],
         ["SELECT JSON_VALUE('{\"a\":1}', 'bad')", "42601"],
+        ["SELECT JSON_VALUE('{\"a\":[10,20]}', '$.a[01]')", "42601"],
+        ["SELECT JSON_VALUE('{\"1a\":1}', '$.1a')", "42601"],
+        ["SELECT JSON_VALUE('{\"$x\":1}', '$.$x')", "42601"],
+        ["SELECT JSON_VALUE('{\"a\":1}', '')", "22P02"],
       ] as const) {
         expect(await minnowSqlState(db, sql), sql).toBe(await pgSqlState(sql));
         expect(await minnowSqlState(db, sql), sql).toBe(expectedState);
@@ -224,6 +230,8 @@ describe("1.0 SQL/JSON 2023 scalar functions", () => {
         "SELECT JSON_QUERY('[1,2,3]', '$[1 to 2]')",
         "SELECT JSON_EXISTS('[1,2]', '$[*] ? (@ > 1)')",
         "SELECT JSON_VALUE('[1,2]', '$.size()')",
+        "SELECT JSON_VALUE('{\"a\":1}', '$.a.datetime()')",
+        "SELECT JSON_VALUE('{\"a\":1}', '$.a + 1')",
       ]) {
         expect(await minnowSqlState(db, unsupported), unsupported).toBe("0A000");
       }
