@@ -7150,6 +7150,8 @@ export const CATALOG_SEMANTIC_FIELDS_REACH = [
   "autoIncrement",
   "identityAlways",
   "directions",
+  "indexManaged",
+  "indexNulls",
   "dependencies",
   "outputs",
   "viewDependencies",

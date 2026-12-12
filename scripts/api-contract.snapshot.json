@@ -572,7 +572,7 @@
               "name": "isDestructiveStep",
               "kind": "type-and-value",
               "declarations": [
-                "export declare function isDestructiveStep(step: MigrationStep): step is Extract<MigrationStep, {\n    kind: \"drop-column\" | \"drop-table\";\n}>;"
+                "export declare function isDestructiveStep(step: MigrationStep): step is Extract<MigrationStep, {\n    kind: \"drop-column\" | \"drop-table\" | \"drop-index\";\n}>;"
               ]
             },
             {
@@ -2785,7 +2785,7 @@
               "name": "isDestructiveStep",
               "kind": "value",
               "declarations": [
-                "export declare function isDestructiveStep(step: MigrationStep): step is Extract<MigrationStep, {\n    kind: \"drop-column\" | \"drop-table\";\n}>;"
+                "export declare function isDestructiveStep(step: MigrationStep): step is Extract<MigrationStep, {\n    kind: \"drop-column\" | \"drop-table\" | \"drop-index\";\n}>;"
               ]
             },
             {

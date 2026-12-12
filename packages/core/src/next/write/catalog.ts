@@ -370,6 +370,8 @@ export class Catalog implements CatalogView {
               ...index,
               ...(input.keyLimit === undefined ? {} : { keyLimit: input.keyLimit }),
               ...(input.directions === undefined ? {} : { directions: input.directions }),
+              ...(input.nulls === undefined ? {} : { nulls: input.nulls }),
+              ...(input.managed === undefined ? {} : { managed: input.managed }),
             },
           },
         ];
@@ -1533,6 +1535,20 @@ function validateStoredIndex(index: IndexDef): void {
     throw new StoreCorruptionError("Invalid stored index directions");
   for (const direction of index.directions ?? [])
     requireTag(direction, ["asc", "desc"], "index direction", StoreCorruptionError);
+  if (
+    index.nulls !== undefined &&
+    (index.nulls.length !== index.columnIds.length || index.nulls.length === 0)
+  )
+    throw new StoreCorruptionError("Invalid stored index nulls");
+  for (const placement of index.nulls ?? [])
+    requireTag(placement, ["first", "last"], "index nulls", StoreCorruptionError);
+  if (index.managed !== undefined)
+    requireTag(
+      index.managed,
+      DURABLE_CODECS.jsonBoolean,
+      "stored managed index flag",
+      StoreCorruptionError,
+    );
   index.columnIds.forEach(positiveId);
   if (index.keyLimit !== undefined)
     requireTag(

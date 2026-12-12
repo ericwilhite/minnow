@@ -1,6 +1,8 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import {
   column,
+  isDestructiveStep,
+  planMigration,
   schema,
   table,
   view,
@@ -8,6 +10,8 @@ import {
   type InferRow,
   type InferUpdateChanges,
 } from "../../engine/schema.js";
+import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js";
+import { MemoryBlockStore } from "../../storage/memory.js";
 import { deserializeSchema, serializeSchema } from "../../engine/schema-wire.js";
 import { INT64_MAX, INT64_MIN } from "../types.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -1126,6 +1130,258 @@ describe("1.0 Schema DSL full parity", () => {
           { id: 1, label: "x" },
           { id: 2, label: "y" },
         ]);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("evaluates bytea .default() on omitted INSERT, explicit DEFAULT, and ALTER TABLE ADD COLUMN", async () => {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        const def1 = schema([
+          table("blobs", {
+            id: column.integer().unique(),
+            raw: column.bytea().default(Uint8Array.of(0xde, 0xad)),
+          }),
+        ]);
+        await db.migrate(def1);
+        await db.execute("INSERT INTO blobs (id) VALUES (1)");
+        await db.execute("INSERT INTO blobs (id, raw) VALUES (2, DEFAULT)");
+        await db.execute("INSERT INTO blobs (id, raw) VALUES (3, $1)", [Uint8Array.of(0xca, 0xfe)]);
+
+        const def2 = schema([
+          table("blobs", {
+            id: column.integer().unique(),
+            raw: column.bytea().default(Uint8Array.of(0xde, 0xad)),
+            tag: column
+              .bytea()
+              .default(Uint8Array.of(0xbe, 0xef))
+              .backfill(Uint8Array.of(0x01, 0x02)),
+          }),
+        ]);
+        await db.migrate(def2);
+        expect((await db.migrate(def2)).steps).toEqual([]);
+        await db.execute("INSERT INTO blobs (id) VALUES (4)");
+
+        expect((await db.query("SELECT id, raw, tag FROM blobs ORDER BY id")).rows()).toEqual([
+          { id: 1, raw: Uint8Array.of(0xde, 0xad), tag: Uint8Array.of(0x01, 0x02) },
+          { id: 2, raw: Uint8Array.of(0xde, 0xad), tag: Uint8Array.of(0x01, 0x02) },
+          { id: 3, raw: Uint8Array.of(0xca, 0xfe), tag: Uint8Array.of(0x01, 0x02) },
+          { id: 4, raw: Uint8Array.of(0xde, 0xad), tag: Uint8Array.of(0xbe, 0xef) },
+        ]);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("preserves unmanaged SQL indexes on managed tables across repeat migrate() and allowDestructive drops", async () => {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        const v1 = schema([
+          table(
+            "items",
+            {
+              id: column.integer().unique(),
+              v: column.integer(),
+              extra: column.text().nullable(),
+            },
+            {
+              indexes: [{ name: "idx_items_managed", columns: ["v"] }],
+            },
+          ),
+        ]);
+        await db.migrate(v1);
+        await db.execute("CREATE INDEX idx_items_user_sql ON items (v)");
+
+        // Repeat migrate() with unchanged schema must be a true no-op (never drop or throw 0A000)
+        expect((await db.migrate(v1)).steps).toEqual([]);
+
+        // Dropping an unrelated column with allowDestructive: true must NOT drop the user SQL index
+        const v2 = schema([
+          table(
+            "items",
+            {
+              id: column.integer().unique(),
+              v: column.integer(),
+            },
+            {
+              indexes: [{ name: "idx_items_managed", columns: ["v"] }],
+            },
+          ),
+        ]);
+        const plan2 = await db.migrate(v2, { allowDestructive: true });
+        expect(plan2.steps.map((s) => s.kind)).toEqual(["drop-column"]);
+        const indexNames = (await db.describeCatalog()).tables
+          .find((t) => t.name === "items")
+          ?.indexes.filter((i) => i.role === "secondary")
+          .map((i) => i.name)
+          .sort();
+        expect(indexNames).toEqual(["idx_items_managed", "idx_items_user_sql"]);
+
+        // Declaring an index with the same name as an unmanaged SQL index but different shape refuses with 0A000
+        const vConflict = schema([
+          table(
+            "items",
+            { id: column.integer().unique(), v: column.integer() },
+            {
+              indexes: [
+                { name: "idx_items_managed", columns: ["v"] },
+                { name: "idx_items_user_sql", columns: [{ column: "v", direction: "desc" }] },
+              ],
+            },
+          ),
+        ]);
+        await expect(db.migrate(vConflict, { allowDestructive: true })).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("persists and diffs index nulls ordering and rebuilds invalid managed indexes", async () => {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        const v1 = schema([
+          table(
+            "scores",
+            { id: column.integer().unique(), val: column.integer().nullable() },
+            {
+              indexes: [
+                {
+                  name: "idx_scores_val",
+                  columns: [{ column: "val", direction: "desc", nulls: "last" }],
+                },
+              ],
+            },
+          ),
+        ]);
+        await db.migrate(v1);
+        expect((await db.migrate(v1)).steps).toEqual([]);
+
+        // Switching nulls: "last" -> "first" must be detected and planned as drop + create
+        const v2 = schema([
+          table(
+            "scores",
+            { id: column.integer().unique(), val: column.integer().nullable() },
+            {
+              indexes: [
+                {
+                  name: "idx_scores_val",
+                  columns: [{ column: "val", direction: "desc", nulls: "first" }],
+                },
+              ],
+            },
+          ),
+        ]);
+        await expect(db.migrate(v2)).rejects.toMatchObject({ sqlState: "0A000" });
+        const plan2 = await db.migrate(v2, { allowDestructive: true });
+        expect(plan2.steps.map((s) => s.kind)).toEqual(["drop-index", "create-index"]);
+        expect((await db.migrate(v2)).steps).toEqual([]);
+
+        // Planner marks drop-index as destructive and plans rebuild of an invalid managed index
+        expect(
+          isDestructiveStep({
+            kind: "drop-index",
+            tableName: "scores",
+            indexName: "idx_scores_val",
+          }),
+        ).toBe(true);
+        const invalidPlan = planMigration(
+          {
+            tables: [
+              {
+                name: "scores",
+                managed: true,
+                uniqueKeyColumnId: "1",
+                primaryKeyColumnIds: ["1"],
+                columns: [
+                  {
+                    id: "1",
+                    name: "id",
+                    type: "number",
+                    integer: true,
+                    nullable: false,
+                    isAutoIncrementing: false,
+                  },
+                  {
+                    id: "2",
+                    name: "val",
+                    type: "number",
+                    integer: true,
+                    nullable: true,
+                    isAutoIncrementing: false,
+                  },
+                ],
+                checks: [],
+                foreignKeys: [],
+                triggers: [],
+                indexes: [
+                  {
+                    name: "idx_scores_val",
+                    unique: false,
+                    state: "invalid",
+                    managed: true,
+                    columns: [{ name: "val", direction: "desc", nulls: "first" }],
+                  } as unknown as NonNullable<
+                    Parameters<typeof planMigration>[0]["tables"][number]["indexes"]
+                  >[number],
+                ],
+              },
+            ],
+            views: [],
+          },
+          v2,
+        );
+        expect(invalidPlan.steps.map((s) => s.kind)).toEqual(["drop-index", "create-index"]);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("refuses 1.0 builders and declarative indexes cleanly in 0.x migrate() and polishes validation", async () => {
+      const legacy = new LegacyMinnowDatabase(new MemoryBlockStore());
+      try {
+        await expect(
+          legacy.migrate(schema([table("t_big", { id: column.bigint().unique() })])),
+        ).rejects.toThrow(/requires MinnowDB 1\.0/);
+        await expect(
+          legacy.migrate(
+            schema([
+              table(
+                "t_idx",
+                { id: column.integer().unique(), v: column.string() },
+                { indexes: [{ name: "idx_v", columns: ["v"] }] },
+              ),
+            ]),
+          ),
+        ).rejects.toThrow(/requires? MinnowDB 1\.0/);
+      } finally {
+        await legacy.close();
+      }
+
+      // ~standard.validate clones Uint8Array defensively and avoids "Value value" wording
+      const rawTable = table("raw_t", {
+        id: column.integer().unique(),
+        raw: column.bytea(),
+      });
+      const src = Uint8Array.of(1, 2, 3);
+      const ok = rawTable["~standard"].validate({ id: 1, raw: src });
+      expect("value" in ok && ok.value.raw).toEqual(Uint8Array.of(1, 2, 3));
+      expect("value" in ok && ok.value.raw !== src).toBe(true);
+      const bad = rawTable["~standard"].validate({ id: 1, raw: "not-bytes" });
+      expect("issues" in bad && bad.issues[0]?.message).toContain("Value must be a Uint8Array");
+      expect("issues" in bad && bad.issues[0]?.message).not.toContain("Value value");
+
+      // Declaring column.integer() over an existing SQL BIGINT gives a clear type mismatch message
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        await db.execute("CREATE TABLE sql_big (id INTEGER PRIMARY KEY, n BIGINT NOT NULL)");
+        await expect(
+          db.migrate(
+            schema([table("sql_big", { id: column.integer().unique(), n: column.integer() })]),
+          ),
+        ).rejects.toThrow(/existing bigint, schema says integer/);
       } finally {
         await db.close();
       }

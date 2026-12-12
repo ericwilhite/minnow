@@ -38,16 +38,29 @@ and `column.datetime()`. `column.datetime()` is SQL `TIMESTAMPTZ`, an instant wh
 text has no zone (see [column types](/docs/sql/ddl#column-types)). A migration cannot switch an
 existing column between the two. The DSL also retains the SQL domain layered over that storage:
 
-| Builder                                   | Selected type                                   | Insert / update type          |
-| ----------------------------------------- | ----------------------------------------------- | ----------------------------- |
-| `column.integer()`                        | `number`                                        | `number` (safe integers only) |
-| `column.numeric({ precision, scale })`    | `string`                                        | `string \| number`            |
-| `column.json()` / `column.jsonb()`        | `string` (`JsonShape<S>` with a declared shape) | `string`                      |
-| `column.uuid()` / `time()` / `interval()` | `string`                                        | `string`                      |
-| `column.date()`                           | `string` (`YYYY-MM-DD`)                         | `string` (`YYYY-MM-DD`)       |
-| `column.array("text")`                    | JSON array text                                 | JSON array text               |
-| `column.enum([...])`                      | The values' literal union                       | The values' literal union     |
-| `column.sqlEnum("mood", [...])`           | The values' literal union                       | The values' literal union     |
+| Builder                                   | Selected type                                   | Insert / update type                      |
+| ----------------------------------------- | ----------------------------------------------- | ----------------------------------------- |
+| `column.smallint()` (1.0)                 | `number`                                        | `number` (`-32768..32767`)                |
+| `column.integer()`                        | `number`                                        | `number` (safe integers only)             |
+| `column.bigint()` (1.0)                   | `bigint`                                        | `bigint \| number` (int64 / safe integer) |
+| `column.real()` (1.0)                     | `number`                                        | `number` (finite 32-bit float)            |
+| `column.double()` / `column.number()`     | `number`                                        | `number` (finite 64-bit float)            |
+| `column.numeric({ precision, scale })`    | `string`                                        | `string \| number`                        |
+| `column.text()` / `column.string()`       | `string`                                        | `string`                                  |
+| `column.bytea()` (1.0)                    | `Uint8Array`                                    | `Uint8Array`                              |
+| `column.json()` / `column.jsonb()`        | `string` (`JsonShape<S>` with a declared shape) | `string`                                  |
+| `column.uuid()` / `time()` / `interval()` | `string`                                        | `string`                                  |
+| `column.date()`                           | `string` (`YYYY-MM-DD`)                         | `string` (`YYYY-MM-DD`)                   |
+| `column.timestamptz()` / `datetime()`     | `Date`                                          | `Date`                                    |
+| `column.array("text")`                    | JSON array text                                 | JSON array text                           |
+| `column.enum([...])`                      | The values' literal union                       | The values' literal union                 |
+| `column.sqlEnum("mood", [...])`           | The values' literal union                       | The values' literal union                 |
+
+In Minnow 1.0, `table(name, columns, { indexes })` also declares managed secondary indexes
+(`{ name, columns: ["col", { column: "other", direction: "desc", nulls: "last" }], unique?: true }`),
+preserving unmanaged SQL indexes while gating drops of schema-owned indexes behind
+`allowDestructive: true`. The 0.x engine refuses 1.0-only builders (`smallint`, `bigint`, `real`,
+`bytea`) and declarative `indexes` in `migrate()`.
 
 `NUMERIC` selects as a decimal string so no precision is lost, while writes may use a decimal
 string or a finite number. JSON/JSONB and arrays use their JSON text representation at the

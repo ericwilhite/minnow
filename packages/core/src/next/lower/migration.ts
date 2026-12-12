@@ -254,6 +254,7 @@ export function lowerMigrationStep(
       }
       return column.id;
     });
+    const hasExplicitNulls = step.index.columns.some((entry) => entry.nulls !== undefined);
     return {
       kind: "createIndex",
       index: {
@@ -261,6 +262,14 @@ export function lowerMigrationStep(
         tableId: table.id,
         columnIds,
         directions: step.index.columns.map((entry) => entry.direction),
+        ...(hasExplicitNulls
+          ? {
+              nulls: step.index.columns.map(
+                (entry) => entry.nulls ?? (entry.direction === "desc" ? "first" : "last"),
+              ),
+            }
+          : {}),
+        managed: true,
         unique: step.index.unique,
         role: "secondary",
       },

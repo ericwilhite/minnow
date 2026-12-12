@@ -234,9 +234,11 @@ export function inspectCatalog(catalog: CatalogView): SchemaCatalog {
             unique: index.unique,
             state: index.invalid ? ("invalid" as const) : ("ready" as const),
             ...(index.role === "unique" ? { constraintOwned: true as const } : {}),
+            ...(index.managed === true ? { managed: true as const } : {}),
             columns: index.columnIds.map((id, i) => ({
               name: table.columns.find((column) => column.id === id)?.name ?? "",
               direction: index.directions?.[i] ?? ("asc" as const),
+              ...(index.nulls?.[i] === undefined ? {} : { nulls: index.nulls[i] }),
             })),
           })),
       };

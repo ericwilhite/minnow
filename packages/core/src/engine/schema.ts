@@ -786,6 +786,7 @@ function validateDeclaredColumnValue(
   context: string,
   label: "Backfill" | "Value",
 ): void {
+  const subject = label === "Backfill" ? "Backfill value" : "Value";
   if (definition.sqlDomain !== undefined) {
     try {
       normalizeSqlDomainValue(definition.sqlDomain, value);
@@ -804,19 +805,19 @@ function validateDeclaredColumnValue(
       value < INT16_MIN ||
       value > INT16_MAX
     ) {
-      throw new TypeError(`${label} value must be a smallint (-32768..32767): ${context}`);
+      throw new TypeError(`${subject} must be a smallint (-32768..32767): ${context}`);
     }
     return;
   }
   if (definition.declaredTypeName === "bigint") {
     if (typeof value === "bigint") {
       if (value < INT64_MIN || value > INT64_MAX) {
-        throw new TypeError(`${label} value is out of bigint range: ${context}`);
+        throw new TypeError(`${subject} is out of bigint range: ${context}`);
       }
       return;
     }
     if (typeof value === "number" && Number.isSafeInteger(value)) return;
-    throw new TypeError(`${label} value must be a bigint or safe integer: ${context}`);
+    throw new TypeError(`${subject} must be a bigint or safe integer: ${context}`);
   }
   if (definition.declaredTypeName === "real") {
     if (
@@ -824,13 +825,13 @@ function validateDeclaredColumnValue(
       !Number.isFinite(value) ||
       !Number.isFinite(Math.fround(value))
     ) {
-      throw new TypeError(`${label} value must be a finite real: ${context}`);
+      throw new TypeError(`${subject} must be a finite real: ${context}`);
     }
     return;
   }
   if (definition.declaredTypeName === "bytea") {
     if (!(value instanceof Uint8Array)) {
-      throw new TypeError(`${label} value must be a Uint8Array (bytea): ${context}`);
+      throw new TypeError(`${subject} must be a Uint8Array (bytea): ${context}`);
     }
     return;
   }
@@ -844,7 +845,7 @@ function validateDeclaredColumnValue(
         : typeof value === definition.type;
   if (!matches) {
     const expected = definition.integer ? "safe integer" : definition.type;
-    throw new TypeError(`${label} value must be a ${expected}: ${context}`);
+    throw new TypeError(`${subject} must be a ${expected}: ${context}`);
   }
   if (
     definition.enumValues !== undefined &&
@@ -852,7 +853,7 @@ function validateDeclaredColumnValue(
     !definition.enumValues.includes(value)
   ) {
     throw new TypeError(
-      `${label} value must be one of: ${definition.enumValues.join(", ")} (${context})`,
+      `${subject} must be one of: ${definition.enumValues.join(", ")} (${context})`,
     );
   }
 }
@@ -1231,7 +1232,16 @@ export function table(
         for (const key of Object.keys(row)) {
           if (!(key in columns)) issues.push({ message: "Unknown column", path: [key] });
         }
-        return issues.length > 0 ? { issues } : { value: row };
+        if (issues.length > 0) return { issues };
+        let copied: Record<string, unknown> | undefined;
+        for (const [columnName, definition] of entries) {
+          const columnValue = row[columnName];
+          if (definition.declaredTypeName === "bytea" && columnValue instanceof Uint8Array) {
+            copied ??= { ...row };
+            copied[columnName] = new Uint8Array(columnValue);
+          }
+        }
+        return { value: copied ?? row };
       },
     },
   };
@@ -1836,8 +1846,8 @@ function orderedForCreation(tables: readonly AnyTable[]): readonly AnyTable[] {
  */
 export function isDestructiveStep(
   step: MigrationStep,
-): step is Extract<MigrationStep, { kind: "drop-column" | "drop-table" }> {
-  return step.kind === "drop-column" || step.kind === "drop-table";
+): step is Extract<MigrationStep, { kind: "drop-column" | "drop-table" | "drop-index" }> {
+  return step.kind === "drop-column" || step.kind === "drop-table" || step.kind === "drop-index";
 }
 
 /**
@@ -2027,22 +2037,41 @@ type ExtendedCatalogColumn = CatalogColumn & {
 };
 
 /** Extended 1.0 catalog index fields populated by `next/lower/catalog-schema.ts`. */
-type ExtendedCatalogIndex = NonNullable<CatalogTable["indexes"]>[number] & {
+type ExtendedCatalogIndex = Omit<NonNullable<CatalogTable["indexes"]>[number], "columns"> & {
   readonly constraintOwned?: true;
+  readonly managed?: boolean;
+  readonly columns: ReadonlyArray<{
+    readonly name: string;
+    readonly direction: "asc" | "desc";
+    readonly nulls?: "first" | "last";
+  }>;
 };
+
+function effectiveIndexNulls(
+  direction: "asc" | "desc",
+  nulls: "first" | "last" | undefined,
+): "first" | "last" {
+  return nulls ?? (direction === "desc" ? "first" : "last");
+}
 
 function indexDefinitionsMatch(
   existing: ExtendedCatalogIndex,
   declared: NormalizedTableIndex,
   renamedColumns: ReadonlyMap<string, string>,
 ): boolean {
+  if (existing.state === "invalid") return false;
   if (existing.unique !== declared.unique) return false;
   if (existing.columns.length !== declared.columns.length) return false;
   return existing.columns.every((column, index) => {
     const target = declared.columns[index];
     if (target === undefined) return false;
     const effectiveName = renamedColumns.get(column.name) ?? column.name;
-    return effectiveName === target.name && column.direction === target.direction;
+    return (
+      effectiveName === target.name &&
+      column.direction === target.direction &&
+      effectiveIndexNulls(column.direction, column.nulls) ===
+        effectiveIndexNulls(target.direction, target.nulls)
+    );
   });
 }
 
@@ -2265,13 +2294,21 @@ export function planMigration(
           `Column types cannot change: ${tableDefinition.name}.${columnName} is ${existing.type}, schema says ${columnDefinition.type}`,
         );
       }
+      const existingDeclaredType = canonicalDeclaredType(existing);
+      const definedDeclaredType = canonicalDeclaredType(columnDefinition);
       if (
         (existing.integer === true) !== columnDefinition.integer ||
-        canonicalDeclaredType(existing) !== canonicalDeclaredType(columnDefinition) ||
+        existingDeclaredType !== definedDeclaredType ||
         JSON.stringify(existing.sqlDomain ?? null) !==
           JSON.stringify(columnDefinition.sqlDomain ?? null)
       ) {
-        throw new TypeError(`Column domains cannot change: ${tableDefinition.name}.${columnName}`);
+        const detail =
+          existingDeclaredType !== definedDeclaredType
+            ? ` (existing ${existingDeclaredType ?? existing.type}, schema says ${definedDeclaredType ?? columnDefinition.type})`
+            : "";
+        throw new TypeError(
+          `Column domains cannot change: ${tableDefinition.name}.${columnName}${detail}`,
+        );
       }
       if ((existing.withoutTimeZone === true) !== (columnDefinition.withoutTimeZone === true)) {
         const kind = (withoutTimeZone: boolean): string =>
@@ -2409,7 +2446,9 @@ export function planMigration(
     for (const [indexName, existingIndex] of existingSecondaryIndexes) {
       const declaredIndex = declaredIndexes.get(indexName);
       if (declaredIndex === undefined) {
-        if (record.managed) {
+        // Only indexes a schema migration created are the migration's to drop; a SQL index
+        // created outside the schema stays intact even on a managed table.
+        if (existingIndex.managed === true) {
           steps.push({
             kind: "drop-index",
             tableName: tableDefinition.name,
@@ -2420,9 +2459,12 @@ export function planMigration(
         continue;
       }
       if (!indexDefinitionsMatch(existingIndex, declaredIndex, renamedColumns)) {
-        if (!record.managed) {
-          throw new TypeError(
-            `Index ${indexName} on unmanaged table ${tableDefinition.name} differs from schema declaration`,
+        if (existingIndex.managed !== true) {
+          throw Object.assign(
+            new TypeError(
+              `Index ${indexName} on ${record.managed ? "managed" : "unmanaged"} table ${tableDefinition.name} is unmanaged and differs from schema declaration`,
+            ),
+            { sqlState: "0A000" },
           );
         }
         steps.push({

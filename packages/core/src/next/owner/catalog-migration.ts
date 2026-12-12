@@ -50,10 +50,7 @@ export async function migrateCatalog(
         migrationBackfill(name, column, value, transaction.catalog),
     };
     const plan = planMigration(inspectCatalog(transaction.catalog), definition, planningOptions);
-    if (
-      options.allowDestructive !== true &&
-      plan.steps.some((step) => isDestructiveStep(step) || step.kind === "drop-index")
-    )
+    if (options.allowDestructive !== true && plan.steps.some(isDestructiveStep))
       throw new PlanningError("Migration would destroy data; pass allowDestructive: true", "0A000");
     const changedTables = new Set(transaction.catalog.tables.map((table) => table.id));
     for (const step of plan.steps) {
