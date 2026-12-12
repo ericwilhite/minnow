@@ -216,6 +216,13 @@ const FUNCTION_NAMES: Readonly<Record<string, string>> = {
   QUOTE_IDENT: "quote_ident",
   NUM_NONNULLS: "num_nonnulls",
   NUM_NULLS: "num_nulls",
+  MINNOW_REGEX_MATCH: "regex_match",
+  REGEXP_SUBSTR: "regexp_substr",
+  REGEXP_REPLACE: "regexp_replace",
+  JSON_VALUE: "json_value",
+  JSON_QUERY: "json_query",
+  JSON_EXISTS: "json_exists",
+  IS_JSON: "is_json",
   COALESCE: "coalesce",
   NULLIF: "nullif",
   GREATEST: "greatest",
@@ -1286,6 +1293,8 @@ function lowerCall(
   }
   if (fn === "concat" || fn === "num_nonnulls" || fn === "num_nulls")
     return callFunction(fn, lowered, state, false);
+  if (fn === "regexp_substr" || fn === "json_value" || fn === "json_query")
+    return { ...callFunction(fn, lowered, state), nullable: true };
   return callFunction(fn, lowered, state);
 }
 

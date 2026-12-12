@@ -5,6 +5,7 @@ import { likeLower } from "./like-case.js";
 import type { ScalarExpr, Collation } from "../../ir/ir.js";
 import type { Batch, Selection, Vector } from "../../vector/vector.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
+import { compileSimilarTo, type PosixRegex } from "./regex.js";
 import {
   countIn,
   rowsIn,
@@ -104,7 +105,6 @@ export function compileLike(
   collation: Collation | undefined,
   arena: OutputArena,
 ): Compiled {
-  if (mode === "similar") throw new UnsupportedPlanError("SIMILAR TO");
   if (collation != null && !["C", "POSIX", "default"].includes(collation))
     throw new UnsupportedPlanError(`LIKE under collation ${collation}`);
   if (arg.type.kind !== "text" || pattern.type.kind !== "text")
@@ -115,6 +115,57 @@ export function compileLike(
   const validEscape = esc.length === 0 || esc.length === (e > 65535 ? 2 : 1);
   const out = arena.flat({ kind: "bool" });
   const unicode = collation !== "C" && collation !== "POSIX";
+  if (mode === "similar") {
+    const decoder = new TextDecoder();
+    let cachedPattern: string | undefined;
+    let cachedRegex: PosixRegex | undefined;
+    return {
+      type: { kind: "bool" },
+      evaluate(batch: Batch, rows: Selection | null): Vector {
+        const a = arg.evaluate(batch, rows),
+          b = pattern.evaluate(batch, rows),
+          av = flatOf(a),
+          bv = flatOf(b);
+        if (av.data.layout !== "varlen" || bv.data.layout !== "varlen")
+          throw new TypeError("SIMILAR TO text layout");
+        const values = (out.vector.data as { values: Uint8Array }).values;
+        let nulls = false;
+        for (let k = 0; k < countIn(rows, batch.length); k++) {
+          const row = rowsIn(rows)[k] ?? 0;
+          if (!isValidSlot(b, row)) {
+            setValidity(out.validity, row, false);
+            nulls = true;
+            continue;
+          }
+          if (!validEscape)
+            throw new ExecutionError("invalid escape string", "MINNOW_INVALID_ESCAPE", "22025");
+          if (!isValidSlot(a, row)) {
+            setValidity(out.validity, row, false);
+            nulls = true;
+            continue;
+          }
+          const ai = slotIndex(a, row),
+            bi = slotIndex(b, row);
+          const patStr = decoder.decode(
+            bv.data.bytes.subarray(bv.data.offsets[bi] ?? 0, bv.data.offsets[bi + 1] ?? 0),
+          );
+          if (cachedRegex === undefined || cachedPattern !== patStr) {
+            cachedRegex = compileSimilarTo(patStr, esc);
+            cachedPattern = patStr;
+          }
+          const srcStr = decoder.decode(
+            av.data.bytes.subarray(av.data.offsets[ai] ?? 0, av.data.offsets[ai + 1] ?? 0),
+          );
+          const matched = cachedRegex.test(srcStr);
+          values[row] = +(negated ? !matched : matched);
+          setValidity(out.validity, row, true);
+        }
+        out.vector.length = batch.length;
+        out.vector.validity = nulls ? out.validity : null;
+        return out.vector;
+      },
+    };
+  }
   return {
     type: { kind: "bool" },
     evaluate(batch: Batch, rows: Selection | null): Vector {
