@@ -5557,7 +5557,7 @@
               "name": "validateColumnDefault",
               "kind": "value",
               "declarations": [
-                "export declare function validateColumnDefault(column: {\n    name: string;\n    type: SimpleDataType;\n    integer?: true;\n    sqlDomain?: SqlDomain;\n    declaredTypeName?: string;\n    nullable: boolean;\n    isUniqueKey: boolean;\n    enumValues?: readonly string[];\n}, defaultValue: ColumnDefault): void;"
+                "export declare function validateColumnDefault(column: {\n    name: string;\n    type: SimpleDataType;\n    integer?: true;\n    sqlDomain?: SqlDomain;\n    nullable: boolean;\n    isUniqueKey: boolean;\n    enumValues?: readonly string[];\n}, defaultValue: ColumnDefault): void;"
               ]
             },
             {
@@ -7950,7 +7950,7 @@
               "name": "validateColumnDefault",
               "kind": "value",
               "declarations": [
-                "export declare function validateColumnDefault(column: {\n    name: string;\n    type: SimpleDataType;\n    integer?: true;\n    sqlDomain?: SqlDomain;\n    declaredTypeName?: string;\n    nullable: boolean;\n    isUniqueKey: boolean;\n    enumValues?: readonly string[];\n}, defaultValue: ColumnDefault): void;"
+                "export declare function validateColumnDefault(column: {\n    name: string;\n    type: SimpleDataType;\n    integer?: true;\n    sqlDomain?: SqlDomain;\n    nullable: boolean;\n    isUniqueKey: boolean;\n    enumValues?: readonly string[];\n}, defaultValue: ColumnDefault): void;"
               ]
             },
             {

@@ -1,8 +1,11 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
+import { planNativeSchema, type NativeBackfillOptions } from "../../engine/migration-backfill.js";
+import { nativeMigrationHooks } from "../lower/native-migration-hooks.js";
 import {
   column,
   isDestructiveStep,
   planMigration,
+  type PlanMigrationOptions,
   schema,
   table,
   view,
@@ -1332,6 +1335,8 @@ describe("1.0 Schema DSL full parity", () => {
             views: [],
           },
           v2,
+          { [planNativeSchema]: nativeMigrationHooks } as PlanMigrationOptions &
+            NativeBackfillOptions,
         );
         expect(invalidPlan.steps.map((s) => s.kind)).toEqual(["drop-index", "create-index"]);
       } finally {

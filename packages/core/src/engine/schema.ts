@@ -14,7 +14,12 @@ import type { BatchRow, BatchValue, InsertBatchInput } from "./batch.js";
 import type { Catalog, CatalogColumn, CatalogTable } from "./catalog.js";
 import type { DatabaseRow, DeleteBatchInput, UpdateBatchInput, UpsertOptions } from "./database.js";
 import type { QueryParameter, QueryValue } from "./query.js";
-import { coerceMigrationBackfill, type NativeBackfillOptions } from "./migration-backfill.js";
+import {
+  coerceMigrationBackfill,
+  planNativeSchema,
+  type ExtendedCatalogColumn,
+  type NativeBackfillOptions,
+} from "./migration-backfill.js";
 import { externalSqlDomainValue, normalizeSqlDomainValue } from "./sql-domains.js";
 
 /**
@@ -272,23 +277,22 @@ interface AnyColumn {
   readonly reference?: ColumnReferenceSpec;
 }
 
-function normalizeBigIntValue(value: unknown, context: string): bigint {
-  if (typeof value === "bigint") {
-    if (value < INT64_MIN || value > INT64_MAX) {
-      throw new TypeError(`${context} is out of BIGINT range (-2^63..2^63-1)`);
+function normalizeNativeValue(
+  declared: "bigint" | "bytea",
+  value: unknown,
+  context: string,
+): bigint | Uint8Array {
+  if (declared === "bigint") {
+    if (typeof value === "bigint") {
+      if (value < INT64_MIN || value > INT64_MAX) {
+        throw new TypeError(`${context} is out of BIGINT range (-2^63..2^63-1)`);
+      }
+      return value;
     }
-    return value;
+    if (typeof value === "number" && Number.isSafeInteger(value)) return BigInt(value);
+    throw new TypeError(`${context} must be a bigint or safe integer`);
   }
-  if (typeof value === "number" && Number.isSafeInteger(value)) {
-    return BigInt(value);
-  }
-  throw new TypeError(`${context} must be a bigint or safe integer`);
-}
-
-function normalizeByteaValue(value: unknown, context: string): Uint8Array {
-  if (!(value instanceof Uint8Array)) {
-    throw new TypeError(`${context} must be a Uint8Array`);
-  }
+  if (!(value instanceof Uint8Array)) throw new TypeError(`${context} must be a Uint8Array`);
   return new Uint8Array(value);
 }
 
@@ -305,26 +309,14 @@ function defaultSpecFromArg(
     normalizeSqlDomainValue(sqlDomain, value);
     return { kind: "literal", value };
   }
-  if (declaredTypeName === "smallint") {
-    if (
-      typeof value !== "number" ||
-      !Number.isSafeInteger(value) ||
-      value < INT16_MIN ||
-      value > INT16_MAX
-    ) {
-      throw new TypeError("SMALLINT default literal must be an integer in -32768..32767");
-    }
-    return { kind: "literal", value };
-  }
-  if (declaredTypeName === "real") {
-    if (
-      typeof value !== "number" ||
-      !Number.isFinite(value) ||
-      !Number.isFinite(Math.fround(value))
-    ) {
-      throw new TypeError("REAL default literal must be a finite 32-bit float");
-    }
-    return { kind: "literal", value };
+  if (declaredTypeName === "smallint" || declaredTypeName === "real") {
+    validateDeclaredTypeValue(
+      declaredTypeName,
+      value,
+      `${declaredTypeName.toUpperCase()} default literal`,
+      "Value",
+    );
+    return { kind: "literal", value: value as number };
   }
   switch (type) {
     case "datetime":
@@ -421,21 +413,12 @@ function createColumn<
       });
     },
     backfill: (value: unknown) => {
-      if (state.declaredTypeName === "bigint") {
+      const d = state.declaredTypeName;
+      if (d === "bigint" || d === "bytea") {
         const next =
           typeof value === "function"
-            ? (value as () => bigint | number)
-            : normalizeBigIntValue(value, "BIGINT backfill");
-        return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
-          ...state,
-          nativeBackfillValue: next,
-        });
-      }
-      if (state.declaredTypeName === "bytea") {
-        const next =
-          typeof value === "function"
-            ? (value as () => Uint8Array)
-            : normalizeByteaValue(value, "BYTEA backfill");
+            ? (value as () => bigint | number | Uint8Array)
+            : normalizeNativeValue(d, value, `${d.toUpperCase()} backfill`);
         return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
           ...state,
           nativeBackfillValue: next,
@@ -467,24 +450,18 @@ function createColumn<
       });
     },
     default: ((value: unknown) => {
-      if (state.declaredTypeName === "bigint") {
+      const d = state.declaredTypeName;
+      if (d === "bigint" || d === "bytea") {
         return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
           ...state,
           defaultSpec: undefined,
-          nativeDefaultValue: normalizeBigIntValue(value, "BIGINT default literal"),
-        });
-      }
-      if (state.declaredTypeName === "bytea") {
-        return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
-          ...state,
-          defaultSpec: undefined,
-          nativeDefaultValue: normalizeByteaValue(value, "BYTEA default literal"),
+          nativeDefaultValue: normalizeNativeValue(d, value, `${d.toUpperCase()} default literal`),
         });
       }
       return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
         ...state,
         nativeDefaultValue: undefined,
-        defaultSpec: defaultSpecFromArg(type, value, state.sqlDomain, state.declaredTypeName),
+        defaultSpec: defaultSpecFromArg(type, value, state.sqlDomain, d),
       });
     }) as unknown as ColumnBuilder<
       TValue,
@@ -581,22 +558,19 @@ export function columnFromState(
       >
     >,
 ): AnyColumn {
+  const d = state.declaredTypeName;
   const nativeDefaultValue =
     state.nativeDefaultValue === undefined
       ? undefined
-      : state.declaredTypeName === "bigint"
-        ? normalizeBigIntValue(state.nativeDefaultValue, "BIGINT default literal")
-        : state.declaredTypeName === "bytea"
-          ? normalizeByteaValue(state.nativeDefaultValue, "BYTEA default literal")
-          : state.nativeDefaultValue;
+      : d === "bigint" || d === "bytea"
+        ? normalizeNativeValue(d, state.nativeDefaultValue, `${d.toUpperCase()} default literal`)
+        : state.nativeDefaultValue;
   const nativeBackfillValue =
     state.nativeBackfillValue === undefined || typeof state.nativeBackfillValue === "function"
       ? state.nativeBackfillValue
-      : state.declaredTypeName === "bigint"
-        ? normalizeBigIntValue(state.nativeBackfillValue, "BIGINT backfill")
-        : state.declaredTypeName === "bytea"
-          ? normalizeByteaValue(state.nativeBackfillValue, "BYTEA backfill")
-          : state.nativeBackfillValue;
+      : d === "bigint" || d === "bytea"
+        ? normalizeNativeValue(d, state.nativeBackfillValue, `${d.toUpperCase()} backfill`)
+        : state.nativeBackfillValue;
   return createColumn(state.type, {
     isNullable: state.isNullable,
     isUnique: state.isUnique,
@@ -780,7 +754,50 @@ export interface TableOptions<
   readonly indexes?: ReadonlyArray<TableIndex<keyof TColumns & string>>;
 }
 
-function validateDeclaredColumnValue(
+function validateDeclaredTypeValue(
+  declared: SchemaDeclaredType,
+  value: unknown,
+  context: string,
+  label: "Backfill" | "Value",
+): void {
+  const subject = label === "Backfill" ? "Backfill value" : "Value";
+  if (declared === "smallint") {
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < INT16_MIN ||
+      value > INT16_MAX
+    ) {
+      throw new TypeError(`${subject} must be a smallint (-32768..32767): ${context}`);
+    }
+    return;
+  }
+  if (declared === "bigint") {
+    if (typeof value === "bigint") {
+      if (value < INT64_MIN || value > INT64_MAX) {
+        throw new TypeError(`${subject} is out of bigint range: ${context}`);
+      }
+      return;
+    }
+    if (typeof value === "number" && Number.isSafeInteger(value)) return;
+    throw new TypeError(`${subject} must be a bigint or safe integer: ${context}`);
+  }
+  if (declared === "real") {
+    if (
+      typeof value !== "number" ||
+      !Number.isFinite(value) ||
+      !Number.isFinite(Math.fround(value))
+    ) {
+      throw new TypeError(`${subject} must be a finite real: ${context}`);
+    }
+    return;
+  }
+  if (!(value instanceof Uint8Array)) {
+    throw new TypeError(`${subject} must be a Uint8Array (bytea): ${context}`);
+  }
+}
+
+function validateLegacyColumnValue(
   definition: AnyColumn,
   value: unknown,
   context: string,
@@ -795,43 +812,6 @@ function validateDeclaredColumnValue(
         `${label} does not fit ${context}: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       );
-    }
-    return;
-  }
-  if (definition.declaredTypeName === "smallint") {
-    if (
-      typeof value !== "number" ||
-      !Number.isSafeInteger(value) ||
-      value < INT16_MIN ||
-      value > INT16_MAX
-    ) {
-      throw new TypeError(`${subject} must be a smallint (-32768..32767): ${context}`);
-    }
-    return;
-  }
-  if (definition.declaredTypeName === "bigint") {
-    if (typeof value === "bigint") {
-      if (value < INT64_MIN || value > INT64_MAX) {
-        throw new TypeError(`${subject} is out of bigint range: ${context}`);
-      }
-      return;
-    }
-    if (typeof value === "number" && Number.isSafeInteger(value)) return;
-    throw new TypeError(`${subject} must be a bigint or safe integer: ${context}`);
-  }
-  if (definition.declaredTypeName === "real") {
-    if (
-      typeof value !== "number" ||
-      !Number.isFinite(value) ||
-      !Number.isFinite(Math.fround(value))
-    ) {
-      throw new TypeError(`${subject} must be a finite real: ${context}`);
-    }
-    return;
-  }
-  if (definition.declaredTypeName === "bytea") {
-    if (!(value instanceof Uint8Array)) {
-      throw new TypeError(`${subject} must be a Uint8Array (bytea): ${context}`);
     }
     return;
   }
@@ -858,21 +838,17 @@ function validateDeclaredColumnValue(
   }
 }
 
-/** Normalizes a declarative index entry into canonical `{ name, columns, unique }` form. */
-function normalizeTableIndex(index: TableIndex): NormalizedTableIndex {
-  return {
-    name: index.name,
-    unique: index.unique === true,
-    columns: index.columns.map((entry) =>
-      typeof entry === "string"
-        ? { name: entry, direction: "asc" as const }
-        : {
-            name: entry.column,
-            direction: entry.direction ?? ("asc" as const),
-            ...(entry.nulls === undefined ? {} : { nulls: entry.nulls }),
-          },
-    ),
-  };
+function validateDeclaredColumnValue(
+  definition: AnyColumn,
+  value: unknown,
+  context: string,
+  label: "Backfill" | "Value",
+): void {
+  if (definition.sqlDomain === undefined && definition.declaredTypeName !== undefined) {
+    validateDeclaredTypeValue(definition.declaredTypeName, value, context, label);
+    return;
+  }
+  validateLegacyColumnValue(definition, value, context, label);
 }
 
 export function table<
@@ -1039,9 +1015,6 @@ export function table(
         name: columnName,
         type: definition.type,
         ...(definition.integer ? { integer: true } : {}),
-        ...(definition.declaredTypeName === undefined
-          ? {}
-          : { declaredTypeName: definition.declaredTypeName }),
         ...(definition.sqlDomain === undefined ? {} : { sqlDomain: definition.sqlDomain }),
         nullable: definition.isNullable,
         isUniqueKey:
@@ -1050,6 +1023,12 @@ export function table(
       },
       spec,
     );
+    if (spec.kind === "autoincrement" && definition.declaredTypeName === "real") {
+      throw new TypeError(`Auto-increment cannot be used on a REAL column: ${columnName}`);
+    }
+    if (spec.kind === "literal" && definition.declaredTypeName !== undefined) {
+      validateDeclaredColumnValue(definition, spec.value, `${name}.${columnName}`, "Value");
+    }
     if (spec.kind === "literal" && definition.sqlDomain !== undefined) {
       normalizeSqlDomainValue(definition.sqlDomain, spec.value);
     }
@@ -1423,7 +1402,7 @@ export function schema<TTables extends readonly AnyTable[], TViews extends reado
           child === undefined ||
           child.type !== parent?.type ||
           child.integer !== parent.integer ||
-          canonicalDeclaredType(child) !== canonicalDeclaredType(parent) ||
+          child.declaredTypeName !== parent.declaredTypeName ||
           JSON.stringify(child.sqlDomain ?? null) !== JSON.stringify(parent.sqlDomain ?? null)
         ) {
           throw new TypeError(
@@ -1939,65 +1918,19 @@ function assertColumnRenamable(
  * Freezes a column's backfill. A generator runs exactly once — here, while the migration is being
  * planned — so the catalog stores a value rather than a function and no two readers can disagree.
  */
-function resolveBackfill(definition: AnyColumn): boolean | number | string | Date | undefined {
+function resolveBackfill(
+  definition: AnyColumn,
+  validateDeclared?: (definition: AnyColumn, value: unknown) => void,
+): boolean | number | string | Date | undefined {
   const declared = definition.backfillValue;
   if (declared === undefined) return undefined;
   const value = typeof declared === "function" ? declared() : declared;
-  validateDeclaredColumnValue(definition, value, "added column", "Backfill");
+  if (definition.declaredTypeName !== undefined && validateDeclared !== undefined) {
+    validateDeclared(definition, value);
+  } else {
+    validateLegacyColumnValue(definition, value, "added column", "Backfill");
+  }
   return value;
-}
-
-function resolveNativeBackfill(definition: AnyColumn): bigint | Uint8Array | undefined {
-  const declared = definition.nativeBackfillValue;
-  if (declared === undefined) return undefined;
-  const raw = typeof declared === "function" ? declared() : declared;
-  if (definition.declaredTypeName === "bigint") {
-    return normalizeBigIntValue(raw, "BIGINT backfill");
-  }
-  if (definition.declaredTypeName === "bytea") {
-    return normalizeByteaValue(raw, "BYTEA backfill");
-  }
-  validateDeclaredColumnValue(definition, raw, "added column", "Backfill");
-  return raw as bigint | Uint8Array;
-}
-
-function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
-  if (left.byteLength !== right.byteLength) return false;
-  for (let i = 0; i < left.byteLength; i += 1) {
-    if (left[i] !== right[i]) return false;
-  }
-  return true;
-}
-
-function canonicalDeclaredType(column: {
-  readonly type: SchemaColumnType;
-  readonly integer?: boolean;
-  readonly sqlDomain?: SqlDomain;
-  readonly declaredTypeName?: string;
-}): string | undefined {
-  if (column.sqlDomain !== undefined) return undefined;
-  const name = column.declaredTypeName?.toLowerCase();
-  if (column.type === "string") return name === "bytea" ? "bytea" : undefined;
-  if (column.type !== "number") return undefined;
-  if (name === "smallint" || name === "int2") return "smallint";
-  if (name === "bigint" || name === "int8") return "bigint";
-  if (name === "real" || name === "float4") return "real";
-  if (name === "integer" || name === "int" || name === "int4") return "integer";
-  if (name === "double precision" || name === "float8" || name === "float") {
-    return "double precision";
-  }
-  return column.integer === true ? "integer" : "double precision";
-}
-
-function nativeValuesEqual(
-  left: bigint | Uint8Array | undefined,
-  right: bigint | Uint8Array | undefined,
-): boolean {
-  if (left === undefined || right === undefined) return left === right;
-  if (left instanceof Uint8Array || right instanceof Uint8Array) {
-    return left instanceof Uint8Array && right instanceof Uint8Array && bytesEqual(left, right);
-  }
-  return left === right;
 }
 
 function storedBackfill(
@@ -2011,12 +1944,6 @@ function storedBackfill(
 }
 
 function backfillsEqual(left: unknown, right: unknown): boolean {
-  if (left instanceof Uint8Array || right instanceof Uint8Array) {
-    return left instanceof Uint8Array && right instanceof Uint8Array && bytesEqual(left, right);
-  }
-  if (typeof left === "bigint" || typeof right === "bigint") {
-    return left === right;
-  }
   const externalLeft = externalSqlDomainValue(left);
   const externalRight = externalSqlDomainValue(right);
   if (externalLeft instanceof Date || externalRight instanceof Date) {
@@ -2027,52 +1954,6 @@ function backfillsEqual(left: unknown, right: unknown): boolean {
     );
   }
   return externalLeft === externalRight;
-}
-
-/** Extended 1.0 catalog column fields populated by `next/lower/catalog-schema.ts`. */
-type ExtendedCatalogColumn = CatalogColumn & {
-  readonly declaredTypeName?: string;
-  readonly nativeDefault?: bigint | Uint8Array;
-  readonly nativeBackfill?: bigint | Uint8Array;
-};
-
-/** Extended 1.0 catalog index fields populated by `next/lower/catalog-schema.ts`. */
-type ExtendedCatalogIndex = Omit<NonNullable<CatalogTable["indexes"]>[number], "columns"> & {
-  readonly constraintOwned?: true;
-  readonly managed?: boolean;
-  readonly columns: ReadonlyArray<{
-    readonly name: string;
-    readonly direction: "asc" | "desc";
-    readonly nulls?: "first" | "last";
-  }>;
-};
-
-function effectiveIndexNulls(
-  direction: "asc" | "desc",
-  nulls: "first" | "last" | undefined,
-): "first" | "last" {
-  return nulls ?? (direction === "desc" ? "first" : "last");
-}
-
-function indexDefinitionsMatch(
-  existing: ExtendedCatalogIndex,
-  declared: NormalizedTableIndex,
-  renamedColumns: ReadonlyMap<string, string>,
-): boolean {
-  if (existing.state === "invalid") return false;
-  if (existing.unique !== declared.unique) return false;
-  if (existing.columns.length !== declared.columns.length) return false;
-  return existing.columns.every((column, index) => {
-    const target = declared.columns[index];
-    if (target === undefined) return false;
-    const effectiveName = renamedColumns.get(column.name) ?? column.name;
-    return (
-      effectiveName === target.name &&
-      column.direction === target.direction &&
-      effectiveIndexNulls(column.direction, column.nulls) ===
-        effectiveIndexNulls(target.direction, target.nulls)
-    );
-  });
 }
 
 /**
@@ -2199,22 +2080,16 @@ export function planMigration(
   definition: SchemaDefinition<readonly AnyTable[]>,
   options: PlanMigrationOptions = {},
 ): MigrationPlan {
-  const coerceBackfill = (options as PlanMigrationOptions & NativeBackfillOptions)[
-    coerceMigrationBackfill
-  ];
+  const opts = options as PlanMigrationOptions & NativeBackfillOptions;
+  const coerceBackfill = opts[coerceMigrationBackfill];
+  const nativeHooks = opts[planNativeSchema];
   const steps: MigrationStep[] = [];
   const currentByName = new Map(catalog.tables.map((record) => [record.name, record]));
   for (const tableDefinition of orderedForCreation(definition.tables)) {
     const record = currentByName.get(tableDefinition.name);
     if (record === undefined) {
       steps.push({ kind: "create-table", table: tableDefinition });
-      for (const index of tableDefinition.indexes ?? []) {
-        steps.push({
-          kind: "create-index",
-          tableName: tableDefinition.name,
-          index: normalizeTableIndex(index),
-        });
-      }
+      nativeHooks?.onCreateTable(tableDefinition, steps);
       continue;
     }
     const recordColumnsByName = new Map(
@@ -2223,14 +2098,6 @@ export function planMigration(
     const definedNames = new Set(Object.keys(tableDefinition.columns));
     const renameSources = new Set<string>();
     const renamedColumns = new Map<string, string>();
-    const declaredIndexes = new Map(
-      (tableDefinition.indexes ?? []).map((index) => [index.name, normalizeTableIndex(index)]),
-    );
-    const existingSecondaryIndexes = new Map<string, ExtendedCatalogIndex>();
-    for (const index of (record.indexes ?? []) as readonly ExtendedCatalogIndex[]) {
-      if (index.constraintOwned === true) continue;
-      existingSecondaryIndexes.set(index.name, index);
-    }
     for (const [columnName, columnDefinition] of Object.entries(tableDefinition.columns)) {
       const from = columnDefinition.renamedFromName;
       let existing = recordColumnsByName.get(columnName) as ExtendedCatalogColumn | undefined;
@@ -2263,8 +2130,8 @@ export function planMigration(
             `Generated columns cannot be added to an existing table without rewriting its rows: ${tableDefinition.name}.${columnName}`,
           );
         }
-        const backfill = resolveBackfill(columnDefinition);
-        const nativeBackfill = resolveNativeBackfill(columnDefinition);
+        const backfill = resolveBackfill(columnDefinition, nativeHooks?.validateDeclaredBackfill);
+        const nativeBackfill = nativeHooks?.resolveNativeBackfill(columnDefinition);
         if (
           !columnDefinition.isNullable &&
           backfill === undefined &&
@@ -2294,21 +2161,13 @@ export function planMigration(
           `Column types cannot change: ${tableDefinition.name}.${columnName} is ${existing.type}, schema says ${columnDefinition.type}`,
         );
       }
-      const existingDeclaredType = canonicalDeclaredType(existing);
-      const definedDeclaredType = canonicalDeclaredType(columnDefinition);
+      nativeHooks?.checkDeclaredType(existing, columnDefinition, tableDefinition.name, columnName);
       if (
         (existing.integer === true) !== columnDefinition.integer ||
-        existingDeclaredType !== definedDeclaredType ||
         JSON.stringify(existing.sqlDomain ?? null) !==
           JSON.stringify(columnDefinition.sqlDomain ?? null)
       ) {
-        const detail =
-          existingDeclaredType !== definedDeclaredType
-            ? ` (existing ${existingDeclaredType ?? existing.type}, schema says ${definedDeclaredType ?? columnDefinition.type})`
-            : "";
-        throw new TypeError(
-          `Column domains cannot change: ${tableDefinition.name}.${columnName}${detail}`,
-        );
+        throw new TypeError(`Column domains cannot change: ${tableDefinition.name}.${columnName}`);
       }
       if ((existing.withoutTimeZone === true) !== (columnDefinition.withoutTimeZone === true)) {
         const kind = (withoutTimeZone: boolean): string =>
@@ -2335,11 +2194,18 @@ export function planMigration(
         definedBackfill !== undefined &&
         typeof definedBackfill !== "function"
       ) {
-        const comparableBackfill =
-          typeof definedBackfill === "bigint" || definedBackfill instanceof Uint8Array
-            ? definedBackfill
-            : (coerceBackfill?.(columnName, columnDefinition, definedBackfill) ?? definedBackfill);
-        if (!backfillsEqual(existingBackfill, comparableBackfill)) {
+        const nativeMatch = nativeHooks?.backfillsEqual(existingBackfill, definedBackfill);
+        const matches =
+          nativeMatch ??
+          backfillsEqual(
+            existingBackfill,
+            coerceBackfill?.(
+              columnName,
+              columnDefinition,
+              definedBackfill as boolean | number | string | Date,
+            ) ?? definedBackfill,
+          );
+        if (!matches) {
           throw new TypeError(`Backfills cannot change: ${tableDefinition.name}.${columnName}`);
         }
       }
@@ -2399,7 +2265,11 @@ export function planMigration(
       }
       const defaultsMatch =
         columnDefaultsEqual(existing.defaultValue, columnDefinition.defaultSpec) &&
-        nativeValuesEqual(existing.nativeDefault, columnDefinition.nativeDefaultValue);
+        (nativeHooks === undefined ||
+          nativeHooks.nativeValuesEqual(
+            existing.nativeDefault,
+            columnDefinition.nativeDefaultValue,
+          ));
       if (!defaultsMatch) {
         const wasAuto = existing.defaultValue?.kind === "autoincrement";
         const isAuto = columnDefinition.defaultSpec?.kind === "autoincrement";
@@ -2442,46 +2312,8 @@ export function planMigration(
         });
       }
     }
-    const droppedIndexNames = new Set<string>();
-    for (const [indexName, existingIndex] of existingSecondaryIndexes) {
-      const declaredIndex = declaredIndexes.get(indexName);
-      if (declaredIndex === undefined) {
-        // Only indexes a schema migration created are the migration's to drop; a SQL index
-        // created outside the schema stays intact even on a managed table.
-        if (existingIndex.managed === true) {
-          steps.push({
-            kind: "drop-index",
-            tableName: tableDefinition.name,
-            indexName,
-          });
-          droppedIndexNames.add(indexName);
-        }
-        continue;
-      }
-      if (!indexDefinitionsMatch(existingIndex, declaredIndex, renamedColumns)) {
-        if (existingIndex.managed !== true) {
-          throw Object.assign(
-            new TypeError(
-              `Index ${indexName} on ${record.managed ? "managed" : "unmanaged"} table ${tableDefinition.name} is unmanaged and differs from schema declaration`,
-            ),
-            { sqlState: "0A000" },
-          );
-        }
-        steps.push({
-          kind: "drop-index",
-          tableName: tableDefinition.name,
-          indexName,
-        });
-        droppedIndexNames.add(indexName);
-      }
-    }
-    const recordAfterIndexDrops: CatalogTable =
-      droppedIndexNames.size === 0 || record.indexes === undefined
-        ? record
-        : {
-            ...record,
-            indexes: record.indexes.filter((index) => !droppedIndexNames.has(index.name)),
-          };
+    const indexPlan = nativeHooks?.planTableIndexes(record, tableDefinition, renamedColumns, steps);
+    const recordAfterIndexDrops = indexPlan?.recordAfterIndexDrops ?? record;
     for (const columnRecord of record.columns) {
       if (definedNames.has(columnRecord.name) || renameSources.has(columnRecord.name)) continue;
       assertColumnDroppable(recordAfterIndexDrops, columnRecord);
@@ -2512,15 +2344,7 @@ export function planMigration(
       throw new TypeError(`Primary key order cannot change: ${tableDefinition.name}`);
     }
     planConstraintChanges(record, tableDefinition, steps);
-    for (const [indexName, declaredIndex] of declaredIndexes) {
-      if (!existingSecondaryIndexes.has(indexName) || droppedIndexNames.has(indexName)) {
-        steps.push({
-          kind: "create-index",
-          tableName: tableDefinition.name,
-          index: declaredIndex,
-        });
-      }
-    }
+    indexPlan?.emitCreates();
   }
   if (options.schemaOwnsDatabase === true) {
     const declaredTables = new Set(definition.tables.map(({ name }) => name));
