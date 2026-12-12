@@ -207,10 +207,10 @@ function estimateLnDweight(c: bigint, s: number): number {
   return Math.trunc(Math.log10(Math.abs(lnVar)));
 }
 
-/** PostgreSQL display rscale for transcendental numeric results: clamp(max(16 - trunc(log10|res|), ...dscales), 0, 1000). */
-function pgDisplayScale(estLog10Abs: number, ...inputScales: number[]): number {
+/** PostgreSQL display rscale for transcendental numeric results: clamp(max(16 - trunc(log10|res|), s1, s2), 0, 1000). */
+function pgDisplayScale(estLog10Abs: number, scale1: number, scale2 = 0): number {
   const dweight = Number.isFinite(estLog10Abs) ? Math.trunc(estLog10Abs) : 0;
-  const target = Math.max(NUMERIC_MIN_SIG_DIGITS - dweight, ...inputScales);
+  const target = Math.max(NUMERIC_MIN_SIG_DIGITS - dweight, scale1, scale2);
   return Math.min(NUMERIC_MAX_DISPLAY_SCALE, Math.max(0, target));
 }
 
