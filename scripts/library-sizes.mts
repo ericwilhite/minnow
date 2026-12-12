@@ -54,6 +54,14 @@ export const ENGINES: EngineSpec[] = [
     runtimeAssets: ["dist/pglite.wasm", "dist/pglite.data"],
     note: "The loader, the PostgreSQL Wasm build, and the packed data directory it unpacks on first run.",
   },
+  {
+    id: "duckdb",
+    name: "DuckDB-Wasm",
+    packageName: "@duckdb/duckdb-wasm",
+    entry: "@duckdb/duckdb-wasm",
+    runtimeAssets: ["dist/duckdb-browser-eh.worker.js", "dist/duckdb-eh.wasm"],
+    note: "The client bundle (with apache-arrow), the EH worker script, and the single-threaded EH Wasm build it instantiates.",
+  },
 ];
 
 /**

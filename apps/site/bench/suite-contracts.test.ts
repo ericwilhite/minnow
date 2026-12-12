@@ -8,7 +8,7 @@ import { writeCaseDefinitions } from "./worker/write-suite";
 
 describe("benchmark suite contracts", () => {
   it("limits benchmark comparisons to the storage peers", () => {
-    expect(engineIds).toEqual(["minnow", "minnow-opfs", "sqlite", "pglite"]);
+    expect(engineIds).toEqual(["minnow", "minnow-opfs", "sqlite", "pglite", "duckdb"]);
   });
 
   it("scales the live-query cases from one subscription to a hundred", () => {
@@ -43,9 +43,9 @@ describe("benchmark suite contracts", () => {
     expect(
       validateDatasetSuitePayload({
         datasetId: "dataset-1",
-        engines: ["minnow", "sqlite", "minnow"],
+        engines: ["minnow", "sqlite", "duckdb", "minnow"],
       }),
-    ).toEqual({ datasetId: "dataset-1", engines: ["minnow", "sqlite"] });
+    ).toEqual({ datasetId: "dataset-1", engines: ["minnow", "sqlite", "duckdb"] });
     expect(() => validateDatasetSuitePayload({ datasetId: "", engines: ["minnow"] })).toThrow(
       "Dataset id must be a non-empty string",
     );

@@ -521,6 +521,73 @@ test("the benchmarks route is cross-origin isolated", async ({ page }) => {
   expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(false);
 });
 
+benchmarkTest(
+  "DuckDB-Wasm persists to real OPFS, verifies across worker reopen, and removes stale WAL",
+  async ({ baseURL, browserName, page }) => {
+    benchmarkTest.skip(browserName !== "chromium", "Chromium OPFS persistence smoke for DuckDB");
+    const expectedOrigin = baseURL ? new URL(baseURL).origin : null;
+    const externalRequests: string[] = [];
+    page.on("request", (req) => {
+      const url = req.url();
+      if (url.startsWith("http://") || url.startsWith("https://")) {
+        const origin =
+          expectedOrigin ?? (page.url().startsWith("http") ? new URL(page.url()).origin : null);
+        if (origin && !url.startsWith(origin)) externalRequests.push(url);
+      }
+    });
+
+    await page.goto("/benchmarks/");
+    await page.getByRole("checkbox", { name: /DuckDB-Wasm/ }).check();
+    await page.getByRole("checkbox", { name: /^Minnow\d+ KiB/ }).uncheck();
+    await page.getByRole("checkbox", { name: /Minnow \(OPFS\)/ }).uncheck();
+    await page.getByRole("checkbox", { name: /SQLite/ }).uncheck();
+    await page.getByRole("checkbox", { name: /Writes/ }).uncheck();
+    await page.getByRole("checkbox", { name: /Live queries/ }).uncheck();
+    await page.getByRole("button", { name: "1×" }).click();
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+
+    const failure = page.locator(".text-red-500");
+    await expect
+      .poll(
+        async () =>
+          (await page.getByRole("heading", { name: "Reads" }).count()) > 0
+            ? "done"
+            : (await failure.count()) > 0
+              ? await failure.innerText()
+              : "running",
+        { timeout: 240_000, intervals: [2_000] },
+      )
+      .toBe("done");
+
+    await expect(page.getByText("agreed with the independent oracle")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Storage" })).toBeVisible();
+    await expect(page.locator("body")).toContainText("DuckDB-Wasm");
+    await expect(page.locator("body")).toContainText("v1.32.0");
+    expect(externalRequests).toEqual([]);
+
+    const opfsFiles = await page.evaluate(async () => {
+      const root = await navigator.storage.getDirectory();
+      const entries: Array<{ name: string; size: number }> = [];
+      for await (const [name, handle] of (
+        root as unknown as {
+          entries(): AsyncIterable<[string, FileSystemHandle]>;
+        }
+      ).entries()) {
+        if (handle.kind === "file" && name.includes(".duckdb")) {
+          const file = await (handle as FileSystemFileHandle).getFile();
+          entries.push({ name, size: file.size });
+        }
+      }
+      return entries;
+    });
+    const dbFiles = opfsFiles.filter((entry) => entry.name.endsWith(".duckdb"));
+    const walFiles = opfsFiles.filter((entry) => entry.name.endsWith(".duckdb.wal"));
+    expect(dbFiles.length).toBeGreaterThan(0);
+    expect(dbFiles.every((entry) => entry.size > 0)).toBe(true);
+    expect(walFiles).toEqual([]);
+  },
+);
+
 test("every docs page is published as markdown, with indexes above it", async ({
   page,
   request,

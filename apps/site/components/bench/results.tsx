@@ -15,16 +15,39 @@ import type {
   WriteSuiteResult,
   WorkloadKind,
 } from "@/bench/protocol";
-import { formatBytes as formatStorage } from "./config";
-import { ENGINES, formatMs, type EngineChoice } from "./config";
+import {
+  ENGINES,
+  engineMetaLabel,
+  formatBytes as formatStorage,
+  formatMs,
+  type EngineChoice,
+} from "./config";
 
 const WORKLOADS: ReadonlyArray<{ kind: WorkloadKind; label: string; note: string }> = [
   { kind: "oltp", label: "OLTP", note: "Selective lookups and small mutations." },
   { kind: "olap", label: "OLAP", note: "Scans, joins, aggregates, and bulk loads." },
 ];
 
+function engineChoice(engine: EngineId): EngineChoice | undefined {
+  return ENGINES.find((choice) => choice.id === engine);
+}
+
 function engineLabel(engine: EngineId): string {
-  return ENGINES.find((choice) => choice.id === engine)?.label ?? engine;
+  return engineChoice(engine)?.label ?? engine;
+}
+
+function engineSummaryMeta(engine: EngineId, observedVersion?: string): string | null {
+  const choice = engineChoice(engine);
+  const version =
+    observedVersion !== undefined && observedVersion.length > 0 && observedVersion !== "unavailable"
+      ? observedVersion.startsWith("v")
+        ? observedVersion
+        : `v${observedVersion}`
+      : choice?.version;
+  const parts = [version, choice?.download].filter(
+    (part): part is string => part !== undefined && part.length > 0,
+  );
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 function hasCoverage(result: {
@@ -118,15 +141,23 @@ function Table({
           <thead>
             <tr className="border-b border-fd-border bg-fd-muted">
               <th className="px-3 py-2 text-left font-medium">Case</th>
-              {columns.map((column) => (
-                <th
-                  key={column.id}
-                  className="px-3 py-2 text-right font-medium"
-                  title={column.note}
-                >
-                  {column.label}
-                </th>
-              ))}
+              {columns.map((column) => {
+                const meta = engineMetaLabel(column);
+                return (
+                  <th
+                    key={column.id}
+                    className="px-3 py-2 text-right font-medium"
+                    title={column.note}
+                  >
+                    <span>{column.label}</span>
+                    {meta === null ? null : (
+                      <span className="block text-xs font-normal text-fd-muted-foreground">
+                        {meta}
+                      </span>
+                    )}
+                  </th>
+                );
+              })}
             </tr>
           </thead>
           <tbody>
@@ -355,8 +386,10 @@ export function LiveResults({
  * each engine's own accounting of the same rows rather than one outsider's guess about all three.
  */
 export function StorageResults({ record }: { record: DatasetRecord }) {
-  const ready = Object.values(record.engines).filter((entry) => entry.status === "ready");
-  if (ready.length === 0) return null;
+  const entries = Object.values(record.engines);
+  const ready = entries.filter((entry) => entry.status === "ready");
+  const failed = entries.filter((entry) => entry.status === "failed");
+  if (ready.length === 0 && failed.length === 0) return null;
   const smallest = ready.reduce<number | null>(
     (best, entry) =>
       entry.storedBytes === null || (best !== null && best <= entry.storedBytes)
@@ -378,62 +411,89 @@ export function StorageResults({ record }: { record: DatasetRecord }) {
         . Inserts and index builds are timed separately; ready total also includes schema creation,
         verification, persistence, and reopen work.
       </p>
-      <div className="mt-3 overflow-x-auto rounded-lg border border-fd-border">
-        <table className="w-full min-w-[72rem] text-sm">
-          <thead>
-            <tr className="border-b border-fd-border bg-fd-muted">
-              <th className="px-3 py-2 text-left font-medium">Engine</th>
-              <th className="px-3 py-2 text-right font-medium">Table data</th>
-              <th className="px-3 py-2 text-right font-medium">Secondary indexes</th>
-              <th className="px-3 py-2 text-right font-medium">On disk</th>
-              <th className="px-3 py-2 text-right font-medium">Per row</th>
-              <th className="px-3 py-2 text-right font-medium">Relative</th>
-              <th className="px-3 py-2 text-right font-medium">Bulk inserts</th>
-              <th className="px-3 py-2 text-right font-medium">Index build</th>
-              <th className="px-3 py-2 text-right font-medium">Ready total</th>
-              <th className="px-3 py-2 text-left font-medium">Storage</th>
-            </tr>
-          </thead>
-          <tbody>
-            {ready.map((entry) => (
-              <tr key={entry.engine} className="border-b border-fd-border last:border-0">
-                <td className="px-3 py-1.5">{engineLabel(entry.engine)}</td>
-                <td className="px-3 py-1.5 text-right tabular-nums">
-                  {entry.dataStoredBytes === null ? "—" : formatStorage(entry.dataStoredBytes)}
-                </td>
-                <td className="px-3 py-1.5 text-right tabular-nums">
-                  {entry.indexStoredBytes === null ? "—" : formatStorage(entry.indexStoredBytes)}
-                </td>
-                <td
-                  className={`px-3 py-1.5 text-right tabular-nums ${
-                    entry.storedBytes !== null && entry.storedBytes === smallest
-                      ? "font-semibold text-fd-primary"
-                      : ""
-                  }`}
-                >
-                  {entry.storedBytes === null ? "—" : formatStorage(entry.storedBytes)}
-                </td>
-                <td className="px-3 py-1.5 text-right tabular-nums">
-                  {entry.storedBytes === null || record.totalRows === 0
-                    ? "—"
-                    : `${(entry.storedBytes / record.totalRows).toFixed(1)} B`}
-                </td>
-                <td className="px-3 py-1.5 text-right tabular-nums">
-                  {entry.storedBytes === null || smallest === null || smallest === 0
-                    ? "—"
-                    : `${(entry.storedBytes / smallest).toFixed(2)}×`}
-                </td>
-                <td className="px-3 py-1.5 text-right tabular-nums">{formatMs(entry.insertMs)}</td>
-                <td className="px-3 py-1.5 text-right tabular-nums">{formatMs(entry.indexMs)}</td>
-                <td className="px-3 py-1.5 text-right tabular-nums">{formatMs(entry.buildMs)}</td>
-                <td className="px-3 py-1.5 text-xs text-fd-muted-foreground">
-                  {entry.persistence}
-                </td>
+      {ready.length > 0 ? (
+        <div className="mt-3 overflow-x-auto rounded-lg border border-fd-border">
+          <table className="w-full min-w-[72rem] text-sm">
+            <thead>
+              <tr className="border-b border-fd-border bg-fd-muted">
+                <th className="px-3 py-2 text-left font-medium">Engine</th>
+                <th className="px-3 py-2 text-right font-medium">Table data</th>
+                <th className="px-3 py-2 text-right font-medium">Secondary indexes</th>
+                <th className="px-3 py-2 text-right font-medium">On disk</th>
+                <th className="px-3 py-2 text-right font-medium">Per row</th>
+                <th className="px-3 py-2 text-right font-medium">Relative</th>
+                <th className="px-3 py-2 text-right font-medium">Bulk inserts</th>
+                <th className="px-3 py-2 text-right font-medium">Index build</th>
+                <th className="px-3 py-2 text-right font-medium">Ready total</th>
+                <th className="px-3 py-2 text-left font-medium">Storage</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {ready.map((entry) => {
+                const meta = engineSummaryMeta(entry.engine, entry.version);
+                return (
+                  <tr key={entry.engine} className="border-b border-fd-border last:border-0">
+                    <td className="px-3 py-1.5">
+                      <span>{engineLabel(entry.engine)}</span>
+                      {meta === null ? null : (
+                        <span className="block text-xs text-fd-muted-foreground">{meta}</span>
+                      )}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {entry.dataStoredBytes === null ? "—" : formatStorage(entry.dataStoredBytes)}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {entry.indexStoredBytes === null
+                        ? "—"
+                        : formatStorage(entry.indexStoredBytes)}
+                    </td>
+                    <td
+                      className={`px-3 py-1.5 text-right tabular-nums ${
+                        entry.storedBytes !== null && entry.storedBytes === smallest
+                          ? "font-semibold text-fd-primary"
+                          : ""
+                      }`}
+                    >
+                      {entry.storedBytes === null ? "—" : formatStorage(entry.storedBytes)}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {entry.storedBytes === null || record.totalRows === 0
+                        ? "—"
+                        : `${(entry.storedBytes / record.totalRows).toFixed(1)} B`}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {entry.storedBytes === null || smallest === null || smallest === 0
+                        ? "—"
+                        : `${(entry.storedBytes / smallest).toFixed(2)}×`}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {formatMs(entry.insertMs)}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {formatMs(entry.indexMs)}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {formatMs(entry.buildMs)}
+                    </td>
+                    <td className="px-3 py-1.5 text-xs text-fd-muted-foreground">
+                      {entry.persistence}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+      {failed.length > 0 ? (
+        <ul className="mt-3 flex flex-col gap-1.5 text-sm text-red-500">
+          {failed.map((entry) => (
+            <li key={entry.engine}>
+              {engineLabel(entry.engine)} unavailable: {entry.error ?? "failed to materialize"}
+            </li>
+          ))}
+        </ul>
+      ) : null}
     </section>
   );
 }
@@ -466,9 +526,15 @@ export function FeatureResults({ result }: { result: FeatureSuiteResult }) {
               const accepted = result.features.filter(
                 (feature) => feature.engines.find((e) => e.engine === engine)?.accepted === true,
               ).length;
+              const meta = engineSummaryMeta(engine);
               return (
                 <tr key={engine} className="border-b border-fd-border last:border-0">
-                  <td className="px-3 py-1.5">{engineLabel(engine)}</td>
+                  <td className="px-3 py-1.5">
+                    <span>{engineLabel(engine)}</span>
+                    {meta === null ? null : (
+                      <span className="block text-xs text-fd-muted-foreground">{meta}</span>
+                    )}
+                  </td>
                   <td className="px-3 py-1.5 text-right tabular-nums">{accepted}</td>
                   <td className="px-3 py-1.5 text-right tabular-nums">
                     {result.features.length - accepted}

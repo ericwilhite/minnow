@@ -86,16 +86,23 @@ function isOperation(value: unknown): value is WorkerOperation {
 
 // --- Payloads and results -----------------------------------------------------------------------
 
-export type EngineId = "minnow" | "minnow-opfs" | "sqlite" | "pglite";
+export type EngineId = "minnow" | "minnow-opfs" | "sqlite" | "pglite" | "duckdb";
 export type WorkloadKind = "oltp" | "olap";
 
-export const engineIds: readonly EngineId[] = ["minnow", "minnow-opfs", "sqlite", "pglite"];
+export const engineIds: readonly EngineId[] = [
+  "minnow",
+  "minnow-opfs",
+  "sqlite",
+  "pglite",
+  "duckdb",
+];
 
 export const engineNames: Record<EngineId, string> = {
   minnow: "MinnowDatabase",
   "minnow-opfs": "MinnowDatabase (OPFS)",
   sqlite: "SQLite Wasm",
   pglite: "PGlite",
+  duckdb: "DuckDB-Wasm",
 };
 
 export type CompressionCodec = "raw" | "gzip";
@@ -108,9 +115,9 @@ export interface EngineMaterialization {
   status: "ready" | "failed";
   /**
    * Where the copy physically lives: an IndexedDB database name for minnow, an OPFS
-   * directory name for minnow-opfs, an OPFS file path for sqlite, and for pglite the
-   * IndexedDB database name observed after creation (Emscripten names it after the mount
-   * path, not the dataDir label).
+   * directory name for minnow-opfs, an OPFS file path for sqlite, an OPFS `.duckdb`
+   * filename for duckdb, and for pglite the IndexedDB database name observed after
+   * creation (Emscripten names it after the mount path, not the dataDir label).
    */
   storageName: string;
   /** sqlite only — the copy is reachable only through the VFS that wrote it. */

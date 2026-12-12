@@ -24,6 +24,19 @@ const vendor = path.join(here, "../public/vendor");
 const PACKAGES = [
   { name: "@sqlite.org/sqlite-wasm", from: "dist", to: "sqlite" },
   { name: "@electric-sql/pglite", from: "dist", to: "pglite" },
+  {
+    name: "@duckdb/duckdb-wasm",
+    from: "dist",
+    to: "duckdb",
+    // Copy only the single-threaded browser EH and MVP bundles (worker + Wasm); the package's
+    // dist/ also carries Node bindings, COI pthread workers, and source maps that are never loaded.
+    files: [
+      "duckdb-eh.wasm",
+      "duckdb-browser-eh.worker.js",
+      "duckdb-mvp.wasm",
+      "duckdb-browser-mvp.worker.js",
+    ],
+  },
 ];
 
 await rm(vendor, { recursive: true, force: true });
@@ -47,10 +60,17 @@ for (const entry of PACKAGES) {
   const root = packageRoot(entry.name);
   const source = path.join(root, entry.from);
   const target = path.join(vendor, entry.to);
-  await cp(source, target, {
-    recursive: true,
-    // Source maps are a third of the payload and nothing reads them here.
-    filter: (file) => !file.endsWith(".map"),
-  });
+  if (entry.files !== undefined) {
+    await mkdir(target, { recursive: true });
+    for (const file of entry.files) {
+      await cp(path.join(source, file), path.join(target, file));
+    }
+  } else {
+    await cp(source, target, {
+      recursive: true,
+      // Source maps are a third of the payload and nothing reads them here.
+      filter: (file) => !file.endsWith(".map"),
+    });
+  }
   process.stdout.write(`vendored ${entry.name} -> public/vendor/${entry.to}\n`);
 }
