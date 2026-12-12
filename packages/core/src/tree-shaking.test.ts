@@ -95,8 +95,10 @@ const SQL_ENGINE_MODULES =
 // DEV-1168 private-mode auto-store fallback and choice-store repair (engine/auto-store.js):
 // 1,198,674 raw (+546 over #156; 338 bytes over cap). Raise raw once by 512; gzip, client, and
 // isolation caps stay unchanged.
-const COMPLETE_ENTRY_RAW_BUDGET = 1170.75 * 1024;
-const COMPLETE_ENTRY_GZIP_BUDGET = 352.25 * 1024;
+// #221 Schema DSL 1.0 parity (smallint, bigint, real, bytea, aliases, declarative secondary
+// indexes, and wire serializer in engine/schema.ts): 1,208,153 raw. Isolation assertions stay unchanged.
+const COMPLETE_ENTRY_RAW_BUDGET = 1181 * 1024;
+const COMPLETE_ENTRY_GZIP_BUDGET = 355 * 1024;
 // The engine with the larger durable adapter, OPFS.
 // JSON_TABLE metadata: 1,585,069 raw / 458,168 gzip bytes; counterfactual
 // 1,584,618 / 458,049 (+451 / +119). Raw cap +512 once, gzip cap unchanged.
@@ -133,8 +135,9 @@ const COMPLETE_ENTRY_GZIP_BUDGET = 352.25 * 1024;
 // / 464,647 gzip (after the UESCAPE-clause fix, +165; the head's 464,619 fits). Raise raw once by
 // 256 and gzip by 256; no next/ or test input is reachable.
 // #156 NUMERIC modifiers: 1,610,549 raw / 467,464 gzip (+7,808 / +2,845 over b83e5d91).
-const ENGINE_WITH_OPFS_RAW_BUDGET = 1573 * 1024;
-const ENGINE_WITH_OPFS_GZIP_BUDGET = 456.75 * 1024;
+// #221 Schema DSL 1.0 parity (engine/schema.ts): 1,615,572 raw. No next/ or test input is reachable.
+const ENGINE_WITH_OPFS_RAW_BUDGET = 1579 * 1024;
+const ENGINE_WITH_OPFS_GZIP_BUDGET = 459 * 1024;
 // The IndexedDB-only worker entry: the whole engine, the host, and one adapter, bundled without
 // code splitting the way Vite's default iife worker format does.
 // JSON_TABLE metadata: 1,581,102 raw / 455,735 gzip bytes; counterfactual
@@ -166,7 +169,8 @@ const ENGINE_WITH_OPFS_GZIP_BUDGET = 456.75 * 1024;
 // #118 constants continued across a newline: at most 1,598,750 raw (the head, +429 over
 // ea9ab8b6). Raise raw once by 512.
 // #156 NUMERIC modifiers: 1,606,579 raw (+7,829 over b83e5d91).
-const INDEXEDDB_WORKER_RAW_BUDGET = 1569.25 * 1024;
+// #221 Schema DSL 1.0 parity (engine/schema.ts): 1,617,476 raw.
+const INDEXEDDB_WORKER_RAW_BUDGET = 1581 * 1024;
 // Native trigger-name folding: 1,587,617 raw / 457,994 gzip bytes (+100 / +28).
 // The old gzip cap is exceeded by 10 bytes. Raise once by 128; raw and isolation caps stay.
 // Bounded boolean regex (3dc95943): 1,588,261 raw / 458,253 gzip bytes with the
@@ -179,15 +183,16 @@ const INDEXEDDB_WORKER_RAW_BUDGET = 1569.25 * 1024;
 // #118 constants continued across a newline: at most 462,104 gzip (after the UESCAPE-clause fix,
 // +149 over ea9ab8b6; the head's 462,080 is exactly the old cap). Raise gzip once by 256.
 // #156 NUMERIC modifiers: 464,848 gzip (+2,768 over b83e5d91).
-const INDEXEDDB_WORKER_GZIP_BUDGET = 454.25 * 1024;
+// #221 Schema DSL 1.0 parity (engine/schema.ts).
+const INDEXEDDB_WORKER_GZIP_BUDGET = 457 * 1024;
 // What a page that hosts the engine in a worker ships on the main thread: the client, the schema
 // DSL and error classes, the Kysely dialect and live queries, and the React hooks, with `kysely`
-// and `react` left to the application. 105.9 KiB raw / 31.6 KiB gzip.
-const MAIN_THREAD_RAW_BUDGET = 107 * 1024;
-const MAIN_THREAD_GZIP_BUDGET = 32 * 1024;
-// The schema DSL and the error classes, taken from the main entry. 32.5 KiB raw / 10.3 KiB gzip.
-const SCHEMA_DSL_RAW_BUDGET = 33 * 1024;
-const SCHEMA_DSL_GZIP_BUDGET = 11 * 1024;
+// and `react` left to the application. 112.8 KiB raw.
+const MAIN_THREAD_RAW_BUDGET = 114 * 1024;
+const MAIN_THREAD_GZIP_BUDGET = 34 * 1024;
+// The schema DSL and the error classes, taken from the main entry. 39.0 KiB raw.
+const SCHEMA_DSL_RAW_BUDGET = 40 * 1024;
+const SCHEMA_DSL_GZIP_BUDGET = 12.5 * 1024;
 // The standalone live entry. 9.0 KiB gzip.
 const LIVE_ENTRY_GZIP_BUDGET = 10 * 1024;
 

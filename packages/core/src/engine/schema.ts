@@ -14,7 +14,12 @@ import type { BatchRow, BatchValue, InsertBatchInput } from "./batch.js";
 import type { Catalog, CatalogColumn, CatalogTable } from "./catalog.js";
 import type { DatabaseRow, DeleteBatchInput, UpdateBatchInput, UpsertOptions } from "./database.js";
 import type { QueryParameter, QueryValue } from "./query.js";
-import { coerceMigrationBackfill, type NativeBackfillOptions } from "./migration-backfill.js";
+import {
+  coerceMigrationBackfill,
+  planNativeSchema,
+  type ExtendedCatalogColumn,
+  type NativeBackfillOptions,
+} from "./migration-backfill.js";
 import { externalSqlDomainValue, normalizeSqlDomainValue } from "./sql-domains.js";
 
 /**
@@ -32,6 +37,14 @@ import { externalSqlDomainValue, normalizeSqlDomainValue } from "./sql-domains.j
 
 export type SchemaColumnType = "boolean" | "number" | "string" | "datetime";
 
+/** Exact 1.0 SQL column types layered over the four core schema column families. */
+export type SchemaDeclaredType = "smallint" | "bigint" | "real" | "bytea";
+
+const INT16_MIN = -32_768;
+const INT16_MAX = 32_767;
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
 /** What a FOREIGN KEY does to child rows when the parent row is deleted (E141-04). */
 export type ReferentialAction = "restrict" | "cascade" | "set null";
 
@@ -47,6 +60,36 @@ export interface ColumnReferenceSpec {
 export interface TableCheck {
   readonly name: string;
   readonly sql: string;
+}
+
+/** One column specification inside a declarative secondary index. */
+export type TableIndexColumn<TColumnName extends string = string> =
+  | TColumnName
+  | {
+      readonly column: TColumnName;
+      readonly direction?: "asc" | "desc";
+      readonly nulls?: "first" | "last";
+    };
+
+/** A declarative secondary index on a table. */
+export interface TableIndex<TColumnName extends string = string> {
+  readonly name: string;
+  readonly columns: ReadonlyArray<TableIndexColumn<TColumnName>>;
+  readonly unique?: boolean;
+}
+
+/** Normalized column specification inside a planned secondary-index migration step. */
+export interface NormalizedTableIndexColumn {
+  readonly name: string;
+  readonly direction: "asc" | "desc";
+  readonly nulls?: "first" | "last";
+}
+
+/** Normalized secondary index carried by migration steps and wire frames. */
+export interface NormalizedTableIndex {
+  readonly name: string;
+  readonly columns: readonly NormalizedTableIndexColumn[];
+  readonly unique: boolean;
 }
 
 /** A table-level relation, used when either side has a composite primary key. */
@@ -110,16 +153,23 @@ export interface ColumnBuilder<
   };
   /** True for exact SQL integer columns; ordinary number columns use Float64 semantics. */
   readonly integer: boolean;
+  /** Exact 1.0 SQL column width/type when narrowed beyond the 0.x base family. */
+  readonly declaredTypeName?: SchemaDeclaredType;
   /** Logical SQL semantics layered over the stable string storage encoding. */
   readonly sqlDomain?: SqlDomain;
   /** Present on `column.timestamp()`: a datetime whose SQL text carries no time zone. */
   readonly withoutTimeZone?: true;
   readonly defaultSpec?: ColumnDefault;
+  /** Literal default for 1.0 native value types (`bigint`, `bytea`) that 0.x `ColumnDefault` cannot hold. */
+  readonly nativeDefaultValue?: bigint | Uint8Array;
   readonly generatedSpec?: { readonly kind: "stored"; readonly sql: string };
   /** Present on `column.enum()` builders: the closed set of values writes must draw from. */
   readonly enumValues?: readonly string[];
   /** What rows written before this column existed read as; see `.backfill()`. */
-  readonly backfillValue?: TInput | (() => TInput);
+  readonly backfillValue?:
+    Extract<TInput, LegacySchemaValue> | (() => Extract<TInput, LegacySchemaValue>);
+  /** Backfill for 1.0 native value types (`bigint`, `bytea`). */
+  readonly nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);
   readonly renamedFromName?: string;
   readonly reference?: ColumnReferenceSpec;
   /** Marks the column nullable; inserts may omit it and reads may return null. */
@@ -188,16 +238,18 @@ export interface ColumnBuilder<
   /**
    * Generates monotonically increasing integers for omitted or SQL `DEFAULT` slots from a persistent
    * per-table counter that is atomic across tabs. Explicit values are allowed and bump the
-   * counter past their maximum. Number unique-key columns only.
+   * counter past their maximum. Integer or double-precision unique-key columns only.
    */
-  autoIncrement: TValue extends number
+  autoIncrement: TValue extends number | bigint
     ? (
         this: ColumnBuilder<TValue, false, true, THasDefault, TInput, TDomain, TGenerated>,
       ) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>
     : never;
 }
 
-type SchemaValue = boolean | number | string | Date;
+type LegacySchemaValue = boolean | number | string | Date;
+type NativeSchemaValue = bigint | Uint8Array;
+type SchemaValue = LegacySchemaValue | NativeSchemaValue;
 
 /**
  * Metadata shared by every concrete ColumnBuilder. Schema collections need an existential
@@ -212,20 +264,43 @@ interface AnyColumn {
   readonly hasDefault: boolean;
   readonly isGenerated: boolean;
   readonly integer: boolean;
+  readonly declaredTypeName?: SchemaDeclaredType;
   readonly sqlDomain?: SqlDomain;
   readonly withoutTimeZone?: true;
   readonly defaultSpec?: ColumnDefault;
+  readonly nativeDefaultValue?: bigint | Uint8Array;
   readonly generatedSpec?: { readonly kind: "stored"; readonly sql: string };
   readonly enumValues?: readonly string[];
-  readonly backfillValue?: SchemaValue | (() => SchemaValue);
+  readonly backfillValue?: LegacySchemaValue | (() => LegacySchemaValue);
+  readonly nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);
   readonly renamedFromName?: string;
   readonly reference?: ColumnReferenceSpec;
+}
+
+function normalizeNativeValue(
+  declared: "bigint" | "bytea",
+  value: unknown,
+  context: string,
+): bigint | Uint8Array {
+  if (declared === "bigint") {
+    if (typeof value === "bigint") {
+      if (value < INT64_MIN || value > INT64_MAX) {
+        throw new TypeError(`${context} is out of BIGINT range (-2^63..2^63-1)`);
+      }
+      return value;
+    }
+    if (typeof value === "number" && Number.isSafeInteger(value)) return BigInt(value);
+    throw new TypeError(`${context} must be a bigint or safe integer`);
+  }
+  if (!(value instanceof Uint8Array)) throw new TypeError(`${context} must be a Uint8Array`);
+  return new Uint8Array(value);
 }
 
 function defaultSpecFromArg(
   type: SchemaColumnType,
   value: unknown,
   sqlDomain?: SqlDomain,
+  declaredTypeName?: SchemaDeclaredType,
 ): ColumnDefault {
   if (sqlDomain?.kind === "numeric") {
     if ((typeof value !== "number" || !Number.isFinite(value)) && typeof value !== "string") {
@@ -233,6 +308,15 @@ function defaultSpecFromArg(
     }
     normalizeSqlDomainValue(sqlDomain, value);
     return { kind: "literal", value };
+  }
+  if (declaredTypeName === "smallint" || declaredTypeName === "real") {
+    validateDeclaredTypeValue(
+      declaredTypeName,
+      value,
+      `${declaredTypeName.toUpperCase()} default literal`,
+      "Value",
+    );
+    return { kind: "literal", value: value as number };
   }
   switch (type) {
     case "datetime":
@@ -266,14 +350,17 @@ function createColumn<
     isNullable?: boolean;
     isUnique?: boolean;
     integer?: boolean;
+    declaredTypeName?: SchemaDeclaredType;
     sqlDomain?: SqlDomain;
     withoutTimeZone?: true;
     renamedFromName?: string;
     reference?: ColumnReferenceSpec;
     defaultSpec?: ColumnDefault | undefined;
+    nativeDefaultValue?: bigint | Uint8Array | undefined;
     generatedSpec?: { readonly kind: "stored"; readonly sql: string };
     enumValues?: readonly string[];
-    backfillValue?: TInput | (() => TInput);
+    backfillValue?: LegacySchemaValue | (() => LegacySchemaValue);
+    nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);
   } = {},
 ): ColumnBuilder<TValue, false, false, false, TInput, TDomain, TGenerated> {
   const base = {
@@ -281,17 +368,30 @@ function createColumn<
     type,
     isNullable: (state.isNullable ?? false) as false,
     isUnique: (state.isUnique ?? false) as false,
-    hasDefault: (state.defaultSpec !== undefined) as false,
+    hasDefault: (state.defaultSpec !== undefined ||
+      state.nativeDefaultValue !== undefined) as false,
     isGenerated: (state.generatedSpec !== undefined) as TGenerated,
     integer: state.integer ?? false,
+    ...(state.declaredTypeName === undefined ? {} : { declaredTypeName: state.declaredTypeName }),
     ...(state.sqlDomain === undefined ? {} : { sqlDomain: state.sqlDomain }),
     ...(state.withoutTimeZone === true ? { withoutTimeZone: true as const } : {}),
     ...(state.defaultSpec === undefined ? {} : { defaultSpec: state.defaultSpec }),
+    ...(state.nativeDefaultValue === undefined
+      ? {}
+      : { nativeDefaultValue: state.nativeDefaultValue }),
     ...(state.generatedSpec === undefined ? {} : { generatedSpec: state.generatedSpec }),
     ...(state.renamedFromName === undefined ? {} : { renamedFromName: state.renamedFromName }),
     ...(state.reference === undefined ? {} : { reference: state.reference }),
     ...(state.enumValues === undefined ? {} : { enumValues: state.enumValues }),
-    ...(state.backfillValue === undefined ? {} : { backfillValue: state.backfillValue }),
+    ...(state.backfillValue === undefined
+      ? {}
+      : {
+          backfillValue: state.backfillValue as
+            Extract<TInput, LegacySchemaValue> | (() => Extract<TInput, LegacySchemaValue>),
+        }),
+    ...(state.nativeBackfillValue === undefined
+      ? {}
+      : { nativeBackfillValue: state.nativeBackfillValue }),
   };
   return {
     ...base,
@@ -312,11 +412,23 @@ function createColumn<
         renamedFromName: name,
       });
     },
-    backfill: (value: unknown) =>
-      createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+    backfill: (value: unknown) => {
+      const d = state.declaredTypeName;
+      if (d === "bigint" || d === "bytea") {
+        const next =
+          typeof value === "function"
+            ? (value as () => bigint | number | Uint8Array)
+            : normalizeNativeValue(d, value, `${d.toUpperCase()} backfill`);
+        return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+          ...state,
+          nativeBackfillValue: next,
+        });
+      }
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
         ...state,
-        backfillValue: value as TInput,
-      }),
+        backfillValue: value as LegacySchemaValue | (() => LegacySchemaValue),
+      });
+    },
     references: (
       table: string,
       referencedColumn: string,
@@ -338,9 +450,18 @@ function createColumn<
       });
     },
     default: ((value: unknown) => {
+      const d = state.declaredTypeName;
+      if (d === "bigint" || d === "bytea") {
+        return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+          ...state,
+          defaultSpec: undefined,
+          nativeDefaultValue: normalizeNativeValue(d, value, `${d.toUpperCase()} default literal`),
+        });
+      }
       return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
         ...state,
-        defaultSpec: defaultSpecFromArg(type, value, state.sqlDomain),
+        nativeDefaultValue: undefined,
+        defaultSpec: defaultSpecFromArg(type, value, state.sqlDomain, d),
       });
     }) as unknown as ColumnBuilder<
       TValue,
@@ -358,6 +479,7 @@ function createColumn<
       }
       return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
         ...state,
+        nativeDefaultValue: undefined,
         defaultSpec: { kind: "expression", sql: expression },
       });
     }) as unknown as ColumnBuilder<
@@ -374,7 +496,7 @@ function createColumn<
       if (expression.length === 0 || expression !== sql) {
         throw new TypeError("Generated SQL must be a trimmed non-empty expression");
       }
-      if (state.defaultSpec !== undefined) {
+      if (state.defaultSpec !== undefined || state.nativeDefaultValue !== undefined) {
         throw new TypeError("A generated column cannot also have a default");
       }
       return createColumn<TType, TValue, TInput, TDomain, true>(type, {
@@ -386,8 +508,12 @@ function createColumn<
       if (type !== "number") {
         throw new TypeError("Auto-increment requires a number column");
       }
+      if (state.declaredTypeName === "real") {
+        throw new TypeError("Auto-increment cannot be used on a REAL column");
+      }
       return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
         ...state,
+        nativeDefaultValue: undefined,
         defaultSpec: { kind: "autoincrement" },
       });
     }) as unknown as ColumnBuilder<
@@ -418,43 +544,88 @@ export function columnFromState(
       Pick<
         AnyColumn,
         | "integer"
+        | "declaredTypeName"
         | "sqlDomain"
         | "withoutTimeZone"
         | "renamedFromName"
         | "reference"
         | "defaultSpec"
+        | "nativeDefaultValue"
         | "generatedSpec"
         | "enumValues"
         | "backfillValue"
+        | "nativeBackfillValue"
       >
     >,
 ): AnyColumn {
+  const d = state.declaredTypeName;
+  const nativeDefaultValue =
+    state.nativeDefaultValue === undefined
+      ? undefined
+      : d === "bigint" || d === "bytea"
+        ? normalizeNativeValue(d, state.nativeDefaultValue, `${d.toUpperCase()} default literal`)
+        : state.nativeDefaultValue;
+  const nativeBackfillValue =
+    state.nativeBackfillValue === undefined || typeof state.nativeBackfillValue === "function"
+      ? state.nativeBackfillValue
+      : d === "bigint" || d === "bytea"
+        ? normalizeNativeValue(d, state.nativeBackfillValue, `${d.toUpperCase()} backfill`)
+        : state.nativeBackfillValue;
   return createColumn(state.type, {
     isNullable: state.isNullable,
     isUnique: state.isUnique,
     integer: state.integer ?? false,
+    ...(state.declaredTypeName === undefined ? {} : { declaredTypeName: state.declaredTypeName }),
     ...(state.sqlDomain === undefined ? {} : { sqlDomain: state.sqlDomain }),
     ...(state.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
     ...(state.renamedFromName === undefined ? {} : { renamedFromName: state.renamedFromName }),
     ...(state.reference === undefined ? {} : { reference: state.reference }),
     ...(state.defaultSpec === undefined ? {} : { defaultSpec: state.defaultSpec }),
+    ...(nativeDefaultValue === undefined ? {} : { nativeDefaultValue }),
     ...(state.generatedSpec === undefined ? {} : { generatedSpec: state.generatedSpec }),
     ...(state.enumValues === undefined ? {} : { enumValues: state.enumValues }),
     ...(state.backfillValue === undefined ? {} : { backfillValue: state.backfillValue }),
+    ...(nativeBackfillValue === undefined ? {} : { nativeBackfillValue }),
   });
 }
 
 export const column = {
   boolean: () => createColumn("boolean"),
   number: () => createColumn("number"),
-  /** Exact safe-integer semantics, matching SQL INTEGER/SMALLINT/BIGINT. */
+  /** Alias for `column.number()` matching PostgreSQL `DOUBLE PRECISION` (64-bit IEEE 754 float). */
+  double: () => createColumn("number"),
+  /** 32-bit IEEE 754 floating-point SQL `REAL` / `FLOAT4`. */
+  real: () => createColumn<"number", number, number>("number", { declaredTypeName: "real" }),
+  /** 16-bit signed SQL `SMALLINT` / `INT2` (-32768..32767). */
+  smallint: () =>
+    createColumn<"number", number, number>("number", {
+      integer: true,
+      declaredTypeName: "smallint",
+    }),
+  /** Exact 32-bit SQL `INTEGER` / `INT4` (0.x safe-integer semantics). */
   integer: () => createColumn("number", { integer: true }),
+  /**
+   * 64-bit signed SQL `BIGINT` / `INT8`. Selects return JS `bigint`; inputs accept `bigint` or
+   * safe-integer `number`.
+   */
+  bigint: () =>
+    createColumn<"number", bigint, bigint | number>("number", {
+      integer: true,
+      declaredTypeName: "bigint",
+    }),
   string: () => createColumn("string"),
+  /** Alias for `column.string()` matching PostgreSQL `TEXT`. */
+  text: () => createColumn("string"),
+  /** Binary byte sequence SQL `BYTEA`, represented as `Uint8Array`. */
+  bytea: () =>
+    createColumn<"string", Uint8Array, Uint8Array>("string", { declaredTypeName: "bytea" }),
   /**
    * An instant: SQL `TIMESTAMPTZ`. Selects return a `Date`, and SQL text renders it in UTC with
    * its zone, `2026-01-02 03:04:05+00`.
    */
   datetime: () => createColumn("datetime"),
+  /** Alias for `column.datetime()` matching PostgreSQL `TIMESTAMPTZ`. */
+  timestamptz: () => createColumn("datetime"),
   /**
    * SQL `TIMESTAMP`, without time zone. Selects return a `Date` and comparisons read the same
    * UTC instant as `column.datetime()`; only SQL text differs, which has no zone:
@@ -534,6 +705,7 @@ export interface AnyTable {
   readonly primaryKey: readonly string[];
   readonly foreignKeys: readonly TableForeignKey[];
   readonly checks: readonly TableCheck[];
+  readonly indexes?: readonly TableIndex[];
   /** Standard Schema-compatible runtime validator for one insert row. */
   readonly "~standard": {
     readonly version: 1;
@@ -559,6 +731,8 @@ export interface TableSchema<
   readonly foreignKeys: ReadonlyArray<TableForeignKey<keyof TColumns & string>>;
   /** Row conditions every write must satisfy; empty when none were declared. */
   readonly checks: readonly TableCheck[];
+  /** Declarative secondary indexes; empty when none were declared. */
+  readonly indexes: ReadonlyArray<TableIndex<keyof TColumns & string>>;
 }
 
 export interface TableOptions<
@@ -576,14 +750,60 @@ export interface TableOptions<
    * at migration time rather than on the first write.
    */
   readonly checks?: readonly TableCheck[];
+  /** Declarative secondary indexes created and maintained by `migrate()`. */
+  readonly indexes?: ReadonlyArray<TableIndex<keyof TColumns & string>>;
 }
 
-function validateDeclaredColumnValue(
+function validateDeclaredTypeValue(
+  declared: SchemaDeclaredType,
+  value: unknown,
+  context: string,
+  label: "Backfill" | "Value",
+): void {
+  const subject = label === "Backfill" ? "Backfill value" : "Value";
+  if (declared === "smallint") {
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < INT16_MIN ||
+      value > INT16_MAX
+    ) {
+      throw new TypeError(`${subject} must be a smallint (-32768..32767): ${context}`);
+    }
+    return;
+  }
+  if (declared === "bigint") {
+    if (typeof value === "bigint") {
+      if (value < INT64_MIN || value > INT64_MAX) {
+        throw new TypeError(`${subject} is out of bigint range: ${context}`);
+      }
+      return;
+    }
+    if (typeof value === "number" && Number.isSafeInteger(value)) return;
+    throw new TypeError(`${subject} must be a bigint or safe integer: ${context}`);
+  }
+  if (declared === "real") {
+    if (
+      typeof value !== "number" ||
+      !Number.isFinite(value) ||
+      !Number.isFinite(Math.fround(value))
+    ) {
+      throw new TypeError(`${subject} must be a finite real: ${context}`);
+    }
+    return;
+  }
+  if (!(value instanceof Uint8Array)) {
+    throw new TypeError(`${subject} must be a Uint8Array (bytea): ${context}`);
+  }
+}
+
+function validateLegacyColumnValue(
   definition: AnyColumn,
   value: unknown,
   context: string,
   label: "Backfill" | "Value",
 ): void {
+  const subject = label === "Backfill" ? "Backfill value" : "Value";
   if (definition.sqlDomain !== undefined) {
     try {
       normalizeSqlDomainValue(definition.sqlDomain, value);
@@ -605,7 +825,7 @@ function validateDeclaredColumnValue(
         : typeof value === definition.type;
   if (!matches) {
     const expected = definition.integer ? "safe integer" : definition.type;
-    throw new TypeError(`${label} value must be a ${expected}: ${context}`);
+    throw new TypeError(`${subject} must be a ${expected}: ${context}`);
   }
   if (
     definition.enumValues !== undefined &&
@@ -613,9 +833,22 @@ function validateDeclaredColumnValue(
     !definition.enumValues.includes(value)
   ) {
     throw new TypeError(
-      `${label} value must be one of: ${definition.enumValues.join(", ")} (${context})`,
+      `${subject} must be one of: ${definition.enumValues.join(", ")} (${context})`,
     );
   }
+}
+
+function validateDeclaredColumnValue(
+  definition: AnyColumn,
+  value: unknown,
+  context: string,
+  label: "Backfill" | "Value",
+): void {
+  if (definition.sqlDomain === undefined && definition.declaredTypeName !== undefined) {
+    validateDeclaredTypeValue(definition.declaredTypeName, value, context, label);
+    return;
+  }
+  validateLegacyColumnValue(definition, value, context, label);
 }
 
 export function table<
@@ -695,17 +928,73 @@ export function table(
         `A column cannot have both enum restrictions and a SQL domain: ${name}.${columnName}`,
       );
     }
+    if (definition.declaredTypeName !== undefined) {
+      const declared: unknown = definition.declaredTypeName;
+      if (declared === "smallint" || declared === "bigint") {
+        if (
+          definition.type !== "number" ||
+          !definition.integer ||
+          definition.sqlDomain !== undefined
+        ) {
+          throw new TypeError(
+            `Invalid ${declared.toUpperCase()} column metadata: ${name}.${columnName}`,
+          );
+        }
+      } else if (declared === "real") {
+        if (
+          definition.type !== "number" ||
+          definition.integer ||
+          definition.sqlDomain !== undefined
+        ) {
+          throw new TypeError(`Invalid REAL column metadata: ${name}.${columnName}`);
+        }
+      } else if (declared === "bytea") {
+        if (
+          definition.type !== "string" ||
+          definition.sqlDomain !== undefined ||
+          definition.enumValues !== undefined
+        ) {
+          throw new TypeError(`Invalid BYTEA column metadata: ${name}.${columnName}`);
+        }
+      } else {
+        throw new TypeError(
+          `Unknown declared column type: ${String(declared)} (${name}.${columnName})`,
+        );
+      }
+    }
     const backfill = definition.backfillValue;
+    const nativeBackfill = definition.nativeBackfillValue;
     if (backfill !== undefined && typeof backfill !== "function") {
       validateDeclaredColumnValue(definition, backfill, `${name}.${columnName}`, "Backfill");
     }
-    if (backfill !== undefined && definition.isNullable) {
+    if (nativeBackfill !== undefined && typeof nativeBackfill !== "function") {
+      validateDeclaredColumnValue(definition, nativeBackfill, `${name}.${columnName}`, "Backfill");
+    }
+    if ((backfill !== undefined || nativeBackfill !== undefined) && definition.isNullable) {
       throw new TypeError(
         `A nullable column needs no backfill: ${name}.${columnName}. Rows without it already read NULL.`,
       );
     }
+    if (definition.nativeDefaultValue !== undefined) {
+      if (definition.declaredTypeName !== "bigint" && definition.declaredTypeName !== "bytea") {
+        throw new TypeError(
+          `Native default literal is only valid on BIGINT or BYTEA columns: ${name}.${columnName}`,
+        );
+      }
+      validateDeclaredColumnValue(
+        definition,
+        definition.nativeDefaultValue,
+        `${name}.${columnName}`,
+        "Value",
+      );
+    }
     if (definition.generatedSpec !== undefined) {
-      if (definition.defaultSpec !== undefined || backfill !== undefined) {
+      if (
+        definition.defaultSpec !== undefined ||
+        definition.nativeDefaultValue !== undefined ||
+        backfill !== undefined ||
+        nativeBackfill !== undefined
+      ) {
         throw new TypeError(
           `A generated column cannot also have a default or backfill: ${name}.${columnName}`,
         );
@@ -734,6 +1023,12 @@ export function table(
       },
       spec,
     );
+    if (spec.kind === "autoincrement" && definition.declaredTypeName === "real") {
+      throw new TypeError(`Auto-increment cannot be used on a REAL column: ${columnName}`);
+    }
+    if (spec.kind === "literal" && definition.declaredTypeName !== undefined) {
+      validateDeclaredColumnValue(definition, spec.value, `${name}.${columnName}`, "Value");
+    }
     if (spec.kind === "literal" && definition.sqlDomain !== undefined) {
       normalizeSqlDomainValue(definition.sqlDomain, spec.value);
     }
@@ -800,6 +1095,67 @@ export function table(
       throw new TypeError(`CHECK ${check.name} in table ${name} has no expression`);
     }
   }
+  const rawIndexes = options.indexes ?? [];
+  const indexNames = new Set<string>();
+  const indexes: TableIndex[] = [];
+  for (const index of rawIndexes) {
+    validateSchemaName(index.name, "Index");
+    if (indexNames.has(index.name)) {
+      throw new TypeError(`Duplicate index in table ${name}: ${index.name}`);
+    }
+    indexNames.add(index.name);
+    if (index.unique !== undefined && typeof index.unique !== "boolean") {
+      throw new TypeError(`Index ${index.name} unique option must be a boolean`);
+    }
+    const rawIndexColumns: unknown = index.columns;
+    if (!Array.isArray(rawIndexColumns) || index.columns.length === 0) {
+      throw new TypeError(`Index ${index.name} in table ${name} needs at least one column`);
+    }
+    const seenIndexColumns = new Set<string>();
+    const copiedColumns: TableIndexColumn[] = [];
+    for (const entry of index.columns) {
+      const columnName = typeof entry === "string" ? entry : entry.column;
+      if (typeof columnName !== "string") {
+        throw new TypeError(`Index ${index.name} in table ${name} has an invalid column entry`);
+      }
+      validateSchemaName(columnName, "Index column");
+      if (!(columnName in columns)) {
+        throw new TypeError(`Index ${index.name} names an unknown column: ${name}.${columnName}`);
+      }
+      if (seenIndexColumns.has(columnName)) {
+        throw new TypeError(
+          `Index ${index.name} in table ${name} columns must be distinct: ${columnName}`,
+        );
+      }
+      seenIndexColumns.add(columnName);
+      if (typeof entry === "string") {
+        copiedColumns.push(entry);
+      } else {
+        const direction: unknown = entry.direction;
+        if (direction !== undefined && direction !== "asc" && direction !== "desc") {
+          throw new TypeError(
+            `Index ${index.name} direction must be "asc" or "desc": ${JSON.stringify(direction)}`,
+          );
+        }
+        const nulls: unknown = entry.nulls;
+        if (nulls !== undefined && nulls !== "first" && nulls !== "last") {
+          throw new TypeError(
+            `Index ${index.name} nulls ordering must be "first" or "last": ${JSON.stringify(nulls)}`,
+          );
+        }
+        copiedColumns.push({
+          column: columnName,
+          ...(direction === undefined ? {} : { direction }),
+          ...(nulls === undefined ? {} : { nulls }),
+        });
+      }
+    }
+    indexes.push({
+      name: index.name,
+      columns: copiedColumns,
+      ...(index.unique === undefined ? {} : { unique: index.unique }),
+    });
+  }
   return {
     kind: "table",
     name,
@@ -807,6 +1163,7 @@ export function table(
     primaryKey,
     foreignKeys,
     checks,
+    indexes,
     "~standard": {
       version: 1,
       vendor: "minnow",
@@ -819,7 +1176,11 @@ export function table(
         for (const [columnName, definition] of entries) {
           const columnValue = row[columnName];
           if (columnValue === undefined) {
-            if (!definition.isNullable && definition.defaultSpec === undefined) {
+            if (
+              !definition.isNullable &&
+              definition.defaultSpec === undefined &&
+              definition.nativeDefaultValue === undefined
+            ) {
               issues.push({ message: `Missing non-nullable column`, path: [columnName] });
             }
             continue;
@@ -836,7 +1197,7 @@ export function table(
             const message =
               definition.enumValues !== undefined && typeof columnValue === "string"
                 ? `Expected one of: ${definition.enumValues.join(", ")}`
-                : definition.sqlDomain === undefined
+                : definition.sqlDomain === undefined && definition.declaredTypeName === undefined
                   ? `Expected ${definition.integer ? "safe integer" : definition.type}`
                   : error instanceof Error
                     ? error.message
@@ -850,7 +1211,16 @@ export function table(
         for (const key of Object.keys(row)) {
           if (!(key in columns)) issues.push({ message: "Unknown column", path: [key] });
         }
-        return issues.length > 0 ? { issues } : { value: row };
+        if (issues.length > 0) return { issues };
+        let copied: Record<string, unknown> | undefined;
+        for (const [columnName, definition] of entries) {
+          const columnValue = row[columnName];
+          if (definition.declaredTypeName === "bytea" && columnValue instanceof Uint8Array) {
+            copied ??= { ...row };
+            copied[columnName] = new Uint8Array(columnValue);
+          }
+        }
+        return { value: copied ?? row };
       },
     },
   };
@@ -942,7 +1312,10 @@ export function view<const TName extends string, TColumns extends Record<string,
     if (columnDefinition.isUnique) {
       throw new TypeError(`A view column cannot be a unique key: ${name}.${columnName}`);
     }
-    if (columnDefinition.defaultSpec !== undefined) {
+    if (
+      columnDefinition.defaultSpec !== undefined ||
+      columnDefinition.nativeDefaultValue !== undefined
+    ) {
       throw new TypeError(`A view column cannot have a default: ${name}.${columnName}`);
     }
     if (columnDefinition.generatedSpec !== undefined) {
@@ -978,6 +1351,15 @@ export function schema<TTables extends readonly AnyTable[], TViews extends reado
       throw new TypeError(`Duplicate name in schema: ${definition.name}`);
     }
     names.add(definition.name);
+  }
+  const seenIndexNames = new Set<string>();
+  for (const definition of tables) {
+    for (const index of definition.indexes ?? []) {
+      if (names.has(index.name) || seenIndexNames.has(index.name)) {
+        throw new TypeError(`Duplicate name in schema: ${index.name}`);
+      }
+      seenIndexNames.add(index.name);
+    }
   }
   for (const definition of tables) {
     const declaredNames = new Set<string>();
@@ -1020,6 +1402,7 @@ export function schema<TTables extends readonly AnyTable[], TViews extends reado
           child === undefined ||
           child.type !== parent?.type ||
           child.integer !== parent.integer ||
+          child.declaredTypeName !== parent.declaredTypeName ||
           JSON.stringify(child.sqlDomain ?? null) !== JSON.stringify(parent.sqlDomain ?? null)
         ) {
           throw new TypeError(
@@ -1155,15 +1538,36 @@ export type TableOf<TSchema extends AnySchema, TName extends TableName<TSchema>>
 export type BatchColumnName<TSchema extends AnySchema, TName extends TableName<TSchema>> =
   ErasedSchema<TSchema> extends true ? string : keyof TableOf<TSchema, TName>["columns"] & string;
 
+type BatchColumnValue<TColumn extends AnyColumn> = Extract<ColumnValue<TColumn>, BatchValue>;
+type BatchColumnInputValue<TColumn extends AnyColumn> = Extract<
+  ColumnInputValue<TColumn>,
+  BatchValue
+>;
+
+type LegacyBatchInsertRow<TTable extends AnyTable> = {
+  [K in RequiredInsertKeys<TTable>]: BatchColumnInputValue<TTable["columns"][K]>;
+} & {
+  [K in OptionalInsertKeys<TTable>]?: BatchColumnInputValue<TTable["columns"][K]>;
+};
+
+type LegacyBatchReadRow<TTable extends AnyTable> = {
+  [K in keyof TTable["columns"]]: BatchColumnValue<TTable["columns"][K]>;
+};
+
+type LegacyBatchUpdateChanges<TTable extends AnyTable> = {
+  [K in keyof TTable["columns"] as K extends GeneratedKeys<TTable> ? never : K]?:
+    BatchColumnInputValue<TTable["columns"][K]> | undefined;
+};
+
 /** The columnar form of `InferInsertRow`: one vector per column, optional where the row is. */
 export interface ColumnarInsertBatch<TTable extends AnyTable> {
   readonly columns: {
     readonly [K in RequiredInsertKeys<TTable>]: ReadonlyArray<
-      ColumnInputValue<TTable["columns"][K]>
+      BatchColumnInputValue<TTable["columns"][K]>
     >;
   } & {
     readonly [K in OptionalInsertKeys<TTable>]?: ReadonlyArray<
-      ColumnInputValue<TTable["columns"][K]>
+      BatchColumnInputValue<TTable["columns"][K]>
     >;
   };
   /** Per row, whether the column was omitted (takes its default) rather than set to NULL. */
@@ -1175,16 +1579,16 @@ export interface ColumnarInsertBatch<TTable extends AnyTable> {
 export type BatchInsertInput<TSchema extends AnySchema, TName extends TableName<TSchema>> =
   ErasedSchema<TSchema> extends true
     ? InsertBatchInput
-    : | ReadonlyArray<InferInsertRow<TableOf<TSchema, TName>>>
+    : | ReadonlyArray<LegacyBatchInsertRow<TableOf<TSchema, TName>>>
       | ColumnarInsertBatch<TableOf<TSchema, TName>>;
 
 /** One row for `insert`, `upsert`, or a buffered writer's `add`. */
 export type BatchInsertRow<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true ? BatchRow : InferInsertRow<TableOf<TSchema, TName>>;
+  ErasedSchema<TSchema> extends true ? BatchRow : LegacyBatchInsertRow<TableOf<TSchema, TName>>;
 
 /** What `readTable` returns per row. */
 export type BatchReadRow<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true ? DatabaseRow : InferRow<TableOf<TSchema, TName>>;
+  ErasedSchema<TSchema> extends true ? DatabaseRow : LegacyBatchReadRow<TableOf<TSchema, TName>>;
 
 /**
  * The key a batch write addresses a row by: the `.unique()` column or a one-column table-level
@@ -1198,8 +1602,8 @@ type BatchKey<TTable extends AnyTable> = TTable["primaryKey"] extends readonly [
 ]
   ? never
   : TTable["primaryKey"] extends readonly [infer TOnly extends keyof TTable["columns"]]
-    ? NonNullable<ColumnValue<TTable["columns"][TOnly]>>
-    : NonNullable<ScalarUniqueKeyValue<TTable>>;
+    ? NonNullable<BatchColumnValue<TTable["columns"][TOnly]>>
+    : NonNullable<Extract<ScalarUniqueKeyValue<TTable>, BatchValue>>;
 
 /** One key value for `update` and `delete`. */
 export type BatchKeyValue<TSchema extends AnySchema, TName extends TableName<TSchema>> =
@@ -1211,7 +1615,7 @@ export type BatchKeyValue<TSchema extends AnySchema, TName extends TableName<TSc
 export type BatchUpdateChanges<TSchema extends AnySchema, TName extends TableName<TSchema>> =
   ErasedSchema<TSchema> extends true
     ? Readonly<Record<string, BatchValue>>
-    : InferUpdateChanges<TableOf<TSchema, TName>>;
+    : LegacyBatchUpdateChanges<TableOf<TSchema, TName>>;
 
 /** What `updateBatch` takes: typed keys and one vector per changed column. */
 export type BatchUpdateInput<TSchema extends AnySchema, TName extends TableName<TSchema>> =
@@ -1220,8 +1624,8 @@ export type BatchUpdateInput<TSchema extends AnySchema, TName extends TableName<
     : {
         readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>>;
         readonly changes: {
-          readonly [K in keyof InferUpdateChanges<TableOf<TSchema, TName>>]?: ReadonlyArray<
-            Exclude<InferUpdateChanges<TableOf<TSchema, TName>>[K], undefined>
+          readonly [K in keyof LegacyBatchUpdateChanges<TableOf<TSchema, TName>>]?: ReadonlyArray<
+            Exclude<LegacyBatchUpdateChanges<TableOf<TSchema, TName>>[K], undefined>
           >;
         };
       };
@@ -1237,7 +1641,7 @@ export type BatchConflictWhere<TTable extends AnyTable> = {
   [K in keyof TTable["columns"] & string]: {
     readonly column: K;
     readonly operator: ComparisonOperator;
-    readonly value: ColumnInputValue<TTable["columns"][K]>;
+    readonly value: BatchColumnInputValue<TTable["columns"][K]>;
   };
 }[keyof TTable["columns"] & string];
 
@@ -1270,6 +1674,8 @@ export type MigrationStep =
       definition: AnyColumn;
       /** Frozen here: a generator runs once, so every reader of a given row agrees. */
       backfill?: boolean | number | string | Date;
+      /** Frozen 1.0 native backfill value (`bigint` or `Uint8Array`). */
+      nativeBackfill?: bigint | Uint8Array;
     }
   | { kind: "rename-column"; tableName: string; from: string; to: string }
   | { kind: "widen-nullable"; tableName: string; columnName: string }
@@ -1287,6 +1693,8 @@ export type MigrationStep =
       tableName: string;
       columnName: string;
       defaultValue: ColumnDefault | null;
+      /** 1.0 native literal default (`bigint` or `Uint8Array`), or `null` when cleared. */
+      nativeDefaultValue?: bigint | Uint8Array | null;
     }
   | {
       kind: "alter-generated";
@@ -1300,6 +1708,10 @@ export type MigrationStep =
       tableName: string;
       foreignKeys: ReturnType<typeof declaredForeignKeys>;
     }
+  /** Creates a declarative secondary index on an existing or newly created table. */
+  | { kind: "create-index"; tableName: string; index: NormalizedTableIndex }
+  /** Destructive: drops a secondary index removed from a managed table. See `isDestructiveStep`. */
+  | { kind: "drop-index"; tableName: string; indexName: string }
   /**
    * A view is derived and disposable: nothing is stored under it, so replacing its body loses no
    * data and needs none of the proofs a table alteration needs. `replace` covers both creating a
@@ -1413,8 +1825,8 @@ function orderedForCreation(tables: readonly AnyTable[]): readonly AnyTable[] {
  */
 export function isDestructiveStep(
   step: MigrationStep,
-): step is Extract<MigrationStep, { kind: "drop-column" | "drop-table" }> {
-  return step.kind === "drop-column" || step.kind === "drop-table";
+): step is Extract<MigrationStep, { kind: "drop-column" | "drop-table" | "drop-index" }> {
+  return step.kind === "drop-column" || step.kind === "drop-table" || step.kind === "drop-index";
 }
 
 /**
@@ -1506,11 +1918,18 @@ function assertColumnRenamable(
  * Freezes a column's backfill. A generator runs exactly once — here, while the migration is being
  * planned — so the catalog stores a value rather than a function and no two readers can disagree.
  */
-function resolveBackfill(definition: AnyColumn): boolean | number | string | Date | undefined {
+function resolveBackfill(
+  definition: AnyColumn,
+  validateDeclared?: (definition: AnyColumn, value: unknown) => void,
+): boolean | number | string | Date | undefined {
   const declared = definition.backfillValue;
   if (declared === undefined) return undefined;
   const value = typeof declared === "function" ? declared() : declared;
-  validateDeclaredColumnValue(definition, value, "added column", "Backfill");
+  if (definition.declaredTypeName !== undefined && validateDeclared !== undefined) {
+    validateDeclared(definition, value);
+  } else {
+    validateLegacyColumnValue(definition, value, "added column", "Backfill");
+  }
   return value;
 }
 
@@ -1661,15 +2080,16 @@ export function planMigration(
   definition: SchemaDefinition<readonly AnyTable[]>,
   options: PlanMigrationOptions = {},
 ): MigrationPlan {
-  const coerceBackfill = (options as PlanMigrationOptions & NativeBackfillOptions)[
-    coerceMigrationBackfill
-  ];
+  const opts = options as PlanMigrationOptions & NativeBackfillOptions;
+  const coerceBackfill = opts[coerceMigrationBackfill];
+  const nativeHooks = opts[planNativeSchema];
   const steps: MigrationStep[] = [];
   const currentByName = new Map(catalog.tables.map((record) => [record.name, record]));
   for (const tableDefinition of orderedForCreation(definition.tables)) {
     const record = currentByName.get(tableDefinition.name);
     if (record === undefined) {
       steps.push({ kind: "create-table", table: tableDefinition });
+      nativeHooks?.onCreateTable(tableDefinition, steps);
       continue;
     }
     const recordColumnsByName = new Map(
@@ -1677,11 +2097,12 @@ export function planMigration(
     );
     const definedNames = new Set(Object.keys(tableDefinition.columns));
     const renameSources = new Set<string>();
+    const renamedColumns = new Map<string, string>();
     for (const [columnName, columnDefinition] of Object.entries(tableDefinition.columns)) {
       const from = columnDefinition.renamedFromName;
-      let existing = recordColumnsByName.get(columnName);
+      let existing = recordColumnsByName.get(columnName) as ExtendedCatalogColumn | undefined;
       if (existing === undefined && from !== undefined) {
-        const source = recordColumnsByName.get(from);
+        const source = recordColumnsByName.get(from) as ExtendedCatalogColumn | undefined;
         if (source !== undefined) {
           if (renameSources.has(from)) {
             throw new TypeError(
@@ -1699,6 +2120,7 @@ export function planMigration(
             to: columnName,
           });
           renameSources.add(from);
+          renamedColumns.set(from, columnName);
           existing = source;
         }
       }
@@ -1708,8 +2130,13 @@ export function planMigration(
             `Generated columns cannot be added to an existing table without rewriting its rows: ${tableDefinition.name}.${columnName}`,
           );
         }
-        const backfill = resolveBackfill(columnDefinition);
-        if (!columnDefinition.isNullable && backfill === undefined) {
+        const backfill = resolveBackfill(columnDefinition, nativeHooks?.validateDeclaredBackfill);
+        const nativeBackfill = nativeHooks?.resolveNativeBackfill(columnDefinition);
+        if (
+          !columnDefinition.isNullable &&
+          backfill === undefined &&
+          nativeBackfill === undefined
+        ) {
           throw new TypeError(
             `Added columns must be nullable, or carry a backfill: ${tableDefinition.name}.${columnName}`,
           );
@@ -1725,6 +2152,7 @@ export function planMigration(
           columnName,
           definition: columnDefinition,
           ...(backfill === undefined ? {} : { backfill }),
+          ...(nativeBackfill === undefined ? {} : { nativeBackfill }),
         });
         continue;
       }
@@ -1733,6 +2161,7 @@ export function planMigration(
           `Column types cannot change: ${tableDefinition.name}.${columnName} is ${existing.type}, schema says ${columnDefinition.type}`,
         );
       }
+      nativeHooks?.checkDeclaredType(existing, columnDefinition, tableDefinition.name, columnName);
       if (
         (existing.integer === true) !== columnDefinition.integer ||
         JSON.stringify(existing.sqlDomain ?? null) !==
@@ -1749,25 +2178,36 @@ export function planMigration(
             kind(columnDefinition.withoutTimeZone === true),
         );
       }
-      if (existing.backfill === undefined && columnDefinition.backfillValue !== undefined) {
+      const existingBackfill = existing.nativeBackfill ?? existing.backfill;
+      const definedBackfill =
+        columnDefinition.nativeBackfillValue ?? columnDefinition.backfillValue;
+      if (existingBackfill === undefined && definedBackfill !== undefined) {
         throw new TypeError(
           `Backfills cannot be added after a column exists: ${tableDefinition.name}.${columnName}`,
         );
       }
-      if (existing.backfill !== undefined && columnDefinition.backfillValue === undefined) {
+      if (existingBackfill !== undefined && definedBackfill === undefined) {
         throw new TypeError(`Backfills cannot be removed: ${tableDefinition.name}.${columnName}`);
       }
       if (
-        existing.backfill !== undefined &&
-        columnDefinition.backfillValue !== undefined &&
-        typeof columnDefinition.backfillValue !== "function" &&
-        !backfillsEqual(
-          existing.backfill,
-          coerceBackfill?.(columnName, columnDefinition, columnDefinition.backfillValue) ??
-            columnDefinition.backfillValue,
-        )
+        existingBackfill !== undefined &&
+        definedBackfill !== undefined &&
+        typeof definedBackfill !== "function"
       ) {
-        throw new TypeError(`Backfills cannot change: ${tableDefinition.name}.${columnName}`);
+        const nativeMatch = nativeHooks?.backfillsEqual(existingBackfill, definedBackfill);
+        const matches =
+          nativeMatch ??
+          backfillsEqual(
+            existingBackfill,
+            coerceBackfill?.(
+              columnName,
+              columnDefinition,
+              definedBackfill as boolean | number | string | Date,
+            ) ?? definedBackfill,
+          );
+        if (!matches) {
+          throw new TypeError(`Backfills cannot change: ${tableDefinition.name}.${columnName}`);
+        }
       }
       const existingEnum = existing.enumValues;
       const definedEnum = columnDefinition.enumValues;
@@ -1823,7 +2263,14 @@ export function planMigration(
           columnName,
         });
       }
-      if (!columnDefaultsEqual(existing.defaultValue, columnDefinition.defaultSpec)) {
+      const defaultsMatch =
+        columnDefaultsEqual(existing.defaultValue, columnDefinition.defaultSpec) &&
+        (nativeHooks === undefined ||
+          nativeHooks.nativeValuesEqual(
+            existing.nativeDefault,
+            columnDefinition.nativeDefaultValue,
+          ));
+      if (!defaultsMatch) {
         const wasAuto = existing.defaultValue?.kind === "autoincrement";
         const isAuto = columnDefinition.defaultSpec?.kind === "autoincrement";
         if (wasAuto !== isAuto) {
@@ -1841,6 +2288,11 @@ export function planMigration(
             tableName: tableDefinition.name,
             columnName,
             defaultValue: columnDefinition.defaultSpec ?? null,
+            ...(columnDefinition.nativeDefaultValue !== undefined
+              ? { nativeDefaultValue: columnDefinition.nativeDefaultValue }
+              : existing.nativeDefault !== undefined
+                ? { nativeDefaultValue: null }
+                : {}),
           });
         }
       }
@@ -1860,9 +2312,11 @@ export function planMigration(
         });
       }
     }
+    const indexPlan = nativeHooks?.planTableIndexes(record, tableDefinition, renamedColumns, steps);
+    const recordAfterIndexDrops = indexPlan?.recordAfterIndexDrops ?? record;
     for (const columnRecord of record.columns) {
       if (definedNames.has(columnRecord.name) || renameSources.has(columnRecord.name)) continue;
-      assertColumnDroppable(record, columnRecord);
+      assertColumnDroppable(recordAfterIndexDrops, columnRecord);
       steps.push({
         kind: "drop-column",
         tableName: tableDefinition.name,
@@ -1890,6 +2344,7 @@ export function planMigration(
       throw new TypeError(`Primary key order cannot change: ${tableDefinition.name}`);
     }
     planConstraintChanges(record, tableDefinition, steps);
+    indexPlan?.emitCreates();
   }
   if (options.schemaOwnsDatabase === true) {
     const declaredTables = new Set(definition.tables.map(({ name }) => name));

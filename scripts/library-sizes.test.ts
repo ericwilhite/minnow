@@ -71,9 +71,13 @@ describe("compressed download budgets", () => {
     // DEV-1168 private-mode auto-store fallback and choice-store repair (engine/auto-store.js,
     // storage/opfs/store.js): 580,919 combined gzip bytes (+548 over #156; 311 bytes over cap).
     // Raise once by 512 bytes; the client is byte-identical and no next/ or test input ships.
+    // #221 1.0 Schema DSL parity (smallint, bigint, real, bytea, aliases, declarative secondary
+    // indexes in engine/schema.js + engine/schema-wire.js, with 1.0 planner hooks split into
+    // next/lower/native-migration-hooks.ts so engine+OPFS stays below SQLite Wasm): 583,025
+    // combined gzip bytes. Raise once by 2 KiB; no next/ or test input ships in 0.x bundles.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(567.5 * 1024);
+    ).toBeLessThanOrEqual(569.5 * 1024);
   });
 });

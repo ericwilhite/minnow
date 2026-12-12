@@ -65,6 +65,18 @@ for (const seed of seedsFor("next-catalog-semantic-fields", [0xb790, 0xb791]))
         record: { ...table.indexes[0], directions: ["desc"] },
       },
       {
+        kind: "index",
+        id: 11,
+        field: "indexManaged",
+        record: { ...table.indexes[0], managed: true },
+      },
+      {
+        kind: "index",
+        id: 12,
+        field: "indexNulls",
+        record: { ...table.indexes[0], nulls: ["last"] },
+      },
+      {
         kind: "check",
         id: 5,
         field: "dependencies",

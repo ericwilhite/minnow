@@ -153,6 +153,10 @@ export interface IndexDef {
   readonly role: "primary" | "unique" | "secondary" | "foreignKey";
   /** Declaration only: physical index keys remain ascending; mixed ordering still sorts. */
   readonly directions?: ReadonlyArray<"asc" | "desc">;
+  /** Declaration only: NULL placement per key column; omitted uses PG defaults (ASC LAST, DESC FIRST). */
+  readonly nulls?: ReadonlyArray<"first" | "last">;
+  /** Only schema-owned indexes may be removed implicitly by an authoritative migration. */
+  readonly managed?: boolean;
   /** Invalid nonunique indexes retain their identity but cannot answer queries. Writes scan
    * instead after the shipped term limit is exceeded. Old snapshots keep their ready catalog. */
   readonly invalid?: true;

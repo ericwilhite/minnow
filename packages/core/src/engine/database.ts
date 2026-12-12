@@ -13343,6 +13343,24 @@ export class MinnowDatabase<TSchema extends AnySchema = UntypedSchema> {
     // single compare-and-swap, so a migration costs one catalog write per changed table however
     // many tables or steps the schema carries. A concurrent creator or migrator still fails
     // explicitly through createTable's uniqueness check or the revision conflict.
+    for (const declared of definition.tables) {
+      if ((declared.indexes?.length ?? 0) > 0) {
+        throw new TypeError(
+          `Declarative secondary indexes on ${declared.name} require MinnowDB 1.0 (not supported by 0.x migrate())`,
+        );
+      }
+      for (const [columnName, column] of Object.entries(declared.columns)) {
+        if (
+          column.declaredTypeName !== undefined ||
+          column.nativeDefaultValue !== undefined ||
+          column.nativeBackfillValue !== undefined
+        ) {
+          throw new TypeError(
+            `Column ${declared.name}.${columnName} (${column.declaredTypeName ?? column.type}) requires MinnowDB 1.0 (not supported by 0.x migrate())`,
+          );
+        }
+      }
+    }
     const initialProof = await this.#catalogMutations.readProof();
     const records = initialProof.records;
     const plan = planMigration(toCatalog(records), definition, {
@@ -13361,7 +13379,9 @@ export class MinnowDatabase<TSchema extends AnySchema = UntypedSchema> {
           .map((step) =>
             step.kind === "drop-table"
               ? `table ${step.tableName}`
-              : `column ${step.tableName}.${step.columnName}`,
+              : step.kind === "drop-index"
+                ? `index ${step.tableName}.${step.indexName}`
+                : `column ${step.tableName}.${step.columnName}`,
           )
           .join(", ");
         throw new TypeError(

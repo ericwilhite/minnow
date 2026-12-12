@@ -19,6 +19,7 @@ import { PlanningError, unsupported } from "./errors.js";
 import { sqlTypeName } from "./result.js";
 import {
   boolLiteral,
+  bytesLiteral,
   decimalLiteral,
   floatLiteral,
   integerLiteral,
@@ -144,6 +145,59 @@ function typeName(type: PhysicalType): string {
   return sqlTypeOf(type) ?? type.kind;
 }
 
+function parseByteaInput(text: string): Uint8Array {
+  if (text.startsWith("\\x")) {
+    const hex = text.slice(2);
+    if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/u.test(hex)) {
+      throw new PlanningError(`invalid input syntax for type bytea`, "22P02");
+    }
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return bytes;
+  }
+  const encoder = new TextEncoder();
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === undefined) break;
+    if (ch === "\\") {
+      const next = text[i + 1];
+      if (next === "\\") {
+        out.push(0x5c);
+        i += 1;
+        continue;
+      }
+      const d1 = text[i + 1];
+      const d2 = text[i + 2];
+      const d3 = text[i + 3];
+      if (
+        d1 !== undefined &&
+        d2 !== undefined &&
+        d3 !== undefined &&
+        d1 >= "0" &&
+        d1 <= "3" &&
+        d2 >= "0" &&
+        d2 <= "7" &&
+        d3 >= "0" &&
+        d3 <= "7"
+      ) {
+        out.push(Number.parseInt(d1 + d2 + d3, 8));
+        i += 3;
+        continue;
+      }
+      throw new PlanningError(`invalid input syntax for type bytea`, "22P02");
+    }
+    const codePoint = text.codePointAt(i);
+    if (codePoint === undefined) break;
+    const unit = String.fromCodePoint(codePoint);
+    if (codePoint > 0xffff) i += 1;
+    for (const byte of encoder.encode(unit)) out.push(byte);
+  }
+  return Uint8Array.from(out);
+}
+
 /**
  * A pending constant as a constant of `type`: folded when lowering knows the value exactly, else
  * cast by the executor in `context` (an assignment never truncates: 22001, review finding 4).
@@ -174,6 +228,8 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
       if (!/^(?:\{[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}\}|[0-9a-f]{4}(?:-?[0-9a-f]{4}){7})$/iu.test(text))
         throw new PlanningError(`invalid input syntax for type uuid: "${text}"`, "22P02");
       return castTo(textLiteral(text), type, assignment);
+    case "bytes":
+      return bytesLiteral(parseByteaInput(text));
     case "text":
       return type.maxLength === undefined
         ? textLiteral(text, type)

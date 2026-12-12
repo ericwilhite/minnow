@@ -6854,9 +6854,9 @@ export const FTS_CODEC_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader14 barrier",
-  "writer14 barrier",
-  "manifest17 barrier",
+  "reader15 barrier",
+  "writer15 barrier",
+  "manifest18 barrier",
   "commit body10",
   "wide sequence preserved",
   "checksummed roundtrip",
@@ -7150,6 +7150,8 @@ export const CATALOG_SEMANTIC_FIELDS_REACH = [
   "autoIncrement",
   "identityAlways",
   "directions",
+  "indexManaged",
+  "indexNulls",
   "dependencies",
   "outputs",
   "viewDependencies",

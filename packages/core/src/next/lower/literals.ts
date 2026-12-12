@@ -149,6 +149,16 @@ export function textLiteral(value: string, type: PhysicalType = { kind: "text" }
   };
 }
 
+export function bytesLiteral(value: Uint8Array): ScalarExpr {
+  const type: PhysicalType = { kind: "bytes" };
+  const bytes = new Uint8Array(value);
+  return {
+    op: "literal",
+    type,
+    value: flat(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) }),
+  };
+}
+
 /** A date in days since 2000-01-01, including PostgreSQL's infinity sentinels. */
 export function dateLiteral(days: number): ScalarExpr {
   const type: PhysicalType = { kind: "date" };

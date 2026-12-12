@@ -2,7 +2,6 @@
 import { declaredForeignKeys, type AnyTable, type MigrationStep } from "../../engine/schema.js";
 type AnyColumn = AnyTable["columns"][string];
 import { defaultSourceOf } from "../access/catalog-default-source.js";
-import type { ColumnDefinition } from "../../engine/catalog-mutations.js";
 import type { CatalogChange, CatalogView, TableInput } from "../access/catalog.js";
 import type { Lowerer, LoweringContext } from "./lowerer.js";
 import {
@@ -14,17 +13,27 @@ import {
   tableInput,
   validateRules,
 } from "./ddl.js";
-import { declaredColumnType } from "./columns.js";
+import { declaredColumnType, type FrontEndColumn } from "./columns.js";
 import { decimalBackfillText } from "./catalog-schema.js";
 import { PlanningError, unsupported } from "./errors.js";
-import { samePhysicalType } from "../types.js";
+import { floatLiteral, integerLiteral } from "./literals.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
+import type { FlatVector } from "../vector/vector.js";
 
-function front(name: string, column: AnyColumn): ColumnDefinition {
+function front(name: string, column: AnyColumn): FrontEndColumn {
   return {
     name,
     type: column.type,
     nullable: column.isNullable,
     ...(column.integer ? { integer: true } : {}),
+    ...(column.declaredTypeName === undefined
+      ? {}
+      : {
+          declaredTypeName: column.declaredTypeName as Exclude<
+            FrontEndColumn["declaredTypeName"],
+            undefined
+          >,
+        }),
     ...(column.sqlDomain === undefined ? {} : { sqlDomain: column.sqlDomain }),
     ...(column.withoutTimeZone === undefined ? {} : { withoutTimeZone: true }),
     ...(column.defaultSpec === undefined ? {} : { defaultValue: column.defaultSpec }),
@@ -33,13 +42,70 @@ function front(name: string, column: AnyColumn): ColumnDefinition {
   };
 }
 
-/** Compare a re-declared NUMERIC backfill in the same form as `inspectCatalog` reads it. */
+function nativeDefaultSql(value: bigint | Uint8Array): string {
+  if (typeof value === "bigint") return value.toString();
+  let hex = "";
+  for (let i = 0; i < value.byteLength; i += 1) {
+    hex += (value[i] ?? 0).toString(16).padStart(2, "0");
+  }
+  return `'\\x${hex}'`;
+}
+
+function nativeMissingVector(value: bigint | number | Uint8Array, type: PhysicalType): FlatVector {
+  if (type.kind === "int64") {
+    if (typeof value !== "bigint" && typeof value !== "number") {
+      throw new PlanningError("Invalid bigint backfill", "22P02");
+    }
+    const n = typeof value === "bigint" ? value : BigInt(value);
+    const literal = integerLiteral(n, type);
+    if (literal?.op !== "literal") {
+      throw new PlanningError("value out of range for type bigint", "22003");
+    }
+    return literal.value;
+  }
+  if (type.kind === "float32") {
+    const rounded = Math.fround(value as number);
+    if (!Number.isFinite(rounded)) {
+      throw new PlanningError("value out of range: overflow", "22003");
+    }
+    const literal = floatLiteral(rounded, type);
+    if (literal.op !== "literal") {
+      throw new PlanningError("Invalid real backfill", "XX000");
+    }
+    return literal.value;
+  }
+  if (type.kind === "bytes") {
+    const bytes = new Uint8Array(value as Uint8Array);
+    return {
+      form: "flat",
+      type,
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) },
+    };
+  }
+  throw new PlanningError(`Unsupported native backfill type ${type.kind}`, "XX000");
+}
+
+function relationExists(catalog: CatalogView, name: string): boolean {
+  return (
+    catalog.tableByName(name) !== undefined ||
+    catalog.views.some((view) => view.name === name) ||
+    catalog.sequences.some((sequence) => sequence.name === name) ||
+    catalog.tables.some((table) => table.indexes.some((index) => index.name === name))
+  );
+}
+
+/** Compare a re-declared NUMERIC or REAL backfill in the same form as `inspectCatalog` reads it. */
 export function migrationBackfill(
   name: string,
   column: AnyColumn,
   value: boolean | number | string | Date,
   catalog: CatalogView,
 ): boolean | number | string | Date {
+  if (column.declaredTypeName === "real" && typeof value === "number") {
+    return Math.fround(value);
+  }
   if (column.sqlDomain?.kind !== "numeric") return value;
   const definition = front(name, column);
   const { type } = declaredColumnType(definition, name, catalog);
@@ -49,40 +115,76 @@ export function migrationBackfill(
 
 function create(def: AnyTable, catalog: CatalogView): CatalogChange {
   const unique = Object.entries(def.columns).find(([, column]) => column.isUnique)?.[0];
+  const entries = Object.entries(def.columns);
+  const nativeDefaults = new Map<string, bigint | Uint8Array>();
+  const nativeBackfills = new Map<string, bigint | number | Uint8Array>();
+  const built = tableInput(
+    {
+      name: def.name,
+      managed: true,
+      columns: entries.map(([name, column]) => {
+        if (column.nativeDefaultValue !== undefined) {
+          nativeDefaults.set(name, column.nativeDefaultValue);
+        }
+        if (column.nativeBackfillValue !== undefined) {
+          const resolved =
+            typeof column.nativeBackfillValue === "function"
+              ? column.nativeBackfillValue()
+              : column.nativeBackfillValue;
+          nativeBackfills.set(name, resolved);
+          return front(name, column);
+        }
+        const backfill = column.backfillValue;
+        if (backfill !== undefined && column.declaredTypeName === "real") {
+          const resolved = typeof backfill === "function" ? backfill() : backfill;
+          nativeBackfills.set(name, resolved as number);
+          return front(name, column);
+        }
+        return {
+          ...front(name, column),
+          ...(backfill === undefined
+            ? {}
+            : { backfill: typeof backfill === "function" ? backfill() : backfill }),
+        };
+      }),
+      checks: def.checks,
+      ...(def.primaryKey.length
+        ? { compositePrimaryKey: def.primaryKey }
+        : unique === undefined
+          ? {}
+          : { uniqueKey: unique }),
+      foreignKeys: declaredForeignKeys(def).map((key) => ({
+        name: key.name,
+        columns: key.columns,
+        column: key.columns[0] ?? "",
+        parentTable: key.parentTable,
+        parentColumns: key.parentColumns,
+        onDelete: key.onDelete,
+        enforced: key.enforced,
+      })),
+    },
+    catalog,
+    "schema",
+  );
+  if (nativeDefaults.size === 0 && nativeBackfills.size === 0) {
+    return { kind: "createTable", table: built };
+  }
+  const patchedColumns = built.columns.map((column) => {
+    const nativeDefault = nativeDefaults.get(column.name);
+    const nativeBackfill = nativeBackfills.get(column.name);
+    if (nativeDefault === undefined && nativeBackfill === undefined) return column;
+    return {
+      ...column,
+      ...(nativeDefault === undefined ? {} : { defaultSql: nativeDefaultSql(nativeDefault) }),
+      ...(nativeBackfill === undefined
+        ? {}
+        : { missing: nativeMissingVector(nativeBackfill, column.type) }),
+    };
+  });
+  const patched: TableInput = { ...built, columns: patchedColumns };
   return {
     kind: "createTable",
-    table: tableInput(
-      {
-        name: def.name,
-        managed: true,
-        columns: Object.entries(def.columns).map(([name, column]) => {
-          const backfill = column.backfillValue;
-          return {
-            ...front(name, column),
-            ...(backfill === undefined
-              ? {}
-              : { backfill: typeof backfill === "function" ? backfill() : backfill }),
-          };
-        }),
-        checks: def.checks,
-        ...(def.primaryKey.length
-          ? { compositePrimaryKey: def.primaryKey }
-          : unique === undefined
-            ? {}
-            : { uniqueKey: unique }),
-        foreignKeys: declaredForeignKeys(def).map((key) => ({
-          name: key.name,
-          columns: key.columns,
-          column: key.columns[0] ?? "",
-          parentTable: key.parentTable,
-          parentColumns: key.parentColumns,
-          onDelete: key.onDelete,
-          enforced: key.enforced,
-        })),
-      },
-      catalog,
-      "schema",
-    ),
+    table: nativeDefaults.size > 0 ? validateRules(patched, catalog) : patched,
   };
 }
 export function lowerMigrationStep(
@@ -137,6 +239,47 @@ export function lowerMigrationStep(
   const table = catalog.tableByName(step.tableName);
   if (!table) throw new PlanningError(`relation "${step.tableName}" does not exist`, "42P01");
   if (step.kind === "drop-table") return { kind: "dropTable", tableId: table.id };
+  if (step.kind === "create-index") {
+    schemaName(step.index.name);
+    if (relationExists(catalog, step.index.name)) {
+      throw new PlanningError(`relation "${step.index.name}" already exists`, "42P07");
+    }
+    const columnIds = step.index.columns.map((entry) => {
+      const column = table.columns.find((candidate) => candidate.name === entry.name);
+      if (!column) {
+        throw new PlanningError(
+          `column "${entry.name}" named in index ${step.index.name} does not exist`,
+          "42703",
+        );
+      }
+      return column.id;
+    });
+    const hasExplicitNulls = step.index.columns.some((entry) => entry.nulls !== undefined);
+    return {
+      kind: "createIndex",
+      index: {
+        name: step.index.name,
+        tableId: table.id,
+        columnIds,
+        directions: step.index.columns.map((entry) => entry.direction),
+        ...(hasExplicitNulls
+          ? {
+              nulls: step.index.columns.map(
+                (entry) => entry.nulls ?? (entry.direction === "desc" ? "first" : "last"),
+              ),
+            }
+          : {}),
+        managed: true,
+        unique: step.index.unique,
+        role: "secondary",
+      },
+    };
+  }
+  if (step.kind === "drop-index") {
+    const index = table.indexes.find((entry) => entry.name === step.indexName);
+    if (!index) return null;
+    return { kind: "dropIndex", indexId: index.id };
+  }
   const { input, columns } = currentInput(table);
   if (step.kind === "rename-column" || step.kind === "drop-column") {
     const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -185,8 +328,10 @@ export function lowerMigrationStep(
     if (step.definition.generatedSpec)
       throw unsupported("alterTable", "adding a stored generated column requires a rewrite");
     const declaration = front(step.columnName, step.definition);
-    const widths =
-      declaration.type === "number" && !declaration.sqlDomain
+    const widths: FrontEndColumn =
+      declaration.type === "number" &&
+      !declaration.sqlDomain &&
+      declaration.declaredTypeName === undefined
         ? {
             ...declaration,
             declaredTypeName: declaration.integer
@@ -199,20 +344,31 @@ export function lowerMigrationStep(
       `${table.name}.${step.columnName}`,
       catalog,
     );
-    const defaultSource = defaultSourceOf(step.definition.defaultSpec);
+    const nativeDefault = step.definition.nativeDefaultValue;
+    const defaultSource =
+      nativeDefault !== undefined ? undefined : defaultSourceOf(step.definition.defaultSpec);
+    const defaultSql =
+      nativeDefault !== undefined
+        ? nativeDefaultSql(nativeDefault)
+        : defaultSqlOf(step.definition.defaultSpec, step.columnName);
+    const missing =
+      step.nativeBackfill !== undefined
+        ? nativeMissingVector(step.nativeBackfill, type)
+        : step.backfill === undefined
+          ? null
+          : type.kind === "float32"
+            ? nativeMissingVector(step.backfill as number, type)
+            : missingValue({ ...widths, backfill: step.backfill }, type, catalog);
     columns.push({
       name: step.columnName,
       type,
       declared,
       nullable: step.definition.isNullable,
-      defaultSql: defaultSqlOf(step.definition.defaultSpec, step.columnName),
+      defaultSql,
       ...(defaultSource === undefined ? {} : { defaultSource }),
       generatedSql: null,
       identitySequence: null,
-      missing:
-        step.backfill === undefined
-          ? null
-          : missingValue({ ...widths, backfill: step.backfill }, type, catalog),
+      missing,
       ...backfillMetadata(step.backfill, type),
       ...(step.definition.enumValues ? { allowedValues: step.definition.enumValues } : {}),
     });
@@ -244,12 +400,19 @@ export function lowerMigrationStep(
       case "alter-default": {
         const { defaultSource: _source, ...rest } = column;
         void _source;
-        const defaultSource = defaultSourceOf(step.defaultValue ?? undefined);
-        columns[position] = {
-          ...rest,
-          defaultSql: defaultSqlOf(step.defaultValue ?? undefined, column.name),
-          ...(defaultSource === undefined ? {} : { defaultSource }),
-        };
+        if (step.nativeDefaultValue !== undefined && step.nativeDefaultValue !== null) {
+          columns[position] = {
+            ...rest,
+            defaultSql: nativeDefaultSql(step.nativeDefaultValue),
+          };
+        } else {
+          const defaultSource = defaultSourceOf(step.defaultValue ?? undefined);
+          columns[position] = {
+            ...rest,
+            defaultSql: defaultSqlOf(step.defaultValue ?? undefined, column.name),
+            ...(defaultSource === undefined ? {} : { defaultSource }),
+          };
+        }
         break;
       }
       case "set-auto-increment": {

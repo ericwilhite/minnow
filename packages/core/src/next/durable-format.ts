@@ -16,14 +16,14 @@
  * The native vocabulary/profile guard below catches an unassigned vocabulary extension.
  * The independent native writer ledger also guards read-optional fields before acquisition.
  */
-/** Shared reference-table envelope; the manifest also carries its logical format version17. */
+/** Shared reference-table envelope; the manifest also carries its logical format version18. */
 export const METADATA_ENVELOPE_VERSION = 1;
 /** Root reader capability; incompatible nested bytes advance this or the exact manifest barrier. */
-export const DURABLE_READER_VERSION = 14;
-export const MANIFEST_FORMAT_VERSION = 17;
+export const DURABLE_READER_VERSION = 15;
+export const MANIFEST_FORMAT_VERSION = 18;
 export const ROOT_SLOT_HEADER_BYTES = 16;
 /** Profile8 escape: two independently checked u32 capability selectors precede the manifest. */
-export const DURABLE_WRITER_VERSION = 14;
+export const DURABLE_WRITER_VERSION = 15;
 export const ROOT_SLOT_CAPABILITY_BYTES = 8;
 export const ROOT_SLOT_EXTENSION_TAG = 7;
 export const ROOT_SLOT_PAYLOAD_OFFSET = ROOT_SLOT_HEADER_BYTES + ROOT_SLOT_CAPABILITY_BYTES;
@@ -452,6 +452,8 @@ export const CATALOG_RECORD_SCHEMAS = {
     "invalid:b~!",
     "keyLimit:s~!",
     "directions:[s]~!",
+    "managed:b~!",
+    "nulls:[s]~!",
   ],
   foreignKey: [
     "id:u",
@@ -1106,6 +1108,7 @@ Object.freeze(LARGE_CODEC);
  * profile10 records stable column/index identities in ROW body9 under manifest13.
  * profile14 records whether a committed request returned rows, in its commit body10 request and
  * its manifest17 ledger outcome.
+ * profile15 records optional index `managed` ownership and `nulls` placement in index catalog records.
  * older development bindings are not supported predecessors (AGENTS.md).
  */
 export const NATIVE_READER_PROFILES: Readonly<
@@ -1125,6 +1128,7 @@ export const NATIVE_READER_PROFILES: Readonly<
   12: Object.freeze({ manifest: 15, vocabulary: 1157799046 }),
   13: Object.freeze({ manifest: 16, vocabulary: 1761946078 }),
   14: Object.freeze({ manifest: 17, vocabulary: 2099132724 }),
+  15: Object.freeze({ manifest: 18, vocabulary: 1626587138 }),
 });
 
 /** Required rewrite capability includes even fields that are optional for reading.
@@ -1137,6 +1141,7 @@ export const NATIVE_WRITER_PROFILES: typeof NATIVE_READER_PROFILES = Object.free
   12: Object.freeze({ manifest: 15, vocabulary: 1157799046 }),
   13: Object.freeze({ manifest: 16, vocabulary: 1761946078 }),
   14: Object.freeze({ manifest: 17, vocabulary: 2099132724 }),
+  15: Object.freeze({ manifest: 18, vocabulary: 1626587138 }),
 });
 
 function canonicalVocabulary(value: unknown): string {

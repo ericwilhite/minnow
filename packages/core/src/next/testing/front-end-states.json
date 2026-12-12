@@ -11,6 +11,16 @@
   },
   {
     "file": "database.ts",
+    "message": "Declarative secondary indexes on X require MinnowDB 1.0 (not supported by 0.x migrate())",
+    "state": "0A000"
+  },
+  {
+    "file": "database.ts",
+    "message": "Column X.X (X) requires MinnowDB 1.0 (not supported by 0.x migrate())",
+    "state": "0A000"
+  },
+  {
+    "file": "database.ts",
     "message": "Unsupported column type: X",
     "state": "0A000"
   },

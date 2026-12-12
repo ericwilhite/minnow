@@ -9,8 +9,10 @@ import {
 } from "../../engine/schema.js";
 import {
   coerceMigrationBackfill,
+  planNativeSchema,
   type NativeBackfillOptions,
 } from "../../engine/migration-backfill.js";
+import { nativeMigrationHooks } from "../lower/native-migration-hooks.js";
 import type { WritePath } from "../access/write-path.js";
 import type { StatementPlanner } from "./planner.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
@@ -48,6 +50,7 @@ export async function migrateCatalog(
       schemaOwnsDatabase: options.schemaOwnsDatabase === true,
       [coerceMigrationBackfill]: (name, column, value) =>
         migrationBackfill(name, column, value, transaction.catalog),
+      [planNativeSchema]: nativeMigrationHooks,
     };
     const plan = planMigration(inspectCatalog(transaction.catalog), definition, planningOptions);
     if (options.allowDestructive !== true && plan.steps.some(isDestructiveStep))

@@ -7307,6 +7307,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
               role: "secondary",
               ...(index.keyLimit === undefined ? {} : { keyLimit: index.keyLimit }),
               ...(index.directions === undefined ? {} : { directions: index.directions }),
+              ...(index.nulls === undefined ? {} : { nulls: index.nulls }),
+              ...(index.managed === undefined ? {} : { managed: index.managed }),
             },
           });
           const newId = created.id ?? index.id;

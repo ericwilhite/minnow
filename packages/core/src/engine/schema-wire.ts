@@ -7,11 +7,14 @@ import {
   type AnyTable,
   type MigrationStep,
   type AnyView,
+  type NormalizedTableIndex,
   type ReferentialAction,
   type SchemaColumnType,
+  type SchemaDeclaredType,
   type SchemaDefinition,
   type TableCheck,
   type TableForeignKey,
+  type TableIndex,
 } from "./schema.js";
 
 /**
@@ -25,10 +28,12 @@ export interface WireColumn {
   readonly isNullable: boolean;
   readonly isUnique: boolean;
   readonly integer?: true;
+  readonly declaredTypeName?: SchemaDeclaredType;
   readonly sqlDomain?: SqlDomain;
   /** `column.timestamp()`; absent, as in a frame written before it, for `column.datetime()`. */
   readonly withoutTimeZone?: true;
   readonly defaultSpec?: ColumnDefault;
+  readonly nativeDefaultValue?: bigint | Uint8Array;
   readonly generatedSpec?: ColumnGenerated;
   readonly renamedFromName?: string;
   readonly reference?: {
@@ -40,6 +45,7 @@ export interface WireColumn {
   readonly enumValues?: readonly string[];
   /** Already frozen by planning, so the wire carries a value and never a generator. */
   readonly backfillValue?: boolean | number | string | Date;
+  readonly nativeBackfillValue?: bigint | Uint8Array;
 }
 
 export interface WireTable {
@@ -49,6 +55,8 @@ export interface WireTable {
   readonly foreignKeys?: readonly TableForeignKey[];
   /** Absent rather than empty so a frame written without the field stays readable. */
   readonly checks?: readonly TableCheck[];
+  /** Absent rather than empty so a frame written without the field stays readable. */
+  readonly indexes?: readonly TableIndex[];
 }
 
 export interface WireView {
@@ -78,6 +86,7 @@ export type WireMigrationStep =
       tableName: string;
       columnName: string;
       defaultValue: ColumnDefault | null;
+      nativeDefaultValue?: bigint | Uint8Array | null;
     }
   | {
       kind: "alter-generated";
@@ -90,14 +99,23 @@ export type WireMigrationStep =
       tableName: string;
       foreignKeys: Extract<MigrationStep, { kind: "alter-foreign-keys" }>["foreignKeys"];
     }
+  | { kind: "create-index"; tableName: string; index: NormalizedTableIndex }
+  | { kind: "drop-index"; tableName: string; indexName: string }
   | { kind: "replace-view"; view: WireView }
   | { kind: "drop-view"; viewName: string };
 
 type AnyColumn = AnyTable["columns"][string];
 
+function cloneNativeValue(value: bigint | Uint8Array): bigint | Uint8Array {
+  return value instanceof Uint8Array ? new Uint8Array(value) : value;
+}
+
 function serializeColumn(
   definition: AnyColumn,
-  frozen?: { readonly backfillValue?: boolean | number | string | Date },
+  frozen?: {
+    readonly backfillValue?: boolean | number | string | Date;
+    readonly nativeBackfillValue?: bigint | Uint8Array;
+  },
 ): WireColumn {
   const backfillValue =
     frozen === undefined
@@ -105,16 +123,34 @@ function serializeColumn(
         ? definition.backfillValue()
         : definition.backfillValue
       : frozen.backfillValue;
+  const rawNativeBackfill =
+    frozen === undefined
+      ? typeof definition.nativeBackfillValue === "function"
+        ? definition.nativeBackfillValue()
+        : definition.nativeBackfillValue
+      : frozen.nativeBackfillValue;
+  const nativeBackfillValue =
+    rawNativeBackfill === undefined
+      ? undefined
+      : typeof rawNativeBackfill === "number"
+        ? BigInt(rawNativeBackfill)
+        : cloneNativeValue(rawNativeBackfill);
   return {
     type: definition.type,
     isNullable: definition.isNullable,
     isUnique: definition.isUnique,
     ...(definition.integer ? { integer: true } : {}),
+    ...(definition.declaredTypeName === undefined
+      ? {}
+      : { declaredTypeName: definition.declaredTypeName }),
     ...(definition.sqlDomain === undefined
       ? {}
       : { sqlDomain: structuredClone(definition.sqlDomain) }),
     ...(definition.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
     ...(definition.defaultSpec === undefined ? {} : { defaultSpec: { ...definition.defaultSpec } }),
+    ...(definition.nativeDefaultValue === undefined
+      ? {}
+      : { nativeDefaultValue: cloneNativeValue(definition.nativeDefaultValue) }),
     ...(definition.generatedSpec === undefined
       ? {}
       : { generatedSpec: { ...definition.generatedSpec } }),
@@ -124,10 +160,12 @@ function serializeColumn(
     ...(definition.reference === undefined ? {} : { reference: { ...definition.reference } }),
     ...(definition.enumValues === undefined ? {} : { enumValues: [...definition.enumValues] }),
     ...(backfillValue === undefined ? {} : { backfillValue }),
+    ...(nativeBackfillValue === undefined ? {} : { nativeBackfillValue }),
   };
 }
 
 function serializeTable(definition: AnyTable): WireTable {
+  const indexes = definition.indexes ?? [];
   return {
     name: definition.name,
     columns: Object.fromEntries(
@@ -143,6 +181,17 @@ function serializeTable(definition: AnyTable): WireTable {
     ...(definition.checks.length === 0
       ? {}
       : { checks: definition.checks.map((check) => ({ ...check })) }),
+    ...(indexes.length === 0
+      ? {}
+      : {
+          indexes: indexes.map((index) => ({
+            name: index.name,
+            columns: index.columns.map((entry) =>
+              typeof entry === "string" ? entry : { ...entry },
+            ),
+            ...(index.unique === undefined ? {} : { unique: index.unique }),
+          })),
+        }),
   };
 }
 
@@ -188,10 +237,12 @@ export function serializeMigrationSteps(steps: readonly MigrationStep[]): WireMi
           kind: "add-column",
           tableName: step.tableName,
           columnName: step.columnName,
-          definition: serializeColumn(
-            step.definition,
-            step.backfill === undefined ? {} : { backfillValue: step.backfill },
-          ),
+          definition: serializeColumn(step.definition, {
+            ...(step.backfill === undefined ? {} : { backfillValue: step.backfill }),
+            ...(step.nativeBackfill === undefined
+              ? {}
+              : { nativeBackfillValue: step.nativeBackfill }),
+          }),
         };
       case "replace-view":
         return { kind: "replace-view", view: serializeView(step.view) };
@@ -212,9 +263,13 @@ function deserializeColumn(wire: WireColumn): AnyColumn {
     isNullable: wire.isNullable,
     isUnique: wire.isUnique,
     integer: wire.integer === true,
+    ...(wire.declaredTypeName === undefined ? {} : { declaredTypeName: wire.declaredTypeName }),
     ...(wire.sqlDomain === undefined ? {} : { sqlDomain: structuredClone(wire.sqlDomain) }),
     ...(wire.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
     ...(wire.defaultSpec === undefined ? {} : { defaultSpec: wire.defaultSpec }),
+    ...(wire.nativeDefaultValue === undefined
+      ? {}
+      : { nativeDefaultValue: wire.nativeDefaultValue }),
     ...(wire.generatedSpec === undefined ? {} : { generatedSpec: wire.generatedSpec }),
     ...(wire.renamedFromName === undefined ? {} : { renamedFromName: wire.renamedFromName }),
     ...(wire.reference === undefined
@@ -222,6 +277,9 @@ function deserializeColumn(wire: WireColumn): AnyColumn {
       : { reference: { ...wire.reference, enforced: wire.reference.enforced !== false } }),
     ...(wire.enumValues === undefined ? {} : { enumValues: wire.enumValues }),
     ...(wire.backfillValue === undefined ? {} : { backfillValue: wire.backfillValue }),
+    ...(wire.nativeBackfillValue === undefined
+      ? {}
+      : { nativeBackfillValue: wire.nativeBackfillValue }),
   });
 }
 
@@ -235,6 +293,17 @@ function deserializeTable(wire: WireTable): AnyTable {
   const options = {
     ...(wire.foreignKeys === undefined ? {} : { foreignKeys: structuredClone(wire.foreignKeys) }),
     ...(wire.checks === undefined ? {} : { checks: wire.checks.map((check) => ({ ...check })) }),
+    ...(wire.indexes === undefined
+      ? {}
+      : {
+          indexes: wire.indexes.map((index) => ({
+            name: index.name,
+            columns: index.columns.map((entry) =>
+              typeof entry === "string" ? entry : { ...entry },
+            ),
+            ...(index.unique === undefined ? {} : { unique: index.unique }),
+          })),
+        }),
   };
   return wire.primaryKey === undefined
     ? table(wire.name, columns, options)

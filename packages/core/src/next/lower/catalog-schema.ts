@@ -4,6 +4,7 @@ import type { ColumnDefault } from "../../storage/types.js";
 import { compileDefaultExpression, compileWithDeclaredTypes } from "../../engine/query.js";
 import type { CatalogView, ColumnDef } from "../access/catalog.js";
 import { readDefaultLiteral } from "../access/catalog-default-source.js";
+import { INT64_MAX, INT64_MIN } from "../types.js";
 import { int64At } from "../vector/int64.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import { formatDate, PG_EPOCH_UNIX_MICROS } from "../temporal.js";
@@ -20,43 +21,103 @@ export function decimalBackfillText(data: DecimalData): string {
   return `${n < 0n ? "-" : ""}${scale === 0 ? digits : `${digits.slice(0, end)}.${digits.slice(end)}`}`;
 }
 
-function backfill(column: ColumnDef): boolean | number | string | Date | undefined {
+function decodeHexByteaLiteral(sql: string): Uint8Array | undefined {
+  const match = /^'\\x((?:[0-9a-fA-F]{2})*)'$/u.exec(sql);
+  if (match === null) return undefined;
+  const hex = match[1] ?? "";
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function backfill(column: ColumnDef): {
+  readonly backfill?: boolean | number | string | Date;
+  readonly nativeBackfill?: bigint | Uint8Array;
+} {
   const value = column.missing;
-  if (!value || (value.validity !== null && ((value.validity[0] ?? 0) & 1) === 0)) return undefined;
-  if (column.backfillNegativeZero) return -0;
+  if (!value || (value.validity !== null && ((value.validity[0] ?? 0) & 1) === 0)) return {};
+  if (column.backfillNegativeZero) return { backfill: -0 };
   const data = value.data;
   switch (data.layout) {
     case "bool":
-      return data.values[0] === 1;
-    case "i32":
-      return column.type.kind === "date" ? formatDate(data.values[0] ?? 0) : data.values[0];
+      return { backfill: data.values[0] === 1 };
+    case "i32": {
+      const value = data.values[0];
+      if (value === undefined) return {};
+      return {
+        backfill: column.type.kind === "date" ? formatDate(value) : value,
+      };
+    }
     case "f32":
-    case "f64":
-      return data.values[0];
+    case "f64": {
+      const value = data.values[0];
+      return value === undefined ? {} : { backfill: value };
+    }
     case "varlen":
-      return decodeUtf8(data, 0);
+      if (column.type.kind === "bytes") {
+        return {
+          nativeBackfill: data.bytes.slice(
+            data.offsets[0] ?? 0,
+            data.offsets[1] ?? data.bytes.length,
+          ),
+        };
+      }
+      return { backfill: decodeUtf8(data, 0) };
     case "int64": {
       const n = int64At(data.values, 0);
-      return column.type.kind === "timestamp"
-        ? new Date(Number((n + PG_EPOCH_UNIX_MICROS) / 1000n))
-        : Number.isSafeInteger(Number(n))
-          ? Number(n)
-          : n.toString();
+      if (column.type.kind === "timestamp") {
+        return { backfill: new Date(Number((n + PG_EPOCH_UNIX_MICROS) / 1000n)) };
+      }
+      if (
+        column.type.kind === "int64" &&
+        column.declared.declaredTypeName?.toLowerCase() === "bigint"
+      ) {
+        return { nativeBackfill: n };
+      }
+      return { backfill: Number.isSafeInteger(Number(n)) ? Number(n) : n.toString() };
     }
     case "decimal":
-      return decimalBackfillText(data);
+      return { backfill: decimalBackfillText(data) };
     case "interval":
-      return formatSqlInterval(data.months[0] ?? 0, data.days[0] ?? 0, int64At(data.micros, 0));
+      return {
+        backfill: formatSqlInterval(
+          data.months[0] ?? 0,
+          data.days[0] ?? 0,
+          int64At(data.micros, 0),
+        ),
+      };
     case "fixed16":
-      return [...data.bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+      return {
+        backfill: [...data.bytes].map((byte) => byte.toString(16).padStart(2, "0")).join(""),
+      };
   }
 }
-function defaultOf(column: ColumnDef): ColumnDefault | undefined {
-  if (column.identitySequence !== null) return { kind: "autoincrement" };
-  if (column.defaultSql === null) return undefined;
-  if (column.defaultSource === "expression") return { kind: "expression", sql: column.defaultSql };
+
+function defaultOf(column: ColumnDef): {
+  readonly defaultValue?: ColumnDefault;
+  readonly nativeDefault?: bigint | Uint8Array;
+} {
+  if (column.identitySequence !== null) return { defaultValue: { kind: "autoincrement" } };
+  if (column.defaultSql === null) return {};
+  if (column.defaultSource === "expression")
+    return { defaultValue: { kind: "expression", sql: column.defaultSql } };
   if (column.defaultSource !== undefined)
-    return { kind: "literal", value: readDefaultLiteral(column.defaultSource, column.defaultSql) };
+    return {
+      defaultValue: {
+        kind: "literal",
+        value: readDefaultLiteral(column.defaultSource, column.defaultSql),
+      },
+    };
+  if (column.type.kind === "int64" && /^[+-]?\d+$/u.test(column.defaultSql)) {
+    const parsed = BigInt(column.defaultSql);
+    if (parsed >= INT64_MIN && parsed <= INT64_MAX) return { nativeDefault: parsed };
+  }
+  if (column.type.kind === "bytes") {
+    const bytes = decodeHexByteaLiteral(column.defaultSql);
+    if (bytes !== undefined) return { nativeDefault: bytes };
+  }
   const expression = compileWithDeclaredTypes(() =>
     compileDefaultExpression(column.defaultSql ?? "NULL"),
   );
@@ -68,12 +129,13 @@ function defaultOf(column: ColumnDef): ColumnDefault | undefined {
       typeof expression.value === "boolean" ||
       expression.value instanceof Date)
   )
-    return { kind: "literal", value: expression.value };
-  return { kind: "expression", sql: column.defaultSql };
+    return { defaultValue: { kind: "literal", value: expression.value } };
+  return { defaultValue: { kind: "expression", sql: column.defaultSql } };
 }
+
 export function inspectCatalog(catalog: CatalogView): SchemaCatalog {
   const column = (def: ColumnDef, siblings: readonly ColumnDef[]): CatalogColumn => {
-    const value = defaultOf(def),
+    const defaults = defaultOf(def),
       missing = backfill(def);
     return {
       id: String(def.id),
@@ -81,8 +143,8 @@ export function inspectCatalog(catalog: CatalogView): SchemaCatalog {
       ...def.declared,
       nullable: def.nullable,
       isAutoIncrementing: def.identitySequence !== null,
-      ...(value === undefined ? {} : { defaultValue: value }),
-      ...(missing === undefined ? {} : { backfill: missing }),
+      ...defaults,
+      ...missing,
       ...(def.allowedValues === undefined ? {} : { enumValues: def.allowedValues }),
       ...(def.generatedSql === null
         ? {}
@@ -171,9 +233,12 @@ export function inspectCatalog(catalog: CatalogView): SchemaCatalog {
             name: index.name,
             unique: index.unique,
             state: index.invalid ? ("invalid" as const) : ("ready" as const),
+            ...(index.role === "unique" ? { constraintOwned: true as const } : {}),
+            ...(index.managed === true ? { managed: true as const } : {}),
             columns: index.columnIds.map((id, i) => ({
               name: table.columns.find((column) => column.id === id)?.name ?? "",
               direction: index.directions?.[i] ?? ("asc" as const),
+              ...(index.nulls?.[i] === undefined ? {} : { nulls: index.nulls[i] }),
             })),
           })),
       };
