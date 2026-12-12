@@ -5,9 +5,9 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedsFor } from "../../../testing/seeds.js";
-import { MinnowDatabase } from "../../owner/database.js";
-import { MemoryBackend } from "../../storage/memory-store.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 
 function sqlStateOf(error: unknown): string | null {
   if (typeof error === "object" && error !== null) {
@@ -178,14 +178,27 @@ describe("1.0 text & extremum kernels vs PGlite", () => {
     await expectSameSqlState("SELECT SPLIT_PART('a-b', '-', 0)", "22023");
     await expectSameSqlState("SELECT CHR(0)", "54000");
     await expectSameSqlState("SELECT CHR(-1)", "22023");
+    await expectSameSqlState("SELECT CHR(1114112)", "54000");
+    await expectSameSqlState("SELECT CHR(55296)", "54000");
     await expectSameSqlState("SELECT FORMAT('%I', NULL)", "22004");
     await expectSameSqlState("SELECT FORMAT('%s %s', 'only_one')", "22023");
 
+    // Positional width in FORMAT, Unicode sharp-s UPPER, and large ASCII LPAD/RPAD/REPLACE
+    await expectSame(`
+      SELECT
+        FORMAT('%*1$s', 5, 'hi') AS fmt_pos_w,
+        FORMAT('%-*1$s|', 5, 'hi') AS fmt_pos_lw,
+        UPPER('straße') AS upper_ss,
+        LENGTH(LPAD('x', 5000000, 'y')) AS lpad_5m,
+        LENGTH(REPLACE(REPEAT('a', 2000000), 'a', '1234567890')) AS replace_20m
+    `);
+
     // Max output size guard (54000) prevents unbounded heap allocation before allocating:
     for (const sql of [
-      "SELECT REPEAT('abcdefgh', 5000000)",
-      "SELECT LPAD('x', 20000000, 'y')",
-      "SELECT RPAD('x', 20000000, 'y')",
+      "SELECT REPEAT('abcdefgh', 10000000)",
+      "SELECT LPAD('x', 100000000, 'y')",
+      "SELECT RPAD('x', 100000000, 'y')",
+      "SELECT FORMAT('%100000000s', 'a')",
     ]) {
       let state: string | null = null;
       try {

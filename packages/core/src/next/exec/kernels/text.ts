@@ -7,7 +7,6 @@
  * expanding functions (`repeat`, `lpad`, `rpad`, `replace`, `concat`, `format`) never cause
  * unbounded JS heap growth.
  */
-import { minimallyQuoteSqlIdentifier } from "../../../engine/sql-quote.js";
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
 import { int64At, MAX_SAFE } from "../../vector/int64.js";
@@ -37,8 +36,21 @@ import {
   type OutputArena,
 } from "./vectors.js";
 
-/** Maximum single-row or batch varlen text output (16 MiB) before SQLSTATE 54000 refusal. */
-export const MAX_TEXT_OUTPUT_BYTES = 16 * 1024 * 1024;
+/** Maximum single-row or batch varlen text output (64 MiB) before SQLSTATE 54000 refusal. */
+export const MAX_TEXT_OUTPUT_BYTES = 64 * 1024 * 1024;
+
+/** PostgreSQL 18 keywords that require quoting in quote_ident / format('%I'). */
+const QUOTED_IDENT_KEYWORDS = new Set(
+  "all analyse analyze and any array as asc asymmetric authorization between bigint binary bit boolean both case cast char character check coalesce collate collation column concurrently constraint create cross current_catalog current_date current_role current_schema current_time current_timestamp current_user dec decimal default deferrable desc distinct do else end except exists extract false fetch float for foreign freeze from full grant greatest group grouping having ilike in initially inner inout int integer intersect interval into is isnull join json json_array json_arrayagg json_exists json_object json_objectagg json_query json_scalar json_serialize json_table json_value lateral leading least left like limit localtime localtimestamp merge_action national natural nchar none normalize not notnull null nullif numeric offset on only or order out outer overlaps overlay placing position precision primary real references returning right row select session_user setof similar smallint some substring symmetric system_user table tablesample then time timestamp to trailing treat trim true union unique user using values varchar variadic verbose when where window with xmlattributes xmlconcat xmlelement xmlexists xmlforest xmlnamespaces xmlparse xmlpi xmlroot xmlserialize xmltable".split(
+    " ",
+  ),
+);
+
+function minimallyQuoteSqlIdentifier(identifier: string): string {
+  return /^[a-z_][a-z0-9_]*$/.test(identifier) && !QUOTED_IDENT_KEYWORDS.has(identifier)
+    ? identifier
+    : `"${identifier.replaceAll('"', '""')}"`;
+}
 
 const EMPTY = new Uint8Array(0);
 const UTF8_DECODER = new TextDecoder();
@@ -364,11 +376,11 @@ function padPg(str: string, targetLen: number, fill: string, left: boolean, fn: 
   const fillChars = codePointsOf(fill);
   if (fillChars.length === 0) return str;
   const need = targetLen - src.length;
-  // Bound output bytes BEFORE allocating pad buffer.
-  const maxCharBytes = Math.max(1, Math.ceil(utf8ByteLength(fill) / fillChars.length)) * 4;
-  checkTextLimit(utf8ByteLength(str) + need * Math.min(4, maxCharBytes), fn);
   const fullCopies = Math.floor(need / fillChars.length);
   const rem = need % fillChars.length;
+  const remBytes = rem === 0 ? 0 : utf8ByteLength(fillChars.slice(0, rem).join(""));
+  // Bound exact UTF-8 output bytes BEFORE allocating pad buffer.
+  checkTextLimit(utf8ByteLength(str) + fullCopies * utf8ByteLength(fill) + remBytes, fn);
   const padStr = fill.repeat(fullCopies) + fillChars.slice(0, rem).join("");
   const result = left ? padStr + str : str + padStr;
   checkTextLimit(utf8ByteLength(result), fn);
@@ -419,18 +431,25 @@ function formatPg(template: string, vectors: readonly Vector[], row: number): st
       cursor = pct + 2;
       continue;
     }
-    // PostgreSQL format specifier: %[position$][flags][width]type
-    const m = /^%(?:(\d+)\$)?(-)?(\*|\d+)?([sIL])/u.exec(template.slice(pct));
+    // PostgreSQL format specifier: %[position$][flags][width]type (width may be * or *n$)
+    const m = /^%(?:(\d+)\$)?(-)?(\*(?:(\d+)\$)?|\d+)?([sIL])/u.exec(template.slice(pct));
     if (m === null)
       throw new ExecutionError(
         "unterminated format() type specifier",
         "MINNOW_INVALID_PARAMETER",
         "22023",
       );
-    const [, posStr, minusFlag, widthSpec, kind] = m;
+    const [, posStr, minusFlag, widthSpec, widthPosStr, kind] = m;
     let width = 0;
-    if (widthSpec === "*") {
-      const wVec = vectors[next];
+    if (widthSpec?.startsWith("*")) {
+      const wIdx = widthPosStr === undefined ? next : Number(widthPosStr) - 1;
+      if (!Number.isSafeInteger(wIdx) || wIdx < 0)
+        throw new ExecutionError(
+          "argument position must be >= 1",
+          "MINNOW_INVALID_PARAMETER",
+          "22023",
+        );
+      const wVec = vectors[wIdx];
       if (wVec === undefined)
         throw new ExecutionError(
           "too few arguments for format()",
@@ -444,7 +463,8 @@ function formatPg(template: string, vectors: readonly Vector[], row: number): st
           "22023",
         );
       width = Number(renderAnySlot(wVec, row));
-      next++;
+      if (widthPosStr === undefined) next = wIdx + 1;
+      else next = Math.max(next, wIdx + 1);
     } else if (widthSpec !== undefined) {
       width = Number(widthSpec);
     }
@@ -557,7 +577,7 @@ class TextOutNode implements Compiled {
         case "lower":
           return readText(a0, row).toLowerCase();
         case "upper":
-          return readText(a0, row).toUpperCase();
+          return readText(a0, row).replace(/ß/g, "ẞ").toUpperCase();
         case "substr": {
           if (!a1) throw new TypeError("substr missing start");
           const start = readInt32(a1, row);
@@ -680,8 +700,8 @@ class TextOutNode implements Compiled {
           if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
             throw new ExecutionError(
               "requested character too large for encoding",
-              "MINNOW_INVALID_PARAMETER",
-              "22023",
+              "MINNOW_PROGRAM_LIMIT",
+              "54000",
             );
           return String.fromCodePoint(code);
         }

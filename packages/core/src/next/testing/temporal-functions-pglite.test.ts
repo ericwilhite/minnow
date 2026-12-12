@@ -6,9 +6,9 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedsFor } from "../../../testing/seeds.js";
-import { MinnowDatabase } from "../../owner/database.js";
-import { MemoryBackend } from "../../storage/memory-store.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 
 function sqlStateOf(error: unknown): string | null {
   if (typeof error === "object" && error !== null) {
@@ -130,15 +130,27 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
       FROM events ORDER BY id
     `);
 
-    // BC and infinity EXTRACT parity
+    // BC and infinity EXTRACT parity (including decade, century, millennium, timezone, julian)
     await expectSameText(`
       SELECT
         CAST(EXTRACT(YEAR FROM CAST('0001-01-01 BC' AS DATE)) AS TEXT) AS bc_y,
+        CAST(EXTRACT(DECADE FROM CAST('0001-01-01 BC' AS DATE)) AS TEXT) AS bc_dec1,
+        CAST(EXTRACT(DECADE FROM CAST('0002-01-01 BC' AS DATE)) AS TEXT) AS bc_dec2,
+        CAST(EXTRACT(DECADE FROM CAST('0100-01-01 BC' AS DATE)) AS TEXT) AS bc_dec100,
+        CAST(EXTRACT(DECADE FROM CAST('0002-01-01 00:00:00 BC' AS TIMESTAMP)) AS TEXT) AS bc_ts_dec2,
+        CAST(EXTRACT(CENTURY FROM CAST('0001-01-01 BC' AS DATE)) AS TEXT) AS bc_c1,
+        CAST(EXTRACT(CENTURY FROM CAST('0100-01-01 BC' AS DATE)) AS TEXT) AS bc_c100,
+        CAST(EXTRACT(CENTURY FROM CAST('0101-01-01 BC' AS DATE)) AS TEXT) AS bc_c101,
+        CAST(EXTRACT(MILLENNIUM FROM CAST('0001-01-01 BC' AS DATE)) AS TEXT) AS bc_m1,
+        CAST(EXTRACT(MILLENNIUM FROM CAST('1000-01-01 BC' AS DATE)) AS TEXT) AS bc_m1000,
+        CAST(EXTRACT(MILLENNIUM FROM CAST('1001-01-01 BC' AS DATE)) AS TEXT) AS bc_m1001,
         CAST(EXTRACT(CENTURY FROM DATE '2000-01-01') AS TEXT) AS c2000,
         CAST(EXTRACT(CENTURY FROM DATE '2001-01-01') AS TEXT) AS c2001,
         CAST(EXTRACT(YEAR FROM CAST('infinity' AS TIMESTAMP)) AS TEXT) AS inf_y,
         CAST(EXTRACT(MONTH FROM CAST('infinity' AS TIMESTAMP)) AS TEXT) AS inf_m,
-        CAST(EXTRACT(EPOCH FROM CAST('-infinity' AS TIMESTAMPTZ)) AS TEXT) AS ninf_ep
+        CAST(EXTRACT(TIMEZONE FROM CAST('infinity' AS TIMESTAMPTZ)) AS TEXT) AS inf_tz,
+        CAST(EXTRACT(EPOCH FROM CAST('-infinity' AS TIMESTAMPTZ)) AS TEXT) AS ninf_ep,
+        CAST(DATE_PART('julian', TIMESTAMP '2024-03-05 12:00:00') AS TEXT) AS jul_f64
     `);
   });
 
@@ -169,6 +181,8 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         CAST(AGE(TIMESTAMP '2026-03-01 00:00:00', TIMESTAMP '2026-01-31 00:00:00') AS TEXT) AS age_borrow1,
         CAST(AGE(TIMESTAMP '2024-03-01 00:00:00', TIMESTAMP '2024-02-28 00:00:00') AS TEXT) AS age_borrow_leap,
         CAST(AGE(TIMESTAMP '2026-01-02 00:00:00', TIMESTAMP '2026-03-15 12:00:00') AS TEXT) AS age_neg,
+        CAST(AGE(CAST('infinity' AS TIMESTAMP), TIMESTAMP '2020-01-01 00:00:00') AS TEXT) AS age_pos_inf,
+        CAST(AGE(TIMESTAMP '2020-01-01 00:00:00', CAST('infinity' AS TIMESTAMP)) AS TEXT) AS age_neg_inf,
         AGE(TIMESTAMP '2026-01-01 00:00:00') IS NOT NULL AS age_one_arg
     `);
   });
@@ -182,13 +196,42 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'IW DDD Q') AS cal,
         TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'YYYY-MM-DD TZ') AS with_tz,
         TO_CHAR(TIMESTAMP '2026-01-02 00:00:00', 'YYYY-MM-DD TZ') AS no_tz,
+        TO_CHAR(TIMESTAMP '2024-03-05 14:05:09.123456', 'yyyy-mm-dd hh24:mi:ss WW W CC SSSS RM rm bc b.c. am a.m.') AS lower_ext,
+        TO_CHAR(TIMESTAMP '2024-03-05 14:05:09', 'Y,YYY YYY Y IYY IY I IDDD DDth DDTH FXYYYY') AS year_ext,
+        TO_CHAR(CAST('2024-03-05 14:05:09+00' AS TIMESTAMPTZ), 'TZ tz TZH TZM OF') AS tz_ext,
+        TO_CHAR(TIMESTAMP '0044-03-15 00:00:00 BC', 'YYYY CC BC AD B.C. A.D. bc ad') AS bc_ext,
+        TO_CHAR(CAST('infinity' AS TIMESTAMP), 'YYYY-MM-DD') AS inf_to_char,
         TO_CHAR(10::DOUBLE PRECISION, '999.99') AS padded,
         TO_CHAR(10::DOUBLE PRECISION, 'FM999.00') AS trimmed,
         TO_CHAR(-10::DOUBLE PRECISION, '9999.9') AS neg,
         TO_CHAR(10::DOUBLE PRECISION, '00009') AS zeros,
         TO_CHAR(10000::DOUBLE PRECISION, '9,999,999.99') AS grouped,
         TO_CHAR(10::DOUBLE PRECISION, 'S999.99') AS signed,
+        TO_CHAR(0, 'FM9.99') AS fm_zero,
+        TO_CHAR(0, '9.99') AS pad_zero,
+        TO_CHAR(0.5, 'FM9.99') AS fm_half,
+        TO_CHAR(1.50, 'FM9.99') AS fm_one_half,
+        TO_CHAR(1.00, 'FM9.99') AS fm_one,
+        TO_CHAR(1234, '999') AS ovf1,
+        TO_CHAR(1234.5, '999.9') AS ovf2,
+        TO_CHAR(12345.5, '9,999.9') AS ovf3,
+        TO_CHAR(1234, 'FM999') AS ovf4,
+        TO_CHAR(1234, '999S') AS ovf5,
+        TO_CHAR(-1234, '999S') AS ovf6,
+        TO_CHAR(1234, 'S999') AS ovf7,
+        TO_CHAR(42, '999S') AS trail_s_pos,
+        TO_CHAR(-42, '999S') AS trail_s_neg,
+        TO_CHAR(42, 'FM999S') AS trail_s_fm,
+        TO_CHAR(1.234567890123456789::DOUBLE PRECISION, '9.999999999999999999') AS f8_cap,
+        TO_CHAR(1.23456789::REAL, '9.99999999') AS f4_cap1,
+        TO_CHAR(1234567.89::REAL, '9999999.99') AS f4_cap2,
+        TO_CHAR(1234.56789::REAL, '9999.99999') AS f4_cap3,
         CAST(TO_DATE('02/01/2026', 'DD/MM/YYYY') AS TEXT) AS td,
+        CAST(TO_DATE('2024-03-05', 'yyyy-mm-dd') AS TEXT) AS td_lower,
+        CAST(TO_DATE('05-mar-24', 'dd-mon-yy') AS TEXT) AS td_mon,
+        CAST(TO_DATE('69-01-01', 'yy-mm-dd') AS TEXT) AS td_69,
+        CAST(TO_DATE('70-01-01', 'yy-mm-dd') AS TEXT) AS td_70,
+        CAST(TO_DATE('99-01-01', 'yy-mm-dd') AS TEXT) AS td_99,
         CAST(TO_TIMESTAMP('2026-01-02 03:04 PM', 'YYYY-MM-DD HH12:MI AM') AS TEXT) AS tts,
         CAST(TO_TIMESTAMP(1767322800) AS TEXT) AS tep
     `);
@@ -210,6 +253,18 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
     await expectSameSqlState("SELECT MAKE_DATE(2026, 2, 29)", "22008");
     await expectSameSqlState("SELECT MAKE_DATE(0, 1, 1)", "22008");
     await expectSameSqlState("SELECT MAKE_TIMESTAMP(2026, 1, 1, 25, 0, 0)", "22008");
+    await expectSameSqlState(
+      "SELECT AGE(CAST('infinity' AS TIMESTAMP), CAST('infinity' AS TIMESTAMP))",
+      "22008",
+    );
+    // Unsupported PG datetime template tokens refuse cleanly with 0A000 instead of echoing
+    let tzdState: string | null = null;
+    try {
+      await db.query("SELECT TO_CHAR(TIMESTAMP '2024-03-05 00:00:00', 'TZD')");
+    } catch (e) {
+      tzdState = sqlStateOf(e);
+    }
+    expect(tzdState).toBe("0A000");
   });
 
   it.each(seedsFor("temporal-functions-pglite", [74129]))(

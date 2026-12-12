@@ -6,9 +6,9 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedsFor } from "../../../testing/seeds.js";
-import { MinnowDatabase } from "../../owner/database.js";
-import { MemoryBackend } from "../../storage/memory-store.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 
 function sqlStateOf(error: unknown): string | null {
   if (typeof error === "object" && error !== null) {
@@ -237,6 +237,31 @@ describe("1.0 math kernels vs PGlite", () => {
     await expectSameSqlState("SELECT DIV(CAST(10 AS NUMERIC), CAST(0 AS NUMERIC))", "22012");
     await expectSameSqlState("SELECT WIDTH_BUCKET(5.0, 0.0, 10.0, 0)", "2201G");
     await expectSameSqlState("SELECT WIDTH_BUCKET(5.0, 10.0, 10.0, 5)", "2201G");
+    await expectSameSqlState("SELECT DEGREES(CAST(1e308 AS DOUBLE PRECISION))", "22003");
+    await expectSameSqlState("SELECT RADIANS(CAST(1e-322 AS DOUBLE PRECISION))", "22003");
+    await expectSameSqlState(
+      "SELECT POWER(CAST('-infinity' AS DOUBLE PRECISION), CAST(0.5 AS DOUBLE PRECISION))",
+      "2201F",
+    );
+  });
+
+  it("matches PostgreSQL on large-magnitude numeric transcendentals and special float power", async () => {
+    await expectSameText(`
+      SELECT
+        CAST(POWER(CAST(1.5 AS NUMERIC), CAST(100 AS NUMERIC)) AS TEXT) AS p1,
+        CAST(POWER(CAST(1.01 AS NUMERIC), CAST(5000 AS NUMERIC)) AS TEXT) AS p2,
+        CAST(POWER(CAST(3 AS NUMERIC), CAST(40.5 AS NUMERIC)) AS TEXT) AS p3,
+        CAST(POWER(CAST(0.5 AS NUMERIC), CAST(100 AS NUMERIC)) AS TEXT) AS p4,
+        CAST(POWER(CAST(0 AS NUMERIC), CAST(2 AS NUMERIC)) AS TEXT) AS p5,
+        CAST(LN(CAST(1e100 AS NUMERIC)) AS TEXT) AS l1,
+        CAST(LN(CAST(1.0001 AS NUMERIC)) AS TEXT) AS l2,
+        CAST(LOG(CAST(1e100 AS NUMERIC)) AS TEXT) AS g1,
+        CAST(LOG(CAST(2 AS NUMERIC), CAST(1e100 AS NUMERIC)) AS TEXT) AS g2,
+        CAST(EXP(CAST('12.00000000000000000000' AS NUMERIC)) AS TEXT) AS e1,
+        CAST(EXP(CAST(-5000 AS NUMERIC)) AS TEXT) AS e2,
+        CAST(POWER(CAST(-1 AS DOUBLE PRECISION), CAST('infinity' AS DOUBLE PRECISION)) AS TEXT) AS pinf,
+        CAST(POWER(CAST(-1 AS DOUBLE PRECISION), CAST('-infinity' AS DOUBLE PRECISION)) AS TEXT) AS pninf
+    `);
   });
 
   it.each(seedsFor("math-pglite", [19421]))(

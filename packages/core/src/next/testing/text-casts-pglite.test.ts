@@ -6,9 +6,9 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedsFor } from "../../../testing/seeds.js";
-import { MinnowDatabase } from "../../owner/database.js";
-import { MemoryBackend } from "../../storage/memory-store.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 
 function sqlStateOf(error: unknown): string | null {
   if (typeof error === "object" && error !== null) {
@@ -106,6 +106,29 @@ describe("1.0 text input casts & timestamp->time vs PGlite", () => {
         CAST(CAST(CAST('1 year 2 mons 3 days 04:05:06' AS TEXT) AS INTERVAL) AS TEXT) AS iv1,
         CAST(CAST(CAST('550e8400-e29b-41d4-a716-446655440000' AS TEXT) AS UUID) AS TEXT) AS u1,
         CAST(CAST(CAST('{550E8400E29B41D4A716446655440000}' AS TEXT) AS UUID) AS TEXT) AS u2
+    `);
+
+    // Flexible date/timestamp/tz/interval text forms, 'epoch', IANA zones, ties-to-even, >2^53 µs intervals
+    await expectSameText(`
+      SELECT
+        CAST(CAST(CAST('epoch' AS TEXT) AS DATE) AS TEXT) AS d_epoch,
+        CAST(CAST(CAST('epoch' AS TEXT) AS TIMESTAMP) AS TEXT) AS ts_epoch,
+        CAST(CAST(CAST('epoch' AS TEXT) AS TIMESTAMPTZ) AS TEXT) AS tstz_epoch,
+        CAST(CAST(CAST('20240105' AS TEXT) AS DATE) AS TEXT) AS d_compact,
+        CAST(CAST(CAST('Jan 5 2024' AS TEXT) AS DATE) AS TEXT) AS d_mon1,
+        CAST(CAST(CAST('January 5, 2024' AS TEXT) AS DATE) AS TEXT) AS d_mon2,
+        CAST(CAST(CAST('5 Jan 2024' AS TEXT) AS DATE) AS TEXT) AS d_mon3,
+        CAST(CAST(CAST('2024-Jan-05' AS TEXT) AS DATE) AS TEXT) AS d_mon4,
+        CAST(CAST(CAST('2024-01-15 12:00:00 America/New_York' AS TEXT) AS TIMESTAMPTZ) AS TEXT) AS tz_est,
+        CAST(CAST(CAST('2024-07-15 12:00:00 America/New_York' AS TEXT) AS TIMESTAMPTZ) AS TEXT) AS tz_edt,
+        CAST(CAST(CAST('00:00:00.0000005' AS TEXT) AS TIME) AS TEXT) AS t_tie0,
+        CAST(CAST(CAST('00:00:00.0000015' AS TEXT) AS TIME) AS TEXT) AS t_tie1,
+        CAST(CAST(CAST('00:00:00.0000025' AS TEXT) AS TIME) AS TEXT) AS t_tie2,
+        CAST(CAST(CAST('2024-01-01 00:00:00.0000005' AS TEXT) AS TIMESTAMP) AS TEXT) AS ts_tie0,
+        CAST(CAST(CAST('2024-01-01 00:00:00.0000015' AS TEXT) AS TIMESTAMP) AS TEXT) AS ts_tie1,
+        CAST(CAST(CAST('1' AS TEXT) AS INTERVAL) AS TEXT) AS iv_bare,
+        CAST(CAST(CAST('-2.5' AS TEXT) AS INTERVAL) AS TEXT) AS iv_bare_neg,
+        CAST(CAST(CAST('3000000 hours' AS TEXT) AS INTERVAL) AS TEXT) AS iv_big
     `);
   });
 
