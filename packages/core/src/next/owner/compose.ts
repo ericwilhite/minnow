@@ -1053,10 +1053,10 @@ class ComposedSession implements EngineSession {
   constructor(engine: ComposedEngine, generation: number, sessionId: string) {
     this.#engine = engine;
     const sessionSequences: SequenceAccess = {
-      next: (id, count, out, offset) =>
-        (this.#tx?.sequences ?? engine.writePath.sequences).next(id, count, out, offset),
-      set: (id, value, isCalled) =>
-        (this.#tx?.sequences ?? engine.writePath.sequences).set(id, value, isCalled),
+      next: (id, count, out, offset, signal) =>
+        (this.#tx?.sequences ?? engine.writePath.sequences).next(id, count, out, offset, signal),
+      set: (id, value, isCalled, signal) =>
+        (this.#tx?.sequences ?? engine.writePath.sequences).set(id, value, isCalled, signal),
     };
     this.#sequenceAccess = guardedSequences(sessionSequences, () => this.#modes.readOnly);
     this.#readSequences = guardedSequences(engine.writePath.sequences, () => true);
@@ -1218,7 +1218,10 @@ class ComposedSession implements EngineSession {
       governor: options.governor,
       spill: options.spill,
       queryId: this.#engine.nextQueryId(),
-      sequences: context.queryOnly === true ? this.#readSequences : this.#sequenceAccess,
+      sequences:
+        context.queryOnly === true
+          ? this.#readSequences
+          : guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
       sequenceSession: this.sequences,
       signal: context.signal,
       resultWindowBytes: context.windowBytes,
@@ -1697,6 +1700,7 @@ class ComposedSession implements EngineSession {
         sequences: guardedSequences(
           tx.sequences ?? this.#engine.writePath.sequences,
           () => this.#modes.readOnly,
+          context.signal,
         ),
         sequenceSession: this.sequences,
         returning: "atExecuted",

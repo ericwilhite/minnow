@@ -13,6 +13,7 @@
  *   consuming anything; a cycling one wraps to its start of range (PostgreSQL: min for ascending,
  *   max for descending).
  */
+import { ownedSignal } from "../signals.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { SnapshotBudgetError } from "../format/snapshot.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -176,7 +177,13 @@ export class Sequences implements SequenceAccess {
     return this.#txResets.has(sequenceId) && (owner !== this.#txOwner || this.#txResetsLocked);
   }
 
-  #waitForTxReset(): Promise<void> {
+  #waitForTxReset(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      const reason: unknown = signal.reason;
+      return Promise.reject(
+        reason instanceof Error ? reason : new Error("Aborted", { cause: reason }),
+      );
+    }
     if (this.#txWait === null) {
       let resolve!: () => void;
       const promise = new Promise<void>((r) => {
@@ -184,23 +191,39 @@ export class Sequences implements SequenceAccess {
       });
       this.#txWait = { promise, resolve };
     }
-    return this.#txWait.promise;
+    const wait = this.#txWait.promise;
+    if (signal === undefined) return wait;
+    return new Promise<void>((resolve, reject) => {
+      const owned = ownedSignal(signal);
+      const onAbort = () => {
+        const reason: unknown = signal.reason;
+        reject(reason instanceof Error ? reason : new Error("Aborted", { cause: reason }));
+      };
+      owned.addEventListener("abort", onAbort, { once: true });
+      wait.then(() => {
+        owned.removeEventListener("abort", onAbort);
+        if (signal.aborted) onAbort();
+        else resolve();
+      }, reject);
+    });
   }
 
   #notifyTxResetSettled(): void {
-    if (this.#txResets.size > 0) return;
-    this.#txOwner = null;
-    this.#txResetsLocked = false;
     const wait = this.#txWait;
     this.#txWait = null;
     wait?.resolve();
+    if (this.#txResets.size > 0) return;
+    this.#txOwner = null;
+    this.#txResetsLocked = false;
   }
 
   /** Sequence handle bound to one open write transaction so only its owner sees `#txResets`. */
   forTransaction(owner: object): SequenceAccess {
     return {
-      next: (sequenceId, count, out, offset) => this.nextFor(owner, sequenceId, count, out, offset),
-      set: (sequenceId, value, isCalled) => this.setFor(owner, sequenceId, value, isCalled),
+      next: (sequenceId, count, out, offset, signal) =>
+        this.nextFor(owner, sequenceId, count, out, offset, signal),
+      set: (sequenceId, value, isCalled, signal) =>
+        this.setFor(owner, sequenceId, value, isCalled, signal),
     };
   }
 
@@ -307,8 +330,14 @@ export class Sequences implements SequenceAccess {
     return this.#planFrom(state.def, state.next, count);
   }
 
-  next(sequenceId: number, count: number, out: Int64Values, offset: number): MaybePromise<number> {
-    return this.nextFor(null, sequenceId, count, out, offset);
+  next(
+    sequenceId: number,
+    count: number,
+    out: Int64Values,
+    offset: number,
+    signal?: AbortSignal,
+  ): MaybePromise<number> {
+    return this.nextFor(null, sequenceId, count, out, offset, signal);
   }
 
   nextFor(
@@ -317,11 +346,12 @@ export class Sequences implements SequenceAccess {
     count: number,
     out: Int64Values,
     offset: number,
+    signal?: AbortSignal,
   ): MaybePromise<number> {
     if (this.#mustWaitForTxReset(owner, sequenceId)) {
-      return this.#waitForTxReset().then(() => {
+      return this.#waitForTxReset(signal).then(() => {
         this.host.check();
-        return this.nextFor(owner, sequenceId, count, out, offset);
+        return this.nextFor(owner, sequenceId, count, out, offset, signal);
       });
     }
     if (
@@ -339,10 +369,12 @@ export class Sequences implements SequenceAccess {
     });
     if (res instanceof Promise) {
       return res.then((lsn) =>
-        lsn === RETRY_TX_RESET ? this.nextFor(owner, sequenceId, count, out, offset) : lsn,
+        lsn === RETRY_TX_RESET ? this.nextFor(owner, sequenceId, count, out, offset, signal) : lsn,
       );
     }
-    return res === RETRY_TX_RESET ? this.nextFor(owner, sequenceId, count, out, offset) : res;
+    return res === RETRY_TX_RESET
+      ? this.nextFor(owner, sequenceId, count, out, offset, signal)
+      : res;
   }
 
   #nextFromOverlay(sequenceId: number, count: number, out: Int64Values, offset: number): number {
@@ -424,8 +456,13 @@ export class Sequences implements SequenceAccess {
     return lsn instanceof Promise ? lsn.then(record) : record(lsn);
   }
 
-  set(sequenceId: number, value: bigint, isCalled: boolean): MaybePromise<number> {
-    return this.setFor(null, sequenceId, value, isCalled);
+  set(
+    sequenceId: number,
+    value: bigint,
+    isCalled: boolean,
+    signal?: AbortSignal,
+  ): MaybePromise<number> {
+    return this.setFor(null, sequenceId, value, isCalled, signal);
   }
 
   setFor(
@@ -433,11 +470,12 @@ export class Sequences implements SequenceAccess {
     sequenceId: number,
     value: bigint,
     isCalled: boolean,
+    signal?: AbortSignal,
   ): MaybePromise<number> {
     if (this.#mustWaitForTxReset(owner, sequenceId)) {
-      return this.#waitForTxReset().then(() => {
+      return this.#waitForTxReset(signal).then(() => {
         this.host.check();
-        return this.setFor(owner, sequenceId, value, isCalled);
+        return this.setFor(owner, sequenceId, value, isCalled, signal);
       });
     }
     if (
@@ -455,22 +493,27 @@ export class Sequences implements SequenceAccess {
     });
     if (res instanceof Promise) {
       return res.then((lsn) =>
-        lsn === RETRY_TX_RESET ? this.setFor(owner, sequenceId, value, isCalled) : lsn,
+        lsn === RETRY_TX_RESET ? this.setFor(owner, sequenceId, value, isCalled, signal) : lsn,
       );
     }
-    return res === RETRY_TX_RESET ? this.setFor(owner, sequenceId, value, isCalled) : res;
+    return res === RETRY_TX_RESET ? this.setFor(owner, sequenceId, value, isCalled, signal) : res;
   }
 
   /** DSL explicit values only move a counter forward, serialized with next/set under pressure. */
-  advance(sequenceId: number, atLeast: bigint): MaybePromise<number> {
-    return this.advanceFor(null, sequenceId, atLeast);
+  advance(sequenceId: number, atLeast: bigint, signal?: AbortSignal): MaybePromise<number> {
+    return this.advanceFor(null, sequenceId, atLeast, signal);
   }
 
-  advanceFor(owner: object | null, sequenceId: number, atLeast: bigint): MaybePromise<number> {
+  advanceFor(
+    owner: object | null,
+    sequenceId: number,
+    atLeast: bigint,
+    signal?: AbortSignal,
+  ): MaybePromise<number> {
     if (this.#mustWaitForTxReset(owner, sequenceId)) {
-      return this.#waitForTxReset().then(() => {
+      return this.#waitForTxReset(signal).then(() => {
         this.host.check();
-        return this.advanceFor(owner, sequenceId, atLeast);
+        return this.advanceFor(owner, sequenceId, atLeast, signal);
       });
     }
     if (
@@ -492,10 +535,10 @@ export class Sequences implements SequenceAccess {
     });
     if (res instanceof Promise) {
       return res.then((lsn) =>
-        lsn === RETRY_TX_RESET ? this.advanceFor(owner, sequenceId, atLeast) : lsn,
+        lsn === RETRY_TX_RESET ? this.advanceFor(owner, sequenceId, atLeast, signal) : lsn,
       );
     }
-    return res === RETRY_TX_RESET ? this.advanceFor(owner, sequenceId, atLeast) : res;
+    return res === RETRY_TX_RESET ? this.advanceFor(owner, sequenceId, atLeast, signal) : res;
   }
 
   #setOverlay(sequenceId: number, value: bigint, isCalled: boolean): number {

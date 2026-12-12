@@ -662,6 +662,57 @@ describe("1.0 sequences against PGlite 18.3", () => {
       await run(connA, "COMMIT");
       const bRes2 = await bNext2;
       expect(bRes2).toEqual([{ n: 2 }]);
+
+      // Case 3: partial savepoint undo — A truncates t1, sets savepoint sp, truncates t2.
+      // B waits on t2_id_seq. When A rolls back to sp, t1 stays reset while t2 is undone;
+      // B must wake immediately (before A commits) and receive 4, while A's next insert gets 5.
+      await run(connA, "CREATE TABLE t1 (id SERIAL PRIMARY KEY, v TEXT)");
+      await run(connA, "CREATE TABLE t2 (id SERIAL PRIMARY KEY, v TEXT)");
+      await run(connA, "INSERT INTO t1 (v) VALUES ('a')");
+      await run(connA, "INSERT INTO t2 (v) VALUES ('x'), ('y'), ('z')");
+
+      await run(connA, "BEGIN");
+      await run(connA, "TRUNCATE t1 RESTART IDENTITY");
+      await run(connA, "SAVEPOINT sp");
+      await run(connA, "TRUNCATE t2 RESTART IDENTITY");
+
+      let bT2Resolved = false;
+      const bT2Next = run(connB, "SELECT nextval('t2_id_seq') AS n").then((rows) => {
+        bT2Resolved = true;
+        return rows;
+      });
+      await waitTick();
+      expect(bT2Resolved).toBe(false);
+
+      await run(connA, "ROLLBACK TO SAVEPOINT sp");
+      const bT2Res = await bT2Next;
+      expect(bT2Res).toEqual([{ n: 4 }]);
+      const aT2Ins = await run(connA, "INSERT INTO t2 (v) VALUES ('after_sp') RETURNING id");
+      expect(aT2Ins).toEqual([{ id: 5 }]);
+      await run(connA, "COMMIT");
+
+      // Case 4: cancel while waiting on #txWait — B aborts its signal, rejects promptly without
+      // consuming a sequence value, B's next SELECT 1 runs immediately while A is still open,
+      // and after A rolls back C gets the unconsumed value (6).
+      await run(connA, "BEGIN");
+      await run(connA, "TRUNCATE t2 RESTART IDENTITY");
+
+      const controller = new AbortController();
+      const bCancelled = connB.query("SELECT nextval('t2_id_seq') AS n", [], {
+        signal: controller.signal,
+      });
+      await waitTick();
+      controller.abort(new Error("cancel"));
+      await expect(bCancelled).rejects.toThrow();
+
+      // B's connection must be immediately usable while A is still open.
+      const bFollowUp = await run(connB, "SELECT 1 AS ok");
+      expect(bFollowUp).toEqual([{ ok: 1 }]);
+
+      await run(connA, "ROLLBACK");
+      // Cancelled B must NOT have consumed 6; C receives 6.
+      const cAfterCancel = await run(connC, "SELECT nextval('t2_id_seq') AS n");
+      expect(cAfterCancel).toEqual([{ n: 6 }]);
     } finally {
       connA.close();
       connB.close();
