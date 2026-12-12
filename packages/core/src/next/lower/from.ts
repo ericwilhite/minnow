@@ -661,7 +661,14 @@ export function lowerFrom(
             groupBy: [],
             groupingSets: null,
             aggregates: [
-              { fn: "count", args: [], distinct: false, filter: null, orderBy: [], type: INT8 },
+              {
+                fn: "count_star",
+                args: [],
+                distinct: false,
+                filter: null,
+                orderBy: [],
+                type: INT8,
+              },
               { fn: "count", args: [xCol], distinct: false, filter: null, orderBy: [], type: INT8 },
               {
                 fn: "min",
