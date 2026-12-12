@@ -2515,6 +2515,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               },
             );
         }
+        let minimum = 4096;
         const setup = (
           context: CompileContext,
           sink: Operator,
@@ -2527,6 +2528,39 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               ? {
                   signal: runtime.signal,
                   available: () => runtime.projectionAvailable(grant),
+                  releaseIdle: () => {
+                    const idle = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
+                    if (idle > 0) grant.release(idle);
+                  },
+                  grow: async (bytes: number) => {
+                    const free = allocatableFree(grant);
+                    const shortfall = Math.max(0, bytes - free);
+                    const totalNeed = Math.max(
+                      grant.allocated + bytes,
+                      runtime.governor.usedBytes + shortfall,
+                    );
+                    const ok = await grant.reclaimRoom?.(bytes, runtime.signal);
+                    if (ok && allocatableFree(grant) >= bytes) return null;
+                    const afterFree = allocatableFree(grant);
+                    const borrowBytes = Math.max(0, bytes - afterFree);
+                    if (
+                      !(grant instanceof ReservedGrant && grant.bounded) &&
+                      !(
+                        grant instanceof ReservedGrant &&
+                        (grant.progress?.capacity ?? 0) < borrowBytes
+                      ) &&
+                      borrowBytes > 0 &&
+                      grant.loaned === 0 &&
+                      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
+                    ) {
+                      return await grant.borrow(borrowBytes, runtime.signal);
+                    }
+                    throw new MemoryAdmissionError(
+                      "projection expression",
+                      totalNeed,
+                      runtime.governor.capBytes,
+                    );
+                  },
                 }
               : undefined;
           let actualExprs = exprs;
@@ -2550,7 +2584,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 : new LimitOperator(null, 0, context.arena, sink))
           );
         };
-        const minimum = measureCompilerBuffers(
+        minimum = measureCompilerBuffers(
           compilation,
           input,
           BATCH_ROWS,

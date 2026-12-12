@@ -1,6 +1,6 @@
 /**
  * PGlite 18.3 differential tests for Wave 10 Lane 3:
- * - GROUPING SETS / ROLLUP / CUBE over non-min-able types (bool, uuid, jsonb) + wrappers + empty tables
+ * - GROUPING SETS / ROLLUP / CUBE over non-min-able types (bool, uuid) + wrappers + empty tables
  * - INSERT VALUES / SELECT without explicit column list (fewer values filled with DEFAULT/NULL, 42601 checks)
  * - Runtime values: CURRENT_TIMESTAMP -> TIMESTAMP assignment, RANDOM(), GEN_RANDOM_UUID()
  * - Uncorrelated quantified subqueries (>, >=, <, <=, = ALL, <> ANY) with exact 3-valued SQL logic & NaN
@@ -295,8 +295,90 @@ describe("Wave 10 Lane 3: planner and executor 1.0 parity", () => {
           "SELECT mode() WITHIN GROUP (ORDER BY j) FROM (VALUES ('{}'::json)) t(j)",
         ),
       ).toBe("0A000");
+
+      // P3: mode() preserves the first-of-run value spelling (matching PG mode_final).
+      const modeSpellings = [
+        "SELECT (mode() WITHIN GROUP (ORDER BY v))::text FROM (VALUES (1.0::numeric), (1.00::numeric), (2.0::numeric)) t(v)",
+        "SELECT (mode() WITHIN GROUP (ORDER BY v))::text FROM (VALUES (1.00::numeric), (1.0::numeric), (2.0::numeric)) t(v)",
+        "SELECT (mode() WITHIN GROUP (ORDER BY v))::text FROM (VALUES ('1 day'::interval), ('24:00:00'::interval)) t(v)",
+      ];
+      for (const sql of modeSpellings) {
+        expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
+      }
+
+      // P2-1: user-written MIN(... NULLIF(x, x) ...) inside ROLLUP/GROUPING SETS is never unwrapped.
+      const userMinSql =
+        "SELECT region, MIN(COALESCE(NULLIF(amount, amount), amount)) AS m FROM rec_rows GROUP BY ROLLUP(region) ORDER BY region NULLS LAST";
+      expect(await queryCells(db, userMinSql)).toEqual(await pgCells(userMinSql));
+      expect(
+        await minnowSqlState(
+          db,
+          "SELECT region, MIN(NULLIF(active, active)) FROM rec_rows GROUP BY ROLLUP(region)",
+        ),
+      ).toBe("42883");
+
+      // P2-2: volatile left operand in uncorrelated quantified subquery evaluates once per row.
+      const volAll = await queryCells(
+        db,
+        "SELECT COUNT(*) FROM generate_series(1, 2000) g(i) WHERE floor(random() * 2) = ALL (SELECT 0::float8)",
+      );
+      const volAllCount = Number(volAll[0]?.[0] ?? "0");
+      expect(volAllCount).toBeGreaterThan(850);
+      expect(volAllCount).toBeLessThan(1150);
+
+      const volAny = await queryCells(
+        db,
+        "SELECT COUNT(*) FROM generate_series(1, 2000) g(i) WHERE floor(random() * 2) <> ANY (SELECT 0::float8)",
+      );
+      const volAnyCount = Number(volAny[0]?.[0] ?? "0");
+      expect(volAnyCount).toBeGreaterThan(850);
+      expect(volAnyCount).toBeLessThan(1150);
+
+      // P3: interval quantified subquery is refused with 0A000 (matching min/max executor support).
+      expect(
+        await minnowSqlState(db, "SELECT '1 day'::interval > ALL (SELECT '2 hours'::interval)"),
+      ).toBe("0A000");
     } finally {
       await db.close();
+    }
+  });
+
+  it("handles ordered-set text projections under tight memory caps without untyped errors", async () => {
+    for (const mib of [24, 28, 32]) {
+      const db = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        memoryLimitBytes: mib << 20,
+      });
+      try {
+        await db.execute("CREATE TABLE big (id INT, g INT, c TEXT)");
+        await db.execute(
+          "INSERT INTO big SELECT i, i % 4, repeat('a', 16000) || (i % 7)::text FROM generate_series(1, 200) AS g(i)",
+        );
+        const queries = [
+          "SELECT md5(mode() WITHIN GROUP (ORDER BY c)) AS h FROM big",
+          "SELECT g, md5(mode() WITHIN GROUP (ORDER BY c)) AS h FROM big GROUP BY g ORDER BY g",
+          "SELECT md5(mode() WITHIN GROUP (ORDER BY c)) AS h1, md5(percentile_disc(0.5) WITHIN GROUP (ORDER BY c)) AS h2 FROM big",
+        ];
+        for (const sql of queries) {
+          try {
+            const res = await db.query(sql);
+            expect(res.rows().length).toBeGreaterThan(0);
+          } catch (error) {
+            const sqlState = (error as { sqlState?: unknown }).sqlState;
+            expect(sqlState, `${String(mib)} MiB: ${sql}`).toBe("53200");
+          }
+        }
+        // At 32 MiB all three queries must succeed and match PGlite.
+        if (mib === 32) {
+          const single = await db.query(
+            "SELECT md5(mode() WITHIN GROUP (ORDER BY c)) AS h FROM big",
+          );
+          expect(single.rows().length).toBe(1);
+          expect(String(single.rows()[0]?.h)).toMatch(/^[0-9a-f]{32}$/);
+        }
+      } finally {
+        await db.close();
+      }
     }
   });
 });

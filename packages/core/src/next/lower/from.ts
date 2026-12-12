@@ -592,6 +592,7 @@ export function lowerFrom(
       !directIn &&
       quantified !== null &&
       innerValueType !== undefined &&
+      innerValueType.kind !== "interval" &&
       byteCollation(quantified.collation) &&
       aggregateResult("min", [innerValueType]) !== null;
     const markedInner: Rel = directExists
@@ -683,24 +684,34 @@ export function lowerFrom(
           };
           const baseWidth = acc.columns.length;
           const accOut = outputColumns(acc.columns);
+          const leftExpr = mapColumns(quantified.test, position);
+          const leftOut = { name: mint("subquery"), type: leftExpr.type, nullable: true };
+          const leftRel: Rel = {
+            op: "project",
+            id: builder.id(),
+            input: acc.rel,
+            exprs: [...acc.columns.map((col, idx) => column(idx, col.type)), leftExpr],
+            output: [...accOut, leftOut],
+          };
           const crossed: Rel = {
             op: "join",
             id: builder.id(),
             kind: "cross",
             algorithm: "nestedLoop",
-            left: acc.rel,
+            left: leftRel,
             right: aggRel,
             leftKeys: [],
             rightKeys: [],
             nullSafe: [],
             residual: null,
             publishes: [],
-            output: [...accOut, ...aggOutput],
+            output: [...accOut, leftOut, ...aggOutput],
           };
-          const cntCol = column(baseWidth, INT8);
-          const nnCol = column(baseWidth + 1, INT8);
-          const minCol = column(baseWidth + 2, innerValueType);
-          const maxCol = column(baseWidth + 3, innerValueType);
+          const testCol = column(baseWidth, leftExpr.type);
+          const cntCol = column(baseWidth + 1, INT8);
+          const nnCol = column(baseWidth + 2, INT8);
+          const minCol = column(baseWidth + 3, innerValueType);
+          const maxCol = column(baseWidth + 4, innerValueType);
           const zero = required(integerLiteral(0n, INT8));
           const isEmpty: ScalarExpr = {
             op: "compare",
@@ -726,10 +737,9 @@ export function lowerFrom(
             collation: null,
             type: BOOL,
           };
-          const leftExpr = mapColumns(quantified.test, position);
           const leftIsNull: ScalarExpr = {
             op: "isNull",
-            arg: leftExpr,
+            arg: testCol,
             negated: false,
             type: BOOL,
           };
@@ -739,7 +749,7 @@ export function lowerFrom(
           ): ScalarExpr => ({
             op: "compare",
             cmp,
-            left: leftExpr,
+            left: testCol,
             right: bound,
             collation: quantified.collation,
             type: BOOL,

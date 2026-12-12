@@ -9,6 +9,7 @@ import { mint } from "../../engine/minted-names.js";
 import { strongestRowLock } from "../../engine/row-locking.js";
 import { rowOutputName, jsonCallSource } from "../../engine/json-call-sources.js";
 import { needsTypeAnalysis } from "../../engine/catalog-ddl-sources.js";
+import { groupingSetMarker } from "../../engine/grouping-set-markers.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
@@ -691,39 +692,6 @@ function expandWildcards(
 }
 
 /** One query block as a relation with named output columns. */
-function hasSyntheticGroupingNullif(expression: Expression | undefined): boolean {
-  if (expression === undefined) return false;
-  if (
-    expression.kind === "call" &&
-    expression.name === "NULLIF" &&
-    expression.arguments.length === 2 &&
-    expression.arguments[0] !== undefined &&
-    expression.arguments[1] !== undefined &&
-    encodeQueryIdentity(expression.arguments[0]) === encodeQueryIdentity(expression.arguments[1])
-  )
-    return true;
-  switch (expression.kind) {
-    case "call":
-      return expression.arguments.some((arg) => hasSyntheticGroupingNullif(arg));
-    case "binary":
-    case "condition":
-    case "logical":
-      return (
-        hasSyntheticGroupingNullif(expression.left) || hasSyntheticGroupingNullif(expression.right)
-      );
-    case "not":
-      return hasSyntheticGroupingNullif(expression.operand);
-    case "case":
-      return (
-        expression.branches.some(
-          (b) => hasSyntheticGroupingNullif(b.when) || hasSyntheticGroupingNullif(b.then),
-        ) || hasSyntheticGroupingNullif(expression.otherwise)
-      );
-    default:
-      return false;
-  }
-}
-
 export function lowerBlock(
   block: CompiledQuery,
   builder: PlanBuilder,
@@ -773,12 +741,9 @@ export function lowerBlock(
         ...outputScope,
         match: (expr) => {
           if (
+            groupingSetMarker(expr) === "nullif" &&
             expr.kind === "call" &&
-            expr.name === "NULLIF" &&
-            expr.arguments.length === 2 &&
-            expr.arguments[0] !== undefined &&
-            expr.arguments[1] !== undefined &&
-            encodeQueryIdentity(expr.arguments[0]) === encodeQueryIdentity(expr.arguments[1])
+            expr.arguments[0] !== undefined
           ) {
             const typed = settle(
               lowerExpression(expr.arguments[0], source, state),
@@ -792,17 +757,13 @@ export function lowerBlock(
     : null;
   const earlyHaving = diagnostic ? null : lowerHaving(outputScope);
   const raw = select.map((item) => {
-    const minArg =
+    if (
       groupingSetScope !== null &&
+      groupingSetMarker(item.expression) === "min" &&
       item.expression.kind === "call" &&
-      item.expression.name === "MIN" &&
-      item.expression.arguments.length === 1 &&
-      item.expression.distinct !== true &&
-      (item.expression.aggregateOrderBy?.length ?? 0) === 0
-        ? item.expression.arguments[0]
-        : undefined;
-    if (minArg !== undefined && groupingSetScope !== null && hasSyntheticGroupingNullif(minArg)) {
-      return lowerJsonValue(minArg, groupingSetScope, state);
+      item.expression.arguments[0] !== undefined
+    ) {
+      return lowerJsonValue(item.expression.arguments[0], groupingSetScope, state);
     }
     return lowerJsonValue(item.expression, outputScope, state);
   });

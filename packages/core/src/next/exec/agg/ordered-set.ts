@@ -229,7 +229,7 @@ export class OrderedSetAccumulator implements Operator {
         if (!equal) await this.host.capture(this.previous, [vector], row);
         if (this.#run > this.#best) {
           this.#best = this.#run;
-          await this.host.capture(this.result, [vector], row);
+          await this.host.capture(this.result, this.previous.vectors(), 0);
         }
       } else if (this.#fraction !== null) {
         if (this.call.fn === "percentile_disc") {
@@ -287,6 +287,7 @@ export class OrderedSetOperator implements Operator {
   readonly numericResult: FlatVector & { data: { layout: "f64"; values: Float64Array } };
   readonly #grants: SortGrants;
   readonly #ownGrant: Grant;
+  readonly #sortGrant: Grant;
   readonly #sort: SortOperator;
   readonly #accumulators: OrderedSetAccumulator[] = [];
   readonly #keys: ColumnStore;
@@ -350,6 +351,7 @@ export class OrderedSetOperator implements Operator {
       finish: () => this.#finishGroups(),
       abort: (reason) => this.abort(reason),
     };
+    this.#sortGrant = this.#grants.fork(sortMinimumBytes(context.input), 1);
     this.#sort = new SortOperator(
       {
         types: context.input,
@@ -363,7 +365,7 @@ export class OrderedSetOperator implements Operator {
         offset: 0,
         withTies: false,
       },
-      this.sortContext(this.#grants.fork(sortMinimumBytes(context.input), 1)),
+      this.sortContext(this.#sortGrant),
       sink,
     );
   }
@@ -444,6 +446,7 @@ export class OrderedSetOperator implements Operator {
     this.#started = false;
   }
   async #finishGroups(): Promise<void> {
+    this.resetGrant(this.#sortGrant);
     if (this.#started || this.rel.groupBy.length === 0) await this.#emitGroup(false);
     await this.downstream.finish();
   }
