@@ -46,6 +46,7 @@ import {
   UnsupportedPlanError,
 } from "../errors.js";
 import { compileJson } from "./json.js";
+import { compileArrayElementCast } from "./array.js";
 import { compileTextOutput } from "./text-output.js";
 import { compileTemporalText } from "./temporal-text.js";
 import { compileTextInputCast, compileTimestampToTime } from "./text-input.js";
@@ -890,6 +891,11 @@ export function compileCast(type: PhysicalType, input: Compiled, arena: OutputAr
     if (type.maxLength !== undefined)
       throw refuse("bounded text (truncation and 22001 come with the text kernels)");
     return new Retype(type, input);
+  }
+  if (from.kind === "array" && type.kind === "array") {
+    return samePhysicalType(from.element, type.element)
+      ? input
+      : compileArrayElementCast(type, input, arena);
   }
   if (
     from.kind === type.kind &&

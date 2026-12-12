@@ -66,7 +66,7 @@ export type SqlType =
 
 export interface Overload {
   readonly args: ReadonlyArray<SqlType | "T" | "any">;
-  readonly result: SqlType | "T";
+  readonly result: SqlType | "T" | "array" | "element";
   /** The last argument repeats (`coalesce(T, T, …)`): one or more. */
   readonly variadic?: true;
   /** SQL/JSON defaults to JSONB if a value argument is JSONB; build_* stays fixed. */
@@ -195,6 +195,10 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   array_cat: [{ args: ["T", "T"], result: "T" }],
   array_append: [{ args: ["T", "any"], result: "T", arrayArgument: 0 }],
   array_prepend: [{ args: ["any", "T"], result: "T", arrayArgument: 1 }],
+  array_construct: [{ args: ["T"], result: "array", variadic: true }],
+  array_at: [{ args: ["T", "int4"], result: "element" }],
+  array_any: [{ args: ["any", "any", "text"], result: "bool" }],
+  array_all: [{ args: ["any", "any", "text"], result: "bool" }],
 
   // Mathematical functions.
   abs: same(numericTypes, 1),
@@ -383,6 +387,9 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "array_cat",
   "array_append",
   "array_prepend",
+  "array_construct",
+  "array_any",
+  "array_all",
   "json_record",
   "json_record_value",
   "json_build_object",

@@ -173,11 +173,9 @@ for (const seed of seedsFor("next-native-devtools", [46976, 46977]))
               expect(jsonModel.rows[0]?.["@0"]).toBe(jsonAuthority.j);
               expect(jsonModel.rows[0]?.["@1"]).toBe(jsonAuthority.b);
               reach.reach("JSON and JSONB spelling");
-              // SQL ARRAY construction is still a typed refusal on this base. The
-              // array/BYTEA presentation law uses real decoded C9 frames independently.
-              await expect(target.query("SELECT ARRAY[1]")).rejects.toMatchObject({
-                sqlState: "0A000",
-              });
+              const sqlArray = resultPresentation(await target.query("SELECT ARRAY[1]"));
+              expect(sqlArray.value(0, 0)).toEqual([1]);
+              expect(sqlArray.rows[0]?.["@0"]).toBe("[1]");
               const binary = resultPresentation(binaryResult(integer, raw, nested));
               expect(binary.value(0, 0)).toEqual(raw);
               expect(binary.value(0, 1)).toEqual(
