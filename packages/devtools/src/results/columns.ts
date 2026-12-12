@@ -6,9 +6,10 @@ import type { GridColumn } from "./grid.js";
 const sample = 200;
 
 function typeOf(value: QueryValue): GridColumn["type"] {
-  if (typeof value === "number") return "number";
-  if (typeof value === "boolean") return "boolean";
-  if (value instanceof Date) return "datetime";
+  const raw: unknown = value;
+  if (typeof raw === "number" || typeof raw === "bigint") return "number";
+  if (typeof raw === "boolean") return "boolean";
+  if (raw instanceof Date) return "datetime";
   return "string";
 }
 

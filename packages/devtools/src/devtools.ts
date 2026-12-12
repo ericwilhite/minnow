@@ -1,6 +1,7 @@
 import { createConfirmLayer } from "./confirm.js";
 import { createConsole } from "./console.js";
-import { toCatalog } from "./explorer/catalog.js";
+import { messageOf } from "./errors.js";
+import { toCatalog, toCatalogFromDescription } from "./explorer/catalog.js";
 import { createExplorer } from "./explorer/explorer.js";
 import { createSchemaRail } from "./explorer/tree.js";
 import { matchesHotkey } from "./hotkey.js";
@@ -209,8 +210,14 @@ export function createDevtools(
       })
     : undefined;
 
-  /** Bytes and blocks and the collector's state, for a target that reports them. */
-  const storage = isStorageTarget(target) ? createStorageView(target) : undefined;
+  /** Memory, storage, maintenance, integrity, and index repair diagnostics. */
+  const storage = isStorageTarget(target)
+    ? createStorageView(target, {
+        confirm,
+        write: resolved.write,
+        onCatalogChange: () => loadCatalog(),
+      })
+    : undefined;
 
   const views: PanelView[] = [
     // The console leads: writing a query is what the panel is opened for most often.
@@ -268,12 +275,11 @@ export function createDevtools(
     catalogGeneration += 1;
     const token = catalogGeneration;
     try {
-      const [tables, introspection] = await Promise.all([
-        target.listTables(),
-        target.introspect?.(),
-      ]);
-      if (token !== catalogGeneration) return;
-      const catalog = toCatalog(tables, introspection);
+      const catalog =
+        target.describeCatalog !== undefined
+          ? toCatalogFromDescription(await target.describeCatalog())
+          : toCatalog(...(await Promise.all([target.listTables(), target.introspect?.()])));
+      if (destroyed || token !== catalogGeneration) return;
       rail.setCatalog(catalog);
       view.setSchema(
         Object.fromEntries(
@@ -282,8 +288,8 @@ export function createDevtools(
       );
       await explorer.setCatalog(catalog);
     } catch (error) {
-      if (token === catalogGeneration) {
-        rail.setError(error instanceof Error ? error.message : String(error));
+      if (!destroyed && token === catalogGeneration) {
+        rail.setError(messageOf(error));
       }
     }
   }
@@ -397,9 +403,12 @@ export function createDevtools(
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
+      catalogGeneration += 1;
       window.removeEventListener("keydown", onKeyDown);
       systemDark?.removeEventListener("change", onSystemTheme);
       confirm.dismiss();
+      snapshots?.destroy();
+      storage?.destroy();
       view.destroy();
       explorer.destroy();
       panel.destroy();

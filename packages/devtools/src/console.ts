@@ -17,7 +17,12 @@ import { nextSort, sortRows, type RowSort } from "./results/sort.js";
 import { splitStatements, withAppendedClause, type ScriptStatement } from "./sql/split.js";
 import type { StatementIntent } from "./statements.js";
 import { readStored, writeStored } from "./storage.js";
-import { isCursorTarget, type DevtoolsTarget } from "./target.js";
+import {
+  isCursorTarget,
+  isExplainDescription,
+  type DevtoolsExplainDescription,
+  type DevtoolsTarget,
+} from "./target.js";
 
 interface ConsoleDeps {
   target: DevtoolsTarget;
@@ -59,7 +64,28 @@ export interface ConsoleView {
  */
 export const rowCap = 1000;
 
+interface NativeCommandResult {
+  readonly kind: "native-command";
+  readonly command: string;
+  readonly rowCount: number;
+  readonly result?: QueryResult;
+}
+
+function asNativeCommandResult(result: ExecuteResult): NativeCommandResult | undefined {
+  return (result as { kind?: unknown }).kind === "native-command"
+    ? (result as unknown as NativeCommandResult)
+    : undefined;
+}
+
 function describeExecuteResult(result: ExecuteResult): string {
+  const native = asNativeCommandResult(result);
+  if (native !== undefined) {
+    return native.result !== undefined
+      ? `${native.command}: ${formatCount(native.result.rows.length)} rows`
+      : native.rowCount > 0
+        ? `${native.command}: ${formatCount(native.rowCount)} ${native.rowCount === 1 ? "row" : "rows"}`
+        : native.command;
+  }
   if (result.kind === "rows") return `${formatCount(result.result.rows.length)} rows`;
   if (result.kind === "create-table") return `created table ${result.table}`;
   if (result.kind === "create-type") return `created type ${result.name}`;
@@ -91,10 +117,16 @@ function describeExecuteResult(result: ExecuteResult): string {
   if (result.kind === "transaction") return `${result.action} transaction`;
   if (result.kind === "set") return `${result.action} ${result.name}`;
   const rows = result.rowCount === 1 ? "1 row" : `${formatCount(result.rowCount)} rows`;
-  return `${result.kind}: ${rows} in ${result.table}`;
+  return result.table.length > 0
+    ? `${result.kind}: ${rows} in ${result.table}`
+    : `${result.kind}: ${rows}`;
 }
 
 function affectedRows(result: ExecuteResult): number {
+  const native = asNativeCommandResult(result);
+  if (native !== undefined) {
+    return native.result !== undefined ? native.result.rows.length : native.rowCount;
+  }
   if (result.kind !== "rows") {
     return "rowCount" in result ? result.rowCount : 0;
   }
@@ -103,6 +135,8 @@ function affectedRows(result: ExecuteResult): number {
 
 /** The rows a statement handed back: a RETURNING clause, or a SHOW's own row. */
 function returnedResult(result: ExecuteResult): QueryResult | undefined {
+  const native = asNativeCommandResult(result);
+  if (native !== undefined) return native.result;
   if (result.kind === "rows") return result.result;
   if (!("returnedRows" in result)) return undefined;
   const { returnedRows } = result;
@@ -111,6 +145,57 @@ function returnedResult(result: ExecuteResult): QueryResult | undefined {
     columns,
     columnDomains: result.returnedColumnDomains ?? columns.map(() => null),
     rows: returnedRows,
+  };
+}
+
+/** Fallback classifier for 1.0 SQL statements whose syntax exceeds the 0.x compiler. */
+function fallbackNativeIntent(sql: string): StatementIntent {
+  const stripped = sql.replace(/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/u, "").trimStart();
+  const verb = /^([A-Za-z]+)/.exec(stripped)?.[1]?.toUpperCase() ?? "";
+  const hasLimit = /\bLIMIT\b/i.test(stripped);
+  if (verb === "SELECT" || verb === "VALUES" || verb === "TABLE") {
+    return { kind: "select", limited: hasLimit };
+  }
+  if (verb === "EXPLAIN") {
+    return { kind: "select", limited: true };
+  }
+  if (verb === "WITH") {
+    const mutating = /\b(?:INSERT|UPDATE|DELETE|MERGE)\b/i.test(stripped);
+    if (!mutating) return { kind: "select", limited: hasLimit };
+  }
+  if (verb === "SHOW") return { kind: "session", operation: "show" };
+  if (verb === "SET" || verb === "RESET" || verb === "ROLLBACK") {
+    return { kind: "session", operation: "set" };
+  }
+  if (
+    verb === "BEGIN" ||
+    verb === "START" ||
+    verb === "COMMIT" ||
+    verb === "SAVEPOINT" ||
+    verb === "RELEASE"
+  ) {
+    return {
+      kind: "execute",
+      operation: "transaction",
+      summary: {
+        title: `${verb} transaction`,
+        facts: [["action", verb]],
+        confirmLabel: verb,
+      },
+      confirm: false,
+    };
+  }
+  const destructive = verb === "DROP" || verb === "DELETE" || verb === "TRUNCATE";
+  return {
+    kind: "execute",
+    operation: verb === "MERGE" ? "merge" : "native-statement",
+    summary: {
+      title: `Run ${verb.length > 0 ? verb : "statement"}`,
+      facts: [["statement", verb.length > 0 ? verb : "SQL"]],
+      confirmLabel: "Run statement",
+      ...(destructive ? { destructive: true } : {}),
+    },
+    confirm: true,
   };
 }
 
@@ -205,13 +290,19 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
     },
   });
 
+  const planMeta = el("div", { class: "plan-meta" });
+  planMeta.hidden = true;
   const planText = el("pre", { class: "plan" });
-  const planView = el("div", { class: "plan-view" }, [planText]);
+  const planView = el("div", { class: "plan-view" }, [planMeta, planText]);
   planView.hidden = true;
 
-  const resultTabs = el("div", { class: "subtabs", attrs: { role: "tablist" } });
+  const resultTabs = el("div", {
+    class: "subtabs",
+    attrs: { role: "tablist", "aria-label": "Query results" },
+  });
   const rowsTab = button("subtab on", "Rows", {
     attrs: {
+      id: "mdt-subtab-rows",
       role: "tab",
       "aria-selected": "true",
       "aria-controls": "mdt-result-rows",
@@ -219,6 +310,7 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
   });
   const planTab = button("subtab", "Plan", {
     attrs: {
+      id: "mdt-subtab-plan",
       role: "tab",
       "aria-selected": "false",
       "aria-controls": "mdt-result-plan",
@@ -233,11 +325,22 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
   const resultActions = el("span", { class: "result-actions" }, [copyCsv, copyJson, download]);
   resultActions.hidden = true;
   resultTabs.append(rowsTab, planTab, el("span", { class: "spacer" }), resultActions);
-  grid.node.id = "mdt-result-rows";
   grid.node.setAttribute("aria-label", "Rows");
+  const rowsPanel = el(
+    "div",
+    {
+      class: "rows-panel",
+      attrs: {
+        id: "mdt-result-rows",
+        role: "tabpanel",
+        "aria-labelledby": "mdt-subtab-rows",
+      },
+    },
+    [grid.node],
+  );
   planView.id = "mdt-result-plan";
   planView.setAttribute("role", "tabpanel");
-  planView.setAttribute("aria-label", "Plan");
+  planView.setAttribute("aria-labelledby", "mdt-subtab-plan");
 
   const splitter = el("div", {
     class: "splitter",
@@ -262,7 +365,7 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
     splitter,
     notice,
     resultTabs,
-    grid.node,
+    rowsPanel,
     planView,
     status,
   ]);
@@ -284,7 +387,7 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
 
   let splitStart = 0;
   let splitBounds = 0;
-  draggable(splitter, {
+  const dropSplitterDrag = draggable(splitter, {
     onStart: () => {
       // Both measurements are taken once. Reading layout inside the move handler would force a
       // reflow on every pointer event, against a value that cannot change mid-drag anyway.
@@ -319,6 +422,10 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
   grid.setMessage("Run a query to see rows here.");
   renderHistory();
 
+  let destroyed = false;
+  const isDestroyed = (): boolean => destroyed;
+  let planGeneration = 0;
+
   /**
    * Rows and the plan are two readings of the same statement, so they are tabs over one result
    * area rather than a second panel. The plan is asked for only when it is looked at — it compiles
@@ -331,33 +438,75 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
     planTab.setAttribute("aria-selected", String(which === "plan"));
     rowsTab.tabIndex = which === "rows" ? 0 : -1;
     planTab.tabIndex = which === "plan" ? 0 : -1;
-    grid.node.hidden = which !== "rows";
+    rowsPanel.hidden = which !== "rows";
     planView.hidden = which !== "plan";
     if (which === "plan") void loadPlan();
   }
 
+  function renderExplainDescription(description: DevtoolsExplainDescription): void {
+    const chips: HTMLElement[] = [
+      el("span", { class: "diag-pill", text: `${description.command} · ${description.kind}` }),
+    ];
+    if (description.columns.length > 0) {
+      const colSummary = description.columns
+        .map((col) => `${col.name}: ${col.sqlType}${col.nullable ? "?" : ""}`)
+        .join(", ");
+      chips.push(
+        el("span", { text: `columns (${String(description.columns.length)}): ${colSummary}` }),
+      );
+    }
+    if (description.parameters.length > 0) {
+      chips.push(el("span", { text: `params: ${description.parameters.join(", ")}` }));
+    }
+    planMeta.replaceChildren(...chips);
+    planMeta.hidden = false;
+    planText.textContent = description.text;
+  }
+
   async function loadPlan(): Promise<void> {
+    planGeneration += 1;
+    const token = planGeneration;
     const sql = textToRun().text;
     if (sql.length === 0) {
+      planMeta.hidden = true;
       planText.textContent = "Write a query to see its plan.";
       return;
     }
+    planMeta.hidden = true;
     planText.textContent = "Explaining…";
     try {
-      const { classifyStatement } = await statements();
       const parts = splitStatements(sql);
       const only = parts.length === 1 ? parts[0] : undefined;
       if (only === undefined) {
         planText.textContent =
-          "Plans are shown for one SELECT at a time; select one to explain it.";
+          "Plans are shown for one statement at a time; select one to explain it.";
         return;
       }
-      if (classifyStatement(only.sql).kind !== "select") {
-        planText.textContent = "Plans are available for SELECT statements.";
-        return;
+      if (deps.target.describeCatalog === undefined) {
+        const { classifyStatement } = await statements();
+        if (destroyed || token !== planGeneration) return;
+        if (classifyStatement(only.sql).kind !== "select") {
+          planText.textContent = "Plans are available for SELECT statements.";
+          return;
+        }
       }
-      planText.textContent = await deps.target.explain(only.sql);
+      if (deps.target.explainNative !== undefined) {
+        const explanation = await deps.target.explainNative(only.sql);
+        if (destroyed || token !== planGeneration) return;
+        renderExplainDescription(explanation);
+      } else {
+        const explanation = await deps.target.explain(only.sql);
+        if (destroyed || token !== planGeneration) return;
+        if (isExplainDescription(explanation)) {
+          renderExplainDescription(explanation);
+        } else {
+          planMeta.hidden = true;
+          planText.textContent = explanation;
+        }
+      }
     } catch (error) {
+      if (destroyed || token !== planGeneration) return;
+      planMeta.hidden = true;
       planText.textContent = messageOf(error);
     }
   }
@@ -641,14 +790,19 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
     if (controller !== undefined) return;
 
     const tools = await statements();
+    if (destroyed) return;
     const parts = splitStatements(text);
     const intents: StatementIntent[] = [];
     for (const part of parts) {
       try {
         intents.push(tools.classifyStatement(part.sql));
       } catch (error) {
-        showFailure(error, base + part.from);
-        return;
+        if (deps.target.describeCatalog !== undefined) {
+          intents.push(fallbackNativeIntent(part.sql));
+        } else {
+          showFailure(error, base + part.from);
+          return;
+        }
       }
     }
     if (parts.length === 0) {
@@ -845,8 +999,13 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
       editor.setDark(dark);
     },
     destroy: () => {
+      if (destroyed) return;
+      destroyed = true;
+      planGeneration += 1;
       controller?.abort();
       follower?.destroy();
+      dropSplitterDrag();
+      grid.destroy();
       editor.destroy();
     },
     upgrade: async () => {
@@ -855,6 +1014,7 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
           import("./editor/codemirror.js"),
           import("./editor/diagnostics.js"),
         ]);
+        if (isDestroyed()) return;
         explainUnsupported = diagnostics.explainUnsupported;
         const upgraded = await loadCodeMirrorEditor({
           root: deps.root,
@@ -864,6 +1024,10 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
             void execute();
           },
         });
+        if (isDestroyed()) {
+          upgraded.destroy();
+          return;
+        }
         const slot = el("div", { class: "editor-slot" }, [upgraded.node]);
         editorSlot.replaceWith(slot);
         editor.destroy();

@@ -28,7 +28,13 @@ npm install @minnowdb/devtools
 
 ## Mount it
 
-The panel attaches directly to a `MinnowDatabase` or worker-hosted `MinnowDatabaseClient`.
+The panel attaches directly to a 0.x or 1.0 `MinnowDatabase` or worker-hosted
+`MinnowDatabaseClient`. When attached to a 1.0 database or client, the **Storage** tab also
+surfaces live `memoryStats()` (memory governor usage, peak, queues, and write-path breakdown) and
+`storageStats()` (LSNs, WAL bytes, memtables, pins, and backpressure), plus on-demand
+**Check Integrity** (`checkIntegrity()`) and write-gated, confirmed **Reindex** (`reindex()`)
+controls for invalid or standalone secondary indexes. Integrity checks never run automatically on
+tab switch or refresh.
 
 ```ts
 import { mountMinnowDevtools } from "@minnowdb/devtools";

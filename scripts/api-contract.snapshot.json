@@ -9587,7 +9587,21 @@
               "name": "DevtoolsAttachable",
               "kind": "type",
               "declarations": [
-                "export type DevtoolsAttachable = DevtoolsTarget | {\n    readonly driver: unknown;\n};"
+                "export type DevtoolsAttachable = DevtoolsTarget | NativeDevtoolsAttachable | {\n    readonly driver: unknown;\n};"
+              ]
+            },
+            {
+              "name": "DevtoolsCatalogDescription",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsCatalogDescription {\n    readonly version: 1;\n    readonly catalogVersion: number;\n    readonly tables: ReadonlyArray<{\n        readonly id: number;\n        readonly name: string;\n        readonly schemaVersion: number;\n        readonly managed: boolean;\n        readonly primaryKey: number | null;\n        readonly columns: ReadonlyArray<{\n            readonly id: number;\n            readonly name: string;\n            readonly sqlType: string;\n            readonly typeId: number | null;\n            readonly autoIncrement: boolean;\n            readonly nullable: boolean;\n            readonly defaultSql: string | null;\n            readonly generatedSql: string | null;\n            readonly identity: {\n                readonly sequenceId: number;\n                readonly always: boolean;\n            } | null;\n            readonly enumValues: readonly string[] | null;\n        }>;\n        readonly indexes: ReadonlyArray<{\n            readonly id: number;\n            readonly name: string;\n            readonly columnIds: readonly number[];\n            readonly directions: ReadonlyArray<\"asc\" | \"desc\">;\n            readonly unique: boolean;\n            readonly kind: \"ordered\" | \"equality\";\n            readonly role: \"primary\" | \"unique\" | \"secondary\" | \"foreignKey\";\n            readonly state: \"ready\" | \"invalid\";\n        }>;\n        readonly checks: ReadonlyArray<{\n            readonly id: number;\n            readonly name: string;\n            readonly sql: string;\n            readonly columnIds: readonly number[];\n        }>;\n        readonly foreignKeys: ReadonlyArray<{\n            readonly id: number;\n            readonly name: string;\n            readonly columnIds: readonly number[];\n            readonly parentTableId: number;\n            readonly parentIndexId: number;\n            readonly parentName: string | null;\n            readonly supportIndexId: number | null;\n            readonly onDelete: string;\n            readonly onUpdate: string;\n            readonly enforced: boolean;\n        }>;\n    }>;\n    readonly views: ReadonlyArray<{\n        readonly id: number;\n        readonly name: string;\n        readonly sql: string;\n        readonly managed: boolean;\n        readonly columns: ReadonlyArray<{\n            readonly name: string;\n            readonly sqlType: string;\n            readonly nullable: boolean;\n        }>;\n    }>;\n    readonly triggers: ReadonlyArray<{\n        readonly id: number;\n        readonly name: string;\n        readonly tableId: number;\n        readonly timing: \"before\" | \"after\";\n        readonly event: \"insert\" | \"update\" | \"delete\";\n    }>;\n}"
+              ]
+            },
+            {
+              "name": "DevtoolsCheckIntegrityOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsCheckIntegrityOptions {\n    readonly verifyIndexes?: boolean;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -9598,6 +9612,20 @@
               ]
             },
             {
+              "name": "DevtoolsCorruptIndexReport",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsCorruptIndexReport extends DevtoolsInvalidIndexReport {\n    readonly missingEntries: number | null;\n    readonly orphanEntries: number | null;\n}"
+              ]
+            },
+            {
+              "name": "DevtoolsExplainDescription",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsExplainDescription {\n    readonly version: 1;\n    readonly catalogVersion: number;\n    readonly command: string;\n    readonly kind: string;\n    readonly text: string;\n    readonly parameters: readonly string[];\n    readonly columns: ReadonlyArray<{\n        readonly name: string;\n        readonly sqlType: string;\n        readonly nullable: boolean;\n    }>;\n}"
+              ]
+            },
+            {
               "name": "DevtoolsHandle",
               "kind": "type",
               "declarations": [
@@ -9605,10 +9633,45 @@
               ]
             },
             {
+              "name": "DevtoolsIntegrityReport",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsIntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly DevtoolsInvalidIndexReport[];\n    readonly corruptIndexes: readonly DevtoolsCorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+              ]
+            },
+            {
+              "name": "DevtoolsInvalidIndexReport",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsInvalidIndexReport {\n    readonly table: string;\n    readonly index: string;\n    readonly tableId: number;\n    readonly indexId: number;\n}"
+              ]
+            },
+            {
+              "name": "DevtoolsMemoryStats",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsMemoryStats {\n    readonly usedBytes: number;\n    readonly capBytes: number;\n    readonly peakBytes: number;\n    readonly reserveBytes: number;\n    readonly permanentBytes: number;\n    readonly loanedBytes: number;\n    readonly waitingRequests: number;\n    readonly waitingBytes: number;\n    readonly retainedBytes: number;\n    readonly cacheResidentBytes: number;\n    readonly memtableBytes: number;\n    readonly frozenMemtableBytes: number;\n    readonly borrowedChunkBytes: number;\n    readonly queues: {\n        readonly loans: number;\n        readonly reads: number;\n        readonly holders: number;\n        readonly session: number;\n        readonly admissions: number;\n        readonly turnstile: number;\n    };\n}"
+              ]
+            },
+            {
               "name": "DevtoolsMode",
               "kind": "type",
               "declarations": [
                 "export type DevtoolsMode = \"launcher\" | \"inline\";"
+              ]
+            },
+            {
+              "name": "DevtoolsNativeLiveStore",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsNativeLiveStore {\n    subscribe(listener: () => void): () => void;\n    getSnapshot(): {\n        readonly status: \"loading\" | \"ready\" | \"error\";\n        readonly rows: ReadonlyArray<Record<string, unknown>>;\n        readonly error?: unknown;\n        readonly result?: DevtoolsNativeResult;\n    };\n    close(): Promise<void> | void;\n}"
+              ]
+            },
+            {
+              "name": "DevtoolsNativeResult",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsNativeResult {\n    readonly command: string;\n    readonly columns: ReadonlyArray<{\n        readonly name: string;\n        readonly sqlType: string;\n        readonly nullable: boolean;\n    }>;\n    readonly rowCount: number;\n    readonly affectedRows: number | null;\n    rows(): Array<Record<string, unknown>>;\n    tuples?(): unknown[][];\n}"
               ]
             },
             {
@@ -9626,10 +9689,24 @@
               ]
             },
             {
+              "name": "DevtoolsReindexReport",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsReindexReport {\n    readonly rebuilt: readonly DevtoolsInvalidIndexReport[];\n    readonly stillInvalid: readonly DevtoolsInvalidIndexReport[];\n    readonly changedTableIds: readonly number[];\n}"
+              ]
+            },
+            {
+              "name": "DevtoolsStorageStats",
+              "kind": "type",
+              "declarations": [
+                "export interface DevtoolsStorageStats {\n    readonly appliedLsn: number;\n    readonly durableLsn: number;\n    readonly logBytes: number;\n    readonly memtableBytes: number;\n    readonly frozenMemtables: number;\n    readonly frozenMemtableBytes: number;\n    readonly borrowedChunkBytes: number;\n    readonly repointedReaders: number;\n    readonly repointPins: number;\n    readonly levelZeroRuns: number;\n    readonly garbageBytes: number;\n    readonly pins: number;\n    readonly oldestPin: {\n        readonly label: string;\n        readonly ageMs: number;\n    } | null;\n    readonly backpressure: boolean;\n    readonly retainedBytes?: number;\n    readonly cacheResidentBytes?: number;\n}"
+              ]
+            },
+            {
               "name": "DevtoolsTarget",
               "kind": "type",
               "declarations": [
-                "export interface DevtoolsTarget {\n    listTables(): Promise<TableDefinition[]>;\n    introspect?(): Promise<Catalog>;\n    query(sql: string, options?: QueryOptions): Promise<QueryResult>;\n    explain(sql: string): Promise<string>;\n    execute(sql: string): Promise<ExecuteResult>;\n}"
+                "export interface DevtoolsTarget {\n    listTables(): Promise<TableDefinition[]>;\n    introspect?(): Promise<Catalog>;\n    describeCatalog?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsCatalogDescription>;\n    query(sql: string, options?: QueryOptions): Promise<QueryResult>;\n    explain(sql: string): Promise<string>;\n    explainNative?(sql: string): Promise<DevtoolsExplainDescription>;\n    execute(sql: string): Promise<ExecuteResult>;\n    memoryStats?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsMemoryStats>;\n    storageStats?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<object>;\n    maintenanceStatus?(): Promise<object> | object;\n    checkIntegrityNative?(options?: DevtoolsCheckIntegrityOptions): Promise<DevtoolsIntegrityReport>;\n    reindex?(tableName?: string, indexName?: string, options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsReindexReport>;\n}"
               ]
             },
             {
@@ -9672,6 +9749,13 @@
               "kind": "type",
               "declarations": [
                 "export interface MountOptions extends DevtoolsOptions {\n    container?: Element;\n}"
+              ]
+            },
+            {
+              "name": "NativeDevtoolsAttachable",
+              "kind": "type",
+              "declarations": [
+                "export interface NativeDevtoolsAttachable {\n    describeCatalog(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsCatalogDescription>;\n    query(sql: string, params?: readonly NativeParam[], options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsNativeResult>;\n    execute(sql: string, params?: readonly NativeParam[], options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsNativeResult>;\n    explain(sql: string, options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsExplainDescription>;\n    cursor?(sql: string, params?: readonly NativeParam[], options?: {\n        readonly signal?: AbortSignal;\n    }): AsyncIterable<DevtoolsNativeResult>;\n    queryCursor?(sql: string, params?: readonly NativeParam[], options?: {\n        readonly signal?: AbortSignal;\n    }): AsyncIterable<DevtoolsNativeResult>;\n    liveQuery?(sql: string, params?: readonly NativeParam[]): DevtoolsNativeLiveStore;\n    insert?(table: string, rows: ReadonlyArray<Readonly<Record<string, NativeParam>>>): Promise<DevtoolsNativeResult>;\n    update?(table: string, rows: ReadonlyArray<Readonly<Record<string, NativeParam>>>): Promise<DevtoolsNativeResult>;\n    delete?(table: string, keys: ReadonlyArray<Readonly<Record<string, NativeParam>>>): Promise<DevtoolsNativeResult>;\n    exportSnapshot?(options?: {\n        onProgress?: (progress: SnapshotExportProgress) => void;\n        readonly signal?: AbortSignal;\n    }): Promise<Uint8Array>;\n    importSnapshot?(bytes: Uint8Array, options?: {\n        onProgress?: (progress: SnapshotLoadProgress) => void;\n        readonly signal?: AbortSignal;\n    }): Promise<void>;\n    memoryStats?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsMemoryStats>;\n    storageStats?(options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<object>;\n    checkIntegrity?(options?: DevtoolsCheckIntegrityOptions): Promise<DevtoolsIntegrityReport>;\n    reindex?(tableName?: string, indexName?: string, options?: {\n        readonly signal?: AbortSignal;\n    }): Promise<DevtoolsReindexReport>;\n    ready?(): Promise<void>;\n}"
               ]
             }
           ]

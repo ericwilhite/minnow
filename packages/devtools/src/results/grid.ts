@@ -2,6 +2,7 @@ import type { QueryRow, QueryValue } from "@minnowdb/core";
 import { dateIsoString } from "../date-value.js";
 import { el, iconButton, icons } from "../dom.js";
 import { draggable } from "../panel/drag.js";
+import { byteaHex, formatArrayValue, formatForInput } from "../values.js";
 import { toCsv } from "./serialize.js";
 
 export interface GridColumn {
@@ -104,12 +105,60 @@ const minOverscan = 8;
 /** How close to the end the viewport gets before the next page is asked for. */
 const loadThresholdRows = 20;
 
-function formatValue(value: QueryValue): { text: string; className: string } {
-  if (value === null) return { text: "NULL", className: "cell null" };
-  if (typeof value === "number") return { text: String(value), className: "cell number" };
-  if (value instanceof Date) return { text: dateIsoString(value), className: "cell" };
-  if (typeof value === "boolean") return { text: String(value), className: "cell boolean" };
-  return { text: value, className: "cell" };
+/** Max characters written into a single cell DOM node so huge blobs never stall layout. */
+export const MAX_CELL_PREVIEW_CHARS = 256;
+/** Max characters placed in a cell's native title tooltip. */
+const MAX_TOOLTIP_CHARS = 512;
+
+function clipText(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
+function formatBinaryPreview(value: Uint8Array): string {
+  const maxBytes = 64;
+  if (value.byteLength <= maxBytes) return byteaHex(value);
+  return `${byteaHex(value.subarray(0, maxBytes))}… (${String(value.byteLength)} B)`;
+}
+
+function formatValue(value: QueryValue): { text: string; tooltip?: string; className: string } {
+  const raw: unknown = value;
+  if (raw === null || raw === undefined) return { text: "NULL", className: "cell null" };
+  if (typeof raw === "number") {
+    return { text: Object.is(raw, -0) ? "-0" : String(raw), className: "cell number" };
+  }
+  if (typeof raw === "bigint") {
+    const full = raw.toString();
+    return {
+      text: clipText(full, MAX_CELL_PREVIEW_CHARS),
+      ...(full.length > 24 ? { tooltip: clipText(full, MAX_TOOLTIP_CHARS) } : {}),
+      className: "cell number",
+    };
+  }
+  if (raw instanceof Date) return { text: dateIsoString(raw), className: "cell" };
+  if (typeof raw === "boolean") return { text: String(raw), className: "cell boolean" };
+  if (raw instanceof Uint8Array) {
+    const preview = formatBinaryPreview(raw);
+    return {
+      text: clipText(preview, MAX_CELL_PREVIEW_CHARS),
+      ...(preview.length > 24 || raw.byteLength > 64
+        ? { tooltip: clipText(preview, MAX_TOOLTIP_CHARS) }
+        : {}),
+      className: "cell",
+    };
+  }
+  let full: string;
+  if (typeof raw === "string") {
+    full = raw;
+  } else if (Array.isArray(raw)) {
+    full = formatArrayValue(raw);
+  } else {
+    full = formatForInput(value);
+  }
+  return {
+    text: clipText(full, MAX_CELL_PREVIEW_CHARS),
+    ...(full.length > 24 ? { tooltip: clipText(full, MAX_TOOLTIP_CHARS) } : {}),
+    className: "cell",
+  };
 }
 
 /**
@@ -137,6 +186,12 @@ export function createGrid(deps: GridDeps = {}): Grid {
   let pool: HTMLElement[] = [];
   /** The row index each slot currently shows, or -1 when the slot holds nothing. */
   let slotRow: number[] = [];
+  /** Column count the current pool was built for, so matching shapes reuse nodes across sorts. */
+  let poolColumnCount = 0;
+  /** Whether a message placeholder currently occupies `sizer`. */
+  let showingMessage = false;
+  /** Drag cleanup callbacks for header column resize handles. */
+  let headerDrags: Array<() => void> = [];
   let frame = 0;
   let template = "";
   /** The first row whose top edge is in view, as of the last render. */
@@ -192,20 +247,22 @@ export function createGrid(deps: GridDeps = {}): Grid {
   function resizeHandle(column: GridColumn, cell: HTMLElement): HTMLElement {
     const handle = el("span", { class: "grid-resize", attrs: { "aria-hidden": "true" } });
     let startWidth = 0;
-    draggable(handle, {
-      onStart: () => {
-        startWidth = cell.getBoundingClientRect().width;
-        handle.classList.add("dragging");
-        return true;
-      },
-      onMove: (dx) => {
-        widths.set(column.name, Math.max(48, Math.round(startWidth + dx)));
-        applyTemplate();
-      },
-      onEnd: () => {
-        handle.classList.remove("dragging");
-      },
-    });
+    headerDrags.push(
+      draggable(handle, {
+        onStart: () => {
+          startWidth = cell.getBoundingClientRect().width;
+          handle.classList.add("dragging");
+          return true;
+        },
+        onMove: (dx) => {
+          widths.set(column.name, Math.max(48, Math.round(startWidth + dx)));
+          applyTemplate();
+        },
+        onEnd: () => {
+          handle.classList.remove("dragging");
+        },
+      }),
+    );
     // The handle sits inside a button on a sortable column; a press on it must not sort.
     handle.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -213,7 +270,13 @@ export function createGrid(deps: GridDeps = {}): Grid {
     return handle;
   }
 
+  function clearHeaderDrags(): void {
+    for (const drop of headerDrags) drop();
+    headerDrags = [];
+  }
+
   function renderHead(): void {
+    clearHeaderDrags();
     applyTemplate();
     node.setAttribute("aria-colcount", String(columns.length));
     head.replaceChildren(
@@ -278,6 +341,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
    */
   function growPool(needed: number): void {
     if (pool.length >= needed) return;
+    poolColumnCount = columns.length;
     while (pool.length < needed) {
       const row = el("div", { class: "grid-row", attrs: { role: "row" } });
       row.style.gridTemplateColumns = template;
@@ -326,9 +390,10 @@ export function createGrid(deps: GridDeps = {}): Grid {
     if (row === undefined) return;
     node.style.transform = `translateY(${String(index * rowHeight)}px)`;
     node.dataset.index = String(index);
-    node.classList.toggle("sel", selection.has(index));
+    const isSelected = selection.has(index);
+    node.classList.toggle("sel", isSelected);
     node.setAttribute("aria-rowindex", String(index + 2));
-    node.setAttribute("aria-selected", String(selection.has(index)));
+    node.setAttribute("aria-selected", String(isSelected));
     const cells = node.children;
     const pinned = pinsFirst();
     for (let column = 0; column < columns.length; column += 1) {
@@ -336,19 +401,33 @@ export function createGrid(deps: GridDeps = {}): Grid {
       const name = columns[column]?.name;
       if (cell === undefined || name === undefined) continue;
       const value = row[name] ?? null;
-      const { text, className } = formatValue(value);
+      const { text, tooltip, className } = formatValue(value);
+      const wasNull = cell.className.includes("null");
       cell.className = column === 0 && pinned ? `${className} pinned` : className;
       // NULL is rendered as its own marker rather than as the word, so a string reading "NULL"
       // cannot be mistaken for the absence of a value.
-      if (value === null) cell.replaceChildren(el("span", { text: "NULL" }));
-      else cell.textContent = text;
-      if (text.length > 24) (cell as HTMLElement).title = text;
+      if (value === null) {
+        if (!wasNull || cell.children.length === 0) {
+          cell.replaceChildren(el("span", { text: "NULL" }));
+        }
+      } else {
+        cell.textContent = text;
+      }
+      if (tooltip !== undefined) (cell as HTMLElement).title = tooltip;
       else (cell as HTMLElement).removeAttribute("title");
     }
   }
 
   function render(): void {
-    if (columns.length === 0) return;
+    if (columns.length === 0 || rows.length === 0) {
+      for (let slot = 0; slot < pool.length; slot += 1) {
+        slotRow[slot] = -1;
+        const node = pool[slot];
+        if (node !== undefined && !node.hidden) node.hidden = true;
+      }
+      syncTabStop();
+      return;
+    }
     const visible = Math.ceil(viewport.clientHeight / rowHeight);
     const overscan = Math.max(minOverscan, Math.ceil(visible / 2));
     firstShown = Math.min(Math.max(0, rows.length - 1), Math.floor(viewport.scrollTop / rowHeight));
@@ -357,10 +436,8 @@ export function createGrid(deps: GridDeps = {}): Grid {
 
     growPool(Math.min(rows.length, visible + overscan * 2 + 1));
 
-    const inWindow = new Set<number>();
     for (let index = first; index < last; index += 1) {
       const slot = index % pool.length;
-      inWindow.add(slot);
       // The whole point of the ring: scrolling one row changes one slot's identity, so this
       // guard skips every node that is already showing the right values.
       if (slotRow[slot] === index) continue;
@@ -371,10 +448,11 @@ export function createGrid(deps: GridDeps = {}): Grid {
       slotRow[slot] = index;
     }
     // Near the ends the window is shorter than the ring, leaving slots with stale rows behind.
-    // A hidden slot must also forget its row: the guard above would otherwise take it for
-    // already showing that row when the row scrolls back in, and leave a blank gap there.
+    // Because `[first, last)` has length <= `pool.length`, every visible index owns a distinct
+    // slot, so any slot whose row index lies outside `[first, last)` is outside the window.
     for (let slot = 0; slot < pool.length; slot += 1) {
-      if (inWindow.has(slot)) continue;
+      const shownIndex = slotRow[slot] ?? -1;
+      if (shownIndex >= first && shownIndex < last) continue;
       const node = pool[slot];
       slotRow[slot] = -1;
       if (node !== undefined && !node.hidden) node.hidden = true;
@@ -389,6 +467,19 @@ export function createGrid(deps: GridDeps = {}): Grid {
     ) {
       notifiedForCount = rows.length;
       deps.onNearEnd();
+    }
+  }
+
+  /** Updates selection styling on visible pooled rows in O(pool.length) without rewriting cells. */
+  function syncSelection(): void {
+    for (let slot = 0; slot < pool.length; slot += 1) {
+      const shownIndex = slotRow[slot] ?? -1;
+      if (shownIndex < 0) continue;
+      const node = pool[slot];
+      if (node === undefined) continue;
+      const isSelected = selection.has(shownIndex);
+      node.classList.toggle("sel", isSelected);
+      node.setAttribute("aria-selected", String(isSelected));
     }
   }
 
@@ -437,7 +528,6 @@ export function createGrid(deps: GridDeps = {}): Grid {
    * in and out, Shift selects the run from the anchor to the row.
    */
   function select(index: number, modifiers: { toggle: boolean; extend: boolean }): void {
-    const previous = [...selection];
     if (modifiers.extend && selected !== undefined) {
       const [low, high] = [Math.min(selected, index), Math.max(selected, index)];
       for (let at = low; at <= high; at += 1) selection.add(at);
@@ -454,7 +544,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
       selected = index;
     }
     if (modifiers.extend && selected === undefined) selected = index;
-    invalidate(...previous, ...selection);
+    syncSelection();
     deps.onSelect?.(selected === undefined ? undefined : rows[selected], selected);
   }
 
@@ -464,10 +554,23 @@ export function createGrid(deps: GridDeps = {}): Grid {
     select(hit.index, { toggle: event.metaKey || event.ctrlKey, extend: event.shiftKey });
   });
 
-  /** Ctrl/Cmd+C on a focused cell copies it; with rows selected, copies them as tab-separated text. */
-  async function copyFocused(cell: HTMLElement): Promise<void> {
+  /**
+   * Ctrl/Cmd+C on a focused cell copies its full un-truncated value; with rows selected, copies
+   * them as tab-separated text.
+   */
+  async function copyFocused(
+    cell: HTMLElement,
+    hit: { index: number; row: QueryRow; column?: string },
+  ): Promise<void> {
     const names = columns.map((column) => column.name);
     const picked = [...selection].sort((a, b) => a - b).map((index) => rows[index]);
+    const cellValue = hit.column === undefined ? undefined : hit.row[hit.column];
+    const fullCellText =
+      cellValue === undefined
+        ? cell.textContent
+        : cellValue === null
+          ? "NULL"
+          : formatForInput(cellValue);
     const text =
       picked.length > 0
         ? (deps.selectionText?.(
@@ -479,7 +582,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
             picked.filter((row): row is QueryRow => row !== undefined),
             "\t",
           ))
-        : cell.textContent;
+        : fullCellText;
     try {
       await navigator.clipboard.writeText(text);
       deps.onCopied?.(picked.length > 0 ? `${String(picked.length)} rows` : "cell");
@@ -497,7 +600,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
     const column = Array.prototype.indexOf.call(rowNode.children, cell);
     if ((event.key === "c" || event.key === "C") && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
-      void copyFocused(cell);
+      void copyFocused(cell, hit);
       return;
     }
     if (event.key === " " || event.key === "Spacebar") {
@@ -611,11 +714,10 @@ export function createGrid(deps: GridDeps = {}): Grid {
   }
 
   function setSelected(index: number | undefined): void {
-    const previous = [...selection];
     selection.clear();
     if (index !== undefined) selection.add(index);
     selected = index;
-    invalidate(...previous, index);
+    syncSelection();
   }
 
   function closeEdit(): void {
@@ -627,6 +729,8 @@ export function createGrid(deps: GridDeps = {}): Grid {
   function reset(): void {
     pool = [];
     slotRow = [];
+    poolColumnCount = 0;
+    showingMessage = false;
     tabStop = undefined;
     sizer.replaceChildren();
   }
@@ -642,6 +746,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
       disposed = true;
       if (frame !== 0) cancelAnimationFrame(frame);
       frame = 0;
+      clearHeaderDrags();
       resizeObserver?.disconnect();
       viewport.removeEventListener("scroll", schedule);
       rows = [];
@@ -662,10 +767,18 @@ export function createGrid(deps: GridDeps = {}): Grid {
     closeEdit,
     layout: schedule,
     setColumns: (next) => {
+      const sameNames =
+        next.length === columns.length &&
+        next.every((column, index) => column.name === columns[index]?.name);
+      const samePin = (next[0]?.isKey === true) === pinsFirst();
       columns = [...next];
-      active.column = 0;
+      active.column = Math.min(active.column, Math.max(0, columns.length - 1));
       closeEdit();
-      reset();
+      if (showingMessage || poolColumnCount !== columns.length) {
+        reset();
+      } else if (!sameNames || !samePin) {
+        slotRow = slotRow.map(() => -1);
+      }
       renderHead();
       render();
     },
@@ -677,9 +790,18 @@ export function createGrid(deps: GridDeps = {}): Grid {
       selection.clear();
       active.row = 0;
       closeEdit();
-      reset();
+      if (showingMessage || poolColumnCount !== columns.length) {
+        reset();
+      } else {
+        slotRow = slotRow.map(() => -1);
+      }
       setHeight();
       viewport.scrollTop = 0;
+      if (rows.length === 0) {
+        for (const rowNode of pool) rowNode.hidden = true;
+        syncTabStop();
+        return;
+      }
       render();
     },
     replaceRows: (next, keyOf) => {
@@ -710,7 +832,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
       if (selected === undefined && selection.size > 0) selected = [...selection].at(-1);
       active.row = Math.min(active.row, Math.max(0, rows.length - 1));
       closeEdit();
-      if (sizer.querySelector(".grid-message") !== null) reset();
+      if (showingMessage) reset();
       setHeight();
       // Every row may have changed under its slot; the nodes themselves are reused as they are.
       slotRow = slotRow.map(() => -1);
@@ -753,6 +875,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
       selection.clear();
       closeEdit();
       reset();
+      showingMessage = true;
       sizer.style.height = "auto";
       viewport.scrollTop = 0;
       sizer.append(el("div", { class: "grid-message", text: message, attrs: { role: "status" } }));
@@ -789,6 +912,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
       const cancel = (): void => {
         closeEdit();
         editor.onCancel();
+        focusCell(index, position);
       };
 
       // The keys alone are not an interface: someone who types a value and reaches for the mouse
@@ -810,9 +934,11 @@ export function createGrid(deps: GridDeps = {}): Grid {
       (input as HTMLElement).addEventListener("keydown", (event) => {
         if (event.key === "Enter") {
           event.preventDefault();
+          event.stopPropagation();
           commit();
         } else if (event.key === "Escape") {
           event.preventDefault();
+          event.stopPropagation();
           cancel();
         }
       });

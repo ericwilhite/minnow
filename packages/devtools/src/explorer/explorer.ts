@@ -159,7 +159,11 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
       setStatus(`copied ${what}`);
     },
     onClose: () => {
+      const root = detail.node.getRootNode() as Document | ShadowRoot;
+      const hadFocus =
+        root.activeElement instanceof Node && detail.node.contains(root.activeElement);
       setDetailOpen(false);
+      if (hadFocus && !detailToggle.hidden) detailToggle.focus();
     },
   });
 
@@ -205,6 +209,8 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
   let recountQueued = false;
   /** A live result was dropped because a page was loading; the subscription restarts after it. */
   let liveMissed = false;
+  let destroyed = false;
+  const isDestroyed = (): boolean => destroyed;
 
   const detailKey = `${deps.storageKey}:detail`;
   let detailOpen = readFlag(detailKey, false);
@@ -333,6 +339,7 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
   }
 
   async function fetchPage(current: TableInfo, token: number, append: boolean): Promise<void> {
+    if (isDestroyed()) return;
     inFlight = token;
     const started = performance.now();
     try {
@@ -345,7 +352,7 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
         limit: pageSize,
       });
       const page = await target.query(sql);
-      if (token !== generation) return;
+      if (isDestroyed() || token !== generation) return;
       accept(current, page.rows, append ? "append" : "replace");
       // Live follows every loaded row, so a page that grew them grows the subscription too. A
       // live result dropped while the page loaded may be newer than the page; restarting the
@@ -357,7 +364,7 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
       const elapsed = Math.round(performance.now() - started);
       setStatus(describeCount(), pagingLabel(current), `${String(elapsed)}ms`);
     } catch (error) {
-      if (token !== generation) return;
+      if (isDestroyed() || token !== generation) return;
       grid.setMessage(messageOf(error));
       setStatus("failed");
       exhausted = true;
@@ -522,6 +529,9 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
         }
         if (
           parsed.value === from ||
+          (typeof from === "bigint" &&
+            typeof parsed.value === "string" &&
+            parsed.value === String(from)) ||
           (parsed.value instanceof Date &&
             from instanceof Date &&
             parsed.value.getTime() === from.getTime())
@@ -675,8 +685,20 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
         run: () => {
           filterBar.add(
             value === null
-              ? { column: hit.column, type: column.type, operator: "is null", values: [] }
-              : { column: hit.column, type: column.type, operator: "=", values: [value] },
+              ? {
+                  column: hit.column,
+                  type: column.type,
+                  ...(column.typeLabel === undefined ? {} : { typeLabel: column.typeLabel }),
+                  operator: "is null",
+                  values: [],
+                }
+              : {
+                  column: hit.column,
+                  type: column.type,
+                  ...(column.typeLabel === undefined ? {} : { typeLabel: column.typeLabel }),
+                  operator: "=",
+                  values: [value],
+                },
           );
         },
       });
@@ -842,7 +864,13 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
       grid.layout();
     },
     destroy: () => {
+      if (destroyed) return;
+      destroyed = true;
+      generation += 1;
       follower?.destroy();
+      menu.close();
+      insertForm.close();
+      grid.destroy();
     },
   };
 }

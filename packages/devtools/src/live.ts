@@ -63,7 +63,7 @@ export function createFollower(target: LiveTarget): Follower {
           else subscription.close();
         },
         (error: unknown) => {
-          onError(error);
+          if (token === generation) onError(error);
         },
       );
     },

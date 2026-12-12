@@ -11,7 +11,22 @@ export type {
   DevtoolsPermissions,
   DevtoolsTheme,
 } from "./options.js";
-export type { DevtoolsAttachable, DevtoolsTarget } from "./target.js";
+export type {
+  DevtoolsAttachable,
+  DevtoolsCatalogDescription,
+  DevtoolsCheckIntegrityOptions,
+  DevtoolsCorruptIndexReport,
+  DevtoolsExplainDescription,
+  DevtoolsIntegrityReport,
+  DevtoolsInvalidIndexReport,
+  DevtoolsMemoryStats,
+  DevtoolsNativeLiveStore,
+  DevtoolsNativeResult,
+  DevtoolsReindexReport,
+  DevtoolsStorageStats,
+  DevtoolsTarget,
+  NativeDevtoolsAttachable,
+} from "./target.js";
 
 export interface MountOptions extends DevtoolsOptions {
   /**

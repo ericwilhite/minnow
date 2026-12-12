@@ -1,4 +1,5 @@
 import type { QueryRow, QueryValue } from "@minnowdb/core";
+import { byteaHex, formatArrayValue } from "../values.js";
 
 export interface RowSort {
   column: string;
@@ -6,23 +7,50 @@ export interface RowSort {
 }
 
 /** Where a value's type sorts among the others, for a column whose values are mixed. */
-function rank(value: QueryValue): number {
+function rank(value: unknown): number {
   if (typeof value === "boolean") return 0;
-  if (typeof value === "number") return 1;
+  if (typeof value === "number" || typeof value === "bigint") return 1;
   if (value instanceof Date) return 2;
   return 3;
 }
 
+function asSortableString(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value instanceof Uint8Array) return byteaHex(value);
+  if (Array.isArray(value)) return formatArrayValue(value);
+  return String(value);
+}
+
 /**
- * Orders two values the way the engine's default ORDER BY does for one type: numbers by value,
- * dates by instant, strings by code point. NULLs sort last in both directions — they are what a
- * reader is least often looking for — so they are handled by the caller, not here.
+ * Orders two values the way the engine's default ORDER BY does for one type: numbers/bigints by
+ * value, dates by instant, strings/binary/arrays by code point. NULLs sort last in both
+ * directions — they are what a reader is least often looking for — so they are handled by the
+ * caller, not here.
  */
 function compare(a: Exclude<QueryValue, null>, b: Exclude<QueryValue, null>): number {
-  const byType = rank(a) - rank(b);
+  const rawA: unknown = a;
+  const rawB: unknown = b;
+  const byType = rank(rawA) - rank(rawB);
   if (byType !== 0) return byType;
-  const left = a instanceof Date ? a.getTime() : a;
-  const right = b instanceof Date ? b.getTime() : b;
+  if (rawA instanceof Date && rawB instanceof Date) {
+    const left = rawA.getTime();
+    const right = rawB.getTime();
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+  if (
+    (typeof rawA === "number" || typeof rawA === "bigint") &&
+    (typeof rawB === "number" || typeof rawB === "bigint")
+  ) {
+    const aNan = typeof rawA === "number" && Number.isNaN(rawA);
+    const bNan = typeof rawB === "number" && Number.isNaN(rawB);
+    if (aNan || bNan) return aNan === bNan ? 0 : aNan ? 1 : -1;
+    return rawA < rawB ? -1 : rawA > rawB ? 1 : 0;
+  }
+  if (typeof rawA === "boolean" && typeof rawB === "boolean") {
+    return Number(rawA) - Number(rawB);
+  }
+  const left = asSortableString(rawA);
+  const right = asSortableString(rawB);
   return left < right ? -1 : left > right ? 1 : 0;
 }
 

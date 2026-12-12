@@ -16,10 +16,12 @@ export type StatementIntent =
   | { kind: "delete"; table: string; filtered: boolean }
   | {
       kind: "execute";
-      operation: Exclude<
-        CompiledStatement["kind"],
-        "select" | "insert" | "update" | "delete" | "set" | "show"
-      >;
+      operation:
+        | Exclude<
+            CompiledStatement["kind"],
+            "select" | "insert" | "update" | "delete" | "set" | "show"
+          >
+        | "native-statement";
       summary: StatementSummary;
       /**
        * Whether the statement is described and confirmed before it runs. Off only for `BEGIN` and

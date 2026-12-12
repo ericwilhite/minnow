@@ -54,6 +54,7 @@ export function createConfirmLayer(): ConfirmLayer {
 
   let settle: ((confirmed: boolean) => void) | undefined;
   let returnFocus: HTMLElement | undefined;
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
   /** The rest of the panel, made inert while a prompt is open so nothing behind it is reachable. */
   let silenced: HTMLElement[] = [];
 
@@ -74,6 +75,10 @@ export function createConfirmLayer(): ConfirmLayer {
   }
 
   function close(confirmed: boolean): void {
+    if (focusTimer !== undefined) {
+      clearTimeout(focusTimer);
+      focusTimer = undefined;
+    }
     if (settle === undefined) return;
     const resolve = settle;
     settle = undefined;
@@ -169,7 +174,8 @@ export function createConfirmLayer(): ConfirmLayer {
         // the prompt before it was ever seen. A destructive prompt starts on Cancel.
         const mine = settle;
         const first = request.destructive === true ? cancel : confirm;
-        setTimeout(() => {
+        focusTimer = setTimeout(() => {
+          focusTimer = undefined;
           if (settle === mine) first.focus({ preventScroll: true });
         }, 0);
       }),

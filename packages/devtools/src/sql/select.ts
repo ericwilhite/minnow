@@ -83,7 +83,7 @@ function comparison(
   if (sort === undefined) throw new TypeError("Missing ordering column for the cursor");
   const column = findColumn(table, sort.column);
   if (column === undefined) throw new TypeError(`Unknown column: ${sort.column}`);
-  return `${sqlColumn(table.name, column.name)} ${operator} ${sqlLiteral(value ?? null, column.type)}`;
+  return `${sqlColumn(table.name, column.name)} ${operator} ${sqlLiteral(value ?? null, column.type, column.typeLabel)}`;
 }
 
 function whereClause(parts: ReadonlyArray<string | undefined>): string {
@@ -105,7 +105,7 @@ export function buildPageQuery(request: PageRequest): string {
   const { table, filters, sort, limit } = request;
   const mode = pagingMode(table, sort);
   const order = orderColumns(table, sort);
-  const filterSql = renderFilters(table.name, filters);
+  const filterSql = renderFilters(table.name, filters, table);
   const cursorSql =
     mode === "keyset" && request.cursor !== undefined && order.length > 0
       ? keysetPredicate(table, order, request.cursor)
@@ -123,13 +123,13 @@ export function buildBrowseQuery(
   filters: readonly Filter[],
   sort?: Sort,
 ): string {
-  const filterSql = renderFilters(table.name, filters);
+  const filterSql = renderFilters(table.name, filters, table);
   return `SELECT * FROM ${sqlIdentifier(table.name)}${whereClause([filterSql])}${orderClause(table.name, orderColumns(table, sort))}`;
 }
 
 /** Counting scans the whole table, so callers ask for it separately and never wait on it. */
 export function buildCountQuery(table: TableInfo, filters: readonly Filter[]): string {
-  return `SELECT COUNT(*) AS row_count FROM ${sqlIdentifier(table.name)}${whereClause([renderFilters(table.name, filters)])}`;
+  return `SELECT COUNT(*) AS row_count FROM ${sqlIdentifier(table.name)}${whereClause([renderFilters(table.name, filters, table)])}`;
 }
 
 /** The cursor for the page after this row, or undefined when the table cannot be cursored. */
