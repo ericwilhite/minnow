@@ -324,6 +324,73 @@ class Resources {
   }
 }
 
+interface ArrayQuantifiedCacheSpec {
+  readonly literalBytes: number;
+  readonly paramSlots: readonly number[];
+}
+
+/** Collects constant/parameter `array_any`/`array_all` lookup cache requirements from an expression tree. */
+function arrayQuantifiedCacheSpec(
+  expr: ScalarExpr | ReadonlyArray<ScalarExpr | null | undefined> | null | undefined,
+): ArrayQuantifiedCacheSpec {
+  if (expr === null || expr === undefined) return { literalBytes: 0, paramSlots: [] };
+  let literalBytes = 0;
+  const paramSlots: number[] = [];
+  const visit = (node: unknown): void => {
+    if (node === null || typeof node !== "object" || ArrayBuffer.isView(node)) return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    const exprNode = node as Partial<ScalarExpr>;
+    if (
+      exprNode.op === "call" &&
+      (exprNode.fn === "array_any" || exprNode.fn === "array_all") &&
+      Array.isArray(exprNode.args)
+    ) {
+      const arrArg = (exprNode.args as readonly ScalarExpr[])[1];
+      if (arrArg?.op === "param") {
+        paramSlots.push(arrArg.slot);
+      } else if (arrArg?.op === "literal" && arrArg.value.data.layout === "varlen") {
+        const len = (arrArg.value.data.offsets[1] ?? 0) - (arrArg.value.data.offsets[0] ?? 0);
+        literalBytes += Math.max(64, len * 4);
+      }
+    }
+    for (const value of Object.values(node)) visit(value);
+  };
+  visit(expr);
+  return { literalBytes, paramSlots };
+}
+
+function arrayCacheParamExtra(
+  spec: ArrayQuantifiedCacheSpec,
+  copies = 1,
+): ((slotBytes: readonly number[]) => number) | undefined {
+  if (spec.paramSlots.length === 0) return undefined;
+  return (slotBytes) => {
+    let extra = 0;
+    for (const slot of spec.paramSlots) extra += Math.max(64, (slotBytes[slot] ?? 0) * 4) * copies;
+    return extra;
+  };
+}
+
+/** Pre-admits governor room for constant/parameter `array_any`/`array_all` lookup caches when params are already bound. */
+function arrayQuantifiedCacheBytes(
+  spec: ArrayQuantifiedCacheSpec,
+  params: CompileContext["params"],
+  copies = 1,
+): number {
+  let total = spec.literalBytes * copies;
+  for (const slotIndex of spec.paramSlots) {
+    const slot = params.slots[slotIndex];
+    if (slot?.data.layout === "varlen") {
+      const len = (slot.data.offsets[1] ?? 0) - (slot.data.offsets[0] ?? 0);
+      total += Math.max(64, len * 4) * copies;
+    }
+  }
+  return total;
+}
+
 /** Validate kernels with small compiler scratch, never constructing breaker pools or grants.
  * Kernel buffers are affine in capacity at multiples of 32 (validity words and power-of-two
  * decimal scratch included). Two small probes retain the fixed term and measure the per-row
@@ -1019,6 +1086,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     minimum: number | ((cap: number, runtime: QueryRuntime) => number);
     owner: number;
     loanSlots: number;
+    paramExtra?: (slotBytes: readonly number[]) => number;
   }> = [];
   const compoundColumns = new Map<number, number>();
   /**
@@ -1124,7 +1192,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     minimum: number | ((cap: number, runtime: QueryRuntime) => number),
     owner = rel.id,
     loanSlots = 0,
-  ) => admissions.push({ rel, minimum, owner, loanSlots });
+    paramExtra?: (slotBytes: readonly number[]) => number,
+  ) =>
+    admissions.push({
+      rel,
+      minimum,
+      owner,
+      loanSlots,
+      ...(paramExtra === undefined ? {} : { paramExtra }),
+    });
   let nextPhysicalId = 0;
   const potentialHybridIds = new Set<number>();
   const fts = new FtsPlan(plan);
@@ -2003,13 +2079,20 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           (context, charge) => compileRows(context, charge),
           () => undefined,
         );
-        fixed(rel, Math.max(4096, minimum));
+        const rowCache = arrayQuantifiedCacheSpec(rel.rows.flat());
+        fixed(
+          rel,
+          Math.max(4096, minimum + rowCache.literalBytes),
+          rel.id,
+          0,
+          arrayCacheParamExtra(rowCache),
+        );
         return (runtime, downstream, stops) =>
           instantiate(
             runtime,
             rel,
             [],
-            minimum,
+            minimum + arrayQuantifiedCacheBytes(rowCache, runtime.params),
             1,
             (context, grant) => compileRows(context, grant, runtime.signal),
             ({ rows, host, arena, grant }) => {
@@ -2157,19 +2240,28 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 (context) => new FilterOperator(filter, context, DISCARD),
                 (filter) => filter.abort(undefined),
               );
+        const filterCache = arrayQuantifiedCacheSpec(filter);
+        // TableScan may compile both its disk residual predicate and its memory-segment predicate.
         fixed(
           rel,
           (_cap, runtime) =>
-            kernelBytes + sourceTarget(runtime, rel.tableId, input) + BATCH_ROWS * 16,
+            kernelBytes +
+            filterCache.literalBytes * 2 +
+            sourceTarget(runtime, rel.tableId, input) +
+            BATCH_ROWS * 16,
+          rel.id,
+          0,
+          arrayCacheParamExtra(filterCache, 2),
         );
         const scanRecipe: Recipe = (runtime, downstream, stops, rowsNeeded) => {
           if (stops.some((stop) => stop())) return downstream.finish();
           const target = sourceTarget(runtime, rel.tableId, input);
+          const arrayCache = arrayQuantifiedCacheBytes(filterCache, runtime.params, 2);
           return instantiate(
             runtime,
             rel,
             input,
-            kernelBytes + target + BATCH_ROWS * 16,
+            kernelBytes + arrayCache + target + BATCH_ROWS * 16,
             BATCH_ROWS,
             (context, grant) => ({ context, grant }),
             ({ context, grant }) =>
@@ -2470,7 +2562,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               );
             };
           }
-          fixed(rel, Math.max(4096, minimum));
+          const jsonExprCache = arrayQuantifiedCacheSpec(exprs);
+          fixed(
+            rel,
+            Math.max(4096, minimum + jsonExprCache.literalBytes),
+            rel.id,
+            0,
+            arrayCacheParamExtra(jsonExprCache),
+          );
           jsonWorkspaces.set(rel.id, slots);
           if (paramSlots.size > 0) jsonParamSlots.set(rel.id, paramSlots);
           return (runtime, downstream, stops, rowsNeeded) =>
@@ -2478,7 +2577,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               runtime,
               rel,
               input,
-              minimum + slots * (jsonWidths.get(runtime) ?? 1),
+              minimum +
+                arrayQuantifiedCacheBytes(jsonExprCache, runtime.params) +
+                slots * (jsonWidths.get(runtime) ?? 1),
               BATCH_ROWS,
               (context) =>
                 new JsonExpressions(
@@ -2591,7 +2692,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           (context) => setup(context, DISCARD),
           (operator) => operator.abort(undefined),
         );
-        fixed(rel, Math.max(4096, minimum));
+        const exprCache = arrayQuantifiedCacheSpec(exprs);
+        fixed(
+          rel,
+          Math.max(4096, minimum + exprCache.literalBytes),
+          rel.id,
+          0,
+          arrayCacheParamExtra(exprCache),
+        );
         const identity =
           rel.op === "project" &&
           rel.exprs.length === rel.input.output.length &&
@@ -2625,7 +2733,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             runtime,
             rel,
             input,
-            minimum,
+            minimum + arrayQuantifiedCacheBytes(exprCache, runtime.params),
             BATCH_ROWS,
             (context, grant) =>
               rel.op === "limit"
@@ -2692,6 +2800,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 groupingSets: null,
                 aggregates: [],
               };
+        if (
+          !aggregate.aggregates.some(isJsonAggregate) &&
+          aggregate.groupBy.some((c) => input[c]?.kind === "array")
+        )
+          throw new UnsupportedPlanError("array group key", { construct: "aggregate" });
+        if (
+          !aggregate.aggregates.some(isJsonAggregate) &&
+          aggregate.aggregates.some(
+            (call) => call.distinct && call.args.some((arg) => arg.type.kind === "array"),
+          )
+        )
+          throw new UnsupportedPlanError("array distinct aggregate", { construct: "aggregate" });
         if (aggregate.aggregates.some(isJsonAggregate)) {
           const minimum = jsonAggregateMinimum(aggregate, input),
             loans = jsonAggregateLoans(aggregate);
@@ -3734,18 +3854,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             value.keyArena?.close();
           },
         );
+        const joinCache = arrayQuantifiedCacheSpec([rel.residual, rel.filter]);
         // The operator helper already includes its constructor's fixed buffers. Add only
         // this recipe's kernel arena; adding all measured bytes would count pools twice.
-        const minimum = base + measured;
+        const minimum = base + measured + joinCache.literalBytes;
         starCompilers.set(rel.id, measured);
-        fixed(rel, minimum);
+        fixed(rel, minimum, rel.id, 0, arrayCacheParamExtra(joinCache));
         return (runtime, downstream, stops) => {
           const complete = starChoices.get(runtime)?.bound.joins.get(rel.id);
           return instantiate(
             runtime,
             rel,
             lt,
-            complete ?? minimum,
+            (complete ?? minimum) + arrayQuantifiedCacheBytes(joinCache, runtime.params),
             BATCH_ROWS,
             (context, grant) => make(context, grant, counted(runtime, rel, downstream), runtime),
             ({ join, build, probe, keyArena, setKeyGrant, hasVariableKey }) => {
@@ -4675,6 +4796,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         rel: entry.rel,
         owner: entry.owner,
         loanSlots: entry.loanSlots,
+        ...(entry.paramExtra === undefined ? {} : { paramExtra: entry.paramExtra }),
         minimum:
           typeof entry.minimum === "number"
             ? entry.minimum

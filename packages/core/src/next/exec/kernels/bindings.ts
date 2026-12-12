@@ -35,6 +35,7 @@ export type CallKernel =
   | "temporalExtract"
   | "temporalFn"
   | "json"
+  | "array"
   | "fts"
   | "concat"
   | "volatile";
@@ -175,6 +176,10 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   array_cat: { kernel: "concat", kinds: new Set(["array"]) },
   array_append: { kernel: "concat" },
   array_prepend: { kernel: "concat" },
+  array_construct: { kernel: "array" },
+  array_at: { kernel: "array" },
+  array_any: { kernel: "array" },
+  array_all: { kernel: "array" },
 
   abs: { kernel: "math" },
   round: per({

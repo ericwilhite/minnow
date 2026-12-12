@@ -442,9 +442,10 @@ it("refuses huge numeric exponents before materializing a coefficient", () => {
 });
 
 it("refuses unavailable parameter families during preparation", () => {
-  expect(() => checkParameterType({ kind: "array", element: { kind: "text" } })).toThrow(
-    UnsupportedPlanError,
-  );
+  expect(() => checkParameterType({ kind: "array", element: { kind: "text" } })).not.toThrow();
+  expect(() =>
+    checkParameterType({ kind: "array", element: { kind: "text", maxLength: 3 } }),
+  ).toThrow(UnsupportedPlanError);
   expect(() => checkParameterType({ kind: "text", maxLength: 3 })).toThrow(UnsupportedPlanError);
 });
 
