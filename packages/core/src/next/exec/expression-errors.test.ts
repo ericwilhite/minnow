@@ -228,7 +228,7 @@ it.each(seedsFor("expression-error-order", [0xb7b7, 0xb7b8]))(
   60000,
 );
 
-it("keeps volatile functions refused: precise replay must be revisited before allowing them", () => {
+it("keeps stateful volatile nextval refused and handles stateless random/gen_random_uuid safely", () => {
   expect([...VOLATILE_FUNCTIONS].sort()).toEqual(["gen_random_uuid", "nextval", "random"]);
   const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 8);
   try {
@@ -246,13 +246,13 @@ it("keeps volatile functions refused: precise replay must be revisited before al
     for (const [fn, type] of [
       ["random", { kind: "float64" }],
       ["gen_random_uuid", { kind: "uuid" }],
-    ] as const)
-      expect(() =>
-        compileExpr(
-          { op: "call", fn, args: [], type },
-          { arena, input: [], params: { slots: [] } },
-        ),
-      ).toThrow(/volatile/);
+    ] as const) {
+      const compiled = compileExpr(
+        { op: "call", fn, args: [], type },
+        { arena, input: [], params: { slots: [] } },
+      );
+      expect(compiled.type).toEqual(type);
+    }
   } finally {
     arena.close();
   }

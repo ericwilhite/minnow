@@ -69,15 +69,22 @@ it.each(seedsFor("next-json-table-values", [0xb615, 0xb616]))(
       { seed, numRuns: 80 + examples.length, examples },
     );
     // This rewrite never evaluates arbitrary scalar calls or changes set multiplicities: a
-    // distinct UNION keeps PostgreSQL's one copy, and a random() arm is not folded (random() has
-    // no kernel yet, so the statement is refused).
+    // distinct UNION keeps PostgreSQL's one copy, and a random() arm is never constant-folded
+    // into a literal values bag.
     const unionSQL = "SELECT 1 AS n UNION SELECT 1";
     const unionResult = await core.execute(unionSQL);
     if (!("batches" in unionResult)) throw new Error("Expected UNION rows");
     expect(oracleRows(unionResult)).toEqual((await pg.query(unionSQL)).rows);
-    expect(() => core.prepare("SELECT random() AS n UNION ALL SELECT random()")).toThrow(
-      expect.objectContaining({ sqlState: "0A000", stage: "execute" }),
+    const randomUnionLowered = core.lowerer.lower(
+      "SELECT random() AS n UNION ALL SELECT random()",
+      core.context(),
     );
+    expect(randomUnionLowered.kind).toBe("query");
+    if (randomUnionLowered.kind === "query")
+      expect(randomUnionLowered.plan.root.op).not.toBe("values");
+    const randomUnionResult = await core.execute("SELECT random() AS n UNION ALL SELECT random()");
+    if (!("batches" in randomUnionResult)) throw new Error("Expected UNION ALL rows");
+    expect(oracleRows(randomUnionResult)).toHaveLength(2);
     const exceptSQL = "SELECT 1 AS n EXCEPT SELECT 2";
     const exceptResult = await core.execute(exceptSQL);
     if (!("batches" in exceptResult)) throw new Error("Expected EXCEPT rows");
