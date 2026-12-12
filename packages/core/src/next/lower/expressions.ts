@@ -1432,7 +1432,10 @@ function lowerCall(
           ? undefined
           : state.catalog.sequences.find((candidate) => candidate.name === sequenceName);
       if (sequence === undefined)
-        throw new PlanningError(`relation "${nameArg.value}" does not exist`, "42P01");
+        throw new PlanningError(
+          `relation "${sequenceName ?? nameArg.value}" does not exist`,
+          "42P01",
+        );
       state.sequences = true;
       if (name === "NEXTVAL") state.volatile = true;
       const id = integerLiteral(BigInt(sequence.id), { kind: "int64" });
@@ -1736,7 +1739,8 @@ function parseRegclassSequenceName(raw: string): string | null {
         ident += ch;
         pos += 1;
       }
-      if (!closed || ident.length === 0) throw new PlanningError(`invalid name syntax`, "42602");
+      if (!closed) throw new PlanningError(`invalid name syntax`, "42602");
+      if (ident.length === 0) throw new PlanningError(`relation "" does not exist`, "42P01");
       parts.push(ident);
     } else {
       const start = pos;
@@ -1758,6 +1762,9 @@ function parseRegclassSequenceName(raw: string): string | null {
   if (parts.length === 2) {
     const [schema, name] = parts;
     return schema === "public" ? (name ?? null) : null;
+  }
+  if (parts.length === 3) {
+    throw new PlanningError(`cross-database references are not implemented: ${raw}`, "0A000");
   }
   throw new PlanningError(`improper qualified name (too many dotted names): ${raw}`, "42602");
 }

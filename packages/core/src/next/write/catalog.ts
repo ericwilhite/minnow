@@ -734,8 +734,8 @@ export class Catalog implements CatalogView {
         const sequence: SequenceDef = {
           id: counters.nextSequenceId++,
           name: ownedSequenceName(
-            input.name,
-            column.name,
+            column.identity.sequenceTableName ?? input.name,
+            column.identity.sequenceColumnName ?? column.name,
             (name) =>
               this.#nameTaken(name) ||
               this.sequences.some((sequence) => sequence.name === name) ||

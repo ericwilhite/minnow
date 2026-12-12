@@ -253,7 +253,7 @@ export type CatalogChange =
    * enforced foreign key of another table references is truncated only with that table in the
    * same statement (write/transaction.ts `StatementImpl.end`).
    */
-  | { readonly kind: "truncateTable"; readonly tableId: number }
+  | { readonly kind: "truncateTable"; readonly tableId: number; readonly restartIdentity?: boolean }
   | { readonly kind: "createIndex"; readonly index: Omit<IndexDef, "id" | "kind" | "invalid"> }
   | { readonly kind: "dropIndex"; readonly indexId: number }
   | { readonly kind: "createSequence"; readonly sequence: Omit<SequenceDef, "id"> }
@@ -286,7 +286,12 @@ export interface TableInput {
        * An owned identity sequence to create with the table (SERIAL, IDENTITY, AUTOINCREMENT;
        * ruling R17.7). Then `identitySequence` is ignored and set by the write path.
        */
-      readonly identity?: { readonly start: bigint; readonly increment: bigint } | null;
+      readonly identity?: {
+        readonly start: bigint;
+        readonly increment: bigint;
+        readonly sequenceTableName?: string;
+        readonly sequenceColumnName?: string;
+      } | null;
     }
   >;
   /** Primary key columns (by position in `columns`), or null. */

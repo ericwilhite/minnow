@@ -52,6 +52,7 @@ import { coerce, ParameterTypes } from "./coerce.js";
 import { declaredColumnType, type FrontEndColumn } from "./columns.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { NUL } from "../../engine/minted-names.js";
+import { identifierSource } from "../../engine/identifier-sources.js";
 import { minimallyQuoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { lowerExpression, type ExpressionState } from "./expressions.js";
 import {
@@ -247,6 +248,7 @@ export function tableInput(
   definition: TableDefinition,
   catalog: CatalogView,
   source: "sql" | "schema",
+  quotedIdentifiers?: readonly boolean[],
 ): TableInput {
   if (source === "schema")
     for (const name of [
@@ -257,7 +259,7 @@ export function tableInput(
       ...(definition.uniqueConstraints ?? []).map((constraint) => constraint.name),
     ])
       schemaName(name);
-  const columns = definition.columns.map((raw) => {
+  const columns = definition.columns.map((raw, colIndex) => {
     const front = source === "schema" ? withSchemaWidths(raw) : raw;
     const { type, declared } = declaredColumnType(
       front,
@@ -330,7 +332,24 @@ export function tableInput(
       missing: missingValue(front, type, catalog),
       ...backfillMetadata(front.backfill, type),
       ...(front.defaultValue?.kind === "autoincrement"
-        ? { identity: { start: idStart, increment: idIncrement } }
+        ? {
+            identity: {
+              start: idStart,
+              increment: idIncrement,
+              ...(source === "sql" && quotedIdentifiers !== undefined
+                ? {
+                    sequenceTableName:
+                      quotedIdentifiers[0] === true
+                        ? definition.name
+                        : definition.name.toLowerCase(),
+                    sequenceColumnName:
+                      quotedIdentifiers[colIndex + 1] === true
+                        ? front.name
+                        : front.name.toLowerCase(),
+                  }
+                : {}),
+            },
+          }
         : {}),
       ...(source === "schema" && front.defaultValue?.kind === "autoincrement"
         ? { autoIncrement: true as const }
@@ -796,7 +815,12 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       return {
         change: {
           kind: "createTable",
-          table: tableInput(tableDefinition(statement), catalog, "sql"),
+          table: tableInput(
+            tableDefinition(statement),
+            catalog,
+            "sql",
+            identifierSource(statement)?.quoted,
+          ),
         },
         followUp: null,
       };

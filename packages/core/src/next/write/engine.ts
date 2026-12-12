@@ -5675,8 +5675,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
     next.resolve();
   }
 
+  beginSequenceReset(sequenceId: number, start: bigint): bigint | undefined {
+    return this.sequences.beginTxReset(sequenceId, start);
+  }
+
+  undoSequenceReset(sequenceId: number, previous: bigint | undefined): void {
+    this.sequences.undoTxReset(sequenceId, previous);
+  }
+
+  txSequenceResets(): ReadonlyArray<{
+    readonly sequenceId: number;
+    readonly reservedThrough: bigint;
+  }> {
+    return this.sequences.txResetEffects();
+  }
+
   release(tx: TransactionImpl): void {
     if (this.#holder !== tx) return;
+    this.sequences.clearTxResets();
     // Staging a commit did not claim (a rollback, or a commit that failed before its frame).
     const staging = this.#txStaging.get(tx);
     if (staging !== undefined) {
@@ -6493,6 +6509,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
       }
     }
+    this.sequences.commitTxResets(lsn);
     this.#changes?.install(tx, lsn);
     this.#afterAppend();
     this.#lastCommitAt = performance.now();

@@ -174,6 +174,13 @@ export interface EngineHooks {
    */
   truncateTableState(tableId: number, seq: number): unknown;
   restoreTableState(tableId: number, replaced: unknown): void;
+  /** Transaction-local sequence resets for TRUNCATE … RESTART IDENTITY. */
+  beginSequenceReset(sequenceId: number, start: bigint): bigint | undefined;
+  undoSequenceReset(sequenceId: number, previous: bigint | undefined): void;
+  txSequenceResets(): ReadonlyArray<{
+    readonly sequenceId: number;
+    readonly reservedThrough: bigint;
+  }>;
   /** Adds an index's delta to the table's live memtable (createIndex). */
   addIndexDelta(tableId: number, indexId: number): Memtable;
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
@@ -292,6 +299,13 @@ export type Undo =
       readonly statement: number;
       readonly tableId: number;
       readonly replaced: unknown;
+    }
+  | {
+      /** TRUNCATE … RESTART IDENTITY sequence reset: undone by restoring the prior overlay. */
+      readonly kind: "sequenceReset";
+      readonly statement: number;
+      readonly sequenceId: number;
+      readonly previous: bigint | undefined;
     };
 
 /** What a commit's `publishedRows` effect names for one table (the engine's staging). */
@@ -670,6 +684,13 @@ export class TransactionImpl implements WriteTransaction {
       need(columnLists[spans[k] ?? 0]).push(scratch.bytes.subarray(spans[k + 1], spans[k + 2]));
     for (const mutation of ftsMutationScan(this)) if (mutation !== null) effects.push(mutation);
     if (this.ftsEffect) effects.push(this.ftsEffect);
+    for (const reset of this.hooks.txSequenceResets()) {
+      effects.push({
+        kind: "sequence",
+        sequenceId: reset.sequenceId,
+        reservedThrough: reset.reservedThrough,
+      });
+    }
     return effects;
   }
 
@@ -830,6 +851,9 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
       break;
     case "truncate":
       tx.hooks.restoreTableState(entry.tableId, entry.replaced);
+      break;
+    case "sequenceReset":
+      tx.hooks.undoSequenceReset(entry.sequenceId, entry.previous);
       break;
   }
 }
@@ -1493,6 +1517,18 @@ export class StatementImpl implements Statement {
                   tableId: entry.tableId,
                   replaced,
                 });
+                if (change.kind === "truncateTable" && change.restartIdentity === true) {
+                  for (const seq of catalog.sequences) {
+                    if (seq.ownedBy?.tableId !== entry.tableId) continue;
+                    const previous = this.tx.hooks.beginSequenceReset(seq.id, seq.start);
+                    this.tx.undo.push({
+                      kind: "sequenceReset",
+                      statement: this.ordinal,
+                      sequenceId: seq.id,
+                      previous,
+                    });
+                  }
+                }
                 (this.#truncated ??= new Set()).add(entry.tableId);
                 // The table's rows so far are gone, so their foreign-key checks go too: checks run
                 // against the statement's final rows (access/modify.ts; #88 r2 review P3). Rows

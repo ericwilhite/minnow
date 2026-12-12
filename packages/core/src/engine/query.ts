@@ -9519,6 +9519,8 @@ class Parser {
       this.#keyword("EXISTS");
       ifNotExists = true;
     }
+    const tableToken = this.#peek();
+    const tableQuoted = tableToken.quoted === true;
     const table = this.#identifier();
     if (this.#isKeyword("AS")) {
       // T172: CREATE TABLE name AS SELECT ... takes its columns from the query's own schema.
@@ -9543,6 +9545,7 @@ class Parser {
       defaultValue?: ColumnDefault;
       generatedValue?: ColumnGenerated;
     }> = [];
+    const columnQuoted: boolean[] = [];
     const checks: Array<{ name: string; sql: string }> = [];
     const foreignKeys: ForeignKeyDefinition[] = [];
     const uniqueConstraints: UniqueConstraintDefinition[] = [];
@@ -9611,7 +9614,9 @@ class Parser {
         if (!this.#punctuation(",")) break;
         continue;
       }
+      const colToken = this.#peek();
       const name = this.#identifier();
+      columnQuoted.push(colToken.quoted === true);
       const { serial, ...columnType } = this.#columnType();
       let nullable = serial !== true;
       let defaultValue: ColumnDefault | undefined =
@@ -9812,7 +9817,7 @@ class Parser {
         : undefined;
     const uniqueKey = primaryKey?.length === 1 ? primaryKey[0] : promotedUnique?.columns[0];
     const primaryNames = new Set(primaryKey ?? []);
-    return {
+    const created: CompiledStatement = {
       kind: "create-table",
       table,
       columns: columns.map((column) =>
@@ -9829,6 +9834,14 @@ class Parser {
       ...(foreignKeys.length === 0 ? {} : { foreignKeys }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
+    if (recordDeclaredTypes) {
+      rememberIdentifierSource(
+        created,
+        [table, ...columns.map((column) => column.name)],
+        [tableQuoted, ...columnQuoted],
+      );
+    }
+    return created;
   }
 
   /**

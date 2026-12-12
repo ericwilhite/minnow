@@ -256,8 +256,8 @@ export class MemoryCatalog {
             {
               id,
               name: ownedSequenceName(
-                initial.name,
-                column.name,
+                identity.sequenceTableName ?? initial.name,
+                identity.sequenceColumnName ?? column.name,
                 (name) =>
                   this.#nameTaken(name) ||
                   sequences.some((entry) => entry.name === name) ||
