@@ -39,7 +39,8 @@ export type CallKernel =
   | "regex"
   | "array"
   | "fts"
-  | "concat";
+  | "concat"
+  | "volatile";
 
 export type Binding =
   | {
@@ -293,8 +294,8 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
 
   nextval: refuse("sequences (come with DML)"),
   currval: refuse("sequences (come with DML)"),
-  random: refuse("volatile generators (come with DML)"),
-  gen_random_uuid: refuse("volatile generators (come with DML)"),
+  random: { kernel: "volatile" },
+  gen_random_uuid: { kernel: "volatile" },
 };
 
 /**

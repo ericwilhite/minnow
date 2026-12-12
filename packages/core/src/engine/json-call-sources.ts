@@ -16,11 +16,13 @@ interface Provenance {
  * - 1, truth: the boolean of IS [NOT] TRUE|FALSE (written as IS [NOT] DISTINCT FROM it);
  * - 2, array: the list of `= ANY` / `<> ALL` over an ARRAY constructor (written as IN / NOT IN);
  * - 3, negated: a condition the negation pass replaced by its complement (`NOT (x = y)` as
- *   `x <> y`; engine/optimizer.ts `negated`), and its left operand.
+ *   `x <> y`; engine/optimizer.ts `negated`), and its left operand;
+ * - 4, groupingMin: synthetic `MIN(...)` wrapper emitted by `expandGroupingSets`;
+ * - 5, groupingNullif: synthetic `NULLIF(e, e)` placeholder emitted by `expandGroupingSets`.
  * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
  * unchanged.
  */
-export type RewriteForm = 1 | 2 | 3;
+export type RewriteForm = 1 | 2 | 3 | 4 | 5;
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);

@@ -14100,19 +14100,23 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
           const inner = signatureOf(expression);
           if (universe.has(inner) && !setSignatures.has(inner)) {
             away.count += 1;
-            return {
+            const synth: Expression = {
               kind: "call",
               name: "NULLIF",
               arguments: [copyLowered(expression), copyLowered(expression)],
             };
+            if (recordDeclaredTypes) rememberRewrite(5, synth);
+            return synth;
           }
           return mapChildExpressions(expression, nullify);
         };
         const nullified = nullify(copyLowered(item.expression));
         if (away.count === 0) return item;
+        const wrapped: Expression = { kind: "call", name: "MIN", arguments: [nullified] };
+        if (recordDeclaredTypes) rememberRewrite(4, wrapped);
         return {
           alias: item.alias,
-          expression: { kind: "call", name: "MIN", arguments: [nullified] } satisfies Expression,
+          expression: wrapped,
         };
       });
     return assembleSelectBlock(

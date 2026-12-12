@@ -7,7 +7,7 @@
  */
 import { mint } from "../../engine/minted-names.js";
 import { strongestRowLock } from "../../engine/row-locking.js";
-import { rowOutputName, jsonCallSource } from "../../engine/json-call-sources.js";
+import { rowOutputName, jsonCallSource, rewriteSource } from "../../engine/json-call-sources.js";
 import { needsTypeAnalysis } from "../../engine/catalog-ddl-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
@@ -734,8 +734,27 @@ export function lowerBlock(
   }
   const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
   const outputScope = grouping?.scope() ?? source;
+  const groupingSetScope: Scope = {
+    ...outputScope,
+    match: (expr) => {
+      if (rewriteSource(expr) === 5 && expr.kind === "call" && expr.arguments[0] !== undefined) {
+        const typed = settle(lowerExpression(expr.arguments[0], source, state), builder.parameters);
+        return { expr: nullLiteral(typed.expr.type), nullable: true, big: typed.big };
+      }
+      return outputScope.match?.(expr);
+    },
+  };
   const earlyHaving = diagnostic ? null : lowerHaving(outputScope);
-  const raw = select.map((item) => lowerJsonValue(item.expression, outputScope, state));
+  const raw = select.map((item) => {
+    if (
+      rewriteSource(item.expression) === 4 &&
+      item.expression.kind === "call" &&
+      item.expression.arguments[0] !== undefined
+    ) {
+      return lowerJsonValue(item.expression.arguments[0], groupingSetScope, state);
+    }
+    return lowerJsonValue(item.expression, outputScope, state);
+  });
   // PostgreSQL analyzes target expressions before WHERE and HAVING. Keep the ordinary
   // execution path's inference order; this order only arbitrates a deferred type error.
   const conjuncts = where ?? lowerWhere();

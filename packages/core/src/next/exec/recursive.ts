@@ -69,7 +69,21 @@ export function validateRecursive(rel: RecursiveRel): void {
       construct: "recursive",
     });
   recursiveLayout(rel.output.map((col) => col.type));
-  const check = (node: Rel, step: boolean): void => {
+  const checkBase = (node: Rel): void => {
+    if (node.op === "workTableScan" && node.workTable === rel.workTable)
+      throw new UnsupportedPlanError("recursive seed references its own work table", {
+        construct: "recursive",
+      });
+    if (node.op === "recursive") {
+      checkBase(node.base);
+      checkBase(node.step);
+    }
+    if ("input" in node) checkBase(node.input);
+    if ("left" in node) checkBase(node.left);
+    if ("right" in node) checkBase(node.right);
+    if ("inputs" in node) for (const input of node.inputs) checkBase(input);
+  };
+  const checkStep = (node: Rel): void => {
     if (node.output.some((col) => WIDTH[col.type.kind] === undefined))
       throw new UnsupportedPlanError("variable-width recursive producer", {
         construct: "recursive",
@@ -79,7 +93,7 @@ export function validateRecursive(rel: RecursiveRel): void {
         throw new UnsupportedPlanError("variable-width recursive expression", {
           construct: "recursive",
         });
-      check(node.input, step);
+      checkStep(node.input);
       return;
     }
     if (node.op === "filter") {
@@ -87,38 +101,14 @@ export function validateRecursive(rel: RecursiveRel): void {
         throw new UnsupportedPlanError("variable-width recursive predicate", {
           construct: "recursive",
         });
-      check(node.input, step);
+      checkStep(node.input);
       return;
     }
-    if (step) {
-      if (node.op !== "workTableScan" || node.workTable !== rel.workTable)
-        throw new UnsupportedPlanError("nonlinear recursive step", { construct: "recursive" });
-      return;
-    }
-    if (node.op === "values") {
-      if (!node.rows.every((row) => row.every(fixedExpression)))
-        throw new UnsupportedPlanError("variable-width recursive seed expression", {
-          construct: "recursive",
-        });
-      return;
-    }
-    if (node.op === "scan") {
-      if (node.filter !== null && !fixedExpression(node.filter))
-        throw new UnsupportedPlanError("variable-width recursive seed predicate", {
-          construct: "recursive",
-        });
-      return;
-    }
-    if (node.op === "series") {
-      check(node.input, false);
-      return;
-    }
-    throw new UnsupportedPlanError("recursive seed needs a simple fixed-width producer", {
-      construct: "recursive",
-    });
+    if (node.op !== "workTableScan" || node.workTable !== rel.workTable)
+      throw new UnsupportedPlanError("nonlinear recursive step", { construct: "recursive" });
   };
-  check(rel.base, false);
-  check(rel.step, true);
+  checkBase(rel.base);
+  checkStep(rel.step);
   for (const side of [rel.base, rel.step])
     if (
       side.output.length !== rel.output.length ||

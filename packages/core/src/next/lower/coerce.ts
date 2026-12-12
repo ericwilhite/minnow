@@ -141,7 +141,11 @@ function canAssign(from: PhysicalType, to: PhysicalType): boolean {
   if (canImplicitlyCast(from, to)) return true;
   if (NUMERIC_KINDS.has(from.kind) && NUMERIC_KINDS.has(to.kind)) return true;
   if (to.kind === "text") return true;
-  if (from.kind === "timestamp" && (to.kind === "date" || to.kind === "time")) return true;
+  if (
+    from.kind === "timestamp" &&
+    (to.kind === "date" || to.kind === "time" || to.kind === "timestamp")
+  )
+    return true;
   if (from.kind === "json" && to.kind === "json") return true;
   return false;
 }
