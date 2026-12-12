@@ -26,6 +26,8 @@ import {
   requireTypeAnalysis,
   rememberTypeModifierError,
   typeModifierError,
+  rememberMergeNothingAction,
+  rememberIdentityOptionsText,
 } from "./catalog-ddl-sources.js";
 import {
   rememberJsonCall,
@@ -9174,7 +9176,10 @@ class Parser {
               throw new TypeError(`Identity column ${name} must be an integer type`);
             }
             defaultValue = { kind: "autoincrement" };
-            if (recordDeclaredTypes && identity === "always") rememberAlwaysIdentity(defaultValue);
+            if (recordDeclaredTypes && identity.mode === "always")
+              rememberAlwaysIdentity(defaultValue);
+            if (recordDeclaredTypes && identity.optionsText !== undefined)
+              rememberIdentityOptionsText(defaultValue, identity.optionsText);
             nullable = false;
             continue;
           }
@@ -9523,7 +9528,8 @@ class Parser {
    * Consumes `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` and answers true; leaves the
    * tokens alone and answers false for the stored generated-column form.
    */
-  #identityClause(): false | "always" | "byDefault" {
+  #identityClause():
+    false | { readonly mode: "always" | "byDefault"; readonly optionsText?: string } {
     const start = this.#index;
     this.#keyword("GENERATED");
     let mode: "always" | "byDefault" | undefined;
@@ -9541,10 +9547,10 @@ class Parser {
         this.#keyword("IDENTITY");
         if (recordDeclaredTypes && mode === undefined)
           throw new TypeError("IDENTITY requires ALWAYS or BY DEFAULT");
-        // Sequence options in parentheses are accepted and ignored; the counter starts at 1.
+        let optionsText: string | undefined;
+        // Sequence options in parentheses: typed lowering parses START/INCREMENT; 0.x ignores them.
         if (this.#punctuation("(")) {
-          if (recordDeclaredTypes)
-            throw new TypeError("IDENTITY sequence options are not supported");
+          const openStart = this.#peek().start;
           let depth = 1;
           while (depth > 0) {
             const token = this.#peek();
@@ -9553,8 +9559,15 @@ class Parser {
             if (token.kind === "punctuation" && token.text === "(") depth += 1;
             if (token.kind === "punctuation" && token.text === ")") depth -= 1;
           }
+          if (recordDeclaredTypes) {
+            const closeStart = this.tokens[this.#index - 1]?.start ?? openStart;
+            optionsText = this.text.slice(openStart, closeStart).trim();
+          }
         }
-        return mode ?? "byDefault";
+        return {
+          mode: mode ?? "byDefault",
+          ...(optionsText === undefined ? {} : { optionsText }),
+        };
       }
     }
     this.#index = start;
@@ -10344,6 +10357,32 @@ class Parser {
         condition = this.#expression();
       }
       this.#keyword("THEN");
+      if (recordDeclaredTypes && this.#isKeyword("DO")) {
+        this.#keyword("DO");
+        this.#keyword("NOTHING");
+        if (matched) {
+          const action = { kind: "delete" as const };
+          rememberMergeNothingAction(action);
+          branches.push({
+            when: "matched",
+            ...(condition === undefined ? {} : { condition }),
+            action,
+          });
+        } else {
+          const action = {
+            kind: "insert" as const,
+            columns: [] as string[],
+            values: [] as Expression[],
+          };
+          rememberMergeNothingAction(action);
+          branches.push({
+            when: "not-matched",
+            ...(condition === undefined ? {} : { condition }),
+            action,
+          });
+        }
+        continue;
+      }
       if (matched) {
         if (this.#isKeyword("DELETE")) {
           this.#keyword("DELETE");

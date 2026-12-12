@@ -36,6 +36,12 @@ export function statementRuleReach(
     pending.push({ tableId: id, event, budget: left, assigned });
   };
   const kind = modify?.kind ?? "update";
+  if (kind === "merge") {
+    const actions = modify?.merge?.actions ?? [];
+    if (actions.some((a) => a.action.kind === "insert")) enqueue(tableId, "insert", budget, null);
+    if (actions.some((a) => a.action.kind === "update")) enqueue(tableId, "update", budget, null);
+    if (actions.some((a) => a.action.kind === "delete")) enqueue(tableId, "delete", budget, null);
+  }
   if (kind === "insert" || kind === "upsert") enqueue(tableId, "insert", budget, null);
   if (kind === "update" || (kind === "upsert" && modify?.onConflict?.action === "update"))
     enqueue(

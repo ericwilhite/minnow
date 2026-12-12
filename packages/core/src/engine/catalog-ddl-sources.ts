@@ -122,3 +122,21 @@ export function rememberForeignKeyActions(key: object, actions: ForeignKeyAction
 export function foreignKeyActions(key: object): ForeignKeyActionSource | undefined {
   return foreignKeys.get(key);
 }
+
+/** Rebuild-only MERGE DO NOTHING marker, outside the shipped MergeBranch union. */
+const mergeNothingActions = new WeakSet();
+export function rememberMergeNothingAction(action: object): void {
+  mergeNothingActions.add(action);
+}
+export function isMergeNothingAction(action: object): boolean {
+  return mergeNothingActions.has(action);
+}
+
+/** Rebuild-only IDENTITY sequence options text attached to autoincrement ColumnDefault objects. */
+const identityOptionsTextMap = new WeakMap<object, string>();
+export function rememberIdentityOptionsText(defaultValue: object, optionsText: string): void {
+  identityOptionsTextMap.set(defaultValue, optionsText);
+}
+export function identityOptionsText(defaultValue: object | undefined): string | undefined {
+  return defaultValue === undefined ? undefined : identityOptionsTextMap.get(defaultValue);
+}

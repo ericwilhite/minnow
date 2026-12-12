@@ -142,6 +142,8 @@ function minimum(binding: Pick<Binding, "table" | "program">): number {
 }
 function checkPlan(plan: PhysicalPlan): void {
   const root = plan.root;
+  if (root.op === "modify" && root.kind === "merge")
+    refuse("MERGE with cascaded or nested triggers");
   if (
     root.op !== "modify" ||
     !["insert", "update", "delete"].includes(root.kind) ||

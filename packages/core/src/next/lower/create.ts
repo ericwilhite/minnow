@@ -19,11 +19,11 @@ import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import { samePhysicalType } from "../types.js";
 import { ParameterTypes } from "./coerce.js";
-import { descriptorOf, lowerDdl, tableInput } from "./ddl.js";
+import { descriptorOf, lowerDdl, relationExists, tableInput, tryLowerNativeDdl } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
-import { parseAny, parseQuery, prepareQuery } from "./frontend.js";
+import { parseAny, parseQuery, parseStatement, prepareQuery } from "./frontend.js";
 import {
   captureCatalogDeclarations,
   catalogDeclarations,
@@ -310,7 +310,23 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
   const ctasData = ctasDataClause(text);
   const source = ctasData === null ? text : text.slice(0, ctasData.index);
   const noData = ctasData?.noData ?? false;
-  const parsed = parseAny(source);
+  const nativeDdl = ctasData === null ? tryLowerNativeDdl(source, context.catalog) : null;
+  if (nativeDdl !== null) {
+    return {
+      rowLocking: "none" as const,
+      text,
+      catalogVersion: context.catalog.version,
+      command: nativeDdl.command,
+      controlsTransaction: false,
+      kind: "ddl",
+      parameters: [],
+      change: nativeDdl.change,
+      followUp: null,
+    };
+  }
+  const parsed = /^\s*WITH\b/iu.test(source)
+    ? { statement: parseStatement(source) }
+    : parseAny(source);
   // Candidate matching deliberately preserves the legacy header grammar. Only the
   // parsed statement kind distinguishes CTAS from AS inside ordinary DDL names/defaults.
   if (ctasData !== null && ("query" in parsed || parsed.statement.kind !== "create-table-as"))
@@ -596,7 +612,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       if (catalogDeclarations(statement.query) !== undefined)
         bindCatalogDeclarations(plan, context);
       const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
-      if (context.catalog.tableByName(statement.table) !== undefined) {
+      if (relationExists(context.catalog, statement.table)) {
         if (statement.ifNotExists === true)
           return { ...base, kind: "ddl", parameters: [], change: null, followUp: null };
         throw new PlanningError(`relation "${statement.table}" already exists`, "42P07");

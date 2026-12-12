@@ -81,7 +81,11 @@ class NativeResult<TRow> implements Result<TRow> {
     this.#meta = input.columns;
     this.command = input.summary.command;
     this.replayed = input.summary.replayed;
-    this.affectedRows = countsAffectedRows(this.command) ? input.summary.rowCount : null;
+    this.affectedRows =
+      countsAffectedRows(this.command) ||
+      (this.command === "SELECT" && input.columns.length === 0 && input.summary.rowCount !== null)
+        ? input.summary.rowCount
+        : null;
     this.#dictionaries = input.dictionaries ?? null;
     const expectedColumns = this.columns.length;
     let count = 0;

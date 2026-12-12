@@ -32,7 +32,11 @@ export function projectionStep(exprs: readonly ScalarExpr[], params: ParameterSl
   let selectors = 0;
   const materialized: Bound[] = [];
   const known = (e: ScalarExpr) =>
-    e.op === "literal" ? e.value : e.op === "param" ? params.slots[e.slot] : undefined;
+    e.op === "literal"
+      ? e.value
+      : e.op === "param" && !params.pendingInitSlots?.has(e.slot)
+        ? params.slots[e.slot]
+        : undefined;
   const visit = (e: ScalarExpr): Bound | null => {
     if (layoutOf(e.type) === "varlen" && !variable(e)) return null;
     // These selectors may lazily promote a full fixed-width/coefficient buffer.
@@ -55,6 +59,7 @@ export function projectionStep(exprs: readonly ScalarExpr[], params: ParameterSl
       case "param":
         return variable(e)
           ? () => {
+              if (params.pendingInitSlots?.has(e.slot)) return 0;
               const value = params.slots[e.slot];
               if (!value) throw new Error("Missing projection parameter");
               if (!isValidSlot(value, 0)) return 0;

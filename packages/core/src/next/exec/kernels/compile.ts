@@ -42,6 +42,16 @@ import type { Compiled, OutputArena } from "./vectors.js";
 /** Parameter slot values, filled per execution (`BoundParameters.slots` plus init plans and clock). */
 export interface ParameterSlots {
   slots: readonly FlatVector[];
+  /** Unresolved lazy initPlan slots; reading one throws `DeferredInitPlanError` to run on demand. */
+  pendingInitSlots?: ReadonlySet<number>;
+}
+
+/** Raised by `ParamNode` on first evaluation of a lazily scheduled initPlan slot. */
+export class DeferredInitPlanError extends Error {
+  constructor(readonly slot: number) {
+    super(`Deferred initPlan slot ${String(slot)}`);
+    this.name = "DeferredInitPlanError";
+  }
 }
 
 export interface CompileContext {
@@ -57,6 +67,8 @@ export interface CompileContext {
   readonly input: readonly PhysicalType[];
   /** Prepared-plan overload decisions only; compiled buffers remain instance-local. */
   readonly resolveCall?: CallResolver;
+  /** Resolves a lazily scheduled initPlan parameter slot on first evaluation. */
+  readonly resolveInitPlan?: (slot: number) => Promise<void>;
 }
 
 export type CallResolver = (
@@ -110,6 +122,7 @@ class ParamNode implements Compiled {
     this.#vector = { form: "constant", type, length: 0, value: allocateFlat(type, 1) };
   }
   evaluate(batch: Batch): Vector {
+    if (this.params.pendingInitSlots?.has(this.slot)) throw new DeferredInitPlanError(this.slot);
     const value = this.params.slots[this.slot];
     if (value === undefined)
       throw new RangeError(`Parameter slot ${String(this.slot)} is not bound`);

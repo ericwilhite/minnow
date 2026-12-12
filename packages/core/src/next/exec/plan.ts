@@ -21,6 +21,14 @@ import {
   upsertWorkspace,
 } from "./modify-upsert.js";
 import {
+  MergeWriter,
+  MergeExpressions,
+  mergeMetadata,
+  mergeWorkspace,
+  mergeHooksFor,
+} from "./modify-merge.js";
+import { runTruncate } from "./modify-truncate.js";
+import {
   ReturningWriter,
   returningShape,
   returningMetadata,
@@ -171,7 +179,12 @@ import {
   type HashJoinSpec,
   type VectorPredicate,
 } from "./join.js";
-import { compileExpr, type CompileContext, type CallResolver } from "./kernels/compile.js";
+import {
+  compileExpr,
+  DeferredInitPlanError,
+  type CompileContext,
+  type CallResolver,
+} from "./kernels/compile.js";
 import { bindCall } from "./kernels/bindings.js";
 import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
 import { ReservedGrant } from "./admission.js";
@@ -180,7 +193,7 @@ import { nullParameter, integerParameterBytes } from "./parameters.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
-import type { QueryRuntime, Program, OperatorIdentity } from "./run.js";
+import { runInitPlan, type QueryRuntime, type Program, type OperatorIdentity } from "./run.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
@@ -411,6 +424,7 @@ function instantiate<T>(
               params: runtime.params,
               input,
               ...(runtime.resolveCall === undefined ? {} : { resolveCall: runtime.resolveCall }),
+              resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
             },
             grant,
           );
@@ -425,10 +439,14 @@ function instantiate<T>(
 function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "modify" }>): void {
   const statement = runtime.request.statement;
   if (!statement) return;
+  if (rel.kind === "truncate") return;
   const rules = runtime.request.rowRules;
   const reach =
     rules === undefined ? statementRuleReach(statement.catalog, rel.tableId, rel) : null;
-  if (rules?.requiresTriggers ?? reach?.triggers ?? false)
+  if (
+    (rules?.requiresTriggers ?? reach?.triggers ?? false) &&
+    !(rel.kind === "merge" && mergeHooksFor(statement) !== undefined)
+  )
     throw new UnsupportedPlanError("trigger firing requires its admitted native runtime");
   if (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false)
     throw new UnsupportedPlanError("referential action requires its admitted native runtime");
@@ -436,6 +454,55 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
 
 function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  let pending: Promise<void> | null = null;
+  const retryPush = (
+    initialSlot: number,
+    batch: Batch,
+    transfer: Parameters<Operator["push"]>[1],
+  ): Promise<void> =>
+    (async () => {
+      const resolved = new Set<number>();
+      let nextSlot = initialSlot;
+      for (;;) {
+        if (resolved.has(nextSlot))
+          throw new Error(
+            `DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`,
+          );
+        resolved.add(nextSlot);
+        await runtime.resolveInitPlan(nextSlot);
+        try {
+          const result = sink.push(batch, transfer);
+          if (result === "blocked") await sink.ready();
+          return;
+        } catch (error) {
+          if (error instanceof DeferredInitPlanError) {
+            nextSlot = error.slot;
+            continue;
+          }
+          throw error;
+        }
+      }
+    })();
+  const retryFinish = async (initialSlot: number): Promise<void> => {
+    const resolved = new Set<number>();
+    let nextSlot = initialSlot;
+    for (;;) {
+      if (resolved.has(nextSlot))
+        throw new Error(`DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`);
+      resolved.add(nextSlot);
+      await runtime.resolveInitPlan(nextSlot);
+      try {
+        await sink.finish();
+        return;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          nextSlot = error.slot;
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
   return {
     get reclassifiesTransfers() {
       return sink.reclassifiesTransfers === true;
@@ -444,21 +511,94 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
       runtime.readBoundary();
       profile.rowsOut += batch.selection?.count ?? batch.length;
       profile.batchesOut++;
-      return sink.push(batch, transfer);
+      pending = null;
+      try {
+        return sink.push(batch, transfer);
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          pending = retryPush(error.slot, batch, transfer);
+          return "blocked";
+        }
+        throw error;
+      }
     },
-    ready: () => sink.ready(),
-    finish: () => sink.finish(),
+    ready: () => pending ?? sink.ready(),
+    finish() {
+      try {
+        const result = sink.finish();
+        if (isPromise(result)) {
+          return result.catch((error: unknown) => {
+            if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+            throw error;
+          });
+        }
+        return result;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+        throw error;
+      }
+    },
     abort: (reason) => sink.abort(reason),
   };
 }
 
 function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  let pending: Promise<void> | null = null;
+  const retryPush = (
+    initialSlot: number,
+    batch: Batch,
+    transfer: Parameters<Operator["push"]>[1],
+  ): Promise<void> =>
+    (async () => {
+      const resolved = new Set<number>();
+      let nextSlot = initialSlot;
+      for (;;) {
+        if (resolved.has(nextSlot))
+          throw new Error(
+            `DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`,
+          );
+        resolved.add(nextSlot);
+        await runtime.resolveInitPlan(nextSlot);
+        try {
+          const result = sink.push(batch, transfer);
+          if (result === "blocked") await sink.ready();
+          return;
+        } catch (error) {
+          if (error instanceof DeferredInitPlanError) {
+            nextSlot = error.slot;
+            continue;
+          }
+          throw error;
+        }
+      }
+    })();
+  const retryFinish = async (initialSlot: number): Promise<void> => {
+    const resolved = new Set<number>();
+    let nextSlot = initialSlot;
+    for (;;) {
+      if (resolved.has(nextSlot))
+        throw new Error(`DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`);
+      resolved.add(nextSlot);
+      await runtime.resolveInitPlan(nextSlot);
+      try {
+        await sink.finish();
+        return;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          nextSlot = error.slot;
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
   const output: Operator & ScanPageConsumer = {
     get pageConsumer() {
-      return sink.pageConsumer ? output : undefined;
+      return !runtime.hasPendingInitPlans && sink.pageConsumer ? output : undefined;
     },
     canConsumePages(columns, rows, count, columnsMap) {
+      if (runtime.hasPendingInitPlans) return false;
       return sink.pageConsumer?.canConsumePages(columns, rows, count, columnsMap) ?? false;
     },
     consumePages(columns, rows, count, columnsMap) {
@@ -477,10 +617,33 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       runtime.readBoundary();
       profile.rowsOut += batch.selection?.count ?? batch.length;
       profile.batchesOut++;
-      return sink.push(batch, transfer);
+      pending = null;
+      try {
+        return sink.push(batch, transfer);
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) {
+          pending = retryPush(error.slot, batch, transfer);
+          return "blocked";
+        }
+        throw error;
+      }
     },
-    ready: () => sink.ready(),
-    finish: () => sink.finish(),
+    ready: () => pending ?? sink.ready(),
+    finish() {
+      try {
+        const result = sink.finish();
+        if (isPromise(result)) {
+          return result.catch((error: unknown) => {
+            if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+            throw error;
+          });
+        }
+        return result;
+      } catch (error) {
+        if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+        throw error;
+      }
+    },
     abort: (reason) => sink.abort(reason),
   };
   return output;
@@ -838,8 +1001,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   };
   const compilation = { parameters: plan.parameters, resolveCall };
 
-  if (plan.initPlans.length !== 0)
-    throw new UnsupportedPlanError("init plans", { construct: "initPlan" });
+  const compiledInitPlans = plan.initPlans.map((entry) => {
+    const subPlan: PhysicalPlan = {
+      root: entry.plan,
+      columns: entry.plan.output,
+      parameters: plan.parameters,
+      placeholderCount: plan.placeholderCount,
+      clockSlot: plan.clockSlot,
+      initPlans: [],
+      catalogVersion: plan.catalogVersion,
+      volatile: plan.volatile,
+    };
+    return { slot: entry.slot, plan: subPlan, program: compilePlan(subPlan, options) };
+  });
   const admissions: Array<{
     rel: OperatorIdentity;
     minimum: number | ((cap: number, runtime: QueryRuntime) => number);
@@ -1229,13 +1403,21 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     ids.add(rel.id);
     switch (rel.op) {
       case "modify": {
-        if (!["insert", "update", "delete", "upsert"].includes(rel.kind))
+        if (!["insert", "update", "delete", "upsert", "merge", "truncate"].includes(rel.kind))
           throw new UnsupportedPlanError("modify kind or RETURNING", { construct: "modify" });
+        if (rel.kind === "truncate") {
+          if (rel.returning !== null)
+            throw new UnsupportedPlanError("modify kind or RETURNING", { construct: "modify" });
+          if (inputOnly && rel === plan.root) return prepare(rel.input);
+          return (runtime, downstream) =>
+            then(runTruncate(runtime, rel), () => downstream.finish());
+        }
         const child = prepare(rel.input);
         if (inputOnly && rel === plan.root) return child;
         if (
           rel.returning !== null ||
           rel.kind === "upsert" ||
+          rel.kind === "merge" ||
           rel.usesRules ||
           (rel.onRepeat === "first" && !rel.uniqueTargets)
         ) {
@@ -1246,12 +1428,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             !rel.oldRow
           )
             throw new UnsupportedPlanError("RETURNING needs the original statement row");
-          const shape = returningShape(rel);
+          const shape =
+            rel.kind === "merge"
+              ? { start: 0, width: rel.input.output.length, types: types(rel.input) }
+              : returningShape(rel);
           const exprs = rel.returning ?? [];
           const compiler =
             (rel.kind === "upsert"
               ? upsertMetadata(rel) + upsertWorkspace(rel)
-              : returningMetadata(rel)) +
+              : rel.kind === "merge"
+                ? mergeMetadata(rel) + mergeWorkspace(rel)
+                : returningMetadata(rel)) +
             measureCompilerBuffers(
               compilation,
               shape.types,
@@ -1261,6 +1448,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 if (rel.kind === "upsert") {
                   context.arena.flat({ kind: "locator", tableId: rel.tableId });
                   new UpsertExpressions(rel, { ...context, input: upsertTypes(rel) });
+                } else if (rel.kind === "merge") {
+                  context.arena.flat({ kind: "locator", tableId: rel.tableId });
+                  new MergeExpressions(rel, context);
                 }
                 return new ProjectOperator(exprs, context, DISCARD);
               },
@@ -1347,7 +1537,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   params: { slots: [] },
                   resolveCall,
                 };
-                let writer: UpsertWriter | ReturningWriter;
+                let writer: UpsertWriter | ReturningWriter | MergeWriter;
                 try {
                   runtime.request.rowRules?.bind(
                     pool,
@@ -1372,20 +1562,34 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                           runtime.request.rowRules,
                           rowHost,
                         )
-                      : new ReturningWriter(
-                          rel,
-                          statement,
-                          table,
-                          context,
-                          rel.returning === null ? _downstream : returned,
-                          runtime.signal,
-                          runtime.counts,
-                          runtime.request.rowRules,
-                          pool,
-                          grant,
-                          rel.uniqueTargets === true,
-                          rowHost,
-                        );
+                      : rel.kind === "merge"
+                        ? new MergeWriter(
+                            rel,
+                            statement,
+                            table,
+                            context,
+                            _downstream,
+                            pool,
+                            grant,
+                            runtime.signal,
+                            runtime.counts,
+                            runtime.request.rowRules,
+                            rowHost,
+                          )
+                        : new ReturningWriter(
+                            rel,
+                            statement,
+                            table,
+                            context,
+                            rel.returning === null ? _downstream : returned,
+                            runtime.signal,
+                            runtime.counts,
+                            runtime.request.rowRules,
+                            pool,
+                            grant,
+                            rel.uniqueTargets === true,
+                            rowHost,
+                          );
                 } catch (error) {
                   return (async () => {
                     try {
@@ -1814,14 +2018,41 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 next() {
                   if (at === rows.length || stops.some((stop) => stop())) return null;
                   const row = rows[at++] ?? [];
-                  if (host === null || host.nodeCount === 0)
-                    return {
-                      batch: {
-                        length: 1,
-                        columns: row.map((expr) => expr.evaluate(EMPTY, null)),
-                        selection: null,
-                      },
-                    };
+                  if (host === null || host.nodeCount === 0) {
+                    try {
+                      return {
+                        batch: {
+                          length: 1,
+                          columns: row.map((expr) => expr.evaluate(EMPTY, null)),
+                          selection: null,
+                        },
+                      };
+                    } catch (error) {
+                      if (!(error instanceof DeferredInitPlanError)) throw error;
+                      return (async () => {
+                        let nextSlot = error.slot;
+                        for (;;) {
+                          arena.retireVarlen();
+                          await runtime.resolveInitPlan(nextSlot);
+                          try {
+                            return {
+                              batch: {
+                                length: 1,
+                                columns: row.map((expr) => expr.evaluate(EMPTY, null)),
+                                selection: null,
+                              },
+                            };
+                          } catch (retryError) {
+                            if (retryError instanceof DeferredInitPlanError) {
+                              nextSlot = retryError.slot;
+                              continue;
+                            }
+                            throw retryError;
+                          }
+                        }
+                      })();
+                    }
+                  }
                   return (async () => {
                     host.retire();
                     if (grant) {
@@ -1840,6 +2071,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         break;
                       } catch (error) {
                         arena.retireVarlen();
+                        if (error instanceof DeferredInitPlanError) {
+                          await runtime.resolveInitPlan(error.slot);
+                          continue;
+                        }
                         if (!(error instanceof ExpressionMemoryError)) throw error;
                         const denied = Math.max(error.bytes, host.consumeDenied());
                         const free = grant ? Math.max(0, grant.held - grant.allocated) : 0;
@@ -3346,6 +3581,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     queryId: runtime.request.queryId,
                     relId: rel.id,
                     signal: runtime.signal,
+                    resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
                   },
                   phases.get(runtime)?.savedJoins.get(rel.id),
                 );
@@ -5125,7 +5361,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             // the facade (a native body's prepaid shares) the source is sized whole.
             const lookup = lookupSizing.get(source.id);
             const found =
-              lookup === undefined || !holdsAcrossAdmission(runtime.governor)
+              lookup === undefined ||
+              !holdsAcrossAdmission(runtime.governor) ||
+              compiledInitPlans.length > 0
                 ? null
                 : yield* readValue(
                     lookupSegments(runtime, plan, lookup.rel, lookup.keyMinimum(runtime)),
@@ -5446,13 +5684,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     };
     return runSliced(sizeSources(), new Slice(Infinity), () => undefined);
   };
-  const program: Program = (runtime, sink) => {
+  const runOuter: Program = (runtime, sink) => {
     // Logical aliases own independent client buffers. Keep the admitted key-order
     // specialization on its existing unique-payload recipe; variable fanout uses
     // the generic compact sort plus complete result-copy sizing below.
     runtime.resultCopies(resultCopies);
     runtime.resolveCall = resolveCall;
-    if (resultCopies > 1) return genericProgram(runtime, sink);
+    if (resultCopies > 1 || compiledInitPlans.length > 0) return genericProgram(runtime, sink);
     if (ordered === null) return genericProgram(runtime, sink);
     const { rel, scan, project } = ordered;
     const table = runtime.view.catalog.table(scan.tableId);
@@ -5617,6 +5855,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       return runSliced(size(), new Slice(Infinity), () => undefined);
     });
   };
+  const program: Program =
+    compiledInitPlans.length === 0
+      ? runOuter
+      : (runtime, sink) => {
+          for (const init of compiledInitPlans) {
+            runtime.registerPendingInitPlan(init.slot, () =>
+              runInitPlan(runtime, init.plan, init.program, init.slot),
+            );
+          }
+          return runOuter(runtime, sink);
+        };
   return fts.wrap(program, () => nextPhysicalId++);
 }
 
