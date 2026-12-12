@@ -27,10 +27,7 @@ import {
   rememberTypeModifierError,
   typeModifierError,
   rememberMergeNothingAction,
-  rememberIdentitySequenceOptions,
-  rememberAlterColumnAction,
-  type IdentitySequenceOptions,
-  type AlterColumnAction,
+  rememberIdentityOptionsText,
 } from "./catalog-ddl-sources.js";
 import {
   rememberJsonCall,
@@ -2394,26 +2391,6 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
     throw new TypeError("Unexpected input after the trigger body END");
   }
   return { kind: "create-trigger", table, trigger: { name, event, timing, statements } };
-}
-
-function parseSequenceInt64(
-  tokens: readonly Token[],
-  start: number,
-): { value: bigint; next: number } {
-  let index = start;
-  let negative = false;
-  const first = tokens[index];
-  if (first?.kind === "operator" && (first.text === "-" || first.text === "+")) {
-    negative = first.text === "-";
-    index += 1;
-  }
-  const num = tokens[index];
-  if (num?.kind !== "number" || !/^\d+$/.test(num.text)) {
-    throw new TypeError("Expected an integer value");
-  }
-  const raw = BigInt(num.text);
-  const value = negative ? -raw : raw;
-  return { value, next: index + 1 };
 }
 
 /**
@@ -9201,8 +9178,8 @@ class Parser {
             defaultValue = { kind: "autoincrement" };
             if (recordDeclaredTypes && identity.mode === "always")
               rememberAlwaysIdentity(defaultValue);
-            if (recordDeclaredTypes && identity.options !== undefined)
-              rememberIdentitySequenceOptions(defaultValue, identity.options);
+            if (recordDeclaredTypes && identity.optionsText !== undefined)
+              rememberIdentityOptionsText(defaultValue, identity.optionsText);
             nullable = false;
             continue;
           }
@@ -9552,7 +9529,7 @@ class Parser {
    * tokens alone and answers false for the stored generated-column form.
    */
   #identityClause():
-    false | { readonly mode: "always" | "byDefault"; readonly options?: IdentitySequenceOptions } {
+    false | { readonly mode: "always" | "byDefault"; readonly optionsText?: string } {
     const start = this.#index;
     this.#keyword("GENERATED");
     let mode: "always" | "byDefault" | undefined;
@@ -9570,52 +9547,27 @@ class Parser {
         this.#keyword("IDENTITY");
         if (recordDeclaredTypes && mode === undefined)
           throw new TypeError("IDENTITY requires ALWAYS or BY DEFAULT");
-        let options: IdentitySequenceOptions | undefined;
+        let optionsText: string | undefined;
         // Sequence options in parentheses: typed lowering parses START/INCREMENT; 0.x ignores them.
         if (this.#punctuation("(")) {
+          const openStart = this.#peek().start;
+          let depth = 1;
+          while (depth > 0) {
+            const token = this.#peek();
+            if (token.kind === "eof") throw new TypeError("Unterminated identity options");
+            this.#index += 1;
+            if (token.kind === "punctuation" && token.text === "(") depth += 1;
+            if (token.kind === "punctuation" && token.text === ")") depth -= 1;
+          }
           if (recordDeclaredTypes) {
-            let optStart: bigint | undefined;
-            let optIncrement: bigint | undefined;
-            while (!this.#punctuation(")")) {
-              if (this.#isKeyword("START")) {
-                if (optStart !== undefined) throw new TypeError("Duplicate sequence option: START");
-                this.#keyword("START");
-                if (this.#isKeyword("WITH")) this.#keyword("WITH");
-                const parsed = parseSequenceInt64(this.tokens, this.#index);
-                optStart = parsed.value;
-                this.#index = parsed.next;
-                continue;
-              }
-              if (this.#isKeyword("INCREMENT")) {
-                if (optIncrement !== undefined)
-                  throw new TypeError("Duplicate sequence option: INCREMENT");
-                this.#keyword("INCREMENT");
-                if (this.#isKeyword("BY")) this.#keyword("BY");
-                const parsed = parseSequenceInt64(this.tokens, this.#index);
-                optIncrement = parsed.value;
-                this.#index = parsed.next;
-                continue;
-              }
-              throw new TypeError("IDENTITY sequence options are not supported");
-            }
-            if (optStart !== undefined || optIncrement !== undefined) {
-              options = {
-                ...(optStart === undefined ? {} : { start: optStart }),
-                ...(optIncrement === undefined ? {} : { increment: optIncrement }),
-              };
-            }
-          } else {
-            let depth = 1;
-            while (depth > 0) {
-              const token = this.#peek();
-              if (token.kind === "eof") throw new TypeError("Unterminated identity options");
-              this.#index += 1;
-              if (token.kind === "punctuation" && token.text === "(") depth += 1;
-              if (token.kind === "punctuation" && token.text === ")") depth -= 1;
-            }
+            const closeStart = this.tokens[this.#index - 1]?.start ?? openStart;
+            optionsText = this.text.slice(openStart, closeStart).trim();
           }
         }
-        return { mode: mode ?? "byDefault", ...(options === undefined ? {} : { options }) };
+        return {
+          mode: mode ?? "byDefault",
+          ...(optionsText === undefined ? {} : { optionsText }),
+        };
       }
     }
     this.#index = start;
@@ -9735,43 +9687,6 @@ class Parser {
         column,
         ...(ifExists ? { ifExists: true } : {}),
       };
-    }
-    if (recordDeclaredTypes && this.#isKeyword("ALTER")) {
-      this.#keyword("ALTER");
-      if (this.#isKeyword("COLUMN")) this.#keyword("COLUMN");
-      const column = this.#identifier();
-      let action: AlterColumnAction;
-      if (this.#isKeyword("SET")) {
-        this.#keyword("SET");
-        if (this.#isKeyword("DEFAULT")) {
-          this.#keyword("DEFAULT");
-          action = { kind: "set-default", defaultValue: this.#columnDefault(undefined) };
-        } else if (this.#isKeyword("NOT")) {
-          this.#keyword("NOT");
-          this.#keyword("NULL");
-          action = { kind: "set-not-null" };
-        } else {
-          throw new TypeError("Expected DEFAULT or NOT NULL after SET");
-        }
-      } else if (this.#isKeyword("DROP")) {
-        this.#keyword("DROP");
-        if (this.#isKeyword("DEFAULT")) {
-          this.#keyword("DEFAULT");
-          action = { kind: "drop-default" };
-        } else if (this.#isKeyword("NOT")) {
-          this.#keyword("NOT");
-          this.#keyword("NULL");
-          action = { kind: "drop-not-null" };
-        } else {
-          throw new TypeError("Expected DEFAULT or NOT NULL after DROP");
-        }
-      } else {
-        throw new TypeError("Expected SET or DROP in ALTER COLUMN");
-      }
-      this.#take("eof");
-      const stmt: CompiledStatement = { kind: "rename-column", table, from: column, to: column };
-      rememberAlterColumnAction(stmt, action);
-      return stmt;
     }
     this.#keyword("ADD");
     if (this.#isKeyword("COLUMN")) this.#keyword("COLUMN");

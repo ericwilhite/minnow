@@ -27,7 +27,7 @@ import {
 import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
 import { compileCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
-import { alterColumnAction, identitySequenceOptions } from "../../engine/catalog-ddl-sources.js";
+import { identityOptionsText } from "../../engine/catalog-ddl-sources.js";
 import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
 import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-source.js";
 import {
@@ -284,7 +284,7 @@ export function tableInput(
       );
     const namedType = type.kind === "enum" ? catalog.typeByName(type.name) : undefined;
     const defaultSource = defaultSourceOf(front.defaultValue);
-    const idOpts = identitySequenceOptions(front.defaultValue);
+    const idOpts = parseIdentityOptionsText(identityOptionsText(front.defaultValue));
     const idIncrement = idOpts?.increment ?? 1n;
     const idStart = idOpts?.start ?? (idIncrement > 0n ? 1n : -1n);
     if (front.defaultValue?.kind === "autoincrement" && idIncrement === 0n)
@@ -845,106 +845,6 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
     }
     case "rename-column": {
       const table = existingTable(catalog, statement.table);
-      const alter = alterColumnAction(statement);
-      if (alter !== undefined) {
-        const target = table.columns.find((column) => column.name === statement.from);
-        if (target === undefined)
-          throw new PlanningError(
-            `column "${statement.from}" of relation "${table.name}" does not exist`,
-            "42703",
-          );
-        const { columns, input } = currentInput(table);
-        if (alter.kind === "set-default") {
-          if (target.generatedSql !== null)
-            throw new PlanningError(
-              `column "${target.name}" of relation "${table.name}" is a generated column`,
-              "42601",
-            );
-          if (target.identitySequence !== null)
-            throw new PlanningError(
-              `column "${target.name}" of relation "${table.name}" is an identity column`,
-              "42601",
-            );
-          const defaultSource = defaultSourceOf(alter.defaultValue);
-          const updated = columns.map((column) => {
-            if (column.id !== target.id) return column;
-            const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
-            void _oldSource;
-            void _oldDeps;
-            return {
-              ...rest,
-              defaultSql: defaultSqlOf(alter.defaultValue, column.name),
-              ...(defaultSource === undefined ? {} : { defaultSource }),
-            };
-          });
-          return {
-            change: {
-              kind: "alterTable",
-              tableId: table.id,
-              table: validateRules({ ...input, columns: updated }, catalog),
-            },
-            followUp: null,
-          };
-        }
-        if (alter.kind === "drop-default") {
-          if (target.generatedSql !== null)
-            throw new PlanningError(
-              `column "${target.name}" of relation "${table.name}" is a generated column`,
-              "42601",
-            );
-          if (target.identitySequence !== null)
-            throw new PlanningError(
-              `column "${target.name}" of relation "${table.name}" is an identity column`,
-              "42601",
-            );
-          const updated = columns.map((column) => {
-            if (column.id !== target.id) return column;
-            const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
-            void _oldSource;
-            void _oldDeps;
-            return { ...rest, defaultSql: null };
-          });
-          return {
-            change: {
-              kind: "alterTable",
-              tableId: table.id,
-              table: validateRules({ ...input, columns: updated }, catalog),
-            },
-            followUp: null,
-          };
-        }
-        if (alter.kind === "set-not-null") {
-          if (!target.nullable) return NO_OP;
-          const updated = columns.map((column) =>
-            column.id === target.id ? { ...column, nullable: false } : column,
-          );
-          return {
-            change: {
-              kind: "alterTable",
-              tableId: table.id,
-              table: { ...input, columns: updated },
-            },
-            followUp: null,
-          };
-        }
-        // drop-not-null
-        const primary = table.indexes.find((index) => index.id === table.primaryKey);
-        if (primary?.columnIds.includes(target.id))
-          throw new PlanningError(`column "${target.name}" is in a primary key`, "42P16");
-        if (target.identitySequence !== null)
-          throw new PlanningError(
-            `column "${target.name}" of relation "${table.name}" is an identity column`,
-            "22023",
-          );
-        if (target.nullable) return NO_OP;
-        const updated = columns.map((column) =>
-          column.id === target.id ? { ...column, nullable: true } : column,
-        );
-        return {
-          change: { kind: "alterTable", tableId: table.id, table: { ...input, columns: updated } },
-          followUp: null,
-        };
-      }
       const { columns, input } = currentInput(table);
       if (!columns.some((column) => column.name === statement.from))
         throw new PlanningError(`column "${statement.from}" does not exist`, "42703");
@@ -1247,13 +1147,15 @@ interface DdlToken {
   readonly kind: "ident" | "number" | "sign" | "semi" | "other";
   readonly text: string;
   readonly quoted: boolean;
+  readonly start: number;
+  readonly end: number;
 }
 
-function tokenizeNativeDdl(sql: string): DdlToken[] {
+function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
   const tokens: DdlToken[] = [];
   let i = 0;
   const n = sql.length;
-  while (i < n) {
+  while (i < n && (stopAfterTokens === undefined || tokens.length < stopAfterTokens)) {
     const ch = sql[i] ?? "";
     if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
       i += 1;
@@ -1282,6 +1184,7 @@ function tokenizeNativeDdl(sql: string): DdlToken[] {
       continue;
     }
     if (ch === '"') {
+      const start = i;
       i += 1;
       let text = "";
       let closed = false;
@@ -1301,7 +1204,7 @@ function tokenizeNativeDdl(sql: string): DdlToken[] {
       }
       if (!closed || text.length === 0)
         throw new PlanningError("Invalid quoted identifier", "42601");
-      tokens.push({ kind: "ident", text, quoted: true });
+      tokens.push({ kind: "ident", text, quoted: true, start, end: i });
       continue;
     }
     if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_") {
@@ -1319,31 +1222,87 @@ function tokenizeNativeDdl(sql: string): DdlToken[] {
           i += 1;
         } else break;
       }
-      tokens.push({ kind: "ident", text: sql.slice(start, i), quoted: false });
+      tokens.push({ kind: "ident", text: sql.slice(start, i), quoted: false, start, end: i });
       continue;
     }
     if (ch >= "0" && ch <= "9") {
       const start = i;
       i += 1;
       while (i < n && (sql[i] ?? "") >= "0" && (sql[i] ?? "") <= "9") i += 1;
-      tokens.push({ kind: "number", text: sql.slice(start, i), quoted: false });
+      tokens.push({ kind: "number", text: sql.slice(start, i), quoted: false, start, end: i });
       continue;
     }
     if (ch === "+" || ch === "-") {
-      tokens.push({ kind: "sign", text: ch, quoted: false });
+      tokens.push({ kind: "sign", text: ch, quoted: false, start: i, end: i + 1 });
       i += 1;
       continue;
     }
     if (ch === ";") {
-      tokens.push({ kind: "semi", text: ";", quoted: false });
+      tokens.push({ kind: "semi", text: ";", quoted: false, start: i, end: i + 1 });
       i += 1;
       continue;
     }
-    tokens.push({ kind: "other", text: ch, quoted: false });
+    tokens.push({ kind: "other", text: ch, quoted: false, start: i, end: i + 1 });
     i += 1;
   }
   while (tokens.length > 0 && tokens[tokens.length - 1]?.kind === "semi") tokens.pop();
   return tokens;
+}
+
+function parseIdentityOptionsText(
+  text: string | undefined,
+): { readonly start?: bigint; readonly increment?: bigint } | undefined {
+  if (text === undefined || text.length === 0) return undefined;
+  const tokens = tokenizeNativeDdl(text);
+  const kw = (at: number, word: string): boolean => {
+    const t = tokens[at];
+    return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
+  };
+  const parseInt64 = (start: number): { value: bigint; next: number } => {
+    let idx = start;
+    let neg = false;
+    const first = tokens[idx];
+    if (first?.kind === "sign") {
+      neg = first.text === "-";
+      idx += 1;
+    }
+    const num = tokens[idx];
+    if (num?.kind !== "number") throw new PlanningError("Expected an integer value", "42601");
+    const raw = BigInt(num.text);
+    return { value: neg ? -raw : raw, next: idx + 1 };
+  };
+  let idx = 0;
+  let optStart: bigint | undefined;
+  let optIncrement: bigint | undefined;
+  while (idx < tokens.length) {
+    if (kw(idx, "START")) {
+      if (optStart !== undefined)
+        throw new PlanningError("Duplicate sequence option: START", "42601");
+      idx += 1;
+      if (kw(idx, "WITH")) idx += 1;
+      const parsed = parseInt64(idx);
+      optStart = parsed.value;
+      idx = parsed.next;
+      continue;
+    }
+    if (kw(idx, "INCREMENT")) {
+      if (optIncrement !== undefined)
+        throw new PlanningError("Duplicate sequence option: INCREMENT", "42601");
+      idx += 1;
+      if (kw(idx, "BY")) idx += 1;
+      const parsed = parseInt64(idx);
+      optIncrement = parsed.value;
+      idx = parsed.next;
+      continue;
+    }
+    throw new PlanningError("IDENTITY sequence options are not supported", "0A000");
+  }
+  return optStart === undefined && optIncrement === undefined
+    ? undefined
+    : {
+        ...(optStart === undefined ? {} : { start: optStart }),
+        ...(optIncrement === undefined ? {} : { increment: optIncrement }),
+      };
 }
 
 function lowerCreateSequence(
@@ -1455,8 +1414,148 @@ export function tryLowerNativeDdl(
   text: string,
   catalog: CatalogView,
 ): { readonly command: string; readonly change: CatalogChange | null } | null {
-  if (!/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/|\s)*(?:CREATE\s+SEQUENCE|DROP\s+TRIGGER)\b/iu.test(text))
+  if (
+    !/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/|\s)*(?:CREATE\s+SEQUENCE|DROP\s+TRIGGER|ALTER\s+TABLE)\b/iu.test(
+      text,
+    )
+  )
     return null;
+  const prefix = tokenizeNativeDdl(text, 10);
+  const pkw = (at: number, word: string): boolean => {
+    const t = prefix[at];
+    return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
+  };
+  if (pkw(0, "ALTER") && pkw(1, "TABLE")) {
+    const tableTok = prefix[2];
+    if (tableTok?.kind !== "ident" || !pkw(3, "ALTER")) return null;
+    let idx = 4;
+    if (pkw(idx, "COLUMN")) idx += 1;
+    const colTok = prefix[idx];
+    if (colTok?.kind !== "ident")
+      throw new PlanningError("Expected column name after ALTER COLUMN", "42601");
+    idx += 1;
+    const table =
+      catalog.tableByName(tableTok.text) ??
+      (tableTok.quoted ? undefined : catalog.tableByName(tableTok.text.toLowerCase()));
+    if (!table) throw new PlanningError(`Table ${tableTok.text} does not exist`, "42P01");
+    const colName = colTok.quoted ? colTok.text : colTok.text;
+    const target =
+      table.columns.find((column) => column.name === colName) ??
+      (colTok.quoted
+        ? undefined
+        : table.columns.find((column) => column.name === colName.toLowerCase()));
+    if (target === undefined)
+      throw new PlanningError(
+        `column "${colTok.text}" of relation "${table.name}" does not exist`,
+        "42703",
+      );
+    const { columns, input } = currentInput(table);
+    if (pkw(idx, "SET")) {
+      if (pkw(idx + 1, "DEFAULT")) {
+        if (target.generatedSql !== null)
+          throw new PlanningError(
+            `column "${target.name}" of relation "${table.name}" is a generated column`,
+            "42601",
+          );
+        if (target.identitySequence !== null)
+          throw new PlanningError(
+            `column "${target.name}" of relation "${table.name}" is an identity column`,
+            "42601",
+          );
+        const defaultTok = prefix[idx + 1];
+        const exprSql = text
+          .slice(defaultTok?.end ?? text.length)
+          .replace(/;\s*$/u, "")
+          .trim();
+        if (exprSql.length === 0)
+          throw new PlanningError("DEFAULT requires an expression", "42601");
+        const updated = columns.map((column) => {
+          if (column.id !== target.id) return column;
+          const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
+          void _oldSource;
+          void _oldDeps;
+          return { ...rest, defaultSql: exprSql, defaultSource: "expression" as const };
+        });
+        return {
+          command: "ALTER TABLE",
+          change: {
+            kind: "alterTable",
+            tableId: table.id,
+            table: validateRules({ ...input, columns: updated }, catalog),
+          },
+        };
+      }
+      if (pkw(idx + 1, "NOT") && pkw(idx + 2, "NULL")) {
+        const full = tokenizeNativeDdl(text);
+        if (full.length !== idx + 3)
+          throw new PlanningError(`Unexpected token after SET NOT NULL`, "42601");
+        if (!target.nullable) return { command: "ALTER TABLE", change: null };
+        const updated = columns.map((column) =>
+          column.id === target.id ? { ...column, nullable: false } : column,
+        );
+        return {
+          command: "ALTER TABLE",
+          change: { kind: "alterTable", tableId: table.id, table: { ...input, columns: updated } },
+        };
+      }
+      throw new PlanningError("Expected DEFAULT or NOT NULL after SET", "42601");
+    }
+    if (pkw(idx, "DROP")) {
+      if (pkw(idx + 1, "DEFAULT")) {
+        const full = tokenizeNativeDdl(text);
+        if (full.length !== idx + 2)
+          throw new PlanningError(`Unexpected token after DROP DEFAULT`, "42601");
+        if (target.generatedSql !== null)
+          throw new PlanningError(
+            `column "${target.name}" of relation "${table.name}" is a generated column`,
+            "42601",
+          );
+        if (target.identitySequence !== null)
+          throw new PlanningError(
+            `column "${target.name}" of relation "${table.name}" is an identity column`,
+            "42601",
+          );
+        const updated = columns.map((column) => {
+          if (column.id !== target.id) return column;
+          const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
+          void _oldSource;
+          void _oldDeps;
+          return { ...rest, defaultSql: null };
+        });
+        return {
+          command: "ALTER TABLE",
+          change: {
+            kind: "alterTable",
+            tableId: table.id,
+            table: validateRules({ ...input, columns: updated }, catalog),
+          },
+        };
+      }
+      if (pkw(idx + 1, "NOT") && pkw(idx + 2, "NULL")) {
+        const full = tokenizeNativeDdl(text);
+        if (full.length !== idx + 3)
+          throw new PlanningError(`Unexpected token after DROP NOT NULL`, "42601");
+        const primary = table.indexes.find((index) => index.id === table.primaryKey);
+        if (primary?.columnIds.includes(target.id))
+          throw new PlanningError(`column "${target.name}" is in a primary key`, "42P16");
+        if (target.identitySequence !== null)
+          throw new PlanningError(
+            `column "${target.name}" of relation "${table.name}" is an identity column`,
+            "22023",
+          );
+        if (target.nullable) return { command: "ALTER TABLE", change: null };
+        const updated = columns.map((column) =>
+          column.id === target.id ? { ...column, nullable: true } : column,
+        );
+        return {
+          command: "ALTER TABLE",
+          change: { kind: "alterTable", tableId: table.id, table: { ...input, columns: updated } },
+        };
+      }
+      throw new PlanningError("Expected DEFAULT or NOT NULL after DROP", "42601");
+    }
+    throw new PlanningError("Expected SET or DROP in ALTER COLUMN", "42601");
+  }
   const tokens = tokenizeNativeDdl(text);
   const kw = (at: number, word: string): boolean => {
     const t = tokens[at];

@@ -1,5 +1,4 @@
 import { SqlCompileError } from "./errors.js";
-import type { ColumnDefault } from "../storage/types.js";
 
 /** A type modifier rejected by the SQL front end, with its PostgreSQL error code. */
 export class SqlTypeModifierError extends SqlCompileError {
@@ -133,34 +132,11 @@ export function isMergeNothingAction(action: object): boolean {
   return mergeNothingActions.has(action);
 }
 
-/** Rebuild-only IDENTITY sequence options attached to autoincrement ColumnDefault objects. */
-export interface IdentitySequenceOptions {
-  readonly start?: bigint;
-  readonly increment?: bigint;
+/** Rebuild-only IDENTITY sequence options text attached to autoincrement ColumnDefault objects. */
+const identityOptionsTextMap = new WeakMap<object, string>();
+export function rememberIdentityOptionsText(defaultValue: object, optionsText: string): void {
+  identityOptionsTextMap.set(defaultValue, optionsText);
 }
-const identityOptionsMap = new WeakMap<object, IdentitySequenceOptions>();
-export function rememberIdentitySequenceOptions(
-  defaultValue: object,
-  options: IdentitySequenceOptions,
-): void {
-  identityOptionsMap.set(defaultValue, options);
-}
-export function identitySequenceOptions(
-  defaultValue: object | undefined,
-): IdentitySequenceOptions | undefined {
-  return defaultValue === undefined ? undefined : identityOptionsMap.get(defaultValue);
-}
-
-/** Rebuild-only ALTER TABLE ... ALTER COLUMN action provenance. */
-export type AlterColumnAction =
-  | { readonly kind: "set-default"; readonly defaultValue: ColumnDefault }
-  | { readonly kind: "drop-default" }
-  | { readonly kind: "set-not-null" }
-  | { readonly kind: "drop-not-null" };
-const alterColumnActions = new WeakMap<object, AlterColumnAction>();
-export function rememberAlterColumnAction(statement: object, action: AlterColumnAction): void {
-  alterColumnActions.set(statement, action);
-}
-export function alterColumnAction(statement: object): AlterColumnAction | undefined {
-  return alterColumnActions.get(statement);
+export function identityOptionsText(defaultValue: object | undefined): string | undefined {
+  return defaultValue === undefined ? undefined : identityOptionsTextMap.get(defaultValue);
 }
