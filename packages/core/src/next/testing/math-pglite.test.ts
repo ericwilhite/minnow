@@ -266,7 +266,16 @@ describe("1.0 math kernels vs PGlite", () => {
     await expectSameText(`
       SELECT
         CAST(POWER(CAST(1.5 AS NUMERIC), CAST(100 AS NUMERIC)) AS TEXT) AS p1,
+        CAST(POWER(CAST(1.5 AS NUMERIC), CAST(300 AS NUMERIC)) AS TEXT) AS p1_300,
+        CAST(POWER(CAST(9.99 AS NUMERIC), CAST(99 AS NUMERIC)) AS TEXT) AS p_999,
+        CAST(POWER(CAST(0.79104 AS NUMERIC), CAST(-233 AS NUMERIC)) AS TEXT) AS p_neg_dec,
+        CAST(POWER(CAST(0.5 AS NUMERIC), CAST(-100 AS NUMERIC)) AS TEXT) AS p_half_m100,
+        CAST(POWER(CAST(0.25 AS NUMERIC), CAST(-60 AS NUMERIC)) AS TEXT) AS p_qtr_m60,
+        CAST(POWER(CAST(0.9 AS NUMERIC), CAST(-2000 AS NUMERIC)) AS TEXT) AS p_09_m2000,
+        CAST(POWER(CAST(-0.5 AS NUMERIC), CAST(-101 AS NUMERIC)) AS TEXT) AS p_mhalf_m101,
+        CAST(POWER(CAST(0.5 AS NUMERIC), CAST(-1000 AS NUMERIC)) AS TEXT) AS p_half_m1000,
         CAST(POWER(CAST(1.01 AS NUMERIC), CAST(5000 AS NUMERIC)) AS TEXT) AS p2,
+        CAST(POWER(CAST(1.0000000001 AS NUMERIC), CAST(3000000000 AS NUMERIC)) AS TEXT) AS p_bigexp,
         CAST(POWER(CAST(3 AS NUMERIC), CAST(40.5 AS NUMERIC)) AS TEXT) AS p3,
         CAST(POWER(CAST(0.5 AS NUMERIC), CAST(100 AS NUMERIC)) AS TEXT) AS p4,
         CAST(POWER(CAST(0 AS NUMERIC), CAST(2 AS NUMERIC)) AS TEXT) AS p5,
@@ -283,13 +292,17 @@ describe("1.0 math kernels vs PGlite", () => {
         CAST(LN(CAST(0.941 AS NUMERIC)) AS TEXT) AS l0941,
         CAST(LN(CAST(0.999 AS NUMERIC)) AS TEXT) AS l0999,
         CAST(LN(CAST(1.001 AS NUMERIC)) AS TEXT) AS l1001,
+        CAST(LN(CAST(22026.47 AS NUMERIC)) AS TEXT) AS l_bound,
         CAST(LN(CAST(1e100 AS NUMERIC)) AS TEXT) AS l1,
         CAST(LN(CAST(1.0001 AS NUMERIC)) AS TEXT) AS l2,
         CAST(LOG10(CAST(465262.3 AS NUMERIC)) AS TEXT) AS lg10a,
         CAST(LOG10(CAST(0.941 AS NUMERIC)) AS TEXT) AS lg10b,
+        CAST(LOG10(CAST(22026.47 AS NUMERIC)) AS TEXT) AS lg10_bound,
         CAST(LOG(CAST(1e100 AS NUMERIC)) AS TEXT) AS g1,
         CAST(LOG(CAST(2 AS NUMERIC), CAST(1e100 AS NUMERIC)) AS TEXT) AS g2,
         CAST(LOG(CAST(0.7937 AS NUMERIC), CAST(75.1623 AS NUMERIC)) AS TEXT) AS g3,
+        CAST(LOG(CAST(2.5 AS NUMERIC), CAST(22026.47 AS NUMERIC)) AS TEXT) AS g_bound1,
+        CAST(LOG(CAST(22026.47 AS NUMERIC), CAST(7 AS NUMERIC)) AS TEXT) AS g_bound2,
         CAST(EXP(CAST('12.00000000000000000000' AS NUMERIC)) AS TEXT) AS e1,
         CAST(EXP(CAST(-5000 AS NUMERIC)) AS TEXT) AS e2,
         CAST(POWER(CAST(-1 AS DOUBLE PRECISION), CAST('infinity' AS DOUBLE PRECISION)) AS TEXT) AS pinf,
@@ -299,14 +312,42 @@ describe("1.0 math kernels vs PGlite", () => {
         CAST(RADIANS(CAST(3 AS DOUBLE PRECISION)) AS TEXT) AS rad_3
     `);
 
-    // Large integer exponent runs fast via exponentiation by squaring (no multi-second stall)
+    // Large integer exponents run fast and accurately via exponentiation by squaring
     const start = performance.now();
     const res = await db.query(
       "SELECT LENGTH(CAST(POWER(CAST(10.0 AS NUMERIC), CAST(50000 AS NUMERIC)) AS TEXT)) AS len",
     );
     expect(res.rows()).toEqual([{ len: 50003 }]);
+    await expectSameText(
+      "SELECT LENGTH(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT)) AS len, LEFT(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT), 20) AS head, RIGHT(CAST(POWER(CAST(1.5 AS NUMERIC), CAST(200000 AS NUMERIC)) AS TEXT), 20) AS tail",
+    );
     expect(performance.now() - start).toBeLessThan(2000);
   });
+
+  it.each(seedsFor("math-pglite-power-int", [314159]))(
+    "matches PGlite on randomized numeric power(decimal, integer in [-400, 400]) (seed %i)",
+    async (seed) => {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.boolean(),
+          fc.integer({ min: 1, max: 99999 }),
+          fc.integer({ min: 0, max: 5 }),
+          fc.integer({ min: -400, max: 400 }),
+          async (neg, mantissa, scale, exp) => {
+            const raw = String(mantissa).padStart(scale + 1, "0");
+            const dec =
+              scale === 0
+                ? raw
+                : `${raw.slice(0, raw.length - scale)}.${raw.slice(raw.length - scale)}`;
+            const base = neg ? `-${dec}` : dec;
+            const sql = `SELECT CAST(POWER(CAST(${base} AS NUMERIC), CAST(${String(exp)} AS NUMERIC)) AS TEXT) AS v`;
+            await expectSameText(sql);
+          },
+        ),
+        { seed, numRuns: 60 },
+      );
+    },
+  );
 
   it.each(seedsFor("math-pglite", [19421]))(
     "matches PGlite over randomized numeric and float inputs (seed %i)",

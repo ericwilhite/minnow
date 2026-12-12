@@ -197,9 +197,14 @@ function estimateLnDweight(c: bigint, s: number): number {
     const diff = c > scalePow ? c - scalePow : scalePow - c;
     return decimalDigitCount(diff) - s - 1;
   }
-  const approxLn = Math.abs(approxLog10(c, s) * LN10);
-  if (!Number.isFinite(approxLn) || approxLn === 0) return 0;
-  return Math.trunc(Math.log10(approxLn));
+  // PostgreSQL estimate_ln_dweight inspects only the first two base-10000 digits.
+  const msdPos = decimalDigitCount(c) - s - 1;
+  const nweight = Math.floor(msdPos / 4);
+  const shift = 4 * (nweight - 1) + s;
+  const top = shift >= 0 ? c / 10n ** BigInt(shift) : c * 10n ** BigInt(-shift);
+  const lnVar = Math.log(Number(top) / 10000) + nweight * Math.log(10000);
+  if (!Number.isFinite(lnVar) || lnVar === 0) return 0;
+  return Math.trunc(Math.log10(Math.abs(lnVar)));
 }
 
 /** PostgreSQL display rscale for transcendental numeric results: clamp(max(16 - trunc(log10|res|), ...dscales), 0, 1000). */
@@ -447,23 +452,22 @@ function numericPower(
       checkNumericRange(coeff, rscale);
       return { coefficient: coeff, scale: rscale, special: 0 };
     }
-    if (intExp > 0n && absExp <= 100_000n) {
-      const work = rscale + 24 + Math.ceil(Math.log10(Number(absExp) + 2));
-      const raw = fixedPowInt(effA, effS, absExp, work);
+    if (absExp <= 2_147_483_647n) {
+      // Size working fractional precision by result weight so large outputs keep full accuracy
+      // across squaring/multiplication (matches PostgreSQL power_var_int).
+      const resIntDigits = Math.max(0, Math.ceil(estLog10));
+      const work = rscale + resIntDigits + Math.ceil(Math.log10(Number(absExp) + 2)) + 24;
+      let raw: bigint;
+      if (intExp > 0n) {
+        raw = fixedPowInt(effA, effS, absExp, work);
+      } else {
+        // Compute (1 / a)^absExp directly at `work` fractional digits so |a| < 1 never underflows
+        // the denominator and |a| > 1 retains full precision.
+        const num = 10n ** BigInt(work + effS);
+        const recip = (2n * num + effA) / (2n * effA);
+        raw = fixedPowInt(recip, work, absExp, work);
+      }
       let coeff = roundDecimalCoefficient(raw, work, rscale);
-      if (negative) coeff = -coeff;
-      checkNumericRange(coeff, rscale);
-      return { coefficient: coeff, scale: rscale, special: 0 };
-    }
-    if (intExp < 0n && absExp <= 100_000n) {
-      const invEst = -estLog10;
-      const work =
-        rscale + Math.max(0, Math.ceil(invEst)) + 24 + Math.ceil(Math.log10(Number(absExp) + 2));
-      const denom = fixedPowInt(effA, effS, absExp, work);
-      if (denom === 0n) throw new NumericOutOfRangeError("value overflows numeric format");
-      const one = 10n ** BigInt(work);
-      const q = (one * one) / denom;
-      let coeff = roundDecimalCoefficient(q, work, rscale);
       if (negative) coeff = -coeff;
       checkNumericRange(coeff, rscale);
       return { coefficient: coeff, scale: rscale, special: 0 };

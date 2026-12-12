@@ -198,6 +198,7 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         TO_CHAR(TIMESTAMP '2026-01-02 00:00:00', 'YYYY-MM-DD TZ') AS no_tz,
         TO_CHAR(TIMESTAMP '2024-03-05 14:05:09.123456', 'yyyy-mm-dd hh24:mi:ss WW W CC SSSS SSSSS RM rm bc b.c. am a.m.') AS lower_ext,
         TO_CHAR(TIMESTAMP '2024-03-05 14:07:09.5', 'FF1 FF2 FF3 FF4 FF5 FF6 TZH:TZM OF') AS ff_ext,
+        TO_CHAR(TIMESTAMP '2024-03-05 14:07:09.123456', 'ff1|ff2|ff3|ff4|ff5|ff6') AS ff_lower,
         TO_CHAR(TIMESTAMP '2024-03-05 14:05:09', 'Y,YYY YYY Y IYY IY I IDDD DDth DDTH FXYYYY') AS year_ext,
         TO_CHAR(CAST('2024-03-05 14:05:09+00' AS TIMESTAMPTZ), 'TZ tz TZH TZM OF') AS tz_ext,
         TO_CHAR(TIMESTAMP '0044-03-15 00:00:00 BC', 'YYYY CC BC AD B.C. A.D. bc ad') AS bc_ext,
@@ -248,10 +249,24 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         CAST(TO_DATE('70-01-01', 'yy-mm-dd') AS TEXT) AS td_70,
         CAST(TO_DATE('99-01-01', 'yy-mm-dd') AS TEXT) AS td_99,
         CAST(TO_TIMESTAMP('2026-01-02 03:04 PM', 'YYYY-MM-DD HH12:MI AM') AS TEXT) AS tts,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz_empty,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 ', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz_space,
         CAST(TO_TIMESTAMP('2024-03-05 14:07:09 EST', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 est', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz_lower,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 EST5EDT', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz_posix,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 ESTX', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz_prefix,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 +05', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz_plus,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 -05:30', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz_hm,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 -05:30', 'YYYY-MM-DD HH24:MI:SS TZH:TZM') AS TEXT) AS tts_tzhm,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 +05', 'YYYY-MM-DD HH24:MI:SS TZH') AS TEXT) AS tts_tzh,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 -05:30', 'YYYY-MM-DD HH24:MI:SS OF') AS TEXT) AS tts_of,
         CAST(TO_TIMESTAMP('2024-03-05 14:07:09.12', 'YYYY-MM-DD HH24:MI:SS.MS') AS TEXT) AS tts_ms,
         CAST(TO_TIMESTAMP('2024-03-05 14:07:09.123456', 'YYYY-MM-DD HH24:MI:SS.FF6') AS TEXT) AS tts_ff6,
         CAST(TO_TIMESTAMP('2024-03-05 14:07:09.5', 'YYYY-MM-DD HH24:MI:SS.FF3') AS TEXT) AS tts_ff3,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09.15', 'YYYY-MM-DD HH24:MI:SS.FF1') AS TEXT) AS tts_ff1_round,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09.99', 'YYYY-MM-DD HH24:MI:SS.FF1') AS TEXT) AS tts_ff1_carry,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09.12345', 'YYYY-MM-DD HH24:MI:SS.FF4') AS TEXT) AS tts_ff4_round,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09.123456', 'YYYY-MM-DD HH24:MI:SS.FF5') AS TEXT) AS tts_ff5_round,
         CAST(TO_TIMESTAMP(1767322800) AS TEXT) AS tep
     `);
   });
@@ -281,6 +296,22 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
       "22007",
     );
     await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09 America/New_York', 'YYYY-MM-DD HH24:MI:SS TZ')",
+      "22007",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09 Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS TZ')",
+      "22007",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09 +0530', 'YYYY-MM-DD HH24:MI:SS TZ')",
+      "22009",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09 +16:00', 'YYYY-MM-DD HH24:MI:SS TZ')",
+      "22009",
+    );
+    await expectSameSqlState(
       "SELECT TO_TIMESTAMP('2024-03-05 13:00:00', 'YYYY-MM-DD HH12:MI:SS')",
       "22007",
     );
@@ -289,7 +320,19 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
       "22007",
     );
     await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09.1234', 'YYYY-MM-DD HH24:MI:SS.MS')",
+      "22008",
+    );
+    await expectSameSqlState(
       "SELECT TO_TIMESTAMP('2024-03-05 14:07:09.1234567', 'YYYY-MM-DD HH24:MI:SS.US')",
+      "22008",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09.1234567', 'YYYY-MM-DD HH24:MI:SS.FF6')",
+      "22008",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09.1234567', 'YYYY-MM-DD HH24:MI:SS.FF1')",
       "22008",
     );
     // Unsupported PG datetime template tokens refuse cleanly with 0A000 instead of echoing

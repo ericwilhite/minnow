@@ -30,7 +30,6 @@ import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../../types.js";
 import { DatetimeOverflowError, ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { bigAt, coefficientAt, scaleAt, specialAt } from "./numeric.js";
 import { VarlenTextOut } from "./text.js";
-import { ianaOffsetSeconds } from "./text-input.js";
 import {
   countIn,
   flatOf,
@@ -1233,6 +1232,228 @@ function roundFloatForTemplate(
   return { rounded, effectiveFractionDigits: effectiveFrac, omitDecimal };
 }
 
+const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
+  ACDT: 37800,
+  ACSST: 37800,
+  ACST: 34200,
+  ACT: -18000,
+  ACWST: 31500,
+  ADT: -10800,
+  AEDT: 39600,
+  AESST: 39600,
+  AEST: 36000,
+  AFT: 16200,
+  AKDT: -28800,
+  AKST: -32400,
+  ALMST: 25200,
+  ALMT: 21600,
+  AMST: 14400,
+  AMT: -14400,
+  ANAST: 43200,
+  ANAT: 43200,
+  ARST: -10800,
+  ART: -10800,
+  AST: -14400,
+  AWSST: 32400,
+  AWST: 28800,
+  AZOST: 0,
+  AZOT: -3600,
+  AZST: 14400,
+  AZT: 14400,
+  BDST: 7200,
+  BDT: 21600,
+  BNT: 28800,
+  BORT: 28800,
+  BOT: -14400,
+  BRA: -10800,
+  BRST: -7200,
+  BRT: -10800,
+  BST: 3600,
+  BTT: 21600,
+  CADT: 37800,
+  CAST: 34200,
+  CCT: 28800,
+  CDT: -18000,
+  CEST: 7200,
+  CET: 3600,
+  CETDST: 7200,
+  CHADT: 49500,
+  CHAST: 45900,
+  CHUT: 36000,
+  CKT: -36000,
+  CLST: -10800,
+  CLT: -10800,
+  COT: -18000,
+  CST: -21600,
+  CXT: 25200,
+  DAVT: 25200,
+  DDUT: 36000,
+  EASST: -18000,
+  EAST: -18000,
+  EAT: 10800,
+  EDT: -14400,
+  EEST: 10800,
+  EET: 7200,
+  EETDST: 10800,
+  EGST: 0,
+  EGT: -3600,
+  EST: -18000,
+  FET: 10800,
+  FJST: 46800,
+  FJT: 43200,
+  FKST: -10800,
+  FKT: -10800,
+  FNST: -3600,
+  FNT: -7200,
+  GALT: -21600,
+  GAMT: -32400,
+  GEST: 14400,
+  GET: 14400,
+  GFT: -10800,
+  GILT: 43200,
+  GMT: 0,
+  GYT: -14400,
+  HKT: 28800,
+  HST: -36000,
+  ICT: 25200,
+  IDT: 10800,
+  IOT: 21600,
+  IRKST: 28800,
+  IRKT: 28800,
+  IRT: 12600,
+  IST: 7200,
+  JAYT: 32400,
+  JST: 32400,
+  KDT: 36000,
+  KGST: 21600,
+  KGT: 21600,
+  KOST: 39600,
+  KRAST: 25200,
+  KRAT: 25200,
+  KST: 32400,
+  LHDT: 39600,
+  LHST: 37800,
+  LIGT: 36000,
+  LINT: 50400,
+  LKT: 19800,
+  MAGST: 39600,
+  MAGT: 39600,
+  MART: -34200,
+  MAWT: 18000,
+  MDT: -21600,
+  MEST: 7200,
+  MESZ: 7200,
+  MET: 3600,
+  METDST: 7200,
+  MEZ: 3600,
+  MHT: 43200,
+  MMT: 23400,
+  MPT: 36000,
+  MSD: 14400,
+  MSK: 10800,
+  MST: -25200,
+  MUST: 18000,
+  MUT: 14400,
+  MVT: 18000,
+  MYT: 28800,
+  NDT: -9000,
+  NFT: -12600,
+  NOVST: 25200,
+  NOVT: 25200,
+  NPT: 20700,
+  NST: -12600,
+  NUT: -39600,
+  NZDT: 46800,
+  NZST: 43200,
+  NZT: 43200,
+  OMSST: 21600,
+  OMST: 21600,
+  PDT: -25200,
+  PET: -18000,
+  PETST: 43200,
+  PETT: 43200,
+  PGT: 36000,
+  PHT: 28800,
+  PKST: 21600,
+  PKT: 18000,
+  PMDT: -7200,
+  PMST: -10800,
+  PONT: 39600,
+  PST: -28800,
+  PWT: 32400,
+  PYST: -10800,
+  PYT: -10800,
+  RET: 14400,
+  SADT: 37800,
+  SAST: 7200,
+  SCT: 14400,
+  SGT: 28800,
+  TAHT: -36000,
+  TFT: 18000,
+  TJT: 18000,
+  TKT: 46800,
+  TMT: 18000,
+  TOT: 46800,
+  TRUT: 36000,
+  TVT: 43200,
+  UCT: 0,
+  ULAST: 32400,
+  ULAT: 28800,
+  UT: 0,
+  UTC: 0,
+  UYST: -7200,
+  UYT: -10800,
+  UZST: 21600,
+  UZT: 18000,
+  VET: -14400,
+  VLAST: 36000,
+  VLAT: 36000,
+  VOLT: 10800,
+  VUT: 39600,
+  WADT: 28800,
+  WAKT: 43200,
+  WAST: 25200,
+  WAT: 3600,
+  WDT: 32400,
+  WET: 0,
+  WETDST: 3600,
+  WFT: 43200,
+  WGST: -7200,
+  WGT: -10800,
+  XJT: 21600,
+  YAKST: 32400,
+  YAKT: 32400,
+  YAPT: 36000,
+  YEKST: 21600,
+  YEKT: 18000,
+  Z: 0,
+  ZULU: 0,
+};
+
+function parseSignedTzOffset(
+  rest: string,
+  fullInput: string,
+  field: string,
+): { readonly offsetSec: number; readonly consumed: number; readonly sign: number } {
+  const m = /^([+-])(\d+)(?::(\d{1,2}))?/.exec(rest);
+  if (m === null)
+    throw new ExecutionError(
+      `invalid value "${rest.split(/\s/)[0] ?? rest}" for "${field}"`,
+      "MINNOW_DATETIME_SYNTAX",
+      "22007",
+    );
+  const sign = m[1] === "-" ? -1 : 1;
+  const h = Number(m[2]);
+  const min = m[3] !== undefined ? Number(m[3]) : 0;
+  if (h > 15 || min > 59)
+    throw new ExecutionError(
+      `time zone displacement out of range: "${fullInput}"`,
+      "MINNOW_DATETIME_OVERFLOW",
+      "22009",
+    );
+  return { offsetSec: sign * (h * 3600 + min * 60), consumed: m[0].length, sign };
+}
+
 function parseTemplateDatetime(
   fn: string,
   input: string,
@@ -1247,7 +1468,8 @@ function parseTemplateDatetime(
   let seconds = 0;
   let fracMicros = 0;
   let pm: boolean | undefined;
-  let tzName: string | undefined;
+  let tzOffsetSec = 0;
+  let tzSign = 1;
   let cursor = 0;
   const digitsRaw = (width: number, label: string): string => {
     const m = /^\d+/.exec(input.slice(cursor, cursor + width));
@@ -1328,6 +1550,8 @@ function parseTemplateDatetime(
         break;
       case "MS": {
         const raw = digitsRaw(3, "milliseconds");
+        if (cursor < input.length && /\d/.test(input[cursor] ?? ""))
+          throw new DatetimeOverflowError(`date/time field value out of range: "${input}"`);
         fracMicros = Number(raw.padEnd(3, "0")) * 1000;
         break;
       }
@@ -1345,8 +1569,20 @@ function parseTemplateDatetime(
       case "FF5":
       case "FF6": {
         const width = Number(item.token[2]);
-        const raw = digitsRaw(width, "fractional seconds");
-        fracMicros = Number(raw.padEnd(6, "0"));
+        const m = /^\d+/.exec(input.slice(cursor));
+        if (m === null)
+          throw new ExecutionError(
+            `${fn} could not read fractional seconds at position ${String(cursor + 1)}`,
+            "MINNOW_DATETIME_SYNTAX",
+            "22007",
+          );
+        const raw = m[0];
+        cursor += raw.length;
+        if (raw.length > 6)
+          throw new DatetimeOverflowError(`date/time field value out of range: "${input}"`);
+        const fullMicros = Number(raw.padEnd(6, "0"));
+        const unit = 10 ** (6 - width);
+        fracMicros = Math.floor((fullMicros + unit / 2) / unit) * unit;
         break;
       }
       case "AM":
@@ -1367,15 +1603,87 @@ function parseTemplateDatetime(
         );
         break;
       case "TZ": {
-        const m = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*/u.exec(input.slice(cursor));
-        if (m === null)
+        while (cursor < input.length && /\s/.test(input[cursor] ?? "")) cursor++;
+        if (cursor >= input.length) break;
+        const rest = input.slice(cursor);
+        if (rest.startsWith("+") || rest.startsWith("-")) {
+          const parsed = parseSignedTzOffset(rest, input, "TZ");
+          tzOffsetSec = parsed.offsetSec;
+          tzSign = parsed.sign;
+          cursor += parsed.consumed;
+          break;
+        }
+        // PostgreSQL matches the longest case-insensitive prefix in pg_timezone_abbrevs.
+        let matchedSec: number | undefined;
+        let matchedLen = 0;
+        const maxLen = Math.min(6, rest.length);
+        for (let len = maxLen; len >= 1; len--) {
+          const sec = PG_TIMEZONE_ABBREVS[rest.slice(0, len).toUpperCase()];
+          if (sec !== undefined) {
+            matchedSec = sec;
+            matchedLen = len;
+            break;
+          }
+        }
+        if (matchedSec === undefined)
           throw new ExecutionError(
-            `invalid value "${input.slice(cursor)}" for "TZ"`,
+            `invalid value "${rest.split(/\s/)[0] ?? rest}" for "TZ"`,
             "MINNOW_DATETIME_SYNTAX",
             "22007",
           );
-        tzName = m[0];
+        tzOffsetSec = matchedSec;
+        cursor += matchedLen;
+        break;
+      }
+      case "TZH": {
+        while (cursor < input.length && /\s/.test(input[cursor] ?? "")) cursor++;
+        const rest = input.slice(cursor);
+        const m = /^([+-])?(\d+)/.exec(rest);
+        if (m === null)
+          throw new ExecutionError(
+            `invalid value "${rest.split(/\s/)[0] ?? rest}" for "TZH"`,
+            "MINNOW_DATETIME_SYNTAX",
+            "22007",
+          );
+        const sign = m[1] === "-" ? -1 : 1;
+        const h = Number(m[2]);
+        if (h > 15)
+          throw new ExecutionError(
+            `time zone displacement out of range: "${input}"`,
+            "MINNOW_DATETIME_OVERFLOW",
+            "22009",
+          );
+        tzSign = sign;
+        tzOffsetSec = sign * h * 3600;
         cursor += m[0].length;
+        break;
+      }
+      case "TZM": {
+        const rest = input.slice(cursor);
+        const m = /^(\d+)/.exec(rest);
+        if (m === null)
+          throw new ExecutionError(
+            `invalid value "${rest.split(/\s/)[0] ?? rest}" for "TZM"`,
+            "MINNOW_DATETIME_SYNTAX",
+            "22007",
+          );
+        const min = Number(m[1]);
+        if (min > 59)
+          throw new ExecutionError(
+            `time zone displacement out of range: "${input}"`,
+            "MINNOW_DATETIME_OVERFLOW",
+            "22009",
+          );
+        tzOffsetSec += tzSign * min * 60;
+        cursor += m[0].length;
+        break;
+      }
+      case "OF": {
+        while (cursor < input.length && /\s/.test(input[cursor] ?? "")) cursor++;
+        const parsed = parseSignedTzOffset(input.slice(cursor), input, "OF");
+        tzOffsetSec = parsed.offsetSec;
+        tzSign = parsed.sign;
+        cursor += parsed.consumed;
         break;
       }
       default:
@@ -1404,15 +1712,8 @@ function parseTemplateDatetime(
     BigInt(days) * MICROS_PER_DAY_BIG +
     BigInt(hours * 3600 + minutes * 60 + seconds) * 1_000_000n +
     BigInt(fracMicros);
-  if (tzName !== undefined) {
-    const offsetSec = ianaOffsetSeconds(tzName, micros);
-    if (offsetSec === null)
-      throw new ExecutionError(
-        `invalid value "${tzName}" for "TZ"`,
-        "MINNOW_DATETIME_SYNTAX",
-        "22007",
-      );
-    micros -= BigInt(offsetSec) * 1_000_000n;
+  if (tzOffsetSec !== 0) {
+    micros -= BigInt(tzOffsetSec) * 1_000_000n;
   }
   if (micros < TIMESTAMP_MIN || micros >= TIMESTAMP_END)
     throw new DatetimeOverflowError(`timestamp out of range: "${input}"`);
