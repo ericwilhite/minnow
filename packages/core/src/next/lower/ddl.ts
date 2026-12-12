@@ -1412,10 +1412,19 @@ function lowerCreateSequence(
 
 function lowerDropTrigger(
   catalog: CatalogView,
-  options: { readonly name: string; readonly ifExists?: boolean; readonly table?: string },
+  options: {
+    readonly name: string;
+    readonly ifExists?: boolean;
+    readonly table?: string;
+    readonly tableQuoted?: boolean;
+  },
 ): DdlResult {
   if (options.table !== undefined) {
-    const table = catalog.tableByName(options.table);
+    // 1.0 CREATE TABLE / CREATE TRIGGER store table names with exact spelling; try exact match
+    // first, falling back to lowercase only for unquoted ON table names.
+    const table =
+      catalog.tableByName(options.table) ??
+      (options.tableQuoted === true ? undefined : catalog.tableByName(options.table.toLowerCase()));
     if (!table) {
       if (options.ifExists === true) return NO_OP;
       throw new PlanningError(`relation "${options.table}" does not exist`, "42P01");
@@ -1581,8 +1590,13 @@ export function tryLowerNativeDdl(
     const name = foldIdent(tokens[idx], "DROP TRIGGER needs a name");
     idx += 1;
     let table: string | undefined;
+    let tableQuoted = false;
     if (kw(idx, "ON")) {
-      table = foldIdent(tokens[idx + 1], "Expected table name after ON");
+      const tableTok = tokens[idx + 1];
+      if (tableTok?.kind !== "ident")
+        throw new PlanningError("Expected table name after ON", "42601");
+      table = tableTok.text;
+      tableQuoted = tableTok.quoted;
       idx += 2;
     }
     if (kw(idx, "RESTRICT")) idx += 1;
@@ -1594,7 +1608,7 @@ export function tryLowerNativeDdl(
     const result = lowerDropTrigger(catalog, {
       name,
       ifExists,
-      ...(table === undefined ? {} : { table }),
+      ...(table === undefined ? {} : { table, tableQuoted }),
     });
     return { command: "DROP TRIGGER", change: result.change };
   }

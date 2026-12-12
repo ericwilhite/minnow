@@ -109,6 +109,7 @@ import {
   type Transfer,
 } from "./pipeline.js";
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
+import { DeferredInitPlanError } from "./kernels/compile.js";
 import { JoinRuntimeFilter, kindPublishes } from "./join-filter.js";
 import {
   KEY_STEP_BYTES,
@@ -216,6 +217,8 @@ export interface HashJoinContext {
   readonly relId?: number;
   /** Test seam: disable direct addressing. */
   readonly direct?: boolean;
+  /** Resolves a lazily evaluated initPlan parameter slot on demand before re-running residual/filter. */
+  readonly resolveInitPlan?: (slot: number) => Promise<void>;
 }
 
 /** Test observation of output demand; null in production (one null check, no allocation). */
@@ -3183,9 +3186,27 @@ class Prober {
         const pairs: Batch = { length: n, columns: outCols, selection: null };
         const residual = shared.spec.residual;
         const filter = kind === "mark" ? (shared.spec.filter ?? null) : null;
-        const admitted = filter === null ? null : filter.filter(pairs, shared.admitted);
-        const tested: Batch = admitted === null ? pairs : { ...pairs, selection: admitted };
-        const passing = residual === null ? admitted : residual.filter(tested, shared.passing);
+        let passing: Selection | null;
+        let unknown: Selection | undefined;
+        try {
+          const admitted = filter === null ? null : filter.filter(pairs, shared.admitted);
+          const tested: Batch = admitted === null ? pairs : { ...pairs, selection: admitted };
+          passing = residual === null ? admitted : residual.filter(tested, shared.passing);
+          if (kind === "mark" && residual !== null) {
+            unknown = residual.unknown?.(tested, shared.out);
+            if (unknown === undefined)
+              throw new TypeError("A mark join's residual must report NULL rows");
+          }
+        } catch (error) {
+          if (
+            error instanceof DeferredInitPlanError &&
+            shared.context.resolveInitPlan !== undefined
+          ) {
+            this.#carry = n;
+            return shared.context.resolveInitPlan(error.slot);
+          }
+          throw error;
+        }
         const count = passing === null ? n : passing.count;
         const matched = level.matched;
         const state = shared.rowState;
@@ -3199,10 +3220,7 @@ class Prober {
             }
           }
         }
-        if (kind === "mark" && residual !== null) {
-          const unknown = residual.unknown?.(tested, shared.out);
-          if (unknown === undefined)
-            throw new TypeError("A mark join's residual must report NULL rows");
+        if (unknown !== undefined) {
           for (let i = 0; i < unknown.count; i++) {
             const row = pairProbe[unknown.rows[i] ?? 0] ?? 0;
             if ((state[row] ?? 0) < NULL_CLASS) state[row] = NULL_CLASS;
@@ -3268,9 +3286,26 @@ class Prober {
     const residual = shared.spec.residual;
     // A mark's filter decides which pairs take part at all (ruling R20.5).
     const filter = kind === "mark" ? (shared.spec.filter ?? null) : null;
-    const admitted = filter === null ? null : filter.filter(pairs, shared.admitted);
-    const tested: Batch = admitted === null ? pairs : { ...pairs, selection: admitted };
-    const passing = residual === null ? admitted : residual.filter(tested, shared.passing);
+    let passing: Selection | null;
+    let unknown: Selection | undefined;
+    try {
+      const admitted = filter === null ? null : filter.filter(pairs, shared.admitted);
+      const tested: Batch = admitted === null ? pairs : { ...pairs, selection: admitted };
+      passing = residual === null ? admitted : residual.filter(tested, shared.passing);
+      if (kind === "mark" && residual !== null) {
+        // A NULL residual makes the pair's condition NULL, whether its keys were equal (`cls`
+        // TRUE) or only not provably different (`cls` NULL): ruling R20.1.
+        unknown = residual.unknown?.(tested, shared.out);
+        if (unknown === undefined)
+          throw new TypeError("A mark join's residual must report NULL rows");
+      }
+    } catch (error) {
+      if (error instanceof DeferredInitPlanError && shared.context.resolveInitPlan !== undefined) {
+        this.#carry = n;
+        return shared.context.resolveInitPlan(error.slot);
+      }
+      throw error;
+    }
     const count = passing === null ? taken : passing.count;
     const matched = level.matched;
     const state = shared.rowState;
@@ -3284,12 +3319,7 @@ class Prober {
         }
       }
     }
-    if (kind === "mark" && residual !== null) {
-      // A NULL residual makes the pair's condition NULL, whether its keys were equal (`cls`
-      // TRUE) or only not provably different (`cls` NULL): ruling R20.1.
-      const unknown = residual.unknown?.(tested, shared.out);
-      if (unknown === undefined)
-        throw new TypeError("A mark join's residual must report NULL rows");
+    if (unknown !== undefined) {
       for (let i = 0; i < unknown.count; i++) {
         const row = shared.pairProbe[unknown.rows[i] ?? 0] ?? 0;
         if ((state[row] ?? 0) < NULL_CLASS) state[row] = NULL_CLASS;

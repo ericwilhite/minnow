@@ -220,6 +220,24 @@ describe("Wave 9 Lane 3: DROP TRIGGER [IF EXISTS] name [ON table]", () => {
         sqlState: "42704",
       });
 
+      // Tables created with uppercase names: DROP TRIGGER [IF EXISTS] ... ON TB drops the trigger
+      await h.db.execute("CREATE TABLE TB (id INTEGER PRIMARY KEY)");
+      await h.db.execute(
+        "CREATE TRIGGER tr_tb1 AFTER INSERT ON TB FOR EACH ROW BEGIN INSERT INTO log VALUES ('tb1'); END",
+      );
+      await h.db.execute(
+        "CREATE TRIGGER tr_tb2 AFTER INSERT ON TB FOR EACH ROW BEGIN INSERT INTO log VALUES ('tb2'); END",
+      );
+      await h.db.execute("DROP TRIGGER IF EXISTS tr_tb1 ON TB");
+      await h.db.execute("DROP TRIGGER tr_tb2 ON TB");
+      const beforeUpper = (await h.db.query("SELECT COUNT(*)::int AS c FROM log")).rows()[0]?.c;
+      await h.db.execute("INSERT INTO TB VALUES (1)");
+      const afterUpper = (await h.db.query("SELECT COUNT(*)::int AS c FROM log")).rows()[0]?.c;
+      expect(afterUpper).toBe(beforeUpper);
+      await expect(h.db.execute("DROP TRIGGER tr_tb1 ON TB")).rejects.toMatchObject({
+        sqlState: "42704",
+      });
+
       // 0.x compileStatement stays unchanged: ON table and IF EXISTS remain refused in 0.x
       expect(() => compileStatement("DROP TRIGGER trg ON b")).toThrow();
       expect(() => compileStatement("DROP TRIGGER IF EXISTS nope")).toThrow();

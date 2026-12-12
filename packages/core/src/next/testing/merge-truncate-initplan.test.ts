@@ -681,7 +681,56 @@ describe("Wave 9 Lane 3: initPlan scalar subqueries, WITH ... DML, and Upsert", 
       await h.expectSameRows("SELECT COUNT(id)::int AS c, SUM((SELECT 10))::int AS s FROM t");
       await h.expectSameRows("SELECT SUM((SELECT id FROM two)) AS s FROM empty_heap");
 
-      // 8. When actually reached, cardinality (21000) and division by zero (22012) still fire
+      // 8. Join residual predicates with lazy initPlan (inner, LEFT, FULL, MERGE ON) — no hang!
+      await h.execBoth("CREATE TABLE js (id INTEGER PRIMARY KEY, val INTEGER)");
+      await h.execBoth("CREATE TABLE jt (id INTEGER PRIMARY KEY, qty INTEGER)");
+      await h.execBoth("INSERT INTO js VALUES (1, 10), (2, 1), (3, 7)");
+      await h.execBoth("INSERT INTO jt VALUES (1, 2), (2, 2), (4, 9)");
+      await h.expectSameRows(
+        "SELECT jt.id AS tid, js.id AS sid FROM js, jt WHERE jt.id = js.id AND js.val + jt.qty > (SELECT 5) ORDER BY jt.id",
+      );
+      await h.expectSameRows(
+        "SELECT jt.id AS tid, js.id AS sid FROM js INNER JOIN jt ON jt.id = js.id AND js.val + jt.qty > (SELECT MIN(id) + 4 FROM two) ORDER BY jt.id",
+      );
+      await h.expectSameRows(
+        "SELECT js.id AS sid, jt.qty FROM js LEFT JOIN jt ON jt.id = js.id AND js.val > (SELECT 5) ORDER BY js.id",
+      );
+      await h.expectSameRows(
+        "SELECT js.id AS sid, jt.id AS tid FROM js FULL JOIN jt ON jt.id = js.id AND js.val > (SELECT 5) ORDER BY js.id NULLS LAST, jt.id NULLS LAST",
+      );
+      // Disjoint keys: join residual never executes so (SELECT id FROM two) never fires 21000
+      await h.expectSameRows(
+        "SELECT js.id AS sid, jt.id AS tid FROM js INNER JOIN jt ON js.id = jt.id + 100 AND js.val + jt.qty > (SELECT id FROM two)",
+      );
+      // MERGE ON with uncorrelated scalar subquery works and matches PGlite
+      await h.execBoth(`
+        MERGE INTO jt
+        USING js
+        ON jt.id = js.id AND js.val > (SELECT MIN(id) + 4 FROM two)
+        WHEN MATCHED THEN UPDATE SET qty = jt.qty + js.val
+        WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (js.id + 10, js.val)
+      `);
+      await h.expectSameRows("SELECT id, qty FROM jt ORDER BY id");
+
+      // MERGE ON with EXISTS / IN subquery refuses cleanly with 0A000 (never XX000)
+      await expect(
+        h.db.execute(`
+          MERGE INTO jt
+          USING js
+          ON jt.id = js.id AND EXISTS (SELECT 1 FROM two WHERE two.id = js.id)
+          WHEN MATCHED THEN UPDATE SET qty = 0
+        `),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+      await expect(
+        h.db.execute(`
+          MERGE INTO jt
+          USING js
+          ON jt.id = js.id AND js.id IN (SELECT id FROM two)
+          WHEN MATCHED THEN UPDATE SET qty = 0
+        `),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+
+      // 9. When actually reached, cardinality (21000) and division by zero (22012) still fire
       await expect(h.db.query("SELECT (SELECT id FROM two) AS v")).rejects.toMatchObject({
         sqlState: "21000",
       });
@@ -712,9 +761,10 @@ describe("Wave 9 Lane 3: initPlan scalar subqueries, WITH ... DML, and Upsert", 
         code: "42P07",
       });
 
-      // CTAS WITH DATA creates the table and populates all 3 rows
+      // CTAS WITH DATA creates the table, populates all 3 rows, and reports affectedRows = 3
       const created = await h.db.execute("CREATE TABLE ctas_rows AS SELECT id FROM src_c");
       expect(created.command).toBe("SELECT");
+      expect(created.affectedRows).toBe(3);
       expect((await h.db.query("SELECT id FROM ctas_rows ORDER BY id")).rows()).toEqual([
         { id: 1 },
         { id: 2 },

@@ -461,8 +461,14 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
     transfer: Parameters<Operator["push"]>[1],
   ): Promise<void> =>
     (async () => {
+      const resolved = new Set<number>();
       let nextSlot = initialSlot;
       for (;;) {
+        if (resolved.has(nextSlot))
+          throw new Error(
+            `DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`,
+          );
+        resolved.add(nextSlot);
         await runtime.resolveInitPlan(nextSlot);
         try {
           const result = sink.push(batch, transfer);
@@ -478,8 +484,12 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
       }
     })();
   const retryFinish = async (initialSlot: number): Promise<void> => {
+    const resolved = new Set<number>();
     let nextSlot = initialSlot;
     for (;;) {
+      if (resolved.has(nextSlot))
+        throw new Error(`DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`);
+      resolved.add(nextSlot);
       await runtime.resolveInitPlan(nextSlot);
       try {
         await sink.finish();
@@ -541,8 +551,14 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
     transfer: Parameters<Operator["push"]>[1],
   ): Promise<void> =>
     (async () => {
+      const resolved = new Set<number>();
       let nextSlot = initialSlot;
       for (;;) {
+        if (resolved.has(nextSlot))
+          throw new Error(
+            `DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`,
+          );
+        resolved.add(nextSlot);
         await runtime.resolveInitPlan(nextSlot);
         try {
           const result = sink.push(batch, transfer);
@@ -558,8 +574,12 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       }
     })();
   const retryFinish = async (initialSlot: number): Promise<void> => {
+    const resolved = new Set<number>();
     let nextSlot = initialSlot;
     for (;;) {
+      if (resolved.has(nextSlot))
+        throw new Error(`DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`);
+      resolved.add(nextSlot);
       await runtime.resolveInitPlan(nextSlot);
       try {
         await sink.finish();
@@ -3561,6 +3581,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     queryId: runtime.request.queryId,
                     relId: rel.id,
                     signal: runtime.signal,
+                    resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
                   },
                   phases.get(runtime)?.savedJoins.get(rel.id),
                 );
