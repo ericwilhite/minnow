@@ -29,6 +29,22 @@ type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 export const isOrderedSet = (call: AggregateCall): boolean =>
   call.fn === "percentile_cont" || call.fn === "percentile_disc" || call.fn === "mode";
 const NUMERIC = new Set(["int32", "int64", "float32", "float64", "decimal"]);
+const ORDERABLE = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "decimal",
+  "text",
+  "bytes",
+  "date",
+  "time",
+  "timestamp",
+  "uuid",
+  "interval",
+  "enum",
+]);
 const EMPTY: Batch = { length: 1, columns: [], selection: null };
 const POOL_BASE = 1024 * 1024;
 
@@ -49,13 +65,14 @@ export function orderedSetArguments(
       order?.expr.op !== "column"
     )
       throw new UnsupportedPlanError("ordered-set aggregate shape", { construct: "aggregate" });
-    if (!NUMERIC.has(order.expr.type.kind))
-      throw new UnsupportedPlanError("non-numeric ordered-set input", { construct: "aggregate" });
-    if (
-      call.fn === "percentile_cont" &&
-      (call.type.kind !== "float64" || order.expr.type.kind !== "float64")
-    )
-      throw new UnsupportedPlanError("interval interpolation", { construct: "aggregate" });
+    if (call.fn === "percentile_cont") {
+      if (!NUMERIC.has(order.expr.type.kind))
+        throw new UnsupportedPlanError("non-numeric ordered-set input", { construct: "aggregate" });
+      if (call.type.kind !== "float64" || order.expr.type.kind !== "float64")
+        throw new UnsupportedPlanError("interval interpolation", { construct: "aggregate" });
+    } else if (!ORDERABLE.has(order.expr.type.kind)) {
+      throw new UnsupportedPlanError("non-orderable ordered-set input", { construct: "aggregate" });
+    }
     if (call.fn === "mode") {
       if (call.args.length !== 0) throw new TypeError("mode has no direct arguments");
       return null;
@@ -212,7 +229,7 @@ export class OrderedSetAccumulator implements Operator {
         if (!equal) await this.host.capture(this.previous, [vector], row);
         if (this.#run > this.#best) {
           this.#best = this.#run;
-          await this.host.capture(this.result, [vector], row);
+          await this.host.capture(this.result, this.previous.vectors(), 0);
         }
       } else if (this.#fraction !== null) {
         if (this.call.fn === "percentile_disc") {
@@ -270,6 +287,7 @@ export class OrderedSetOperator implements Operator {
   readonly numericResult: FlatVector & { data: { layout: "f64"; values: Float64Array } };
   readonly #grants: SortGrants;
   readonly #ownGrant: Grant;
+  readonly #sortGrant: Grant;
   readonly #sort: SortOperator;
   readonly #accumulators: OrderedSetAccumulator[] = [];
   readonly #keys: ColumnStore;
@@ -333,6 +351,7 @@ export class OrderedSetOperator implements Operator {
       finish: () => this.#finishGroups(),
       abort: (reason) => this.abort(reason),
     };
+    this.#sortGrant = this.#grants.fork(sortMinimumBytes(context.input), 1);
     this.#sort = new SortOperator(
       {
         types: context.input,
@@ -346,7 +365,7 @@ export class OrderedSetOperator implements Operator {
         offset: 0,
         withTies: false,
       },
-      this.sortContext(this.#grants.fork(sortMinimumBytes(context.input), 1)),
+      this.sortContext(this.#sortGrant),
       sink,
     );
   }
@@ -427,6 +446,7 @@ export class OrderedSetOperator implements Operator {
     this.#started = false;
   }
   async #finishGroups(): Promise<void> {
+    this.resetGrant(this.#sortGrant);
     if (this.#started || this.rel.groupBy.length === 0) await this.#emitGroup(false);
     await this.downstream.finish();
   }

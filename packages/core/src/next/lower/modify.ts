@@ -272,8 +272,8 @@ function repeatedDefault(def: ColumnDef, state: ExpressionState): Typed {
 
 export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWrite {
   const table = targetTable(statement.table, builder);
-  const names =
-    statement.columns.length > 0 ? statement.columns : table.columns.map((def) => def.name);
+  const explicitColumns = statement.columns.length > 0;
+  const names = explicitColumns ? statement.columns : table.columns.map((def) => def.name);
   const targets = names.map((name) => columnNamed(table, name));
   if (new Set(targets.map((def) => def.id)).size !== targets.length)
     throw new PlanningError("column specified more than once", "42701");
@@ -281,13 +281,17 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
   const noColumns: Scope = { column: () => undefined };
   let rows: Rel;
   let supplied: (def: ColumnDef) => Typed | undefined;
+  let activeTargets: readonly ColumnDef[] = targets;
   if (statement.query !== undefined) {
     const query = lowerBlock(prepareQuery(statement.query, builder.catalog), builder);
-    if (query.columns.length !== targets.length)
+    if (query.columns.length > targets.length)
+      throw new PlanningError("INSERT has more expressions than target columns", "42601");
+    if (query.columns.length < targets.length && explicitColumns)
       throw new PlanningError("INSERT has more target columns than expressions", "42601");
+    activeTargets = targets.slice(0, query.columns.length);
     rows = query.rel;
     supplied = (def) => {
-      const position = targets.indexOf(def);
+      const position = activeTargets.indexOf(def);
       const source = query.columns[position];
       if (position === -1 || source === undefined) return undefined;
       return coerce(
@@ -306,13 +310,18 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
       statement.defaultValues === true
         ? [targets.map(() => ({ default: true as const }))]
         : statement.rows;
-    const cells = valueRows.map((row) => {
-      if (row.length !== targets.length)
-        throw new PlanningError(
-          `INSERT has more ${row.length > targets.length ? "expressions" : "target columns"} than ${row.length > targets.length ? "target columns" : "expressions"}`,
-          "42601",
-        );
-      return targets.map((def, index): Typed => {
+    const width = valueRows[0]?.length ?? targets.length;
+    for (const row of valueRows) {
+      if (row.length !== width)
+        throw new PlanningError("VALUES lists must all be the same length", "42601");
+    }
+    if (width > targets.length)
+      throw new PlanningError("INSERT has more expressions than target columns", "42601");
+    if (width < targets.length && explicitColumns)
+      throw new PlanningError("INSERT has more target columns than expressions", "42601");
+    activeTargets = targets.slice(0, width);
+    const cells = valueRows.map((row) =>
+      activeTargets.map((def, index): Typed => {
         const value = row[index] ?? null;
         if (isDefaultInsertValue(value)) return repeatedDefault(def, state);
         if (def.generatedSql !== null || def.identityAlways === true)
@@ -326,9 +335,9 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
           "assignment",
           builder.parameters,
         );
-      });
-    });
-    const output: OutputColumn[] = targets.map((def, index) => ({
+      }),
+    );
+    const output: OutputColumn[] = activeTargets.map((def, index) => ({
       name: def.name,
       type: def.type,
       nullable: cells.some((row) => row[index]?.nullable ?? true),
@@ -340,13 +349,13 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
       output,
     };
     supplied = (def) => {
-      const position = targets.indexOf(def);
+      const position = activeTargets.indexOf(def);
       return position === -1
         ? undefined
         : { expr: column(position, def), nullable: true, big: false };
     };
   }
-  for (const def of targets)
+  for (const def of activeTargets)
     if ((def.generatedSql !== null || def.identityAlways === true) && statement.query !== undefined)
       throw new PlanningError(
         `cannot insert a non-DEFAULT value into column "${def.name}"`,

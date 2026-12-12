@@ -1737,11 +1737,21 @@ function parseTemplateDatetime(
       );
     // MSK names Moscow standard time specifically (distinct from MSD during 1981-2010 DST).
     if (tzZone === "Europe/Moscow") {
-      const halfYear = 182n * MICROS_PER_DAY_BIG;
-      const before = ianaOffsetSeconds(tzZone, micros - halfYear);
-      const after = ianaOffsetSeconds(tzZone, micros + halfYear);
-      if (before !== null && after !== null && before < dynamicOffset && after < dynamicOffset) {
-        dynamicOffset = Math.max(before, after);
+      const janThis = ianaOffsetSeconds(
+        tzZone,
+        BigInt(validateMakeDate(year, 1, 1)) * MICROS_PER_DAY_BIG,
+      );
+      const janNext = ianaOffsetSeconds(
+        tzZone,
+        BigInt(validateMakeDate(year + 1, 1, 1)) * MICROS_PER_DAY_BIG,
+      );
+      if (
+        janThis !== null &&
+        janNext !== null &&
+        janThis < dynamicOffset &&
+        janNext < dynamicOffset
+      ) {
+        dynamicOffset = Math.max(janThis, janNext);
       }
     }
     micros -= BigInt(dynamicOffset) * 1_000_000n;

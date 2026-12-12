@@ -31,7 +31,7 @@ import { ExpressionMemoryError, IDENTITY } from "./kernels/vectors.js";
 import { expressionDataError as dataError } from "./expression-errors.js";
 import { Slice } from "./slices.js";
 import { afterYield, yieldTask, YIELD_INTERVAL_MS } from "./pipeline.js";
-import type { Loan } from "../memory/governor.js";
+import { MemoryAdmissionError, type Loan } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Operator, PushResult, Transfer } from "./pipeline.js";
@@ -116,6 +116,8 @@ export class FilterOperator implements Operator {
     try {
       selection = this.#predicate.select(batch);
     } catch (error) {
+      if (error instanceof ExpressionMemoryError)
+        throw new MemoryAdmissionError("filter expression", error.bytes, 0);
       if (!dataError(error)) throw error;
       this.#pending = this.#precise(batch).finally(() => transfer?.release());
       return "blocked";
@@ -142,7 +144,14 @@ export class FilterOperator implements Operator {
       for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
         if (this.#aborted) throw this.#reason;
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
-        const selection = this.#predicate.select(one);
+        let selection: Selection;
+        try {
+          selection = this.#predicate.select(one);
+        } catch (error) {
+          if (error instanceof ExpressionMemoryError)
+            throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+          throw error;
+        }
         if (selection.count && this.downstream.push({ ...one, selection }) === "blocked")
           await this.downstream.ready();
         arena.retireVarlen();
@@ -285,7 +294,7 @@ export class ProjectOperator implements Operator {
               if (
                 retryError instanceof ExpressionMemoryError &&
                 this.progress &&
-                (this.#step || this.progress.host)
+                (this.#step || this.progress.host || this.progress.grow)
               ) {
                 this.progress.host?.consumeDenied();
                 this.#context.arena.retireVarlen();
@@ -296,6 +305,8 @@ export class ProjectOperator implements Operator {
                 }
                 return;
               }
+              if (retryError instanceof ExpressionMemoryError)
+                throw new MemoryAdmissionError("projection expression", retryError.bytes, 0);
               if (dataError(retryError)) {
                 try {
                   await this.#precise(batch);
@@ -311,13 +322,15 @@ export class ProjectOperator implements Operator {
       } else if (
         error instanceof ExpressionMemoryError &&
         this.progress &&
-        (this.#step || this.progress.host)
+        (this.#step || this.progress.host || this.progress.grow)
       ) {
         // Failed attempts delivered nothing. Release their partial payload before sizing;
         // successful ordinary batches never scan widths or consult the preflight recipe.
         this.progress.host?.consumeDenied();
         this.#context.arena.retireVarlen();
         this.#pending = this.#steps(batch).finally(() => transfer?.release());
+      } else if (error instanceof ExpressionMemoryError) {
+        throw new MemoryAdmissionError("projection expression", error.bytes, 0);
       } else if (dataError(error)) {
         this.#pending = this.#precise(batch).finally(() => transfer?.release());
       } else throw error;
@@ -366,6 +379,8 @@ export class ProjectOperator implements Operator {
               await this.#context.resolveInitPlan(error.slot);
               continue;
             }
+            if (error instanceof ExpressionMemoryError)
+              throw new MemoryAdmissionError("projection expression", error.bytes, 0);
             throw error;
           }
         }
@@ -386,7 +401,8 @@ export class ProjectOperator implements Operator {
     const n = batch.selection?.count ?? batch.length;
     const progress = this.progress,
       step = this.#step;
-    if (!progress || (!step && !progress.host)) throw new Error("Missing projection preflight");
+    if (!progress || (!step && !progress.host && !progress.grow))
+      throw new Error("Missing projection preflight");
     const arena = this.#context.arena;
     const borrow = arena.borrowVarlen,
       exact = arena.exactVarlenGrowth;
@@ -436,13 +452,13 @@ export class ProjectOperator implements Operator {
                   continue;
                 }
                 if (progress.grow && guard) {
-                  need = Math.max(need + Math.max(65536, denied), denied);
+                  need = need === 0 ? denied : Math.max(need + Math.max(4096, denied), denied);
                   guard.round(need);
                   const borrowed = await progress.grow(need);
                   loan = borrowed ?? null;
                   continue;
                 }
-                throw error;
+                throw new MemoryAdmissionError("projection expression", denied, 0);
               }
               if (!dataError(error)) throw error;
               arena.retireVarlen();
