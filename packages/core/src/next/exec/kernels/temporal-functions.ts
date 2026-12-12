@@ -30,6 +30,7 @@ import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../../types.js";
 import { DatetimeOverflowError, ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { bigAt, coefficientAt, scaleAt, specialAt } from "./numeric.js";
 import { VarlenTextOut } from "./text.js";
+import { ianaOffsetSeconds } from "./text-input.js";
 import {
   countIn,
   flatOf,
@@ -1232,7 +1233,11 @@ function roundFloatForTemplate(
   return { rounded, effectiveFractionDigits: effectiveFrac, omitDecimal };
 }
 
-const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
+/**
+ * PostgreSQL 18.3 `Default` timezone abbreviation set: fixed UTC offset in seconds, or an IANA
+ * zone name for dynamic abbreviations whose offset varies by date/DST.
+ */
+const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number | string>> = {
   ACDT: 37800,
   ACSST: 37800,
   ACST: 34200,
@@ -1247,19 +1252,19 @@ const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
   AKST: -32400,
   ALMST: 25200,
   ALMT: 21600,
-  AMST: 14400,
+  AMST: "Asia/Yerevan",
   AMT: -14400,
-  ANAST: 43200,
-  ANAT: 43200,
-  ARST: -10800,
-  ART: -10800,
+  ANAST: "Asia/Anadyr",
+  ANAT: "Asia/Anadyr",
+  ARST: "America/Argentina/Buenos_Aires",
+  ART: "America/Argentina/Buenos_Aires",
   AST: -14400,
   AWSST: 32400,
   AWST: 28800,
   AZOST: 0,
   AZOT: -3600,
-  AZST: 14400,
-  AZT: 14400,
+  AZST: "Asia/Baku",
+  AZT: "Asia/Baku",
   BDST: 7200,
   BDT: 21600,
   BNT: 28800,
@@ -1280,16 +1285,16 @@ const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
   CHADT: 49500,
   CHAST: 45900,
   CHUT: 36000,
-  CKT: -36000,
+  CKT: "Pacific/Rarotonga",
   CLST: -10800,
-  CLT: -10800,
+  CLT: "America/Santiago",
   COT: -18000,
   CST: -21600,
   CXT: 25200,
-  DAVT: 25200,
+  DAVT: "Antarctica/Davis",
   DDUT: 36000,
-  EASST: -18000,
-  EAST: -18000,
+  EASST: "Pacific/Easter",
+  EAST: "Pacific/Easter",
   EAT: 10800,
   EDT: -14400,
   EEST: 10800,
@@ -1301,45 +1306,45 @@ const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
   FET: 10800,
   FJST: 46800,
   FJT: 43200,
-  FKST: -10800,
-  FKT: -10800,
+  FKST: "Atlantic/Stanley",
+  FKT: "Atlantic/Stanley",
   FNST: -3600,
   FNT: -7200,
   GALT: -21600,
   GAMT: -32400,
-  GEST: 14400,
-  GET: 14400,
+  GEST: "Asia/Tbilisi",
+  GET: "Asia/Tbilisi",
   GFT: -10800,
   GILT: 43200,
   GMT: 0,
-  GYT: -14400,
+  GYT: "America/Guyana",
   HKT: 28800,
   HST: -36000,
   ICT: 25200,
   IDT: 10800,
-  IOT: 21600,
-  IRKST: 28800,
-  IRKT: 28800,
+  IOT: "Indian/Chagos",
+  IRKST: "Asia/Irkutsk",
+  IRKT: "Asia/Irkutsk",
   IRT: 12600,
   IST: 7200,
   JAYT: 32400,
   JST: 32400,
   KDT: 36000,
   KGST: 21600,
-  KGT: 21600,
-  KOST: 39600,
-  KRAST: 25200,
-  KRAT: 25200,
+  KGT: "Asia/Bishkek",
+  KOST: "Pacific/Kosrae",
+  KRAST: "Asia/Krasnoyarsk",
+  KRAT: "Asia/Krasnoyarsk",
   KST: 32400,
-  LHDT: 39600,
+  LHDT: "Australia/Lord_Howe",
   LHST: 37800,
   LIGT: 36000,
-  LINT: 50400,
-  LKT: 19800,
-  MAGST: 39600,
-  MAGT: 39600,
+  LINT: "Pacific/Kiritimati",
+  LKT: "Asia/Colombo",
+  MAGST: "Asia/Magadan",
+  MAGT: "Asia/Magadan",
   MART: -34200,
-  MAWT: 18000,
+  MAWT: "Antarctica/Mawson",
   MDT: -21600,
   MEST: 7200,
   MESZ: 7200,
@@ -1350,7 +1355,7 @@ const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
   MMT: 23400,
   MPT: 36000,
   MSD: 14400,
-  MSK: 10800,
+  MSK: "Europe/Moscow",
   MST: -25200,
   MUST: 18000,
   MUT: 14400,
@@ -1358,20 +1363,20 @@ const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
   MYT: 28800,
   NDT: -9000,
   NFT: -12600,
-  NOVST: 25200,
-  NOVT: 25200,
+  NOVST: "Asia/Novosibirsk",
+  NOVT: "Asia/Novosibirsk",
   NPT: 20700,
   NST: -12600,
-  NUT: -39600,
+  NUT: "Pacific/Niue",
   NZDT: 46800,
   NZST: 43200,
   NZT: 43200,
-  OMSST: 21600,
-  OMST: 21600,
+  OMSST: "Asia/Omsk",
+  OMST: "Asia/Omsk",
   PDT: -25200,
   PET: -18000,
-  PETST: 43200,
-  PETT: 43200,
+  PETST: "Asia/Kamchatka",
+  PETT: "Asia/Kamchatka",
   PGT: 36000,
   PHT: 28800,
   PKST: 21600,
@@ -1382,33 +1387,33 @@ const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
   PST: -28800,
   PWT: 32400,
   PYST: -10800,
-  PYT: -10800,
+  PYT: "America/Asuncion",
   RET: 14400,
   SADT: 37800,
   SAST: 7200,
   SCT: 14400,
-  SGT: 28800,
+  SGT: "Asia/Singapore",
   TAHT: -36000,
   TFT: 18000,
   TJT: 18000,
-  TKT: 46800,
-  TMT: 18000,
+  TKT: "Pacific/Fakaofo",
+  TMT: "Asia/Ashgabat",
   TOT: 46800,
   TRUT: 36000,
   TVT: 43200,
   UCT: 0,
   ULAST: 32400,
-  ULAT: 28800,
+  ULAT: "Asia/Ulaanbaatar",
   UT: 0,
   UTC: 0,
   UYST: -7200,
   UYT: -10800,
   UZST: 21600,
   UZT: 18000,
-  VET: -14400,
-  VLAST: 36000,
-  VLAT: 36000,
-  VOLT: 10800,
+  VET: "America/Caracas",
+  VLAST: "Asia/Vladivostok",
+  VLAT: "Asia/Vladivostok",
+  VOLT: "Europe/Volgograd",
   VUT: 39600,
   WADT: 28800,
   WAKT: 43200,
@@ -1421,11 +1426,11 @@ const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number>> = {
   WGST: -7200,
   WGT: -10800,
   XJT: 21600,
-  YAKST: 32400,
-  YAKT: 32400,
+  YAKST: "Asia/Yakutsk",
+  YAKT: "Asia/Yakutsk",
   YAPT: 36000,
   YEKST: 21600,
-  YEKT: 18000,
+  YEKT: "Asia/Yekaterinburg",
   Z: 0,
   ZULU: 0,
 };
@@ -1469,6 +1474,7 @@ function parseTemplateDatetime(
   let fracMicros = 0;
   let pm: boolean | undefined;
   let tzOffsetSec = 0;
+  let tzZone: string | undefined;
   let tzSign = 1;
   let cursor = 0;
   const digitsRaw = (width: number, label: string): string => {
@@ -1609,29 +1615,36 @@ function parseTemplateDatetime(
         if (rest.startsWith("+") || rest.startsWith("-")) {
           const parsed = parseSignedTzOffset(rest, input, "TZ");
           tzOffsetSec = parsed.offsetSec;
+          tzZone = undefined;
           tzSign = parsed.sign;
           cursor += parsed.consumed;
           break;
         }
         // PostgreSQL matches the longest case-insensitive prefix in pg_timezone_abbrevs.
-        let matchedSec: number | undefined;
+        let matched: number | string | undefined;
         let matchedLen = 0;
         const maxLen = Math.min(6, rest.length);
         for (let len = maxLen; len >= 1; len--) {
-          const sec = PG_TIMEZONE_ABBREVS[rest.slice(0, len).toUpperCase()];
-          if (sec !== undefined) {
-            matchedSec = sec;
+          const entry = PG_TIMEZONE_ABBREVS[rest.slice(0, len).toUpperCase()];
+          if (entry !== undefined) {
+            matched = entry;
             matchedLen = len;
             break;
           }
         }
-        if (matchedSec === undefined)
+        if (matched === undefined)
           throw new ExecutionError(
             `invalid value "${rest.split(/\s/)[0] ?? rest}" for "TZ"`,
             "MINNOW_DATETIME_SYNTAX",
             "22007",
           );
-        tzOffsetSec = matchedSec;
+        if (typeof matched === "string") {
+          tzZone = matched;
+          tzOffsetSec = 0;
+        } else {
+          tzZone = undefined;
+          tzOffsetSec = matched;
+        }
         cursor += matchedLen;
         break;
       }
@@ -1654,6 +1667,7 @@ function parseTemplateDatetime(
             "22009",
           );
         tzSign = sign;
+        tzZone = undefined;
         tzOffsetSec = sign * h * 3600;
         cursor += m[0].length;
         break;
@@ -1681,6 +1695,7 @@ function parseTemplateDatetime(
       case "OF": {
         while (cursor < input.length && /\s/.test(input[cursor] ?? "")) cursor++;
         const parsed = parseSignedTzOffset(input.slice(cursor), input, "OF");
+        tzZone = undefined;
         tzOffsetSec = parsed.offsetSec;
         tzSign = parsed.sign;
         cursor += parsed.consumed;
@@ -1712,7 +1727,25 @@ function parseTemplateDatetime(
     BigInt(days) * MICROS_PER_DAY_BIG +
     BigInt(hours * 3600 + minutes * 60 + seconds) * 1_000_000n +
     BigInt(fracMicros);
-  if (tzOffsetSec !== 0) {
+  if (tzZone !== undefined) {
+    let dynamicOffset = ianaOffsetSeconds(tzZone, micros);
+    if (dynamicOffset === null)
+      throw new ExecutionError(
+        `invalid value "${tzZone}" for "TZ"`,
+        "MINNOW_DATETIME_SYNTAX",
+        "22007",
+      );
+    // MSK names Moscow standard time specifically (distinct from MSD during 1981-2010 DST).
+    if (tzZone === "Europe/Moscow") {
+      const halfYear = 182n * MICROS_PER_DAY_BIG;
+      const before = ianaOffsetSeconds(tzZone, micros - halfYear);
+      const after = ianaOffsetSeconds(tzZone, micros + halfYear);
+      if (before !== null && after !== null && before < dynamicOffset && after < dynamicOffset) {
+        dynamicOffset = Math.max(before, after);
+      }
+    }
+    micros -= BigInt(dynamicOffset) * 1_000_000n;
+  } else if (tzOffsetSec !== 0) {
     micros -= BigInt(tzOffsetSec) * 1_000_000n;
   }
   if (micros < TIMESTAMP_MIN || micros >= TIMESTAMP_END)
