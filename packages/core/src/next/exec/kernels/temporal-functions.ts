@@ -30,6 +30,7 @@ import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../../types.js";
 import { DatetimeOverflowError, ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { bigAt, coefficientAt, scaleAt, specialAt } from "./numeric.js";
 import { VarlenTextOut } from "./text.js";
+import { ianaOffsetSeconds } from "./text-input.js";
 import {
   countIn,
   flatOf,
@@ -723,6 +724,7 @@ const UNSUPPORTED_DATE_TOKENS = ["TZD", "TM", "SP"] as const;
 const DATE_TOKENS = [
   "MONTH",
   "Y,YYY",
+  "SSSSS",
   "HH24",
   "HH12",
   "YYYY",
@@ -740,6 +742,12 @@ const DATE_TOKENS = [
   "IYY",
   "TZH",
   "TZM",
+  "FF1",
+  "FF2",
+  "FF3",
+  "FF4",
+  "FF5",
+  "FF6",
   "DY",
   "IW",
   "ID",
@@ -964,6 +972,7 @@ function formatDatetimeTemplate(micros: bigint, zoned: boolean, template: string
       case "SS":
         parts.push(padNum(seconds, 2, fill));
         break;
+      case "SSSSS":
       case "SSSS":
         parts.push(String(totalSec));
         break;
@@ -973,17 +982,27 @@ function formatDatetimeTemplate(micros: bigint, zoned: boolean, template: string
       case "US":
         parts.push(String(fracMicros).padStart(6, "0"));
         break;
+      case "FF1":
+      case "FF2":
+      case "FF3":
+      case "FF4":
+      case "FF5":
+      case "FF6": {
+        const width = Number(token[2]);
+        parts.push(String(fracMicros).padStart(6, "0").slice(0, width));
+        break;
+      }
       case "TZ":
         if (zoned) parts.push(rawToken === rawToken.toLowerCase() ? "utc" : "UTC");
         break;
       case "TZH":
-        if (zoned) parts.push("+00");
+        parts.push("+00");
         break;
       case "TZM":
-        if (zoned) parts.push("00");
+        parts.push("00");
         break;
       case "OF":
-        if (zoned) parts.push("+00");
+        parts.push("+00");
         break;
       case "AM":
       case "PM":
@@ -1046,7 +1065,11 @@ function formatNumberTemplate(
   rounded: string,
   negative: boolean,
   template: string,
-  options: { readonly effectiveFractionDigits?: number; readonly omitDecimal?: boolean } = {},
+  options: {
+    readonly effectiveFractionDigits?: number;
+    readonly omitDecimal?: boolean;
+    readonly special?: "nan" | "inf";
+  } = {},
 ): string {
   const fill = /FM/i.test(template);
   const body = template.replace(/FM/gi, "");
@@ -1058,26 +1081,34 @@ function formatNumberTemplate(
       "22023",
     );
   const sIndex = body.search(/S/i);
+  const miIndex = body.search(/MI/i);
   const firstDigitOrDot = body.search(/[90.]/);
-  const signStyle: "leadingS" | "trailingS" | "MI" | "default" =
+  const signStyle: "leadingS" | "trailingS" | "leadingMI" | "trailingMI" | "default" =
     sIndex !== -1
       ? firstDigitOrDot !== -1 && sIndex > firstDigitOrDot
         ? "trailingS"
         : "leadingS"
-      : /MI/i.test(body)
-        ? "MI"
+      : miIndex !== -1
+        ? firstDigitOrDot !== -1 && miIndex > firstDigitOrDot
+          ? "trailingMI"
+          : "leadingMI"
         : "default";
   const pattern = body.replace(/S|MI/gi, "");
+  if (options.special === "nan") return fill ? "NaN" : " NaN";
   const [integerPattern = "", fractionPattern = ""] = pattern.split(".");
   const fractionDigits = (fractionPattern.match(/[90]/g) ?? []).length;
   const integerSlots = (integerPattern.match(/[90]/g) ?? []).length;
   const [wholeText = "0", fractionText = ""] = rounded.split(".");
-  if (wholeText.length > integerSlots && !(wholeText === "0" && integerSlots === 0)) {
+  const overflow =
+    options.special === "inf" ||
+    (wholeText.length > integerSlots && !(wholeText === "0" && integerSlots === 0));
+  if (overflow) {
     const mask = pattern.replace(/[90]/g, "#");
     if (signStyle === "leadingS") return (negative ? "-" : "+") + mask;
     if (signStyle === "trailingS") return mask + (negative ? "-" : "+");
-    if (signStyle === "MI") return mask + (negative ? "-" : fill ? "" : " ");
-    return (fill ? "" : " ") + mask;
+    if (signStyle === "leadingMI") return (negative ? "-" : fill ? "" : " ") + mask;
+    if (signStyle === "trailingMI") return mask + (negative ? "-" : fill ? "" : " ");
+    return (negative ? "-" : fill ? "" : " ") + mask;
   }
   const hasDecimal = pattern.includes(".") && !options.omitDecimal;
   const targetFracLen = options.effectiveFractionDigits ?? fractionDigits;
@@ -1095,16 +1126,24 @@ function formatNumberTemplate(
     renderedFraction = renderedFraction.slice(0, end);
   }
   const zeroValue = wholeText === "0" && /^0*$/.test(renderedFraction);
+  const effectiveNegative = zeroValue ? false : negative;
   const suppressWholeZero =
     wholeText === "0" &&
     hasDecimal &&
     fractionDigits > 0 &&
     !(fill && zeroValue && integerSlots > 0);
   const digits = suppressWholeZero ? [] : Array.from(wholeText);
+  // Count literal leading spaces in integerPattern so they stay outside the sign slot.
+  let literalPrefix = "";
+  let patternRest = integerPattern;
+  while (patternRest.startsWith(" ")) {
+    literalPrefix += " ";
+    patternRest = patternRest.slice(1);
+  }
   const output: string[] = [];
   let index = digits.length - 1;
   let forced = false;
-  for (const symbol of Array.from(integerPattern).reverse()) {
+  for (const symbol of Array.from(patternRest).reverse()) {
     if (symbol === "9" || symbol === "0") {
       if (index >= 0) {
         output.unshift(digits[index] ?? "0");
@@ -1118,14 +1157,14 @@ function formatNumberTemplate(
     } else if (symbol === ",") {
       if (index >= 0 || forced) output.unshift(",");
       else if (!fill) output.unshift(" ");
-    } else if (symbol !== " ") {
+    } else {
       output.unshift(symbol);
     }
   }
   let text = output.join("");
-  if (integerPattern.includes("0")) {
-    const firstZero = Array.from(integerPattern).findIndex((c) => c === "0");
-    const slotsFromFirstZero = (integerPattern.slice(firstZero).match(/[90]/g) ?? []).length;
+  if (patternRest.includes("0")) {
+    const firstZero = Array.from(patternRest).findIndex((c) => c === "0");
+    const slotsFromFirstZero = (patternRest.slice(firstZero).match(/[90]/g) ?? []).length;
     const rendered = text.replace(/ /g, "");
     if (rendered.replace(/,/g, "").length < slotsFromFirstZero) {
       const needed = slotsFromFirstZero - rendered.replace(/,/g, "").length;
@@ -1136,17 +1175,27 @@ function formatNumberTemplate(
     }
   }
   if (hasDecimal) text += `.${renderedFraction}`;
-  if (signStyle === "MI") {
-    const result = text + (negative ? "-" : fill ? "" : " ");
+  if (signStyle === "trailingMI") {
+    const result = literalPrefix + text + (effectiveNegative ? "-" : fill ? "" : " ");
     return fill ? result.trim() : result;
   }
   if (signStyle === "trailingS") {
-    const result = text + (negative ? "-" : "+");
+    const result = literalPrefix + text + (effectiveNegative ? "-" : "+");
     return fill ? result.trim() : result;
   }
   const leading = text.length - text.trimStart().length;
-  const sign = negative ? "-" : signStyle === "leadingS" ? "+" : fill ? "" : " ";
-  const result = " ".repeat(leading) + sign + text.trimStart();
+  const sign = effectiveNegative
+    ? "-"
+    : signStyle === "leadingS"
+      ? "+"
+      : signStyle === "leadingMI"
+        ? fill
+          ? ""
+          : " "
+        : fill
+          ? ""
+          : " ";
+  const result = literalPrefix + " ".repeat(leading) + sign + text.trimStart();
   return fill ? result.trim() : result;
 }
 
@@ -1162,13 +1211,12 @@ function roundFloatForTemplate(
   const magnitude = Math.abs(value);
   let effectiveFrac = fractionDigits;
   let omitDecimal = false;
-  if (magnitude > 0) {
-    const intOrder = Math.floor(Math.log10(magnitude)) + 1;
-    const cap = Math.max(0, maxSigDigits - intOrder);
-    if (cap < effectiveFrac) {
-      effectiveFrac = cap;
-      if (effectiveFrac === 0) omitDecimal = true;
-    }
+  // PostgreSQL float4_to_char / float8_to_char count the leading '0' for |x| < 1 as 1 digit.
+  const intOrder = magnitude >= 1 ? Math.floor(Math.log10(magnitude)) + 1 : 1;
+  const cap = Math.max(0, maxSigDigits - intOrder);
+  if (cap < effectiveFrac) {
+    effectiveFrac = cap;
+    if (effectiveFrac === 0) omitDecimal = true;
   }
   const expansion = magnitude.toFixed(Math.min(effectiveFrac + 30, 100));
   const cut = expansion.indexOf(".") + 1 + effectiveFrac;
@@ -1194,12 +1242,14 @@ function parseTemplateDatetime(
   let month = 1;
   let day = 1;
   let hours = 0;
+  let clock12 = false;
   let minutes = 0;
   let seconds = 0;
   let fracMicros = 0;
   let pm: boolean | undefined;
+  let tzName: string | undefined;
   let cursor = 0;
-  const digits = (width: number, label: string): number => {
+  const digitsRaw = (width: number, label: string): string => {
     const m = /^\d+/.exec(input.slice(cursor, cursor + width));
     if (m === null)
       throw new ExecutionError(
@@ -1208,8 +1258,9 @@ function parseTemplateDatetime(
         "22007",
       );
     cursor += m[0].length;
-    return Number(m[0]);
+    return m[0];
   };
+  const digits = (width: number, label: string): number => Number(digitsRaw(width, label));
   const word = (options: readonly string[], label: string): number => {
     const rest = input.slice(cursor).toLowerCase();
     const found = options.findIndex((o) => rest.startsWith(o.toLowerCase()));
@@ -1261,9 +1312,13 @@ function parseTemplateDatetime(
         break;
       }
       case "HH24":
+        hours = digits(2, "hour");
+        clock12 = false;
+        break;
       case "HH12":
       case "HH":
         hours = digits(2, "hour");
+        clock12 = true;
         break;
       case "MI":
         minutes = digits(2, "minute");
@@ -1271,12 +1326,29 @@ function parseTemplateDatetime(
       case "SS":
         seconds = digits(2, "second");
         break;
-      case "MS":
-        fracMicros = digits(3, "milliseconds") * 1000;
+      case "MS": {
+        const raw = digitsRaw(3, "milliseconds");
+        fracMicros = Number(raw.padEnd(3, "0")) * 1000;
         break;
-      case "US":
-        fracMicros = digits(6, "microseconds");
+      }
+      case "US": {
+        const raw = digitsRaw(6, "microseconds");
+        if (cursor < input.length && /\d/.test(input[cursor] ?? ""))
+          throw new DatetimeOverflowError(`date/time field value out of range: "${input}"`);
+        fracMicros = Number(raw.padEnd(6, "0"));
         break;
+      }
+      case "FF1":
+      case "FF2":
+      case "FF3":
+      case "FF4":
+      case "FF5":
+      case "FF6": {
+        const width = Number(item.token[2]);
+        const raw = digitsRaw(width, "fractional seconds");
+        fracMicros = Number(raw.padEnd(6, "0"));
+        break;
+      }
       case "AM":
       case "PM":
         pm = word(["am", "pm"], "meridiem") === 1;
@@ -1294,9 +1366,18 @@ function parseTemplateDatetime(
           "day name",
         );
         break;
-      case "TZ":
-        cursor = input.length;
+      case "TZ": {
+        const m = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*/u.exec(input.slice(cursor));
+        if (m === null)
+          throw new ExecutionError(
+            `invalid value "${input.slice(cursor)}" for "TZ"`,
+            "MINNOW_DATETIME_SYNTAX",
+            "22007",
+          );
+        tzName = m[0];
+        cursor += m[0].length;
         break;
+      }
       default:
         throw new ExecutionError(
           `${fn} does not support template field ${item.token ?? ""}`,
@@ -1305,14 +1386,34 @@ function parseTemplateDatetime(
         );
     }
   }
-  if (pm !== undefined) hours = pm ? (hours % 12) + 12 : hours % 12;
+  if (clock12) {
+    if (hours < 1 || hours > 12)
+      throw new ExecutionError(
+        `hour "${String(hours)}" is invalid for the 12-hour clock`,
+        "MINNOW_DATETIME_SYNTAX",
+        "22007",
+      );
+    hours = pm === true ? (hours % 12) + 12 : hours % 12;
+  } else if (pm !== undefined) {
+    hours = pm ? (hours % 12) + 12 : hours % 12;
+  }
   if (hours > 23 || minutes > 59 || seconds > 59)
     throw new DatetimeOverflowError(`date/time field value out of range: "${input}"`);
   const days = validateMakeDate(year, month, day);
-  const micros =
+  let micros =
     BigInt(days) * MICROS_PER_DAY_BIG +
     BigInt(hours * 3600 + minutes * 60 + seconds) * 1_000_000n +
     BigInt(fracMicros);
+  if (tzName !== undefined) {
+    const offsetSec = ianaOffsetSeconds(tzName, micros);
+    if (offsetSec === null)
+      throw new ExecutionError(
+        `invalid value "${tzName}" for "TZ"`,
+        "MINNOW_DATETIME_SYNTAX",
+        "22007",
+      );
+    micros -= BigInt(offsetSec) * 1_000_000n;
+  }
   if (micros < TIMESTAMP_MIN || micros >= TIMESTAMP_END)
     throw new DatetimeOverflowError(`timestamp out of range: "${input}"`);
   return { days, micros };
@@ -1344,9 +1445,9 @@ class ToCharNode implements Compiled {
       const fractionDigits = ((body.split(".")[1] ?? "").match(/[90]/g) ?? []).length;
       if (vd.layout === "decimal") {
         const sp = specialAt(vd, slot);
-        if (sp === 1) return "NaN";
-        if (sp === 2) return "Infinity";
-        if (sp === 3) return "-Infinity";
+        if (sp === 1) return formatNumberTemplate("0", false, tpl, { special: "nan" });
+        if (sp === 2) return formatNumberTemplate("0", false, tpl, { special: "inf" });
+        if (sp === 3) return formatNumberTemplate("0", true, tpl, { special: "inf" });
         const [rounded, neg] = roundNumericToString(
           coefficientAt(vd, slot),
           scaleAt(vd, slot),
@@ -1366,8 +1467,8 @@ class ToCharNode implements Compiled {
       }
       if (vd.layout === "f32" || vd.layout === "f64") {
         const v = vd.values[slot] ?? 0;
-        if (Number.isNaN(v)) return "NaN";
-        if (!Number.isFinite(v)) return v < 0 ? "-Infinity" : "Infinity";
+        if (Number.isNaN(v)) return formatNumberTemplate("0", false, tpl, { special: "nan" });
+        if (!Number.isFinite(v)) return formatNumberTemplate("0", v < 0, tpl, { special: "inf" });
         const neg = v < 0 || Object.is(v, -0);
         const maxSigDigits = vd.layout === "f32" ? 6 : 15;
         const { rounded, effectiveFractionDigits, omitDecimal } = roundFloatForTemplate(

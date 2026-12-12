@@ -121,6 +121,8 @@ describe("1.0 text input casts & timestamp->time vs PGlite", () => {
         CAST(CAST(CAST('2024-Jan-05' AS TEXT) AS DATE) AS TEXT) AS d_mon4,
         CAST(CAST(CAST('2024-01-15 12:00:00 America/New_York' AS TEXT) AS TIMESTAMPTZ) AS TEXT) AS tz_est,
         CAST(CAST(CAST('2024-07-15 12:00:00 America/New_York' AS TEXT) AS TIMESTAMPTZ) AS TEXT) AS tz_edt,
+        CAST(CAST(CAST('2024-03-10 02:30:00 America/New_York' AS TEXT) AS TIMESTAMPTZ) AS TEXT) AS tz_dst_gap,
+        CAST(CAST(CAST('2024-11-03 01:30:00 America/New_York' AS TEXT) AS TIMESTAMPTZ) AS TEXT) AS tz_dst_overlap,
         CAST(CAST(CAST('00:00:00.0000005' AS TEXT) AS TIME) AS TEXT) AS t_tie0,
         CAST(CAST(CAST('00:00:00.0000015' AS TEXT) AS TIME) AS TEXT) AS t_tie1,
         CAST(CAST(CAST('00:00:00.0000025' AS TEXT) AS TIME) AS TEXT) AS t_tie2,

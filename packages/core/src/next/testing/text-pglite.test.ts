@@ -183,12 +183,17 @@ describe("1.0 text & extremum kernels vs PGlite", () => {
     await expectSameSqlState("SELECT FORMAT('%I', NULL)", "22004");
     await expectSameSqlState("SELECT FORMAT('%s %s', 'only_one')", "22023");
 
-    // Positional width in FORMAT, Unicode sharp-s UPPER, and large ASCII LPAD/RPAD/REPLACE
+    // Positional width in FORMAT, PG 1-to-1 Unicode case mapping, and large ASCII LPAD/RPAD/REPLACE
     await expectSame(`
       SELECT
         FORMAT('%*1$s', 5, 'hi') AS fmt_pos_w,
         FORMAT('%-*1$s|', 5, 'hi') AS fmt_pos_lw,
         UPPER('straße') AS upper_ss,
+        LOWER('ΑΣ') AS lower_sigma,
+        UPPER('ﬁ') AS upper_lig,
+        INITCAP('ßa') AS initcap_ss,
+        UPPER('ŉ') AS upper_n,
+        LOWER('İSTANBUL') AS lower_istanbul,
         LENGTH(LPAD('x', 5000000, 'y')) AS lpad_5m,
         LENGTH(REPLACE(REPEAT('a', 2000000), 'a', '1234567890')) AS replace_20m
     `);

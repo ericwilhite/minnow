@@ -147,7 +147,7 @@ const TZ_ABBREV_SECONDS: ReadonlyMap<string, number> = new Map([
 
 const ianaFormatters = new Map<string, Intl.DateTimeFormat>();
 
-function ianaOffsetSeconds(zone: string, localWallMicros: bigint): number | null {
+export function ianaOffsetSeconds(zone: string, localWallMicros: bigint): number | null {
   const upper = zone.toUpperCase();
   const abbrev = TZ_ABBREV_SECONDS.get(upper);
   if (abbrev !== undefined) return abbrev;
@@ -192,9 +192,17 @@ function ianaOffsetSeconds(zone: string, localWallMicros: bigint): number | null
     const localUtcMs = Date.UTC(y, mo - 1, d, h, mi, s);
     return Math.round((localUtcMs - Math.floor(utcMs / 1000) * 1000) / 1000);
   };
-  // Two-step fixed-point to resolve DST boundaries accurately.
-  const first = offsetAt(wallMs);
-  return offsetAt(wallMs - first * 1000);
+  // Resolve DST boundaries matching PostgreSQL: standard time on gaps and overlaps.
+  const offBefore = offsetAt(wallMs - 12 * 3_600_000);
+  const offAfter = offsetAt(wallMs + 12 * 3_600_000);
+  if (offBefore === offAfter) return offBefore;
+  const wallSec = Math.floor(wallMs / 1000) * 1000;
+  const matches = (off: number): boolean => offsetAt(wallSec - off * 1000) === off;
+  const mBefore = matches(offBefore);
+  const mAfter = matches(offAfter);
+  if (mBefore && !mAfter) return offBefore;
+  if (mAfter && !mBefore) return offAfter;
+  return Math.min(offBefore, offAfter);
 }
 
 /** Rounds fractional-second digits to microseconds using IEEE ties-to-even (matching PG). */
@@ -210,9 +218,7 @@ function roundFracMicros(fracRaw: string): number {
 }
 
 /** Parses named/compact calendar date prefix (returns `[year, month, day, rest]` or null). */
-function parseFlexibleDatePrefix(
-  source: string,
-): {
+function parseFlexibleDatePrefix(source: string): {
   readonly year: number;
   readonly month: number;
   readonly day: number;

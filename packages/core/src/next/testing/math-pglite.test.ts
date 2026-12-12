@@ -243,9 +243,26 @@ describe("1.0 math kernels vs PGlite", () => {
       "SELECT POWER(CAST('-infinity' AS DOUBLE PRECISION), CAST(0.5 AS DOUBLE PRECISION))",
       "2201F",
     );
+    await expectSameSqlState("SELECT EXP(CAST(6000.0 AS NUMERIC))", "22003");
+    await expectSameSqlState(
+      "SELECT POWER(CAST(10.0 AS NUMERIC), CAST(2700.5 AS NUMERIC))",
+      "22003",
+    );
+    await expectSameSqlState(
+      "SELECT POWER(CAST(1.5 AS NUMERIC), CAST(34000.5 AS NUMERIC))",
+      "22003",
+    );
+    await expectSameSqlState(
+      "SELECT POWER(CAST(10.0 AS NUMERIC), CAST(131072 AS NUMERIC))",
+      "22003",
+    );
+    await expectSameSqlState(
+      "SELECT POWER(CAST('-Infinity' AS NUMERIC), CAST(0.5 AS NUMERIC))",
+      "2201F",
+    );
   });
 
-  it("matches PostgreSQL on large-magnitude numeric transcendentals and special float power", async () => {
+  it("matches PostgreSQL on large-magnitude numeric transcendentals, log scales, infinite power, and float radians/degrees", async () => {
     await expectSameText(`
       SELECT
         CAST(POWER(CAST(1.5 AS NUMERIC), CAST(100 AS NUMERIC)) AS TEXT) AS p1,
@@ -253,15 +270,42 @@ describe("1.0 math kernels vs PGlite", () => {
         CAST(POWER(CAST(3 AS NUMERIC), CAST(40.5 AS NUMERIC)) AS TEXT) AS p3,
         CAST(POWER(CAST(0.5 AS NUMERIC), CAST(100 AS NUMERIC)) AS TEXT) AS p4,
         CAST(POWER(CAST(0 AS NUMERIC), CAST(2 AS NUMERIC)) AS TEXT) AS p5,
+        CAST(POWER(CAST(1 AS NUMERIC), CAST('Infinity' AS NUMERIC)) AS TEXT) AS p1inf,
+        CAST(POWER(CAST('Infinity' AS NUMERIC), CAST(0 AS NUMERIC)) AS TEXT) AS pinf0,
+        CAST(POWER(CAST(-1 AS NUMERIC), CAST('Infinity' AS NUMERIC)) AS TEXT) AS pm1inf,
+        CAST(POWER(CAST(-2 AS NUMERIC), CAST('Infinity' AS NUMERIC)) AS TEXT) AS pm2inf,
+        CAST(POWER(CAST(-2 AS NUMERIC), CAST('-Infinity' AS NUMERIC)) AS TEXT) AS pm2ninf,
+        CAST(POWER(CAST(-0.5 AS NUMERIC), CAST('Infinity' AS NUMERIC)) AS TEXT) AS pmhinf,
+        CAST(POWER(CAST(-0.5 AS NUMERIC), CAST('-Infinity' AS NUMERIC)) AS TEXT) AS pmhninf,
+        CAST(POWER(CAST('-Infinity' AS NUMERIC), CAST(2 AS NUMERIC)) AS TEXT) AS pninf2,
+        CAST(POWER(CAST('-Infinity' AS NUMERIC), CAST(3 AS NUMERIC)) AS TEXT) AS pninf3,
+        CAST(POWER(CAST('-Infinity' AS NUMERIC), CAST(-2 AS NUMERIC)) AS TEXT) AS pninfm2,
+        CAST(LN(CAST(0.941 AS NUMERIC)) AS TEXT) AS l0941,
+        CAST(LN(CAST(0.999 AS NUMERIC)) AS TEXT) AS l0999,
+        CAST(LN(CAST(1.001 AS NUMERIC)) AS TEXT) AS l1001,
         CAST(LN(CAST(1e100 AS NUMERIC)) AS TEXT) AS l1,
         CAST(LN(CAST(1.0001 AS NUMERIC)) AS TEXT) AS l2,
+        CAST(LOG10(CAST(465262.3 AS NUMERIC)) AS TEXT) AS lg10a,
+        CAST(LOG10(CAST(0.941 AS NUMERIC)) AS TEXT) AS lg10b,
         CAST(LOG(CAST(1e100 AS NUMERIC)) AS TEXT) AS g1,
         CAST(LOG(CAST(2 AS NUMERIC), CAST(1e100 AS NUMERIC)) AS TEXT) AS g2,
+        CAST(LOG(CAST(0.7937 AS NUMERIC), CAST(75.1623 AS NUMERIC)) AS TEXT) AS g3,
         CAST(EXP(CAST('12.00000000000000000000' AS NUMERIC)) AS TEXT) AS e1,
         CAST(EXP(CAST(-5000 AS NUMERIC)) AS TEXT) AS e2,
         CAST(POWER(CAST(-1 AS DOUBLE PRECISION), CAST('infinity' AS DOUBLE PRECISION)) AS TEXT) AS pinf,
-        CAST(POWER(CAST(-1 AS DOUBLE PRECISION), CAST('-infinity' AS DOUBLE PRECISION)) AS TEXT) AS pninf
+        CAST(POWER(CAST(-1 AS DOUBLE PRECISION), CAST('-infinity' AS DOUBLE PRECISION)) AS TEXT) AS pninf,
+        CAST(RADIANS(CAST(1e308 AS DOUBLE PRECISION)) AS TEXT) AS rad_big,
+        CAST(DEGREES(CAST(1e306 AS DOUBLE PRECISION)) AS TEXT) AS deg_big,
+        CAST(RADIANS(CAST(3 AS DOUBLE PRECISION)) AS TEXT) AS rad_3
     `);
+
+    // Large integer exponent runs fast via exponentiation by squaring (no multi-second stall)
+    const start = performance.now();
+    const res = await db.query(
+      "SELECT LENGTH(CAST(POWER(CAST(10.0 AS NUMERIC), CAST(50000 AS NUMERIC)) AS TEXT)) AS len",
+    );
+    expect(res.rows()).toEqual([{ len: 50003 }]);
+    expect(performance.now() - start).toBeLessThan(2000);
   });
 
   it.each(seedsFor("math-pglite", [19421]))(
@@ -288,7 +332,9 @@ describe("1.0 math kernels vs PGlite", () => {
                 CAST(CEIL(CAST(${xs} AS NUMERIC)) AS TEXT) AS cln,
                 CAST(ROUND(CAST(${xs} AS NUMERIC)) AS TEXT) AS rn,
                 CAST(TRUNC(CAST(${xs} AS NUMERIC), ${ds}) AS TEXT) AS tn,
-                CAST(SQRT(CAST(${xPos} AS NUMERIC)) AS TEXT) AS sqn
+                CAST(SQRT(CAST(${xPos} AS NUMERIC)) AS TEXT) AS sqn,
+                CAST(LN(CAST(${xPos} AS NUMERIC)) AS TEXT) AS lnn,
+                CAST(LOG10(CAST(${xPos} AS NUMERIC)) AS TEXT) AS lg10n
             `;
             await expectSameText(sql);
           },

@@ -515,6 +515,52 @@ function formatPg(template: string, vectors: readonly Vector[], row: number): st
   return parts.join("");
 }
 
+/** PostgreSQL simple 1-to-1 Unicode uppercase (no ligature/multi-char expansions, ß -> ẞ). */
+function pgUpperChar(ch: string): string {
+  if (ch === "ß") return "ẞ";
+  const mapped = ch.toUpperCase();
+  return Array.from(mapped).length === 1 ? mapped : ch;
+}
+
+/** PostgreSQL simple 1-to-1 Unicode lowercase (no context-sensitive final sigma or combining dot). */
+function pgLowerChar(ch: string): string {
+  if (ch === "İ") return "i";
+  const mapped = ch.toLowerCase();
+  return Array.from(mapped).length === 1 ? mapped : ch;
+}
+
+function pgUpper(value: string): string {
+  if (!/[^\x20-\x7e]/u.test(value)) return value.toUpperCase();
+  let out = "";
+  for (const ch of value) out += pgUpperChar(ch);
+  return out;
+}
+
+function pgLower(value: string): string {
+  if (!/[^\x20-\x7e]/u.test(value)) return value.toLowerCase();
+  let out = "";
+  for (const ch of value) out += pgLowerChar(ch);
+  return out;
+}
+
+function pgInitcap(value: string): string {
+  let out = "";
+  let inWord = false;
+  for (const ch of value) {
+    const isAlnum = /[\p{L}\p{N}]/u.test(ch);
+    if (!isAlnum) {
+      inWord = false;
+      out += ch;
+    } else if (!inWord) {
+      inWord = true;
+      out += pgUpperChar(ch);
+    } else {
+      out += pgLowerChar(ch);
+    }
+  }
+  return out;
+}
+
 // --- Compiled Text Kernels ---------------------------------------------------------------
 
 class TextOutNode implements Compiled {
@@ -575,9 +621,9 @@ class TextOutNode implements Compiled {
       if (!a0) throw new TypeError(`${fn} missing first argument`);
       switch (fn) {
         case "lower":
-          return readText(a0, row).toLowerCase();
+          return pgLower(readText(a0, row));
         case "upper":
-          return readText(a0, row).replace(/ß/g, "ẞ").toUpperCase();
+          return pgUpper(readText(a0, row));
         case "substr": {
           if (!a1) throw new TypeError("substr missing start");
           const start = readInt32(a1, row);
@@ -641,12 +687,7 @@ class TextOutNode implements Compiled {
           return src.repeat(n);
         }
         case "initcap":
-          return readText(a0, row)
-            .toLowerCase()
-            .replace(
-              /(^|[^\p{L}\p{N}])(\p{L})/gu,
-              (_, before: string, letter: string) => before + letter.toUpperCase(),
-            );
+          return pgInitcap(readText(a0, row));
         case "split_part": {
           if (!a1 || !a2) throw new TypeError("split_part requires three arguments");
           const src = readText(a0, row);

@@ -196,7 +196,8 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'IW DDD Q') AS cal,
         TO_CHAR(CAST('2026-01-02 00:00:00+00' AS TIMESTAMPTZ), 'YYYY-MM-DD TZ') AS with_tz,
         TO_CHAR(TIMESTAMP '2026-01-02 00:00:00', 'YYYY-MM-DD TZ') AS no_tz,
-        TO_CHAR(TIMESTAMP '2024-03-05 14:05:09.123456', 'yyyy-mm-dd hh24:mi:ss WW W CC SSSS RM rm bc b.c. am a.m.') AS lower_ext,
+        TO_CHAR(TIMESTAMP '2024-03-05 14:05:09.123456', 'yyyy-mm-dd hh24:mi:ss WW W CC SSSS SSSSS RM rm bc b.c. am a.m.') AS lower_ext,
+        TO_CHAR(TIMESTAMP '2024-03-05 14:07:09.5', 'FF1 FF2 FF3 FF4 FF5 FF6 TZH:TZM OF') AS ff_ext,
         TO_CHAR(TIMESTAMP '2024-03-05 14:05:09', 'Y,YYY YYY Y IYY IY I IDDD DDth DDTH FXYYYY') AS year_ext,
         TO_CHAR(CAST('2024-03-05 14:05:09+00' AS TIMESTAMPTZ), 'TZ tz TZH TZM OF') AS tz_ext,
         TO_CHAR(TIMESTAMP '0044-03-15 00:00:00 BC', 'YYYY CC BC AD B.C. A.D. bc ad') AS bc_ext,
@@ -212,6 +213,12 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         TO_CHAR(0.5, 'FM9.99') AS fm_half,
         TO_CHAR(1.50, 'FM9.99') AS fm_one_half,
         TO_CHAR(1.00, 'FM9.99') AS fm_one,
+        TO_CHAR(-0.001::NUMERIC, 'FM9.99') AS neg_round_zero_fm,
+        TO_CHAR(-0.001::NUMERIC, '9.99') AS neg_round_zero,
+        TO_CHAR(-1234.5::NUMERIC, 'MI9999.99') AS prefix_mi_neg,
+        TO_CHAR(1234.5::NUMERIC, 'MI9999.99') AS prefix_mi_pos,
+        TO_CHAR(1234.5::NUMERIC, ' 9999.9') AS lead_space_pos,
+        TO_CHAR(-1234.5::NUMERIC, ' 9999.9') AS lead_space_neg,
         TO_CHAR(1234, '999') AS ovf1,
         TO_CHAR(1234.5, '999.9') AS ovf2,
         TO_CHAR(12345.5, '9,999.9') AS ovf3,
@@ -219,10 +226,18 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         TO_CHAR(1234, '999S') AS ovf5,
         TO_CHAR(-1234, '999S') AS ovf6,
         TO_CHAR(1234, 'S999') AS ovf7,
+        TO_CHAR(-9.995::NUMERIC, '9.99') AS ovf_neg,
+        TO_CHAR(-9.995::NUMERIC, 'FM9.99') AS ovf_neg_fm,
+        TO_CHAR('Infinity'::NUMERIC, '999.99') AS ovf_inf,
+        TO_CHAR('-Infinity'::NUMERIC, '999.99') AS ovf_ninf,
+        TO_CHAR('NaN'::NUMERIC, '999.99') AS fmt_nan,
         TO_CHAR(42, '999S') AS trail_s_pos,
         TO_CHAR(-42, '999S') AS trail_s_neg,
         TO_CHAR(42, 'FM999S') AS trail_s_fm,
         TO_CHAR(1.234567890123456789::DOUBLE PRECISION, '9.999999999999999999') AS f8_cap,
+        TO_CHAR(0.0001234::DOUBLE PRECISION, '9.999999999999999999') AS f8_lt1,
+        TO_CHAR(0.1::REAL, '9.9999999999') AS f4_lt1,
+        TO_CHAR(0.0::REAL, '9.9999999999') AS f4_zero,
         TO_CHAR(1.23456789::REAL, '9.99999999') AS f4_cap1,
         TO_CHAR(1234567.89::REAL, '9999999.99') AS f4_cap2,
         TO_CHAR(1234.56789::REAL, '9999.99999') AS f4_cap3,
@@ -233,6 +248,10 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
         CAST(TO_DATE('70-01-01', 'yy-mm-dd') AS TEXT) AS td_70,
         CAST(TO_DATE('99-01-01', 'yy-mm-dd') AS TEXT) AS td_99,
         CAST(TO_TIMESTAMP('2026-01-02 03:04 PM', 'YYYY-MM-DD HH12:MI AM') AS TEXT) AS tts,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09 EST', 'YYYY-MM-DD HH24:MI:SS TZ') AS TEXT) AS tts_tz,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09.12', 'YYYY-MM-DD HH24:MI:SS.MS') AS TEXT) AS tts_ms,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09.123456', 'YYYY-MM-DD HH24:MI:SS.FF6') AS TEXT) AS tts_ff6,
+        CAST(TO_TIMESTAMP('2024-03-05 14:07:09.5', 'YYYY-MM-DD HH24:MI:SS.FF3') AS TEXT) AS tts_ff3,
         CAST(TO_TIMESTAMP(1767322800) AS TEXT) AS tep
     `);
   });
@@ -255,6 +274,22 @@ describe("1.0 temporal & calendar kernels vs PGlite", () => {
     await expectSameSqlState("SELECT MAKE_TIMESTAMP(2026, 1, 1, 25, 0, 0)", "22008");
     await expectSameSqlState(
       "SELECT AGE(CAST('infinity' AS TIMESTAMP), CAST('infinity' AS TIMESTAMP))",
+      "22008",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09 XYZ', 'YYYY-MM-DD HH24:MI:SS TZ')",
+      "22007",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 13:00:00', 'YYYY-MM-DD HH12:MI:SS')",
+      "22007",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 00:00:00', 'YYYY-MM-DD HH:MI:SS')",
+      "22007",
+    );
+    await expectSameSqlState(
+      "SELECT TO_TIMESTAMP('2024-03-05 14:07:09.1234567', 'YYYY-MM-DD HH24:MI:SS.US')",
       "22008",
     );
     // Unsupported PG datetime template tokens refuse cleanly with 0A000 instead of echoing
