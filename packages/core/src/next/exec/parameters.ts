@@ -28,7 +28,13 @@ import { ExecutionError, ParameterBindError, UnsupportedPlanError } from "./erro
 import { compileCast } from "./kernels/cast.js";
 import { coefficientAt, scaleAt, specialAt } from "./kernels/numeric.js";
 import { flatOf, OutputArena } from "./kernels/vectors.js";
-import { numericFits } from "../vector/array-value.js";
+import {
+  encodeArrayValue,
+  MAX_ARRAY_DIMENSIONS,
+  numericFits,
+  type ArrayElement,
+} from "../vector/array-value.js";
+import { vectorSlotToArrayElement } from "./kernels/array.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { bigintBytes, MemoryAdmissionError } from "../memory/governor.js";
 import { Slice, runSliced, runToEnd, type SlicedJob } from "./slices.js";
@@ -171,7 +177,30 @@ function scalarSize(
   if (type.kind === "decimal") return sized(numericBytes(type, value, scratch));
   if (type.kind === "bytes" && value instanceof Uint8Array)
     return sized(SLOT_BYTES + value.byteLength);
+  if (type.kind === "array" && Array.isArray(value)) {
+    const est = estimateArraySize(type.element, value, 0, scratch);
+    return sized(SLOT_BYTES + 64 + est);
+  }
   return sized(SLOT_BYTES + (typeof value === "string" ? 8 * value.length : 0));
+}
+
+function estimateArraySize(
+  element: PhysicalType,
+  arr: readonly ParameterValue[],
+  depth: number,
+  scratch?: ByteCharge,
+): number {
+  if (depth >= MAX_ARRAY_DIMENSIONS)
+    throw new RangeError(`Array exceeds maximum nesting depth (${String(MAX_ARRAY_DIMENSIONS)})`);
+  let total = 32;
+  for (const item of arr) {
+    if (Array.isArray(item)) total += estimateArraySize(element, item, depth + 1, scratch);
+    else if (item === null) total += 8;
+    else if (typeof item === "string") total += 16 + 4 * item.length;
+    else if (item instanceof Uint8Array) total += 16 + item.byteLength;
+    else total += scalarSize(element, item, scratch).bytes;
+  }
+  return total;
 }
 
 function* textSize(value: string, slice: Slice): SlicedJob<ParameterSize> {
@@ -460,6 +489,10 @@ export function checkParameterType(type: PhysicalType): void {
   if (BINDABLE.has(type.kind)) return;
   if (type.kind === "text" && type.maxLength === undefined) return;
   if (type.kind === "enum") return;
+  if (type.kind === "array") {
+    checkParameterType(type.element);
+    return;
+  }
   throw new UnsupportedPlanError(`a ${type.kind} parameter`, { construct: "parameter" });
 }
 
@@ -486,6 +519,9 @@ export function clockParameter(type: PhysicalType, micros: bigint): FlatVector {
 function checkEncoding(value: ParameterValue, slot: number): void {
   if (typeof value === "string" && value.includes("\0"))
     throw new ParameterBindError('invalid byte sequence for encoding "UTF8": 0x00', slot, "22021");
+  if (Array.isArray(value)) {
+    for (const item of value as readonly ParameterValue[]) checkEncoding(item, slot);
+  }
 }
 
 function text(value: string, type: PhysicalType = TEXT): FlatVector {
@@ -757,6 +793,51 @@ export function floatParameter(
   return rounded;
 }
 
+function materializeArrayParameter(
+  element: PhysicalType,
+  arr: readonly ParameterValue[],
+  slot: number,
+  charge: ByteCharge,
+): Uint8Array {
+  if (arr.length === 0) {
+    return encodeArrayValue(element, { dimensions: [], lowerBounds: [], elements: [] });
+  }
+  const dimensions: number[] = [];
+  const collectDims = (node: readonly ParameterValue[], depth: number): void => {
+    if (depth >= MAX_ARRAY_DIMENSIONS)
+      throw new RangeError(`Array exceeds maximum nesting depth (${String(MAX_ARRAY_DIMENSIONS)})`);
+    if (dimensions.length === depth) dimensions.push(node.length);
+    else if (dimensions[depth] !== node.length)
+      throw new RangeError("Multidimensional array parameter must be rectangular");
+    if (node.length === 0)
+      throw new RangeError("Multidimensional array parameter cannot contain empty sub-arrays");
+    const firstIsArray = Array.isArray(node[0]);
+    for (const item of node) {
+      if (Array.isArray(item) !== firstIsArray)
+        throw new RangeError("Multidimensional array parameter must be rectangular");
+      if (Array.isArray(item)) collectDims(item, depth + 1);
+    }
+  };
+  collectDims(arr, 0);
+  const elements: Array<ArrayElement | null> = [];
+  const flatten = (node: readonly ParameterValue[]): void => {
+    for (const item of node) {
+      if (Array.isArray(item)) flatten(item);
+      else if (item === null) elements.push(null);
+      else {
+        const vec = materialize(element, item, slot, charge);
+        elements.push(vectorSlotToArrayElement(vec, 0));
+      }
+    }
+  };
+  flatten(arr);
+  return encodeArrayValue(element, {
+    dimensions,
+    lowerBounds: dimensions.map(() => 1),
+    elements,
+  });
+}
+
 function materialize(
   type: PhysicalType,
   value: ParameterValue,
@@ -831,6 +912,11 @@ function materialize(
       case "bytes": {
         if (!(value instanceof Uint8Array)) return invalid();
         const bytes = new Uint8Array(value);
+        return vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) });
+      }
+      case "array": {
+        if (!Array.isArray(value)) return invalid();
+        const bytes = materializeArrayParameter(type.element, value, slot, charge);
         return vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) });
       }
       default:

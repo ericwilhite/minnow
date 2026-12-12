@@ -33,6 +33,7 @@ import { compileCase, compileCoalesce } from "./case.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
 import { compileJson } from "./json.js";
+import { compileArray } from "./array.js";
 import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
 import { compileTemporalExtract, compileTemporalFunction } from "./temporal-functions.js";
@@ -221,6 +222,8 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       return compileConcat(expr.fn, expr.type, args, arena);
     case "json":
       return compileJson(expr.type, expr.fn, args, arena);
+    case "array":
+      return compileArray(expr.fn, expr.type, args, arena);
     case "arith": {
       const [left, right] = args;
       if (args.length !== 2 || left === undefined || right === undefined)

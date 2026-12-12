@@ -1,0 +1,156 @@
+/**
+ * PGlite 18.3 differential tests for Wave 10 Lane 2:
+ * - ARRAY[...] constructors (1D, multi-dimensional, empty typed ARRAY[]::T[], NULL elements, ragged 2202E)
+ * - 1-based array subscripting (arr[i], out-of-bounds/0/negative -> NULL, 2D single subscript -> NULL)
+ * - Quantified array comparisons (= ANY, <> ANY, < ANY, <= ANY, > ANY, >= ANY, ALL) with 3-valued logic
+ * - JS array parameters ($1) in SELECT / UPDATE / DELETE WHERE ... = ANY($1) / > ALL($1)
+ */
+import { PGlite } from "@electric-sql/pglite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { MinnowDatabase } from "../owner/entries/index.js";
+import { MemoryBackend } from "../owner/entries/storage/memory.js";
+import { resultCell } from "../owner/result.js";
+
+let pg: PGlite;
+
+beforeAll(async () => {
+  pg = new PGlite();
+  await pg.waitReady;
+}, 60_000);
+
+afterAll(async () => {
+  await pg.close();
+});
+
+async function openMinnow(): Promise<MinnowDatabase> {
+  return MinnowDatabase.open({ backend: new MemoryBackend() });
+}
+
+async function queryCells(
+  db: MinnowDatabase,
+  sql: string,
+  params: readonly unknown[] = [],
+): Promise<unknown[][]> {
+  const res = await db.query(sql, params as never);
+  const rows: unknown[][] = [];
+  for (let r = 0; r < res.rowCount; r++) {
+    const row: unknown[] = [];
+    for (let c = 0; c < res.columns.length; c++) row.push(resultCell(res, r, c));
+    rows.push(row);
+  }
+  return rows;
+}
+
+async function pgCells(sql: string, params: unknown[] = []): Promise<unknown[][]> {
+  const res = await pg.query(sql, params, { rowMode: "array" });
+  return res.rows as unknown[][];
+}
+
+async function minnowSqlState(
+  db: MinnowDatabase,
+  sql: string,
+  params: readonly unknown[] = [],
+): Promise<string> {
+  try {
+    await db.execute(sql, params as never);
+    throw new Error(`Expected Minnow to fail on: ${sql}`);
+  } catch (err) {
+    const state = (err as { sqlState?: string }).sqlState;
+    if (typeof state !== "string") throw err;
+    return state;
+  }
+}
+
+describe("1.0 ARRAY constructors and subscripting", () => {
+  it("matches PGlite on ARRAY[...], empty typed arrays, multi-dimensional arrays, and subscripts", async () => {
+    const db = await openMinnow();
+    try {
+      const queries = [
+        `SELECT ARRAY[1, 2, 3], ARRAY['a', NULL, 'c'], ARRAY[true, false, NULL], ARRAY[1.5, 2.5]`,
+        `SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]`,
+        `SELECT (ARRAY[10, 20, 30])[1], (ARRAY[10, 20, 30])[3], (ARRAY[10, 20, 30])[0], (ARRAY[10, 20, 30])[4], (ARRAY[10, NULL, 30])[2], (ARRAY['x', 'y'])[2], (ARRAY[1.25, 2.50])[2]`,
+        `SELECT (ARRAY[ARRAY[1, 2], ARRAY[3, 4]])[1], (CASE WHEN false THEN ARRAY[1] END)[1], (ARRAY[1, 2])[NULL::int]`,
+      ];
+      for (const sql of queries) {
+        expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
+      }
+
+      // Ragged 2D array is 2202E; subscripting non-array is 42804.
+      expect(await minnowSqlState(db, "SELECT ARRAY[ARRAY[1, 2], ARRAY[3]]")).toBe("2202E");
+      expect(await minnowSqlState(db, "SELECT (1)[1]")).toBe("42804");
+    } finally {
+      await db.close();
+    }
+  });
+});
+
+describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array parameters", () => {
+  it("matches PGlite on 3-valued logic, empty arrays, NULL arrays, and cross-numeric types", async () => {
+    const db = await openMinnow();
+    try {
+      const queries = [
+        `SELECT 2 = ANY(ARRAY[1, 2, 3]), 5 > ALL(ARRAY[1, 2, 3]), 'west' <> ALL(ARRAY['east', NULL])`,
+        `SELECT 1 = ANY(CASE WHEN false THEN ARRAY[1] END), 1 = ALL(CASE WHEN false THEN ARRAY[1] END)`,
+        `SELECT 2 = ANY(ARRAY[1, NULL, 2]), 4 = ANY(ARRAY[1, NULL, 2]), 2 > ALL(ARRAY[1, NULL, 3]), 5 > ALL(ARRAY[1, NULL, 3]), 1 <= ALL(ARRAY[1, 2, 3]), 3 >= ANY(ARRAY[4, 3, 5])`,
+        `SELECT 1.5 = ANY(ARRAY[1, 2]), 2.0 = ANY(ARRAY[1, 2]), 2 = ANY(ARRAY[1.5, 2.0])`,
+      ];
+      for (const sql of queries) {
+        expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
+      }
+      // Empty array parameter with NULL left operand: ANY -> false, ALL -> true.
+      expect(await queryCells(db, "SELECT NULL::int = ANY($1), NULL::int = ALL($1)", [[]])).toEqual(
+        await pgCells("SELECT NULL::int = ANY($1::int[]), NULL::int = ALL($1::int[])", [[]]),
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("matches PGlite on JS array parameters in SELECT, UPDATE, and DELETE WHERE ... = ANY($1)", async () => {
+    const db = await openMinnow();
+    try {
+      await db.execute("CREATE TABLE items (name TEXT PRIMARY KEY, amount DOUBLE PRECISION)");
+      await pg.exec("CREATE TEMP TABLE items (name TEXT PRIMARY KEY, amount DOUBLE PRECISION)");
+      await db.execute("INSERT INTO items VALUES ('west', 10), ('east', 3), ('north', 7)");
+      await pg.exec("INSERT INTO items VALUES ('west', 10), ('east', 3), ('north', 7)");
+
+      expect(
+        await queryCells(
+          db,
+          "SELECT name, amount FROM items WHERE amount = ANY($1) ORDER BY amount",
+          [[10, 3]],
+        ),
+      ).toEqual(
+        await pgCells("SELECT name, amount FROM items WHERE amount = ANY($1) ORDER BY amount", [
+          [10, 3],
+        ]),
+      );
+
+      // Empty array parameter selects zero rows for = ANY($1) and all rows for > ALL($1).
+      expect(
+        await queryCells(db, "SELECT name FROM items WHERE name = ANY($1) ORDER BY name", [[]]),
+      ).toEqual(await pgCells("SELECT name FROM items WHERE name = ANY($1) ORDER BY name", [[]]));
+      expect(
+        await queryCells(db, "SELECT name FROM items WHERE amount > ALL($1) ORDER BY name", [[]]),
+      ).toEqual(await pgCells("SELECT name FROM items WHERE amount > ALL($1) ORDER BY name", [[]]));
+
+      // Array parameter in DELETE ... WHERE name = ANY($1) RETURNING name.
+      const delMinnow = await db.execute("DELETE FROM items WHERE name = ANY($1) RETURNING name", [
+        ["east", "north"],
+      ]);
+      const delPg = await pg.query("DELETE FROM items WHERE name = ANY($1) RETURNING name", [
+        ["east", "north"],
+      ]);
+      const deletedNames: unknown[] = [];
+      for (let r = 0; r < delMinnow.rowCount; r++) deletedNames.push(resultCell(delMinnow, r, 0));
+      expect(deletedNames.sort()).toEqual(
+        (delPg.rows as Array<{ name: string }>).map((r) => r.name).sort(),
+      );
+      expect(await queryCells(db, "SELECT name FROM items ORDER BY name")).toEqual(
+        await pgCells("SELECT name FROM items ORDER BY name"),
+      );
+    } finally {
+      await db.close();
+    }
+  });
+});

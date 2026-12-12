@@ -195,6 +195,13 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   array_cat: [{ args: ["T", "T"], result: "T" }],
   array_append: [{ args: ["T", "any"], result: "T", arrayArgument: 0 }],
   array_prepend: [{ args: ["any", "T"], result: "T", arrayArgument: 1 }],
+  array_construct: [
+    { args: [], result: "T" },
+    { args: ["any"], result: "T", variadic: true },
+  ],
+  array_at: [{ args: ["any", "int4"], result: "T" }],
+  array_any: [{ args: ["any", "any", "text"], result: "bool" }],
+  array_all: [{ args: ["any", "any", "text"], result: "bool" }],
 
   // Mathematical functions.
   abs: same(numericTypes, 1),
@@ -383,6 +390,9 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "array_cat",
   "array_append",
   "array_prepend",
+  "array_construct",
+  "array_any",
+  "array_all",
   "json_record",
   "json_record_value",
   "json_build_object",

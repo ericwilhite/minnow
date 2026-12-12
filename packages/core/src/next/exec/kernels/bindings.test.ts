@@ -173,6 +173,48 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
   it.each(ENTRIES)("%s: a kernel that evaluates, or a refusal", (_name, fn, overload) => {
     const binding = bindingOf(fn, overload);
     if (binding === undefined) throw new Error("unbound (see the first test)");
+    if (fn === "array_construct" || fn === "array_at" || fn === "array_any" || fn === "array_all") {
+      const int4: PhysicalType = { kind: "int32", bits: 32 };
+      const textType: PhysicalType = { kind: "text" };
+      const intArr: PhysicalType = { kind: "array", element: int4 };
+      const arrVec = sample(intArr);
+      const numVec = numbers(int4, [1, 2]);
+      const cmpVec = texts(["=", "<>"]);
+      const expr: ScalarExpr =
+        fn === "array_construct"
+          ? {
+              op: "call",
+              fn,
+              args: overload.args.length === 0 ? [] : [col(0, int4)],
+              type: intArr,
+            }
+          : fn === "array_at"
+            ? { op: "call", fn, args: [col(0, intArr), col(1, int4)], type: int4 }
+            : {
+                op: "call",
+                fn,
+                args: [col(0, int4), col(1, intArr), col(2, textType)],
+                type: BOOL,
+              };
+      const inputTypes =
+        fn === "array_construct"
+          ? overload.args.length === 0
+            ? []
+            : [int4]
+          : fn === "array_at"
+            ? [intArr, int4]
+            : [int4, intArr, textType];
+      const vectors =
+        fn === "array_construct"
+          ? overload.args.length === 0
+            ? []
+            : [numVec]
+          : fn === "array_at"
+            ? [arrVec, numVec]
+            : [numVec, arrVec, cmpVec];
+      expect(() => compileFor(expr, inputTypes).evaluate(batchOf(vectors), null)).not.toThrow();
+      return;
+    }
     const variables: PhysicalType[] = overload.args.includes("T")
       ? [...SQL_TYPES.map(physicalTypeOfSql), ENUM]
       : [BOOL];
