@@ -28,7 +28,13 @@ import { ExecutionError, ParameterBindError, UnsupportedPlanError } from "./erro
 import { compileCast } from "./kernels/cast.js";
 import { coefficientAt, scaleAt, specialAt } from "./kernels/numeric.js";
 import { flatOf, OutputArena } from "./kernels/vectors.js";
-import { numericFits } from "../vector/array-value.js";
+import {
+  encodeArrayValue,
+  MAX_ARRAY_DIMENSIONS,
+  numericFits,
+  type ArrayElement,
+} from "../vector/array-value.js";
+import { vectorSlotToArrayElement } from "./kernels/array.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { bigintBytes, MemoryAdmissionError } from "../memory/governor.js";
 import { Slice, runSliced, runToEnd, type SlicedJob } from "./slices.js";
@@ -153,7 +159,10 @@ function* sizeOf(
   slice: Slice,
   scratch?: ByteCharge,
 ): SlicedJob<ParameterSize> {
-  return isText(type, value) ? yield* textSize(value, slice) : scalarSize(type, value, scratch);
+  if (isText(type, value)) return yield* textSize(value, slice);
+  if (type.kind === "array" && Array.isArray(value))
+    return yield* arraySize(type.element, value, slice, scratch);
+  return scalarSize(type, value, scratch);
 }
 
 /** A text or enum slot given a string: the one size that measures UTF-8, in slices. */
@@ -171,7 +180,93 @@ function scalarSize(
   if (type.kind === "decimal") return sized(numericBytes(type, value, scratch));
   if (type.kind === "bytes" && value instanceof Uint8Array)
     return sized(SLOT_BYTES + value.byteLength);
+  if (type.kind === "array" && Array.isArray(value)) {
+    const est = estimateArraySizeSync(type.element, value, scratch);
+    return sized(SLOT_BYTES + 64 + est);
+  }
   return sized(SLOT_BYTES + (typeof value === "string" ? 8 * value.length : 0));
+}
+
+function arrayElementBytes(
+  element: PhysicalType,
+  item: ParameterValue,
+  scratch?: ByteCharge,
+): number {
+  if (item === null) return 8;
+  if (typeof item === "string") return 16 + 4 * item.length;
+  if (item instanceof Uint8Array) return 16 + item.byteLength;
+  if (element.kind === "decimal") {
+    if (typeof item === "number") return 48 + 8 * Math.abs(element.scale ?? 0);
+    return Math.max(24, numericBytes(element, item, scratch) - SLOT_BYTES + 24);
+  }
+  if (
+    element.kind === "int64" ||
+    element.kind === "time" ||
+    element.kind === "timestamp" ||
+    element.kind === "uuid" ||
+    element.kind === "interval"
+  )
+    return 24;
+  return 16;
+}
+
+function estimateArraySizeSync(
+  element: PhysicalType,
+  root: readonly ParameterValue[],
+  scratch?: ByteCharge,
+): number {
+  const stack: Array<{ readonly arr: readonly ParameterValue[]; readonly depth: number }> = [
+    { arr: root, depth: 0 },
+  ];
+  let total = 32;
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) break;
+    if (frame.depth >= MAX_ARRAY_DIMENSIONS)
+      throw new ExecutionError(
+        `number of array dimensions exceeds the maximum allowed (${String(MAX_ARRAY_DIMENSIONS)})`,
+        "MINNOW_ARRAY_DIMENSIONS",
+        "54000",
+      );
+    total += 32;
+    for (const item of frame.arr) {
+      if (Array.isArray(item))
+        stack.push({ arr: item as readonly ParameterValue[], depth: frame.depth + 1 });
+      else total += arrayElementBytes(element, item, scratch);
+    }
+  }
+  return total;
+}
+
+function* arraySize(
+  element: PhysicalType,
+  root: readonly ParameterValue[],
+  slice: Slice,
+  scratch?: ByteCharge,
+): SlicedJob<ParameterSize> {
+  const stack: Array<{ readonly arr: readonly ParameterValue[]; readonly depth: number }> = [
+    { arr: root, depth: 0 },
+  ];
+  let total = 32;
+  let seen = 0;
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) break;
+    if (frame.depth >= MAX_ARRAY_DIMENSIONS)
+      throw new ExecutionError(
+        `number of array dimensions exceeds the maximum allowed (${String(MAX_ARRAY_DIMENSIONS)})`,
+        "MINNOW_ARRAY_DIMENSIONS",
+        "54000",
+      );
+    total += 32;
+    for (const item of frame.arr) {
+      if (Array.isArray(item))
+        stack.push({ arr: item as readonly ParameterValue[], depth: frame.depth + 1 });
+      else total += arrayElementBytes(element, item, scratch);
+      if ((++seen & 4095) === 0 && slice.due()) yield;
+    }
+  }
+  return sized(SLOT_BYTES + 64 + total);
 }
 
 function* textSize(value: string, slice: Slice): SlicedJob<ParameterSize> {
@@ -460,6 +555,10 @@ export function checkParameterType(type: PhysicalType): void {
   if (BINDABLE.has(type.kind)) return;
   if (type.kind === "text" && type.maxLength === undefined) return;
   if (type.kind === "enum") return;
+  if (type.kind === "array") {
+    checkParameterType(type.element);
+    return;
+  }
   throw new UnsupportedPlanError(`a ${type.kind} parameter`, { construct: "parameter" });
 }
 
@@ -484,8 +583,33 @@ export function clockParameter(type: PhysicalType, micros: bigint): FlatVector {
  * parameter text is 22021, whatever the parameter's type.
  */
 function checkEncoding(value: ParameterValue, slot: number): void {
-  if (typeof value === "string" && value.includes("\0"))
-    throw new ParameterBindError('invalid byte sequence for encoding "UTF8": 0x00', slot, "22021");
+  if (typeof value === "string") {
+    if (value.includes("\0"))
+      throw new ParameterBindError(
+        'invalid byte sequence for encoding "UTF8": 0x00',
+        slot,
+        "22021",
+      );
+    return;
+  }
+  if (!Array.isArray(value)) return;
+  const stack: Array<readonly ParameterValue[]> = [value as readonly ParameterValue[]];
+  while (stack.length > 0) {
+    const arr = stack.pop();
+    if (arr === undefined) break;
+    for (const item of arr) {
+      if (typeof item === "string") {
+        if (item.includes("\0"))
+          throw new ParameterBindError(
+            'invalid byte sequence for encoding "UTF8": 0x00',
+            slot,
+            "22021",
+          );
+      } else if (Array.isArray(item)) {
+        stack.push(item as readonly ParameterValue[]);
+      }
+    }
+  }
 }
 
 function text(value: string, type: PhysicalType = TEXT): FlatVector {
@@ -757,6 +881,105 @@ export function floatParameter(
   return rounded;
 }
 
+const ARRAY_UTF8_ENCODER = new TextEncoder();
+
+function materializeArrayParameter(
+  element: PhysicalType,
+  arr: readonly ParameterValue[],
+  slot: number,
+  charge: ByteCharge,
+): Uint8Array {
+  if (arr.length === 0) {
+    return encodeArrayValue(element, { dimensions: [], lowerBounds: [], elements: [] });
+  }
+  const dimensions: number[] = [];
+  // Iterative rectangular dimension check (max 6 dimensions -> SQLSTATE 54000, ragged -> 2202E).
+  const dimStack: Array<{ readonly node: readonly ParameterValue[]; readonly depth: number }> = [
+    { node: arr, depth: 0 },
+  ];
+  while (dimStack.length > 0) {
+    const frame = dimStack.pop();
+    if (frame === undefined) break;
+    const { node, depth } = frame;
+    if (depth >= MAX_ARRAY_DIMENSIONS)
+      throw new ExecutionError(
+        `number of array dimensions exceeds the maximum allowed (${String(MAX_ARRAY_DIMENSIONS)})`,
+        "MINNOW_ARRAY_DIMENSIONS",
+        "54000",
+      );
+    if (dimensions.length === depth) dimensions.push(node.length);
+    else if (dimensions[depth] !== node.length)
+      throw new ExecutionError(
+        "multidimensional arrays must have array expressions with matching dimensions",
+        "MINNOW_ARRAY_DIMENSIONS",
+        "2202E",
+      );
+    if (node.length === 0)
+      throw new ExecutionError(
+        "multidimensional arrays must have array expressions with matching dimensions",
+        "MINNOW_ARRAY_DIMENSIONS",
+        "2202E",
+      );
+    const firstIsArray = Array.isArray(node[0]);
+    for (let i = node.length - 1; i >= 0; i--) {
+      const item = node[i];
+      if (Array.isArray(item) !== firstIsArray)
+        throw new ExecutionError(
+          "multidimensional arrays must have array expressions with matching dimensions",
+          "MINNOW_ARRAY_DIMENSIONS",
+          "2202E",
+        );
+      if (Array.isArray(item))
+        dimStack.push({ node: item as readonly ParameterValue[], depth: depth + 1 });
+    }
+  }
+  const elements: Array<ArrayElement | null> = [];
+  const convertOne = (item: ParameterValue): ArrayElement | null => {
+    if (item === null) return null;
+    switch (element.kind) {
+      case "bool":
+        if (typeof item === "boolean") return item;
+        throw new RangeError("bool value expected");
+      case "int32":
+        return Number(integerParameter(element, item, slot));
+      case "int64":
+        return integerParameter(element, item, slot);
+      case "float64":
+        return floatParameter(element, item);
+      case "float32":
+        return floatParameter(element, item);
+      case "text":
+        if (typeof item === "string") return ARRAY_UTF8_ENCODER.encode(item);
+        throw new RangeError("text value expected");
+      case "bytes":
+        if (item instanceof Uint8Array) return item;
+        throw new RangeError("bytes value expected");
+      default: {
+        const vec = materialize(element, item, slot, charge);
+        return vectorSlotToArrayElement(vec, 0);
+      }
+    }
+  };
+  // Iterative left-to-right flattening (reverse-pushed frames preserve row-major order).
+  const flatStack: Array<readonly ParameterValue[]> = [arr];
+  while (flatStack.length > 0) {
+    const node = flatStack.pop();
+    if (node === undefined) break;
+    if (node.length > 0 && Array.isArray(node[0])) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        flatStack.push(node[i] as readonly ParameterValue[]);
+      }
+    } else {
+      for (const item of node) elements.push(convertOne(item));
+    }
+  }
+  return encodeArrayValue(element, {
+    dimensions,
+    lowerBounds: dimensions.map(() => 1),
+    elements,
+  });
+}
+
 function materialize(
   type: PhysicalType,
   value: ParameterValue,
@@ -833,11 +1056,21 @@ function materialize(
         const bytes = new Uint8Array(value);
         return vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) });
       }
+      case "array": {
+        if (!Array.isArray(value)) return invalid();
+        const bytes = materializeArrayParameter(type.element, value, slot, charge);
+        return vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) });
+      }
       default:
         return invalid();
     }
   } catch (error) {
     if (error instanceof ParameterBindError) throw error;
+    if (
+      error instanceof ExecutionError &&
+      (error.sqlState === "54000" || error.sqlState === "2202E")
+    )
+      throw error;
     if (error instanceof DatetimeSyntaxError)
       throw new ParameterBindError(error.message, slot, "22007");
     // A refusal that has PostgreSQL's code keeps it (a typmod cast's 22003 "numeric field

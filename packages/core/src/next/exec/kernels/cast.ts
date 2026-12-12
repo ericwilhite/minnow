@@ -46,6 +46,7 @@ import {
   UnsupportedPlanError,
 } from "../errors.js";
 import { compileJson } from "./json.js";
+import { compileArrayElementCast } from "./array.js";
 import { compileTextOutput } from "./text-output.js";
 import { compileTemporalText } from "./temporal-text.js";
 import { compileTextInputCast, compileTimestampToTime } from "./text-input.js";
@@ -963,6 +964,11 @@ export function compileCast(
   if (from.kind === "timestamp" && type.kind === "timestamp") return new Retype(type, input);
   if (type.kind === "text" && from.kind === "text") {
     return new Retype(type, input);
+  }
+  if (from.kind === "array" && type.kind === "array") {
+    return samePhysicalType(from.element, type.element)
+      ? input
+      : compileArrayElementCast(type, input, arena);
   }
   if (
     from.kind === type.kind &&

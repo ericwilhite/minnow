@@ -35,6 +35,7 @@ import { compileDateTrunc } from "./date-trunc.js";
 import { compileJson } from "./json.js";
 import { compileRegex } from "./regex.js";
 import { compileSqlJson } from "./sql-json.js";
+import { compileArray } from "./array.js";
 import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
 import { compileTemporalExtract, compileTemporalFunction } from "./temporal-functions.js";
@@ -227,6 +228,8 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       return compileSqlJson(expr.fn, expr.type, args, arena);
     case "regex":
       return compileRegex(expr.fn, expr.type, args, arena);
+    case "array":
+      return compileArray(expr.fn, expr.type, args, arena);
     case "arith": {
       const [left, right] = args;
       if (args.length !== 2 || left === undefined || right === undefined)

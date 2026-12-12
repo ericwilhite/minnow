@@ -763,6 +763,44 @@ export function lowerCondition(
       state,
     );
   }
+  if (
+    quantified !== undefined &&
+    right.kind !== "subquery" &&
+    operator !== "IN" &&
+    operator !== "NOT IN"
+  ) {
+    const l = lowerExpression(left, scope, state);
+    let r =
+      right.kind === "list"
+        ? lowerExpression({ kind: "call", name: "ARRAY", arguments: right.items }, scope, state)
+        : lowerExpression(right, scope, state);
+    if (r.pending?.kind === "param" || r.pending?.kind === "text" || r.pending?.kind === "null") {
+      const settledLeft = settle(l, state.parameters);
+      const elemType = baseType(settledLeft.expr.type);
+      r = coerce(r, { kind: "array", element: elemType }, "implicit", state.parameters);
+    }
+    if (r.expr.type.kind !== "array")
+      throw new PlanningError(
+        `op ${quantified.quantifier.toUpperCase()} (array) requires array on right side`,
+        "42809",
+      );
+    const common = comparisonType(
+      [l, typedAs(r.expr.type.element)],
+      state.parameters,
+      quantified.cmp,
+    );
+    const coercedLeft = coerce(l, common, "implicit", state.parameters);
+    return {
+      expr: {
+        op: "call",
+        fn: quantified.quantifier === "any" ? "array_any" : "array_all",
+        args: [coercedLeft.expr, r.expr, textLiteral(quantified.cmp)],
+        type: BOOL,
+      },
+      nullable: true,
+      big: false,
+    };
+  }
   const cmp = COMPARISONS[operator];
   if (cmp !== undefined) {
     const l = lowerExpression(left, scope, state);
@@ -875,6 +913,32 @@ export function lowerCondition(
       // type ("ARRAY types integer and boolean cannot be matched", 42804), and the test is one
       // operator over it; no per-item comparison.
       const array = rewriteOf(right) === ARRAY_LIST;
+      // 2-D+ `x = ANY(ARRAY[ARRAY[...], ...])` / `x <> ALL(ARRAY[ARRAY[...], ...])`:
+      // the parser rewrites ARRAY[...] to an IN/NOT IN list, so keep the multi-D array intact.
+      if (
+        array &&
+        items.length > 0 &&
+        items.every((item) => item.pending === undefined && item.expr.type.kind === "array")
+      ) {
+        const multiArray = lowerExpression(
+          { kind: "call", name: "ARRAY", arguments: right.items },
+          scope,
+          state,
+        );
+        const elemType = (multiArray.expr.type as Extract<PhysicalType, { kind: "array" }>).element;
+        const common = comparisonType([arg, typedAs(elemType)], state.parameters, cmp);
+        const coercedLeft = coerce(arg, common, "implicit", state.parameters);
+        return {
+          expr: {
+            op: "call",
+            fn: operator === "IN" ? "array_any" : "array_all",
+            args: [coercedLeft.expr, multiArray.expr, textLiteral(cmp)],
+            type: BOOL,
+          },
+          nullable: true,
+          big: false,
+        };
+      }
       const built = array ? arrayItems(items, state, unresolved) : null;
       const list = built?.list ?? items;
       // One operator against the array's element type: its refusal names that type (character
@@ -1171,6 +1235,82 @@ function lowerCall(
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;
       return coerce(input, type, "explicit", state.parameters);
+    }
+    case "ARRAY": {
+      if (args.length === 0)
+        throw new PlanningError("cannot determine type of empty array", "42P18");
+      const unresolved = new Set<Typed>();
+      const loweredItems = args.map((item) => {
+        const typed = lowerExpression(item, scope, state);
+        if (typed.pending?.kind === "param" && state.parameters.type(typed.pending.index) === null)
+          unresolved.add(typed);
+        return typed;
+      });
+      if (
+        loweredItems.every((item) => item.pending === undefined && item.expr.type.kind === "array")
+      ) {
+        const elementTypes = loweredItems.map((item) =>
+          typedAs((item.expr.type as Extract<PhysicalType, { kind: "array" }>).element),
+        );
+        const commonElem = baseType(commonType(elementTypes, "ARRAY"));
+        const arrayType: PhysicalType = { kind: "array", element: commonElem };
+        const coercedSubs = loweredItems.map((item) =>
+          coerce(item, arrayType, "implicit", state.parameters),
+        );
+        return {
+          expr: {
+            op: "call",
+            fn: "array_construct",
+            args: coercedSubs.map((item) => item.expr),
+            type: arrayType,
+          },
+          nullable: false,
+          big: false,
+        };
+      }
+      const built = arrayItems(loweredItems, state, unresolved);
+      const element = baseType(built.element);
+      if (element.kind === "json" || element.kind === "array")
+        throw unsupported("function", `ARRAY of ${element.kind}`);
+      return {
+        expr: {
+          op: "call",
+          fn: "array_construct",
+          args: built.list.map((item) => item.expr),
+          type: { kind: "array", element },
+        },
+        nullable: false,
+        big: false,
+      };
+    }
+    case "MINNOW_ARRAY_AT": {
+      const [arrExpr, idxExpr] = args;
+      if (arrExpr === undefined || idxExpr === undefined)
+        throw new PlanningError("Malformed array subscript", "42601");
+      if (arrExpr.kind === "call" && arrExpr.name === "MINNOW_ARRAY_AT")
+        throw unsupported("function", "multidimensional array subscript");
+      const arr = settle(lowerExpression(arrExpr, scope, state), state.parameters);
+      if (arr.expr.type.kind !== "array")
+        throw new PlanningError(
+          `cannot subscript type ${operandName(arr.expr.type)} because it does not support subscripting`,
+          "42804",
+        );
+      const idx = coerce(
+        lowerExpression(idxExpr, scope, state),
+        { kind: "int32", bits: 32 },
+        "assignment",
+        state.parameters,
+      );
+      return {
+        expr: {
+          op: "call",
+          fn: "array_at",
+          args: [arr.expr, idx.expr],
+          type: arr.expr.type.element,
+        },
+        nullable: true,
+        big: arr.expr.type.element.kind === "int64",
+      };
     }
     case "MINNOW_JSON_GET":
     case "MINNOW_JSON_GET_TEXT": {
