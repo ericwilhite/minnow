@@ -329,7 +329,7 @@ function parsePgArrayLiteral(
       }
       throw new PlanningError(`malformed array literal: "${source}"`, "22P02");
     }
-    if (dimensions.length === depth) dimensions.push(count);
+    if (dimensions[depth] === undefined) dimensions[depth] = count;
     else if (dimensions[depth] !== count)
       throw new PlanningError(
         "multidimensional arrays must have array expressions with matching dimensions",

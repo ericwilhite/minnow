@@ -195,8 +195,10 @@ function arrayElementBytes(
   if (item === null) return 8;
   if (typeof item === "string") return 16 + 4 * item.length;
   if (item instanceof Uint8Array) return 16 + item.byteLength;
-  if (element.kind === "decimal")
+  if (element.kind === "decimal") {
+    if (typeof item === "number") return 48 + 8 * Math.abs(element.scale ?? 0);
     return Math.max(24, numericBytes(element, item, scratch) - SLOT_BYTES + 24);
+  }
   if (
     element.kind === "int64" ||
     element.kind === "time" ||

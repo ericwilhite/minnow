@@ -91,6 +91,7 @@ describe("1.0 ARRAY constructors and subscripting", () => {
         "0A000",
       );
       expect(await minnowSqlState(db, "SELECT DISTINCT ARRAY[1, 2]")).toBe("0A000");
+      expect(await minnowSqlState(db, "SELECT COUNT(DISTINCT ARRAY[1, 2])")).toBe("0A000");
     } finally {
       await db.close();
     }
@@ -111,7 +112,8 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
         `SELECT '2024-01-01 00:00'::timestamp = ANY(ds) FROM (SELECT ARRAY['2024-01-01'::date] AS ds) s`,
         // 2-D array inside ANY(ARRAY[...]) and PostgreSQL array text literals.
         `SELECT 3 = ANY(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]), 5 = ANY(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]), 5 <> ALL(ARRAY[ARRAY[1, 2], ARRAY[3, 4]])`,
-        `SELECT 1 = ANY('{1,3}'), 2 = ANY('{1,3}'), 1 = ANY('{2,NULL}'), 'a' = ANY('{"a","b,c"}'), 1 = ANY('{}')`,
+        `SELECT 1 = ANY('{1,3}'), 2 = ANY('{1,3}'), 1 = ANY('{2,NULL}'), 'a' = ANY('{"a","b,c"}'), 1 = ANY('{}'), 1 = ANY('{{1,2},{3,4}}'), 5 = ANY('{{1,2},{3,4}}'), 1.00::numeric = ANY('{1.0,2.5}'), 1.50::numeric = ANY(ARRAY[1.5, 2.0]), 'NaN'::numeric = ANY(ARRAY['NaN'::numeric, 1.0]), '-0.0'::numeric = ANY(ARRAY[0::numeric])`,
+        `SELECT '1 day'::interval = ANY(ivs), '3 days'::interval <> ALL(ivs) FROM (SELECT ARRAY['24 hours'::interval, '2 days'::interval] AS ivs) s`,
       ];
       for (const sql of queries) {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
@@ -121,9 +123,10 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
         await pgCells("SELECT NULL::int = ANY($1::int[]), NULL::int = ALL($1::int[])", [[]]),
       );
 
-      // Non-array RHS -> 42809; 3 IN (ARRAY[1,2]) -> 42883; >6-dim param -> 54000.
+      // Non-array RHS -> 42809; 3 IN (ARRAY[1,2]) -> 42883; ragged 2D literal -> 2202E; >6-dim param -> 54000.
       expect(await minnowSqlState(db, "SELECT 1 = ANY(1)")).toBe("42809");
       expect(await minnowSqlState(db, "SELECT 3 IN (ARRAY[1, 2])")).toBe("42883");
+      expect(await minnowSqlState(db, "SELECT 1 = ANY('{{1,2},{3}}')")).toBe("2202E");
       expect(await minnowSqlState(db, "SELECT 1 = ANY($1)", [[[[[[[[1]]]]]]]])).toBe("54000");
     } finally {
       await db.close();
@@ -162,6 +165,16 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
         ]),
       ).toEqual([["east"], ["west"]]);
 
+      // 30k-numeric JS-number array parameter fits under a 24 MiB cap and uses the O(1) decimal Set.
+      await db.execute("CREATE TABLE prices (id INT PRIMARY KEY, price NUMERIC(10, 2))");
+      await db.execute("INSERT INTO prices VALUES (1, 7.00), (2, 12.50), (3, 99.99)");
+      expect(
+        await queryCells(db, "SELECT id FROM prices WHERE price = ANY($1) ORDER BY id", [bigList]),
+      ).toEqual([[1]]);
+      expect(
+        await queryCells(db, "SELECT id FROM prices WHERE price <> ALL($1) ORDER BY id", [bigList]),
+      ).toEqual([[2], [3]]);
+
       // Empty array parameter selects zero rows for = ANY($1) and all rows for > ALL($1).
       expect(
         await queryCells(db, "SELECT name FROM items WHERE name = ANY($1) ORDER BY name", [[]]),
@@ -184,6 +197,21 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
       );
       expect(await queryCells(db, "SELECT name FROM items ORDER BY name")).toEqual(
         await pgCells("SELECT name FROM items ORDER BY name"),
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("enforces governor admission on large constant array caches (53200)", async () => {
+    const db = await openMinnow(24 * 1024 * 1024);
+    try {
+      await db.execute("CREATE TABLE tiny (id INT PRIMARY KEY)");
+      await db.execute("INSERT INTO tiny VALUES (1), (2), (3)");
+      // 700k ints: parameter is ~2.8 MiB (fits), while the 2x scan lookup cache (~22.4 MiB) exceeds the 24 MiB cap.
+      const huge = Array.from({ length: 700_000 }, (_, i) => i + 10);
+      expect(await minnowSqlState(db, "SELECT id FROM tiny WHERE id = ANY($1)", [huge])).toBe(
+        "53200",
       );
     } finally {
       await db.close();

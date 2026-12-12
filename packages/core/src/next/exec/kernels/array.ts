@@ -21,12 +21,14 @@ import {
 } from "../../vector/array-value.js";
 import { int64At } from "../../vector/int64.js";
 import type { Batch, FlatVector, Selection, Vector, VectorData } from "../../vector/vector.js";
-import { ExecutionError } from "../errors.js";
+import { ExecutionError, UnsupportedPlanError } from "../errors.js";
+import { MemoryAdmissionError } from "../../memory/governor.js";
 import { compareDecimals } from "../semantic.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
 import { MAX_TEXT_OUTPUT_BYTES, VarlenTextOut } from "./text.js";
 import {
   countIn,
+  ExpressionMemoryError,
   isValidSlot,
   rowsIn,
   setValidity,
@@ -109,23 +111,31 @@ function sameDims(a: readonly number[], b: readonly number[]): boolean {
   return true;
 }
 
-/** Converts one non-null array element across an implicit cast pair (`canImplicitlyCast`). */
+/** Converts one non-null array element across a supported widening implicit cast pair. */
 function castArrayElement(from: PhysicalType, to: PhysicalType, el: ArrayElement): ArrayElement {
   if (from.kind === to.kind) return el;
   if (from.kind === "date" && to.kind === "timestamp") {
     return dateDaysToTimestampMicros(el as number);
   }
-  if (to.kind === "int64") {
-    return typeof el === "bigint" ? el : BigInt(el as number);
+  if (from.kind === "int32" && to.kind === "int64") {
+    return BigInt(el as number);
   }
-  if (to.kind === "float64" || to.kind === "float32") {
+  if (
+    (from.kind === "int32" ||
+      from.kind === "int64" ||
+      from.kind === "decimal" ||
+      from.kind === "float32") &&
+    (to.kind === "float64" || to.kind === "float32")
+  ) {
     const f = toFloat64(from, el);
     return to.kind === "float32" ? Math.fround(f) : f;
   }
-  if (to.kind === "decimal") {
+  if ((from.kind === "int32" || from.kind === "int64") && to.kind === "decimal") {
     return toDecimalKey(from, el);
   }
-  return el;
+  throw new UnsupportedPlanError(`array element cast from ${from.kind} to ${to.kind}`, {
+    construct: "cast",
+  });
 }
 
 /** Compiles an implicit element-widening array cast `from[] -> to[]`. */
@@ -711,6 +721,7 @@ interface CachedConstantArray {
   readonly numSet?: ReadonlySet<number>;
   readonly bigSet?: ReadonlySet<bigint>;
   readonly strSet?: ReadonlySet<string>;
+  readonly decSet?: ReadonlySet<string>;
   readonly hasNaN?: boolean;
   // O(1) extremum fast paths for `<` / `<=` / `>` / `>=` ANY / ALL.
   readonly minEl?: ArrayElement;
@@ -722,6 +733,30 @@ function bytesToKeyString(bytes: Uint8Array): string {
   let out = "";
   for (const b of bytes) out += String.fromCharCode(b);
   return out;
+}
+
+function decimalCanonicalKey(
+  coefficient: bigint,
+  scale: number,
+  special?: "NaN" | "Infinity" | "-Infinity",
+): string {
+  if (special !== undefined) return special;
+  if (coefficient === 0n) return "0";
+  let digits = coefficient < 0n ? (-coefficient).toString() : coefficient.toString();
+  let trim = digits.length;
+  while (trim > 1 && digits.charCodeAt(trim - 1) === 48) trim--;
+  const stripped = digits.length - trim;
+  if (stripped > 0) digits = digits.slice(0, trim);
+  const exp = stripped - scale;
+  return `${coefficient < 0n ? "-" : ""}${digits}e${String(exp)}`;
+}
+
+function intervalTotalMicros(iv: {
+  readonly months: number;
+  readonly days: number;
+  readonly micros: bigint;
+}): bigint {
+  return BigInt(iv.months) * 30n * MICROS_PER_DAY + BigInt(iv.days) * MICROS_PER_DAY + iv.micros;
 }
 
 function buildConstantCache(
@@ -865,6 +900,51 @@ function buildConstantCache(
         strSet,
       };
     }
+    if (leftType.kind === "interval" && elemType.kind === "interval") {
+      bigSet = new Set<bigint>();
+      for (const el of elements) {
+        if (el === null) {
+          hasNull = true;
+          continue;
+        }
+        bigSet.add(intervalTotalMicros(el as { months: number; days: number; micros: bigint }));
+      }
+      return {
+        buffer: bytes.buffer,
+        byteOffset: bytes.byteOffset,
+        byteLength: bytes.byteLength,
+        cmp,
+        empty: false,
+        hasNull,
+        elements,
+        bigSet,
+      };
+    }
+    if (
+      (leftType.kind === "decimal" || leftType.kind === "int32" || leftType.kind === "int64") &&
+      (elemType.kind === "decimal" || elemType.kind === "int32" || elemType.kind === "int64") &&
+      (leftType.kind === "decimal" || elemType.kind === "decimal")
+    ) {
+      const decSet = new Set<string>();
+      for (const el of elements) {
+        if (el === null) {
+          hasNull = true;
+          continue;
+        }
+        const d = toDecimalKey(elemType, el);
+        decSet.add(decimalCanonicalKey(d.coefficient, d.scale, d.special));
+      }
+      return {
+        buffer: bytes.buffer,
+        byteOffset: bytes.byteOffset,
+        byteLength: bytes.byteLength,
+        cmp,
+        empty: false,
+        hasNull,
+        elements,
+        decSet,
+      };
+    }
   }
 
   let minEl: ArrayElement | undefined;
@@ -927,20 +1007,23 @@ function compileArrayQuantified(
       cached.cmp === cmp
     )
       return cached;
-    const built = buildConstantCache(bytes, cmp, leftType, elemType, isAny);
-    const estBytes = Math.max(64, bytes.byteLength * 2 + built.elements.length * 16);
     if (cachedCharge > 0) {
       arena.give(cachedCharge);
       cachedCharge = 0;
-    }
-    try {
-      arena.take(estBytes);
-      cachedCharge = estBytes;
-      cached = built;
-    } catch {
-      // Under an ultra-tight cap, still serve the built table for this batch without retaining it.
       cached = null;
     }
+    // Charge BEFORE decoding/building the lookup table; never hold an uncharged cache.
+    const estBytes = Math.max(64, bytes.byteLength * 4);
+    try {
+      arena.take(estBytes);
+    } catch (error) {
+      if (error instanceof ExpressionMemoryError)
+        throw new MemoryAdmissionError("array comparison cache", estBytes, 0);
+      throw error;
+    }
+    cachedCharge = estBytes;
+    const built = buildConstantCache(bytes, cmp, leftType, elemType, isAny);
+    cached = built;
     return built;
   };
 
@@ -1056,11 +1139,13 @@ function compileArrayQuantified(
               continue;
             }
             const bv =
-              leftType.kind === "date"
-                ? dateDaysToTimestampMicros(leftVal as number)
-                : typeof leftVal === "bigint"
-                  ? leftVal
-                  : BigInt(leftVal as number);
+              leftType.kind === "interval"
+                ? intervalTotalMicros(leftVal as { months: number; days: number; micros: bigint })
+                : leftType.kind === "date"
+                  ? dateDaysToTimestampMicros(leftVal as number)
+                  : typeof leftVal === "bigint"
+                    ? leftVal
+                    : BigInt(leftVal as number);
             if (set.has(bv)) {
               values[row] = hitVal;
               setValidity(out.validity, row, true);
@@ -1099,6 +1184,57 @@ function compileArrayQuantified(
               key = bytesToKeyString(flat.data.bytes.subarray(slot * 16, (slot + 1) * 16));
             } else {
               key = "";
+            }
+            if (set.has(key)) {
+              values[row] = hitVal;
+              setValidity(out.validity, row, true);
+            } else if (hasNull) {
+              setValidity(out.validity, row, false);
+              nulls = true;
+            } else {
+              values[row] = missVal;
+              setValidity(out.validity, row, true);
+            }
+          }
+          out.vector.length = batch.length;
+          out.vector.validity = nulls ? out.validity : null;
+          return out.vector;
+        }
+
+        if (entry.decSet !== undefined) {
+          const set = entry.decSet;
+          const hasNull = entry.hasNull;
+          const hitVal = isAny ? 1 : 0;
+          const missVal = isAny ? 0 : 1;
+          for (let k = 0; k < count; k++) {
+            const row = idx[k] ?? 0;
+            if (!isValidSlot(l, row)) {
+              setValidity(out.validity, row, false);
+              nulls = true;
+              continue;
+            }
+            let key: string;
+            const [flat, slot] = slotOf(l, row);
+            if (flat.data.layout === "decimal") {
+              const sp = specialAt(flat.data, slot);
+              key =
+                sp === 1
+                  ? "NaN"
+                  : sp === 2
+                    ? "Infinity"
+                    : sp === 3
+                      ? "-Infinity"
+                      : decimalCanonicalKey(
+                          coefficientAt(flat.data, slot),
+                          scaleAt(flat.data, slot),
+                        );
+            } else if (flat.data.layout === "int64") {
+              key = decimalCanonicalKey(int64At(flat.data.values, slot), 0);
+            } else {
+              key = decimalCanonicalKey(
+                BigInt((flat.data as { values: Int32Array }).values[slot] ?? 0),
+                0,
+              );
             }
             if (set.has(key)) {
               values[row] = hitVal;

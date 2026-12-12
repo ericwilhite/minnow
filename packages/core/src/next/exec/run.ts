@@ -83,6 +83,9 @@ interface Reservation {
   readonly rel: OperatorIdentity;
   readonly minimum: number;
   readonly loanSlot?: number;
+  /** Parameter-dependent extra fixed bytes (e.g. constant/param `array_any` lookup caches),
+   * evaluated once parameter sizing has measured every slot under the governor. */
+  readonly paramExtra?: (slotBytes: readonly number[]) => number;
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -1098,12 +1101,17 @@ export class QueryRuntime {
       readonly rel: OperatorIdentity;
       readonly minimum: number;
       readonly loanSlots?: number;
+      readonly paramExtra?: (slotBytes: readonly number[]) => number;
     }>,
   ): MaybePromise<void> {
     // Zero-byte loan owners must be admitted before holding fixed buffers: a late admission
     // could queue behind another pipeline waiting for those same fixed bytes.
     const entries: Reservation[] = pipelines.flatMap((entry) => [
-      { rel: entry.rel, minimum: entry.minimum },
+      {
+        rel: entry.rel,
+        minimum: entry.minimum,
+        ...(entry.paramExtra === undefined ? {} : { paramExtra: entry.paramExtra }),
+      },
       ...Array.from({ length: entry.loanSlots ?? 0 }, (_, loanSlot) => ({
         rel: entry.rel,
         minimum: 0,
@@ -1262,6 +1270,9 @@ export class QueryRuntime {
     const operators = entries.map((entry) => {
       const entryMinimum =
         entry.minimum +
+        (entry.loanSlot === undefined && entry.paramExtra !== undefined
+          ? entry.paramExtra(effectiveSlotBytes ?? [])
+          : 0) +
         (entry.loanSlot === undefined && jsonParams.extraWidth > 0 && jsonSizing !== null
           ? (jsonSizing.slots.get(entry.rel.id) ?? 0) * jsonParams.extraWidth
           : 0);
@@ -1719,13 +1730,18 @@ export class QueryRuntime {
       readonly rel: OperatorIdentity;
       readonly minimum: number;
       readonly loanSlots?: number;
+      readonly paramExtra?: (slotBytes: readonly number[]) => number;
     }>,
     binding: ParameterBinding,
     idleCredit: Grant,
   ): MaybePromise<void> {
     if (!this.#handoff || this.#scope !== null) throw new Error("No retired producer phase");
     const entries: Reservation[] = pipelines.flatMap((entry) => [
-      { rel: entry.rel, minimum: entry.minimum },
+      {
+        rel: entry.rel,
+        minimum: entry.minimum,
+        ...(entry.paramExtra === undefined ? {} : { paramExtra: entry.paramExtra }),
+      },
       ...Array.from({ length: entry.loanSlots ?? 0 }, (_, loanSlot) => ({
         rel: entry.rel,
         minimum: 0,
