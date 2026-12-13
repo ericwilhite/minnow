@@ -1,10 +1,10 @@
-import { autoStoreTestHooks, forgetStoreChoice, openAutoStore } from "../dist/engine/auto-store.js";
+import { autoStoreTestHooks, forgetStoreChoice, openAutoStore } from "../src/engine/auto-store.js";
 import { MinnowDatabase } from "../src/index.js";
 import { MinnowDatabaseClient } from "../src/engine/client.js";
 import { IndexedDbBlockStore } from "../src/storage/indexeddb.js";
 import { MemoryBlockStore } from "../src/storage/memory.js";
 import { deleteOpfsDatabase, opfsDatabaseExists } from "../src/storage/opfs/index.js";
-import { admitWriter } from "../dist/engine/write-coordinator.js";
+import { admitWriter } from "../src/engine/write-coordinator.js";
 
 interface StorageProbeResult {
   errorName: string;

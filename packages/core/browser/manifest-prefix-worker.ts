@@ -1,6 +1,6 @@
 import { OpfsBlockStore } from "../src/storage/opfs/index.js";
 import { serializeError } from "../src/worker-protocol/index.js";
-import { OpfsLeader } from "../dist/storage/opfs/leader.js";
+import { OpfsLeader } from "../src/storage/opfs/leader.js";
 
 type Mode = "prefix" | "replay";
 interface Request {

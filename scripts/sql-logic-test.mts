@@ -107,7 +107,7 @@ try {
 } catch (error) {
   console.error(renderError(error));
   console.error(
-    `\nReplay:\n  npm run test:sql:logic -- --file ${shellQuote(files[total.files] ?? files[0] ?? "")}` +
+    `\nReplay:\n  pnpm run test:sql:logic --file ${shellQuote(files[total.files] ?? files[0] ?? "")}` +
       (stopAfter === undefined ? "" : ` --stop-after ${String(stopAfter)}`),
   );
   process.exit(1);
@@ -127,9 +127,13 @@ async function createDatabase(file: string): Promise<SqlLogicDatabase> {
   const backend = new MemoryBackend();
   const database = await MinnowDatabase.open({
     backend,
-    // select5 contains 17-table join trees whose 16 simultaneous hash joins reserve ~133 MiB of
-    // fixed buffers, just above the 128 MiB default memory cap.
-    ...(file.includes("select5") ? { memoryLimitBytes: 256 * 1024 * 1024 } : {}),
+    // standard-select5 contains 17-table joins (~133 MiB fixed buffers); full-select5 reaches
+    // 64-table joins (~63 simultaneous hash joins, ~1.3 GiB logical fixed-buffer reservation).
+    ...(file.includes("full-select5")
+      ? { memoryLimitBytes: 2048 * 1024 * 1024 }
+      : file.includes("select5")
+        ? { memoryLimitBytes: 256 * 1024 * 1024 }
+        : {}),
   });
   return {
     engineName: "minnow",

@@ -1,5 +1,5 @@
 import { MinnowDatabaseClient } from "../src/engine/client.js";
-import { OPFS_LAYOUT_VERSION } from "../dist/storage/opfs/upgrades.js";
+import { OPFS_LAYOUT_VERSION } from "../src/storage/opfs/upgrades.js";
 
 type Kind = "indexeddb" | "opfs";
 const EVENT_KEY = "supersede-run:event";

@@ -1,6 +1,6 @@
 import { MinnowDatabaseClient } from "../src/engine/client.js";
 import { deleteOpfsDatabase } from "../src/storage/opfs/index.js";
-import { autoStoreTestHooks, forgetStoreChoice, openAutoStore } from "../dist/engine/auto-store.js";
+import { autoStoreTestHooks, forgetStoreChoice, openAutoStore } from "../src/engine/auto-store.js";
 
 /** Abort a real choice transaction after its add request succeeds, before it can commit. */
 export async function abortChoiceAfterRequestSuccess(): Promise<{

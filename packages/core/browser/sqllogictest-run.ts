@@ -227,9 +227,13 @@ export async function runSqlLogicTestInBrowser(
   let statistics: SqlLogicRunStatistics;
   let elapsedMs: number;
   try {
-    // select5 contains 17-table join trees whose 16 simultaneous hash joins reserve ~133 MiB of
-    // fixed buffers, just above the 128 MiB default worker cap.
-    const memoryMiB = request.file.includes("select5") ? 256 : undefined;
+    // standard-select5 contains 17-table joins (~133 MiB fixed buffers); full-select5 reaches
+    // 64-table joins (~63 simultaneous hash joins, ~1.3 GiB logical fixed-buffer reservation).
+    const memoryMiB = request.file.includes("full-select5")
+      ? 2048
+      : request.file.includes("select5")
+        ? 256
+        : undefined;
     const database = await openDatabase(request.store, timings, progress, memoryMiB);
     const started = performance.now();
     progress.phase = "running";
