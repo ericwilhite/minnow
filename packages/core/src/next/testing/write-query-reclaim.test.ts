@@ -6,6 +6,8 @@ import { createReach, WRITE_QUERY_RECLAIM_REACH } from "../../testing/reach.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import { WriteCredits } from "../write/credits.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import type { AcquireOptions, OwnerLease } from "../storage/contract.js";
+import type { FileSet } from "../storage/file-store.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { yieldTask } from "../task.js";
 
@@ -226,3 +228,105 @@ for (const seed of seedsFor("next-write-query-reclaim", [47225, 47226]))
     );
     reach.assertReached();
   }, 60000);
+
+it("does not trigger an idle memtable spill when retiring idle forecasts already fits the reader", async () => {
+  let dataWrites = 0;
+  class ObservingBackend extends MemoryBackend {
+    override async acquire(options?: AcquireOptions): Promise<OwnerLease> {
+      const lease = await super.acquire(options);
+      const files = (lease as OwnerLease & { readonly files?: FileSet }).files;
+      const dataFile = files?.data;
+      if (dataFile !== undefined) {
+        const origWrite = dataFile.write.bind(dataFile);
+        dataFile.write = (buffer, opts) => {
+          dataWrites++;
+          return origWrite(buffer, opts);
+        };
+      }
+      return lease;
+    }
+  }
+  const backend = new ObservingBackend();
+  const stop = new AbortController();
+  const padding: Grant[] = [];
+  let observe = false;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with original governor.
+  const admit = Governor.prototype.admitGroup;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with original governor.
+  const tryAdmit = Governor.prototype.tryAdmit;
+  const immediate = vi.spyOn(Governor.prototype, "tryAdmit").mockImplementation(function (
+    this: Governor,
+    options,
+  ) {
+    if (observe && options.label.startsWith("query#") && options.label.endsWith("/fixed-buffers"))
+      return null;
+    return tryAdmit.call(this, options);
+  });
+  const admission = vi.spyOn(Governor.prototype, "admitGroup").mockImplementation(function (
+    this: Governor,
+    options,
+  ) {
+    if (
+      !observe ||
+      !options.label.startsWith("query#") ||
+      !options.label.endsWith("/fixed-buffers")
+    )
+      return admit.call(this, options);
+    const original = options.grants.reduce((n, g) => n + g.minimumBytes, 0);
+    const additional = Math.max(0, readerMinimum + 4 * MiB - original);
+    return admit
+      .call(this, {
+        ...options,
+        grants: [
+          ...options.grants,
+          { label: `${options.label}/reader-fixture`, minimumBytes: additional, spillable: false },
+        ],
+      })
+      .then((grants) => {
+        const extra = grants.at(-1);
+        if (extra) {
+          padding.push(extra);
+          expect(extra.allocate(additional)).toBe(true);
+        }
+        return grants.slice(0, -1);
+      });
+  });
+  let db: Awaited<ReturnType<typeof MinnowDatabase.open>> | undefined;
+  try {
+    db = await MinnowDatabase.open({
+      backend,
+      memoryLimitBytes: 52 * MiB,
+      signal: stop.signal,
+    });
+    await db.execute("CREATE TABLE person_record(id INT PRIMARY KEY, first_name TEXT)");
+    await db.execute("INSERT INTO person_record VALUES(1, 'before'), (2, 'later')");
+    const writesBeforeRead = dataWrites;
+    observe = true;
+    try {
+      const res = await db.query("SELECT * FROM person_record ORDER BY id LIMIT $1", [1], {
+        signal: stop.signal,
+      });
+      expect(res.rows()).toEqual([{ id: 1, first_name: "before" }]);
+    } finally {
+      observe = false;
+      for (const grant of padding.splice(0)) {
+        grant.free(grant.allocated);
+        grant.close();
+      }
+    }
+    // Give any spuriously scheduled background idle spill a window to run.
+    for (let turn = 0; turn < 32; turn++) await yieldTask();
+    expect(dataWrites, "fitting reader must not trigger a background idle-memtable flush").toBe(
+      writesBeforeRead,
+    );
+  } finally {
+    stop.abort();
+    for (const grant of padding.splice(0)) {
+      grant.free(grant.allocated);
+      grant.close();
+    }
+    await db?.close();
+    admission.mockRestore();
+    immediate.mockRestore();
+  }
+});

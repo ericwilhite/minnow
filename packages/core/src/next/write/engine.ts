@@ -1348,14 +1348,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
                 : 0,
           },
     );
-    const reclaimWriter = () => {
+    const reclaimWriter = (requestedBytes?: number) => {
       if (engine !== null) engine.#arenaPool.clear();
       if (engine === null || !engine.#canRetireIdleForecasts()) return credits.reclaimRows();
-      // Idle state only a flush or publication frees is spilled; it funds itself through the
-      // ordinary growth paths only for what it needs (no up-front minimum that would stand in
-      // front of a request that already fits).
-      engine.#spillIdleMemtables();
-      return credits.reclaimIdleForecasts();
+      // Retire idle forecasts first; only spill live memtables/unpublished state when idle
+      // forecast reclamation alone does not leave enough room for the waiting request.
+      // Spilling unconditionally starts a background flush (`#spilling = true`) that blocks
+      // an immediately following post-write reader from retiring forecasts while it drains.
+      const released = credits.reclaimIdleForecasts();
+      const ceiling =
+        requestedBytes !== undefined &&
+        requestedBytes > input.governor.capBytes - input.governor.reserveBytes
+          ? input.governor.capBytes
+          : input.governor.capBytes - input.governor.reserveBytes;
+      const available = Math.max(0, ceiling - input.governor.usedBytes);
+      if (requestedBytes === undefined || requestedBytes > available) {
+        engine.#spillIdleMemtables();
+      }
+      return released;
     };
     grant.onReclaimRequest(reclaimWriter);
     // Before any growth wait: pooled arenas are live but dependent (rebuilt on demand), so
