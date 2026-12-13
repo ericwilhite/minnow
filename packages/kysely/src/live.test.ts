@@ -2,8 +2,8 @@ import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { MinnowDatabase, column, schema, table } from "@minnowdb/core";
 import { connectNativeWorkerClient } from "@minnowdb/core/client";
 import { installNativeOwnerWorker, type NativeWorkerScope } from "@minnowdb/core/worker/memory";
-import { CamelCasePlugin, Kysely, type KyselyPlugin, type OrderByNode } from "kysely";
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { CamelCasePlugin, Kysely, sql, type KyselyPlugin, type OrderByNode } from "kysely";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { MinnowDialect } from "./dialect.js";
 import { createKysely } from "./create-kysely.js";
 import { createKyselyLiveQueries } from "./live.js";
@@ -470,6 +470,278 @@ describe("Kysely live queries", () => {
         }),
       ).toThrow(/Minnow dialect/);
     } finally {
+      await database.close();
+    }
+  });
+
+  it("validates idleTimeoutMs and preserves non-deduped defaults", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.migrate(shopSchema);
+    const db = createKysely({ driver: database, schema: shopSchema });
+    try {
+      for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5]) {
+        expect(() => createKyselyLiveQueries({ driver: database, idleTimeoutMs: bad })).toThrow(
+          RangeError,
+        );
+      }
+
+      const defaultLive = createKyselyLiveQueries({ driver: database });
+      const q = db.selectFrom("orders").select(["id", "status"]).orderBy("id");
+      const a = defaultLive(q);
+      const b = defaultLive(q);
+      expect(a).not.toBe(b);
+      await defaultLive.close();
+
+      const explicitFalse = createKyselyLiveQueries({
+        driver: database,
+        dedupe: false,
+        idleTimeoutMs: 50,
+      });
+      const c = explicitFalse(q);
+      const d = explicitFalse(q);
+      expect(c).not.toBe(d);
+      await explicitFalse.close();
+    } finally {
+      await db.destroy();
+      await database.close();
+    }
+  });
+
+  it("deduplicates identical queries with stable identity and separates modes and typed params", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.migrate(shopSchema);
+    const db = createKysely({ driver: database, schema: shopSchema });
+    const spy = vi.spyOn(database, "liveQuery");
+    const live = createKyselyLiveQueries({ driver: database, dedupe: true });
+
+    try {
+      const q = db.selectFrom("orders").select(["id", "status", "total"]).orderBy("id");
+      const s1 = live(q);
+      const s2 = live(q);
+      expect(s1).toBe(s2);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      // Mode and option separation
+      const c1 = live.changes(q, { key: "id" });
+      const c2 = live.changes(q, { key: "id" });
+      const cOtherKey = live.changes(q, { key: "status" });
+      const cWithTable = live.changes(q, { key: "id", table: "orders" });
+      const w1 = live.window(q, { key: "id", limit: 2 });
+      const w2 = live.window(q, { key: "id", limit: 2 });
+      const wLimit3 = live.window(q, { key: "id", limit: 3 });
+      const wOffset0 = live.window(q, { key: "id", limit: 2, offset: 0 });
+      const wOffset1 = live.window(q, { key: "id", limit: 2, offset: 1 });
+      const wTable = live.window(q, { key: "id", limit: 2, table: "orders" });
+
+      expect(c1).toBe(c2);
+      expect(w1).toBe(w2);
+      const distinctModeStores = new Set<object>([
+        s1,
+        c1,
+        cOtherKey,
+        cWithTable,
+        w1,
+        wLimit3,
+        wOffset0,
+        wOffset1,
+        wTable,
+      ]);
+      expect(distinctModeStores.size).toBe(9);
+
+      // Lossless parameter key encoding: never collide across JS types or values
+      const withParam = (value: unknown) =>
+        db
+          .selectFrom("orders")
+          .select("id")
+          .where(sql<boolean>`${sql.val(value)} IS NOT DISTINCT FROM ${sql.val(value)}`);
+
+      const pNum1 = live(withParam(1));
+      const pNum1Again = live(withParam(1));
+      const pStr1 = live(withParam("1"));
+      const pBig1 = live(withParam(1n));
+      const pZero = live(withParam(0));
+      const pNegZero = live(withParam(-0));
+      const pBoolTrue = live(withParam(true));
+      const pStrTrue = live(withParam("true"));
+      const pNull = live(withParam(null));
+      const pStrNull = live(withParam("null"));
+      const pDate1 = live(withParam(new Date(1000)));
+      const pDate1Again = live(withParam(new Date(1000)));
+      const pDate2 = live(withParam(new Date(2000)));
+      const pNum1000 = live(withParam(1000));
+      const pBytes1 = live(withParam(new Uint8Array([1, 2])));
+      const pBytes1Again = live(withParam(new Uint8Array([1, 2])));
+      const pBytes2 = live(withParam(new Uint8Array([1, 3])));
+      const pArrNum = live(withParam([1, 2]));
+      const pArrNumAgain = live(withParam([1, 2]));
+      const pArrStr = live(withParam(["1", "2"]));
+
+      expect(pNum1).toBe(pNum1Again);
+      expect(pDate1).toBe(pDate1Again);
+      expect(pBytes1).toBe(pBytes1Again);
+      expect(pArrNum).toBe(pArrNumAgain);
+
+      const distinctParamStores = new Set<object>([
+        pNum1,
+        pStr1,
+        pBig1,
+        pZero,
+        pNegZero,
+        pBoolTrue,
+        pStrTrue,
+        pNull,
+        pStrNull,
+        pDate1,
+        pDate2,
+        pNum1000,
+        pBytes1,
+        pBytes2,
+        pArrNum,
+        pArrStr,
+      ]);
+      expect(distinctParamStores.size).toBe(16);
+    } finally {
+      spy.mockRestore();
+      await live.close();
+      await db.destroy();
+      await database.close();
+    }
+  });
+
+  it("evicts never-subscribed stores after idleTimeoutMs (React Suspense discard)", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.migrate(shopSchema);
+    const db = createKysely({ driver: database, schema: shopSchema });
+    const live = createKyselyLiveQueries({ driver: database, dedupe: true, idleTimeoutMs: 40 });
+
+    try {
+      const q = db.selectFrom("orders").select("id").orderBy("id");
+      const first = live(q);
+      // Never subscribed or closed — simulates a discarded Suspense render.
+      expect(live(q)).toBe(first);
+
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      expect(() => first.subscribe(() => undefined)).toThrow(/closed/i);
+
+      const second = live(q);
+      expect(second).not.toBe(first);
+    } finally {
+      await live.close();
+      await db.destroy();
+      await database.close();
+    }
+  });
+
+  it("refcounts subscribers, keeps subscriptions warm across the idle window, and evicts after idleTimeoutMs", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.migrate(shopSchema);
+    const db = createKysely({ driver: database, schema: shopSchema });
+    await db.insertInto("orders").values({ id: 1, status: "pending", total: 10 }).execute();
+
+    const live = createKyselyLiveQueries({ driver: database, dedupe: true, idleTimeoutMs: 60 });
+    try {
+      const q = db.selectFrom("orders").select(["id", "status"]).orderBy("id");
+      const store = live(q);
+      const unsub1 = store.subscribe(() => undefined);
+      const unsub2 = store.subscribe(() => undefined);
+      await until(() => expect(store.getSnapshot().status).toBe("ready"));
+      expect(store.getSnapshot().rows).toEqual([{ id: 1, status: "pending" }]);
+
+      // Releasing one subscriber (even twice) must not trigger idle eviction while another remains.
+      unsub1();
+      unsub1();
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      expect(live(q)).toBe(store);
+      expect(store.getSnapshot().status).toBe("ready");
+
+      // Releasing the last subscriber starts the idle timer while keeping the store warm.
+      unsub2();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(live(q)).toBe(store);
+      expect(store.getSnapshot().status).toBe("ready");
+
+      // Re-subscribing within idleTimeoutMs cancels teardown without flashing back to loading.
+      const unsub3 = store.subscribe(() => undefined);
+      expect(store.getSnapshot().status).toBe("ready");
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      expect(live(q)).toBe(store);
+      expect(store.getSnapshot().status).toBe("ready");
+
+      // After the last subscriber unsubscribes and idleTimeoutMs elapses, the store is evicted & closed.
+      unsub3();
+      await new Promise((resolve) => setTimeout(resolve, 110));
+      expect(() => store.subscribe(() => undefined)).toThrow(/closed/i);
+      const fresh = live(q);
+      expect(fresh).not.toBe(store);
+    } finally {
+      await live.close();
+      await db.destroy();
+      await database.close();
+    }
+  });
+
+  it("closes immediately on last unsubscribe when idleTimeoutMs is 0 and supports explicit store.close()", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.migrate(shopSchema);
+    const db = createKysely({ driver: database, schema: shopSchema });
+    // Setting idleTimeoutMs alone implies dedupe: true.
+    const live = createKyselyLiveQueries({ driver: database, idleTimeoutMs: 0 });
+
+    try {
+      const q1 = db.selectFrom("orders").select("id").orderBy("id");
+      const s1 = live(q1);
+      expect(live(q1)).toBe(s1);
+      const unsub = s1.subscribe(() => undefined);
+      await until(() => expect(s1.getSnapshot().status).toBe("ready"));
+
+      unsub();
+      expect(() => s1.subscribe(() => undefined)).toThrow(/closed/i);
+      const s2 = live(q1);
+      expect(s2).not.toBe(s1);
+
+      // Explicit store.close() evicts from cache and keeps live.refresh() healthy for other stores.
+      const q2 = db.selectFrom("other").select("id").orderBy("id");
+      const other = live(q2);
+      const unsubOther = other.subscribe(() => undefined);
+      await until(() => expect(other.getSnapshot().status).toBe("ready"));
+
+      await s2.close();
+      expect(live(q1)).not.toBe(s2);
+      await expect(live.refresh()).resolves.toBeUndefined();
+      unsubOther();
+    } finally {
+      await live.close();
+      await db.destroy();
+      await database.close();
+    }
+  });
+
+  it("clears all pending idle timers when live.close() is called", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.migrate(shopSchema);
+    const db = createKysely({ driver: database, schema: shopSchema });
+    vi.useFakeTimers();
+    try {
+      const live = createKyselyLiveQueries({
+        driver: database,
+        dedupe: true,
+        idleTimeoutMs: 30_000,
+      });
+
+      const baselineTimers = vi.getTimerCount();
+      const q1 = db.selectFrom("orders").select("id").orderBy("id");
+      const q2 = db.selectFrom("other").select("id").orderBy("id");
+      live(q1);
+      const s2 = live(q2);
+      const unsub2 = s2.subscribe(() => undefined);
+      unsub2();
+
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(baselineTimers + 2);
+      await live.close();
+      expect(vi.getTimerCount()).toBe(baselineTimers);
+    } finally {
+      vi.useRealTimers();
+      await db.destroy();
       await database.close();
     }
   });

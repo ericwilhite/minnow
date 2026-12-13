@@ -54,7 +54,7 @@ const kysely = createKysely({
 
 ## Nested JSON helpers
 
-Avoid manual client-side joins with `jsonArrayFrom`, `jsonObjectFrom`, and `jsonBuildObject`:
+Avoid manual client-side joins with `jsonArrayFrom`, `jsonObjectFrom`, `jsonBuildObject`, and `jsonBuildNullableObject` (for optional `LEFT JOIN` objects that return SQL `NULL` instead of an all-null object when the joined row is absent):
 
 ```ts
 import { jsonArrayFrom } from "@minnowdb/kysely";
@@ -109,7 +109,12 @@ Wrap your Kysely instance with `createKyselyLiveQueries` to turn any Kysely `SEL
 ```ts
 import { createKyselyLiveQueries } from "@minnowdb/kysely";
 
-const live = createKyselyLiveQueries({ driver: db, db: kysely });
+const live = createKyselyLiveQueries({
+  driver: db,
+  db: kysely,
+  dedupe: true, // optional: share one subscription per compiled SQL + params
+  idleTimeoutMs: 30_000, // optional: tear down unsubscribed handles after 30s (React Suspense safe)
+});
 
 const recentOrders = live.changes(
   kysely

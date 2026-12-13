@@ -187,7 +187,7 @@ type MinnowNumericAggregateOutput<DB, TB extends keyof DB, RE, TPortable> =
       | null
     : TPortable;
 
-type MinnowFixedScalarFunction =
+export type MinnowFixedScalarFunction =
   | "round"
   | "date_trunc"
   | "date_add"
@@ -326,7 +326,7 @@ type MinnowAlwaysNonNullScalarFunction =
 
 type MinnowAlwaysNullableScalarFunction = "JSON_VALUE" | "JSON_QUERY";
 
-type MinnowValueScalarFunction = "coalesce" | "nullif" | "greatest" | "least";
+export type MinnowValueScalarFunction = "coalesce" | "nullif" | "greatest" | "least";
 
 type MinnowValueScalarFunctionSpelling =
   MinnowValueScalarFunction | Uppercase<MinnowValueScalarFunction>;
@@ -377,7 +377,7 @@ type MinnowFixedScalarOutput<
               : never)
     : unknown;
 
-type MinnowAggregateFunction =
+export type MinnowAggregateFunction =
   "count" | "sum" | "avg" | "min" | "max" | "json_arrayagg" | "string_agg";
 
 type MinnowAggregateFunctionSpelling = MinnowAggregateFunction | Uppercase<MinnowAggregateFunction>;

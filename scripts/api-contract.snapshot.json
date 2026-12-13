@@ -16,6 +16,13 @@
               ]
             },
             {
+              "name": "AnyColumn",
+              "kind": "type",
+              "declarations": [
+                "export interface AnyColumn {\n    readonly kind: \"column\";\n    readonly type: SchemaColumnType;\n    readonly isNullable: boolean;\n    readonly isUnique: boolean;\n    readonly hasDefault: boolean;\n    readonly isGenerated: boolean;\n    readonly integer: boolean;\n    readonly declaredTypeName?: SchemaDeclaredType;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly nativeDefaultValue?: bigint | Uint8Array;\n    readonly generatedSpec?: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: LegacySchemaValue | (() => LegacySchemaValue);\n    readonly nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);\n    readonly renamedFromName?: string;\n    readonly reference?: ColumnReferenceSpec;\n}"
+              ]
+            },
+            {
               "name": "AnySchema",
               "kind": "type",
               "declarations": [
@@ -177,6 +184,13 @@
               ]
             },
             {
+              "name": "classifyError",
+              "kind": "value",
+              "declarations": [
+                "export declare function classifyError(error: unknown): ErrorClassification;"
+              ]
+            },
+            {
               "name": "ClientClosedError",
               "kind": "type-and-value",
               "declarations": [
@@ -187,7 +201,7 @@
               "name": "ClientLifecycle",
               "kind": "type",
               "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    close?(): Promise<void>;\n}"
+                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
@@ -342,6 +356,20 @@
               "kind": "type",
               "declarations": [
                 "export declare class DurableFormatError extends Error {\n    readonly code = \"MINNOW_FORMAT_UNSUPPORTED\";\n    constructor(message: string);\n}"
+              ]
+            },
+            {
+              "name": "ErrorClassification",
+              "kind": "type",
+              "declarations": [
+                "export interface ErrorClassification {\n    readonly kind: ErrorKind;\n    readonly retryable: boolean;\n    readonly mayHavePublished: boolean;\n    readonly connectionUsable: boolean;\n    readonly sqlstate: string | null;\n}"
+              ]
+            },
+            {
+              "name": "ErrorKind",
+              "kind": "type",
+              "declarations": [
+                "export type ErrorKind = \"transient\" | \"unknown-outcome\" | \"connection-lost\" | \"superseded\" | \"locked\" | \"legacy-data\" | \"store-conflict\" | \"quota\" | \"corruption\" | \"cancelled\" | \"constraint\" | \"sql\" | \"closed\" | \"unknown\";"
               ]
             },
             {
@@ -537,7 +565,7 @@
               "name": "MinnowClient",
               "kind": "type",
               "declarations": [
-                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    live<TRow = Row>(sql: string, params?: readonly Param[]): LiveQuery<TRow>;\n    catalog(options?: CallOptions): Promise<unknown>;\n    migrate?(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<{\n        readonly steps: readonly WireMigrationStep[];\n    }>;\n    storageStats?(options?: CallOptions): Promise<WritePathStats>;\n    close(): Promise<void>;\n}"
+                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    live<TRow = Row>(sql: string, params?: readonly Param[]): LiveQuery<TRow>;\n    catalog(options?: CallOptions): Promise<unknown>;\n    migrate?(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<{\n        readonly steps: readonly WireMigrationStep[];\n    }>;\n    storageStats?(options?: CallOptions): Promise<WritePathStats>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -551,7 +579,7 @@
               "name": "MinnowDatabaseClient",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MinnowDatabaseClient extends ClientSql implements SnapshotApi {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: NativeLiveOptions<R>): NativeLiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<unknown>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CallOptions & {\n        readonly verifyIndexes?: boolean;\n    }): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
+                "export declare class MinnowDatabaseClient extends ClientSql implements SnapshotApi {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: NativeLiveOptions<R>): NativeLiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<unknown>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CallOptions & {\n        readonly verifyIndexes?: boolean;\n    }): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -572,14 +600,14 @@
               "name": "NativeBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
               "name": "NativeClientConnectionOptions",
               "kind": "type",
               "declarations": [
-                "export interface NativeClientConnectionOptions extends Omit<ConnectorOptions, \"client\"> {\n    readonly protocolOptions?: ProtocolClientOptions;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
+                "export interface NativeClientConnectionOptions extends Omit<ConnectorOptions, \"client\"> {\n    readonly protocolOptions?: ProtocolClientOptions;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly onStatusChange?: (status: ClientStatus) => void;\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
               ]
             },
             {
@@ -849,6 +877,13 @@
               ]
             },
             {
+              "name": "SchemaValue",
+              "kind": "type",
+              "declarations": [
+                "export type SchemaValue = LegacySchemaValue | NativeSchemaValue;"
+              ]
+            },
+            {
               "name": "SequenceStateError",
               "kind": "type-and-value",
               "declarations": [
@@ -940,10 +975,17 @@
               ]
             },
             {
+              "name": "SqlDomainKind",
+              "kind": "type",
+              "declarations": [
+                "export type SqlDomainKind = SqlDomain[\"kind\"];"
+              ]
+            },
+            {
               "name": "SqlExecutor",
               "kind": "type",
               "declarations": [
-                "export interface SqlExecutor {\n    query<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    execute<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;\n    prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;\n    insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;\n    upsert(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;\n    update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;\n    delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;\n}"
+                "export interface SqlExecutor {\n    query<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    execute<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;\n    prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;\n    insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;\n    upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;\n    update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;\n    delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;\n}"
               ]
             },
             {
@@ -975,10 +1017,24 @@
               ]
             },
             {
+              "name": "StoreLockedError",
+              "kind": "type",
+              "declarations": [
+                "export declare class StoreLockedError extends Error {\n    readonly code = \"MINNOW_STORE_LOCKED\";\n    readonly name = \"StoreLockedError\";\n    readonly storeName: string;\n    readonly waitedMs: number;\n    constructor(storeName: string, waitedMs: number, options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "StoreQuotaError",
               "kind": "type",
               "declarations": [
                 "export declare class StoreQuotaError extends Error {\n    readonly code = \"MINNOW_STORE_QUOTA\";\n    readonly name = \"StoreQuotaError\";\n    constructor(message?: string);\n}"
+              ]
+            },
+            {
+              "name": "subscribeClientStatus",
+              "kind": "value",
+              "declarations": [
+                "export declare function subscribeClientStatus(client: MinnowDatabaseClient, listener: (status: ClientStatus) => void): () => void;"
               ]
             },
             {
@@ -1113,6 +1169,27 @@
               "kind": "type",
               "declarations": [
                 "export type UntypedSchema = any;"
+              ]
+            },
+            {
+              "name": "UpsertConflictOperator",
+              "kind": "type",
+              "declarations": [
+                "export type UpsertConflictOperator = \"=\" | \"<>\" | \"<\" | \"<=\" | \">\" | \">=\" | \"is\" | \"is not\";"
+              ]
+            },
+            {
+              "name": "UpsertConflictWhere",
+              "kind": "type",
+              "declarations": [
+                "export interface UpsertConflictWhere {\n    readonly column: string;\n    readonly operator: UpsertConflictOperator;\n    readonly value: Param;\n}"
+              ]
+            },
+            {
+              "name": "UpsertOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface UpsertOptions extends WriteOptions {\n    readonly conflictWhere?: UpsertConflictWhere;\n}"
               ]
             },
             {
@@ -1268,6 +1345,13 @@
               ]
             },
             {
+              "name": "classifyError",
+              "kind": "value",
+              "declarations": [
+                "export declare function classifyError(error: unknown): ErrorClassification;"
+              ]
+            },
+            {
               "name": "ClientClosedError",
               "kind": "type-and-value",
               "declarations": [
@@ -1278,7 +1362,7 @@
               "name": "ClientLifecycle",
               "kind": "type",
               "declarations": [
-                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    close?(): Promise<void>;\n}"
+                "export interface ClientLifecycle {\n    readonly ready: Promise<void>;\n    status?(): ClientStatus;\n    subscribeStatus?(listener: (status: ClientStatus) => void): () => void;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
@@ -1384,6 +1468,20 @@
               "kind": "type",
               "declarations": [
                 "export declare class DurableFormatError extends Error {\n    readonly code = \"MINNOW_FORMAT_UNSUPPORTED\";\n    constructor(message: string);\n}"
+              ]
+            },
+            {
+              "name": "ErrorClassification",
+              "kind": "type",
+              "declarations": [
+                "export interface ErrorClassification {\n    readonly kind: ErrorKind;\n    readonly retryable: boolean;\n    readonly mayHavePublished: boolean;\n    readonly connectionUsable: boolean;\n    readonly sqlstate: string | null;\n}"
+              ]
+            },
+            {
+              "name": "ErrorKind",
+              "kind": "type",
+              "declarations": [
+                "export type ErrorKind = \"transient\" | \"unknown-outcome\" | \"connection-lost\" | \"superseded\" | \"locked\" | \"legacy-data\" | \"store-conflict\" | \"quota\" | \"corruption\" | \"cancelled\" | \"constraint\" | \"sql\" | \"closed\" | \"unknown\";"
               ]
             },
             {
@@ -1516,14 +1614,14 @@
               "name": "MinnowClient",
               "kind": "type",
               "declarations": [
-                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    live<TRow = Row>(sql: string, params?: readonly Param[]): LiveQuery<TRow>;\n    catalog(options?: CallOptions): Promise<unknown>;\n    migrate?(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<{\n        readonly steps: readonly WireMigrationStep[];\n    }>;\n    storageStats?(options?: CallOptions): Promise<WritePathStats>;\n    close(): Promise<void>;\n}"
+                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    live<TRow = Row>(sql: string, params?: readonly Param[]): LiveQuery<TRow>;\n    catalog(options?: CallOptions): Promise<unknown>;\n    migrate?(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<{\n        readonly steps: readonly WireMigrationStep[];\n    }>;\n    storageStats?(options?: CallOptions): Promise<WritePathStats>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
               "name": "MinnowDatabaseClient",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MinnowDatabaseClient extends ClientSql implements SnapshotApi {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: NativeLiveOptions<R>): NativeLiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<unknown>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CallOptions & {\n        readonly verifyIndexes?: boolean;\n    }): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
+                "export declare class MinnowDatabaseClient extends ClientSql implements SnapshotApi {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: NativeLiveOptions<R>): NativeLiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<unknown>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CallOptions & {\n        readonly verifyIndexes?: boolean;\n    }): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -1544,7 +1642,7 @@
               "name": "NativeClientConnectionOptions",
               "kind": "type",
               "declarations": [
-                "export interface NativeClientConnectionOptions extends Omit<ConnectorOptions, \"client\"> {\n    readonly protocolOptions?: ProtocolClientOptions;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
+                "export interface NativeClientConnectionOptions extends Omit<ConnectorOptions, \"client\"> {\n    readonly protocolOptions?: ProtocolClientOptions;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly onStatusChange?: (status: ClientStatus) => void;\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
               ]
             },
             {
@@ -1803,7 +1901,7 @@
               "name": "SqlExecutor",
               "kind": "type",
               "declarations": [
-                "export interface SqlExecutor {\n    query<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    execute<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;\n    prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;\n    insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;\n    upsert(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;\n    update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;\n    delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;\n}"
+                "export interface SqlExecutor {\n    query<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    execute<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;\n    prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;\n    insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;\n    upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;\n    update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;\n    delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;\n}"
               ]
             },
             {
@@ -1835,10 +1933,24 @@
               ]
             },
             {
+              "name": "StoreLockedError",
+              "kind": "type",
+              "declarations": [
+                "export declare class StoreLockedError extends Error {\n    readonly code = \"MINNOW_STORE_LOCKED\";\n    readonly name = \"StoreLockedError\";\n    readonly storeName: string;\n    readonly waitedMs: number;\n    constructor(storeName: string, waitedMs: number, options?: ErrorOptions);\n}"
+              ]
+            },
+            {
               "name": "StoreQuotaError",
               "kind": "type",
               "declarations": [
                 "export declare class StoreQuotaError extends Error {\n    readonly code = \"MINNOW_STORE_QUOTA\";\n    readonly name = \"StoreQuotaError\";\n    constructor(message?: string);\n}"
+              ]
+            },
+            {
+              "name": "subscribeClientStatus",
+              "kind": "value",
+              "declarations": [
+                "export declare function subscribeClientStatus(client: MinnowDatabaseClient, listener: (status: ClientStatus) => void): () => void;"
               ]
             },
             {
@@ -1895,6 +2007,27 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class UnsupportedPlanError extends Error {\n    readonly code = \"MINNOW_UNSUPPORTED_PLAN\";\n    readonly sqlState = \"0A000\";\n    readonly stage: \"lower\" | \"execute\";\n    readonly construct: string | null;\n    constructor(what: string, options?: {\n        readonly stage?: \"lower\" | \"execute\";\n        readonly construct?: string;\n    });\n}"
+              ]
+            },
+            {
+              "name": "UpsertConflictOperator",
+              "kind": "type",
+              "declarations": [
+                "export type UpsertConflictOperator = \"=\" | \"<>\" | \"<\" | \"<=\" | \">\" | \">=\" | \"is\" | \"is not\";"
+              ]
+            },
+            {
+              "name": "UpsertConflictWhere",
+              "kind": "type",
+              "declarations": [
+                "export interface UpsertConflictWhere {\n    readonly column: string;\n    readonly operator: UpsertConflictOperator;\n    readonly value: Param;\n}"
+              ]
+            },
+            {
+              "name": "UpsertOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface UpsertOptions extends WriteOptions {\n    readonly conflictWhere?: UpsertConflictWhere;\n}"
               ]
             },
             {
@@ -2195,6 +2328,13 @@
           "audience": "application",
           "exports": [
             {
+              "name": "AnyColumn",
+              "kind": "type",
+              "declarations": [
+                "export interface AnyColumn {\n    readonly kind: \"column\";\n    readonly type: SchemaColumnType;\n    readonly isNullable: boolean;\n    readonly isUnique: boolean;\n    readonly hasDefault: boolean;\n    readonly isGenerated: boolean;\n    readonly integer: boolean;\n    readonly declaredTypeName?: SchemaDeclaredType;\n    readonly sqlDomain?: SqlDomain;\n    readonly withoutTimeZone?: true;\n    readonly defaultSpec?: ColumnDefault;\n    readonly nativeDefaultValue?: bigint | Uint8Array;\n    readonly generatedSpec?: {\n        readonly kind: \"stored\";\n        readonly sql: string;\n    };\n    readonly enumValues?: readonly string[];\n    readonly backfillValue?: LegacySchemaValue | (() => LegacySchemaValue);\n    readonly nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);\n    readonly renamedFromName?: string;\n    readonly reference?: ColumnReferenceSpec;\n}"
+              ]
+            },
+            {
               "name": "AnySchema",
               "kind": "type",
               "declarations": [
@@ -2486,6 +2626,20 @@
               "kind": "type",
               "declarations": [
                 "export interface SchemaDefinition<TTables extends readonly AnyTable[], TViews extends readonly AnyView[] = readonly AnyView[]> {\n    readonly kind: \"schema\";\n    readonly tables: TTables;\n    readonly views: TViews;\n}"
+              ]
+            },
+            {
+              "name": "SchemaValue",
+              "kind": "type",
+              "declarations": [
+                "export type SchemaValue = LegacySchemaValue | NativeSchemaValue;"
+              ]
+            },
+            {
+              "name": "SqlDomainKind",
+              "kind": "type",
+              "declarations": [
+                "export type SqlDomainKind = SqlDomain[\"kind\"];"
               ]
             },
             {
@@ -2784,7 +2938,14 @@
               "name": "chooseBackend",
               "kind": "value",
               "declarations": [
-                "export declare function chooseBackend(name: string, platform?: StoragePlatform, locks?: LockManagerLike, accounting?: Pick<IndexedDbBackendOptions, \"memory\" | \"registerCache\">): Promise<ChosenBackend>;"
+                "export declare function chooseBackend(name: string, platform?: StoragePlatform, locks?: LockManagerLike, accounting?: ChooseBackendOptions): Promise<ChosenBackend>;"
+              ]
+            },
+            {
+              "name": "ChooseBackendOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface ChooseBackendOptions extends Pick<IndexedDbBackendOptions, \"memory\" | \"registerCache\"> {\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n}"
               ]
             },
             {
@@ -2792,6 +2953,13 @@
               "kind": "type",
               "declarations": [
                 "export interface ChosenBackend {\n    readonly kind: \"opfs\" | \"indexeddb\" | \"memory\";\n    readonly backend: StorageBackend;\n    readonly opfsRefused: string | null;\n}"
+              ]
+            },
+            {
+              "name": "DatabaseInfo",
+              "kind": "type",
+              "declarations": [
+                "export interface DatabaseInfo {\n    readonly name: string;\n    readonly backends: {\n        readonly opfs: boolean;\n        readonly indexeddb: boolean;\n    };\n    readonly legacy: boolean;\n}"
               ]
             },
             {
@@ -2816,6 +2984,20 @@
               ]
             },
             {
+              "name": "deleteLegacyDatabase",
+              "kind": "value",
+              "declarations": [
+                "export declare function deleteLegacyDatabase(name: string, platform?: StoragePlatform, options?: DeleteDatabaseOptions): Promise<boolean>;"
+              ]
+            },
+            {
+              "name": "ensureOriginPersistence",
+              "kind": "value",
+              "declarations": [
+                "export declare function ensureOriginPersistence(policy?: OriginPersistencePolicy, storageManager?: PersistenceStorageManager | undefined): Promise<OriginPersistenceStatus>;"
+              ]
+            },
+            {
               "name": "INDEXEDDB_PREFIX",
               "kind": "type",
               "declarations": [
@@ -2830,10 +3012,52 @@
               ]
             },
             {
+              "name": "listDatabases",
+              "kind": "value",
+              "declarations": [
+                "export declare function listDatabases(platform?: StoragePlatform): Promise<readonly DatabaseInfo[]>;"
+              ]
+            },
+            {
               "name": "OPFS_NAMESPACE",
               "kind": "type",
               "declarations": [
                 "OPFS_NAMESPACE = \"minnow-core\""
+              ]
+            },
+            {
+              "name": "OriginPersistencePolicy",
+              "kind": "type",
+              "declarations": [
+                "export type OriginPersistencePolicy = \"best-effort\" | \"request\" | \"required\";"
+              ]
+            },
+            {
+              "name": "OriginPersistenceReason",
+              "kind": "type",
+              "declarations": [
+                "export type OriginPersistenceReason = \"already-persisted\" | \"granted\" | \"denied\" | \"unsupported\" | \"unavailable\";"
+              ]
+            },
+            {
+              "name": "OriginPersistenceRequiredError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class OriginPersistenceRequiredError extends Error {\n    readonly code = \"MINNOW_ORIGIN_PERSISTENCE_REQUIRED\";\n    readonly name = \"OriginPersistenceRequiredError\";\n}"
+              ]
+            },
+            {
+              "name": "OriginPersistenceStatus",
+              "kind": "type",
+              "declarations": [
+                "export interface OriginPersistenceStatus {\n    readonly policy: OriginPersistencePolicy;\n    readonly persisted: boolean;\n    readonly requested: boolean;\n    readonly reason: OriginPersistenceReason;\n}"
+              ]
+            },
+            {
+              "name": "PersistenceStorageManager",
+              "kind": "type",
+              "declarations": [
+                "export interface PersistenceStorageManager {\n    persisted?: () => Promise<boolean>;\n    persist?: () => Promise<boolean>;\n}"
               ]
             },
             {
@@ -2848,6 +3072,13 @@
               "kind": "type",
               "declarations": [
                 "export declare class StoreConflictError extends Error {\n    readonly code = \"MINNOW_STORE_CONFLICT\";\n    readonly name = \"StoreConflictError\";\n    readonly location: string;\n    constructor(location: string);\n}"
+              ]
+            },
+            {
+              "name": "StoreLockedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StoreLockedError extends Error {\n    readonly code = \"MINNOW_STORE_LOCKED\";\n    readonly name = \"StoreLockedError\";\n    readonly storeName: string;\n    readonly waitedMs: number;\n    constructor(storeName: string, waitedMs: number, options?: ErrorOptions);\n}"
               ]
             }
           ]
@@ -2875,6 +3106,13 @@
               "kind": "type",
               "declarations": [
                 "export interface StorageBackend {\n    readonly fence: \"handle\" | \"epoch\";\n    acquire(options?: AcquireOptions): Promise<OwnerLease>;\n    open(lease: OwnerLease): Promise<StoreSession>;\n    scratch(lease: OwnerLease): ScratchSpace | null;\n}"
+              ]
+            },
+            {
+              "name": "StoreLockedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StoreLockedError extends Error {\n    readonly code = \"MINNOW_STORE_LOCKED\";\n    readonly name = \"StoreLockedError\";\n    readonly storeName: string;\n    readonly waitedMs: number;\n    constructor(storeName: string, waitedMs: number, options?: ErrorOptions);\n}"
               ]
             },
             {
@@ -2943,7 +3181,7 @@
               "name": "IndexedDbBackendOptions",
               "kind": "type",
               "declarations": [
-                "export interface IndexedDbBackendOptions {\n    readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;\n    readonly name: string;\n    readonly locks: LockManagerLike;\n    readonly batching?: boolean;\n    readonly serializeTransactions?: boolean;\n    readonly releaseDrainMs?: number;\n    readonly releaseSettleMs?: number;\n    readonly observe?: StorageObserver;\n    readonly memory?: CacheMemory;\n    readonly registerCache?: (cache: EvictableCacheLike) => CacheMemory;\n}"
+                "export interface IndexedDbBackendOptions {\n    readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;\n    readonly name: string;\n    readonly locks: LockManagerLike;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly batching?: boolean;\n    readonly serializeTransactions?: boolean;\n    readonly releaseDrainMs?: number;\n    readonly releaseSettleMs?: number;\n    readonly observe?: StorageObserver;\n    readonly memory?: CacheMemory;\n    readonly registerCache?: (cache: EvictableCacheLike) => CacheMemory;\n}"
               ]
             },
             {
@@ -3034,6 +3272,61 @@
               "declarations": [
                 "export interface OpfsRootDirectoryLike {\n    getDirectoryHandle(name: string, options?: {\n        create?: boolean;\n    }): Promise<{\n        removeEntry(name: string, options?: {\n            recursive?: boolean;\n        }): Promise<void>;\n    }>;\n}"
               ]
+            },
+            {
+              "name": "StoreLockedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StoreLockedError extends Error {\n    readonly code = \"MINNOW_STORE_LOCKED\";\n    readonly name = \"StoreLockedError\";\n    readonly storeName: string;\n    readonly waitedMs: number;\n    constructor(storeName: string, waitedMs: number, options?: ErrorOptions);\n}"
+              ]
+            }
+          ]
+        },
+        {
+          "subpath": "./storage/persistence",
+          "audience": "application",
+          "exports": [
+            {
+              "name": "ensureOriginPersistence",
+              "kind": "value",
+              "declarations": [
+                "export declare function ensureOriginPersistence(policy?: OriginPersistencePolicy, storageManager?: PersistenceStorageManager | undefined): Promise<OriginPersistenceStatus>;"
+              ]
+            },
+            {
+              "name": "OriginPersistencePolicy",
+              "kind": "type",
+              "declarations": [
+                "export type OriginPersistencePolicy = \"best-effort\" | \"request\" | \"required\";"
+              ]
+            },
+            {
+              "name": "OriginPersistenceReason",
+              "kind": "type",
+              "declarations": [
+                "export type OriginPersistenceReason = \"already-persisted\" | \"granted\" | \"denied\" | \"unsupported\" | \"unavailable\";"
+              ]
+            },
+            {
+              "name": "OriginPersistenceRequiredError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class OriginPersistenceRequiredError extends Error {\n    readonly code = \"MINNOW_ORIGIN_PERSISTENCE_REQUIRED\";\n    readonly name = \"OriginPersistenceRequiredError\";\n}"
+              ]
+            },
+            {
+              "name": "OriginPersistenceStatus",
+              "kind": "type",
+              "declarations": [
+                "export interface OriginPersistenceStatus {\n    readonly policy: OriginPersistencePolicy;\n    readonly persisted: boolean;\n    readonly requested: boolean;\n    readonly reason: OriginPersistenceReason;\n}"
+              ]
+            },
+            {
+              "name": "PersistenceStorageManager",
+              "kind": "type",
+              "declarations": [
+                "export interface PersistenceStorageManager {\n    persisted?: () => Promise<boolean>;\n    persist?: () => Promise<boolean>;\n}"
+              ]
             }
           ]
         },
@@ -3045,7 +3338,14 @@
               "name": "chooseBackend",
               "kind": "value",
               "declarations": [
-                "export declare function chooseBackend(name: string, platform?: StoragePlatform, locks?: LockManagerLike, accounting?: Pick<IndexedDbBackendOptions, \"memory\" | \"registerCache\">): Promise<ChosenBackend>;"
+                "export declare function chooseBackend(name: string, platform?: StoragePlatform, locks?: LockManagerLike, accounting?: ChooseBackendOptions): Promise<ChosenBackend>;"
+              ]
+            },
+            {
+              "name": "ChooseBackendOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface ChooseBackendOptions extends Pick<IndexedDbBackendOptions, \"memory\" | \"registerCache\"> {\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n}"
               ]
             },
             {
@@ -3053,6 +3353,13 @@
               "kind": "type",
               "declarations": [
                 "export interface ChosenBackend {\n    readonly kind: \"opfs\" | \"indexeddb\" | \"memory\";\n    readonly backend: StorageBackend;\n    readonly opfsRefused: string | null;\n}"
+              ]
+            },
+            {
+              "name": "DatabaseInfo",
+              "kind": "type",
+              "declarations": [
+                "export interface DatabaseInfo {\n    readonly name: string;\n    readonly backends: {\n        readonly opfs: boolean;\n        readonly indexeddb: boolean;\n    };\n    readonly legacy: boolean;\n}"
               ]
             },
             {
@@ -3077,6 +3384,20 @@
               ]
             },
             {
+              "name": "deleteLegacyDatabase",
+              "kind": "value",
+              "declarations": [
+                "export declare function deleteLegacyDatabase(name: string, platform?: StoragePlatform, options?: DeleteDatabaseOptions): Promise<boolean>;"
+              ]
+            },
+            {
+              "name": "ensureOriginPersistence",
+              "kind": "value",
+              "declarations": [
+                "export declare function ensureOriginPersistence(policy?: OriginPersistencePolicy, storageManager?: PersistenceStorageManager | undefined): Promise<OriginPersistenceStatus>;"
+              ]
+            },
+            {
               "name": "INDEXEDDB_PREFIX",
               "kind": "type",
               "declarations": [
@@ -3098,10 +3419,17 @@
               ]
             },
             {
+              "name": "listDatabases",
+              "kind": "value",
+              "declarations": [
+                "export declare function listDatabases(platform?: StoragePlatform): Promise<readonly DatabaseInfo[]>;"
+              ]
+            },
+            {
               "name": "NativeBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -3119,6 +3447,41 @@
               ]
             },
             {
+              "name": "OriginPersistencePolicy",
+              "kind": "type",
+              "declarations": [
+                "export type OriginPersistencePolicy = \"best-effort\" | \"request\" | \"required\";"
+              ]
+            },
+            {
+              "name": "OriginPersistenceReason",
+              "kind": "type",
+              "declarations": [
+                "export type OriginPersistenceReason = \"already-persisted\" | \"granted\" | \"denied\" | \"unsupported\" | \"unavailable\";"
+              ]
+            },
+            {
+              "name": "OriginPersistenceRequiredError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class OriginPersistenceRequiredError extends Error {\n    readonly code = \"MINNOW_ORIGIN_PERSISTENCE_REQUIRED\";\n    readonly name = \"OriginPersistenceRequiredError\";\n}"
+              ]
+            },
+            {
+              "name": "OriginPersistenceStatus",
+              "kind": "type",
+              "declarations": [
+                "export interface OriginPersistenceStatus {\n    readonly policy: OriginPersistencePolicy;\n    readonly persisted: boolean;\n    readonly requested: boolean;\n    readonly reason: OriginPersistenceReason;\n}"
+              ]
+            },
+            {
+              "name": "PersistenceStorageManager",
+              "kind": "type",
+              "declarations": [
+                "export interface PersistenceStorageManager {\n    persisted?: () => Promise<boolean>;\n    persist?: () => Promise<boolean>;\n}"
+              ]
+            },
+            {
               "name": "StoragePlatform",
               "kind": "type",
               "declarations": [
@@ -3130,6 +3493,13 @@
               "kind": "type",
               "declarations": [
                 "export declare class StoreConflictError extends Error {\n    readonly code = \"MINNOW_STORE_CONFLICT\";\n    readonly name = \"StoreConflictError\";\n    readonly location: string;\n    constructor(location: string);\n}"
+              ]
+            },
+            {
+              "name": "StoreLockedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StoreLockedError extends Error {\n    readonly code = \"MINNOW_STORE_LOCKED\";\n    readonly name = \"StoreLockedError\";\n    readonly storeName: string;\n    readonly waitedMs: number;\n    constructor(storeName: string, waitedMs: number, options?: ErrorOptions);\n}"
               ]
             }
           ]
@@ -3191,7 +3561,7 @@
               "name": "IndexedDbBackendOptions",
               "kind": "type",
               "declarations": [
-                "export interface IndexedDbBackendOptions {\n    readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;\n    readonly name: string;\n    readonly locks: LockManagerLike;\n    readonly batching?: boolean;\n    readonly serializeTransactions?: boolean;\n    readonly releaseDrainMs?: number;\n    readonly releaseSettleMs?: number;\n    readonly observe?: StorageObserver;\n    readonly memory?: CacheMemory;\n    readonly registerCache?: (cache: EvictableCacheLike) => CacheMemory;\n}"
+                "export interface IndexedDbBackendOptions {\n    readonly database: () => Promise<IdbDatabaseLike> | IdbDatabaseLike;\n    readonly name: string;\n    readonly locks: LockManagerLike;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly batching?: boolean;\n    readonly serializeTransactions?: boolean;\n    readonly releaseDrainMs?: number;\n    readonly releaseSettleMs?: number;\n    readonly observe?: StorageObserver;\n    readonly memory?: CacheMemory;\n    readonly registerCache?: (cache: EvictableCacheLike) => CacheMemory;\n}"
               ]
             },
             {
@@ -3205,7 +3575,7 @@
               "name": "NativeBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -3246,7 +3616,7 @@
               "name": "NativeBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -3308,7 +3678,7 @@
               "name": "NativeBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface NativeBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -3344,6 +3714,13 @@
               "kind": "type",
               "declarations": [
                 "export interface OpfsRootDirectoryLike {\n    getDirectoryHandle(name: string, options?: {\n        create?: boolean;\n    }): Promise<{\n        removeEntry(name: string, options?: {\n            recursive?: boolean;\n        }): Promise<void>;\n    }>;\n}"
+              ]
+            },
+            {
+              "name": "StoreLockedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StoreLockedError extends Error {\n    readonly code = \"MINNOW_STORE_LOCKED\";\n    readonly name = \"StoreLockedError\";\n    readonly storeName: string;\n    readonly waitedMs: number;\n    constructor(storeName: string, waitedMs: number, options?: ErrorOptions);\n}"
               ]
             }
           ]
@@ -3642,7 +4019,7 @@
               "name": "CreateKyselyLiveQueriesConfig",
               "kind": "type",
               "declarations": [
-                "export interface CreateKyselyLiveQueriesConfig {\n    readonly driver: NativeLiveDriver;\n    readonly db?: QueryExecutorProvider;\n}"
+                "export interface CreateKyselyLiveQueriesConfig {\n    readonly driver: NativeLiveDriver;\n    readonly db?: QueryExecutorProvider;\n    readonly dedupe?: boolean;\n    readonly idleTimeoutMs?: number;\n}"
               ]
             },
             {
@@ -3674,10 +4051,17 @@
               ]
             },
             {
+              "name": "jsonBuildNullableObject",
+              "kind": "value",
+              "declarations": [
+                "export declare function jsonBuildNullableObject<DB, TB extends keyof DB, O extends Record<string, Expression<unknown>>>(eb: ExpressionBuilder<DB, TB>, keyColumn: ReferenceExpression<DB, TB>, object: O): ExpressionWrapper<DB, TB, JsonBuildObjectResult<O> | null>;"
+              ]
+            },
+            {
               "name": "jsonBuildObject",
               "kind": "value",
               "declarations": [
-                "export declare function jsonBuildObject<O extends Record<string, Expression<unknown>>>(object: O): RawBuilder<Simplify<{\n    [K in keyof O]: O[K] extends Expression<infer V> ? ShallowDehydrateValue<V> : never;\n}>>;"
+                "export declare function jsonBuildObject<O extends Record<string, Expression<unknown>>>(object: O): RawBuilder<JsonBuildObjectResult<O>>;"
               ]
             },
             {
@@ -3730,6 +4114,13 @@
               ]
             },
             {
+              "name": "MinnowAggregateFunction",
+              "kind": "type",
+              "declarations": [
+                "export type MinnowAggregateFunction = \"count\" | \"sum\" | \"avg\" | \"min\" | \"max\" | \"json_arrayagg\" | \"string_agg\";"
+              ]
+            },
+            {
               "name": "MinnowColumnType",
               "kind": "type",
               "declarations": [
@@ -3748,6 +4139,13 @@
               "kind": "type",
               "declarations": [
                 "export interface MinnowDialectConfig {\n    readonly driver: MinnowSqlDriver;\n    readonly schema?: SchemaDefinition<readonly AnyTable[]>;\n    readonly resultDecoding?: MinnowResultDecoding;\n}"
+              ]
+            },
+            {
+              "name": "MinnowFixedScalarFunction",
+              "kind": "type",
+              "declarations": [
+                "export type MinnowFixedScalarFunction = \"round\" | \"date_trunc\" | \"date_add\" | \"upper\" | \"lower\" | \"length\" | \"abs\" | \"trim\" | \"ltrim\" | \"rtrim\" | \"substr\" | \"replace\" | \"instr\" | \"floor\" | \"ceil\" | \"mod\" | \"power\" | \"sqrt\" | \"extract\" | \"octet_length\" | \"lpad\" | \"rpad\" | \"overlay\" | \"current_date\" | \"current_timestamp\" | \"localtime\" | \"grouping\" | \"json_value\" | \"json_query\" | \"json_exists\" | \"json_object\" | \"json_array\" | \"array\" | \"nextval\" | \"currval\" | \"random\" | \"gen_random_uuid\";"
               ]
             },
             {
@@ -3793,6 +4191,13 @@
               ]
             },
             {
+              "name": "MinnowValueScalarFunction",
+              "kind": "type",
+              "declarations": [
+                "export type MinnowValueScalarFunction = \"coalesce\" | \"nullif\" | \"greatest\" | \"least\";"
+              ]
+            },
+            {
               "name": "search",
               "kind": "value",
               "declarations": [
@@ -3813,10 +4218,17 @@
               ]
             },
             {
+              "name": "jsonBuildNullableObject",
+              "kind": "value",
+              "declarations": [
+                "export declare function jsonBuildNullableObject<DB, TB extends keyof DB, O extends Record<string, Expression<unknown>>>(eb: ExpressionBuilder<DB, TB>, keyColumn: ReferenceExpression<DB, TB>, object: O): ExpressionWrapper<DB, TB, JsonBuildObjectResult<O> | null>;"
+              ]
+            },
+            {
               "name": "jsonBuildObject",
               "kind": "value",
               "declarations": [
-                "export declare function jsonBuildObject<O extends Record<string, Expression<unknown>>>(object: O): RawBuilder<Simplify<{\n    [K in keyof O]: O[K] extends Expression<infer V> ? ShallowDehydrateValue<V> : never;\n}>>;"
+                "export declare function jsonBuildObject<O extends Record<string, Expression<unknown>>>(object: O): RawBuilder<JsonBuildObjectResult<O>>;"
               ]
             },
             {

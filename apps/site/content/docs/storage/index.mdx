@@ -19,20 +19,27 @@ In your owner worker, use `chooseBackend(database, globalThis)` from `@minnowdb/
 
 If the browser supports OPFS but a 1.0 database with the same name already exists in IndexedDB (for example, created in a context where OPFS was unavailable), `chooseBackend` refuses with `StoreConflictError` (`MINNOW_STORE_CONFLICT`) rather than silently opening an empty OPFS store over your existing data.
 
-## Deleting a database
+If IndexedDB fallback is used for a re-syncable cache where relaxed commit durability is preferred over strict per-commit fsyncs, pass `{ indexeddb: { durability: "relaxed" } }` to `chooseBackend()` (or `NativeBootOptions`). Strict durability remains the default.
 
-Use the lock-coordinated deletion helpers to remove a 1.0 database safely without racing an active tab:
+## Listing & deleting databases
+
+Use the storage management helpers to enumerate local databases and delete 1.0 or legacy 0.x stores safely without hardcoding internal namespaces:
 
 ```ts
-import { deleteDatabase } from "@minnowdb/core/storage/auto";
+import { deleteDatabase, deleteLegacyDatabase, listDatabases } from "@minnowdb/core/storage/auto";
+
+const dbs = await listDatabases();
+// [{ name: "my-app", backends: { opfs: true, indexeddb: false }, legacy: false }, ...]
 
 await deleteDatabase("my-app");
+await deleteLegacyDatabase("my-old-0x-app");
 ```
 
+- `listDatabases(platform?)` enumerates both 1.0 stores (OPFS `minnow-core/` and IndexedDB `minnow-core:*`) and verified legacy 0.x stores (`minnowdb/` and legacy 0.x IndexedDB databases), ignoring unrelated application IndexedDB databases.
 - `deleteDatabase(name, platform?, options?)` removes 1.0 data from every available persistent backend (OPFS `minnow-core/<encoded>` and/or IndexedDB `minnow-core:<name>`).
+- `deleteLegacyDatabase(name, platform?, options?)` removes only verified legacy 0.x stores for `name` (never touching 1.0 stores or unrelated IndexedDB databases).
 - Backend-specific helpers `deleteOpfsDatabase` (`@minnowdb/core/storage/opfs`) and `deleteIndexedDbDatabase` (`@minnowdb/core/storage/indexeddb`) are also available.
-- Each helper acquires the host Web Lock (`minnow:<name>:host`) and checks that no owner or client locks are active before deleting. If another tab still holds the database open past `inUseTimeoutMs`, deletion refuses cleanly instead of corrupting an active session.
-- Deletion only targets 1.0 namespaces — any 0.x database under the same name is never modified.
+- Each 1.0 deletion helper acquires the host Web Lock (`minnow:<name>:host`) and checks that no owner or client locks are active before deleting. If another tab still holds the database open past `inUseTimeoutMs`, deletion refuses cleanly instead of corrupting an active session.
 
 ## Built-in crash safety & self-healing
 
@@ -46,13 +53,13 @@ You don't need to configure manual compaction jobs, garbage collection timers, o
 
 ## Requesting persistent storage
 
-Browsers can evict origin storage under disk pressure unless persistence is granted. Ask the browser for persistent storage during app setup:
+Browsers can evict origin storage under disk pressure unless persistence is granted. Use `ensureOriginPersistence()` from `@minnowdb/core/storage/persistence` (or `@minnowdb/core/storage/auto`):
 
 ```ts
-if (navigator.storage?.persist) {
-  const granted = await navigator.storage.persist();
-  console.log("Persistent storage:", granted);
-}
+import { ensureOriginPersistence } from "@minnowdb/core/storage/persistence";
+
+const status = await ensureOriginPersistence("request"); // or "best-effort" / "required"
+console.log(status.persisted, status.reason);
 ```
 
 ## Checking integrity (`checkIntegrity()`)

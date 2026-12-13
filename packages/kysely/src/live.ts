@@ -4,7 +4,7 @@ import type {
   NativeLiveDriver,
   NativeLiveStore,
 } from "@minnowdb/core/live";
-import type { Result } from "@minnowdb/core";
+import type { Param, Result } from "@minnowdb/core";
 import type {
   AbortableQueryOptions,
   CompiledQuery,
@@ -40,6 +40,20 @@ export interface CreateKyselyLiveQueriesConfig {
    * engine and one transfer, with no round trip back to re-execute.
    */
   readonly db?: QueryExecutorProvider;
+  /**
+   * Reuse one live store per compiled SQL, parameters, and live-query mode (`live`, `changes`,
+   * `window`). Repeated calls return the same store reference, keeping React hooks stable. Idle
+   * stores with no active subscribers are evicted and closed after `idleTimeoutMs`.
+   *
+   * Setting `idleTimeoutMs` enables deduplication unless `dedupe: false` is passed explicitly.
+   */
+  readonly dedupe?: boolean;
+  /**
+   * Milliseconds an idle deduplicated store stays alive without subscribers before being evicted
+   * and closed. Defaults to `30_000` when deduplication is enabled. Use `0` to close immediately
+   * when the last subscriber unsubscribes (or on the next timer tick if never subscribed).
+   */
+  readonly idleTimeoutMs?: number;
 }
 
 /** Callable wrapper; Kysely's `$call(live)` and direct `live(query)` are equivalent. */
@@ -95,13 +109,80 @@ function resultDecoder(
   };
 }
 
+const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+
+interface DedupeEntry {
+  readonly key: string;
+  readonly store: NativeLiveStore<object>;
+  readonly originalClose: () => Promise<void>;
+  subscribers: number;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  keepAlive: (() => void) | null;
+  closed: boolean;
+  closing: Promise<void> | null;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = "";
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function encodeParam(value: Param): unknown {
+  if (value === null) return ["null"];
+  if (typeof value === "boolean") return ["bool", value];
+  if (typeof value === "number") return ["num", Object.is(value, -0) ? "-0" : String(value)];
+  if (typeof value === "bigint") return ["bigint", value.toString()];
+  if (typeof value === "string") return ["str", value];
+  if (value instanceof Date) {
+    const time = value.getTime();
+    return ["date", Number.isNaN(time) ? "NaN" : String(time)];
+  }
+  if (value instanceof Uint8Array) return ["bytes", bytesToHex(value)];
+  return ["arr", value.map(encodeParam)];
+}
+
+function encodeOptionalString(value: string | undefined): unknown {
+  return value === undefined ? ["undef"] : ["str", value];
+}
+
+function encodeOptionalNumber(value: number | undefined): unknown {
+  return value === undefined ? ["undef"] : ["num", String(value)];
+}
+
 export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): KyselyLiveQueries {
+  if (
+    config.idleTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(config.idleTimeoutMs) || config.idleTimeoutMs < 0)
+  ) {
+    throw new RangeError("Live query idleTimeoutMs must be a non-negative whole number");
+  }
+  const dedupe = config.dedupe ?? config.idleTimeoutMs !== undefined;
+  const idleTimeoutMs = config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+
   const decode = config.db === undefined ? undefined : resultDecoder(config.db);
   const stores = new Set<NativeLiveStore<object>>();
+  const cache = new Map<string, DedupeEntry>();
+  const inFlightCloses = new Set<Promise<void>>();
+  let symbolIds: Map<symbol, number> | null = null;
   let closed = false;
 
   const ensureOpen = () => {
     if (closed) throw new Error("Kysely live query group is closed");
+  };
+
+  const encodePropertyKey = (key: PropertyKey): unknown => {
+    if (typeof key === "string") return ["str", key];
+    if (typeof key === "number") return ["num", String(key)];
+    symbolIds ??= new Map();
+    let id = symbolIds.get(key);
+    if (id === undefined) {
+      id = symbolIds.size;
+      symbolIds.set(key, id);
+    }
+    return ["sym", id];
   };
 
   const track = <TStore extends NativeLiveStore<object>>(store: TStore): TStore => {
@@ -111,6 +192,109 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       stores.delete(store);
       return originalClose();
     };
+    return store;
+  };
+
+  const closeEntry = (entry: DedupeEntry): Promise<void> => {
+    if (entry.closing !== null) return entry.closing;
+    entry.closed = true;
+    if (entry.idleTimer !== null) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    if (cache.get(entry.key) === entry) {
+      cache.delete(entry.key);
+    }
+    stores.delete(entry.store);
+    const keepAlive = entry.keepAlive;
+    entry.keepAlive = null;
+    keepAlive?.();
+    const closing = entry.originalClose();
+    entry.closing = closing;
+    const settled = closing.catch(() => undefined);
+    inFlightCloses.add(settled);
+    void settled.finally(() => {
+      inFlightCloses.delete(settled);
+    });
+    return closing;
+  };
+
+  const scheduleIdle = (entry: DedupeEntry): void => {
+    if (entry.closed || entry.subscribers > 0) return;
+    if (entry.idleTimer !== null) {
+      clearTimeout(entry.idleTimer);
+    }
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = null;
+      if (entry.subscribers === 0 && !entry.closed) {
+        void closeEntry(entry).catch(() => undefined);
+      }
+    }, idleTimeoutMs);
+  };
+
+  const acquire = <TStore extends NativeLiveStore<object>>(
+    key: string | undefined,
+    create: () => TStore,
+  ): TStore => {
+    if (key === undefined) return track(create());
+    const existing = cache.get(key);
+    if (existing !== undefined && !existing.closed) {
+      if (existing.subscribers === 0) scheduleIdle(existing);
+      return existing.store as TStore;
+    }
+    const store = create();
+    const originalClose = store.close.bind(store);
+    const originalSubscribe = store.subscribe.bind(store);
+    const entry: DedupeEntry = {
+      key,
+      store,
+      originalClose,
+      subscribers: 0,
+      idleTimer: null,
+      keepAlive: null,
+      closed: false,
+      closing: null,
+    };
+    store.close = () => closeEntry(entry);
+    (store as { subscribe: NativeLiveStore<object>["subscribe"] }).subscribe = (listener) => {
+      const unsubscribe = originalSubscribe(listener);
+      if (entry.closed) {
+        unsubscribe();
+        return () => undefined;
+      }
+      if (entry.idleTimer !== null) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+      entry.subscribers += 1;
+      if (idleTimeoutMs > 0 && entry.keepAlive === null) {
+        try {
+          entry.keepAlive = originalSubscribe(() => undefined);
+        } catch (error) {
+          entry.subscribers -= 1;
+          unsubscribe();
+          scheduleIdle(entry);
+          throw error;
+        }
+      }
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        unsubscribe();
+        entry.subscribers -= 1;
+        if (entry.subscribers === 0 && !entry.closed) {
+          if (idleTimeoutMs === 0) {
+            void closeEntry(entry).catch(() => undefined);
+          } else {
+            scheduleIdle(entry);
+          }
+        }
+      };
+    };
+    cache.set(key, entry);
+    stores.add(store);
+    scheduleIdle(entry);
     return store;
   };
 
@@ -125,14 +309,18 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
   ): NativeLiveStore<KyselyLiveRow<TQuery>> => {
     ensureOpen();
     const compiled = query.compile();
-    const decodeRows = makeDecode<TQuery>(compiled);
-    return track(
-      config.driver.liveQuery<KyselyLiveRow<TQuery>>(
+    const params = kyselyQueryValues(compiled.parameters);
+    const key = dedupe
+      ? JSON.stringify(["plain", compiled.sql, params.map(encodeParam)])
+      : undefined;
+    return acquire(key, () => {
+      const decodeRows = makeDecode<TQuery>(compiled);
+      return config.driver.liveQuery<KyselyLiveRow<TQuery>>(
         compiled.sql,
-        kyselyQueryValues(compiled.parameters),
+        params,
         decodeRows === undefined ? {} : { decode: decodeRows },
-      ),
-    );
+      );
+    });
   };
 
   return Object.assign(live, {
@@ -142,18 +330,24 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
       ensureOpen();
       const compiled = query.compile();
-      const decodeRows = makeDecode<TQuery>(compiled);
-      return track(
-        config.driver.liveQuery<KyselyLiveRow<TQuery>>(
-          compiled.sql,
-          kyselyQueryValues(compiled.parameters),
-          {
-            key: options.key,
-            ...(options.table === undefined ? {} : { table: options.table }),
-            ...(decodeRows === undefined ? {} : { decode: decodeRows }),
-          },
-        ),
-      ) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
+      const params = kyselyQueryValues(compiled.parameters);
+      const key = dedupe
+        ? JSON.stringify([
+            "changes",
+            compiled.sql,
+            params.map(encodeParam),
+            encodePropertyKey(options.key),
+            encodeOptionalString(options.table),
+          ])
+        : undefined;
+      return acquire(key, () => {
+        const decodeRows = makeDecode<TQuery>(compiled);
+        return config.driver.liveQuery<KyselyLiveRow<TQuery>>(compiled.sql, params, {
+          key: options.key,
+          ...(options.table === undefined ? {} : { table: options.table }),
+          ...(decodeRows === undefined ? {} : { decode: decodeRows }),
+        });
+      }) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
     },
     window: <TQuery extends KyselyWindowSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
       query: TQuery,
@@ -185,19 +379,27 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       let windowed = query.limit(options.limit);
       if (options.offset !== undefined) windowed = windowed.offset(options.offset);
       const compiled = windowed.compile();
-      const decodeRows = makeDecode<TQuery>(compiled);
-      return track(
-        config.driver.liveQuery<KyselyLiveRow<TQuery>>(
-          compiled.sql,
-          kyselyQueryValues(compiled.parameters),
-          {
-            key: options.key,
-            maxRows: options.limit,
-            ...(options.table === undefined ? {} : { table: options.table }),
-            ...(decodeRows === undefined ? {} : { decode: decodeRows }),
-          },
-        ),
-      ) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
+      const params = kyselyQueryValues(compiled.parameters);
+      const key = dedupe
+        ? JSON.stringify([
+            "window",
+            compiled.sql,
+            params.map(encodeParam),
+            encodePropertyKey(options.key),
+            options.limit,
+            encodeOptionalNumber(options.offset),
+            encodeOptionalString(options.table),
+          ])
+        : undefined;
+      return acquire(key, () => {
+        const decodeRows = makeDecode<TQuery>(compiled);
+        return config.driver.liveQuery<KyselyLiveRow<TQuery>>(compiled.sql, params, {
+          key: options.key,
+          maxRows: options.limit,
+          ...(options.table === undefined ? {} : { table: options.table }),
+          ...(decodeRows === undefined ? {} : { decode: decodeRows }),
+        });
+      }) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
     },
     refresh: async () => {
       ensureOpen();
@@ -205,9 +407,16 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     },
     close: async () => {
       closed = true;
+      for (const entry of cache.values()) {
+        if (entry.idleTimer !== null) {
+          clearTimeout(entry.idleTimer);
+          entry.idleTimer = null;
+        }
+      }
+      cache.clear();
       const current = [...stores];
       stores.clear();
-      await Promise.all(current.map((store) => store.close()));
+      await Promise.all([...current.map((store) => store.close()), ...inFlightCloses]);
     },
   });
 }

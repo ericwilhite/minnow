@@ -23,12 +23,14 @@ Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/r
   `ALTER TABLE ... ALTER COLUMN`, keyless SQL `UPDATE`/`DELETE`, `VARCHAR(n)` length enforcement,
   POSIX regex & `SIMILAR TO`, SQL/JSON 2023 (`JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`,
   `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`), arrays with 1-based subscripts,
-  `||` concatenation, and O(1) `= ANY($1)` / `> ALL($1)`, `GROUPING SETS`/`ROLLUP`/`CUBE`, general
-  recursive CTEs, ordered-set aggregates, `SERIAL` / `IDENTITY` / `nextval` / `currval` sequences
-  (including `ALTER TABLE … ADD COLUMN` on empty tables; non-empty tables return `0A000`),
-  consistent PostgreSQL lowercase folding for unquoted SQL identifiers across DDL and DML (quote
-  camelCase Schema DSL identifiers in raw SQL writes/DDL), and PostgreSQL-verified math, text,
-  cast, and temporal/timezone functions.
+  `||` concatenation, O(1) `= ANY($1)` / `> ALL($1)` with dynamic index lookups (`keyLookup`) on
+  parameterized `col = ANY($1)` predicates over primary-key and secondary indexes, `GROUPING SETS`
+  / `ROLLUP` / `CUBE`, general recursive CTEs, ordered-set aggregates, `SERIAL` / `IDENTITY` /
+  `nextval` / `currval` sequences (including `ALTER TABLE … ADD COLUMN` on empty tables; non-empty
+  tables return `0A000`), consistent PostgreSQL lowercase folding for unquoted SQL identifiers
+  across DDL and DML (quoted identifiers match exact case — note this differs from 0.x's
+  case-insensitive quoted lookup, so quote camelCase Schema DSL identifiers as declared), and
+  PostgreSQL-verified math, text, cast, and temporal/timezone functions.
 - **Stored-format reset (breaking):** 1.0 starts a new stored-format chain. Opening a 0.x database
   name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without mutating
   the 0.x store. Starting with 1.0.0, all future format changes upgrade automatically on open.
@@ -38,12 +40,17 @@ Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/r
   microsecond ISO 8601 `string`, `BYTEA` (declared via `column.bytea()` in the schema DSL) returns
   `Uint8Array`, and SQL arrays return JS arrays.
 - **Direct batch CRUD, triggers, integrity, deletion & snapshots:** Added `insert`/`upsert`/`update`/`delete`
-  batch methods with `ColumnarInput`, inline `BEGIN ... END` row triggers with PostgreSQL `AFTER`
-  - FK ordering, live `checkIntegrity()` (storage + streaming logical index verification), online
-    atomic `reindex()`, `memoryStats()`, `storageStats()`, wire-serialized `migrate()`, streaming
-    portable snapshots (`exportSnapshot`/`importSnapshot` + O(1) `readSnapshotSummary()`), and
-    lock-coordinated 1.0 storage deletion helpers (`deleteDatabase`, `deleteOpfsDatabase`,
-    `deleteIndexedDbDatabase`) plus `StoreConflictError` protection.
+  batch methods with `ColumnarInput` and guarded `upsert(..., { conflictWhere })`, single-pass
+  circular foreign-key creation in `migrate()`, inline `BEGIN ... END` row triggers with PostgreSQL
+  `AFTER` - FK ordering, live `checkIntegrity()` (storage + streaming logical index verification),
+  online atomic `reindex()`, `memoryStats()`, `storageStats()`, wire-serialized `migrate()`,
+  `onStatusChange()` client status subscriptions, `classifyError()`, `StoreLockedError`, optional
+  IndexedDB `durability: "relaxed"`, `ensureOriginPersistence` (`@minnowdb/core/storage/persistence`),
+  streaming portable snapshots (`exportSnapshot`/`importSnapshot` + O(1) `readSnapshotSummary()`),
+  and lock-coordinated 1.0 storage helpers (`listDatabases`, `deleteDatabase`,
+  `deleteLegacyDatabase`, `deleteOpfsDatabase`, `deleteIndexedDbDatabase`) plus `StoreConflictError`
+  protection. `@minnowdb/kysely` adds `jsonBuildNullableObject`, optional deduplicated/idle-TTL
+  live queries (`dedupe`, `idleTimeoutMs`), and exported SQL function-name unions.
 - **Clean 1.0 exports & removed 0.x features:** Retired 0.x-only subpaths and `keyForwardRetentionMs`
   / `mergeKey` / `resolveKey` — `UPDATE` on primary keys still cascades declared foreign keys
   atomically — and removed manual 0.x compaction/GC configuration knobs. Added parser-only

@@ -91,6 +91,11 @@
           "description": "Worker-only OPFS durable storage backend."
         },
         {
+          "subpath": "./storage/persistence",
+          "audience": "application",
+          "description": "Origin-level browser storage eviction protection helper."
+        },
+        {
           "subpath": "./worker/auto",
           "audience": "runtime",
           "description": "Dedicated-worker owner host bundling automatic OPFS + IndexedDB selection."

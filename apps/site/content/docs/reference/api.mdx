@@ -7,35 +7,36 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 
 ### `@minnowdb/core`
 
-| Subpath                                  | Purpose                                                                                                                                             |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@minnowdb/core`                         | `MinnowDatabase`, `MinnowDatabaseClient`, schema DSL (`table`, `column`, `view`, `schema`), temporal helpers, `parseJson`, and typed error classes. |
-| `@minnowdb/core/client`                  | Lightweight browser client (`connectNativeWorkerClient`, `connectNativeClient`, `MinnowDatabaseClient`) with zero engine or storage code.           |
-| `@minnowdb/core/worker/auto`             | `installNativeOwnerWorker` + `chooseBackend` (OPFS with automatic IndexedDB fallback).                                                              |
-| `@minnowdb/core/worker/opfs`             | `installNativeOwnerWorker` + `createOpfsBackend`.                                                                                                   |
-| `@minnowdb/core/worker/indexeddb`        | `installNativeOwnerWorker` + `createIndexedDbBackend`.                                                                                              |
-| `@minnowdb/core/worker/memory`           | `installNativeOwnerWorker` + `MemoryBackend`.                                                                                                       |
-| `@minnowdb/core/broker`                  | `installNativeBroker` for your multi-tab SharedWorker broker.                                                                                       |
-| `@minnowdb/core/storage/auto`            | `chooseBackend`, `deleteDatabase`, `StoreConflictError`, `LegacyDataError`.                                                                         |
-| `@minnowdb/core/storage/opfs`            | `createOpfsBackend`, `deleteOpfsDatabase`, OPFS backend options.                                                                                    |
-| `@minnowdb/core/storage/indexeddb`       | `createIndexedDbBackend`, `deleteIndexedDbDatabase`, IndexedDB backend options.                                                                     |
-| `@minnowdb/core/storage/memory`          | `MemoryBackend` (for tests and ephemeral workloads).                                                                                                |
-| `@minnowdb/core/storage/contracts`       | `StorageBackend`, `StoreSession`, `OwnerLease`, `AcquireOptions` types.                                                                             |
-| `@minnowdb/core/snapshots`               | `SnapshotClient`, `readSnapshotSummary`, snapshot types, and snapshot error classes.                                                                |
-| `@minnowdb/core/live`                    | `NativeLiveStore`, `NativeKeyedLiveStore`, and live-snapshot types.                                                                                 |
-| `@minnowdb/core/schema`                  | Schema DSL and migration planner (`table`, `column`, `view`, `schema`, `planMigration`).                                                            |
-| `@minnowdb/core/json`                    | `parseJson` helper.                                                                                                                                 |
-| `@minnowdb/core/query`                   | Parser-only SQL syntax checking (`compileStatement`, `compileQuery`, `SqlCompileError`) without the execution engine.                               |
-| `@minnowdb/core/sql-feature-matrix.json` | Machine-readable PostgreSQL compatibility matrix.                                                                                                   |
+| Subpath                                  | Purpose                                                                                                                                                             |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@minnowdb/core`                         | `MinnowDatabase`, `MinnowDatabaseClient`, schema DSL (`table`, `column`, `view`, `schema`), temporal helpers, `parseJson`, and typed error classes.                 |
+| `@minnowdb/core/client`                  | Lightweight browser client (`connectNativeWorkerClient`, `connectNativeClient`, `MinnowDatabaseClient`) with zero engine or storage code.                           |
+| `@minnowdb/core/worker/auto`             | `installNativeOwnerWorker` + `chooseBackend` (OPFS with automatic IndexedDB fallback).                                                                              |
+| `@minnowdb/core/worker/opfs`             | `installNativeOwnerWorker` + `createOpfsBackend`.                                                                                                                   |
+| `@minnowdb/core/worker/indexeddb`        | `installNativeOwnerWorker` + `createIndexedDbBackend`.                                                                                                              |
+| `@minnowdb/core/worker/memory`           | `installNativeOwnerWorker` + `MemoryBackend`.                                                                                                                       |
+| `@minnowdb/core/broker`                  | `installNativeBroker` for your multi-tab SharedWorker broker.                                                                                                       |
+| `@minnowdb/core/storage/auto`            | `chooseBackend`, `listDatabases`, `deleteDatabase`, `deleteLegacyDatabase`, `ensureOriginPersistence`, `StoreConflictError`, `StoreLockedError`, `LegacyDataError`. |
+| `@minnowdb/core/storage/opfs`            | `createOpfsBackend`, `deleteOpfsDatabase`, `StoreLockedError`, OPFS backend options.                                                                                |
+| `@minnowdb/core/storage/persistence`     | `ensureOriginPersistence`, `OriginPersistenceRequiredError`, persistence policy types.                                                                              |
+| `@minnowdb/core/storage/indexeddb`       | `createIndexedDbBackend`, `deleteIndexedDbDatabase`, IndexedDB backend options.                                                                                     |
+| `@minnowdb/core/storage/memory`          | `MemoryBackend` (for tests and ephemeral workloads).                                                                                                                |
+| `@minnowdb/core/storage/contracts`       | `StorageBackend`, `StoreSession`, `OwnerLease`, `AcquireOptions` types.                                                                                             |
+| `@minnowdb/core/snapshots`               | `SnapshotClient`, `readSnapshotSummary`, snapshot types, and snapshot error classes.                                                                                |
+| `@minnowdb/core/live`                    | `NativeLiveStore`, `NativeKeyedLiveStore`, and live-snapshot types.                                                                                                 |
+| `@minnowdb/core/schema`                  | Schema DSL and migration planner (`table`, `column`, `view`, `schema`, `planMigration`).                                                                            |
+| `@minnowdb/core/json`                    | `parseJson` helper.                                                                                                                                                 |
+| `@minnowdb/core/query`                   | Parser-only SQL syntax checking (`compileStatement`, `compileQuery`, `SqlCompileError`) without the execution engine.                                               |
+| `@minnowdb/core/sql-feature-matrix.json` | Machine-readable PostgreSQL compatibility matrix.                                                                                                                   |
 
 ### Companion packages
 
-| Package              | Main exports                                                                                                                                       |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@minnowdb/kysely`   | `createKysely`, `MinnowDialect`, `createKyselyLiveQueries`, `jsonArrayFrom`, `jsonObjectFrom`, `jsonBuildObject`, `search`, `InferKyselyDatabase`. |
-| `@minnowdb/react`    | `useLiveQuery`, `useSuspenseLiveQuery`, `useLiveSelector`.                                                                                         |
-| `@minnowdb/devtools` | `mountMinnowDevtools`, `createDevtools`, `defineMinnowDevtools`, `MinnowDevtoolsElement`.                                                          |
-| `@minnowdb/export`   | `streamCsv`, `streamNdjson`.                                                                                                                       |
+| Package              | Main exports                                                                                                                                                                                       |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@minnowdb/kysely`   | `createKysely`, `MinnowDialect`, `createKyselyLiveQueries`, `jsonArrayFrom`, `jsonObjectFrom`, `jsonBuildObject`, `jsonBuildNullableObject`, `search`, `InferKyselyDatabase`, SQL function unions. |
+| `@minnowdb/react`    | `useLiveQuery`, `useSuspenseLiveQuery`, `useLiveSelector`.                                                                                                                                         |
+| `@minnowdb/devtools` | `mountMinnowDevtools`, `createDevtools`, `defineMinnowDevtools`, `MinnowDevtoolsElement`.                                                                                                          |
+| `@minnowdb/export`   | `streamCsv`, `streamNdjson`.                                                                                                                                                                       |
 
 ---
 
@@ -51,6 +52,7 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 | `connectNativeWorkerClient(options)`                                                                   | Connects to a multi-tab owner worker (with optional SharedWorker broker).                                                                         |
 | `db.ready()`                                                                                           | Resolves once the owner is connected and ready; rejects immediately on terminal startup errors (`LegacyDataError`, `StoreCorruptionError`, etc.). |
 | `db.status`                                                                                            | `"connecting" \| "ready" \| "reconnecting" \| "unresponsive" \| "superseded" \| "closed"`.                                                        |
+| `db.onStatusChange(listener)`                                                                          | Subscribes to status transitions (returns an unsubscribe function); ideal for global unresponsive/superseded handling.                            |
 | `db.close()`                                                                                           | Flushes pending work, closes sessions, and terminates any hosted worker cleanly.                                                                  |
 
 ### SQL & batch operations
@@ -63,7 +65,7 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 | `db.prepare(sql, options?)`                                         | Compiles a statement once for repeated `.query()` / `.execute()` / `.cursor()` calls.      |
 | `db.transaction(body, { readOnly?, signal? })`                      | Runs `body(tx)` atomically on a dedicated session; commits on return, rolls back on throw. |
 | `db.insert(table, rows, { ignoreConflicts?, returning?, signal? })` | Typed batch insert (`Record<string, Param>[]` or `ColumnarInput`).                         |
-| `db.upsert(table, rows, { returning?, signal? })`                   | Typed batch upsert by primary key.                                                         |
+| `db.upsert(table, rows, { conflictWhere?, returning?, signal? })`   | Typed batch upsert by primary key with optional existing-row `conflictWhere` guard.        |
 | `db.update(table, rows, { returning?, signal? })`                   | Typed partial batch update by primary key.                                                 |
 | `db.delete(table, rows, { returning?, signal? })`                   | Typed batch delete by primary key.                                                         |
 
