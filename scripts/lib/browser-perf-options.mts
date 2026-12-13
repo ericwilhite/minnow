@@ -118,11 +118,32 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
             ? ANALYTICS_DATASETS.filter((d) => !SMOKE_DATASETS.includes(d.id))
             : scale.split(",").map(analyticsDataset);
 
+  /** Point cells that require legacy `autoCompact: false` / explicit `compactTable()` controls. */
+  const NEXT_UNSUPPORTED_POINT_CELLS = new Set<PointCellName>([
+    "pk_read_compacted",
+    "pk_read_after_2k_writes",
+  ]);
+
+  const availablePointCells =
+    minnowVariant === "legacy"
+      ? POINT_CELLS
+      : POINT_CELLS.filter((cell) => !NEXT_UNSUPPORTED_POINT_CELLS.has(cell));
+  if (minnowVariant !== "legacy" && suite !== "analytics") {
+    for (const unsupported of NEXT_UNSUPPORTED_POINT_CELLS) {
+      if (only.length > 0 && matchesOnly(`point/${unsupported}`, only)) {
+        throw new Error(
+          `${unsupported} requires legacy autoCompact:false / explicit compactTable() (unsupported on ${minnowVariant})`,
+        );
+      }
+    }
+  }
   const includeAnalytics = (cell: AnalyticsCell): boolean => matchesOnly(cell.id, only);
-  const includePoint = (cell: PointCellName): boolean => matchesOnly(`point/${cell}`, only);
-  const pointSelected = suite !== "analytics" && POINT_CELLS.some(includePoint);
+  const includePoint = (cell: PointCellName): boolean =>
+    (minnowVariant === "legacy" || !NEXT_UNSUPPORTED_POINT_CELLS.has(cell)) &&
+    matchesOnly(`point/${cell}`, only);
+  const pointSelected = suite !== "analytics" && availablePointCells.some(includePoint);
   const selected = [
-    ...(pointSelected ? POINT_CELLS.filter(includePoint).map((c) => `point/${c}`) : []),
+    ...(pointSelected ? availablePointCells.filter(includePoint).map((c) => `point/${c}`) : []),
     ...datasets.flatMap((d) =>
       analyticsCells(d)
         .filter(includeAnalytics)

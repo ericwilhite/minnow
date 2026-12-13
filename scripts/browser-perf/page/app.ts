@@ -78,10 +78,14 @@ export interface Engine {
   createTable?(name: string, columns: readonly MinnowColumn[], primaryKey?: string): Promise<void>;
   /** Minnow 1.0 only: storage statistics for settling. */
   storageStats?(): Promise<{
+    readonly appliedLsn: number;
+    readonly durableLsn: number;
     readonly memtableBytes: number;
     readonly frozenMemtables: number;
+    readonly frozenMemtableBytes: number;
     readonly levelZeroRuns: number;
     readonly garbageBytes: number;
+    readonly backpressure: boolean;
   }>;
   close(): Promise<void>;
   /** Stops the engine's workers at once; used when a deadline fires. */
@@ -1151,8 +1155,9 @@ async function pointCompact(input: {
 }): Promise<{ ms: number; result: unknown }> {
   const started = performance.now();
   if (engine().kind === "minnow" && MINNOW_VARIANT !== "legacy") {
-    const stats = await engine().storageStats?.();
-    return { ms: performance.now() - started, result: stats ?? "auto-managed" };
+    throw new Error(
+      "next/ does not expose explicit point compaction (maintenance is background-managed)",
+    );
   }
   const result =
     engine().kind === "minnow" ? await minnowClient().compactTable(input.table) : "not applicable";
@@ -1160,19 +1165,24 @@ async function pointCompact(input: {
 }
 
 /**
- * Waits for Minnow's background maintenance to finish: no compaction or collection job active,
- * collection neither running nor requested, and the store's footprint unchanged for ten
- * observations 250 ms apart. The same rule the Node gate uses for its settled shapes. Other
- * engines have no background work and settle at once.
+ * Waits for Minnow's background maintenance to finish:
+ * - On legacy Minnow: no compaction or collection job active, collection neither running nor
+ *   requested, and the store's footprint unchanged for ten observations 250 ms apart.
+ * - On 1.0 (`next-*`): durability caught up (`durableLsn === appliedLsn`), no backpressure or
+ *   frozen memtables, and `storageStats()` footprint unchanged for ten observations 200 ms apart.
+ *   Note: `storageStats()` does not expose internal merge-task activity directly, so the 2 s
+ *   quiet window guards against catching an in-flight L0 merge.
+ * Other engines have no background work and settle at once.
  */
 async function settle(input: {
   timeoutMs: number;
 }): Promise<{ settledMs: number; footprint: string; observable: boolean }> {
   const started = performance.now();
-  if (engine().kind !== "minnow") return { settledMs: 0, footprint: "", observable: true };
+  const currentEngine = engine();
+  if (currentEngine.kind !== "minnow") return { settledMs: 0, footprint: "", observable: true };
   if (MINNOW_VARIANT !== "legacy") {
-    const readStats = engine().storageStats;
-    if (readStats === undefined) return { settledMs: 0, footprint: "", observable: false };
+    if (currentEngine.storageStats === undefined)
+      return { settledMs: 0, footprint: "", observable: false };
     let previous = "";
     let quiet = 0;
     for (;;) {
@@ -1182,21 +1192,30 @@ async function settle(input: {
         );
       }
       await new Promise((resolve) => setTimeout(resolve, 200));
-      const stats = await readStats();
-      if (stats.frozenMemtables > 0) {
+      const stats = await currentEngine.storageStats();
+      if (
+        stats.frozenMemtables > 0 ||
+        stats.frozenMemtableBytes > 0 ||
+        stats.durableLsn < stats.appliedLsn ||
+        stats.backpressure
+      ) {
         quiet = 0;
         previous = "";
         continue;
       }
       const footprint = JSON.stringify([
+        stats.appliedLsn,
+        stats.durableLsn,
         stats.memtableBytes,
+        stats.frozenMemtables,
+        stats.frozenMemtableBytes,
         stats.levelZeroRuns,
         stats.garbageBytes,
       ]);
       quiet = footprint === previous ? quiet + 1 : 0;
       previous = footprint;
-      if (quiet >= 5)
-        return { settledMs: performance.now() - started - 1000, footprint, observable: true };
+      if (quiet >= 10)
+        return { settledMs: performance.now() - started - 2000, footprint, observable: true };
     }
   }
   const client = minnowClient();

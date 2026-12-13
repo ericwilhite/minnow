@@ -68,34 +68,56 @@ export async function openNext(
       ? () => new SharedWorker("/next-broker.js", { type: "module" }).port
       : null;
 
-  for (let index = 0; index < connections; index++) {
-    const client: MinnowDatabaseClient = connectNativeWorkerClient({
-      database: name,
-      locks: navigator.locks as unknown as WebLockManager,
-      openBroker,
-      context: () => ({
-        kind: "page",
-        visible: true,
+  const closeAll = async (): Promise<void> => {
+    const followers = clients.slice(1);
+    const primaryClient = clients[0];
+    await Promise.race([
+      (async () => {
+        if (followers.length > 0) {
+          await Promise.all(followers.map((c) => c.close().catch(() => undefined)));
+        }
+        if (primaryClient !== undefined) {
+          await primaryClient.close().catch(() => undefined);
+        }
+      })(),
+      new Promise((resolve) => setTimeout(resolve, 20_000)),
+    ]);
+    for (const worker of workers) worker.terminate();
+  };
+
+  try {
+    for (let index = 0; index < connections; index++) {
+      const client: MinnowDatabaseClient = connectNativeWorkerClient({
+        database: name,
+        locks: navigator.locks as unknown as WebLockManager,
+        openBroker,
+        context: () => ({
+          kind: "page",
+          visible: true,
+          platform: { mobile: false },
+          superseded: false,
+        }),
         platform: { mobile: false },
-        superseded: false,
-      }),
-      platform: { mobile: false },
-      createOwnerWorker: () => {
-        const worker = new Worker(`/next-worker.js?store=${store}`, { type: "module" });
-        watchWorker(worker);
-        workers.push(worker);
-        return worker;
-      },
-      settings: { memoryLimitBytes, durability },
-      onOwnerError: (event) => {
-        const message = `${event.kind} ${event.context}: ${event.error.name}: ${event.error.message}`;
-        reportWorkerFault(message);
-        ownerErrors.push(message.slice(0, 500));
-        console.log(`minnow-worker-error ${message.slice(0, 300)}`);
-      },
-    });
-    await client.ready();
-    clients.push(client);
+        createOwnerWorker: () => {
+          const worker = new Worker(`/next-worker.js?store=${store}`, { type: "module" });
+          watchWorker(worker);
+          workers.push(worker);
+          return worker;
+        },
+        settings: { memoryLimitBytes, durability },
+        onOwnerError: (event) => {
+          const message = `${event.kind} ${event.context}: ${event.error.name}: ${event.error.message}`;
+          reportWorkerFault(message);
+          ownerErrors.push(message.slice(0, 500));
+          console.log(`minnow-worker-error ${message.slice(0, 300)}`);
+        },
+      });
+      clients.push(client);
+      await client.ready();
+    }
+  } catch (error) {
+    await closeAll();
+    throw error;
   }
 
   const primary = clients[0];
@@ -146,14 +168,11 @@ export async function openNext(
       return primary.storageStats();
     },
     async close() {
-      await Promise.race([
-        Promise.all(clients.map((c) => c.close().catch(() => undefined))),
-        new Promise((resolve) => setTimeout(resolve, 20_000)),
-      ]);
-      for (const worker of workers) worker.terminate();
+      await closeAll();
     },
     kill() {
       for (const worker of workers) worker.terminate();
+      for (const client of clients) void client.close().catch(() => undefined);
     },
   };
 }

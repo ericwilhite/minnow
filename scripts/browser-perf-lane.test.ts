@@ -683,6 +683,13 @@ describe("lane options", () => {
       const point = laneOptions([`--minnow=${variant}`, "--suite=point"]);
       expect(point.pointSelected).toBe(true);
       expect(point.selected.every((cell) => cell.startsWith("point/"))).toBe(true);
+      expect(point.selected).not.toContain("point/pk_read_compacted");
+      expect(point.selected).not.toContain("point/pk_read_after_2k_writes");
+      for (const unsupported of ["pk_read_compacted", "pk_read_after_2k_writes"]) {
+        expect(() =>
+          laneOptions([`--minnow=${variant}`, "--suite=point", `--only=${unsupported}`]),
+        ).toThrow(`unsupported on ${variant}`);
+      }
       const all = laneOptions([`--minnow=${variant}`, "--suite=all"]);
       expect(all.pointSelected).toBe(true);
       expect(all.selected.some((cell) => cell.startsWith("point/"))).toBe(true);
