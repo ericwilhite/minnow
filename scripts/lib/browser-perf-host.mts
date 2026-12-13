@@ -211,8 +211,19 @@ export function rendererProcesses(profileDirectory: string): number[] {
 export function diskBytes(directory: string): number {
   if (!existsSync(directory)) return 0;
   const run = (flags: string, scale: number): number =>
-    Number(execFileSync("du", [flags, directory], { encoding: "utf8" }).split("\t")[0] ?? 0) *
-    scale;
+    Number(
+      execFileSync("du", [flags, directory], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).split("\t")[0] ?? 0,
+    ) * scale;
+  if (process.platform === "darwin") {
+    try {
+      return run("-sk", 1024);
+    } catch {
+      return 0;
+    }
+  }
   try {
     return run("-sb", 1);
   } catch {

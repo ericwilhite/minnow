@@ -66,7 +66,7 @@ export function packageVersion(name: string): string {
 export async function buildPage(outDirectory: string): Promise<void> {
   const coreDist = path.join(repoRoot, "packages/core/dist/engine/client.js");
   if (!existsSync(coreDist))
-    throw new Error("packages/core/dist is missing; run `npx tsc -b packages/core` first");
+    throw new Error("packages/core/dist is missing; run `pnpm exec tsc -b packages/core` first");
   mkdirSync(outDirectory, { recursive: true });
   await build({
     entryPoints: {
@@ -74,6 +74,7 @@ export async function buildPage(outDirectory: string): Promise<void> {
       "minnow-worker": path.join(pageSources, "minnow-worker.ts"),
       // The 1.0 rebuild's owner worker, bundled from source: next/ has no package export yet.
       "next-worker": path.join(pageSources, "next-worker.ts"),
+      "next-broker": path.join(pageSources, "next-broker.ts"),
       "sqlite-worker": path.join(pageSources, "sqlite-worker.ts"),
       "pglite-worker": path.join(pageSources, "pglite-worker.ts"),
     },

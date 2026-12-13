@@ -74,12 +74,11 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
   const minnowVariant = (option("minnow") ?? "legacy") as MinnowVariant;
   if (!MINNOW_VARIANTS.includes(minnowVariant))
     throw new Error(`--minnow must be one of ${MINNOW_VARIANTS.join(", ")}`);
-  // The point suite is not wired for the rebuild yet: it defaults to analytics, and only that.
+  // Rebuild variants default to analytics (keeping existing CI commands unchanged) and also
+  // support --suite=point and --suite=all via the SharedWorker broker.
   const suite = option("suite") ?? (minnowVariant === "legacy" ? "all" : "analytics");
   if (suite !== "point" && suite !== "analytics" && suite !== "all")
     throw new Error(`--suite must be point, analytics or all`);
-  if (minnowVariant !== "legacy" && suite !== "analytics")
-    throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
   if (minnowVariant !== "legacy" && flag("with-sqlite"))
     throw new Error("--with-sqlite is available only with --minnow=legacy");
   if (minnowVariant === "legacy" && flag("with-competitors"))
