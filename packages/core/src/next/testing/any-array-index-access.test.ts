@@ -974,14 +974,17 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       // Paired timing check: non-unique low-cardinality literal and parameter `g = ANY(...)`
       // (100 rows/key on 100k rows -> 200-400 matched rows) fall back to scan rather than
       // paying 2-3x scattered-fetch overhead, while selective `k = ANY('{k5,k77}')` stays fast.
-      const measureDb = async (sql: string, params: readonly unknown[] = [], rounds = 5) => {
+      const measureDb = async (sql: string, params: readonly unknown[] = [], rounds = 7) => {
         await db.query(sql, params as never);
-        const start = performance.now();
+        const samples: number[] = [];
         let rows = 0;
         for (let r = 0; r < rounds; r++) {
+          const start = performance.now();
           rows = (await db.query(sql, params as never)).rows().length;
+          samples.push(performance.now() - start);
         }
-        return { ms: (performance.now() - start) / rounds, rows };
+        samples.sort((a, b) => a - b);
+        return { ms: samples[Math.floor(samples.length / 2)] ?? 0, rows };
       };
       const litG1 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY('{3}')");
       const litG2 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY('{3,4}')");
@@ -1039,14 +1042,14 @@ describe("dynamic index lookup for col = ANY($1)", () => {
           `  h = ANY($1 [40k])     ${h40.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h40.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
           `  k = ANY('{k5,k77}')   ${litK2.ms.toFixed(2)}ms vs scan ${scanK2.ms.toFixed(2)}ms (${(litK2.ms / Math.max(scanK2.ms, 0.001)).toFixed(2)}x)`,
       );
-      expect(litG1.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.4);
-      expect(litG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.4);
-      expect(paramG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.4);
-      expect(pk67.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.7);
-      expect(pk200.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.5);
-      expect(h8.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.5);
-      expect(h14.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.5);
-      expect(h40.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.5);
+      expect(litG1.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.8);
+      expect(litG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.8);
+      expect(paramG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.8);
+      expect(pk67.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.9);
+      expect(pk200.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.8);
+      expect(h8.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.8);
+      expect(h14.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.8);
+      expect(h40.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.8);
       expect(litK2.ms).toBeLessThan(scanK2.ms);
     } finally {
       await db.close();

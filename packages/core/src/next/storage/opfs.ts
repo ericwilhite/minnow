@@ -659,18 +659,25 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
           closeAll([file]);
         }
       };
+      let lastBusyError: unknown = null;
       const inspect = async (): Promise<OwnerIdentity> => {
         let delay = 1;
         for (;;) {
           try {
-            return await readInspect();
+            const identity = await readInspect();
+            lastBusyError = null;
+            return identity;
           } catch (error) {
             if (!isBusyError(error)) throw error;
+            lastBusyError = error;
             // Some engines deny even read-only Blob snapshots while a SAH is held. A names
             // snapshot supplies only the immutable target hint; owned handles still do the CAS.
             const held = await options.locks.query?.();
             const hinted = identityFromNames(options.name, held ?? []);
-            if (hinted !== undefined) return hinted;
+            if (hinted !== undefined) {
+              lastBusyError = null;
+              return hinted;
+            }
             if (Date.now() + delay > acquireDeadline) {
               throw acquire.steal === true || held === undefined
                 ? new OwnerUnresponsiveError(timeoutMs)
@@ -683,45 +690,64 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
           }
         }
       };
-      const { authority, opened } = await acquireNative(
-        options.locks,
-        options.name,
-        inspect,
-        async (expected, next, deadline) => {
-          const beforeMutation = () => {
-            if (Date.now() > deadline) throw new OwnerUnresponsiveError(timeoutMs);
-          };
-          let delay = 1;
-          for (;;) {
-            requireIdentity(await inspect(), expected);
-            beforeMutation();
-            try {
-              return await openFiles(
-                options.directory,
-                options.name,
-                expected,
-                next,
-                beforeMutation,
-              );
-            } catch (error) {
-              if (!isBusyError(error)) throw error;
-              // A busy open can outlive the pre-fence snapshot while a healthy owner recovers.
+      let authority: NativeAuthority;
+      let opened: OpenFiles;
+      try {
+        ({ authority, opened } = await acquireNative(
+          options.locks,
+          options.name,
+          inspect,
+          async (expected, next, deadline) => {
+            const beforeMutation = () => {
+              if (Date.now() > deadline) throw new OwnerUnresponsiveError(timeoutMs);
+            };
+            let delay = 1;
+            for (;;) {
               requireIdentity(await inspect(), expected);
-              if (Date.now() + delay > deadline) {
-                throw acquire.steal === true
-                  ? new OwnerUnresponsiveError(timeoutMs)
-                  : new StoreLockedError(options.name, timeoutMs, { cause: error });
+              beforeMutation();
+              try {
+                const files = await openFiles(
+                  options.directory,
+                  options.name,
+                  expected,
+                  next,
+                  beforeMutation,
+                );
+                lastBusyError = null;
+                return files;
+              } catch (error) {
+                if (!isBusyError(error)) throw error;
+                lastBusyError = error;
+                // A busy open can outlive the pre-fence snapshot while a healthy owner recovers.
+                requireIdentity(await inspect(), expected);
+                if (Date.now() + delay > deadline) {
+                  throw acquire.steal === true
+                    ? new OwnerUnresponsiveError(timeoutMs)
+                    : new StoreLockedError(options.name, timeoutMs, { cause: error });
+                }
+                await new Promise<void>((resolve) => {
+                  setTimeout(resolve, delay);
+                });
+                delay = Math.min(delay * 2, 100);
               }
-              await new Promise<void>((resolve) => {
-                setTimeout(resolve, delay);
-              });
-              delay = Math.min(delay * 2, 100);
             }
+          },
+          (files) => closeAll(files.handles),
+          acquire,
+        ));
+      } catch (error) {
+        if (
+          error instanceof OwnerUnresponsiveError &&
+          lastBusyError !== null &&
+          acquire.steal !== true
+        ) {
+          const held = await options.locks.query?.();
+          if (held !== undefined && identityFromNames(options.name, held) === undefined) {
+            throw new StoreLockedError(options.name, timeoutMs, { cause: lastBusyError });
           }
-        },
-        (files) => closeAll(files.handles),
-        acquire,
-      );
+        }
+        throw error;
+      }
       const lease = new OpfsLease(authority, opened, options.observe ?? null);
       leases.add(lease);
       return lease;
