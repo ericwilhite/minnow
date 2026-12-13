@@ -235,13 +235,15 @@ describe("1.0 quantified array comparisons (= ANY, > ALL, <> ALL) and array para
   it("enforces governor admission on large constant array caches (53200)", async () => {
     const db = await openMinnow(24 * 1024 * 1024);
     try {
-      await db.execute("CREATE TABLE tiny (id INT PRIMARY KEY)");
-      await db.execute("INSERT INTO tiny VALUES (1), (2), (3)");
-      // 700k ints: parameter is ~2.8 MiB (fits), while the 2x scan lookup cache (~22.4 MiB) exceeds the 24 MiB cap.
+      await db.execute("CREATE TABLE tiny (id INT PRIMARY KEY, v INT)");
+      await db.execute("INSERT INTO tiny VALUES (1, 1), (2, 2), (3, 3)");
+      // 700k ints: parameter is ~2.8 MiB (fits), while the 2x scan lookup cache (~22.4 MiB) exceeds the 24 MiB cap
+      // on an unindexed scan predicate; the indexed primary-key lookup streams in O(1) key scratch and succeeds.
       const huge = Array.from({ length: 700_000 }, (_, i) => i + 10);
-      expect(await minnowSqlState(db, "SELECT id FROM tiny WHERE id = ANY($1)", [huge])).toBe(
+      expect(await minnowSqlState(db, "SELECT id FROM tiny WHERE v = ANY($1)", [huge])).toBe(
         "53200",
       );
+      expect(await queryCells(db, "SELECT id FROM tiny WHERE id = ANY($1)", [huge])).toEqual([]);
     } finally {
       await db.close();
     }

@@ -22,7 +22,7 @@
 import type { ColumnDef, IndexDef } from "../access/catalog.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { jsonExpression } from "../ir/json-expression.js";
-import type { StatValue } from "../types.js";
+import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js";
 import type { Typed } from "./coerce.js";
 import { integerLiteralValue } from "./literals.js";
 import { andOf, DEFAULT_TABLE_ROWS, required, type PlanBuilder, type TableRead } from "./plan.js";
@@ -63,6 +63,46 @@ function isKey(expr: ScalarExpr): boolean {
 
 const sameBaseKind = (a: ScalarExpr, b: ScalarExpr) => a.type.kind === b.type.kind;
 
+function indexBaseType(type: PhysicalType): PhysicalType {
+  if (type.kind === "decimal") return { kind: "decimal", precision: null, scale: null };
+  if (type.kind === "text") return { kind: "text" };
+  return type;
+}
+
+/** Whether two types share an exact persisted equality-key encoding (no widening mismatch). */
+function sameIndexKeyType(a: PhysicalType, b: PhysicalType): boolean {
+  if (a.kind === "json" || a.kind === "array" || a.kind === "locator") return false;
+  return samePhysicalType(indexBaseType(a), indexBaseType(b));
+}
+
+function isEqLiteral(expr: ScalarExpr): boolean {
+  if (
+    expr.op !== "literal" ||
+    expr.value.validity !== null ||
+    expr.type.kind !== "text" ||
+    expr.value.data.layout !== "varlen"
+  )
+    return false;
+  const start = expr.value.data.offsets[0] ?? 0;
+  const end = expr.value.data.offsets[1] ?? 0;
+  return end - start === 1 && expr.value.data.bytes[start] === 0x3d;
+}
+
+/** A dynamic array key input: a non-null array literal, a parameter, or a pure non-assignment cast. */
+function isArrayKey(expr: ScalarExpr): boolean {
+  if (expr.type.kind !== "array") return false;
+  if (expr.op === "literal") return expr.value.validity === null;
+  if (parameterKey(expr)) return true;
+  return (
+    expr.op === "cast" &&
+    expr.assignment !== true &&
+    ((expr.input.op === "literal" &&
+      expr.input.value.validity === null &&
+      expr.input.type.kind === "text") ||
+      isArrayKey(expr.input))
+  );
+}
+
 interface Bound {
   readonly key: ScalarExpr;
   readonly inclusive: boolean;
@@ -74,6 +114,7 @@ interface Facts {
   readonly nonNull: Set<number>;
   readonly equal: Map<number, { readonly key: ScalarExpr; readonly conjunct: number }>;
   readonly lists: Map<number, { readonly keys: readonly ScalarExpr[]; readonly conjunct: number }>;
+  readonly arrays: Map<number, { readonly array: ScalarExpr; readonly conjunct: number }>;
   readonly lower: Map<number, Bound>;
   readonly upper: Map<number, Bound>;
 }
@@ -93,6 +134,7 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
     nonNull: new Set(),
     equal: new Map(),
     lists: new Map(),
+    arrays: new Map(),
     lower: new Map(),
     upper: new Map(),
   };
@@ -100,6 +142,26 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
     const expr = conjunct.expr;
     if (expr.op === "isNull" && expr.negated && expr.arg.op === "column")
       facts.nonNull.add(expr.arg.index);
+    if (expr.op === "call" && expr.fn === "array_any" && expr.args.length === 3) {
+      const [left, right, cmp] = expr.args;
+      if (left?.op === "column") {
+        // `NULL cmp ANY(array)` is FALSE (empty array) or NULL, never TRUE.
+        facts.nonNull.add(left.index);
+        const collation = (conjunct as { readonly collation?: string }).collation ?? null;
+        if (
+          right !== undefined &&
+          cmp !== undefined &&
+          isEqLiteral(cmp) &&
+          byteCollation(collation) &&
+          right.type.kind === "array" &&
+          sameIndexKeyType(left.type, right.type.element) &&
+          isArrayKey(right) &&
+          !facts.arrays.has(left.index)
+        )
+          facts.arrays.set(left.index, { array: right, conjunct: index });
+      }
+      continue;
+    }
     if (expr.op === "inList" && !expr.negated && expr.arg.op === "column") {
       const position = expr.arg.index;
       if (expr.list.length > 0) facts.nonNull.add(position);
@@ -272,8 +334,52 @@ export function accessPath(
     return { rel: withFilter(lookup, used), pointRead: true, rows: keys.length };
   }
 
+  // 1b. A unique index fully fixed by leading equalities + `= ANY(array)` on the last column.
+  if (facts.arrays.size > 0) {
+    for (const index of unique) {
+      const positions = index.columnIds.map(positionOf);
+      if (positions.some((position) => position === undefined)) continue;
+      const fixed = positions as number[];
+      const last = fixed[fixed.length - 1];
+      if (last === undefined) continue;
+      const arrayFact = facts.arrays.get(last);
+      if (arrayFact === undefined) continue;
+      const prefixPositions = fixed.slice(0, -1);
+      if (!prefixPositions.every((position) => facts.equal.has(position))) continue;
+      const prefix = prefixPositions.map((position) =>
+        required(facts.equal.get(position)?.key, "an equality key"),
+      );
+      const used = new Set<number>([
+        ...prefixPositions.map((position) => facts.equal.get(position)?.conjunct ?? -1),
+        arrayFact.conjunct,
+      ]);
+      const lookup: Rel = {
+        op: "keyLookup",
+        id: builder.id(),
+        tableId: table.id,
+        indexId: index.id,
+        keys: prefix.length === 0 ? [] : [prefix],
+        arrayKeys: arrayFact.array,
+        columns: [...read.columns],
+        ...(locator ? { emitLocator: true } : {}),
+        output,
+      };
+      return {
+        rel: withFilter(lookup, used),
+        pointRead: false,
+        rows: Math.max(1, Math.min(tableRows, 10)),
+      };
+    }
+  }
+
   // 2. An ordered index bounding few rows: indexRange.
-  let best: { index: IndexDef; fraction: number; rel: Rel; used: Set<number> } | null = null;
+  let best: {
+    index: IndexDef;
+    fraction: number;
+    matchedCols: number;
+    rel: Rel;
+    used: Set<number>;
+  } | null = null;
   for (const index of table.indexes) {
     if (index.kind !== "ordered" || index.invalid === true) continue;
     // Native indexes omit a tuple with ANY null component. A prefix/range may
@@ -339,8 +445,94 @@ export function accessPath(
       emitLocator: locator,
       output,
     };
-    best = { index, fraction, rel, used };
+    best = {
+      index,
+      fraction,
+      matchedCols: prefix.length + (lower !== undefined || upper !== undefined ? 1 : 0),
+      rel,
+      used,
+    };
   }
+
+  // 2b. Non-unique, equality-only, or composite-prefix index matching `= ANY(array)`.
+  let bestArray: {
+    index: IndexDef;
+    full: boolean;
+    matchedCols: number;
+    rel: Rel;
+    used: Set<number>;
+  } | null = null;
+  if (facts.arrays.size > 0) {
+    for (const index of table.indexes) {
+      if (index.invalid === true) continue;
+      const prefix: ScalarExpr[] = [];
+      const used = new Set<number>();
+      let arrayFact: { readonly array: ScalarExpr; readonly conjunct: number } | undefined;
+      let matchedCols = 0;
+      for (const columnId of index.columnIds) {
+        const position = positionOf(columnId);
+        if (position === undefined) break;
+        const equal = facts.equal.get(position);
+        if (equal !== undefined) {
+          prefix.push(equal.key);
+          used.add(equal.conjunct);
+          matchedCols++;
+          continue;
+        }
+        const candidate = facts.arrays.get(position);
+        if (candidate !== undefined) {
+          arrayFact = candidate;
+          used.add(candidate.conjunct);
+          matchedCols++;
+        }
+        break;
+      }
+      if (arrayFact === undefined) continue;
+      // Native indexes omit any tuple with a NULL component: every trailing column after
+      // the probed prefix must be declared NOT NULL or proven non-null by another conjunct.
+      let safe = true;
+      for (let k = matchedCols; k < index.columnIds.length; k++) {
+        const id = index.columnIds[k];
+        const column = table.columns.find((candidate) => candidate.id === id);
+        const position = id === undefined ? undefined : positionOf(id);
+        if (
+          column?.nullable !== false &&
+          (position === undefined || !facts.nonNull.has(position))
+        ) {
+          safe = false;
+          break;
+        }
+      }
+      if (!safe) continue;
+      const full = matchedCols === index.columnIds.length;
+      const better =
+        bestArray === null ||
+        Number(full) > Number(bestArray.full) ||
+        (full === bestArray.full && matchedCols > bestArray.matchedCols) ||
+        (full === bestArray.full &&
+          matchedCols === bestArray.matchedCols &&
+          Number(index.unique) > Number(bestArray.index.unique));
+      if (!better) continue;
+      const rel: Rel = {
+        op: "keyLookup",
+        id: builder.id(),
+        tableId: table.id,
+        indexId: index.id,
+        keys: prefix.length === 0 ? [] : [prefix],
+        arrayKeys: arrayFact.array,
+        columns: [...read.columns],
+        ...(locator ? { emitLocator: true } : {}),
+        output,
+      };
+      bestArray = { index, full, matchedCols, rel, used };
+    }
+  }
+  if (bestArray !== null && (best === null || bestArray.matchedCols > best.matchedCols))
+    return {
+      rel: withFilter(bestArray.rel, bestArray.used),
+      pointRead: false,
+      rows: Math.max(1, Math.min(tableRows, Math.max(10, tableRows * DEFAULT_EQ_SEL * 10))),
+    };
   if (best !== null)
     return {
       rel: withFilter(best.rel, best.used),
@@ -376,6 +568,14 @@ export function selectivityOf(conjuncts: readonly Typed[]): number {
     const expr = conjunct.expr;
     if (expr.op === "compare") fraction *= expr.cmp === "=" ? DEFAULT_EQ_SEL : DEFAULT_INEQ_SEL;
     else if (expr.op === "inList") fraction *= Math.min(1, DEFAULT_EQ_SEL * expr.list.length);
+    else if (
+      expr.op === "call" &&
+      expr.fn === "array_any" &&
+      expr.args.length === 3 &&
+      expr.args[2] !== undefined &&
+      isEqLiteral(expr.args[2])
+    )
+      fraction *= Math.min(1, DEFAULT_EQ_SEL * 10);
     else if (expr.op === "isNull") fraction *= expr.negated ? 0.95 : 0.05;
     else fraction *= DEFAULT_INEQ_SEL;
   }

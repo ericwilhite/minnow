@@ -3,18 +3,24 @@ import { ownedSignal } from "../signals.js";
 import type { IndexCursor, IndexRangePlan, KeyRange, MaybePromise } from "../access/key-index.js";
 import { SnapshotReleasedError, type TableSnapshot } from "../access/snapshot.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
-import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
+import { encodeKeyBatch, KeyBatch, type KeyWriter } from "../keys/key-encoding.js";
 import type { Grant, Loan } from "../memory/governor.js";
 import { MemoryAdmissionError, batchTargetFor } from "../memory/governor.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { trackSizing } from "../page/read-bounds.js";
+import type { PhysicalType } from "../types.js";
 import type { WindowSegments } from "./key-order.js";
+import {
+  arrayValueElements,
+  isArrayDecodeScratch,
+  type ArrayElement,
+} from "../vector/array-value.js";
 import { compareBytes } from "../vector/varlen.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
-import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
+import { BATCH_ROWS, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
 import { compileExpr, DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
-import { ExpressionMemoryError, OutputArena, isValidSlot } from "./kernels/vectors.js";
+import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
 import { RowExpressionHost, grantGrow } from "./row-expr-host.js";
 import { selectedSegment } from "./late-fetch.js";
 import { pushAndWait, taskClock, yieldTask, type Operator, type Transfer } from "./pipeline.js";
@@ -42,7 +48,9 @@ export function cursorMinimum(runtime: QueryRuntime, rel: IndexRel): number {
 }
 /** The immutable plan owns IN-list metadata; execution compiles only one tuple at a time. */
 export function indexTuples(rel: IndexRel): ReadonlyArray<readonly ScalarExpr[]> {
-  return rel.op === "keyLookup" ? rel.keys : [rel.lower?.keys ?? [], rel.upper?.keys ?? []];
+  if (rel.op === "keyLookup")
+    return rel.arrayKeys === undefined ? rel.keys : [[...(rel.keys[0] ?? []), rel.arrayKeys]];
+  return [rel.lower?.keys ?? [], rel.upper?.keys ?? []];
 }
 export function indexMetadata(rel: IndexRel): number {
   let arity = 0;
@@ -122,6 +130,116 @@ export function encodeIndexKey(
   } finally {
     tupleArena.close();
   }
+}
+
+function readArrayVectorBytes(vector: Vector): Uint8Array | null {
+  if (!isValidSlot(vector, 0)) return null;
+  const [flat, slot] = slotOf(vector, 0);
+  if (flat.data.layout !== "varlen") throw new TypeError("Array key must have varlen layout");
+  return flat.data.bytes.subarray(flat.data.offsets[slot] ?? 0, flat.data.offsets[slot + 1] ?? 0);
+}
+
+/** Evaluates a dynamic `keyLookup.arrayKeys` expression once. Bare literals and bound parameters
+ * borrow their existing varlen bytes without allocating an evaluation arena; casts own a returned
+ * arena that the caller must close after finishing iteration. */
+function evaluateArrayKey(
+  expr: ScalarExpr,
+  context: CompileContext,
+  grant: Grant,
+): { readonly bytes: Uint8Array | null; readonly arena: OutputArena | null } {
+  if (expr.op === "literal") return { bytes: readArrayVectorBytes(expr.value), arena: null };
+  if (
+    expr.op === "param" &&
+    !context.params.pendingInitSlots?.has(expr.slot) &&
+    context.params.slots[expr.slot] !== undefined
+  ) {
+    const slotVector = context.params.slots[expr.slot];
+    return {
+      bytes: slotVector === undefined ? null : readArrayVectorBytes(slotVector),
+      arena: null,
+    };
+  }
+  const arrayArena = new OutputArena(grant, 1);
+  let host: RowExpressionHost | null = null;
+  try {
+    host = new RowExpressionHost(arrayArena, { grow: grantGrow(grant) });
+    const scope = { ...context, arena: arrayArena, input: [] };
+    const vector = compileExpr(expr, scope).evaluate(ONE_ROW_EMPTY_BATCH, null);
+    const bytes = readArrayVectorBytes(vector);
+    if (bytes === null) {
+      arrayArena.close();
+      return { bytes: null, arena: null };
+    }
+    return { bytes, arena: arrayArena };
+  } catch (error) {
+    arrayArena.close();
+    if (error instanceof ExpressionMemoryError)
+      throw new MemoryAdmissionError(
+        "index array key expression",
+        Math.max(error.bytes, host?.consumeDenied() ?? 0),
+        grant.held,
+      );
+    throw error;
+  }
+}
+
+/** Encodes `[...prefix, element]` in equality-key layout directly into `writer` (reused per element). */
+function writeArrayElementKey(
+  writer: KeyWriter,
+  prefix: Uint8Array | null,
+  type: PhysicalType,
+  element: ArrayElement,
+): Uint8Array {
+  writer.reset();
+  writer.limit = Infinity;
+  try {
+    if (prefix !== null && prefix.length > 0) writer.fixed(prefix, 0, prefix.length);
+    writer.byte(0x01);
+    switch (type.kind) {
+      case "bool":
+        writer.byte(element === true ? 1 : 0);
+        break;
+      case "int32":
+      case "date":
+        writer.int32(element as number);
+        break;
+      case "int64":
+      case "time":
+      case "timestamp":
+        writer.int64(element as bigint);
+        break;
+      case "float32":
+      case "float64":
+        writer.float(element as number);
+        break;
+      case "decimal": {
+        const dec = element as Extract<ArrayElement, { readonly coefficient: bigint }>;
+        if (dec.special !== undefined) writer.decimalSpecial(dec.special);
+        else writer.decimal(dec.coefficient, dec.scale);
+        break;
+      }
+      case "text":
+      case "bytes":
+      case "enum":
+        writer.escaped(element as Uint8Array);
+        break;
+      case "uuid":
+        writer.fixed(element as Uint8Array, 0, 16);
+        break;
+      case "interval": {
+        const iv = element as Extract<ArrayElement, { readonly months: number }>;
+        writer.interval(iv.months, iv.days, iv.micros);
+        break;
+      }
+      default:
+        throw new TypeError(`Unsupported array key type ${type.kind}`);
+    }
+  } catch (error) {
+    if (error instanceof Error && (error.message === "denied" || error.message === "full"))
+      throw new RangeError("Prepaid index key workspace did not fit", { cause: error });
+    throw error;
+  }
+  return writer.view();
 }
 
 /** The grant label of a lookup's sizing pass (its cursors are the query's sizing cursors). */
@@ -277,7 +395,81 @@ async function readLookup(
       }
     };
     const expressions = indexTuples(rel);
-    if (rel.op === "keyLookup") {
+    if (rel.op === "keyLookup" && rel.arrayKeys !== undefined) {
+      const arrayExpr = rel.arrayKeys;
+      if (arrayExpr.type.kind !== "array") return null;
+      const elemType = arrayExpr.type.element;
+      const prefixTuple = rel.keys[0];
+      let prefix: Uint8Array | null = null;
+      if (prefixTuple !== undefined && prefixTuple.length > 0) {
+        const encoded = await encode(prefixTuple);
+        if (encoded === null) return null;
+        if (encoded.key !== null) prefix = Uint8Array.from(encoded.key);
+      }
+      const evaluated = await orFallback(() => evaluateArrayKey(arrayExpr, context, grant));
+      if (evaluated === null) return null;
+      let scratchHeld = 0;
+      const releaseScratch = () => {
+        if (scratchHeld > 0) {
+          grant.free(scratchHeld);
+          scratchHeld = 0;
+        }
+      };
+      try {
+        if (
+          (prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null) &&
+          evaluated.bytes !== null
+        ) {
+          let arrayCount = 0;
+          const iter = arrayValueElements(elemType, evaluated.bytes, {
+            begin(_shape, count) {
+              arrayCount = count;
+            },
+          });
+          for (const item of iter) {
+            if (arrayCount > bound) {
+              state.over = true;
+              break;
+            }
+            if (taskClock.due()) await yieldTask();
+            signal.throwIfAborted();
+            if (isArrayDecodeScratch(item)) {
+              releaseScratch();
+              if (item.scratchBytes > 0) {
+                if (
+                  grant.held - grant.allocated < item.scratchBytes ||
+                  !grant.allocate(item.scratchBytes)
+                ) {
+                  state.over = true;
+                  break;
+                }
+                scratchHeld = item.scratchBytes;
+              }
+              continue;
+            }
+            if (item === null) {
+              releaseScratch();
+              continue;
+            }
+            const encodedKey = await orFallback(() =>
+              writeArrayElementKey(keys.writer, prefix, elemType, item),
+            );
+            releaseScratch();
+            if (encodedKey === null) {
+              state.over = true;
+              break;
+            }
+            const plan = index.planProbe?.(encodedKey);
+            if (!plan) throw new TypeError("Native index has no probe cursor");
+            await read(plan);
+            if (state.over) break;
+          }
+        }
+      } finally {
+        releaseScratch();
+        evaluated.arena?.close();
+      }
+    } else if (rel.op === "keyLookup") {
       // Like execution, every key is validated before the first probe: a key that fails to bind
       // or cast leaves sizing to the whole source, and execution raises it before any probe.
       for (const tuple of expressions) {
@@ -682,7 +874,76 @@ export async function runIndexAccess(
   runtime.pipeline();
   try {
     const index = runtime.view.index(rel.tableId, rel.indexId);
-    if (rel.op === "keyLookup") {
+    if (rel.op === "keyLookup" && rel.arrayKeys !== undefined) {
+      const arrayExpr = rel.arrayKeys;
+      if (arrayExpr.type.kind !== "array")
+        throw new TypeError("keyLookup arrayKeys must be an array");
+      const elemType = arrayExpr.type.element;
+      const prefixTuple = rel.keys[0];
+      const prefix =
+        prefixTuple !== undefined && prefixTuple.length > 0
+          ? await encode(prefixTuple, secondKey)
+          : null;
+      let evaluated: { readonly bytes: Uint8Array | null; readonly arena: OutputArena | null };
+      for (;;) {
+        try {
+          evaluated = evaluateArrayKey(arrayExpr, context, keyGrant);
+          break;
+        } catch (error) {
+          if (error instanceof DeferredInitPlanError) {
+            await runtime.resolveInitPlan(error.slot);
+            continue;
+          }
+          throw error;
+        }
+      }
+      let scratchHeld = 0;
+      const releaseScratch = () => {
+        if (scratchHeld > 0) {
+          keyGrant.free(scratchHeld);
+          scratchHeld = 0;
+        }
+      };
+      try {
+        if (
+          (prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null) &&
+          evaluated.bytes !== null
+        ) {
+          for (const item of arrayValueElements(elemType, evaluated.bytes, {
+            begin: () => undefined,
+          })) {
+            if (stopped()) break;
+            if (taskClock.due()) await yieldTask();
+            runtime.signal.throwIfAborted();
+            if (isArrayDecodeScratch(item)) {
+              releaseScratch();
+              if (item.scratchBytes > 0) {
+                if (!keyGrant.allocate(item.scratchBytes))
+                  throw new MemoryAdmissionError(
+                    "index array key decode",
+                    item.scratchBytes,
+                    keyGrant.held,
+                  );
+                scratchHeld = item.scratchBytes;
+              }
+              continue;
+            }
+            if (item === null) {
+              releaseScratch();
+              continue;
+            }
+            const key = writeArrayElementKey(firstKey.writer, prefix, elemType, item);
+            releaseScratch();
+            const plan = index.planProbe?.(key);
+            if (!plan) throw new TypeError("Native index has no probe cursor");
+            await run(plan);
+          }
+        }
+      } finally {
+        releaseScratch();
+        evaluated.arena?.close();
+      }
+    } else if (rel.op === "keyLookup") {
       // SQL keys contain only literals, parameters and casts. Their deterministic
       // coercions are ready before the first probe: a satisfied LIMIT must not
       // hide a later key's data error. Bindings already validate bare parameters.

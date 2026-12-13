@@ -272,6 +272,14 @@ export type Rel =
        * duplicate tuples return a row once.
        */
       readonly keys: ReadonlyArray<readonly ScalarExpr[]>;
+      /**
+       * Optional dynamic array key source (additive): expands the array expression at runtime
+       * into one probe per non-NULL leaf element (in row-major order, matching PostgreSQL's
+       * `= ANY(array)`), appended to any leading equality prefix in `keys[0]` (empty `keys` for
+       * the leading index column). Its element type matches the target index column's base type.
+       * A NULL or empty array matches nothing; duplicate elements emit each matching row once.
+       */
+      readonly arrayKeys?: ScalarExpr;
       readonly columns: readonly number[];
       /** Also output a row locator (type `locator`, last), as `scan.emitLocator` (additive). */
       readonly emitLocator?: boolean;

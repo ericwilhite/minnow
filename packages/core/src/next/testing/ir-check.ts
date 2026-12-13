@@ -557,6 +557,17 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
           if (column === undefined || !sameBase(key.type, column.type))
             fail(where, `key ${String(position)} of another type`);
         }
+      if (rel.op === "keyLookup" && rel.arrayKeys !== undefined) {
+        checkExpr(rel.arrayKeys, [], where);
+        if (rel.arrayKeys.type.kind !== "array") fail(where, "arrayKeys is not an array");
+        if (rel.keys.length > 1) fail(where, "arrayKeys requires at most one prefix tuple");
+        const position = rel.keys[0]?.length ?? 0;
+        const column = table.columns.find(
+          (candidate) => candidate.id === index.columnIds[position],
+        );
+        if (column === undefined || !sameBase(rel.arrayKeys.type.element, column.type))
+          fail(where, `arrayKeys at ${String(position)} of another type`);
+      }
       return;
     }
     case "join": {

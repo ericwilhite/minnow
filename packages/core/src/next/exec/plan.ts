@@ -1893,12 +1893,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         });
         const fullKeys = (runtime: QueryRuntime) => {
           const width = runtime.view.index(rel.tableId, rel.indexId).def.columnIds.length;
-          return rel.op === "keyLookup" && rel.keys.every((tuple) => tuple.length === width);
+          if (rel.op !== "keyLookup") return false;
+          if (rel.arrayKeys !== undefined) return (rel.keys[0]?.length ?? 0) + 1 === width;
+          return rel.keys.every((tuple) => tuple.length === width);
         };
         const trackLocators = (runtime: QueryRuntime) =>
           plan.root.op !== "modify" &&
           rel.op === "keyLookup" &&
-          rel.keys.length > SMALL_INDEX_IN_KEYS &&
+          (rel.arrayKeys !== undefined || rel.keys.length > SMALL_INDEX_IN_KEYS) &&
           fullKeys(runtime);
         const minimum = (cap: number, runtime: QueryRuntime) =>
           BATCH_ROWS * 32 +
@@ -1922,12 +1924,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             ? { id: nextPhysicalId++, op: "sort" as const, profileAs: rel }
             : null;
         // One complete-key probe is already in row-id/locator order, including
-        // non-unique matches. Multiple probes and composite-key prefixes still
-        // need the bounded merge/dedup sort before a modification consumes them.
+        // non-unique matches. Multiple probes, dynamic array probes, and composite-key
+        // prefixes still need the bounded merge/dedup sort before a modification consumes them.
         const needsSort = (runtime: QueryRuntime) => {
           if (rel.op !== "keyLookup") return false;
           const width = runtime.view.index(rel.tableId, rel.indexId).def.columnIds.length;
-          if (rel.keys.length === 1 && rel.keys[0]?.length === width) return false;
+          if (rel.arrayKeys === undefined && rel.keys.length === 1 && rel.keys[0]?.length === width)
+            return false;
           return plan.root.op === "modify" || !fullKeys(runtime);
         };
         const sortMinimum = sortMinimumBytes([{ kind: "float64" }]);
@@ -4600,31 +4603,110 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         };
       const indexKeys = indexKeyPlans.get(id);
       if (indexKeys?.members.some((member) => active.has(member.owner))) {
-        let bytes = 0;
+        let complete = 0;
         for (const member of indexKeys.members) {
           if (!active.has(member.owner)) continue;
+          const sizeOf = (key: ScalarExpr): number | null => {
+            const size = expressionInputBytes(key, member.rel, {
+              parameter: (slot) => slots[slot] ?? largest,
+              source: () => null,
+            });
+            if (key.op !== "cast") return size;
+            const input = sizeOf(key.input);
+            return size === null || input === null ? null : Math.max(size, input);
+          };
+          if (member.rel.op === "keyLookup" && member.rel.arrayKeys !== undefined) {
+            let prefixWidth = 0;
+            for (const expr of member.rel.keys[0] ?? []) {
+              const size = sizeOf(expr);
+              if (size === null) return { complete: ordinary };
+              prefixWidth += size + 32;
+            }
+            const arrayExpr = member.rel.arrayKeys;
+            const elemKind = arrayExpr.type.kind === "array" ? arrayExpr.type.element.kind : null;
+            const fixedElem =
+              elemKind !== null && !["text", "bytes", "decimal", "enum"].includes(elemKind);
+            let need: number;
+            if ((arrayExpr.op === "param" || arrayExpr.op === "literal") && fixedElem) {
+              // Bare fixed-width array params/literals stream one element at a time without copying.
+              need = 16 * prefixWidth + 64;
+            } else if (arrayExpr.op === "param" || arrayExpr.op === "literal") {
+              // When the array parameter is a JS array, bound per-element key memory by the
+              // largest single leaf element (we stream one element at a time, never copying
+              // the whole array into keyGrant). Fall back to total array size otherwise.
+              let elemSize: number | null = null;
+              if (arrayExpr.op === "param") {
+                const raw = runtime.request.parameters[arrayExpr.slot];
+                if (Array.isArray(raw)) {
+                  let maxLeaf = 0;
+                  let valid = true;
+                  const stack: Array<{ readonly arr: unknown[]; readonly depth: number }> = [
+                    { arr: raw, depth: 1 },
+                  ];
+                  while (stack.length > 0) {
+                    const frame = stack.pop();
+                    if (!frame) break;
+                    if (frame.depth > 8) {
+                      valid = false;
+                      break;
+                    }
+                    for (const item of frame.arr) {
+                      if (item === null || item === undefined) continue;
+                      if (Array.isArray(item)) {
+                        stack.push({ arr: item, depth: frame.depth + 1 });
+                      } else if (typeof item === "string") {
+                        const est = item.length * 4 + 4;
+                        if (est > maxLeaf) maxLeaf = est;
+                      } else if (item instanceof Uint8Array) {
+                        const est = item.byteLength + 4;
+                        if (est > maxLeaf) maxLeaf = est;
+                      } else {
+                        if (64 > maxLeaf) maxLeaf = 64;
+                      }
+                    }
+                  }
+                  if (valid) elemSize = maxLeaf;
+                }
+              }
+              const size = elemSize ?? sizeOf(arrayExpr);
+              if (size === null) return { complete: ordinary };
+              // One element is encoded at a time (no full-array arena copy):
+              // - text: no NUL escaping, KeyWriter growth overlap <= 3 * size;
+              // - enum: text overlap + label decode scratch (2048 + 2 * payload);
+              // - bytes: worst-case 2x NUL escaping + growth overlap <= 6 * size;
+              // - decimal: decode scratch 4096 + 16 * significant (bounded by max PG numeric).
+              const elemNeed =
+                elemKind === "text"
+                  ? 3 * size + 8192
+                  : elemKind === "enum"
+                    ? 4 * size + 8192
+                    : elemKind === "decimal"
+                      ? 4096 + 18 * Math.min(size, 75_000)
+                      : 6 * size + 8192;
+              need = 16 * prefixWidth + elemNeed;
+            } else {
+              const size = sizeOf(arrayExpr);
+              if (size === null) return { complete: ordinary };
+              need = 16 * (prefixWidth + size + 512);
+            }
+            complete = Math.max(complete, Math.max(0, need - INDEX_KEY_FIXED_SLACK));
+            continue;
+          }
+          let bytes = 0;
           for (const tuple of indexTuples(member.rel)) {
             let width = 0;
             for (const expr of tuple) {
-              const sizeOf = (key: ScalarExpr): number | null => {
-                const size = expressionInputBytes(key, member.rel, {
-                  parameter: (slot) => slots[slot] ?? largest,
-                  source: () => null,
-                });
-                if (key.op !== "cast") return size;
-                const input = sizeOf(key.input);
-                return size === null || input === null ? null : Math.max(size, input);
-              };
               const size = sizeOf(expr);
               if (size === null) return { complete: ordinary };
               width += size + 32;
             }
             bytes = Math.max(bytes, width);
           }
+          // Two range bounds, UTF-8 escaping and geometric growth overlap. The
+          // cursor keeps these buffers immutable while fetch owns another loan.
+          complete = Math.max(complete, Math.max(0, 16 * bytes - INDEX_KEY_FIXED_SLACK));
         }
-        // Two range bounds, UTF-8 escaping and geometric growth overlap. The
-        // cursor keeps these buffers immutable while fetch owns another loan.
-        return { complete: Math.max(0, 16 * bytes - INDEX_KEY_FIXED_SLACK) };
+        return { complete };
       }
       const sort = sortRows.get(id);
       if (sort && loanSlot === undefined && minimum > 0 && active.has(id)) {
