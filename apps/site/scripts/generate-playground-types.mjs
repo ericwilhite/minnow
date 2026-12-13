@@ -108,7 +108,7 @@ const missing = Object.entries(paths).filter(([, [target]]) => !(`file:///${targ
 if (missing.length > 0) {
   throw new Error(
     `No declaration file for ${missing.map(([specifier]) => specifier).join(", ")}. ` +
-      `Build the packages first: npm run build:packages`,
+      `Build the packages first: pnpm run build:packages`,
   );
 }
 
