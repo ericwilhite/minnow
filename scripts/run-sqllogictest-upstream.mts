@@ -5,7 +5,7 @@ import { ensureSqlLogicCorpus } from "./lib/sqllogictest-corpus.mts";
 
 const directory = await ensureSqlLogicCorpus();
 const result = spawnSync(
-  "npm",
+  "pnpm",
   [
     "run",
     "test:sql:logic",

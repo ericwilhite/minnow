@@ -219,7 +219,7 @@ function nextSeed(): number {
 }
 
 function run(suite: Suite, seed: number): { passed: boolean; output: string } {
-  const result = spawnSync("npx", ["vitest", "run", suite.file], {
+  const result = spawnSync("pnpm", ["exec", "vitest", "run", suite.file], {
     encoding: "utf8",
     env: { ...process.env, MINNOW_SEED: String(seed) },
   });
@@ -269,7 +269,7 @@ for (const failure of failures) {
   console.log(`FAILED: ${failure.suite} at seed ${String(failure.seed)}`);
   console.log(`${"=".repeat(78)}\n`);
   console.log(failure.output.split("\n").slice(-60).join("\n"));
-  console.log(`\nReplay it:\n  MINNOW_SEED=${String(failure.seed)} npx vitest run\n`);
+  console.log(`\nReplay it:\n  MINNOW_SEED=${String(failure.seed)} pnpm exec vitest run\n`);
   console.log(
     `Record it in packages/core/regression-seeds.json:\n` +
       `  "${failure.suite}": [${String(failure.seed)}]\n`,

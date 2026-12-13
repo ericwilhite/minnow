@@ -12,21 +12,19 @@ describe("dependency hygiene", () => {
   it("keeps Monaco's workspace sanitizer override installed", () => {
     const root = json("package.json") as {
       devDependencies: Record<string, string>;
-      overrides: Record<string, Record<string, string>>;
+      overrides?: Record<string, Record<string, string>>;
     };
     const site = json("apps/site/package.json") as {
       dependencies: Record<string, string>;
     };
-    const lock = json("package-lock.json") as {
-      packages: Record<string, { version?: string }>;
-    };
+    const workspace = readFileSync(join(repoRoot, "pnpm-workspace.yaml"), "utf8");
+    const lock = readFileSync(join(repoRoot, "pnpm-lock.yaml"), "utf8");
 
-    // npm 11 applies a root override to workspace dependencies only when the parent dependency
-    // is also present at the root. Keep the duplicate Monaco declaration until upstream no
-    // longer pins a vulnerable DOMPurify release.
     expect(root.devDependencies["monaco-editor"]).toBe(site.dependencies["monaco-editor"]);
-    const patchedVersion = root.overrides["monaco-editor"]?.dompurify;
+    const match = /"monaco-editor>dompurify":\s*"([^"]+)"/.exec(workspace);
+    const patchedVersion = match?.[1];
     expect(patchedVersion).toBe("3.4.16");
-    expect(lock.packages["node_modules/dompurify"]?.version).toBe(patchedVersion);
+    expect(lock).toContain(`dompurify@${patchedVersion}:`);
+    expect(lock).not.toMatch(/dompurify@3\.(?:[0-3]\.|4\.(?:[0-9]|1[0-5])\b)/);
   });
 });

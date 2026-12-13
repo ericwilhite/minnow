@@ -36,10 +36,15 @@ interface Manifest {
 interface Publishable {
   name: string;
   version: string;
+  directory: string;
 }
 
-function run(command: string, args: string[]): { status: number; stdout: string; stderr: string } {
-  const result = spawnSync(command, args, { cwd: repoRoot, encoding: "utf8" });
+function run(
+  command: string,
+  args: string[],
+  cwd = repoRoot,
+): { status: number; stdout: string; stderr: string } {
+  const result = spawnSync(command, args, { cwd, encoding: "utf8" });
   return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
@@ -47,16 +52,31 @@ function run(command: string, args: string[]): { status: number; stdout: string;
 function publishable(): Publishable[] {
   return readdirSync(path.join(repoRoot, "packages"), { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(repoRoot, "packages", entry.name, "package.json"))
-    .filter((file) => existsSync(file))
-    .map((file) => JSON.parse(readFileSync(file, "utf8")) as Manifest)
+    .map((entry) => ({
+      directory: path.join(repoRoot, "packages", entry.name),
+      file: path.join(repoRoot, "packages", entry.name, "package.json"),
+    }))
+    .filter(({ file }) => existsSync(file))
+    .map(({ directory, file }) => ({
+      directory,
+      manifest: JSON.parse(readFileSync(file, "utf8")) as Manifest,
+    }))
     .filter(
-      (manifest): manifest is Manifest & Publishable =>
-        manifest.private !== true &&
-        typeof manifest.name === "string" &&
-        typeof manifest.version === "string",
+      (
+        entry,
+      ): entry is {
+        directory: string;
+        manifest: Manifest & { name: string; version: string };
+      } =>
+        entry.manifest.private !== true &&
+        typeof entry.manifest.name === "string" &&
+        typeof entry.manifest.version === "string",
     )
-    .map((manifest) => ({ name: manifest.name, version: manifest.version }))
+    .map(({ directory, manifest }) => ({
+      name: manifest.name,
+      version: manifest.version,
+      directory,
+    }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -76,15 +96,16 @@ function alreadyPublished(entry: Publishable): boolean {
  * What a package would actually ship. Tests and build metadata are compiled into `dist` beside
  * the code, so an unguarded `files` field publishes them — 40% of the engine's tarball, once.
  */
-function packedFiles(name: string): string[] {
-  const result = run("npm", ["pack", "--workspace", name, "--dry-run", "--json"]);
-  if (result.status !== 0) throw new Error(`npm pack ${name} failed:\n${result.stderr.trim()}`);
+function packedFiles(entry: Publishable): string[] {
+  const result = run("npm", ["pack", "--dry-run", "--json"], entry.directory);
+  if (result.status !== 0)
+    throw new Error(`npm pack ${entry.name} failed:\n${result.stderr.trim()}`);
   const [report] = JSON.parse(result.stdout) as Array<{ files: Array<{ path: string }> }>;
   return (report?.files ?? []).map((file) => file.path);
 }
 
 function refuseStrayFiles(entry: Publishable): void {
-  const stray = packedFiles(entry.name).filter((file) =>
+  const stray = packedFiles(entry).filter((file) =>
     /\.(test|spec)\.|\.tsbuildinfo$|\.map$/.test(file),
   );
   if (stray.length > 0) {
@@ -130,11 +151,11 @@ console.log(
 for (const entry of pending) {
   refuseStrayFiles(entry);
 
-  const args = ["publish", "--workspace", entry.name, "--access", "public"];
+  const args = ["publish", "--access", "public"];
   if (provenance) args.push("--provenance");
   if (dryRun) args.push("--dry-run");
 
-  const published = spawnSync("npm", args, { cwd: repoRoot, stdio: "inherit" });
+  const published = spawnSync("npm", args, { cwd: entry.directory, stdio: "inherit" });
   if (published.status !== 0) {
     console.error(`Publishing ${entry.name}@${entry.version} failed.`);
     process.exit(published.status ?? 1);

@@ -37,7 +37,8 @@ const changedBuildInputs = git(
   base,
   head,
   "--",
-  "package-lock.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
   "tsconfig.base.json",
   "packages/*/package.json",
 ).trim();

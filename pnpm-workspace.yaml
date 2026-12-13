@@ -1,0 +1,12 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+linkWorkspacePackages: true
+
+overrides:
+  "monaco-editor>dompurify": "3.4.16"
+
+allowBuilds:
+  esbuild: true
+  sharp: true

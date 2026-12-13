@@ -65,17 +65,18 @@ jobs:
           # Share the measurement before attempting the still-unqualified W5M generation.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
           df -B1 "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
       - name: Compute exact reference key
         id: key
         env:
           DATASET: ${{ matrix.scale }}
         run: |
-          key=$(npx vite-node scripts/browser-perf-reference.mts "$DATASET" --key)
+          key=$(pnpm exec vite-node scripts/browser-perf-reference.mts "$DATASET" --key)
           test -n "$key"
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v5
@@ -87,11 +88,11 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         env:
           DATASET: ${{ matrix.scale }}
-        run: npx vite-node scripts/browser-perf-reference.mts "$DATASET" pg-reference
+        run: pnpm exec vite-node scripts/browser-perf-reference.mts "$DATASET" pg-reference
       - name: Verify the reference bundle before upload
         env:
           DATASET: ${{ matrix.scale }}
-        run: npx vite-node scripts/browser-perf-reference.mts "$DATASET" pg-reference --verify
+        run: pnpm exec vite-node scripts/browser-perf-reference.mts "$DATASET" pg-reference --verify
       - uses: actions/upload-artifact@v7
         with:
           name: pg-reference-${{ matrix.scale }}
@@ -126,10 +127,11 @@ jobs:
     timeout-minutes: ${{ matrix.scale == 'default' && 240 || 355 }}
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
       - name: Install file-cache diagnostics
         # Ubuntu 24.04 splits fincore from util-linux; both export diagnostics require it.
@@ -139,7 +141,7 @@ jobs:
           fincore --version
           dd --version
       - name: Install Chromium
-        run: npx playwright install --with-deps chromium
+        run: pnpm exec playwright install --with-deps chromium
       - uses: actions/download-artifact@v5
         if: matrix.minnow != 'legacy'
         with:
@@ -183,7 +185,7 @@ jobs:
             all) args+=(--update) ;;
             *) echo "Unknown recalibrate value $RECALIBRATE" >&2; exit 1 ;;
           esac
-          npm run benchmark:browser -- "${args[@]}" 2>&1 | tee browser-perf.txt
+          pnpm run benchmark:browser -- "${args[@]}" 2>&1 | tee browser-perf.txt
       - name: Storage microbench (rebuild core, recorded, not judged)
         # The rebuild core's storage in real Chromium on the runner's disk, OPFS and IndexedDB:
         # cache hits, a cold coalesced slab read, publish latency, commit latency with and without
@@ -193,7 +195,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p browser-perf-results
-          npm run benchmark:storage 2>&1 | tee storage-microbench.txt
+          pnpm run benchmark:storage 2>&1 | tee storage-microbench.txt
           grep -o 'STORAGE_MICROBENCH .*' storage-microbench.txt | sed 's/^STORAGE_MICROBENCH //' \
             > browser-perf-results/storage-microbench.json
       - name: Aggregation microbench (rebuild core, recorded, not judged)
@@ -207,7 +209,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p browser-perf-results
-          npm run benchmark:agg-browser 2>&1 | tee agg-microbench.txt
+          pnpm run benchmark:agg-browser 2>&1 | tee agg-microbench.txt
           grep -o 'AGG_MICROBENCH .*' agg-microbench.txt | sed 's/^AGG_MICROBENCH //' \
             > browser-perf-results/agg-microbench.json
       - name: Page-stream export diagnostic (rebuild core, recorded)
@@ -225,7 +227,7 @@ jobs:
           MINNOW_EXPORT_ROWS: "1048576"
         run: |
           mkdir -p browser-perf-results
-          npm run benchmark:export 2>&1 | tee export-bench.txt
+          pnpm run benchmark:export 2>&1 | tee export-bench.txt
           grep -o 'EXPORT_BENCH .*' export-bench.txt | sed 's/^EXPORT_BENCH //' \
             > browser-perf-results/export-bench.json
       - name: Streaming owner API export (rebuild core, recorded)
@@ -243,7 +245,7 @@ jobs:
           MINNOW_EXPORT_OWNER_API: "1"
         run: |
           mkdir -p browser-perf-results
-          npm run benchmark:export 2>&1 | tee export-scan-bench.txt
+          pnpm run benchmark:export 2>&1 | tee export-scan-bench.txt
           grep -o 'EXPORT_BENCH .*' export-scan-bench.txt | sed 's/^EXPORT_BENCH //' \
             > browser-perf-results/export-scan-bench.json
       - name: Storage kill campaign (rebuild core, Gate A)
@@ -257,7 +259,7 @@ jobs:
         run: |
           mkdir -p browser-perf-results
           status=0
-          npm run test:storage-kills 2>&1 | tee storage-kills.txt || status=$?
+          pnpm run test:storage-kills 2>&1 | tee storage-kills.txt || status=$?
           { grep -o 'STORAGE_KILLS .*' storage-kills.txt || true; } | sed 's/^STORAGE_KILLS //' \
             > browser-perf-results/storage-kills.jsonl
           exit "$status"
@@ -284,26 +286,27 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
       - name: Install the browsers
-        run: npx playwright install --with-deps chromium firefox webkit
+        run: pnpm exec playwright install --with-deps chromium firefox webkit
       - name: Run the owner component split (R6)
         shell: bash
         env:
           MINNOW_R6_MODE: "observe"
         run: |
-          npx tsc -b packages/core
-          npx vitest run packages/core/src/next/testing/owner-point-read.bench.test.ts --maxWorkers=2 2>&1 | tee owner-components.txt
+          pnpm exec tsc -b packages/core
+          pnpm exec vitest run packages/core/src/next/testing/owner-point-read.bench.test.ts --maxWorkers=2 2>&1 | tee owner-components.txt
       - name: Run the owner latency lane
         shell: bash
         env:
           MINNOW_R6_MODE: "observe"
         run: >-
-          npm run test:browser:next-owner --
+          pnpm run test:browser:next-owner --
           packages/core/browser-tests/next-owner-latency.spec.ts
           2>&1 | tee owner-lane.txt
       - name: Upload the results
@@ -324,19 +327,20 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
       - name: Install the browsers
-        run: npx playwright install --with-deps chromium firefox webkit
+        run: pnpm exec playwright install --with-deps chromium firefox webkit
       - name: Judge absolute R6 targets on the qualified host
         shell: bash
         env:
           MINNOW_R6_QUIET_RUNNER_ID: ${{ runner.name }}
           R6_OUTPUT: ${{ runner.temp }}/minnow-r6-${{ github.run_id }}-${{ github.run_attempt }}
-        run: npm run benchmark:owner:r6 -- --out "$R6_OUTPUT"
+        run: pnpm run benchmark:owner:r6 -- --out "$R6_OUTPUT"
       - name: Upload qualified acceptance evidence for review
         if: always()
         uses: actions/upload-artifact@v7

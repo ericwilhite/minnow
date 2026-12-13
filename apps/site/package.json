@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "next dev",
     "build": "node scripts/build.mjs",
-    "predev": "npm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
-    "prebuild": "npm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
+    "predev": "pnpm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
+    "prebuild": "pnpm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
     "build:packages": "tsc -b ../../packages/core ../../packages/kysely ../../packages/devtools --force",
     "postinstall": "fumadocs-mdx"
   },
@@ -25,12 +25,14 @@
     "react-dom": "^19.2.8"
   },
   "devDependencies": {
+    "@duckdb/duckdb-wasm": "1.32.0",
     "@electric-sql/pglite": "^0.5.5",
     "@sqlite.org/sqlite-wasm": "^3.53.0-build1",
     "@tailwindcss/postcss": "^4.3.3",
     "@types/mdx": "^2.0.14",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.4",
+    "apache-arrow": "^17.0.0",
     "postcss": "^8.5.26",
     "tailwindcss": "^4.3.3"
   }

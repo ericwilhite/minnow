@@ -62,14 +62,14 @@ Start with [Installation](https://minnowdb.com/docs/installation/) and the
 ## Development
 
 ```bash
-npm install
-npm test                  # unit tests and standard SQLLogicTest profile
-npm run check:fast        # static checks + diff-affected unit tests (runs on push)
-npm run check             # full format, types, lint, build, API contract, and SQL suites
-npm run test:browser      # real-browser library, multi-tab, and site Playwright suites
-npm run test:consumer     # pack tarballs and test in a clean Vite consumer app
-npm run site:dev          # docs site, live console, and browser benchmarks
-npm run benchmark:browser # Chromium OPFS benchmarks vs SQLite-Wasm and DuckDB-Wasm
+pnpm install
+pnpm test                  # unit tests and standard SQLLogicTest profile
+pnpm run check:fast        # static checks + diff-affected unit tests (runs on push)
+pnpm run check             # full format, types, lint, build, API contract, and SQL suites
+pnpm run test:browser      # real-browser library, multi-tab, and site Playwright suites
+pnpm run test:consumer     # pack tarballs and test in a clean Vite consumer app
+pnpm run site:dev          # docs site, live console, and browser benchmarks
+pnpm run benchmark:browser # Chromium OPFS benchmarks vs SQLite-Wasm and DuckDB-Wasm
 ```
 
 ## License

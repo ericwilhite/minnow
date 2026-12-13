@@ -416,14 +416,14 @@ function set(argument: string, packageName: string | undefined): number {
   list.current = { version: engineVersion, label: docsLabel(engineVersion), path: "/" };
   writeFileSync(versionsFile, `${JSON.stringify(list, null, 2)}\n`);
 
-  // npm ci fails outright when the lockfile disagrees with a manifest, so the lockfile is part of
-  // the version bump rather than something to remember afterwards.
-  const install = spawnSync("npm", ["install", "--package-lock-only"], {
+  // pnpm install --frozen-lockfile fails outright when the lockfile disagrees with a manifest, so
+  // the lockfile is part of the version bump rather than something to remember afterwards.
+  const install = spawnSync("pnpm", ["install", "--lockfile-only"], {
     cwd: repoRoot,
     stdio: "inherit",
   });
   if (install.status !== 0) {
-    console.error("The manifests were written, but refreshing package-lock.json failed.");
+    console.error("The manifests were written, but refreshing pnpm-lock.yaml failed.");
     return install.status ?? 1;
   }
 

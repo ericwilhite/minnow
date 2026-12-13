@@ -29,7 +29,7 @@ import { REACH_UNIONS } from "../../packages/core/src/testing/reach-unions.ts";
 
 /** Changes to these affect every test file. */
 export const GLOBAL_INPUTS: readonly RegExp[] = [
-  /^package-lock\.json$/u,
+  /^(?:pnpm-lock\.yaml|pnpm-workspace\.yaml|package-lock\.json)$/u,
   /(^|\/)tsconfig[^/]*\.json$/u,
   /^vitest[^/]*\.config\.ts$/u,
   /^scripts\/(test-shards\.ts|test-parts\.mjs|reach-directory\.ts|pglite-snapshot(\.client)?\.ts|[^/]+\.setup\.ts|ci-install\.sh)$/u,
