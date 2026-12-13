@@ -480,4 +480,65 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       { name: "valid-10", backends: { opfs: false, indexeddb: true }, legacy: false },
     ]);
   });
+
+  it("deleteLegacyDatabase with small blockedTimeoutMs still deletes an unblocked store whose open takes > blockedTimeoutMs", async () => {
+    let deletedName: string | null = null;
+    const slowOpenFactory = {
+      open() {
+        const req: Record<string, unknown> = {};
+        setTimeout(() => {
+          req.result = {
+            objectStoreNames: ["catalog", "manifests", "blocks"],
+            close: () => undefined,
+          };
+          (req.onsuccess as () => void)();
+        }, 12);
+        return req;
+      },
+      deleteDatabase(name: string) {
+        deletedName = name;
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          (req.onsuccess as () => void)();
+        });
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    const deleted = await deleteLegacyDatabase(
+      "unblocked-old",
+      { indexedDB: slowOpenFactory },
+      { blockedTimeoutMs: 1 },
+    );
+    expect(deleted).toBe(true);
+    expect(deletedName).toBe("unblocked-old");
+  });
+
+  it("listDatabases omits invalid legacy names (>256 chars or lone surrogates) matching deleteLegacyDatabase", async () => {
+    const factory = {
+      async databases() {
+        return [
+          { name: "a".repeat(300), version: 1 },
+          { name: "bad\ud800", version: 1 },
+          { name: "valid-legacy", version: 1 },
+        ];
+      },
+      open() {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: ["catalog", "manifests", "blocks"],
+            close: () => undefined,
+          };
+          (req.onsuccess as () => void)();
+        });
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    const listed = await listDatabases({ indexedDB: factory });
+    expect(listed).toEqual([
+      { name: "valid-legacy", backends: { opfs: false, indexeddb: true }, legacy: true },
+    ]);
+  });
 });

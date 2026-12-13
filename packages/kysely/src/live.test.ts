@@ -680,7 +680,7 @@ describe("Kysely live queries", () => {
     }
   });
 
-  it("closes immediately on last unsubscribe when idleTimeoutMs is 0 and supports explicit store.close()", async () => {
+  it("closes on next macrotask after last unsubscribe when idleTimeoutMs is 0 (StrictMode safe) and supports explicit store.close()", async () => {
     const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(shopSchema);
     const db = createKysely({ driver: database, schema: shopSchema });
@@ -694,7 +694,14 @@ describe("Kysely live queries", () => {
       const unsub = s1.subscribe(() => undefined);
       await until(() => expect(s1.getSnapshot().status).toBe("ready"));
 
+      // React StrictMode synchronous unsubscribe -> re-subscribe must survive at idleTimeoutMs: 0.
       unsub();
+      const resub = s1.subscribe(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(live(q1)).toBe(s1);
+
+      resub();
+      await new Promise((resolve) => setTimeout(resolve, 10));
       expect(() => s1.subscribe(() => undefined)).toThrow(/closed/i);
       const s2 = live(q1);
       expect(s2).not.toBe(s1);
@@ -823,11 +830,11 @@ describe("Kysely live queries", () => {
         expect(renders).toBe(2);
         unsubscribe?.();
 
-        // A discarded Suspense load that never subscribes still evicts after the grace window.
+        // A discarded Suspense load that never subscribes still evicts after the 1s reveal grace window.
         const qDiscarded = slowDb.selectFrom("other").select("id").orderBy("id");
         const discarded = slowLive(qDiscarded);
         await discarded.refresh();
-        await new Promise((resolve) => setTimeout(resolve, 160));
+        await new Promise((resolve) => setTimeout(resolve, 1150));
         expect(() => discarded.subscribe(() => undefined)).toThrow(/closed/i);
       } finally {
         await slowLive.close();

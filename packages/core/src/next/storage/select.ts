@@ -259,24 +259,10 @@ export async function chooseBackend(
   };
 }
 
-/**
- * Enumerates 1.0 and legacy 0.x Minnow databases visible on `platform` across OPFS and IndexedDB.
- *
- * - 1.0 OPFS databases live under `minnow-core/<encoded>` and are decoded to their logical name.
- * - 1.0 IndexedDB databases are prefixed with `minnow-core:`.
- * - Legacy 0.x OPFS databases live under `minnowdb/<legacy-encoded>`.
- * - Legacy 0.x IndexedDB databases are unprefixed databases whose object stores match the shipped
- *   0.x layout (`catalog`, `manifests`, `blocks`); unrelated application IndexedDB databases are
- *   never included.
- *
- * Gracefully skips OPFS when refused or unsupported, and skips IndexedDB enumeration when
- * `indexedDB.databases()` is unavailable. Results merge OPFS + IndexedDB flags per `(name, legacy)`
- * entry and are sorted deterministically by `name` then `legacy` (`false` before `true`).
- */
 /** Default per-database IndexedDB probe timeout during `listDatabases()` (ms). */
 export const DEFAULT_IDB_PROBE_TIMEOUT_MS = 1_000;
 
-/** Maximum character length 0.x allowed for legacy database names. */
+/** Maximum character length enforced for legacy 0.x database names (0.4.0+). */
 const MAX_LEGACY_DATABASE_NAME_CHARACTERS = 256;
 
 function isWellFormedUnicode(value: string): boolean {
@@ -291,6 +277,10 @@ function isWellFormedUnicode(value: string): boolean {
     }
   }
   return true;
+}
+
+function isValidLegacyStoreName(name: string): boolean {
+  return name.length <= MAX_LEGACY_DATABASE_NAME_CHARACTERS && isWellFormedUnicode(name);
 }
 
 function validateLegacyStoreName(name: string): void {
@@ -308,6 +298,22 @@ export interface ListDatabasesOptions {
   readonly probeTimeoutMs?: number;
 }
 
+/**
+ * Enumerates 1.0 and legacy 0.x Minnow databases visible on `platform` across OPFS and IndexedDB.
+ *
+ * - 1.0 OPFS databases live under `minnow-core/<encoded>` and are decoded to their logical name.
+ * - 1.0 IndexedDB databases are prefixed with `minnow-core:`.
+ * - Legacy 0.x OPFS databases live under `minnowdb/<legacy-encoded>`.
+ * - Legacy 0.x IndexedDB databases are unprefixed databases whose object stores match the shipped
+ *   0.x layout (`catalog`, `manifests`, `blocks`); unrelated application IndexedDB databases are
+ *   never included.
+ *
+ * Gracefully skips OPFS when refused or unsupported, skips IndexedDB enumeration when
+ * `indexedDB.databases()` is unavailable, and skips any unprefixed IndexedDB database whose layout
+ * probe exceeds `options.probeTimeoutMs` (default `DEFAULT_IDB_PROBE_TIMEOUT_MS`). Results merge
+ * OPFS + IndexedDB flags per `(name, legacy)` entry and are sorted deterministically by `name`
+ * then `legacy` (`false` before `true`).
+ */
 export async function listDatabases(
   platform: StoragePlatform = globalThis,
   options: ListDatabasesOptions = {},
@@ -350,7 +356,7 @@ export async function listDatabases(
     if (legacyDir !== null) {
       for (const segment of await childDirectoryNames(legacyDir)) {
         const decoded = decodeLegacySegment(segment);
-        if (decoded !== null) record(decoded, true, "opfs");
+        if (decoded !== null && isValidLegacyStoreName(decoded)) record(decoded, true, "opfs");
       }
     }
   }
@@ -377,6 +383,7 @@ export async function listDatabases(
           }
           continue;
         }
+        if (!isValidLegacyStoreName(dbName)) continue;
         try {
           const stores = await indexedDbStores(factory, dbName, probeTimeoutMs);
           if (stores !== null && isLegacyIndexedDb(stores)) record(dbName, true, "indexeddb");
@@ -506,7 +513,10 @@ export async function deleteLegacyDatabase(
 
   if (platform.indexedDB !== undefined) {
     signal?.throwIfAborted();
-    const stores = await indexedDbStores(platform.indexedDB, name, blockedTimeoutMs);
+    // Keep the plain open() layout probe bounded without letting a tiny fail-fast blockedTimeoutMs
+    // time out a normal unblocked IndexedDB open().
+    const probeTimeoutMs = Math.max(blockedTimeoutMs, DEFAULT_IDB_PROBE_TIMEOUT_MS);
+    const stores = await indexedDbStores(platform.indexedDB, name, probeTimeoutMs);
     if (stores !== null && isLegacyIndexedDb(stores)) {
       await deleteRawIndexedDbUnlocked(name, platform.indexedDB, blockedTimeoutMs, signal);
       deleted = true;

@@ -54,9 +54,10 @@ export interface CreateKyselyLiveQueriesConfig {
   readonly dedupe?: boolean;
   /**
    * Milliseconds an idle deduplicated store stays alive without subscribers before being evicted
-   * and closed. Defaults to `30_000` when deduplication is enabled. Use `0` to close immediately
-   * when the last subscriber unsubscribes (a cold `refresh()` still gets a brief post-settlement
-   * handoff window so React Suspense can commit and subscribe before eviction).
+   * and closed. Defaults to `30_000` when deduplication is enabled. Use `0` to close on the next
+   * macrotask after the last subscriber unsubscribes (safe under React StrictMode double-mount;
+   * unsubscribed `refresh()` loads keep a 1 s post-settlement reveal grace window so React 19
+   * Suspense can commit and subscribe before eviction).
    */
   readonly idleTimeoutMs?: number;
 }
@@ -116,11 +117,11 @@ function resultDecoder(
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 /**
- * Minimum post-settlement handoff window after a cold `refresh()` with zero subscribers so a
- * React Suspense retry render on a subsequent macrotask can commit and subscribe before eviction
- * (even when `idleTimeoutMs` is `0` or `1`).
+ * Minimum post-settlement handoff window after an unsubscribed `refresh()` (cold load or
+ * re-suspension) so React 19 Suspense's ~300 ms fallback reveal throttle can commit and subscribe
+ * before eviction, even when `idleTimeoutMs` is `0` or smaller than the reveal delay.
  */
-const SUSPENSE_HANDOFF_GRACE_MS = 100;
+const SUSPENSE_HANDOFF_GRACE_MS = 1_000;
 
 interface DedupeEntry {
   readonly key: string;
@@ -128,7 +129,6 @@ interface DedupeEntry {
   readonly originalClose: () => Promise<void>;
   subscribers: number;
   inFlightRefreshes: number;
-  everSubscribed: boolean;
   refreshSettled: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
   keepAlive: (() => void) | null;
@@ -238,10 +238,9 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     if (entry.idleTimer !== null) {
       clearTimeout(entry.idleTimer);
     }
-    const delayMs =
-      afterRefresh && !entry.everSubscribed
-        ? Math.max(idleTimeoutMs, SUSPENSE_HANDOFF_GRACE_MS)
-        : idleTimeoutMs;
+    const delayMs = afterRefresh
+      ? Math.max(idleTimeoutMs, SUSPENSE_HANDOFF_GRACE_MS)
+      : idleTimeoutMs;
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
       if (entry.subscribers === 0 && entry.inFlightRefreshes === 0 && !entry.closed) {
@@ -272,7 +271,6 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       originalClose,
       subscribers: 0,
       inFlightRefreshes: 0,
-      everSubscribed: false,
       refreshSettled: false,
       idleTimer: null,
       keepAlive: null,
@@ -316,8 +314,8 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         entry.idleTimer = null;
       }
       entry.subscribers += 1;
-      entry.everSubscribed = true;
-      if (idleTimeoutMs > 0 && entry.keepAlive === null) {
+      entry.refreshSettled = false;
+      if (entry.keepAlive === null) {
         try {
           entry.keepAlive = originalSubscribe(() => undefined);
         } catch (error) {
@@ -334,11 +332,9 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         unsubscribe();
         entry.subscribers -= 1;
         if (entry.subscribers === 0 && entry.inFlightRefreshes === 0 && !entry.closed) {
-          if (idleTimeoutMs === 0) {
-            void closeEntry(entry).catch(() => undefined);
-          } else {
-            scheduleIdle(entry);
-          }
+          // Defer idleTimeoutMs === 0 by one macrotask so React StrictMode's synchronous
+          // unsubscribe -> re-subscribe cycle cancels teardown instead of throwing.
+          scheduleIdle(entry);
         }
       };
     };

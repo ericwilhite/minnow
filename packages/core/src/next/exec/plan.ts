@@ -1907,6 +1907,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           32768 +
           indexFetchTarget(cap) +
           (trackLocators(runtime) ? MODIFY_TARGET_SET_BYTES : 0);
+        const dynamicArrayLookup = rel.op === "keyLookup" && rel.arrayKeys !== undefined;
         readSources.set(rel.id, {
           id: rel.id,
           tableId: rel.tableId,
@@ -1915,8 +1916,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           stagingBytes: memoryScanBufferBytes(input),
           windowBytes: 0,
           rows: null,
-          batchRows: 1,
-          selectedRow: true,
+          ...(dynamicArrayLookup ? {} : { batchRows: 1, selectedRow: true }),
         });
         fixed(rel, minimum, rel.id);
         const sort =

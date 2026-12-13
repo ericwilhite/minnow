@@ -35,7 +35,7 @@ await deleteDatabase("my-app");
 await deleteLegacyDatabase("my-old-0x-app");
 ```
 
-- `listDatabases(platform?)` enumerates both 1.0 stores (OPFS `minnow-core/` and IndexedDB `minnow-core:*`) and verified legacy 0.x stores (`minnowdb/` and legacy 0.x IndexedDB databases), ignoring unrelated application IndexedDB databases.
+- `listDatabases(platform?, options?)` enumerates both 1.0 stores (OPFS `minnow-core/` and IndexedDB `minnow-core:*`) and verified legacy 0.x stores (`minnowdb/` and legacy 0.x IndexedDB databases), ignoring unrelated application IndexedDB databases. Pass `{ probeTimeoutMs }` (default `1_000` ms) to bound each unprefixed IndexedDB layout probe; databases whose probe exceeds `probeTimeoutMs` are omitted from the list without throwing.
 - `deleteDatabase(name, platform?, options?)` removes 1.0 data from every available persistent backend (OPFS `minnow-core/<encoded>` and/or IndexedDB `minnow-core:<name>`).
 - `deleteLegacyDatabase(name, platform?, options?)` removes only verified legacy 0.x stores for `name` (never touching 1.0 stores or unrelated IndexedDB databases).
 - Backend-specific helpers `deleteOpfsDatabase` (`@minnowdb/core/storage/opfs`) and `deleteIndexedDbDatabase` (`@minnowdb/core/storage/indexeddb`) are also available.

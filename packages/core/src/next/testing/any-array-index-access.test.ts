@@ -864,4 +864,111 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       await core.close();
     }
   }, 90_000);
+
+  it("handles fallback scans across small-group tables, 24/64 MiB caps, production MinnowDatabase transactions, and literal arrays without statistics", async () => {
+    // Repro P1-a #1: StorageCore(256), 20k rows, caps 24 MiB and 64 MiB, n=34, 50, 200, UPDATE RETURNING.
+    for (const capMiB of [24, 64]) {
+      const core = new StorageCore(256);
+      const governor = new Governor(capMiB << 20);
+      Object.assign(core.harness, { governor });
+      await core.open();
+      try {
+        await core.execute(
+          "CREATE TABLE t20k (id INT PRIMARY KEY, g INT NOT NULL, v TEXT NOT NULL)",
+        );
+        await core.execute("CREATE INDEX idx_t20k_g ON t20k(g)");
+        for (let start = 1; start <= 20_000; start += 1000) {
+          const rows = Array.from({ length: 1000 }, (_, off) => {
+            const i = start + off;
+            return `(${String(i)}, ${String(i % 200)}, 'payload-${String(i).padStart(6, "0")}-${"x".repeat(40)}')`;
+          }).join(",");
+          await core.execute(`INSERT INTO t20k VALUES ${rows}`);
+        }
+        await core.harness.path.quiesce();
+        await core.harness.path.recycleLog();
+
+        for (const n of [34, 50, 200]) {
+          const ids = Array.from({ length: n }, (_, i) => i * 50 + 1);
+          const res = await core.execute("SELECT id FROM t20k WHERE id = ANY($1)", [ids]);
+          if (!("batches" in res)) throw new Error("rows expected");
+          expect(oracleRows(res), `cap=${String(capMiB)} n=${String(n)}`).toHaveLength(n);
+          expect(governor.loanedBytes).toBe(0);
+        }
+
+        const updGroups = Array.from({ length: 50 }, (_, i) => i);
+        const upd = await core.execute(
+          "UPDATE t20k SET g = g + 1000 WHERE g = ANY($1) RETURNING id",
+          [updGroups],
+        );
+        if (!("returning" in upd)) throw new Error("returning expected");
+        expect(oracleRows(upd.returning)).toHaveLength(5000);
+        expect(governor.loanedBytes).toBe(0);
+        expect(core.spill.bytesInUse).toBe(0);
+      } finally {
+        await core.close();
+      }
+    }
+
+    // Repro P1-a #2 & P1-b: Production MinnowDatabase with 100k rows inside db.transaction,
+    // large fallback arrays (2001 PK keys, 601 secondary keys), and literal arrays without stats.
+    const db = await openMinnow();
+    try {
+      await db.execute(
+        "CREATE TABLE prod_big (id INT PRIMARY KEY, g INT NOT NULL, k TEXT NOT NULL, pad TEXT NOT NULL)",
+      );
+      await db.execute("CREATE INDEX idx_prod_big_g ON prod_big(g)");
+      await db.execute("CREATE INDEX idx_prod_big_k ON prod_big(k)");
+
+      const total = 100_000;
+      const batchSize = 10_000;
+      const pad = "p".repeat(64);
+      for (let start = 1; start <= total; start += batchSize) {
+        const ids: number[] = [];
+        const gs: number[] = [];
+        const ks: string[] = [];
+        const pads: string[] = [];
+        for (let i = start; i < start + batchSize; i++) {
+          ids.push(i);
+          gs.push(i % 1000);
+          ks.push(`k${String(i)}`);
+          pads.push(`${pad}-${String(i)}`);
+        }
+        await db.insert("prod_big", { columns: { id: ids, g: gs, k: ks, pad: pads } });
+      }
+
+      // P1-b: Without planning statistics, literal arrays still plan keyLookup (not scan).
+      expect(
+        (await db.explain("SELECT id FROM prod_big WHERE id = ANY('{1,2,3,4,5,6,7,8,9}')")).text,
+      ).toContain("keyLookup");
+      expect(
+        (await db.explain("SELECT id FROM prod_big WHERE k = ANY('{k5,k77}')")).text,
+      ).toContain("keyLookup");
+
+      const pk2001 = Array.from({ length: 2001 }, (_, i) => i * 40 + 1);
+      const g601 = Array.from({ length: 601 }, (_, i) => i);
+
+      await db.transaction(async (tx) => {
+        const litPk = await tx.query(
+          "SELECT id FROM prod_big WHERE id = ANY('{1,2,3,4,5,6,7,8,9}')",
+        );
+        expect(litPk.rows()).toHaveLength(9);
+
+        const litK = await tx.query("SELECT id FROM prod_big WHERE k = ANY('{k5,k77}')");
+        expect(
+          litK
+            .rows()
+            .map((r) => r.id)
+            .sort((a, b) => Number(a) - Number(b)),
+        ).toEqual([5, 77]);
+
+        const bigPk = await tx.query("SELECT id FROM prod_big WHERE id = ANY($1)", [pk2001]);
+        expect(bigPk.rows()).toHaveLength(2001);
+
+        const bigG = await tx.query("SELECT id FROM prod_big WHERE g = ANY($1)", [g601]);
+        expect(bigG.rows()).toHaveLength(60_100);
+      });
+    } finally {
+      await db.close();
+    }
+  }, 90_000);
 });

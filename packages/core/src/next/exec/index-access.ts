@@ -44,8 +44,23 @@ export const SMALL_INDEX_IN_KEYS = 16;
  */
 export const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 600;
 export const ARRAY_LOOKUP_FETCH_ROWS_RATIO = 250;
-const ARRAY_SIZING_MAX_PROBES = 64;
-const ARRAY_SIZING_MAX_LOCATORS = 256;
+
+/** Shared lockstep thresholds for both optional sizing (`readLookup`) and runtime (`runIndexAccess`). */
+function arrayLookupLimits(
+  liveRows: number,
+  bound: number = BATCH_ROWS - 1,
+): {
+  readonly maxProbes: number;
+  readonly maxFetchRows: number;
+} {
+  return {
+    maxProbes: Math.max(8, Math.floor(liveRows / ARRAY_LOOKUP_PROBE_ROWS_RATIO)),
+    maxFetchRows: Math.min(
+      bound,
+      Math.max(32, Math.floor(liveRows / ARRAY_LOOKUP_FETCH_ROWS_RATIO)),
+    ),
+  };
+}
 const EQ_TEXT_LITERAL: ScalarExpr = {
   op: "literal",
   type: { kind: "text" },
@@ -424,7 +439,7 @@ async function readLookup(
     const encode = (tuple: readonly ScalarExpr[]) =>
       orFallback(() => ({ key: encodeIndexKey(tuple, context, grant, keys) }));
     const index = runtime.view.index(rel.tableId, rel.indexId);
-    const read = async (plan: IndexRangePlan) => {
+    const read = async (plan: IndexRangePlan, rowLimit: number = bound) => {
       // Sizing is optional: a range larger than the scratch sizes the whole source instead.
       if (grant.held - grant.allocated < plan.minimumBytes) {
         state.over = true;
@@ -441,15 +456,16 @@ async function readLookup(
       ownedSignal(signal).addEventListener("abort", close, { once: true });
       try {
         for (;;) {
-          const count = await cursor.next(out.subarray(state.filled, bound + 1));
+          const cap = Math.min(bound, rowLimit) + 1;
+          const count = await cursor.next(out.subarray(state.filled, cap));
           signal.throwIfAborted();
-          if (!Number.isInteger(count) || count < 0 || count > bound + 1 - state.filled)
+          if (!Number.isInteger(count) || count < 0 || count > cap - state.filled)
             throw new RangeError("invalid index cursor count");
           if (count === 0) return;
           for (let k = state.filled; k < state.filled + count && k < bound; k++)
             list[k] = locatorSegment(out[k] ?? -1);
           state.filled += count;
-          if (state.filled > bound) {
+          if (state.filled > Math.min(bound, rowLimit)) {
             state.over = true;
             return;
           }
@@ -488,49 +504,56 @@ async function readLookup(
           const arrayBytes = evaluated.bytes;
           const arrayCount = await orFallback(() => arrayValueCount(elemType, arrayBytes));
           if (arrayCount === null) return null;
-          const sizingMaxProbes = Math.min(bound, ARRAY_SIZING_MAX_PROBES);
-          const sizingMaxLocators = Math.min(bound, ARRAY_SIZING_MAX_LOCATORS);
-          if (arrayCount > sizingMaxProbes) {
-            state.over = true;
-          } else if (arrayCount > 0) {
-            const iter = arrayValueElements(elemType, evaluated.bytes, {
-              begin: () => undefined,
-            });
-            for (const item of iter) {
-              if (taskClock.due()) await yieldTask();
-              signal.throwIfAborted();
-              if (isArrayDecodeScratch(item)) {
-                releaseScratch();
-                if (item.scratchBytes > 0) {
-                  if (
-                    grant.held - grant.allocated < item.scratchBytes ||
-                    !grant.allocate(item.scratchBytes)
-                  ) {
-                    state.over = true;
-                    break;
+          if (arrayCount > 0) {
+            // Use the exact same liveRowCount thresholds as execution so sizing never narrows
+            // segments for a query that will fall back to a full TableScan.
+            const table = await orFallback(() =>
+              runtime.view.table(rel.tableId, { budget: grant }),
+            );
+            if (table === null) return null;
+            const { maxProbes, maxFetchRows } = arrayLookupLimits(
+              table.liveRowCount,
+              Math.min(bound, BATCH_ROWS - 1),
+            );
+            if (arrayCount > maxProbes) {
+              state.over = true;
+            } else {
+              const iter = arrayValueElements(elemType, arrayBytes, {
+                begin: () => undefined,
+              });
+              for (const item of iter) {
+                if (taskClock.due()) await yieldTask();
+                signal.throwIfAborted();
+                if (isArrayDecodeScratch(item)) {
+                  releaseScratch();
+                  if (item.scratchBytes > 0) {
+                    if (
+                      grant.held - grant.allocated < item.scratchBytes ||
+                      !grant.allocate(item.scratchBytes)
+                    ) {
+                      state.over = true;
+                      break;
+                    }
+                    scratchHeld = item.scratchBytes;
                   }
-                  scratchHeld = item.scratchBytes;
+                  continue;
                 }
-                continue;
-              }
-              if (item === null) {
+                if (item === null) {
+                  releaseScratch();
+                  continue;
+                }
+                const encodedKey = await orFallback(() =>
+                  writeArrayElementKey(keys.writer, prefix, elemType, item),
+                );
                 releaseScratch();
-                continue;
-              }
-              const encodedKey = await orFallback(() =>
-                writeArrayElementKey(keys.writer, prefix, elemType, item),
-              );
-              releaseScratch();
-              if (encodedKey === null) {
-                state.over = true;
-                break;
-              }
-              const plan = index.planProbe?.(encodedKey);
-              if (!plan) throw new TypeError("Native index has no probe cursor");
-              await read(plan);
-              if (state.over || state.filled > sizingMaxLocators) {
-                state.over = true;
-                break;
+                if (encodedKey === null) {
+                  state.over = true;
+                  break;
+                }
+                const plan = index.planProbe?.(encodedKey);
+                if (!plan) throw new TypeError("Native index has no probe cursor");
+                await read(plan, maxFetchRows);
+                if (state.over) break;
               }
             }
           }
@@ -983,16 +1006,13 @@ export async function runIndexAccess(
           const arrayCount = arrayValueCount(elemType, arrayBytes);
           if (arrayCount > 0) {
             const table = await runtime.table(rel.tableId, grant);
-            const liveRows = table.liveRowCount;
-            const maxProbes = Math.max(8, Math.floor(liveRows / ARRAY_LOOKUP_PROBE_ROWS_RATIO));
-            const maxFetchRows = Math.min(
-              BATCH_ROWS - 1,
-              Math.max(32, Math.floor(liveRows / ARRAY_LOOKUP_FETCH_ROWS_RATIO)),
-            );
+            const { maxProbes, maxFetchRows } = arrayLookupLimits(table.liveRowCount);
             const fallbackFilter = buildArrayFallbackFilter(rel, index.def.columnIds);
-            const scanTarget = Math.min(1 << 20, batchTargetFor(runtime.governor.capBytes, 4));
-            const scanExtraBytes =
-              Math.max(64, arrayBytes.byteLength * 4) * 2 + scanTarget + BATCH_ROWS * 16 + 65_536;
+            // TableScan runs on `grant` (which already carries the planner's full `read-bounds`
+            // page-read and progress-loan room). `scanGrant` funds only the `array_any` lookup
+            // cache + filter arena so chunk readers and page caches never starve.
+            const filterCacheBytes =
+              Math.max(64, arrayBytes.byteLength * 4) * 2 + BATCH_ROWS * 32 + 65_536;
             const maxFallbackBytes = Math.floor(
               (runtime.governor.capBytes - runtime.governor.reserveBytes) / 4,
             );
@@ -1003,14 +1023,14 @@ export async function runIndexAccess(
               arrayCount > Math.max(500, maxProbes * 4);
             const canFallbackToScan =
               fallbackFilter !== null &&
-              scanExtraBytes <= maxFallbackBytes &&
+              filterCacheBytes <= maxFallbackBytes &&
               !limitFavorsStreaming;
 
             const runFallbackScan = async (): Promise<boolean> => {
               if (fallbackFilter === null) return false;
               const scanGrant = runtime.governor.tryAdmit({
-                label: `query#${String(runtime.request.queryId)}/keyLookup-scan#${String(rel.id)}`,
-                minimumBytes: scanExtraBytes,
+                label: `query#${String(runtime.request.queryId)}/keyLookup-filter#${String(rel.id)}`,
+                minimumBytes: filterCacheBytes,
                 spillable: false,
               });
               if (scanGrant === null) return false;
@@ -1024,16 +1044,16 @@ export async function runIndexAccess(
                   pages: runtime.readPages(runtime.view.pages),
                   reads: runtime.request.reads,
                   ...(directories === undefined ? {} : { directories }),
-                  budget: scanGrant,
+                  budget: grant,
                   columns: rel.columns,
                   filter: fallbackFilter,
                   emitLocator: rel.emitLocator === true,
                   context: scanContext,
-                  loans: { borrow: (bytes) => scanGrant.borrow(bytes, runtime.signal) },
+                  loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
                   retire: (work) => {
                     trackSizing(runtime.signal, work);
                   },
-                  targetBytes: scanTarget,
+                  targetBytes: indexFetchTarget(runtime.governor.capBytes),
                   boundedMemory: true,
                   ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
                 });

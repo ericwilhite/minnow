@@ -138,15 +138,28 @@ function estimatedDistinct(
 /** Whether a literal array lookup is selective enough to beat a columnar scan at plan time. */
 function arrayLookupCostOk(
   literalCount: number | null,
-  singleKeyFraction: number,
-  tableRows: number,
+  singleKeyFraction: number | null,
+  tableRows: number | null,
   uniqueFull: boolean,
 ): boolean {
-  if (!uniqueFull && singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION) return false;
+  if (
+    !uniqueFull &&
+    singleKeyFraction !== null &&
+    singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION
+  )
+    return false;
   if (literalCount === null || literalCount === 0) return true;
+  // Without real table statistics, leave the probe-count decision to the runtime adaptive gate
+  // (which observes the exact `liveRowCount`) instead of throttling against `DEFAULT_TABLE_ROWS`.
+  if (tableRows === null) return true;
   const maxProbes = Math.max(8, Math.floor(tableRows / ARRAY_LOOKUP_PROBE_ROWS_RATIO));
   if (literalCount > maxProbes) return false;
-  if (!uniqueFull && literalCount * singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION) return false;
+  if (
+    !uniqueFull &&
+    singleKeyFraction !== null &&
+    literalCount * singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION
+  )
+    return false;
   return true;
 }
 
@@ -348,7 +361,9 @@ export function accessPath(
     const position = read.columns.indexOf(columnId);
     return position === -1 ? undefined : position;
   };
-  const tableRows = builder.statistics.table(table.id)?.rowCount ?? DEFAULT_TABLE_ROWS;
+  const tableStats = builder.statistics.table(table.id);
+  const knownTableRows = tableStats?.rowCount ?? null;
+  const tableRows = knownTableRows ?? DEFAULT_TABLE_ROWS;
   const output = read.output(locator);
   const residual = (used: ReadonlySet<number>): ScalarExpr | null =>
     andOf(conjuncts.filter((_, index) => !used.has(index)));
@@ -410,7 +425,15 @@ export function accessPath(
       if (!prefixPositions.every((position) => facts.equal.has(position))) continue;
       const literalCount = literalArrayCount(arrayFact.array);
       if (literalCount !== null) builder.dependsOnStatistics();
-      if (!arrayLookupCostOk(literalCount, 1 / Math.max(1, tableRows), tableRows, true)) continue;
+      if (
+        !arrayLookupCostOk(
+          literalCount,
+          knownTableRows === null ? null : 1 / Math.max(1, knownTableRows),
+          knownTableRows,
+          true,
+        )
+      )
+        continue;
       const prefix = prefixPositions.map((position) =>
         required(facts.equal.get(position)?.key, "an equality key"),
       );
@@ -541,6 +564,7 @@ export function accessPath(
       let arrayFact: { readonly array: ScalarExpr; readonly conjunct: number } | undefined;
       let matchedCols = 0;
       let singleKeyFraction = 1;
+      let hasKnownDistinct = false;
       for (const columnId of index.columnIds) {
         const position = positionOf(columnId);
         if (position === undefined) break;
@@ -549,7 +573,12 @@ export function accessPath(
           prefix.push(equal.key);
           used.add(equal.conjunct);
           const distinct = estimatedDistinct(table, columnId, builder);
-          singleKeyFraction *= distinct !== null && distinct > 0 ? 1 / distinct : DEFAULT_EQ_SEL;
+          if (distinct !== null && distinct > 0) {
+            singleKeyFraction *= 1 / distinct;
+            hasKnownDistinct = true;
+          } else {
+            singleKeyFraction *= DEFAULT_EQ_SEL;
+          }
           matchedCols++;
           continue;
         }
@@ -558,7 +587,12 @@ export function accessPath(
           arrayFact = candidate;
           used.add(candidate.conjunct);
           const distinct = estimatedDistinct(table, columnId, builder);
-          singleKeyFraction *= distinct !== null && distinct > 0 ? 1 / distinct : DEFAULT_EQ_SEL;
+          if (distinct !== null && distinct > 0) {
+            singleKeyFraction *= 1 / distinct;
+            hasKnownDistinct = true;
+          } else {
+            singleKeyFraction *= DEFAULT_EQ_SEL;
+          }
           matchedCols++;
         }
         break;
@@ -585,7 +619,15 @@ export function accessPath(
       const full = matchedCols === index.columnIds.length;
       const uniqueFull = full && index.unique;
       const literalCount = literalArrayCount(arrayFact.array);
-      if (!arrayLookupCostOk(literalCount, singleKeyFraction, tableRows, uniqueFull)) continue;
+      if (
+        !arrayLookupCostOk(
+          literalCount,
+          hasKnownDistinct ? singleKeyFraction : null,
+          knownTableRows,
+          uniqueFull,
+        )
+      )
+        continue;
       const estimatedKeys = literalCount ?? 10;
       const fraction = Math.min(1, singleKeyFraction * estimatedKeys);
       const better =
