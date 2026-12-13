@@ -172,6 +172,7 @@ for (const { shape, returning } of cases)
      * `drop` (or every answer once `dropAll`) never reach the writer. */
     const drop = new Set<number>();
     const dropTexts = new Set<string>();
+    const droppedDone = new Set<number>();
     let dropAll = false;
     const texts0 = new Map<string, number>();
     const relayed = (): MessagePort => {
@@ -180,8 +181,16 @@ for (const { shape, returning } of cases)
       ports.push(owner.port1, owner.port2, client.port1, client.port2);
       server.accept(owner.port1);
       owner.port2.onmessage = (event: MessageEvent) => {
-        const seq = (event.data as { seq?: unknown }).seq;
-        if (dropAll || (typeof seq === "number" && drop.has(seq))) return;
+        const data = event.data as { t?: unknown; seq?: unknown };
+        const seq = data.seq;
+        if (dropAll || (typeof seq === "number" && drop.has(seq))) {
+          if (
+            typeof seq === "number" &&
+            (data.t === "done" || data.t === "value" || data.t === "error")
+          )
+            droppedDone.add(seq);
+          return;
+        }
         client.port1.postMessage(event.data);
       };
       client.port1.onmessage = (event: MessageEvent) => {
@@ -193,6 +202,14 @@ for (const { shape, returning } of cases)
         owner.port2.postMessage(event.data);
       };
       return client.port2;
+    };
+    const waitDroppedDone = async (key: string): Promise<void> => {
+      const deadline = Date.now() + DEADLINE;
+      while (Date.now() < deadline) {
+        const seq = texts0.get(key);
+        if (seq !== undefined && droppedDone.has(seq)) return;
+        await turns(1);
+      }
     };
     const writer = new ProtocolClient(),
       other = new ProtocolClient();
@@ -230,12 +247,17 @@ for (const { shape, returning } of cases)
         void read.catch(() => undefined);
         write = writer.query(writeText);
         void write.catch(() => undefined);
-        await turns(2);
+        for (
+          let i = 0;
+          i < 200 && (texts0.get(readText) === undefined || texts0.get(writeText) === undefined);
+          i++
+        )
+          await turns(1);
         record.seqs = `${String(texts0.get(readText))},${String(texts0.get(writeText))}`;
         if (shape === "queuedHeld") {
           for (let i = 0; i < 200 && !append.reached; i++) await turns(1);
           record.writeHeld = String(append.reached);
-        } else await turns(64);
+        } else await waitDroppedDone(writeText);
         record.readAnsweredBefore = String(
           await Promise.race([
             read.then(
@@ -269,7 +291,7 @@ for (const { shape, returning } of cases)
         }
         dropAll = true;
         append.release();
-        await turns(64);
+        await waitDroppedDone(writeText);
         record.admittedBeforeReconnect = String(admitted);
         record.reconnect = await settle(writer.reconnect(direct()));
       } else if (shape === "ackAdvance") {
@@ -285,7 +307,7 @@ for (const { shape, returning } of cases)
         dropTexts.add(writeText);
         write = writer.query(writeText);
         void write.catch(() => undefined);
-        await turns(64);
+        await waitDroppedDone(writeText);
         load.release();
         record.readBeforeReconnect = await settle(read);
         record.reconnect = await settle(writer.reconnect(direct()));
@@ -301,7 +323,7 @@ for (const { shape, returning } of cases)
         await turns(16);
         dropAll = true;
         append.release();
-        await turns(64);
+        await waitDroppedDone("commit");
         record.reconnect = await settle(writer.reconnect(direct()));
       } else {
         const prepared = await writer.prepare(`INSERT INTO m VALUES ($1)${ret}`);
@@ -314,7 +336,7 @@ for (const { shape, returning } of cases)
         await turns(16);
         dropAll = true;
         append.release();
-        await turns(64);
+        await waitDroppedDone("statement");
         record.reconnect = await settle(writer.reconnect(direct()));
       }
       if (read !== null) record.read = await settle(read);
