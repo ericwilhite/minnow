@@ -58,6 +58,10 @@
       "types": "./dist/next/owner/entries/storage/opfs.d.ts",
       "default": "./dist/next/owner/entries/storage/opfs.js"
     },
+    "./storage/persistence": {
+      "types": "./dist/next/owner/entries/storage/persistence.d.ts",
+      "default": "./dist/next/owner/entries/storage/persistence.js"
+    },
     "./storage/indexeddb": {
       "types": "./dist/next/owner/entries/storage/indexeddb.d.ts",
       "default": "./dist/next/owner/entries/storage/indexeddb.js"

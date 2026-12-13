@@ -5,6 +5,7 @@ export {
   OPFS_NAMESPACE,
   DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
 } from "../../../storage/opfs.js";
+export { StoreLockedError } from "../../../storage-errors.js";
 export type {
   DeleteLockManagerLike,
   DeleteOpfsDatabaseOptions,

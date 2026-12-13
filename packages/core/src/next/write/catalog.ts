@@ -263,6 +263,7 @@ export class Catalog implements CatalogView {
   change(
     change: CatalogChange,
     version: number,
+    options?: { readonly validateForeignKeys?: boolean },
   ): {
     readonly catalog: Catalog;
     readonly logged: readonly LoggedChange[];
@@ -270,7 +271,7 @@ export class Catalog implements CatalogView {
   } {
     requireWritableCatalogInput(change);
     let expectedVersion = this.version;
-    const logged = this.#plan(change).map((operation) => {
+    const logged = this.#plan(change, options?.validateForeignKeys === true).map((operation) => {
       const entry = { ...operation, expectedVersion, version };
       expectedVersion = version;
       return entry;
@@ -291,7 +292,7 @@ export class Catalog implements CatalogView {
     return this.#tablesByName.has(name) || this.views.some((view) => view.name === name);
   }
 
-  #plan(change: CatalogChange): CatalogOperation[] {
+  #plan(change: CatalogChange, allowAddedEnforcedForeignKeys = false): CatalogOperation[] {
     switch (change.kind) {
       case "createTrigger":
         if (this.triggers.some((t) => t.name === change.trigger.name))
@@ -314,7 +315,7 @@ export class Catalog implements CatalogView {
       case "createTable":
         return this.#planCreateTable(change.table);
       case "alterTable":
-        return this.#planAlterTable(change.tableId, change.table);
+        return this.#planAlterTable(change.tableId, change.table, allowAddedEnforcedForeignKeys);
       case "dropTable": {
         const table = this.#requireTable(change.tableId);
         this.#requireUnreferenced("table", table.id);
@@ -526,7 +527,11 @@ export class Catalog implements CatalogView {
     return { id, name, tableId: table.id, columnIds, unique, kind, role };
   }
 
-  #planAlterTable(tableId: number, input: TableInput): CatalogOperation[] {
+  #planAlterTable(
+    tableId: number,
+    input: TableInput,
+    allowAddedEnforcedForeignKeys = false,
+  ): CatalogOperation[] {
     const before = this.#requireTable(tableId);
     const seen = new Set<number>();
     for (const column of input.columns)
@@ -639,21 +644,26 @@ export class Catalog implements CatalogView {
     )
       throw new CatalogChangeError("Changing CHECK constraints requires data validation");
     if (
-      input.foreignKeys.some(
-        (key) =>
-          key.enforced &&
-          !before.foreignKeys.some(
-            (prior) =>
-              prior.id === key.id &&
-              prior.enforced &&
-              prior.parentTableId === key.parentTableId &&
-              prior.parentIndexId === key.parentIndexId &&
-              prior.onDelete === key.onDelete &&
-              prior.onUpdate === (key.onUpdate ?? "follow") &&
-              prior.columnIds.length === key.columns.length &&
-              prior.columnIds.every((id, i) => id === input.columns[key.columns[i] ?? -1]?.id),
-          ),
-      )
+      input.foreignKeys.some((key) => {
+        if (!key.enforced) return false;
+        const matchesPrior = before.foreignKeys.some(
+          (prior) =>
+            prior.id === key.id &&
+            prior.enforced &&
+            prior.parentTableId === key.parentTableId &&
+            prior.parentIndexId === key.parentIndexId &&
+            prior.onDelete === key.onDelete &&
+            prior.onUpdate === (key.onUpdate ?? "follow") &&
+            prior.columnIds.length === key.columns.length &&
+            prior.columnIds.every((id, i) => id === input.columns[key.columns[i] ?? -1]?.id),
+        );
+        if (matchesPrior) return false;
+        // Adding a brand-new enforced FK is permitted when the caller (`StatementImpl.changeCatalog`)
+        // validates existing rows before publishing the catalog. Modifying an existing enforced FK
+        // remains refused.
+        if (allowAddedEnforcedForeignKeys && key.id === undefined) return false;
+        return true;
+      })
     )
       throw new CatalogChangeError("Changing enforced foreign keys requires data validation");
     const operations = this.#planCreateTable(input, {

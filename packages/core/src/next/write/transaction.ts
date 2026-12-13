@@ -26,6 +26,7 @@ import { SMALL_COMMIT_BYTES, type BufferAllocator } from "./commit-buffers.js";
 import {
   CatalogChangeError,
   type CatalogChange,
+  type ForeignKeyDef,
   type IndexDef,
   type TableDef,
 } from "../access/catalog.js";
@@ -1491,14 +1492,12 @@ export class StatementImpl implements Statement {
       this.checkLegacyWrite();
       this.beginMutation();
       const before = this.tx.catalog;
-      const { catalog, logged, id } = before.change(change, this.tx.hooks.nextCatalogVersion());
+      const { catalog, logged, id } = before.change(change, this.tx.hooks.nextCatalogVersion(), {
+        validateForeignKeys: true,
+      });
       const validate =
         change.kind === "alterTable"
-          ? validateAlterNullability(
-              this.current().internalTable(change.tableId),
-              need(catalog.table(change.tableId)),
-              () => this.#checkOpen(),
-            )
+          ? this.#validateAlter(before, catalog, change.tableId)
           : undefined;
       return settle(validate, () =>
         settle(this.tx.hooks.prepareCatalog(catalog), () =>
@@ -1585,6 +1584,47 @@ export class StatementImpl implements Statement {
         ),
       );
     });
+  }
+
+  #validateAlter(before: Catalog, next: Catalog, tableId: number): MaybePromise<void> {
+    const beforeTable = before.table(tableId);
+    const nextTable = need(next.table(tableId));
+    const currentTable = this.current().internalTable(tableId);
+    const nullCheck = validateAlterNullability(currentTable, nextTable, () => this.#checkOpen());
+    const addedEnforcedFks = nextTable.foreignKeys.filter(
+      (fk) => fk.enforced && !beforeTable?.foreignKeys.some((prior) => prior.id === fk.id),
+    );
+    if (addedEnforcedFks.length === 0) return nullCheck;
+    return settle(nullCheck, () =>
+      this.#validateAlterForeignKeys(currentTable, nextTable, next, addedEnforcedFks),
+    );
+  }
+
+  async #validateAlterForeignKeys(
+    table: TableSnapshotImpl,
+    nextTable: TableDef,
+    nextCatalog: Catalog,
+    addedFks: readonly ForeignKeyDef[],
+  ): Promise<void> {
+    const rowIds: number[] = [];
+    for (const segment of table.segments) {
+      this.#checkOpen();
+      if (segment.liveRowCount === 0) continue;
+      const deletions = await this.readWithBudget(() => segment.deletions());
+      for (let position = 0; position < segment.rowCount; position++)
+        if (!deletions?.isDeleted(position))
+          rowIds.push(table.rowId(segment.index * 65_536 + position));
+    }
+    if (rowIds.length === 0) return;
+    const current = this.current();
+    const writer = new TableWriterImpl(this, table.def, {});
+    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
+      this.#checkOpen();
+      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+      const vectors = await this.readRows(table, ids);
+      await writer.validateForeignKeys(addedFks, vectors, nextCatalog, current, nextTable.id);
+    }
+    this.#checkOpen();
   }
 
   /** Index entries for every live row of a table that gains an index in this statement. */
@@ -2697,6 +2737,35 @@ export class TableWriterImpl implements TableWriter {
       // between statements, and a live step's charge sizes its growth from there
       // (LIVE_KEY_BATCH_UNADMITTED_GROWTH, `liveKeyBatchBytes`).
       keys.writer.reset();
+    }
+  }
+
+  async validateForeignKeys(
+    fks: readonly ForeignKeyDef[],
+    columns: readonly Vector[],
+    catalog: Catalog,
+    current: SnapshotImpl,
+    childTableId: number,
+  ): Promise<void> {
+    const count = columns[0]?.length ?? 0;
+    if (count === 0) return;
+    for (const fk of fks) {
+      const parent = catalog.table(fk.parentTableId);
+      const parentIndex = parent?.indexes.find((index) => index.id === fk.parentIndexId);
+      if (parentIndex === undefined) continue;
+      const parentSnapshot = current.internalTable(fk.parentTableId);
+      const parentView = new ViewIndex(nonUnique(parentIndex), parentSnapshot);
+      const index: IndexDef = { ...parentIndex, tableId: childTableId, columnIds: fk.columnIds };
+      for (const { keys, offset, count: part } of this.#encode(index, columns, null, count)) {
+        for (let k = 0; k < part; k++) {
+          const row = offset + k;
+          if (this.#hasNullKey(index, columns, row)) continue;
+          const key = keys.key(k);
+          if ((await parentView.countRange(key, 0, key.length)) === 0) {
+            throw new ForeignKeyViolationError(childTableId, fk.id, "missingParent", key.slice());
+          }
+        }
+      }
     }
   }
 

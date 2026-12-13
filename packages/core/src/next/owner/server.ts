@@ -1572,6 +1572,9 @@ class Connection {
               columns: request.columns,
               rowCount: request.rowCount,
               ignoreConflicts: request.ignoreConflicts,
+              ...(request.conflictWhere === undefined
+                ? {}
+                : { conflictWhere: request.conflictWhere }),
               returning: request.returning,
             },
             context,

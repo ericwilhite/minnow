@@ -296,8 +296,15 @@ export function lowerMigrationStep(
     for (const key of step.foreignKeys) {
       schemaName(key.name);
       const previous = table.foreignKeys.find((old) => old.name === key.name);
-      if (key.enforced && !previous)
-        throw unsupported("alterTable", "adding an enforced foreign key during migration");
+      const childPositions = key.columns.map((name) => {
+        const idx = columns.findIndex((column) => column.name === name);
+        if (idx < 0)
+          throw new PlanningError(
+            `column "${name}" named in foreign key ${key.name} does not exist`,
+            "42703",
+          );
+        return idx;
+      });
       const parent = catalog.tableByName(key.parentTable),
         parentIds = key.parentColumns.map(
           (name) => parent?.columns.find((column) => column.name === name)?.id,
@@ -310,10 +317,19 @@ export function lowerMigrationStep(
       );
       if (!parent || !index)
         throw new PlanningError(`foreign key ${key.name} names no unique parent key`, "42830");
+      if (key.enforced && key.onDelete === "set null") {
+        for (const pos of childPositions) {
+          if (columns[pos]?.nullable === false)
+            throw new PlanningError(
+              `foreign key ${key.name} with ON DELETE SET NULL requires nullable columns`,
+              "42830",
+            );
+        }
+      }
       foreignKeys.push({
         ...(previous ? { id: previous.id } : {}),
         name: key.name,
-        columns: key.columns.map((name) => columns.findIndex((column) => column.name === name)),
+        columns: childPositions,
         parentTableId: parent.id,
         parentIndexId: index.id,
         onDelete: key.onDelete === "set null" ? "setNull" : key.onDelete,

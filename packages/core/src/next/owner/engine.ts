@@ -73,7 +73,13 @@ import type { ParameterizedPlan, ParameterizedText } from "../lower/parameterize
 import type { WireInputColumn } from "./frame.js";
 import type { LedgerSession, OwnerLedger } from "./outcomes.js";
 import type { LoweredStatement } from "./planner.js";
-import type { StatementSummary, TransactionState, WireColumnMeta, WireValue } from "./protocol.js";
+import type {
+  StatementSummary,
+  TransactionState,
+  WireColumnMeta,
+  WireUpsertConflictWhere,
+  WireValue,
+} from "./protocol.js";
 
 /** A statement planned for the current catalog version. Cached; shared across connections. */
 export interface PlannedStatement {
@@ -218,6 +224,7 @@ export interface EngineSession {
       readonly columns: readonly WireInputColumn[];
       readonly rowCount: number;
       readonly ignoreConflicts: boolean;
+      readonly conflictWhere?: WireUpsertConflictWhere | null;
       readonly returning: readonly string[] | null;
     },
     context: RunContext,

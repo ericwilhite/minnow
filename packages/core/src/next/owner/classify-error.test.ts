@@ -1,0 +1,534 @@
+import { describe, expect, it } from "vitest";
+import {
+  CheckViolationError,
+  ForeignKeyViolationError,
+  NotNullViolationError,
+  RestrictViolationError,
+  UniqueViolationError,
+} from "../access/modify.js";
+import { DivisionByZeroError, QueryCancelledError } from "../exec/errors.js";
+import { PlanningError } from "../lower/errors.js";
+import { MemoryAdmissionError } from "../memory-values.js";
+import {
+  LegacySnapshotError,
+  SnapshotFormatError,
+  SnapshotSourceChangedError,
+} from "../snapshot-errors.js";
+import { OwnershipLostError, StoreClosedError } from "../storage/contract.js";
+import { classifyError, type ErrorClassification } from "./classify-error.js";
+import {
+  CancelledError,
+  ClientClosedError,
+  CommittedWithoutResultError,
+  ConnectionRefusedError,
+  DatabaseReplacedError,
+  DurableFormatError,
+  ImportNotPublishedError,
+  ImportOutcomeUnknownError,
+  LegacyDataError,
+  LogCorruptionError,
+  ManifestCorruptionError,
+  OutcomeUnknownError,
+  OwnerUnreachableError,
+  OwnerUnresponsiveError,
+  RecordedFailureError,
+  RequestExpiredError,
+  SessionLostError,
+  SpaceFailedError,
+  SpillQuotaError,
+  StatementWithoutResultError,
+  StoreConflictError,
+  StoreCorruptionError,
+  StoreQuotaError,
+  SupersededError,
+  TransactionIdleTimeoutError,
+  WritePathFailedError,
+  fromWireError,
+  ownerErrorRegistry,
+  toWireError,
+} from "./errors.js";
+import { ProtocolError } from "./protocol.js";
+
+function wireRoundTrip(error: Error): Error {
+  return fromWireError(toWireError(error), ownerErrorRegistry);
+}
+
+describe("1.0 classifyError()", () => {
+  it("classifies safety-critical unknown-outcome errors with mayHavePublished: true and retryable: false", () => {
+    const cases: Array<[string, Error, Partial<ErrorClassification>]> = [
+      [
+        "OutcomeUnknownError (unresponsive)",
+        new OutcomeUnknownError("unresponsive"),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: false,
+          sqlstate: null,
+        },
+      ],
+      [
+        "OutcomeUnknownError (expired)",
+        new OutcomeUnknownError("expired"),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: true,
+          sqlstate: null,
+        },
+      ],
+      [
+        "ImportOutcomeUnknownError",
+        new ImportOutcomeUnknownError(),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: false,
+          sqlstate: "40003",
+        },
+      ],
+      [
+        "CommittedWithoutResultError",
+        new CommittedWithoutResultError({ orders: 1 }),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: true,
+          sqlstate: null,
+        },
+      ],
+      [
+        "StatementWithoutResultError",
+        new StatementWithoutResultError({ orders: 1 }),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: true,
+          sqlstate: null,
+        },
+      ],
+      [
+        "RequestExpiredError",
+        new RequestExpiredError(4, 90_000),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: true,
+          sqlstate: null,
+        },
+      ],
+      [
+        "SessionLostError (effect: unknown)",
+        new SessionLostError("transaction", 2, "unknown"),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: true,
+          sqlstate: null,
+        },
+      ],
+      [
+        "OwnerUnreachableError (effect: unknown)",
+        new OwnerUnreachableError("lost", { sequence: 5, effect: "unknown" }),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: false,
+          sqlstate: null,
+        },
+      ],
+      [
+        "WritePathFailedError",
+        new WritePathFailedError(),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: false,
+          sqlstate: null,
+        },
+      ],
+      [
+        "SpaceFailedError",
+        new SpaceFailedError(),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: false,
+          sqlstate: null,
+        },
+      ],
+    ];
+
+    for (const [label, err, expected] of cases) {
+      expect(classifyError(err), label).toEqual(expected);
+      expect(classifyError(wireRoundTrip(err)), `${label} (wire round-trip)`).toEqual(expected);
+    }
+  });
+
+  it("distinguishes SessionLostError and OwnerUnreachableError effect: none from unknown", () => {
+    const sessionNone = new SessionLostError("transaction", 1, "none");
+    expect(classifyError(sessionNone)).toEqual({
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+    expect(classifyError(wireRoundTrip(sessionNone))).toEqual(classifyError(sessionNone));
+
+    const unreachableNone = new OwnerUnreachableError("timeout", { effect: "none" });
+    expect(classifyError(unreachableNone)).toEqual({
+      kind: "connection-lost",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError(wireRoundTrip(unreachableNone))).toEqual(classifyError(unreachableNone));
+  });
+
+  it("classifies connection-lost, superseded, locked, legacy-data, store-conflict, closed, quota, and corruption", () => {
+    expect(classifyError(new OwnerUnresponsiveError(5000))).toEqual({
+      kind: "connection-lost",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError(new DatabaseReplacedError())).toEqual({
+      kind: "connection-lost",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError(new OwnershipLostError(3))).toEqual({
+      kind: "connection-lost",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError(new ProtocolError("bad frame"))).toEqual({
+      kind: "connection-lost",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError(new ConnectionRefusedError("steppingDown", 12))).toEqual({
+      kind: "connection-lost",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError(new ConnectionRefusedError("superseded", 13))).toEqual({
+      kind: "superseded",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError(new SupersededError(13))).toEqual({
+      kind: "superseded",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+
+    // StoreLockedError matched by name or code (cross-realm / Lane 2 compatible).
+    expect(classifyError({ name: "StoreLockedError", message: "locked" })).toEqual({
+      kind: "locked",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError({ name: "Error", code: "MINNOW_STORE_LOCKED" })).toEqual({
+      kind: "locked",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+
+    expect(classifyError(new LegacyDataError("indexeddb", "app"))).toEqual({
+      kind: "legacy-data",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    expect(classifyError(new LegacySnapshotError())).toEqual({
+      kind: "legacy-data",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+    expect(classifyError(new StoreConflictError("app"))).toEqual({
+      kind: "store-conflict",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+
+    for (const err of [
+      new StoreCorruptionError(),
+      new LogCorruptionError("bad crc"),
+      new ManifestCorruptionError("bad root"),
+      new DurableFormatError("unsupported version"),
+    ]) {
+      expect(classifyError(err), err.name).toEqual({
+        kind: "corruption",
+        retryable: false,
+        mayHavePublished: false,
+        connectionUsable: false,
+        sqlstate: null,
+      });
+    }
+    expect(classifyError(new SnapshotFormatError("bad archive"))).toEqual({
+      kind: "corruption",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+
+    for (const err of [
+      new StoreQuotaError(),
+      new SpillQuotaError(),
+      new DOMException("quota", "QuotaExceededError"),
+    ]) {
+      expect(classifyError(err), err.name).toEqual({
+        kind: "quota",
+        retryable: false,
+        mayHavePublished: false,
+        connectionUsable: true,
+        sqlstate: null,
+      });
+    }
+
+    for (const err of [new ClientClosedError(), new StoreClosedError()]) {
+      expect(classifyError(err), err.name).toEqual({
+        kind: "closed",
+        retryable: false,
+        mayHavePublished: false,
+        connectionUsable: false,
+        sqlstate: null,
+      });
+    }
+  });
+
+  it("classifies cancelled, transient, ImportNotPublishedError, and RecordedFailureError", () => {
+    expect(classifyError(new CancelledError())).toEqual({
+      kind: "cancelled",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "57014",
+    });
+    expect(classifyError(new QueryCancelledError())).toEqual({
+      kind: "cancelled",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "57014",
+    });
+    expect(classifyError(new DOMException("aborted", "AbortError"))).toEqual({
+      kind: "cancelled",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+
+    expect(classifyError(new MemoryAdmissionError("op", 1024, 512))).toEqual({
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "53200",
+    });
+    expect(classifyError(new TransactionIdleTimeoutError(30_000))).toEqual({
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "25P03",
+    });
+    expect(classifyError(new SnapshotSourceChangedError())).toEqual({
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+
+    expect(classifyError(new ImportNotPublishedError({ cause: new StoreQuotaError() }))).toEqual({
+      kind: "quota",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "58030",
+    });
+    expect(
+      classifyError(
+        new ImportNotPublishedError({
+          cause: new Error("io"),
+          reopenError: new MemoryAdmissionError("reopen", 10, 0),
+        }),
+      ),
+    ).toEqual({
+      kind: "transient",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: "58030",
+    });
+
+    expect(classifyError(new RecordedFailureError("MINNOW_UNIQUE_VIOLATION"))).toEqual({
+      kind: "constraint",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "23505",
+    });
+    expect(classifyError(new RecordedFailureError("MINNOW_STORE_QUOTA"))).toEqual({
+      kind: "quota",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+  });
+
+  it("classifies PostgreSQL SQLSTATE errors and unwraps cause chains safely", () => {
+    expect(classifyError(new UniqueViolationError(1, 1, new Uint8Array()))).toEqual({
+      kind: "constraint",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "23505",
+    });
+    expect(
+      classifyError(new ForeignKeyViolationError(1, 2, "missingParent", new Uint8Array())),
+    ).toEqual({
+      kind: "constraint",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "23503",
+    });
+    expect(classifyError(new RestrictViolationError(1, 2, new Uint8Array()))).toEqual({
+      kind: "constraint",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "23001",
+    });
+    expect(classifyError(new NotNullViolationError(1, 2, 0))).toEqual({
+      kind: "constraint",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "23502",
+    });
+    expect(classifyError(new CheckViolationError(1, 2, 0))).toEqual({
+      kind: "constraint",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "23514",
+    });
+
+    expect(classifyError(new PlanningError("serialization", "40001"))).toEqual({
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "40001",
+    });
+    expect(classifyError({ name: "Error", sqlstate: "40p01" })).toEqual({
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "40P01",
+    });
+    expect(classifyError({ name: "Error", sqlState: "57014" })).toEqual({
+      kind: "cancelled",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "57014",
+    });
+    expect(classifyError({ name: "Error", sqlState: "53300" })).toEqual({
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "53300",
+    });
+    expect(classifyError(new PlanningError("column does not exist", "42703"))).toEqual({
+      kind: "sql",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "42703",
+    });
+    expect(classifyError(new DivisionByZeroError())).toEqual({
+      kind: "sql",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: "22012",
+    });
+
+    // Wrapper unwrapping.
+    const wrapped = new Error("outer wrapper", {
+      cause: new Error("mid", { cause: new OutcomeUnknownError("unresponsive") }),
+    });
+    expect(classifyError(wrapped)).toEqual({
+      kind: "unknown-outcome",
+      retryable: false,
+      mayHavePublished: true,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+
+    // Cyclic cause chain terminates cleanly as unknown.
+    const cyclic: Error & { cause?: unknown } = new Error("cycle");
+    cyclic.cause = cyclic;
+    expect(classifyError(cyclic)).toEqual({
+      kind: "unknown",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+
+    // Non-Error and unrecognized values.
+    for (const value of [null, undefined, "boom", 42, new Error("ordinary")]) {
+      expect(classifyError(value)).toEqual({
+        kind: "unknown",
+        retryable: false,
+        mayHavePublished: false,
+        connectionUsable: true,
+        sqlstate: null,
+      });
+    }
+  });
+});

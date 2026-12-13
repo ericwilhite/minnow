@@ -14,8 +14,10 @@ export type {
   WireMigrationStep,
   WritePathStats,
 } from "../database-client.js";
-export { connectNativeClient } from "../client-connect.js";
+export { connectNativeClient, subscribeClientStatus } from "../client-connect.js";
 export type { NativeClientConnectionOptions } from "../client-connect.js";
+export { classifyError } from "../classify-error.js";
+export type { ErrorClassification, ErrorKind } from "../classify-error.js";
 export { connectNativeWorkerClient } from "../client-worker-connect.js";
 export type { NativeWorkerClientOptions } from "../client-worker-connect.js";
 export { NativeLiveStore } from "../live-store.js";
@@ -45,6 +47,9 @@ export type {
   SqlExecutor,
   Transaction,
   TransactionOptions,
+  UpsertConflictOperator,
+  UpsertConflictWhere,
+  UpsertOptions,
   ValidityBytes,
   Value,
   WriteInput,
@@ -106,6 +111,7 @@ export {
   StatementWithoutResultError,
   StoreConflictError,
   StoreCorruptionError,
+  StoreLockedError,
   StoreQuotaError,
   SupersededError,
   TransactionIdleTimeoutError,

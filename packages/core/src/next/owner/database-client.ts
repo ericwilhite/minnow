@@ -48,18 +48,26 @@ import type {
   Result,
   Row,
   TransactionOptions,
+  UpsertConflictOperator,
+  UpsertConflictWhere,
+  UpsertOptions,
   WriteInput,
   WriteOptions,
   ClientStatus,
   SqlExecutor,
 } from "./api.js";
+export type { UpsertConflictOperator, UpsertConflictWhere, UpsertOptions };
 import { resultColumn } from "./api.js";
 import { ProtocolClient, type ProtocolTask } from "./client.js";
 import { callResult, callTask, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
 import { writeColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
-import { DEFAULT_RESULT_WINDOW_BYTES, type WireValue } from "./protocol.js";
+import {
+  DEFAULT_RESULT_WINDOW_BYTES,
+  type WireUpsertConflictWhere,
+  type WireValue,
+} from "./protocol.js";
 import { NativeLiveStore, type NativeLiveOptions } from "./live-store.js";
 
 const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
@@ -194,6 +202,7 @@ function encodeSchemaForWire(
 export interface ClientLifecycle {
   readonly ready: Promise<void>;
   status?(): ClientStatus;
+  subscribeStatus?(listener: (status: ClientStatus) => void): () => void;
   close?(): Promise<void>;
 }
 interface Shared {
@@ -210,6 +219,64 @@ interface Scope {
   readonly cursors: Set<Cursor<unknown>>;
   failure: { error: unknown } | null;
 }
+const UPSERT_CONFLICT_OPERATORS = new Set<string>([
+  "=",
+  "<>",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "is",
+  "is not",
+]);
+
+function isWireValue(value: unknown): value is WireValue {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "bigint" ||
+    typeof value === "string" ||
+    value instanceof Date ||
+    value instanceof Uint8Array
+  )
+    return true;
+  if (Array.isArray(value)) return value.every(isWireValue);
+  return false;
+}
+
+function cloneWireValue(value: WireValue): WireValue {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof Date) return new Date(value.getTime());
+  if (Array.isArray(value)) return value.map(cloneWireValue);
+  return value;
+}
+
+function normalizeConflictWhere(raw: unknown): WireUpsertConflictWhere {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    throw new TypeError("upsert conflictWhere must be an object");
+  const candidate = raw as { column?: unknown; operator?: unknown; value?: unknown };
+  if (typeof candidate.column !== "string" || candidate.column.length === 0)
+    throw new TypeError("upsert conflictWhere.column must be a non-empty string");
+  if (typeof candidate.operator !== "string" || !UPSERT_CONFLICT_OPERATORS.has(candidate.operator))
+    throw new TypeError(`Invalid upsert conflictWhere operator: ${String(candidate.operator)}`);
+  if (!isWireValue(candidate.value))
+    throw new TypeError("upsert conflictWhere.value must be a valid parameter value");
+  if (
+    (candidate.operator === "is" || candidate.operator === "is not") &&
+    candidate.value !== null &&
+    typeof candidate.value !== "boolean"
+  )
+    throw new TypeError(
+      `upsert conflictWhere operator "${candidate.operator}" requires null or a boolean value`,
+    );
+  return {
+    column: candidate.column,
+    operator: candidate.operator as UpsertConflictOperator,
+    value: cloneWireValue(candidate.value),
+  };
+}
+
 class ClientSql implements SqlExecutor {
   constructor(
     protected readonly shared: Shared,
@@ -381,10 +448,14 @@ class ClientSql implements SqlExecutor {
     op: "insert" | "upsert" | "update" | "delete",
     table: string,
     rows: WriteInput,
-    options: InsertOptions,
+    options: InsertOptions & UpsertOptions,
   ): Promise<Result> {
     this.check();
     options.signal?.throwIfAborted();
+    const conflictWhere =
+      op === "upsert" && options.conflictWhere !== undefined
+        ? normalizeConflictWhere(options.conflictWhere)
+        : undefined;
     return this.request(
       {
         t: "write",
@@ -394,6 +465,7 @@ class ClientSql implements SqlExecutor {
         ...writeColumns(rows),
         returning: options.returning ?? null,
         ignoreConflicts: options.ignoreConflicts ?? false,
+        ...(conflictWhere === undefined ? {} : { conflictWhere }),
         result: {
           windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
           frameRows: null,
@@ -407,7 +479,7 @@ class ClientSql implements SqlExecutor {
   insert(table: string, rows: WriteInput, options: InsertOptions = {}): Promise<Result> {
     return this.write("insert", table, rows, options);
   }
-  upsert(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
+  upsert(table: string, rows: WriteInput, options: UpsertOptions = {}): Promise<Result> {
     return this.write("upsert", table, rows, options);
   }
   update(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
@@ -454,6 +526,12 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
     return this.shared.closing
       ? "closed"
       : (this.#lifecycle.status?.() ?? (this.shared.protocol.connected ? "ready" : "connecting"));
+  }
+  onStatusChange(listener: (status: ClientStatus) => void): () => void {
+    if (this.shared.closing || this.#lifecycle.subscribeStatus === undefined) {
+      return () => undefined;
+    }
+    return this.#lifecycle.subscribeStatus(listener);
   }
   async ready(): Promise<void> {
     this.check();

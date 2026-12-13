@@ -427,6 +427,14 @@ export interface EndRequest extends RequestHeader {
   readonly retire?: boolean;
 }
 
+export type WireUpsertConflictOperator = "=" | "<>" | "<" | "<=" | ">" | ">=" | "is" | "is not";
+
+export interface WireUpsertConflictWhere {
+  readonly column: string;
+  readonly operator: WireUpsertConflictOperator;
+  readonly value: WireValue;
+}
+
 /**
  * A batch write without SQL: rows as cloned columns (frame.ts; the client keeps them to resend).
  * One transaction unless it runs inside an open session transaction. Counts come back in
@@ -446,6 +454,8 @@ export interface WriteRequest extends RequestHeader {
   readonly rowCount: number;
   /** INSERT … ON CONFLICT DO NOTHING semantics for `insert`; ignored otherwise. */
   readonly ignoreConflicts: boolean;
+  /** Conditional ON CONFLICT DO UPDATE WHERE predicate for `upsert`; ignored otherwise. */
+  readonly conflictWhere?: WireUpsertConflictWhere | null;
   /** Columns to return for each written row, or null. */
   readonly returning: readonly string[] | null;
   readonly result: ResultRequest;
