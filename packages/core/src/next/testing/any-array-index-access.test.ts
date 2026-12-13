@@ -999,8 +999,10 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       const scanPk200 = await measureDb("SELECT id, pad FROM prod_big WHERE id + 0 = ANY($1)", [
         ids200,
       ]);
+      const hs8 = Array.from({ length: 8 }, (_, i) => 3 + i * 7);
       const hs14 = Array.from({ length: 14 }, (_, i) => 3 + i * 7);
       const hs40 = Array.from({ length: 40 }, (_, i) => 3 + i * 7);
+      const h8 = await measureDb("SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs8]);
       const h14 = await measureDb("SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs14]);
       const h40 = await measureDb("SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs40]);
       const scanH40 = await measureDb("SELECT id, pad FROM prod_big WHERE h + 0 = ANY($1)", [hs40]);
@@ -1017,6 +1019,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       expect(pk67.rows).toBe(67);
       expect(pk200.rows).toBe(200);
       expect(scanPk200.rows).toBe(200);
+      expect(h8.rows).toBe(40);
       expect(h14.rows).toBe(70);
       expect(h40.rows).toBe(200);
       expect(scanH40.rows).toBe(200);
@@ -1031,6 +1034,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
           `  id = ANY($1 [66])     ${pk66.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk66.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
           `  id = ANY($1 [67])     ${pk67.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk67.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
           `  id = ANY($1 [200])    ${pk200.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk200.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
+          `  h = ANY($1 [8k])      ${h8.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h8.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
           `  h = ANY($1 [14k])     ${h14.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h14.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
           `  h = ANY($1 [40k])     ${h40.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h40.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
           `  k = ANY('{k5,k77}')   ${litK2.ms.toFixed(2)}ms vs scan ${scanK2.ms.toFixed(2)}ms (${(litK2.ms / Math.max(scanK2.ms, 0.001)).toFixed(2)}x)`,
@@ -1040,6 +1044,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       expect(paramG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.4);
       expect(pk67.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.7);
       expect(pk200.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.5);
+      expect(h8.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.5);
       expect(h14.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.5);
       expect(h40.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.5);
       expect(litK2.ms).toBeLessThan(scanK2.ms);
@@ -1190,4 +1195,54 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       await db.close();
     }
   }, 30_000);
+
+  it("keeps DML admissible at 24 MiB cap on 60k-row 2048-row-group tables (opportunistic batch growth never inflates fixed minimum)", async () => {
+    const core = new StorageCore(2048);
+    const governor = new Governor(24 << 20);
+    Object.assign(core.harness, { governor });
+    await core.open();
+    try {
+      await core.execute(
+        "CREATE TABLE dml60k (id INT PRIMARY KEY, g INT NOT NULL, h INT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL)",
+      );
+      await core.execute("CREATE INDEX idx_dml60k_g ON dml60k(g)");
+      await core.execute("CREATE INDEX idx_dml60k_h ON dml60k(h)");
+      await core.execute("CREATE INDEX idx_dml60k_k ON dml60k(k)");
+
+      const total = 60_000;
+      const batch = 10_000;
+      for (let start = 1; start <= total; start += batch) {
+        await core.execute(
+          `INSERT INTO dml60k SELECT i, i % 10, i % 100, 'k' || CAST(i % 100 AS TEXT), 'val-' || CAST(i AS TEXT) FROM generate_series(${String(start)}, ${String(start + batch - 1)}) AS s(i)`,
+        );
+      }
+      await core.harness.path.quiesce();
+      await core.harness.path.recycleLog();
+
+      const updParam = await core.execute(
+        "UPDATE dml60k SET v = v || '!' WHERE g = ANY($1) RETURNING id",
+        [[1, 2]],
+      );
+      if (!("returning" in updParam)) throw new Error("returning expected");
+      expect(oracleRows(updParam.returning)).toHaveLength(12_000);
+
+      const updLit = await core.execute(
+        "UPDATE dml60k SET g = g + 100 WHERE g = ANY('{7}') RETURNING id",
+      );
+      if (!("returning" in updLit)) throw new Error("returning expected");
+      expect(oracleRows(updLit.returning)).toHaveLength(6_000);
+
+      const delText = await core.execute(
+        "DELETE FROM dml60k WHERE k = ANY('{k9,k19}') RETURNING id",
+      );
+      if (!("returning" in delText)) throw new Error("returning expected");
+      expect(oracleRows(delText.returning)).toHaveLength(1_200);
+
+      expect(governor.loanedBytes).toBe(0);
+      expect(core.spill.bytesInUse).toBe(0);
+    } finally {
+      await core.close();
+      expect(governor.usedBytes).toBe(0);
+    }
+  }, 90_000);
 });

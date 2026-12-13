@@ -2,6 +2,7 @@
 import { ownedSignal } from "../signals.js";
 import type { IndexCursor, IndexRangePlan, KeyRange, MaybePromise } from "../access/key-index.js";
 import { SnapshotReleasedError, type TableSnapshot } from "../access/snapshot.js";
+import type { ByteBudget } from "../access/space.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { encodeKeyBatch, KeyBatch, type KeyWriter } from "../keys/key-encoding.js";
 import type { Grant, Loan } from "../memory/governor.js";
@@ -77,118 +78,36 @@ const EQ_TEXT_LITERAL: ScalarExpr = {
   },
 };
 
-const MAX_FALLBACK_IN_LIST_ELEMENTS = 8;
+const MAX_FALLBACK_IN_LIST_ELEMENTS = 4;
 const MAX_FALLBACK_IN_LIST_ELEMENT_BYTES = 256;
-const MAX_FALLBACK_IN_LIST_TOTAL_BYTES = 4096;
+const MAX_FALLBACK_IN_LIST_TOTAL_BYTES = 1024;
 
-function literalScalarVector(
-  type: PhysicalType,
+function varlenLiteralVector(
+  type: Extract<PhysicalType, { kind: "text" | "bytes" }>,
   element: ArrayElement,
 ): { readonly vector: FlatVector; readonly bytes: number } | null {
-  switch (type.kind) {
-    case "int32":
-    case "date":
-      return {
-        vector: {
-          form: "flat",
-          type,
-          length: 1,
-          validity: null,
-          data: { layout: "i32", values: new Int32Array([element as number]) },
-        },
-        bytes: 4,
-      };
-    case "int64":
-    case "time":
-    case "timestamp":
-      return {
-        vector: {
-          form: "flat",
-          type,
-          length: 1,
-          validity: null,
-          data: {
-            layout: "int64",
-            values: { repr: "int64", values: new BigInt64Array([element as bigint]) },
-          },
-        },
-        bytes: 8,
-      };
-    case "float32":
-      return {
-        vector: {
-          form: "flat",
-          type,
-          length: 1,
-          validity: null,
-          data: { layout: "f32", values: new Float32Array([element as number]) },
-        },
-        bytes: 4,
-      };
-    case "float64":
-      return {
-        vector: {
-          form: "flat",
-          type,
-          length: 1,
-          validity: null,
-          data: { layout: "f64", values: new Float64Array([element as number]) },
-        },
-        bytes: 8,
-      };
-    case "bool":
-      return {
-        vector: {
-          form: "flat",
-          type,
-          length: 1,
-          validity: null,
-          data: { layout: "bool", values: new Uint8Array([element === true ? 1 : 0]) },
-        },
-        bytes: 1,
-      };
-    case "uuid": {
-      const bytes = element as Uint8Array;
-      if (bytes.byteLength !== 16) return null;
-      return {
-        vector: {
-          form: "flat",
-          type,
-          length: 1,
-          validity: null,
-          data: { layout: "fixed16", bytes: Uint8Array.from(bytes) },
-        },
-        bytes: 16,
-      };
-    }
-    case "text":
-    case "bytes": {
-      const bytes = element as Uint8Array;
-      if (bytes.byteLength > MAX_FALLBACK_IN_LIST_ELEMENT_BYTES) return null;
-      return {
-        vector: {
-          form: "flat",
-          type,
-          length: 1,
-          validity: null,
-          data: {
-            layout: "varlen",
-            bytes: Uint8Array.from(bytes),
-            offsets: new Int32Array([0, bytes.byteLength]),
-          },
-        },
-        bytes: bytes.byteLength,
-      };
-    }
-    default:
-      return null;
-  }
+  if (!(element instanceof Uint8Array) || element.byteLength > MAX_FALLBACK_IN_LIST_ELEMENT_BYTES)
+    return null;
+  return {
+    vector: {
+      form: "flat",
+      type,
+      length: 1,
+      validity: null,
+      data: {
+        layout: "varlen",
+        bytes: Uint8Array.from(element),
+        offsets: new Int32Array([0, element.byteLength]),
+      },
+    },
+    bytes: element.byteLength,
+  };
 }
 
 /** Reconstructs the exact scan filter (`prefix = k AND col = ANY(array)`) for adaptive fallback.
- * For small pushable scalar arrays (<= 8 elements), emits `inList` so `TableScan` can push the
- * predicate onto encoded pages and prune chunks/pages before decoding non-filter columns; larger
- * arrays use `array_any`'s O(1) hash lookup instead of linear interval checks. */
+ * For small `text`/`bytes` arrays (<= 4 elements), emits `inList` so `TableScan` evaluates on
+ * encoded/dictionary pages without decoding non-matching strings; numeric/temporal/other scalar
+ * types and larger arrays stay on `array_any`'s O(1) hash set (which beats linear interval checks). */
 function buildArrayFallbackFilter(
   rel: Extract<Rel, { op: "keyLookup" }>,
   indexColumnIds: readonly number[],
@@ -224,6 +143,7 @@ function buildArrayFallbackFilter(
   if (
     arrayCount > 0 &&
     arrayCount <= MAX_FALLBACK_IN_LIST_ELEMENTS &&
+    (arrayColType.kind === "text" || arrayColType.kind === "bytes") &&
     arrayColType.kind === elemType.kind
   ) {
     const list: ScalarExpr[] = [];
@@ -238,7 +158,7 @@ function buildArrayFallbackFilter(
         continue;
       }
       if (item === null) continue;
-      const lit = literalScalarVector(arrayColType, item);
+      const lit = varlenLiteralVector(arrayColType, item);
       if (lit === null || totalBytes + lit.bytes > MAX_FALLBACK_IN_LIST_TOTAL_BYTES) {
         supported = false;
         break;
@@ -1049,6 +969,57 @@ export async function runIndexAccess(
       spillable: false,
     });
     if (scanGrant === null) return false;
+    // Keep `indexFetchTarget` as the query's fixed admission floor; request wider batch-target
+    // headroom opportunistically via non-blocking `tryAdmit` so tight-cap DML never fails
+    // admission while normal-cap scans avoid 64 KiB batch splitting.
+    const baseTarget = indexFetchTarget(runtime.governor.capBytes);
+    const desiredTarget = Math.max(baseTarget, fallbackTargetBytes);
+    const extraTarget = desiredTarget - baseTarget;
+    const extraGrant =
+      extraTarget > 0
+        ? runtime.governor.tryAdmit({
+            label: `query#${String(runtime.request.queryId)}/keyLookup-batch#${String(rel.id)}`,
+            minimumBytes: 2 * extraTarget,
+            spillable: false,
+          })
+        : null;
+    const targetBytes = extraGrant !== null ? desiredTarget : baseTarget;
+    let primaryCharged = 0;
+    const scanBudget: ByteBudget =
+      extraGrant === null
+        ? grant
+        : {
+            allocate(bytes: number): boolean {
+              if (bytes <= 0) return true;
+              if (extraGrant.allocate(bytes)) return true;
+              if (grant.allocate(bytes)) {
+                primaryCharged += bytes;
+                return true;
+              }
+              const extraRoom = Math.max(0, extraGrant.held - extraGrant.allocated);
+              const primaryRoom = Math.max(0, grant.held - grant.allocated);
+              if (extraRoom + primaryRoom < bytes) return false;
+              const takeExtra = Math.min(extraRoom, bytes);
+              const takePrimary = bytes - takeExtra;
+              if (takeExtra > 0 && !extraGrant.allocate(takeExtra)) return false;
+              if (takePrimary > 0 && !grant.allocate(takePrimary)) {
+                if (takeExtra > 0) extraGrant.free(takeExtra);
+                return false;
+              }
+              primaryCharged += takePrimary;
+              return true;
+            },
+            free(bytes: number): void {
+              // Free primary grant bytes first so any progress loan on `grant` stays repayable.
+              const fromPrimary = Math.min(bytes, primaryCharged, grant.allocated);
+              if (fromPrimary > 0) {
+                grant.free(fromPrimary);
+                primaryCharged -= fromPrimary;
+              }
+              const fromExtra = Math.min(bytes - fromPrimary, extraGrant.allocated);
+              if (fromExtra > 0) extraGrant.free(fromExtra);
+            },
+          };
     startPipeline();
     const scanArena = new OutputArena(scanGrant, BATCH_ROWS);
     const scanContext: CompileContext = { ...context, arena: scanArena };
@@ -1062,7 +1033,7 @@ export async function runIndexAccess(
         ...(directories === undefined
           ? {}
           : { directories, directoryOnce: !runtime.sourceRetains(rel.id) }),
-        budget: grant,
+        budget: scanBudget,
         columns: rel.columns,
         filter: fallbackFilter,
         emitLocator: rel.emitLocator === true,
@@ -1071,7 +1042,7 @@ export async function runIndexAccess(
         retire: (work) => {
           trackSizing(runtime.signal, work);
         },
-        targetBytes: fallbackTargetBytes,
+        targetBytes,
         boundedMemory: true,
         ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
       });
@@ -1098,6 +1069,10 @@ export async function runIndexAccess(
       fallbackScan?.abort();
       scanArena.close();
       scanGrant.close();
+      if (extraGrant !== null) {
+        if (extraGrant.allocated > 0) extraGrant.free(extraGrant.allocated);
+        extraGrant.close();
+      }
     }
   };
 

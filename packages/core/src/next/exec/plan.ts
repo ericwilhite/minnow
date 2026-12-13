@@ -1154,7 +1154,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     return unused.length === 0 ? {} : { unusedProbe: unused };
   };
   const compoundCopies = new Map<number, number>();
-  const indexFetchOwners = new Map<number, (cap: number, runtime: QueryRuntime) => number>();
+  const indexFetchOwners = new Set<number>();
   /** Dynamic `= ANY(...)` lookups whose optional sizing pass already proved selectivity overflow. */
   const arrayLookupOverflows = new WeakMap<QueryRuntime, Map<number, number>>();
   /** Point and range lookups whose fetch is sized over only the segments their keys name. */
@@ -1888,19 +1888,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           group.grants.set(runtime, grant);
           return grant;
         };
-        const dynamicArrayLookup = rel.op === "keyLookup" && rel.arrayKeys !== undefined;
-        const fetchTarget = dynamicArrayLookup
-          ? (cap: number, runtime: QueryRuntime) =>
-              Math.max(
-                indexFetchTarget(cap),
-                Math.min(
-                  sourceTarget(runtime, rel.tableId, input),
-                  512 * 1024,
-                  batchTargetFor(cap, 12),
-                ),
-              )
-          : (cap: number) => indexFetchTarget(cap);
-        indexFetchOwners.set(rel.id, fetchTarget);
+        indexFetchOwners.add(rel.id);
         lookupSizing.set(rel.id, {
           rel,
           keyMinimum: (runtime) => keyMinimum(runtime.governor.capBytes, runtime),
@@ -1919,8 +1907,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const minimum = (cap: number, runtime: QueryRuntime) =>
           BATCH_ROWS * 32 +
           32768 +
-          fetchTarget(cap, runtime) +
+          indexFetchTarget(cap) +
           (trackLocators(runtime) ? MODIFY_TARGET_SET_BYTES : 0);
+        const dynamicArrayLookup = rel.op === "keyLookup" && rel.arrayKeys !== undefined;
         readSources.set(rel.id, {
           id: rel.id,
           tableId: rel.tableId,
@@ -1968,7 +1957,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 () => stops.some((stop) => stop()),
                 stops.length > 0,
                 rowsNeeded,
-                fetchTarget(runtime.sizingBytes, runtime),
+                dynamicArrayLookup
+                  ? Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024)
+                  : indexFetchTarget(runtime.sizingBytes),
                 arrayLookupOverflows.get(runtime)?.get(rel.id),
               );
       }
@@ -4609,12 +4600,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       kind === "json" ? 48 : kind === "array" ? 64 : 0;
     let opaqueConsumerStep = 0;
     runtime.groupKeyProgress((id, loanSlot, slots, largest, minimum, ordinary) => {
-      const ownerTarget = indexFetchOwners.get(id);
-      if (ownerTarget !== undefined)
+      if (indexFetchOwners.has(id))
         return {
           complete: Math.max(
             0,
-            (bounds.get(id)?.progress ?? 0) - ownerTarget(runtime.sizingBytes, runtime),
+            (bounds.get(id)?.progress ?? 0) - indexFetchTarget(runtime.sizingBytes),
           ),
         };
       const indexKeys = indexKeyPlans.get(id);
@@ -5645,14 +5635,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 },
                 runtime.governor,
                 runtime.signal,
-                // Index fetch owners admit their exact fetch target (see their minimum);
+                // Index fetch owners admit exactly indexFetchTarget (see their minimum);
                 // every other source takes the bounded-demand target.
-                (() => {
-                  const ownerTarget = indexFetchOwners.get(source.id);
-                  return ownerTarget !== undefined
-                    ? ownerTarget(runtime.sizingBytes, runtime)
-                    : sourceTarget(runtime, source.tableId, source.types);
-                })(),
+                indexFetchOwners.has(source.id)
+                  ? indexFetchTarget(runtime.sizingBytes)
+                  : sourceTarget(runtime, source.tableId, source.types),
                 BATCH_ROWS,
                 runtime.metadataCaches(
                   source.retain !== false &&
