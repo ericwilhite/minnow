@@ -28,6 +28,7 @@ import {
   type PhysicalType,
 } from "../types.js";
 import { int128At } from "../vector/int128.js";
+import { decodeArrayValue, type ArrayElement } from "../vector/array-value.js";
 import { isValid } from "../vector/validity.js";
 import { DecimalSpecial, type FlatVector } from "../vector/vector.js";
 import { Decimal, toDecimal } from "./reference-decimal.js";
@@ -610,7 +611,56 @@ export function run(rel: Rel, env: Environment): Row[] {
         const index = table.indexes.find((entry) => entry.id === rel.indexId);
         const keyPositions =
           index?.columnIds.map((id) => table.columns.findIndex((column) => column.id === id)) ?? [];
-        const tuples = rel.keys.map((keys) => keys.map((key) => evaluate(key, [], env)));
+        let tuples: Value[][];
+        if (rel.arrayKeys !== undefined) {
+          const prefix = (rel.keys[0] ?? []).map((key) => evaluate(key, [], env));
+          if (
+            rel.arrayKeys.op !== "literal" ||
+            rel.arrayKeys.type.kind !== "array" ||
+            rel.arrayKeys.value.data.layout !== "varlen"
+          )
+            throw new ReferenceUnsupportedError("dynamic keyLookup arrayKeys");
+          if (!isValid(rel.arrayKeys.value.validity, 0) || prefix.some((v) => v === null)) {
+            tuples = [];
+          } else {
+            const elemType = rel.arrayKeys.type.element;
+            const data = rel.arrayKeys.value.data;
+            const bytes = data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0);
+            const decoded = decodeArrayValue(elemType, bytes);
+            const toRefValue = (item: ArrayElement): Value => {
+              switch (elemType.kind) {
+                case "bool":
+                  return item as boolean;
+                case "int32":
+                  return BigInt(item as number);
+                case "int64":
+                  return item as bigint;
+                case "float32":
+                case "float64":
+                  return item as number;
+                case "text":
+                case "enum":
+                  return decoder.decode(item as Uint8Array);
+                case "decimal": {
+                  const dec = item as Extract<ArrayElement, { readonly coefficient: bigint }>;
+                  if (dec.special === "NaN") return Decimal.special("nan");
+                  if (dec.special === "Infinity") return Decimal.special("+inf");
+                  if (dec.special === "-Infinity") return Decimal.special("-inf");
+                  return Decimal.finite(dec.coefficient, dec.scale);
+                }
+                default:
+                  throw new ReferenceUnsupportedError(`${elemType.kind} keyLookup arrayKeys`);
+              }
+            };
+            tuples = [];
+            for (const item of decoded.elements) {
+              if (item === null) continue;
+              tuples.push([...prefix, toRefValue(item)]);
+            }
+          }
+        } else {
+          tuples = rel.keys.map((keys) => keys.map((key) => evaluate(key, [], env)));
+        }
         candidates = candidates.filter(({ row }) =>
           tuples.some((tuple) =>
             tuple.every(

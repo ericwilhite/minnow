@@ -1441,6 +1441,8 @@ function* rowsOf(rel: Rel, context: Context): Evaluation<Tuple[]> {
       return out;
     }
     case "keyLookup": {
+      if (rel.arrayKeys !== undefined)
+        throw new UnsupportedPlanError("keyLookup arrayKeys in the stand-in executor");
       const { def, rows } = tableOf(context, rel.tableId);
       const index = def.indexes.find((candidate) => candidate.id === rel.indexId);
       if (index === undefined)

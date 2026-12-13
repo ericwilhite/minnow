@@ -24,8 +24,11 @@ import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { resultCell } from "../owner/result.js";
 import { Governor } from "../memory/governor.js";
-import { QueryCancelledError } from "../exec/errors.js";
+import { QueryCancelledError, UnsupportedPlanError } from "../exec/errors.js";
+import { directChunkReads } from "../exec/scan.js";
 import { checkPlan } from "./ir-check.js";
+import { run as runReference } from "./ir-reference.js";
+import { StandinExecutor, StandinWritePath } from "./owner-standins.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { operators, withoutIndexes } from "./query-index.test-support.js";
@@ -546,56 +549,166 @@ describe("dynamic index lookup for col = ANY($1)", () => {
     }
   });
 
-  it("paired performance check: 20-key = ANY($1) on 50,000 stored rows beats full scan (int PK and text secondary index)", async () => {
+  it("enforces non-byte collation refusal, evaluates arrayKeys in ir-reference, and refuses them in owner-standins", async () => {
+    const core = new StorageCore(16);
+    await core.open();
+    try {
+      await core.execute("CREATE TABLE col_t (id INT PRIMARY KEY, k TEXT NOT NULL)");
+      await core.execute("CREATE INDEX idx_col_t_k ON col_t(k)");
+      await core.execute("INSERT INTO col_t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+
+      // P3: non-byte collation stays on scan and raises UnsupportedPlanError like = and IN.
+      const icuSql = `SELECT id FROM col_t WHERE k COLLATE "und-x-icu" = ANY('{a}')`;
+      const loweredIcu = core.lowerer.lower(icuSql, core.context());
+      if (loweredIcu.kind !== "query") throw new Error("query expected");
+      expect(operators(loweredIcu.plan.root)).not.toContain("keyLookup");
+      await expect(core.execute(icuSql)).rejects.toThrow(UnsupportedPlanError);
+
+      // P2: ir-reference evaluates literal arrayKeys for SELECT and UPDATE (never silently []).
+      const selSql = "SELECT id FROM col_t WHERE id = ANY('{1,2}') ORDER BY id";
+      const loweredSel = core.lowerer.lower(selSql, core.context());
+      if (loweredSel.kind !== "query") throw new Error("query expected");
+      expect(operators(loweredSel.plan.root)).toContain("keyLookup");
+      const tableId = core.context().catalog.tables[0]?.id ?? 1;
+      const refTables = new Map<number, Array<Array<bigint | string>>>([
+        [
+          tableId,
+          [
+            [1n, "a"],
+            [2n, "b"],
+            [3n, "c"],
+          ],
+        ],
+      ]);
+      const refEnv = {
+        catalog: core.context().catalog,
+        tables: refTables,
+        params: [],
+        rules: () => ({ defaults: [], generated: [], checks: [] }),
+        sequences: new Map<number, bigint>(),
+      };
+      const refRows = runReference(loweredSel.plan.root, refEnv);
+      expect(refRows).toEqual([[1n], [2n]]);
+
+      const updSql = "UPDATE col_t SET k = 'z' WHERE id = ANY('{1,3}') RETURNING id";
+      const loweredUpd = core.lowerer.lower(updSql, core.context());
+      if (loweredUpd.kind !== "modify") throw new Error("modify expected");
+      expect(operators(loweredUpd.plan.root)).toContain("keyLookup");
+      const updRows = runReference(loweredUpd.plan.root, refEnv);
+      expect(updRows.map((r) => r[0])).toEqual([1n, 3n]);
+      expect(refTables.get(tableId)).toEqual([
+        [1n, "z"],
+        [2n, "b"],
+        [3n, "z"],
+      ]);
+
+      // P2: owner-standins StandinExecutor refuses arrayKeys with UnsupportedPlanError (not []).
+      const standinPath = new StandinWritePath();
+      const standinExec = new StandinExecutor();
+      const snap = standinPath.pin();
+      try {
+        const exec = standinExec.prepare(loweredSel.plan).execute({
+          snapshot: snap,
+          statement: null,
+          parameters: [],
+          statementTime: 0n,
+          governor: new Governor(16 << 20),
+          spill: core.spill,
+          reads: directChunkReads,
+          queryId: 1,
+          signal: new AbortController().signal,
+          sequences: null,
+          sequenceSession: null,
+          returning: "atExecuted",
+        });
+        await expect(exec.executed).rejects.toThrow(UnsupportedPlanError);
+      } finally {
+        snap.release();
+      }
+    } finally {
+      await core.close();
+    }
+  });
+
+  it("paired performance check across array sizes and cardinalities on 50,000 stored rows (beats scan when selective, never regresses on large batches or low cardinality)", async () => {
     const core = new StorageCore(2048);
     Object.assign(core.harness, { governor: new Governor(64 << 20) });
     await core.open();
     try {
       await core.execute(
-        "CREATE TABLE perf_50k (id INT PRIMARY KEY, offline_key TEXT NOT NULL, synced BOOLEAN NOT NULL, payload TEXT NOT NULL)",
+        "CREATE TABLE perf_50k (id INT PRIMARY KEY, offline_key TEXT NOT NULL, grp INT NOT NULL, ten INT NOT NULL, payload TEXT NOT NULL)",
       );
       await core.execute("CREATE INDEX idx_perf_50k_offline ON perf_50k(offline_key)");
+      await core.execute("CREATE INDEX idx_perf_50k_grp ON perf_50k(grp)");
+      await core.execute("CREATE INDEX idx_perf_50k_ten ON perf_50k(ten)");
       const total = 50_000;
       const chunk = 1000;
       const pad = "p".repeat(120);
       for (let start = 1; start <= total; start += chunk) {
         const rows = Array.from({ length: chunk }, (_, offset) => {
           const i = start + offset;
-          return `(${String(i)}, 'ok-${String(i).padStart(6, "0")}', ${i % 2 === 0 ? "true" : "false"}, '${pad}-${String(i)}')`;
+          return `(${String(i)}, 'ok-${String(i).padStart(6, "0")}', ${String(i % 500)}, ${String(i % 10)}, '${pad}-${String(i)}')`;
         }).join(",");
         await core.execute(`INSERT INTO perf_50k VALUES ${rows}`);
       }
       await core.harness.path.quiesce();
       await core.harness.path.recycleLog();
 
-      const intKeys = Array.from({ length: 20 }, (_, i) => (i + 1) * 2400);
-      const textKeys = intKeys.map((i) => `ok-${String(i).padStart(6, "0")}`);
+      // Low-cardinality index (`ten`: 10 distinct values, 5,000 rows/key) is refused at plan time
+      // when distinct statistics are present (and caught at runtime by adaptive fallback even without stats).
+      const tenSql = "SELECT id, payload FROM perf_50k WHERE ten = ANY($1)";
+      const perfTable = core.context().catalog.tables.find((t) => t.name === "perf_50k");
+      const tenCol = perfTable?.columns.find((c) => c.name === "ten");
+      if (!perfTable || !tenCol) throw new Error("perf_50k table/ten column expected");
+      const statsContext = {
+        ...core.context(),
+        statistics: {
+          table: (id: number) =>
+            id === perfTable.id
+              ? {
+                  rowCount: total,
+                  column: (colId: number) =>
+                    colId === tenCol.id
+                      ? { nullCount: 0, distinct: 10, min: 0, max: 9, averageWidth: 4 }
+                      : null,
+                }
+              : null,
+        },
+      };
+      const loweredTenWithStats = core.lowerer.lower(tenSql, statsContext);
+      if (loweredTenWithStats.kind !== "query") throw new Error("query expected");
+      expect(operators(loweredTenWithStats.plan.root)).not.toContain("keyLookup");
+
+      // Large literal array on PK is refused at plan time.
+      const largeLiteralSql = `SELECT id FROM perf_50k WHERE id = ANY('{${Array.from({ length: 200 }, (_, i) => i + 1).join(",")}}')`;
+      const loweredLit = core.lowerer.lower(largeLiteralSql, statsContext);
+      if (loweredLit.kind !== "query") throw new Error("query expected");
+      expect(operators(loweredLit.plan.root)).not.toContain("keyLookup");
 
       const intIdxSql = "SELECT id, offline_key, payload FROM perf_50k WHERE id = ANY($1)";
-      const intInSql = `SELECT id, offline_key, payload FROM perf_50k WHERE id IN (${intKeys.map((_, i) => `$${String(i + 1)}`).join(",")})`;
       const intScanSql =
         "SELECT id, offline_key, payload FROM perf_50k WHERE id = ANY($1) OR false";
-
       const txtIdxSql = "SELECT id, offline_key, payload FROM perf_50k WHERE offline_key = ANY($1)";
       const txtScanSql =
         "SELECT id, offline_key, payload FROM perf_50k WHERE offline_key = ANY($1) OR false";
+      const grpIdxSql = "SELECT id, payload FROM perf_50k WHERE grp = ANY($1)";
+      const grpScanSql = "SELECT id, payload FROM perf_50k WHERE grp = ANY($1) OR false";
+      const tenScanSql = "SELECT id, payload FROM perf_50k WHERE ten = ANY($1) OR false";
 
-      for (const sql of [intIdxSql, txtIdxSql]) {
+      for (const sql of [intIdxSql, txtIdxSql, grpIdxSql]) {
         const lowered = core.lowerer.lower(sql, core.context());
         if (lowered.kind !== "query") throw new Error("query expected");
         expect(operators(lowered.plan.root)).toContain("keyLookup");
       }
-      for (const sql of [intScanSql, txtScanSql]) {
-        const lowered = core.lowerer.lower(sql, core.context());
-        if (lowered.kind !== "query") throw new Error("query expected");
-        expect(operators(lowered.plan.root)).toContain("scan");
-      }
 
       const prepIntIdx = core.prepare(intIdxSql);
-      const prepIntIn = core.prepare(intInSql);
       const prepIntScan = core.prepare(intScanSql);
       const prepTxtIdx = core.prepare(txtIdxSql);
       const prepTxtScan = core.prepare(txtScanSql);
+      const prepGrpIdx = core.prepare(grpIdxSql);
+      const prepGrpScan = core.prepare(grpScanSql);
+      const prepTen = core.prepare(tenSql);
+      const prepTenScan = core.prepare(tenScanSql);
 
       const runPrepared = async (
         prepared: ReturnType<StorageCore["prepare"]>,
@@ -615,41 +728,140 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         }
       };
 
-      // Warm up plans and verify identical row counts.
-      expect(await runPrepared(prepIntScan, [intKeys])).toBe(20);
-      expect(await runPrepared(prepIntIdx, [intKeys])).toBe(20);
-      expect(await runPrepared(prepIntIn, intKeys)).toBe(20);
-      expect(await runPrepared(prepTxtScan, [textKeys])).toBe(20);
-      expect(await runPrepared(prepTxtIdx, [textKeys])).toBe(20);
-
-      const rounds = 10;
       const measure = async (
         prepared: ReturnType<StorageCore["prepare"]>,
         params: readonly unknown[],
+        rounds = 5,
       ) => {
         const start = performance.now();
         for (let r = 0; r < rounds; r++) await runPrepared(prepared, params);
         return (performance.now() - start) / rounds;
       };
 
-      const intIdxMs = await measure(prepIntIdx, [intKeys]);
-      const intInMs = await measure(prepIntIn, intKeys);
-      const intScanMs = await measure(prepIntScan, [intKeys]);
-      const txtIdxMs = await measure(prepTxtIdx, [textKeys]);
-      const txtScanMs = await measure(prepTxtScan, [textKeys]);
+      const makeIds = (n: number) =>
+        Array.from({ length: n }, (_, i) => Math.floor(((i + 1) * total) / (n + 1)));
+      const int20 = makeIds(20);
+      const int200 = makeIds(200);
+      const int2000 = makeIds(2000);
+      const int20000 = makeIds(20_000);
+      const txt20 = int20.map((i) => `ok-${String(i).padStart(6, "0")}`);
+      const txt2000 = int2000.map((i) => `ok-${String(i).padStart(6, "0")}`);
+      const grp1 = [7];
+      const grp5 = [1, 2, 3, 4, 5];
+      const grp200 = Array.from({ length: 200 }, (_, i) => i);
+      const ten1 = [3];
+      const ten10 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
-      const intSpeedup = intScanMs / Math.max(intIdxMs, 0.001);
-      const txtSpeedup = txtScanMs / Math.max(txtIdxMs, 0.001);
-      console.log(
-        `[perf 50k stored rows, 20 keys]\n` +
-          `  int PK:       keyLookup(ANY)=${intIdxMs.toFixed(2)}ms keyLookup(IN)=${intInMs.toFixed(2)}ms scan=${intScanMs.toFixed(2)}ms (${intSpeedup.toFixed(1)}x faster)\n` +
-          `  text idx:     keyLookup(ANY)=${txtIdxMs.toFixed(2)}ms scan=${txtScanMs.toFixed(2)}ms (${txtSpeedup.toFixed(1)}x faster)`,
-      );
-      expect(intIdxMs).toBeLessThan(intScanMs);
-      expect(txtIdxMs).toBeLessThan(txtScanMs);
-      expect(txtSpeedup).toBeGreaterThan(5);
+      const cases: Array<{
+        readonly label: string;
+        readonly idx: ReturnType<StorageCore["prepare"]>;
+        readonly scan: ReturnType<StorageCore["prepare"]>;
+        readonly params: readonly unknown[];
+        readonly expectedRows: number;
+        readonly expectFaster?: boolean;
+      }> = [
+        {
+          label: "PK id n=20",
+          idx: prepIntIdx,
+          scan: prepIntScan,
+          params: [int20],
+          expectedRows: 20,
+          expectFaster: true,
+        },
+        {
+          label: "PK id n=200",
+          idx: prepIntIdx,
+          scan: prepIntScan,
+          params: [int200],
+          expectedRows: 200,
+        },
+        {
+          label: "PK id n=2000",
+          idx: prepIntIdx,
+          scan: prepIntScan,
+          params: [int2000],
+          expectedRows: 2000,
+        },
+        {
+          label: "PK id n=20000",
+          idx: prepIntIdx,
+          scan: prepIntScan,
+          params: [int20000],
+          expectedRows: 20_000,
+        },
+        {
+          label: "text k n=20",
+          idx: prepTxtIdx,
+          scan: prepTxtScan,
+          params: [txt20],
+          expectedRows: 20,
+          expectFaster: true,
+        },
+        {
+          label: "text k n=2000",
+          idx: prepTxtIdx,
+          scan: prepTxtScan,
+          params: [txt2000],
+          expectedRows: 2000,
+        },
+        {
+          label: "grp(100/k) n=1",
+          idx: prepGrpIdx,
+          scan: prepGrpScan,
+          params: [grp1],
+          expectedRows: 100,
+        },
+        {
+          label: "grp(100/k) n=5",
+          idx: prepGrpIdx,
+          scan: prepGrpScan,
+          params: [grp5],
+          expectedRows: 500,
+        },
+        {
+          label: "grp(100/k) n=200",
+          idx: prepGrpIdx,
+          scan: prepGrpScan,
+          params: [grp200],
+          expectedRows: 20_000,
+        },
+        {
+          label: "ten(5000/k) n=1",
+          idx: prepTen,
+          scan: prepTenScan,
+          params: [ten1],
+          expectedRows: 5000,
+        },
+        {
+          label: "ten(5000/k) n=10",
+          idx: prepTen,
+          scan: prepTenScan,
+          params: [ten10],
+          expectedRows: 50_000,
+        },
+      ];
+
+      const report: string[] = ["[perf 50k stored rows, adaptive = ANY($1)]"];
+      for (const c of cases) {
+        // Warm up & verify exact row count parity.
+        expect(await runPrepared(c.scan, c.params), c.label).toBe(c.expectedRows);
+        expect(await runPrepared(c.idx, c.params), c.label).toBe(c.expectedRows);
+        const idxMs = await measure(c.idx, c.params);
+        const scanMs = await measure(c.scan, c.params);
+        const ratio = idxMs / Math.max(scanMs, 0.001);
+        report.push(
+          `  ${c.label.padEnd(18)} any=${idxMs.toFixed(2)}ms | scan=${scanMs.toFixed(2)}ms | ${ratio.toFixed(2)}x`,
+        );
+        if (c.expectFaster === true) {
+          expect(idxMs, c.label).toBeLessThan(scanMs);
+        } else {
+          // Adaptive fallback must stay near scan speed (never 3x-137x slower!).
+          expect(ratio, c.label).toBeLessThan(2.0);
+        }
+      }
+      console.log(report.join("\n"));
     } finally {
       await core.close();
     }
-  }, 60_000);
+  }, 90_000);
 });

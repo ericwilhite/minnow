@@ -816,11 +816,15 @@ export function lowerCondition(
       quantified.cmp,
     );
     const coercedLeft = coerce(l, common, "implicit", state.parameters);
+    const collation = collationOf([l, r]);
+    const args: ScalarExpr[] = [coercedLeft.expr, r.expr, textLiteral(quantified.cmp)];
+    if (collation !== null && collation !== "C" && collation !== "default")
+      args.push(textLiteral(collation));
     return {
       expr: {
         op: "call",
         fn: quantified.quantifier === "any" ? "array_any" : "array_all",
-        args: [coercedLeft.expr, r.expr, textLiteral(quantified.cmp)],
+        args,
         type: BOOL,
       },
       nullable: true,
@@ -954,11 +958,15 @@ export function lowerCondition(
         const elemType = (multiArray.expr.type as Extract<PhysicalType, { kind: "array" }>).element;
         const common = comparisonType([arg, typedAs(elemType)], state.parameters, cmp);
         const coercedLeft = coerce(arg, common, "implicit", state.parameters);
+        const collation = collationOf([arg, ...items]);
+        const args: ScalarExpr[] = [coercedLeft.expr, multiArray.expr, textLiteral(cmp)];
+        if (collation !== null && collation !== "C" && collation !== "default")
+          args.push(textLiteral(collation));
         return {
           expr: {
             op: "call",
             fn: operator === "IN" ? "array_any" : "array_all",
-            args: [coercedLeft.expr, multiArray.expr, textLiteral(cmp)],
+            args,
             type: BOOL,
           },
           nullable: true,

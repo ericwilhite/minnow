@@ -418,6 +418,41 @@ export function isArrayDecodeScratch(
 ): value is ArrayDecodeScratch {
   return value !== null && typeof value === "object" && "scratchBytes" in value;
 }
+
+/** O(dimensions) element count read from an encoded array header without decoding elements. */
+export function arrayValueCount(element: PhysicalType, bytes: Uint8Array): number {
+  const tag = arrayElementTag(element);
+  requireHeader("arrayValue", bytes, MalformedArrayError);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  const need = (size: number) => {
+    if (at + size > bytes.length) throw new MalformedArrayError("Array value is truncated");
+    const start = at;
+    at += size;
+    return start;
+  };
+  if (view.getUint8(need(1)) !== DURABLE_FORMATS.arrayValue.version)
+    throw new MalformedArrayError("Unknown array version");
+  if (view.getUint8(need(1)) !== tag) throw new MalformedArrayError("Array element type mismatch");
+  const ndims = view.getUint8(need(1));
+  const flags = view.getUint8(need(1));
+  if (ndims > MAX_ARRAY_DIMENSIONS || (flags & ~1) !== 0)
+    throw new MalformedArrayError("Bad array header");
+  const dimensions: number[] = [];
+  const lowerBounds: number[] = [];
+  let count = ndims === 0 ? 0 : 1;
+  for (let d = 0; d < ndims; d++) {
+    const length = view.getInt32(need(4), true);
+    lowerBounds.push(view.getInt32(need(4), true));
+    if (length < 0) throw new MalformedArrayError("Negative array dimension");
+    dimensions.push(length);
+    count *= length;
+  }
+  if (count > bytes.length * 8) throw new MalformedArrayError("Array dimensions exceed the value");
+  if (arraySize(dimensions, lowerBounds) !== count)
+    throw new MalformedArrayError("Invalid array dimensions");
+  return count;
+}
 export function* arrayValueElements(
   element: PhysicalType,
   bytes: Uint8Array,

@@ -12,6 +12,7 @@ import { trackSizing } from "../page/read-bounds.js";
 import type { PhysicalType } from "../types.js";
 import type { WindowSegments } from "./key-order.js";
 import {
+  arrayValueCount,
   arrayValueElements,
   isArrayDecodeScratch,
   type ArrayElement,
@@ -36,6 +37,70 @@ const LOCATOR = { kind: "float64" as const };
 /** Two fixed KeyBatch buffers leave this prepaid growth overlap before cursor I/O. */
 export const INDEX_KEY_FIXED_SLACK = 16384 - 2 * (4096 + 4 * 65);
 export const SMALL_INDEX_IN_KEYS = 16;
+/**
+ * Runtime break-even ratios for dynamic `= ANY(array)` index lookups vs vectorized `TableScan`
+ * (calibrated against 50k-row stored tables: ~75 µs/probe and ~25 µs/scattered fetch vs
+ * ~0.15 µs/row columnar scan).
+ */
+export const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 600;
+export const ARRAY_LOOKUP_FETCH_ROWS_RATIO = 250;
+const ARRAY_SIZING_MAX_PROBES = 64;
+const ARRAY_SIZING_MAX_LOCATORS = 256;
+const EQ_TEXT_LITERAL: ScalarExpr = {
+  op: "literal",
+  type: { kind: "text" },
+  value: {
+    form: "flat",
+    type: { kind: "text" },
+    length: 1,
+    validity: null,
+    data: {
+      layout: "varlen",
+      bytes: new Uint8Array([0x3d]),
+      offsets: new Int32Array([0, 1]),
+    },
+  },
+};
+
+/** Reconstructs the exact scan filter (`prefix = k AND col = ANY(array)`) for adaptive fallback. */
+function buildArrayFallbackFilter(
+  rel: Extract<Rel, { op: "keyLookup" }>,
+  indexColumnIds: readonly number[],
+): ScalarExpr | null {
+  if (rel.arrayKeys === undefined) return null;
+  const prefixTuple = rel.keys[0] ?? [];
+  const conjuncts: ScalarExpr[] = [];
+  for (let i = 0; i < prefixTuple.length; i++) {
+    const colId = indexColumnIds[i];
+    const keyExpr = prefixTuple[i];
+    if (colId === undefined || keyExpr === undefined) return null;
+    const pos = rel.columns.indexOf(colId);
+    const colType = rel.output[pos]?.type;
+    if (pos === -1 || colType === undefined) return null;
+    conjuncts.push({
+      op: "compare",
+      cmp: "=",
+      left: { op: "column", index: pos, type: colType },
+      right: keyExpr,
+      collation: null,
+      type: { kind: "bool" },
+    });
+  }
+  const arrayColId = indexColumnIds[prefixTuple.length];
+  if (arrayColId === undefined) return null;
+  const arrayPos = rel.columns.indexOf(arrayColId);
+  const arrayColType = rel.output[arrayPos]?.type;
+  if (arrayPos === -1 || arrayColType === undefined) return null;
+  conjuncts.push({
+    op: "call",
+    fn: "array_any",
+    args: [{ op: "column", index: arrayPos, type: arrayColType }, rel.arrayKeys, EQ_TEXT_LITERAL],
+    type: { kind: "bool" },
+  });
+  const first = conjuncts[0];
+  if (first === undefined) return null;
+  return conjuncts.length === 1 ? first : { op: "and", args: conjuncts, type: { kind: "bool" } };
+}
 export const indexFetchTarget = (cap: number) => Math.min(64 * 1024, batchTargetFor(cap, 4));
 export function cursorMinimum(runtime: QueryRuntime, rel: IndexRel): number {
   const index = runtime.view.index(rel.tableId, rel.indexId);
@@ -420,49 +485,54 @@ async function readLookup(
           (prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null) &&
           evaluated.bytes !== null
         ) {
-          let arrayCount = 0;
-          const iter = arrayValueElements(elemType, evaluated.bytes, {
-            begin(_shape, count) {
-              arrayCount = count;
-            },
-          });
-          for (const item of iter) {
-            if (arrayCount > bound) {
-              state.over = true;
-              break;
-            }
-            if (taskClock.due()) await yieldTask();
-            signal.throwIfAborted();
-            if (isArrayDecodeScratch(item)) {
-              releaseScratch();
-              if (item.scratchBytes > 0) {
-                if (
-                  grant.held - grant.allocated < item.scratchBytes ||
-                  !grant.allocate(item.scratchBytes)
-                ) {
-                  state.over = true;
-                  break;
+          const arrayBytes = evaluated.bytes;
+          const arrayCount = await orFallback(() => arrayValueCount(elemType, arrayBytes));
+          if (arrayCount === null) return null;
+          const sizingMaxProbes = Math.min(bound, ARRAY_SIZING_MAX_PROBES);
+          const sizingMaxLocators = Math.min(bound, ARRAY_SIZING_MAX_LOCATORS);
+          if (arrayCount > sizingMaxProbes) {
+            state.over = true;
+          } else if (arrayCount > 0) {
+            const iter = arrayValueElements(elemType, evaluated.bytes, {
+              begin: () => undefined,
+            });
+            for (const item of iter) {
+              if (taskClock.due()) await yieldTask();
+              signal.throwIfAborted();
+              if (isArrayDecodeScratch(item)) {
+                releaseScratch();
+                if (item.scratchBytes > 0) {
+                  if (
+                    grant.held - grant.allocated < item.scratchBytes ||
+                    !grant.allocate(item.scratchBytes)
+                  ) {
+                    state.over = true;
+                    break;
+                  }
+                  scratchHeld = item.scratchBytes;
                 }
-                scratchHeld = item.scratchBytes;
+                continue;
               }
-              continue;
-            }
-            if (item === null) {
+              if (item === null) {
+                releaseScratch();
+                continue;
+              }
+              const encodedKey = await orFallback(() =>
+                writeArrayElementKey(keys.writer, prefix, elemType, item),
+              );
               releaseScratch();
-              continue;
+              if (encodedKey === null) {
+                state.over = true;
+                break;
+              }
+              const plan = index.planProbe?.(encodedKey);
+              if (!plan) throw new TypeError("Native index has no probe cursor");
+              await read(plan);
+              if (state.over || state.filled > sizingMaxLocators) {
+                state.over = true;
+                break;
+              }
             }
-            const encodedKey = await orFallback(() =>
-              writeArrayElementKey(keys.writer, prefix, elemType, item),
-            );
-            releaseScratch();
-            if (encodedKey === null) {
-              state.over = true;
-              break;
-            }
-            const plan = index.planProbe?.(encodedKey);
-            if (!plan) throw new TypeError("Native index has no probe cursor");
-            await read(plan);
-            if (state.over) break;
           }
         }
       } finally {
@@ -909,34 +979,210 @@ export async function runIndexAccess(
           (prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null) &&
           evaluated.bytes !== null
         ) {
-          for (const item of arrayValueElements(elemType, evaluated.bytes, {
-            begin: () => undefined,
-          })) {
-            if (stopped()) break;
-            if (taskClock.due()) await yieldTask();
-            runtime.signal.throwIfAborted();
-            if (isArrayDecodeScratch(item)) {
-              releaseScratch();
-              if (item.scratchBytes > 0) {
-                if (!keyGrant.allocate(item.scratchBytes))
-                  throw new MemoryAdmissionError(
-                    "index array key decode",
-                    item.scratchBytes,
-                    keyGrant.held,
-                  );
-                scratchHeld = item.scratchBytes;
+          const arrayBytes = evaluated.bytes;
+          const arrayCount = arrayValueCount(elemType, arrayBytes);
+          if (arrayCount > 0) {
+            const table = await runtime.table(rel.tableId, grant);
+            const liveRows = table.liveRowCount;
+            const maxProbes = Math.max(8, Math.floor(liveRows / ARRAY_LOOKUP_PROBE_ROWS_RATIO));
+            const maxFetchRows = Math.min(
+              BATCH_ROWS - 1,
+              Math.max(32, Math.floor(liveRows / ARRAY_LOOKUP_FETCH_ROWS_RATIO)),
+            );
+            const fallbackFilter = buildArrayFallbackFilter(rel, index.def.columnIds);
+            const scanTarget = Math.min(1 << 20, batchTargetFor(runtime.governor.capBytes, 4));
+            const scanExtraBytes =
+              Math.max(64, arrayBytes.byteLength * 4) * 2 + scanTarget + BATCH_ROWS * 16 + 65_536;
+            const maxFallbackBytes = Math.floor(
+              (runtime.governor.capBytes - runtime.governor.reserveBytes) / 4,
+            );
+            const limitFavorsStreaming =
+              canStop &&
+              rowsNeeded !== undefined &&
+              rowsNeeded() <= 16 &&
+              arrayCount > Math.max(500, maxProbes * 4);
+            const canFallbackToScan =
+              fallbackFilter !== null &&
+              scanExtraBytes <= maxFallbackBytes &&
+              !limitFavorsStreaming;
+
+            const runFallbackScan = async (): Promise<boolean> => {
+              if (fallbackFilter === null) return false;
+              const scanGrant = runtime.governor.tryAdmit({
+                label: `query#${String(runtime.request.queryId)}/keyLookup-scan#${String(rel.id)}`,
+                minimumBytes: scanExtraBytes,
+                spillable: false,
+              });
+              if (scanGrant === null) return false;
+              const scanArena = new OutputArena(scanGrant, BATCH_ROWS);
+              const scanContext: CompileContext = { ...context, arena: scanArena };
+              const directories = directoryCacheFor(runtime.view.pages);
+              let fallbackScan: TableScan | null = null;
+              try {
+                const scan = new TableScan({
+                  table,
+                  pages: runtime.readPages(runtime.view.pages),
+                  reads: runtime.request.reads,
+                  ...(directories === undefined ? {} : { directories }),
+                  budget: scanGrant,
+                  columns: rel.columns,
+                  filter: fallbackFilter,
+                  emitLocator: rel.emitLocator === true,
+                  context: scanContext,
+                  loans: { borrow: (bytes) => scanGrant.borrow(bytes, runtime.signal) },
+                  retire: (work) => {
+                    trackSizing(runtime.signal, work);
+                  },
+                  targetBytes: scanTarget,
+                  boundedMemory: true,
+                  ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+                });
+                fallbackScan = scan;
+                runtime.onAbort(() => scan.abort());
+                for (;;) {
+                  runtime.signal.throwIfAborted();
+                  if (stopped()) break;
+                  const item = await scan.next();
+                  if (item === null) break;
+                  try {
+                    if ((item.batch.selection?.count ?? item.batch.length) > 0) {
+                      await pushAndWait(sink, item.batch);
+                    }
+                  } finally {
+                    item.transfer?.release();
+                  }
+                }
+                return true;
+              } finally {
+                fallbackScan?.abort();
+                scanArena.close();
+                scanGrant.close();
               }
-              continue;
+            };
+
+            const streamProbes = async (): Promise<void> => {
+              for (const item of arrayValueElements(elemType, arrayBytes, {
+                begin: () => undefined,
+              })) {
+                if (stopped()) break;
+                if (taskClock.due()) await yieldTask();
+                runtime.signal.throwIfAborted();
+                if (isArrayDecodeScratch(item)) {
+                  releaseScratch();
+                  if (item.scratchBytes > 0) {
+                    if (!keyGrant.allocate(item.scratchBytes))
+                      throw new MemoryAdmissionError(
+                        "index array key decode",
+                        item.scratchBytes,
+                        keyGrant.held,
+                      );
+                    scratchHeld = item.scratchBytes;
+                  }
+                  continue;
+                }
+                if (item === null) {
+                  releaseScratch();
+                  continue;
+                }
+                const key = writeArrayElementKey(firstKey.writer, prefix, elemType, item);
+                releaseScratch();
+                const plan = index.planProbe?.(key);
+                if (!plan) throw new TypeError("Native index has no probe cursor");
+                await run(plan);
+              }
+            };
+
+            let handled = false;
+            if (canFallbackToScan && arrayCount > maxProbes) {
+              handled = await runFallbackScan();
             }
-            if (item === null) {
-              releaseScratch();
-              continue;
+            if (!handled && canFallbackToScan) {
+              // Probe into the prepaid locator vector up to `maxFetchRows` before fetching any
+              // scattered rows. If matches exceed the scan break-even, abort probing and scan.
+              let buffered = 0;
+              let overflowed = false;
+              for (const item of arrayValueElements(elemType, arrayBytes, {
+                begin: () => undefined,
+              })) {
+                if (stopped()) break;
+                if (taskClock.due()) await yieldTask();
+                runtime.signal.throwIfAborted();
+                if (isArrayDecodeScratch(item)) {
+                  releaseScratch();
+                  if (item.scratchBytes > 0) {
+                    if (!keyGrant.allocate(item.scratchBytes))
+                      throw new MemoryAdmissionError(
+                        "index array key decode",
+                        item.scratchBytes,
+                        keyGrant.held,
+                      );
+                    scratchHeld = item.scratchBytes;
+                  }
+                  continue;
+                }
+                if (item === null) {
+                  releaseScratch();
+                  continue;
+                }
+                const key = writeArrayElementKey(firstKey.writer, prefix, elemType, item);
+                releaseScratch();
+                const plan = index.planProbe?.(key);
+                if (!plan) throw new TypeError("Native index has no probe cursor");
+                runtime.signal.throwIfAborted();
+                const cursor = plan.open({ budget: keyGrant, signal: runtime.signal });
+                activeCursor = cursor;
+                try {
+                  for (;;) {
+                    runtime.signal.throwIfAborted();
+                    if (stopped()) break;
+                    const n = await cursor.next(locators.subarray(buffered, maxFetchRows + 1));
+                    if (n === 0) break;
+                    buffered += n;
+                    if (buffered > maxFetchRows) {
+                      overflowed = true;
+                      break;
+                    }
+                  }
+                } finally {
+                  cursor.close();
+                  activeCursor = null;
+                }
+                if (overflowed) break;
+              }
+              if (overflowed) {
+                handled = await runFallbackScan();
+              } else {
+                if (buffered > 0 && !stopped()) {
+                  let strictAsc = true;
+                  for (let i = 1; i < buffered; i++) {
+                    if ((locators[i] ?? 0) <= (locators[i - 1] ?? 0)) {
+                      strictAsc = false;
+                      break;
+                    }
+                  }
+                  let uniqueCount = buffered;
+                  if (!strictAsc) {
+                    locators.subarray(0, buffered).sort();
+                    uniqueCount = 0;
+                    for (let i = 0; i < buffered; i++) {
+                      if (i === 0 || locators[i] !== locators[i - 1]) {
+                        locators[uniqueCount++] = locators[i] ?? 0;
+                      }
+                    }
+                  }
+                  vector.length = uniqueCount;
+                  await pushAndWait(fetch, {
+                    length: uniqueCount,
+                    selection: null,
+                    columns: [vector],
+                  });
+                }
+                handled = true;
+              }
             }
-            const key = writeArrayElementKey(firstKey.writer, prefix, elemType, item);
-            releaseScratch();
-            const plan = index.planProbe?.(key);
-            if (!plan) throw new TypeError("Native index has no probe cursor");
-            await run(plan);
+            if (!handled) {
+              await streamProbes();
+            }
           }
         }
       } finally {

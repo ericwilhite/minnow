@@ -23,12 +23,23 @@ import type { ColumnDef, IndexDef } from "../access/catalog.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { jsonExpression } from "../ir/json-expression.js";
 import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js";
+import { arrayValueCount } from "../vector/array-value.js";
 import type { Typed } from "./coerce.js";
 import { integerLiteralValue } from "./literals.js";
 import { andOf, DEFAULT_TABLE_ROWS, required, type PlanBuilder, type TableRead } from "./plan.js";
 
 /** Index ranges are chosen only when they keep at most this fraction of the table's rows. */
 export const INDEX_RANGE_MAX_FRACTION = 0.05;
+/**
+ * Non-unique `= ANY(array)` lookups fetch rows randomly per matched locator, so they only beat
+ * a vectorized columnar scan when one key matches a tiny fraction of the table.
+ */
+export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.005;
+/**
+ * Static probe-count ceiling relative to table rows for literal `= ANY(array)` plans
+ * (~75 µs/probe vs ~0.15 µs/row columnar scan; parameterized arrays use the same runtime gate).
+ */
+const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 600;
 
 const DEFAULT_EQ_SEL = 0.005;
 const DEFAULT_INEQ_SEL = 1 / 3;
@@ -86,6 +97,57 @@ function isEqLiteral(expr: ScalarExpr): boolean {
   const start = expr.value.data.offsets[0] ?? 0;
   const end = expr.value.data.offsets[1] ?? 0;
   return end - start === 1 && expr.value.data.bytes[start] === 0x3d;
+}
+
+/** Known element count for a literal encoded array expression, or null for parameters/casts. */
+function literalArrayCount(expr: ScalarExpr): number | null {
+  if (
+    expr.op !== "literal" ||
+    expr.type.kind !== "array" ||
+    expr.value.validity !== null ||
+    expr.value.data.layout !== "varlen"
+  )
+    return null;
+  const start = expr.value.data.offsets[0] ?? 0;
+  const end = expr.value.data.offsets[1] ?? 0;
+  try {
+    return arrayValueCount(expr.type.element, expr.value.data.bytes.subarray(start, end));
+  } catch {
+    return null;
+  }
+}
+
+/** Upper bound on column distinctness from statistics (`distinct`, or integer/date `max - min + 1`). */
+function estimatedDistinct(
+  table: TableRead["table"],
+  columnId: number,
+  builder: PlanBuilder,
+): number | null {
+  const colStats = builder.statistics.table(table.id)?.column(columnId) ?? null;
+  if (colStats === null) return null;
+  if (colStats.distinct !== null && colStats.distinct > 0) return colStats.distinct;
+  const def = table.columns.find((candidate) => candidate.id === columnId);
+  if (def?.type.kind === "int32" || def?.type.kind === "int64" || def?.type.kind === "date") {
+    const min = numberOf(colStats.min);
+    const max = numberOf(colStats.max);
+    if (min !== null && max !== null && max >= min) return Math.max(1, max - min + 1);
+  }
+  return null;
+}
+
+/** Whether a literal array lookup is selective enough to beat a columnar scan at plan time. */
+function arrayLookupCostOk(
+  literalCount: number | null,
+  singleKeyFraction: number,
+  tableRows: number,
+  uniqueFull: boolean,
+): boolean {
+  if (!uniqueFull && singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION) return false;
+  if (literalCount === null || literalCount === 0) return true;
+  const maxProbes = Math.max(8, Math.floor(tableRows / ARRAY_LOOKUP_PROBE_ROWS_RATIO));
+  if (literalCount > maxProbes) return false;
+  if (!uniqueFull && literalCount * singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION) return false;
+  return true;
 }
 
 /** A dynamic array key input: a non-null array literal, a parameter, or a pure non-assignment cast. */
@@ -147,12 +209,12 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
       if (left?.op === "column") {
         // `NULL cmp ANY(array)` is FALSE (empty array) or NULL, never TRUE.
         facts.nonNull.add(left.index);
-        const collation = (conjunct as { readonly collation?: string }).collation ?? null;
+        // Non-byte collations lower as 4-arg `array_any(left, right, cmp, collation)` and stay
+        // on the scan/filter so the kernel raises its typed UnsupportedPlanError.
         if (
           right !== undefined &&
           cmp !== undefined &&
           isEqLiteral(cmp) &&
-          byteCollation(collation) &&
           right.type.kind === "array" &&
           sameIndexKeyType(left.type, right.type.element) &&
           isArrayKey(right) &&
@@ -346,6 +408,9 @@ export function accessPath(
       if (arrayFact === undefined) continue;
       const prefixPositions = fixed.slice(0, -1);
       if (!prefixPositions.every((position) => facts.equal.has(position))) continue;
+      const literalCount = literalArrayCount(arrayFact.array);
+      if (literalCount !== null) builder.dependsOnStatistics();
+      if (!arrayLookupCostOk(literalCount, 1 / Math.max(1, tableRows), tableRows, true)) continue;
       const prefix = prefixPositions.map((position) =>
         required(facts.equal.get(position)?.key, "an equality key"),
       );
@@ -364,10 +429,14 @@ export function accessPath(
         ...(locator ? { emitLocator: true } : {}),
         output,
       };
+      const estimatedRows =
+        literalCount !== null
+          ? Math.max(1, Math.min(tableRows, literalCount))
+          : Math.max(1, Math.min(tableRows, 10));
       return {
         rel: withFilter(lookup, used),
         pointRead: false,
-        rows: Math.max(1, Math.min(tableRows, 10)),
+        rows: estimatedRows,
       };
     }
   }
@@ -459,6 +528,8 @@ export function accessPath(
     index: IndexDef;
     full: boolean;
     matchedCols: number;
+    fraction: number;
+    estimatedRows: number;
     rel: Rel;
     used: Set<number>;
   } | null = null;
@@ -469,6 +540,7 @@ export function accessPath(
       const used = new Set<number>();
       let arrayFact: { readonly array: ScalarExpr; readonly conjunct: number } | undefined;
       let matchedCols = 0;
+      let singleKeyFraction = 1;
       for (const columnId of index.columnIds) {
         const position = positionOf(columnId);
         if (position === undefined) break;
@@ -476,6 +548,8 @@ export function accessPath(
         if (equal !== undefined) {
           prefix.push(equal.key);
           used.add(equal.conjunct);
+          const distinct = estimatedDistinct(table, columnId, builder);
+          singleKeyFraction *= distinct !== null && distinct > 0 ? 1 / distinct : DEFAULT_EQ_SEL;
           matchedCols++;
           continue;
         }
@@ -483,6 +557,8 @@ export function accessPath(
         if (candidate !== undefined) {
           arrayFact = candidate;
           used.add(candidate.conjunct);
+          const distinct = estimatedDistinct(table, columnId, builder);
+          singleKeyFraction *= distinct !== null && distinct > 0 ? 1 / distinct : DEFAULT_EQ_SEL;
           matchedCols++;
         }
         break;
@@ -504,12 +580,23 @@ export function accessPath(
         }
       }
       if (!safe) continue;
+      // Non-unique array lookups depend on table/column statistics to avoid regressing low-cardinality scans.
+      builder.dependsOnStatistics();
       const full = matchedCols === index.columnIds.length;
+      const uniqueFull = full && index.unique;
+      const literalCount = literalArrayCount(arrayFact.array);
+      if (!arrayLookupCostOk(literalCount, singleKeyFraction, tableRows, uniqueFull)) continue;
+      const estimatedKeys = literalCount ?? 10;
+      const fraction = Math.min(1, singleKeyFraction * estimatedKeys);
       const better =
         bestArray === null ||
-        Number(full) > Number(bestArray.full) ||
-        (full === bestArray.full && matchedCols > bestArray.matchedCols) ||
-        (full === bestArray.full &&
+        fraction < bestArray.fraction ||
+        (fraction === bestArray.fraction && Number(full) > Number(bestArray.full)) ||
+        (fraction === bestArray.fraction &&
+          full === bestArray.full &&
+          matchedCols > bestArray.matchedCols) ||
+        (fraction === bestArray.fraction &&
+          full === bestArray.full &&
           matchedCols === bestArray.matchedCols &&
           Number(index.unique) > Number(bestArray.index.unique));
       if (!better) continue;
@@ -524,14 +611,22 @@ export function accessPath(
         ...(locator ? { emitLocator: true } : {}),
         output,
       };
-      bestArray = { index, full, matchedCols, rel, used };
+      bestArray = {
+        index,
+        full,
+        matchedCols,
+        fraction,
+        estimatedRows: Math.max(1, Math.min(tableRows, tableRows * fraction)),
+        rel,
+        used,
+      };
     }
   }
   if (bestArray !== null && (best === null || bestArray.matchedCols > best.matchedCols))
     return {
       rel: withFilter(bestArray.rel, bestArray.used),
       pointRead: false,
-      rows: Math.max(1, Math.min(tableRows, Math.max(10, tableRows * DEFAULT_EQ_SEL * 10))),
+      rows: bestArray.estimatedRows,
     };
   if (best !== null)
     return {
