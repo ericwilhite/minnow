@@ -1,14 +1,13 @@
 import { ioLink, ownedController, type IoLink } from "../signals.js";
 import { prepareGroup } from "../page/query-roots.js";
 import {
+  ParseBudgetError,
   groupAggregateMinimum,
   readGroupAggregates,
+  type ColumnChunk,
   type GroupAggregateBatchLease,
   type GroupAggregateRecord,
 } from "../page/group-aggregate.js";
-import type { ColumnChunk } from "../format/manifest.js";
-import { ParseBudgetError } from "../format/manifest-codec.js";
-import { ReadDeniedError } from "../storage/extents.js";
 import type { ChunkReadOptions } from "../page/reader.js";
 /**
  * The `scan` operator's source (ir/ir.ts): one table of a snapshot (access/snapshot.ts), every
@@ -93,7 +92,7 @@ import {
   type Segment,
   type TableSnapshot,
 } from "../access/snapshot.js";
-import type { ByteBudget, SpaceReader } from "../access/space.js";
+import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/space.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { Loan } from "../memory/governor.js";
 import { layoutOf, type PhysicalType } from "../types.js";

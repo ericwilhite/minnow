@@ -3,8 +3,7 @@
  * only before any accumulator transition. consume cannot suspend, retain bytes or retry.
  * Future exact summary consumers can use pageEntry eligibility before demanding payload.
  */
-import type { ColumnChunk } from "../format/manifest.js";
-import type { GroupAggregateRecord } from "../page/group-aggregate.js";
+import type { ColumnChunk, GroupAggregateRecord } from "../page/group-aggregate.js";
 import type { ChunkPages } from "./scan.js";
 
 export interface ScanPageColumn {

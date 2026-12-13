@@ -26,8 +26,7 @@
 import type { MaybePromise } from "../../access/key-index.js";
 import type { AggregateCall, Rel } from "../../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../../types.js";
-import type { ColumnChunk } from "../../format/manifest.js";
-import type { GroupAggregateRecord } from "../../page/group-aggregate.js";
+import type { ColumnChunk, GroupAggregateRecord } from "../../page/group-aggregate.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import {
   BATCH_ROWS,

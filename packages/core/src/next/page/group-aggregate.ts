@@ -13,6 +13,8 @@ import {
 } from "../format/group-aggregate.js";
 import type { ByteBudget, ExtentReader, ReadLease } from "../storage/extents.js";
 
+export { ParseBudgetError } from "../format/manifest-codec.js";
+export type { ColumnChunk } from "../format/manifest.js";
 export { groupAggregateCoefficient } from "../format/group-aggregate.js";
 export type { GroupAggregateRecord } from "../format/group-aggregate.js";
 export interface GroupAggregateLease {
