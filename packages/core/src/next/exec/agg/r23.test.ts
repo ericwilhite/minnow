@@ -19,7 +19,7 @@ import {
   valueAt,
 } from "../kernels/test-support.js";
 import { OutputArena } from "../kernels/vectors.js";
-import type { Operator, PushResult } from "../pipeline.js";
+import { type Operator, type PushResult, YIELD_INTERVAL_MS } from "../pipeline.js";
 import { AggregateOperator, type AggregateOptions } from "./aggregate.js";
 
 const D = decimal(null, null);
@@ -101,9 +101,10 @@ const AGGREGATES = [call("count_star", I64, null), call("avg", D, D), call("coun
 describe("R23: the aggregate operator's finish", () => {
   it("lets a zero-delay timer run before a finish longer than one slice completes", async () => {
     let tick = 0;
+    const step = YIELD_INTERVAL_MS / 4;
     const { sink, rows } = collector();
-    // A clock advancing 1 ms per reading: the 4 ms slices end every few batches.
-    const op = operator([0], AGGREGATES, sink, { now: () => tick++ });
+    // A clock advancing a quarter slice per reading: slices end every few batches.
+    const op = operator([0], AGGREGATES, sink, { now: () => (tick += step) });
     for (let from = 0; from < 50_000; from += 2048)
       op.push(batch(from, Math.min(2048, 50_000 - from), 20_000, (r) => BigInt(r) * 10n ** 30n));
     let timer = false;
@@ -190,9 +191,14 @@ describe("R23: the aggregate operator's finish", () => {
       // Small output batches and slices: many yields between the two instances' batches (AVG
       // prepares at most what each batch holds, charged and per instance; per-instance state such
       // as prepared results, output charges and the cursor must stay apart).
-      const opA = operator([0], AGGREGATES, a.sink, { now: () => tickA++, targetBytes: 8192 });
+      const stepA = YIELD_INTERVAL_MS / 4;
+      const stepB = (YIELD_INTERVAL_MS * 3) / 4;
+      const opA = operator([0], AGGREGATES, a.sink, {
+        now: () => (tickA += stepA),
+        targetBytes: 8192,
+      });
       const opB = operator([0], AGGREGATES, b.sink, {
-        now: () => (tickB += 3),
+        now: () => (tickB += stepB),
         targetBytes: 8192,
       });
       const valueA = (r: number) => BigInt(r) * 7n * 10n ** 33n + 1n;

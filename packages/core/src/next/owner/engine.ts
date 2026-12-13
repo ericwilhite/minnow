@@ -23,8 +23,8 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  *
  * ## Threading and ordering
  * - Everything runs on the owner worker's one thread. Planning is synchronous; an execution runs
- *   synchronously until it meets a real Promise and yields at least every 4 ms of work
- *   (B4 `YIELD_INTERVAL_MS`, ruling R16.4).
+ *   synchronously until it meets a real Promise and yields at least every `YIELD_INTERVAL_MS` of
+ *   work (0.5 ms, ruling R16.4).
  * - Requests of one session run one at a time, in arrival order. Sessions run concurrently;
  *   writers are serialized by B3's single writer slot: a read-write transaction takes it at
  *   `begin` and holds it to COMMIT/ROLLBACK (ruling R11), an autocommit write for its statement.

@@ -461,8 +461,9 @@ describe("driver: synchronous progress and task-level yields (R16.4)", () => {
   });
 
   it("services an owner message during a cached analytical scan", async () => {
-    // A fake clock: each reading advances 1 ms, so the driver yields every few batches.
+    // A fake clock: each reading advances a quarter slice, so the driver yields every few batches.
     let clock = 0;
+    const step = YIELD_INTERVAL_MS / 4;
     const source = cachedScan(200);
     const owner = new MessageChannel();
     let servicedAt = -1;
@@ -470,7 +471,7 @@ describe("driver: synchronous progress and task-level yields (R16.4)", () => {
       servicedAt = source.pulled;
     };
     owner.port2.postMessage("point read");
-    const run = drive(source, summing(1), undefined, { now: () => clock++ });
+    const run = drive(source, summing(1), undefined, { now: () => (clock += step) });
     expect(run).toBeInstanceOf(Promise); // it had to yield
     await run;
     owner.port1.close();

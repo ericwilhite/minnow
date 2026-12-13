@@ -1218,28 +1218,29 @@ describe("R23.5: one task clock per worker", () => {
     }
   }
 
-  it("two breakers alternating in one task yield by ~4 ms in total, not 4 ms each", () => {
+  it("two breakers alternating in one task yield by ~YIELD_INTERVAL_MS in total, not once each", () => {
     withTime((advance) => {
-      // A breaker's entry: 3 ms of work in 1 ms steps, checking its deadline after each.
+      const step = YIELD_INTERVAL_MS / 4;
+      // A breaker's entry: 3/4 of a slice in 1/4-slice steps, checking its deadline after each.
       const entry = (slice: Slice): boolean => {
-        for (let ms = 0; ms < 3; ms++) {
-          advance(1);
+        for (let k = 0; k < 3; k++) {
+          advance(step);
           if (slice.due()) return true;
         }
         return false;
       };
       const a = new Slice(YIELD_INTERVAL_MS);
       let yieldedAt = -1;
-      if (entry(a)) yieldedAt = 3;
+      if (entry(a)) yieldedAt = step * 3;
       // The second breaker is made just before its first entry (a downstream stage set up as
       // rows reach it); per-operator clocks would start it fresh here.
       const b = new Slice(YIELD_INTERVAL_MS);
-      let t = 3;
+      let t = step * 3;
       for (let round = 0; yieldedAt < 0 && round < 4; round++) {
         const slice = round % 2 === 0 ? b : a;
-        for (let ms = 0; ms < 3; ms++) {
-          t += 1;
-          advance(1);
+        for (let k = 0; k < 3; k++) {
+          t += step;
+          advance(step);
           if (slice.due()) {
             yieldedAt = t;
             break;
@@ -1253,13 +1254,13 @@ describe("R23.5: one task clock per worker", () => {
 
   it("drive() does not start a task: a pipeline started late in a task yields after its first batch", () => {
     withTime((advance) => {
-      // 3 ms of the task went to other work before this pipeline started.
-      advance(3);
+      // 3/4 of the task's slice went to other work before this pipeline started.
+      advance(YIELD_INTERVAL_MS * 0.75);
       let pushes = 0;
       let left = 10;
       const source: BatchSource = {
         next: () => {
-          advance(1);
+          advance(YIELD_INTERVAL_MS * 0.25);
           return left-- > 0
             ? { batch: { length: 1, columns: [], selection: null }, transfer: null as never }
             : null;
@@ -1276,7 +1277,7 @@ describe("R23.5: one task clock per worker", () => {
         abort: () => undefined,
       };
       const run = drive(source, sink);
-      // The task's 4 ms ran out after the first batch: the driver yields (a Promise).
+      // The task's yield slice ran out after the first batch: the driver yields (a Promise).
       expect(run).toBeInstanceOf(Promise);
       expect(pushes).toBe(1);
       void run;
