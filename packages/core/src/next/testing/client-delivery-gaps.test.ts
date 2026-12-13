@@ -95,7 +95,11 @@ it.fails(
           stop.abort("cancelled");
           owner.server.accept(b.port2);
           await next;
-          return await work;
+          const outcome = await work;
+          // Flush the replacement port before teardown closes b.port2 so any leaked #84b INSERT
+          // actually reaches the owner instead of being dropped by port2.close() under load.
+          await client.query("SELECT 1");
+          return outcome;
         } finally {
           client.close();
           a.port2.close();
@@ -177,6 +181,9 @@ for (const mode of ["ready", "before the first connect"] as const)
               );
             if (mode !== "ready") await client.connect(channel.port1);
             outcomes.push(await work);
+            // Flush the port before teardown closes channel.port2 so any leaked #84b INSERT
+            // actually reaches the owner instead of being dropped by port2.close() under load.
+            await client.query("SELECT 1");
           } finally {
             client.close();
             channel.port2.close();
