@@ -43,6 +43,13 @@ export function sumScaledF640Page(
         : null;
   let sum = sums[0] ?? 0,
     present = has[0] ?? 0;
+  if (validity === null && patches === null) {
+    const value = base / power;
+    for (let k = from; k < to; k++) sum += value;
+    sums[0] = sum;
+    has[0] = 1;
+    return;
+  }
   let patch = firstPatch(patches, rows === null ? from : (rows[from] ?? 0) - firstRow);
   if (rows === null) {
     for (let row = from; row < to; row++) {
@@ -116,6 +123,34 @@ export function sumScaledF648Page(
         : null;
   let sum = sums[0] ?? 0,
     present = has[0] ?? 0;
+  if (validity === null && patches === null) {
+    // Unrolled 4-way divisions break the 14-cycle FP-div dependency chain while accumulating in
+    // exact sequential IEEE-754 order (bit-identical to the scalar loop).
+    if (rows === null) {
+      let row = from;
+      for (; row + 3 < to; row += 4) {
+        const v0 = (base + (deltas[row] ?? 0)) / power;
+        const v1 = (base + (deltas[row + 1] ?? 0)) / power;
+        const v2 = (base + (deltas[row + 2] ?? 0)) / power;
+        const v3 = (base + (deltas[row + 3] ?? 0)) / power;
+        sum = sum + v0 + v1 + v2 + v3;
+      }
+      for (; row < to; row++) sum += (base + (deltas[row] ?? 0)) / power;
+    } else {
+      let k = from;
+      for (; k + 3 < to; k += 4) {
+        const v0 = (base + (deltas[(rows[k] ?? 0) - firstRow] ?? 0)) / power;
+        const v1 = (base + (deltas[(rows[k + 1] ?? 0) - firstRow] ?? 0)) / power;
+        const v2 = (base + (deltas[(rows[k + 2] ?? 0) - firstRow] ?? 0)) / power;
+        const v3 = (base + (deltas[(rows[k + 3] ?? 0) - firstRow] ?? 0)) / power;
+        sum = sum + v0 + v1 + v2 + v3;
+      }
+      for (; k < to; k++) sum += (base + (deltas[(rows[k] ?? 0) - firstRow] ?? 0)) / power;
+    }
+    sums[0] = sum;
+    has[0] = 1;
+    return;
+  }
   let patch = firstPatch(patches, rows === null ? from : (rows[from] ?? 0) - firstRow);
   if (rows === null) {
     for (let row = from; row < to; row++) {
@@ -189,6 +224,34 @@ export function sumScaledF6416Page(
         : null;
   let sum = sums[0] ?? 0,
     present = has[0] ?? 0;
+  if (validity === null && patches === null) {
+    // Unrolled 4-way divisions break the 14-cycle FP-div dependency chain while accumulating in
+    // exact sequential IEEE-754 order (bit-identical to the scalar loop).
+    if (rows === null) {
+      let row = from;
+      for (; row + 3 < to; row += 4) {
+        const v0 = (base + (deltas[row] ?? 0)) / power;
+        const v1 = (base + (deltas[row + 1] ?? 0)) / power;
+        const v2 = (base + (deltas[row + 2] ?? 0)) / power;
+        const v3 = (base + (deltas[row + 3] ?? 0)) / power;
+        sum = sum + v0 + v1 + v2 + v3;
+      }
+      for (; row < to; row++) sum += (base + (deltas[row] ?? 0)) / power;
+    } else {
+      let k = from;
+      for (; k + 3 < to; k += 4) {
+        const v0 = (base + (deltas[(rows[k] ?? 0) - firstRow] ?? 0)) / power;
+        const v1 = (base + (deltas[(rows[k + 1] ?? 0) - firstRow] ?? 0)) / power;
+        const v2 = (base + (deltas[(rows[k + 2] ?? 0) - firstRow] ?? 0)) / power;
+        const v3 = (base + (deltas[(rows[k + 3] ?? 0) - firstRow] ?? 0)) / power;
+        sum = sum + v0 + v1 + v2 + v3;
+      }
+      for (; k < to; k++) sum += (base + (deltas[(rows[k] ?? 0) - firstRow] ?? 0)) / power;
+    }
+    sums[0] = sum;
+    has[0] = 1;
+    return;
+  }
   let patch = firstPatch(patches, rows === null ? from : (rows[from] ?? 0) - firstRow);
   if (rows === null) {
     for (let row = from; row < to; row++) {
@@ -262,6 +325,34 @@ export function sumScaledF6432Page(
         : null;
   let sum = sums[0] ?? 0,
     present = has[0] ?? 0;
+  if (validity === null && patches === null) {
+    // Unrolled 4-way divisions break the 14-cycle FP-div dependency chain while accumulating in
+    // exact sequential IEEE-754 order (bit-identical to the scalar loop).
+    if (rows === null) {
+      let row = from;
+      for (; row + 3 < to; row += 4) {
+        const v0 = (base + (deltas[row] ?? 0)) / power;
+        const v1 = (base + (deltas[row + 1] ?? 0)) / power;
+        const v2 = (base + (deltas[row + 2] ?? 0)) / power;
+        const v3 = (base + (deltas[row + 3] ?? 0)) / power;
+        sum = sum + v0 + v1 + v2 + v3;
+      }
+      for (; row < to; row++) sum += (base + (deltas[row] ?? 0)) / power;
+    } else {
+      let k = from;
+      for (; k + 3 < to; k += 4) {
+        const v0 = (base + (deltas[(rows[k] ?? 0) - firstRow] ?? 0)) / power;
+        const v1 = (base + (deltas[(rows[k + 1] ?? 0) - firstRow] ?? 0)) / power;
+        const v2 = (base + (deltas[(rows[k + 2] ?? 0) - firstRow] ?? 0)) / power;
+        const v3 = (base + (deltas[(rows[k + 3] ?? 0) - firstRow] ?? 0)) / power;
+        sum = sum + v0 + v1 + v2 + v3;
+      }
+      for (; k < to; k++) sum += (base + (deltas[(rows[k] ?? 0) - firstRow] ?? 0)) / power;
+    }
+    sums[0] = sum;
+    has[0] = 1;
+    return;
+  }
   let patch = firstPatch(patches, rows === null ? from : (rows[from] ?? 0) - firstRow);
   if (rows === null) {
     for (let row = from; row < to; row++) {

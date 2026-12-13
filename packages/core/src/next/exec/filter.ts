@@ -17,7 +17,7 @@
  */
 import type { ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
-import type { PageColumnMap, ScanPageColumn } from "./page-consumer.js";
+import type { PageColumnMap, ScanPageColumn, ScanPageConsumer } from "./page-consumer.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import {
   compileExpr,
@@ -763,6 +763,49 @@ export class PageProjectOperator extends ProjectOperator {
     this.#pageInputMap = columnsMap;
     try {
       return consumer.consumePages(columns, rows, count, this);
+    } finally {
+      this.#pageInputMap = previous;
+    }
+  }
+  summaryColumns(
+    chunks: Parameters<NonNullable<ScanPageConsumer["summaryColumns"]>>[0],
+    columnsMap?: PageColumnMap,
+  ): readonly number[] | null {
+    if (!this.#pageColumnsOnly) return null;
+    const previous = this.#pageInputMap;
+    this.#pageInputMap = columnsMap;
+    try {
+      return this.downstream.pageConsumer?.summaryColumns?.(chunks, this) ?? null;
+    } finally {
+      this.#pageInputMap = previous;
+    }
+  }
+  canConsumeGroupSummary(
+    records: Parameters<NonNullable<ScanPageConsumer["canConsumeGroupSummary"]>>[0],
+    columnsMap?: PageColumnMap,
+  ): boolean {
+    if (!this.#pageColumnsOnly) return false;
+    const previous = this.#pageInputMap;
+    this.#pageInputMap = columnsMap;
+    try {
+      return this.downstream.pageConsumer?.canConsumeGroupSummary?.(records, this) ?? false;
+    } finally {
+      this.#pageInputMap = previous;
+    }
+  }
+  consumeGroupSummary(
+    records: Parameters<NonNullable<ScanPageConsumer["consumeGroupSummary"]>>[0],
+    rowCount: number,
+    columnsMap?: PageColumnMap,
+  ): undefined {
+    this.retireInput();
+    const consumer = this.downstream.pageConsumer;
+    if (!this.#pageColumnsOnly || !consumer?.consumeGroupSummary)
+      throw new Error("Unsupported group summary projection");
+    const previous = this.#pageInputMap;
+    this.#pageInputMap = columnsMap;
+    try {
+      return consumer.consumeGroupSummary(records, rowCount, this);
     } finally {
       this.#pageInputMap = previous;
     }

@@ -49,9 +49,25 @@ export function sumI328Page(
   const values = view.unsigned as Uint8Array,
     validity = view.validity,
     base = view.baseLow;
+  const noWrap = base >= -2147483648 && base <= 2147483647 - 255;
   let total = 0;
   if (rows === null) {
     if (validity === null) {
+      if (noWrap) {
+        let s0 = 0,
+          s1 = 0,
+          s2 = 0,
+          s3 = 0,
+          row = from;
+        for (; row + 3 < to; row += 4) {
+          s0 += values[row] ?? 0;
+          s1 += values[row + 1] ?? 0;
+          s2 += values[row + 2] ?? 0;
+          s3 += values[row + 3] ?? 0;
+        }
+        for (; row < to; row++) s0 += values[row] ?? 0;
+        return base * (to - from) + s0 + s1 + s2 + s3;
+      }
       for (let row = from; row < to; row++) total += (base + (values[row] ?? 0)) | 0;
     } else {
       for (let row = from; row < to; row++)
@@ -60,6 +76,21 @@ export function sumI328Page(
     }
   } else {
     if (validity === null) {
+      if (noWrap) {
+        let s0 = 0,
+          s1 = 0,
+          s2 = 0,
+          s3 = 0,
+          k = from;
+        for (; k + 3 < to; k += 4) {
+          s0 += values[(rows[k] ?? 0) - firstRow] ?? 0;
+          s1 += values[(rows[k + 1] ?? 0) - firstRow] ?? 0;
+          s2 += values[(rows[k + 2] ?? 0) - firstRow] ?? 0;
+          s3 += values[(rows[k + 3] ?? 0) - firstRow] ?? 0;
+        }
+        for (; k < to; k++) s0 += values[(rows[k] ?? 0) - firstRow] ?? 0;
+        return base * (to - from) + s0 + s1 + s2 + s3;
+      }
       for (let k = from; k < to; k++) {
         const row = (rows[k] ?? 0) - firstRow;
         total += (base + (values[row] ?? 0)) | 0;
@@ -85,9 +116,25 @@ export function sumI3216Page(
   const values = view.unsigned as Uint16Array,
     validity = view.validity,
     base = view.baseLow;
+  const noWrap = base >= -2147483648 && base <= 2147483647 - 65535;
   let total = 0;
   if (rows === null) {
     if (validity === null) {
+      if (noWrap) {
+        let s0 = 0,
+          s1 = 0,
+          s2 = 0,
+          s3 = 0,
+          row = from;
+        for (; row + 3 < to; row += 4) {
+          s0 += values[row] ?? 0;
+          s1 += values[row + 1] ?? 0;
+          s2 += values[row + 2] ?? 0;
+          s3 += values[row + 3] ?? 0;
+        }
+        for (; row < to; row++) s0 += values[row] ?? 0;
+        return base * (to - from) + s0 + s1 + s2 + s3;
+      }
       for (let row = from; row < to; row++) total += (base + (values[row] ?? 0)) | 0;
     } else {
       for (let row = from; row < to; row++)
@@ -96,6 +143,21 @@ export function sumI3216Page(
     }
   } else {
     if (validity === null) {
+      if (noWrap) {
+        let s0 = 0,
+          s1 = 0,
+          s2 = 0,
+          s3 = 0,
+          k = from;
+        for (; k + 3 < to; k += 4) {
+          s0 += values[(rows[k] ?? 0) - firstRow] ?? 0;
+          s1 += values[(rows[k + 1] ?? 0) - firstRow] ?? 0;
+          s2 += values[(rows[k + 2] ?? 0) - firstRow] ?? 0;
+          s3 += values[(rows[k + 3] ?? 0) - firstRow] ?? 0;
+        }
+        for (; k < to; k++) s0 += values[(rows[k] ?? 0) - firstRow] ?? 0;
+        return base * (to - from) + s0 + s1 + s2 + s3;
+      }
       for (let k = from; k < to; k++) {
         const row = (rows[k] ?? 0) - firstRow;
         total += (base + (values[row] ?? 0)) | 0;

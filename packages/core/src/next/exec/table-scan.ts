@@ -1,5 +1,14 @@
 import { ioLink, ownedController, type IoLink } from "../signals.js";
 import { prepareGroup } from "../page/query-roots.js";
+import {
+  groupAggregateMinimum,
+  readGroupAggregates,
+  type GroupAggregateBatchLease,
+  type GroupAggregateRecord,
+} from "../page/group-aggregate.js";
+import type { ColumnChunk } from "../format/manifest.js";
+import { ParseBudgetError } from "../format/manifest-codec.js";
+import { ReadDeniedError } from "../storage/extents.js";
 import type { ChunkReadOptions } from "../page/reader.js";
 /**
  * The `scan` operator's source (ir/ir.ts): one table of a snapshot (access/snapshot.ts), every
@@ -1058,11 +1067,93 @@ export class TableScan implements BatchSource {
 
   // ── Group segments ──
 
+  *#tryConsumeGroupSummary(segment: GroupSegment): Step<boolean> {
+    if (
+      this.#options.filter !== null ||
+      this.#options.emitLocator ||
+      this.#options.locatorRun !== undefined ||
+      this.#rowsNeeded() === 0
+    )
+      return false;
+    const groupRef = segment.group;
+    if (
+      segment.rowCount <= 0 ||
+      segment.rowCount !== groupRef.rowCount ||
+      groupRef.deletions !== null ||
+      groupRef.liveRowCount !== groupRef.rowCount
+    )
+      return false;
+    const chunks = this.#defs.map((def) => segment.chunk(def.id));
+    if (!chunks.some((chunk) => chunk !== null && chunk.aggregateSummary !== null)) return false;
+    const consumer = this.#options.pageConsumer;
+    if (
+      !consumer?.summaryColumns ||
+      !consumer.canConsumeGroupSummary ||
+      !consumer.consumeGroupSummary
+    )
+      return false;
+    // Admit the 256-byte metadata credit first (preserving the ScanPageConsumer contract),
+    // then check summary-blob budget before reading any MAGS1 blob.
+    if (!this.#memory.prepay(PAGE_CONSUMER_METADATA_BYTES)) return false;
+    this.#memory.take(PAGE_CONSUMER_METADATA_BYTES);
+    let batchLease: GroupAggregateBatchLease | null = null;
+    try {
+      const needed = consumer.summaryColumns(chunks);
+      if (needed === null || needed.length === 0) return false;
+      // Certify no in-memory overlay deletions exist for this stored group either.
+      const deletions = yield* this.#wait(segment.deletions());
+      if (deletions !== null) return false;
+      const wantedChunks: ColumnChunk[] = [];
+      let summaryBytes = 0;
+      for (const col of needed) {
+        const chunk = chunks[col];
+        if (chunk === undefined || chunk === null) return false;
+        wantedChunks.push(chunk);
+        summaryBytes += groupAggregateMinimum(chunk);
+      }
+      if (summaryBytes > 0 && !this.#memory.prepay(summaryBytes)) return false;
+      const held = yield* this.#wait(
+        readGroupAggregates(this.#options.pages, groupRef, wantedChunks, {
+          budget: this.#memory,
+          signal: this.#readAbort.signal,
+          ...(this.#options.pageOnce === true ? { once: true } : {}),
+        }),
+        (late) => {
+          late?.release();
+        },
+      );
+      if (held === null) return false;
+      batchLease = held;
+      const records: Array<GroupAggregateRecord | null> = Array.from(
+        { length: chunks.length },
+        () => null,
+      );
+      for (let i = 0; i < needed.length; i++) {
+        const col = needed[i];
+        if (col !== undefined) records[col] = held.values[i] ?? null;
+      }
+      if (!consumer.canConsumeGroupSummary(records)) return false;
+      consumer.consumeGroupSummary(records, segment.rowCount);
+      this.stats.groupsRead += 1;
+      return true;
+    } catch (error) {
+      if (error instanceof ParseBudgetError || error instanceof ReadDeniedError) return false;
+      throw error;
+    } finally {
+      batchLease?.release();
+      this.#memory.give(PAGE_CONSUMER_METADATA_BYTES);
+    }
+  }
+
   *#open(segment: GroupSegment): Step<OpenGroup | null> {
     const run = this.#options.locatorRun;
     yield* this.#wait(run ? segment.root() : prepareGroup(segment, this.#options.columns), () =>
       segment.releaseRoot?.(),
     );
+    if (yield* this.#tryConsumeGroupSummary(segment)) {
+      this.#endSegment(segment);
+      return null;
+    }
     const links: IoLink[] = [];
     if (this.#injected) this.#groupLinks.set(segment, links);
     /** The signal and task an open takes: the owned ones, or a target of its own. */

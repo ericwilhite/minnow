@@ -33,6 +33,10 @@
  */
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
+import {
+  groupAggregateCoefficient,
+  type GroupAggregateRecord,
+} from "../../page/group-aggregate.js";
 import { MAX_SAFE } from "../../vector/int64.js";
 import { compareBytes } from "../../vector/varlen.js";
 import type { ByteCharge } from "../../vector/varlen.js";
@@ -122,6 +126,10 @@ export interface Accumulator {
   addPageRows?(count: number): void;
   /** COUNT(x) scalar count-only transition (e.g. page kernel or ScalarByteDistinct). */
   addNonNullPageRows?(count: number): void;
+  /** Preflight a validated MAGS1 group summary before any transition occurs. */
+  acceptsGroupSummary?(record: GroupAggregateRecord): boolean;
+  /** Fold a validated MAGS1 group summary into scalar group 0. */
+  addGroupSummary?(record: GroupAggregateRecord): void;
   grow(groups: number): void;
   /** New buffer/variable-state allocation peak before the next batch. */
   growthBytes?(groups: number, vector: Vector | null, rows: number): number;
@@ -304,6 +312,13 @@ class CountAccumulator implements Accumulator {
   addPageRows(count: number): void {
     if (!this.star) throw new TypeError("Only COUNT(*) accepts a row count");
     this.#counts[0] = (this.#counts[0] ?? 0) + count;
+  }
+  acceptsGroupSummary(): boolean {
+    return !this.star;
+  }
+  addGroupSummary(record: GroupAggregateRecord): void {
+    if (this.star) throw new TypeError("COUNT(*) uses row count, not column summary");
+    this.#counts[0] = (this.#counts[0] ?? 0) + record.nonNullCount;
   }
   save(group: number, row: StateRow): void {
     row.number(this.#counts[group] ?? 0);
@@ -949,6 +964,17 @@ class IntegerSumAccumulator implements Accumulator {
         kind === PageEncoding.frameOfReference)
       ? IntegerSumAccumulator.#page
       : null;
+  }
+  acceptsGroupSummary(record: GroupAggregateRecord): boolean {
+    return record.sum !== null;
+  }
+  addGroupSummary(record: GroupAggregateRecord): void {
+    if (record.nonNullCount === 0) return;
+    const sum = record.sum;
+    if (sum === null) throw new Error("Integer group summary missing sum capability");
+    this.#sums.addBigInt(0, groupAggregateCoefficient(sum.coefficientBytes));
+    this.#sums.has[0] = 1;
+    this.#counts?.addNonNullPageRows(record.nonNullCount);
   }
   save(group: number, row: StateRow): void {
     this.#sums.save(group, row);
@@ -2063,6 +2089,29 @@ class DecimalSumAccumulator implements Accumulator {
       ? DecimalSumAccumulator.#page
       : null;
   }
+  acceptsGroupSummary(record: GroupAggregateRecord): boolean {
+    return record.sum !== null && record.sum.resultScale - record.sum.coefficientScale <= 1000;
+  }
+  addGroupSummary(record: GroupAggregateRecord): void {
+    if (record.nonNullCount === 0) return;
+    const sum = record.sum;
+    if (sum === null) throw new Error("Decimal group summary missing sum capability");
+    let f = (this.#flags[0] ?? 0) | HAS;
+    if (sum.nanCount > 0) f |= NAN;
+    if (sum.positiveInfinityCount > 0) f |= POS;
+    if (sum.negativeInfinityCount > 0) f |= NEG;
+    this.#flags[0] = f;
+    this.#counts[0] = (this.#counts[0] ?? 0) + record.nonNullCount;
+    const specials = sum.nanCount + sum.positiveInfinityCount + sum.negativeInfinityCount;
+    if (record.nonNullCount > specials) {
+      const shift = this.#preparePageScale(sum.resultScale);
+      const totalShift = shift + (sum.resultScale - sum.coefficientScale);
+      const raw = groupAggregateCoefficient(sum.coefficientBytes);
+      const aligned = totalShift === 0 ? raw : raw * 10n ** BigInt(totalShift);
+      this.#sums.has[0] = 1;
+      this.#sums.addBigInt(0, aligned);
+    }
+  }
   /** Aligns scalar group 0 to at least `scale` and returns the power-of-10 shift for incoming values. */
   #preparePageScale(scale: number): number {
     if (this.#scale === SCALE_NONE) {
@@ -2836,8 +2885,8 @@ class MinMaxAccumulator implements Accumulator {
   #positionEpoch: Int32Array = new Int32Array(0);
   /** Bumped when positions go stale: a new ranking, or a best stored outside the ranked path. */
   #epoch = 1;
-  #batchEpoch = 0;
   #touched: Int32Array = new Int32Array(0);
+  #batchRow: Uint16Array = new Uint16Array(0);
   constructor(
     readonly type: PhysicalType,
     readonly max: boolean,
@@ -3138,10 +3187,10 @@ class MinMaxAccumulator implements Accumulator {
     }
   }
 
-  /** Reduce page-local dictionary ranks before touching retained values. A group's
-   * batch winner needs one exact byte comparison with its prior winner, rather than
-   * a binary search locating that prior winner in every new page's dictionary.
-   * The scratch is bounded by groups plus one batch; no global value cache is built.
+  /** Reduce dictionary ranks per group, retaining the best verified rank bound in `#position`
+   * across batches that share the same dictionary (`#epoch`). After the first batch of a
+   * dictionary, any row that cannot beat a group's bound is skipped without touching `touched`
+   * or calling `compareToStored`. Scratch is bounded by `6 * BATCH_ROWS` (within `8 * BATCH_ROWS`).
    */
   #updateBatchRanked(
     vector: Vector & { form: "dictionary" },
@@ -3151,39 +3200,75 @@ class MinMaxAccumulator implements Accumulator {
     count: number,
     scalar: boolean,
   ): void {
-    if (this.#touched.length === 0) this.#touched = this.#memory.make(Int32Array, BATCH_ROWS);
-    this.#batchEpoch = (this.#batchEpoch + 1) | 0;
-    const epoch = this.#batchEpoch;
-    if (epoch === 0) this.#positionEpoch.fill(-1);
-    const position = this.#position,
+    if (this.#touched.length === 0) {
+      this.#touched = this.#memory.make(Int32Array, BATCH_ROWS);
+      this.#batchRow = this.#memory.make(Uint16Array, BATCH_ROWS);
+    }
+    const dictEpoch = this.#epoch,
+      position = this.#position,
       epochs = this.#positionEpoch,
       touched = this.#touched,
+      batchRow = this.#batchRow,
       codes = vector.codes,
       rank = ranking.rank,
-      validity = vector.validity;
+      validity = vector.validity,
+      isMax = this.max;
     let groups = 0;
-    for (let k = 0; k < count; k++) {
-      const row = rows[k] ?? 0;
-      if (!validAt(validity, row)) continue;
-      const g = scalar ? 0 : (gids[row] ?? 0);
-      if (epochs[g] !== epoch) {
-        touched[groups++] = g;
-        epochs[g] = epoch;
-        position[g] = row;
+    if (validity === null && rows === IDENTITY && !scalar) {
+      if (isMax) {
+        for (let row = 0; row < count; row++) {
+          const g = gids[row] ?? 0;
+          const incoming = rank[codes[row] ?? 0] ?? 0;
+          if (epochs[g] === dictEpoch) {
+            if (incoming <= (position[g] ?? 0)) continue;
+          } else {
+            epochs[g] = dictEpoch;
+          }
+          position[g] = incoming;
+          touched[groups] = g;
+          batchRow[groups] = row;
+          groups++;
+        }
       } else {
-        const best = position[g] ?? 0,
-          incoming = rank[codes[row] ?? 0] ?? 0,
-          previous = rank[codes[best] ?? 0] ?? 0;
-        if (this.max ? incoming > previous : incoming < previous) position[g] = row;
+        for (let row = 0; row < count; row++) {
+          const g = gids[row] ?? 0;
+          const incoming = rank[codes[row] ?? 0] ?? 0;
+          if (epochs[g] === dictEpoch) {
+            if (incoming >= (position[g] ?? 0)) continue;
+          } else {
+            epochs[g] = dictEpoch;
+          }
+          position[g] = incoming;
+          touched[groups] = g;
+          batchRow[groups] = row;
+          groups++;
+        }
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] ?? 0;
+        if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+        const g = scalar ? 0 : (gids[row] ?? 0);
+        const incoming = rank[codes[row] ?? 0] ?? 0;
+        if (epochs[g] === dictEpoch) {
+          if (isMax ? incoming <= (position[g] ?? 0) : incoming >= (position[g] ?? 0)) continue;
+        } else {
+          epochs[g] = dictEpoch;
+        }
+        position[g] = incoming;
+        touched[groups] = g;
+        batchRow[groups] = row;
+        groups++;
       }
     }
     const values = this.#values,
       has = this.#has,
-      better = this.max ? 1 : -1;
+      better = isMax ? 1 : -1;
     for (let k = 0; k < groups; k++) {
       const g = touched[k] ?? 0,
-        row = position[g] ?? 0,
+        row = batchRow[k] ?? 0,
         slot = codes[row] ?? 0;
+      if ((rank[slot] ?? 0) !== position[g]) continue;
       // Byte-equal ties have identical SQL value and display. They need no copy.
       if (has[g] === 0 || compareToStored(values, g, vector.dictionary, slot) === -better) {
         values.set(g, vector, row);

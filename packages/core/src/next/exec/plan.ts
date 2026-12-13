@@ -682,6 +682,24 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       if (!consumer) throw new Error("Page consumer changed after preflight");
       return consumer.consumePages(columns, rows, count, columnsMap);
     },
+    summaryColumns(chunks, columnsMap) {
+      if (runtime.hasPendingInitPlans) return null;
+      return sink.pageConsumer?.summaryColumns?.(chunks, columnsMap) ?? null;
+    },
+    canConsumeGroupSummary(records, columnsMap) {
+      if (runtime.hasPendingInitPlans) return false;
+      return sink.pageConsumer?.canConsumeGroupSummary?.(records, columnsMap) ?? false;
+    },
+    consumeGroupSummary(records, rowCount, columnsMap) {
+      runtime.signal.throwIfAborted();
+      runtime.readBoundary();
+      profile.rowsOut += rowCount;
+      profile.batchesOut++;
+      const consumer = sink.pageConsumer;
+      if (!consumer?.consumeGroupSummary)
+        throw new Error("Group summary consumer changed after preflight");
+      return consumer.consumeGroupSummary(records, rowCount, columnsMap);
+    },
     get reclassifiesTransfers() {
       return sink.reclassifiesTransfers === true;
     },
@@ -1036,7 +1054,8 @@ function pageReduction(rel: Extract<Rel, { op: "aggregate" }>, ftsEnabled: boole
       if (call.args.length !== 1 || arg?.op !== "column") return false;
       return (
         call.fn === "count" ||
-        (arg.type.kind === "int32" && (call.fn === "sum" || call.fn === "avg")) ||
+        ((arg.type.kind === "int32" || arg.type.kind === "int64") &&
+          (call.fn === "sum" || call.fn === "avg")) ||
         (arg.type.kind === "float64" && call.fn === "sum") ||
         (arg.type.kind === "decimal" && (call.fn === "sum" || call.fn === "avg"))
       );

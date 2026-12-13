@@ -88,3 +88,79 @@ export async function readGroupAggregate(
     if (release) lease.release();
   }
 }
+
+export interface GroupAggregateBatchLease {
+  readonly values: readonly GroupAggregateRecord[];
+  release(): void;
+}
+
+/** Batch A1 read across multiple columns of one deletion-free group in a single coalesced
+ * `ExtentReader.read(refs)` call (all column summaries share packed 64 KiB tail extents). */
+export async function readGroupAggregates(
+  pages: ExtentReader,
+  group: GroupRef,
+  columns: readonly ColumnChunk[],
+  options: GroupAggregateReadOptions,
+): Promise<GroupAggregateBatchLease | null> {
+  options.signal?.throwIfAborted();
+  if (columns.length === 0 || group.deletions !== null || group.liveRowCount !== group.rowCount)
+    return null;
+  const refs = columns.map((column) => {
+    const ref = column.aggregateSummary;
+    if (ref === null) return null;
+    groupAggregateMinimum(column);
+    return ref;
+  });
+  if (refs.some((ref) => ref === null)) return null;
+  const nonNullRefs = refs as Array<NonNullable<(typeof refs)[number]>>;
+  const lease = await pages.read(nonNullRefs, {
+    budget: options.budget,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.once === undefined ? {} : { once: options.once }),
+    ...(options.once === true ? { retain: false } : {}),
+  });
+  let totalCharge = 0;
+  let release = true;
+  try {
+    options.signal?.throwIfAborted();
+    const values: GroupAggregateRecord[] = [];
+    for (let i = 0; i < columns.length; i++) {
+      const column = columns[i];
+      const ref = nonNullRefs[i];
+      const bytes = lease.bytes[i];
+      if (column === undefined || ref === undefined) throw new Error("Missing aggregate column");
+      valid(bytes?.length === ref.length, "Missing aggregate bytes");
+      const parsed = decodeGroupAggregateRecord(bytes, group.rowCount, column, options.budget);
+      totalCharge += parsed.charge;
+      values.push(parsed.value);
+    }
+    let live: readonly GroupAggregateRecord[] | null = values;
+    let owned: ReadLease | null = lease;
+    const charge = totalCharge,
+      budget = options.budget;
+    const held: GroupAggregateBatchLease = {
+      get values() {
+        if (live === null) throw new TypeError("Aggregate lease was released");
+        return live;
+      },
+      release() {
+        const givingBack = owned;
+        if (givingBack === null) return;
+        owned = null;
+        live = null;
+        try {
+          if (charge > 0) budget.free(charge);
+        } finally {
+          givingBack.release();
+        }
+      },
+    };
+    release = false;
+    return held;
+  } finally {
+    if (release) {
+      if (totalCharge > 0) options.budget.free(totalCharge);
+      lease.release();
+    }
+  }
+}
