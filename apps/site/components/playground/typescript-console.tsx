@@ -107,6 +107,11 @@ export function TypeScriptConsole({
           globals: { db, database: database.current },
         }),
       );
+    } catch (error) {
+      setStatus({
+        kind: "rejected",
+        errors: [error instanceof Error ? error.message : String(error)],
+      });
     } finally {
       setRunning(false);
     }

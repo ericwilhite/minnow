@@ -156,6 +156,9 @@ export class NativeLiveStore<R extends object = Row> {
   get usedBytes(): number {
     return this.#used;
   }
+  #isClosed(): boolean {
+    return this.#closed;
+  }
   /** Call at user-code boundaries: callbacks and cloning may reenter close/refresh. */
   #current(token = this.#token, signal?: AbortSignal): boolean {
     return !this.#closed && this.#replacement === null && token === this.#token && !signal?.aborted;
@@ -342,14 +345,15 @@ export class NativeLiveStore<R extends object = Row> {
     delivery: Parameters<ClientLiveOptions["onResult"]>[3],
   ): Promise<void> {
     if (!this.#current(token, signal)) return;
-    // Reserve decoding's vectors, strings, row objects and owned copies BEFORE materializing.
+    // Reserve decoding's vectors, strings, row objects and owned copies BEFORE materializing;
+    // excess headroom is returned once actual decoded `required` bytes are measured below.
     let bytes =
       4096 +
       6 * liveValueBytes(input.columns) +
       delivery.keyChanges.reduce((sum, effect) => sum + 16 * effect.bytes, 0) +
       input.frames.reduce(
         (sum, frame) =>
-          sum + 32 * payloadBytes(frame) + frame.rowCount * (input.columns.length + 1) * 1024,
+          sum + 32 * payloadBytes(frame) + frame.rowCount * (input.columns.length + 1) * 128,
         0,
       );
     if (!this.#allocate(bytes)) throw new MemoryAdmissionError("live client decode", bytes, 0);
@@ -390,6 +394,9 @@ export class NativeLiveStore<R extends object = Row> {
       if (required > bytes) {
         if (!this.#allocate(required - bytes))
           throw new MemoryAdmissionError("live transformed rows", required, 0);
+        bytes = required;
+      } else if (required < bytes) {
+        this.#free(bytes - required);
         bytes = required;
       }
       if (!this.#current(token, signal)) return;
@@ -553,7 +560,8 @@ export class NativeLiveStore<R extends object = Row> {
       pending = null;
     };
     this.#iterators.add(finish);
-    if (!this.#current()) finish();
+    // `subscribe()` above can reentrantly close this store (e.g. a listener closing on mount).
+    if (this.#isClosed()) finish();
     return {
       next: () => {
         if (stopped || this.#closed) return Promise.resolve(done);

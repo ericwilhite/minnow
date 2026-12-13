@@ -120,8 +120,12 @@ function jsonScalar(value: Value | Date | undefined): string {
 }
 
 function jsonTuple(columns: readonly string[], tuple: readonly Value[]): string {
-  return `{${columns
-    .map((name, index) => `${JSON.stringify(name)}:${jsonScalar(tuple[index] ?? null)}`)
+  const last = new Map<string, number>();
+  columns.forEach((name, index) => {
+    last.set(name, index);
+  });
+  return `{${[...last]
+    .map(([name, index]) => `${JSON.stringify(name)}:${jsonScalar(tuple[index] ?? null)}`)
     .join(",")}}`;
 }
 
@@ -134,32 +138,49 @@ function openExportCursor(
   const cursorOptions: CursorOptions = {
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(frameRows === undefined ? {} : { frameRows }),
+    ...(options.prefetchBytes === undefined ? {} : { prefetchBytes: options.prefetchBytes }),
   };
   return source.cursor(sql, options.params, cursorOptions);
 }
 
+type CursorWithColumns = AsyncIterableIterator<ExportCursorFrame> & {
+  readonly columns?: Promise<ReadonlyArray<{ readonly name: string }>>;
+};
+
 function textStream(
-  iterator: AsyncIterableIterator<ExportCursorFrame>,
+  iterator: CursorWithColumns,
   encode: (batch: ExportCursorFrame) => string,
+  onEmptyEnd?: (columns: readonly string[]) => string,
 ): ReadableStream<Uint8Array> {
   let finished = false;
+  let sawBatch = false;
+  const isFinished = (): boolean => finished;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (finished) return;
+      if (isFinished()) return;
       try {
         for (;;) {
           const next = await iterator.next();
+          if (isFinished()) return;
           if (next.done) {
+            if (!sawBatch && onEmptyEnd !== undefined && iterator.columns !== undefined) {
+              const resolved = await iterator.columns;
+              if (isFinished()) return;
+              const trailing = onEmptyEnd(resolved.map((col) => col.name));
+              if (trailing.length > 0) controller.enqueue(encoder.encode(trailing));
+            }
             finished = true;
             controller.close();
             return;
           }
+          sawBatch = true;
           const encoded = encode(next.value);
           if (encoded.length === 0) continue;
           controller.enqueue(encoder.encode(encoded));
           return;
         }
       } catch (error) {
+        if (isFinished()) return;
         finished = true;
         try {
           await iterator.return?.();
@@ -170,6 +191,7 @@ function textStream(
       }
     },
     async cancel() {
+      if (isFinished()) return;
       finished = true;
       await iterator.return?.();
     },
@@ -209,24 +231,33 @@ export function streamCsv(
   const iterator = openExportCursor(source, sql, options);
   let columns: readonly string[] | undefined;
   let headerPending = includeHeader;
-  return textStream(iterator, (batch) => {
-    const names = batch.columns.map((col) => col.name);
-    if (columns === undefined) columns = names;
-    else if (!sameColumns(columns, names)) throw new Error("Query cursor columns changed");
-    const records: string[] = [];
-    if (headerPending) {
-      headerPending = false;
-      records.push(columns.map((name) => csvField(name, delimiter)).join(delimiter));
-    }
-    for (const tuple of batch.tuples()) {
-      records.push(
-        columns
-          .map((_, index) => csvField(csvScalar(tuple[index] ?? null, nullValue), delimiter))
-          .join(delimiter),
-      );
-    }
-    return records.length === 0 ? "" : `${records.join(newline)}${newline}`;
-  });
+  return textStream(
+    iterator,
+    (batch) => {
+      const names = batch.columns.map((col) => col.name);
+      if (columns === undefined) columns = names;
+      else if (!sameColumns(columns, names)) throw new Error("Query cursor columns changed");
+      const records: string[] = [];
+      if (headerPending) {
+        headerPending = false;
+        records.push(columns.map((name) => csvField(name, delimiter)).join(delimiter));
+      }
+      for (const tuple of batch.tuples()) {
+        records.push(
+          columns
+            .map((_, index) => csvField(csvScalar(tuple[index] ?? null, nullValue), delimiter))
+            .join(delimiter),
+        );
+      }
+      return records.length === 0 ? "" : `${records.join(newline)}${newline}`;
+    },
+    includeHeader
+      ? (names) =>
+          names.length === 0
+            ? ""
+            : `${names.map((name) => csvField(name, delimiter)).join(delimiter)}${newline}`
+      : undefined,
+  );
 }
 
 /** Stream one SQL query as newline-delimited JSON with exact finite SQL scalar values. */

@@ -61,13 +61,18 @@ class Introspector implements DatabaseIntrospector {
           !result.columns.every((c, i) => c.name === stored[i]?.name)
         )
           throw new Error("Native catalog changed during introspection; retry");
-        const columns: ColumnMetadata[] = result.columns.map((column, i) => ({
-          name: column.name,
-          dataType: column.sqlType,
-          isNullable: column.nullable,
-          isAutoIncrementing: stored[i]?.isAutoIncrementing === true,
-          hasDefaultValue: stored[i]?.defaultValue !== undefined,
-        }));
+        const columns: ColumnMetadata[] = result.columns.map((column, i) => {
+          const entry = stored[i];
+          return {
+            name: column.name,
+            dataType: column.sqlType,
+            isNullable: column.nullable,
+            isAutoIncrementing: entry?.isAutoIncrementing === true || entry?.autoIncrement === true,
+            hasDefaultValue:
+              entry?.defaultValue !== undefined ||
+              (entry?.defaultSql !== undefined && entry.defaultSql !== null),
+          };
+        });
         tables.push({ name: tableName, isView, isForeign: false, columns });
       }
     return tables.sort((a, b) => a.name.localeCompare(b.name));

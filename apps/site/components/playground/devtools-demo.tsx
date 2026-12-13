@@ -22,6 +22,8 @@ type State = "closed" | "building" | "mounted";
 
 export function DevtoolsDemo() {
   const panel = useRef<MountedDevtools | undefined>(undefined);
+  const databaseRef = useRef<{ close(): Promise<void> } | undefined>(undefined);
+  const mounted = useRef(true);
   const [state, setState] = useState<State>("closed");
   const [failure, setFailure] = useState<string>();
   const theme = useSiteTheme();
@@ -31,13 +33,16 @@ export function DevtoolsDemo() {
   }, [theme]);
 
   // A panel left mounted after the reader navigates away would float over an unrelated page.
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
       panel.current?.destroy();
       panel.current = undefined;
-    },
-    [],
-  );
+      void databaseRef.current?.close().catch(() => undefined);
+      databaseRef.current = undefined;
+    };
+  }, []);
 
   const open = useCallback(async () => {
     if (panel.current !== undefined) {
@@ -54,27 +59,45 @@ export function DevtoolsDemo() {
         import("@minnowdb/devtools"),
         import("@/lib/dataset/retail"),
       ]);
+    const isMounted = () => mounted.current;
+    if (!isMounted()) return;
 
     const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    await database.migrate(dataset.retailDefinition);
-    // A fiftieth of the playground's data: enough for a query to have something to say, small
-    // enough to build while the reader is still looking at the button they pressed.
-    for (const batch of dataset.retailBatches({ scale: 0.02 })) {
-      await database.insert(batch.table, batch.rows);
-    }
+    try {
+      await database.migrate(dataset.retailDefinition);
+      // A fiftieth of the playground's data: enough for a query to have something to say, small
+      // enough to build while the reader is still looking at the button they pressed.
+      for (const batch of dataset.retailBatches({ scale: 0.02 })) {
+        if (!isMounted()) {
+          await database.close().catch(() => undefined);
+          return;
+        }
+        await database.insert(batch.table, batch.rows);
+      }
+      if (!isMounted()) {
+        await database.close().catch(() => undefined);
+        return;
+      }
 
-    panel.current = mountMinnowDevtools(database, {
-      defaultOpen: true,
-      initialQuery: DEMO_QUERY,
-      storageKey: "minnow-devtools-demo",
-      theme,
-    });
-    setState("mounted");
+      databaseRef.current = database;
+      panel.current = mountMinnowDevtools(database, {
+        defaultOpen: true,
+        initialQuery: DEMO_QUERY,
+        storageKey: "minnow-devtools-demo",
+        theme,
+      });
+      setState("mounted");
+    } catch (error) {
+      await database.close().catch(() => undefined);
+      throw error;
+    }
   }, [theme]);
 
   const remove = useCallback(() => {
     panel.current?.destroy();
     panel.current = undefined;
+    void databaseRef.current?.close().catch(() => undefined);
+    databaseRef.current = undefined;
     setState("closed");
   }, []);
 

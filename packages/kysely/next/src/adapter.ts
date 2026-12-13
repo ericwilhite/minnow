@@ -5,7 +5,7 @@ export class NativeKyselyAdapter extends DialectAdapterBase {
     super();
   }
   override get supportsMultipleConnections() {
-    return true;
+    return false;
   }
   override get supportsReturning() {
     return true;

@@ -83,10 +83,17 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
       const { connectNativeWorkerClient } = await import("@minnowdb/core/client");
       if (stopped()) return;
 
+      const openBroker =
+        typeof SharedWorker === "function"
+          ? () =>
+              new SharedWorker(new URL("./minnow-broker.ts", import.meta.url), {
+                type: "module",
+              }).port
+          : null;
       const connection = connectNativeWorkerClient({
         database: PLAYGROUND_DATABASE,
         locks: navigator.locks,
-        openBroker: null,
+        openBroker,
         createOwnerWorker: () =>
           new Worker(new URL("./minnow-worker.ts", import.meta.url), {
             type: "module",

@@ -15,6 +15,7 @@ import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import type { Grant, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
+import { openBackendSession } from "../storage/session-accounting.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
 import { openWritePath, WritePathImpl } from "../write/engine.js";
@@ -338,6 +339,7 @@ async function openResources(
 ): Promise<Resources> {
   const governor = new Governor(options.memoryLimitBytes);
   let session: StoreSession | null = null,
+    sessionMemory: CacheMemory | null = null,
     startup: Grant | null = null,
     scratchControl: Grant | null = null,
     unregisterScratch: (() => void) | null = null,
@@ -376,18 +378,45 @@ async function openResources(
       notifyIfFailed();
     }, 0);
   };
+  const openSession = async () => {
+    const memory = governor.registerCache({
+      label: "storage session",
+      evictableBytes: 0,
+      evict: () => 0,
+    });
+    sessionMemory = memory;
+    try {
+      return watchSession(
+        await openBackendSession(backend, lease, {
+          memory,
+          registerCache: (cache) => governor.registerCache(cache),
+        }),
+        scheduleHealthCheck,
+      );
+    } catch (error) {
+      sessionMemory = null;
+      memory.unregister();
+      throw error;
+    }
+  };
   const closeSessionStorage = async () => {
     const currentSpace = space,
       currentStartup = startup,
-      currentSession = session;
+      currentSession = session,
+      currentSessionMemory = sessionMemory;
     space = null;
     startup = null;
     session = null;
+    sessionMemory = null;
     try {
       await currentSpace?.close();
     } finally {
       currentStartup?.close();
-      await currentSession?.close();
+      try {
+        await currentSession?.close();
+      } finally {
+        currentSessionMemory?.unregister?.();
+      }
     }
   };
   const closeStorage = () =>
@@ -407,7 +436,7 @@ async function openResources(
     ]));
   const reopen = async (kept: readonly Grant[] = [], signal?: AbortSignal) => {
     await closeSessionStorage();
-    session = watchSession(await backend.open(lease), scheduleHealthCheck);
+    session = await openSession();
     startup = await governor.admit({
       label: "owner startup",
       minimumBytes: 0,
@@ -441,7 +470,7 @@ async function openResources(
   try {
     options.signal?.throwIfAborted();
     checkLease(lease);
-    session = watchSession(await backend.open(lease), scheduleHealthCheck);
+    session = await openSession();
     startup = await governor.admit({
       label: "owner startup",
       minimumBytes: 0,

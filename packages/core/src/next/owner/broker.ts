@@ -74,14 +74,27 @@ export class Broker {
   /** Serves a newly connected context's port. */
   accept(port: MessagePort): void {
     port.onmessage = (event: MessageEvent) => {
-      void this.#receive(port, event.data as BrokerMessage);
+      void this.#receive(port, event.data as BrokerMessage).catch(() => {
+        this.#forget(port);
+      });
     };
-    port.postMessage({ t: "instance", instance: this.instance } satisfies BrokerMessage);
+    this.#post(port, { t: "instance", instance: this.instance });
     // Where the platform reports an entangled port's closing (a closed tab), forget it at once.
     if (typeof port.addEventListener === "function")
       port.addEventListener("close", () => {
         this.#forget(port);
       });
+  }
+
+  #post(port: MessagePort, message: BrokerMessage, transfer?: Transferable[]): boolean {
+    try {
+      if (transfer === undefined) port.postMessage(message);
+      else port.postMessage(message, transfer);
+      return true;
+    } catch {
+      this.#forget(port);
+      return false;
+    }
   }
 
   /** Ports held for announcements, over all databases (tests). */
@@ -120,21 +133,21 @@ export class Broker {
           port,
           lockHolder: message.lockHolder,
         });
-        port.postMessage({
+        this.#post(port, {
           t: "registrationAck",
           db: message.db,
           ownerId: message.ownerId,
           instance: this.instance,
-        } satisfies BrokerMessage);
+        });
         {
           const waiting = this.#waiters.get(message.db);
           this.#waiters.delete(message.db);
           for (const other of waiting ?? [])
-            other.postMessage({
+            this.#post(other, {
               t: "registered",
               db: message.db,
               ownerId: message.ownerId,
-            } satisfies BrokerMessage);
+            });
         }
         return;
       case "unregister":
@@ -165,40 +178,56 @@ export class Broker {
         }
         waiting.add(port);
         const owner = this.#owners.get(message.db);
-        const holder = await this.#hostHolder(message.db);
-        const held = holder !== null;
-        // The registered owner is live only while it, not some other context, holds the host lock
-        // (a successor starting up holds it before it registers).
-        const live =
-          owner !== undefined &&
-          held &&
-          (owner.lockHolder === null || holder === "" || owner.lockHolder === holder);
-        if (live && this.#owners.get(message.db) === owner) {
-          const channel = new MessageChannel();
-          owner.port.postMessage(
-            {
-              t: "client",
-              clientId: message.clientId,
-              port: channel.port1,
-            } satisfies BrokerMessage,
-            [channel.port1],
-          );
-          port.postMessage(
-            {
-              t: "port",
-              nonce: message.nonce,
-              ownerId: owner.ownerId,
-              port: channel.port2,
-            } satisfies BrokerMessage,
-            [channel.port2],
-          );
-          this.#answered.set(key, "port");
+        let holder: string | null;
+        try {
+          holder = await this.#hostHolder(message.db);
+        } catch {
+          if (this.#answered.get(key) === "pending") this.#answered.delete(key);
           return;
         }
-        if (owner !== undefined && !live) this.#owners.delete(message.db);
+        const held = holder !== null;
+        const isLive = (candidate: Registration | undefined): candidate is Registration =>
+          candidate !== undefined &&
+          held &&
+          (candidate.lockHolder === null || holder === "" || candidate.lockHolder === holder);
+        // Re-read after awaiting locks.query(): a successor owner may have registered while the
+        // lock query was in flight. Never delete a newer registration on a stale snapshot's check.
+        const current = this.#owners.get(message.db);
+        if (isLive(current)) {
+          const channel = new MessageChannel();
+          if (
+            this.#post(
+              current.port,
+              {
+                t: "client",
+                clientId: message.clientId,
+                port: channel.port1,
+              },
+              [channel.port1],
+            )
+          ) {
+            this.#post(
+              port,
+              {
+                t: "port",
+                nonce: message.nonce,
+                ownerId: current.ownerId,
+                port: channel.port2,
+              },
+              [channel.port2],
+            );
+            this.#answered.set(key, "port");
+            return;
+          }
+          channel.port1.close();
+          channel.port2.close();
+          if (this.#owners.get(message.db) === current) this.#owners.delete(message.db);
+        } else if (owner !== undefined && this.#owners.get(message.db) === owner) {
+          this.#owners.delete(message.db);
+        }
         const answer = held ? "unreachable" : "noOwner";
         this.#answered.set(key, answer);
-        port.postMessage({ t: answer, nonce: message.nonce } satisfies BrokerMessage);
+        this.#post(port, { t: answer, nonce: message.nonce });
         return;
       }
       default:

@@ -753,31 +753,53 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       input: UpdateBatchInput,
     ): Promise<UpdateBatchResult> => {
       if (typeof native.update !== "function") throw new TypeError("update is unavailable");
-      const keyName = primaryKeys.get(tableName);
+      let keyName = primaryKeys.get(tableName);
+      if (keyName === undefined) {
+        await target.listTables();
+        keyName = primaryKeys.get(tableName);
+      }
       if (keyName === undefined) {
         throw new TypeError(`Cannot update ${tableName} without a single-column primary key`);
       }
       const changedColumns = Object.entries(input.changes);
       // Editing the primary key itself cannot go through `native.update()` (which locates rows by
-      // the primary key field in the row payload); execute a parameterized SQL UPDATE instead.
+      // the primary key field in the row payload); execute parameterized SQL UPDATEs atomically.
       if (Object.prototype.hasOwnProperty.call(input.changes, keyName)) {
-        let updatedRowCount = 0;
         const quotedTable = quoteIdentifier(tableName);
         const quotedKey = quoteIdentifier(keyName);
-        for (let index = 0; index < input.keys.length; index += 1) {
-          const oldKey = toNativeParam(input.keys[index]);
-          const params: NativeParam[] = [];
-          const assignments = changedColumns.map(([column, values]) => {
-            params.push(toNativeParam(values[index] ?? null));
-            return `${quoteIdentifier(column)} = $${String(params.length)}`;
-          });
-          params.push(oldKey);
-          const result = await native.execute(
-            `UPDATE ${quotedTable} SET ${assignments.join(", ")} WHERE ${quotedKey} = $${String(params.length)}`,
-            params,
-          );
-          updatedRowCount += result.affectedRows ?? 0;
-        }
+        const runUpdates = async (
+          exec: (sql: string, params?: readonly NativeParam[]) => Promise<DevtoolsNativeResult>,
+        ): Promise<number> => {
+          let updatedRowCount = 0;
+          for (let index = 0; index < input.keys.length; index += 1) {
+            const oldKey = toNativeParam(input.keys[index]);
+            const params: NativeParam[] = [];
+            const assignments = changedColumns.map(([column, values]) => {
+              params.push(toNativeParam(values[index] ?? null));
+              return `${quoteIdentifier(column)} = $${String(params.length)}`;
+            });
+            params.push(oldKey);
+            const result = await exec(
+              `UPDATE ${quotedTable} SET ${assignments.join(", ")} WHERE ${quotedKey} = $${String(params.length)}`,
+              params,
+            );
+            updatedRowCount += result.affectedRows ?? 0;
+          }
+          return updatedRowCount;
+        };
+        const transactional = native as NativeDevtoolsAttachable & {
+          transaction?: <T>(
+            fn: (tx: {
+              execute(sql: string, params?: readonly NativeParam[]): Promise<DevtoolsNativeResult>;
+            }) => Promise<T>,
+          ) => Promise<T>;
+        };
+        const updatedRowCount =
+          typeof transactional.transaction === "function"
+            ? await transactional.transaction((tx) =>
+                runUpdates((sql, params) => tx.execute(sql, params)),
+              )
+            : await runUpdates((sql, params) => native.execute(sql, params));
         return {
           updatedRowCount,
           version: 0,

@@ -59,6 +59,7 @@ import { followAbort } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { checkLogHeaderSlots } from "./durable-header.js";
+import { registerAccountingOpener, type StorageSessionAccounting } from "./session-accounting.js";
 import {
   LOG_HEADER_SLOT_BYTES,
   METADATA_PAGE_BYTES,
@@ -1542,7 +1543,32 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       throw new TypeError("The lease was not acquired from this backend");
     return lease;
   };
-  return {
+  async function openSession(
+    lease: OwnerLease,
+    accounting?: StorageSessionAccounting,
+  ): Promise<StoreSession> {
+    const owned = own(lease);
+    owned.guard();
+    // R25.5: only each byte space's last-record boundary. Persisted range lookup serves
+    // reads/writes; full physical index checks run in audit and test-build open.
+    const memory = options.memory ?? accounting?.memory ?? null;
+    const registerCache = options.registerCache ?? accounting?.registerCache ?? null;
+    const data = await ByteStore.openLazy(owned.database, "data", memory);
+    const log = await ByteStore.openLazy(owned.database, "log", memory).catch((error: unknown) => {
+      data.close();
+      throw error;
+    });
+    return new IdbSession(
+      owned,
+      data,
+      log,
+      options.batching ?? true,
+      memory,
+      registerCache,
+      owned.publication(),
+    );
+  }
+  const backend: StorageBackend = {
     fence: "epoch",
     async acquire(acquire: AcquireOptions = {}): Promise<OwnerLease> {
       let connection: TrackedConnection | undefined,
@@ -1605,32 +1631,14 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       }
     },
     async open(lease: OwnerLease): Promise<StoreSession> {
-      const owned = own(lease);
-      owned.guard();
-      // R25.5: only each byte space's last-record boundary. Persisted range lookup serves
-      // reads/writes; full physical index checks run in audit and test-build open.
-      const memory = options.memory ?? null;
-      const data = await ByteStore.openLazy(owned.database, "data", memory);
-      const log = await ByteStore.openLazy(owned.database, "log", memory).catch(
-        (error: unknown) => {
-          data.close();
-          throw error;
-        },
-      );
-      return new IdbSession(
-        owned,
-        data,
-        log,
-        options.batching ?? true,
-        memory,
-        options.registerCache ?? null,
-        owned.publication(),
-      );
+      return openSession(lease);
     },
     scratch(lease: OwnerLease): ScratchSpace {
       return new IdbScratch(own(lease));
     },
   };
+  registerAccountingOpener(backend, (lease, accounting) => openSession(lease, accounting));
+  return backend;
 }
 
 /** The 1.0 IndexedDB database name prefix; 0.x stores are unprefixed and never touched here. */

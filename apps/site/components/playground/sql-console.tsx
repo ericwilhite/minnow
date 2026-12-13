@@ -50,7 +50,9 @@ export function SqlConsole({
         storageKey: "minnow-playground",
         theme: current.current,
       });
-    })();
+    })().catch((error: unknown) => {
+      if (!stopped()) console.error("Failed to mount Minnow SQL console:", error);
+    });
 
     return () => {
       cancelled = true;

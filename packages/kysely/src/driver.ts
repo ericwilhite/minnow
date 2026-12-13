@@ -22,16 +22,11 @@ export interface MinnowResultDecoding {
   readonly json?: "parse";
 }
 
-/** Rows as the dialect hands them to Kysely: domain values decoded per `resultDecoding`. */
-export function decodedRows<R>(
-  rows: ReadonlyArray<Record<string, Value>>,
+function buildDecoders(
   columns: readonly ResultColumn[],
   decoding: MinnowResultDecoding,
-): R[] {
-  if (decoding.numeric === undefined && decoding.json === undefined) {
-    return rows as unknown as R[];
-  }
-  const decoders = columns.map((column) => {
+): Array<((value: Value | undefined) => unknown) | undefined> {
+  return columns.map((column) => {
     if (column.type.kind === "decimal" && decoding.numeric === "number") {
       return (value: Value | undefined): unknown => {
         if (value === null || value === undefined) return value;
@@ -52,24 +47,66 @@ export function decodedRows<R>(
     }
     return undefined;
   });
+}
+
+/** Rows as the dialect hands them to Kysely: domain values decoded per `resultDecoding`. */
+export function decodedRows<R>(
+  rows: ReadonlyArray<Record<string, Value>>,
+  columns: readonly ResultColumn[],
+  decoding: MinnowResultDecoding,
+): R[] {
+  if (decoding.numeric === undefined && decoding.json === undefined) {
+    return rows as unknown as R[];
+  }
+  const decoders = buildDecoders(columns, decoding);
   if (decoders.every((decoder) => decoder === undefined)) return rows as unknown as R[];
+  // Last column wins when duplicate names share one row object.
+  const lastByName = new Map<string, number>();
+  columns.forEach((column, index) => {
+    lastByName.set(column.name, index);
+  });
   return rows.map((row) => {
     let decoded: Record<string, unknown> = row;
-    columns.forEach((column, index) => {
+    for (const [name, index] of lastByName) {
       const decode = decoders[index];
-      if (decode === undefined) return;
-      const before = row[column.name];
+      if (decode === undefined) continue;
+      const before = Object.prototype.hasOwnProperty.call(row, name) ? row[name] : undefined;
       const after = decode(before);
-      if (after === before) return;
+      if (after === before) continue;
       if (decoded === row) decoded = { ...row };
-      decoded[column.name] = after;
-    });
+      Object.defineProperty(decoded, name, {
+        value: after,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
     return decoded as R;
   });
 }
 
-function decodeResultRows<R>(result: Result, decoding: MinnowResultDecoding): R[] {
-  return decodedRows<R>(result.rows(), result.columns, decoding);
+export function decodeResultRows<R>(result: Result, decoding: MinnowResultDecoding): R[] {
+  if (decoding.numeric === undefined && decoding.json === undefined) {
+    return result.rows() as unknown as R[];
+  }
+  const decoders = buildDecoders(result.columns, decoding);
+  if (decoders.every((decoder) => decoder === undefined)) {
+    return result.rows() as unknown as R[];
+  }
+  return result.tuples().map((tuple) => {
+    const row: Record<string, unknown> = {};
+    for (const [index, column] of result.columns.entries()) {
+      const value = tuple[index] ?? null;
+      const decode = decoders[index];
+      Object.defineProperty(row, column.name, {
+        value: decode === undefined ? value : decode(value),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return row as R;
+  });
 }
 
 interface Deferred<T> {

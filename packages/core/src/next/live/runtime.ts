@@ -500,6 +500,7 @@ export class LiveRuntime {
           result.rekeys.length === 0 &&
           !result.reset
         ) {
+          entry.acknowledgedLsn = Math.max(entry.acknowledgedLsn ?? -1, result.lsn);
           this.#free(entry.stageBytes);
           entry.stageBytes = 0;
           entry.stage = null;
@@ -600,7 +601,12 @@ export class LiveRuntime {
           const durable = this.engine.durable(frame.requiresLsn);
           if (durable !== null) await durable;
           entry.abort.signal.throwIfAborted();
+          let takeAttempted = false;
+          const markAttempted = () => {
+            takeAttempted = true;
+          };
           const adopted = frame.adopt?.((source, charge) => {
+            markAttempted();
             if (
               this.#used + charge > this.#limit ||
               this.#cache.takeFrom?.(source, charge) !== true
@@ -609,30 +615,53 @@ export class LiveRuntime {
             this.#used += charge;
             return true;
           });
-          if (adopted === undefined || adopted === null)
+          if (adopted !== undefined && adopted !== null) {
+            bytes += adopted;
+            frames.push(frame.payload);
+          } else if (!(takeAttempted as boolean)) {
+            // Loan-backed or non-adoptable frames (e.g., wide sorted results exceeding the initial
+            // sink window) never call `take` because their grant holds a loan; charge the live
+            // cache directly and clone an owned copy so `frame.release()` repays the loan at once.
+            const copyCharge = valueBytes(frame.payload);
+            if (this.#used + copyCharge > this.#limit || !this.#cache.charge(copyCharge)) {
+              throw new MemoryAdmissionError(
+                "live frame adoption",
+                copyCharge,
+                Math.max(0, this.#limit - this.#used),
+              );
+            }
+            this.#used += copyCharge;
+            bytes += copyCharge;
+            entry.abort.signal.throwIfAborted();
+            frames.push(structuredClone(frame.payload));
+          } else {
             throw new MemoryAdmissionError(
               "live frame adoption",
               frame.byteLength,
-              this.#limit - this.#used,
+              Math.max(0, this.#limit - this.#used),
             );
-          bytes += adopted;
-          frames.push(frame.payload);
+          }
         } finally {
           frame.release();
         }
       }
       await run.done;
       await run.cleaned;
+      const snapshotLsn = session.snapshotLsn ?? lsn;
+      // 0-row results skip per-frame durability checks above; ensure the pinned snapshot is
+      // durable before publishing an empty result.
+      if (frames.length === 0) {
+        const snapshotDurable = this.engine.durable(snapshotLsn);
+        if (snapshotDurable !== null) await snapshotDurable;
+        entry.abort.signal.throwIfAborted();
+      }
       const historyCharge = 2048 + 2 * this.feed.historyBytes;
       this.#charge(historyCharge);
       bytes += historyCharge;
-      const history = this.feed.rekeysSince(
-        entry.acknowledgedLsn ?? -1,
-        session.snapshotLsn ?? lsn,
-      );
+      const history = this.feed.rekeysSince(entry.acknowledgedLsn ?? -1, snapshotLsn);
       entry.stage = {
         version: ++this.#version,
-        lsn: session.snapshotLsn ?? lsn,
+        lsn: snapshotLsn,
         ...history,
         columns: plan.columns,
         frames,

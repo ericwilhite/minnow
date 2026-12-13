@@ -12,7 +12,7 @@ import type {
   QueryExecutorProvider,
 } from "kysely";
 import { MinnowKyselyAdapter } from "./dialect.js";
-import { decodedRows } from "./driver.js";
+import { decodeResultRows } from "./driver.js";
 import { kyselyQueryValues } from "./query-values.js";
 
 /** The public Kysely SELECT surface the live wrapper consumes. */
@@ -65,7 +65,11 @@ export interface KyselyLiveQueries {
 /** The dialect's decoding and plugin chain, resolved once from the Kysely instance. */
 function resultDecoder(
   db: QueryExecutorProvider,
-): (result: Result<unknown>, compiled: CompiledQuery) => Promise<readonly object[]> {
+): (
+  result: Result<unknown>,
+  compiled: CompiledQuery,
+  signal?: AbortSignal,
+) => Promise<readonly object[]> {
   const executor: QueryExecutor = db.getExecutor();
   const adapter: unknown = executor.adapter;
   if (!(adapter instanceof MinnowKyselyAdapter)) {
@@ -74,20 +78,19 @@ function resultDecoder(
     );
   }
   const decoding = adapter.resultDecoding;
-  return async (result, compiled) => {
+  return async (result, compiled, signal) => {
+    signal?.throwIfAborted();
     let transformed = {
-      rows: decodedRows<Record<string, unknown>>(
-        result.rows() as ReadonlyArray<Record<string, import("@minnowdb/core").Value>>,
-        result.columns,
-        decoding,
-      ),
+      rows: decodeResultRows<Record<string, unknown>>(result as Result, decoding),
     };
     for (const plugin of executor.plugins) {
+      signal?.throwIfAborted();
       transformed = await plugin.transformResult({
         result: transformed,
         queryId: compiled.queryId,
       });
     }
+    signal?.throwIfAborted();
     return transformed.rows;
   };
 }
@@ -95,21 +98,32 @@ function resultDecoder(
 export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): KyselyLiveQueries {
   const decode = config.db === undefined ? undefined : resultDecoder(config.db);
   const stores = new Set<NativeLiveStore<object>>();
+  let closed = false;
+
+  const ensureOpen = () => {
+    if (closed) throw new Error("Kysely live query group is closed");
+  };
 
   const track = <TStore extends NativeLiveStore<object>>(store: TStore): TStore => {
     stores.add(store);
+    const originalClose = store.close.bind(store);
+    store.close = () => {
+      stores.delete(store);
+      return originalClose();
+    };
     return store;
   };
 
   const makeDecode = <TQuery extends KyselyLiveSelectable>(compiled: CompiledQuery) =>
     decode === undefined
       ? undefined
-      : (result: Result<KyselyLiveRow<TQuery>>) =>
-          decode(result, compiled) as Promise<ReadonlyArray<KyselyLiveRow<TQuery>>>;
+      : (result: Result<KyselyLiveRow<TQuery>>, signal?: AbortSignal) =>
+          decode(result, compiled, signal) as Promise<ReadonlyArray<KyselyLiveRow<TQuery>>>;
 
   const live = <TQuery extends KyselyLiveSelectable>(
     query: TQuery,
   ): NativeLiveStore<KyselyLiveRow<TQuery>> => {
+    ensureOpen();
     const compiled = query.compile();
     const decodeRows = makeDecode<TQuery>(compiled);
     return track(
@@ -126,6 +140,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       query: TQuery,
       options: { readonly key: TKey; readonly table?: string },
     ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
+      ensureOpen();
       const compiled = query.compile();
       const decodeRows = makeDecode<TQuery>(compiled);
       return track(
@@ -149,6 +164,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         readonly table?: string;
       },
     ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
+      ensureOpen();
       if (!Number.isSafeInteger(options.limit) || options.limit <= 0) {
         throw new RangeError("Live query window limit must be a positive whole number");
       }
@@ -184,9 +200,11 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       ) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
     },
     refresh: async () => {
+      ensureOpen();
       await Promise.all([...stores].map((store) => store.refresh()));
     },
     close: async () => {
+      closed = true;
       const current = [...stores];
       stores.clear();
       await Promise.all(current.map((store) => store.close()));
