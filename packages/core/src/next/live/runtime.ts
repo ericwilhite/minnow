@@ -619,9 +619,10 @@ export class LiveRuntime {
             bytes += adopted;
             frames.push(frame.payload);
           } else if (!(takeAttempted as boolean)) {
-            // Loan-backed or non-adoptable frames (e.g., wide sorted results exceeding the initial
-            // sink window) never call `take` because their grant holds a loan; charge the live
-            // cache directly and clone an owned copy so `frame.release()` repays the loan at once.
+            // Frames whose `adopt` returns null without calling `take` (e.g., loan-backed frames
+            // on wide sorted results, or non-adoptable frames) cannot transfer credit directly;
+            // charge the live cache and clone an owned copy so `frame.release()` frees the source
+            // frame and repays any loan at once.
             const copyCharge = valueBytes(frame.payload);
             if (this.#used + copyCharge > this.#limit || !this.#cache.charge(copyCharge)) {
               throw new MemoryAdmissionError(

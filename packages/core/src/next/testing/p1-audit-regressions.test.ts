@@ -6,16 +6,20 @@
  *         on async iterators created after replacement
  * - P1-4: LiveRuntime awaits durability for 0-row results and advances acknowledgedLsn on equal sweeps
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Broker, type LockQuery } from "../owner/broker.js";
 import { BROKER_PROTOCOL, hostLockName, type BrokerMessage } from "../owner/election.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
+import { IdbMetadataCache } from "../storage/idb-metadata-cache.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { SimDisk, SimLocks } from "../storage/sim-disk.js";
 import { simIndexedDb } from "../storage/sim-idb.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { openNativeOwner } from "../owner/native-boot.js";
+import { ProtocolClient } from "../owner/client.js";
 import { NativeLiveStore } from "../owner/live-store.js";
 import { DatabaseReplacedError } from "../owner/errors.js";
+import { Governor, type EvictableCache } from "../memory/governor.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
 import { setup, until } from "./live-runtime.test-support.js";
 
@@ -177,7 +181,7 @@ describe("P1-1: Broker successor registration race and fault isolation", () => {
 });
 
 describe("P1-2: Production IndexedDB backend receives governor accounting and metadata cache", () => {
-  it("activates IdbMetadataCache and accounts session memory through MinnowDatabase.open", async () => {
+  it("activates IdbMetadataCache and accounts session memory through openNativeOwner and MinnowDatabase.open", async () => {
     const disk = new SimDisk();
     const locks = new SimLocks();
     const backend = createIndexedDbBackend({
@@ -185,20 +189,56 @@ describe("P1-2: Production IndexedDB backend receives governor accounting and me
       database: () => Promise.resolve(simIndexedDb(disk)),
       locks,
     });
-    const db = await MinnowDatabase.open({
+
+    const registeredCaches: EvictableCache[] = [];
+    const origRegisterCache = Object.getOwnPropertyDescriptor(Governor.prototype, "registerCache")
+      ?.value as (this: Governor, cache: EvictableCache) => ReturnType<Governor["registerCache"]>;
+    const registerSpy = vi.spyOn(Governor.prototype, "registerCache").mockImplementation(function (
+      this: Governor,
+      cache: EvictableCache,
+    ) {
+      registeredCaches.push(cache);
+      return origRegisterCache.call(this, cache);
+    });
+
+    const owner = await openNativeOwner({
       backend,
       memoryLimitBytes: 64 << 20,
     });
+    const ch = new MessageChannel();
+    const client = new ProtocolClient();
     try {
-      await db.execute("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)");
+      const metadataCache = registeredCaches.find(
+        (cache): cache is IdbMetadataCache => cache instanceof IdbMetadataCache,
+      );
+      expect(metadataCache).toBeInstanceOf(IdbMetadataCache);
+      if (metadataCache === undefined) throw new Error("IdbMetadataCache was not registered");
+
+      owner.accept(ch.port1);
+      await client.connect(ch.port2);
+      await client.query("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)");
       for (let i = 1; i <= 40; i++) {
-        await db.execute("INSERT INTO items VALUES ($1, $2)", [i, `payload-${String(i)}`]);
+        await client.query("INSERT INTO items VALUES ($1, $2)", [i, `payload-${String(i)}`]);
       }
-      const rows = await db.query("SELECT COUNT(*)::INT AS c FROM items");
-      expect(rows.rows()[0]).toEqual({ c: 40 });
+      const res = await client.query("SELECT COUNT(*)::INT AS c FROM items");
+      expect(res.rows()[0]?.[0]).toBe(40);
+      // IdbMetadataCache and storage session must hold positive governor-accounted bytes while open.
+      expect(metadataCache.residentBytes).toBeGreaterThan(0);
+      expect(owner.governor.usedBytes).toBeGreaterThanOrEqual(metadataCache.residentBytes);
+
+      client.close();
+      await owner.close();
+      // Closing the owner must release all IdbMetadataCache and governor-accounted bytes.
+      expect(metadataCache.residentBytes).toBe(0);
+      expect(owner.governor.usedBytes).toBe(0);
     } finally {
-      await db.close();
+      registerSpy.mockRestore();
+      client.close();
+      ch.port1.close();
+      ch.port2.close();
+      await owner.close().catch(() => undefined);
     }
+
     const reopened = await MinnowDatabase.open({
       backend,
       memoryLimitBytes: 64 << 20,
@@ -327,7 +367,7 @@ describe("P1-3: NativeLiveStore decode headroom release and replacement iterator
 });
 
 describe("P1-4: LiveRuntime 0-row durability and unchanged-sweep watermark advancement", () => {
-  it("awaits engine durability before delivering a 0-row result after DELETE", async () => {
+  it("awaits engine durability for snapshotLsn on 0-row results when snapshotLsn advances past probed LSN", async () => {
     const active = await setup();
     const runtime = active.engine.live;
     if (runtime === undefined) throw new Error("Live runtime missing");
@@ -336,14 +376,33 @@ describe("P1-4: LiveRuntime 0-row durability and unchanged-sweep watermark advan
     await active.client.query("INSERT INTO items VALUES (1, 10)");
 
     const origDurable = active.engine.durable.bind(active.engine);
-    let lastLsn = 0;
-    let holdNextLsn: number | null = null;
-    const waiters: Array<() => void> = [];
+    let probedIntercepted = false;
+    let triggerDeleteAtLsn: number | null = null;
+    let holdSnapshotLsn: number | null = null;
+    let deleteStarted: Promise<unknown> | null = null;
+    const heldWaiters: Array<() => void> = [];
+    const durableCalls: number[] = [];
+
     active.engine.durable = (lsn: number) => {
-      if (lsn > lastLsn) lastLsn = lsn;
-      if (holdNextLsn !== null && lsn >= holdNextLsn) {
+      durableCalls.push(lsn);
+      if (triggerDeleteAtLsn !== null && !probedIntercepted && lsn >= triggerDeleteAtLsn) {
+        probedIntercepted = true;
+        // Resolve the probed LSN wait ONLY AFTER a second commit (DELETE) lands at snapshotLsn = lsn + 1,
+        // while holding engine.durable(lsn + 1). The cohort pins its snapshot AFTER this await, so
+        // snapshotLsn > probedLsn and the query returns 0 rows. Only the 0-row snapshotLsn durability
+        // check waits for lsn + 1.
+        holdSnapshotLsn = lsn + 1;
+        return (async () => {
+          const base = origDurable(lsn);
+          if (base !== null) await base;
+          deleteStarted = active.client.query("DELETE FROM items WHERE id = 1");
+          // Wait until the DELETE has committed to the feed (lsn + 1 visible to pinSnapshot).
+          await until(() => runtime.feed.probe() >= lsn + 1);
+        })();
+      }
+      if (holdSnapshotLsn !== null && lsn >= holdSnapshotLsn) {
         return new Promise<void>((resolve) => {
-          waiters.push(resolve);
+          heldWaiters.push(resolve);
         });
       }
       return origDurable(lsn);
@@ -363,20 +422,89 @@ describe("P1-4: LiveRuntime 0-row durability and unchanged-sweep watermark advan
     );
     try {
       await until(() => delivered.at(-1) === 1);
+      const baseLsn = runtime.feed.probe();
+      triggerDeleteAtLsn = baseLsn + 1;
 
-      holdNextLsn = lastLsn + 1;
-      const deleteDone = active.client.query("DELETE FROM items WHERE id = 1");
+      // Trigger the sweep with an UPDATE at baseLsn + 1; during its probed-LSN durability wait,
+      // our interceptor runs DELETE at baseLsn + 2 and holds durability for baseLsn + 2.
+      await active.client.query("UPDATE items SET v = 20 WHERE id = 1");
+      await until(
+        () =>
+          holdSnapshotLsn !== null &&
+          (durableCalls.includes(holdSnapshotLsn) || delivered.at(-1) === 0),
+      );
       await new Promise((resolve) => setTimeout(resolve, 40));
-      // Must NOT have delivered 0 rows yet while durability is held.
+
+      // Must NOT have delivered the 0-row result yet while durability for snapshotLsn is held.
       expect(delivered.at(-1)).toBe(1);
-      // Release durability — now both DELETE and the 0-row live delivery complete.
-      holdNextLsn = null;
-      for (const resolve of waiters.splice(0)) resolve();
-      await deleteDone;
+
+      // Release snapshotLsn durability — now both DELETE and the 0-row delivery complete.
+      holdSnapshotLsn = null;
+      for (const resolve of heldWaiters.splice(0)) resolve();
+      const pendingDelete = deleteStarted as Promise<unknown> | null;
+      if (pendingDelete !== null) await pendingDelete;
       await until(() => delivered.at(-1) === 0);
       expect(delivered.at(-1)).toBe(0);
     } finally {
+      holdSnapshotLsn = null;
+      for (const resolve of heldWaiters.splice(0)) resolve();
       active.engine.durable = origDurable;
+      handle.close();
+      await active.close();
+    }
+  });
+
+  it("advances acknowledgedLsn on equal suppressed sweeps so later sweeps do not re-read old rekey history", async () => {
+    const active = await setup();
+    const runtime = active.engine.live;
+    if (runtime === undefined) throw new Error("Live runtime missing");
+
+    await active.client.query("CREATE TABLE items (id INT PRIMARY KEY, v INT)");
+    await active.client.query("INSERT INTO items VALUES (1, 10)");
+
+    const rekeyWindows: Array<{ readonly from: number; readonly to: number }> = [];
+    const origRekeysSince = runtime.feed.rekeysSince.bind(runtime.feed);
+    runtime.feed.rekeysSince = (from: number, to: number) => {
+      rekeyWindows.push({ from, to });
+      return origRekeysSince(from, to);
+    };
+
+    let deliveries = 0;
+    const handle = runtime.subscribe(
+      "SELECT id FROM items WHERE id = 1",
+      [],
+      (result) => {
+        deliveries++;
+        handle.ack(result.version);
+      },
+      () => undefined,
+      () => undefined,
+    );
+    try {
+      await until(() => deliveries === 1);
+      const lsnAfterFirst = runtime.feed.probe();
+
+      // Write an unrelated row in the same table: triggers a sweep whose result is equal to the
+      // retained [1] and is therefore suppressed (deliveries stays 1).
+      await active.client.query("INSERT INTO items VALUES (2, 20)");
+      const lsnAfterSuppressed = runtime.feed.probe();
+      expect(lsnAfterSuppressed).toBeGreaterThan(lsnAfterFirst);
+      await until(() => rekeyWindows.some((w) => w.to >= lsnAfterSuppressed));
+      // Allow the synchronous publish/suppress turn to complete.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(deliveries).toBe(1);
+
+      // Trigger another sweep: its rekeysSince window MUST start at or after lsnAfterSuppressed
+      // (proving acknowledgedLsn advanced during the equal suppressed sweep).
+      await active.client.query("INSERT INTO items VALUES (3, 30)");
+      const lsnAfterThird = runtime.feed.probe();
+      await until(() => rekeyWindows.some((w) => w.to >= lsnAfterThird));
+      const latest = [...rekeyWindows].reverse().find((w) => w.to >= lsnAfterThird);
+      expect(latest).toBeDefined();
+      expect(latest?.from).toBeGreaterThanOrEqual(lsnAfterSuppressed);
+      expect(deliveries).toBe(1);
+    } finally {
+      runtime.feed.rekeysSince = origRekeysSince;
       handle.close();
       await active.close();
     }

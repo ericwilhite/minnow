@@ -119,12 +119,19 @@ function jsonScalar(value: Value | Date | undefined): string {
   return jsonValue(value, new Set());
 }
 
-function jsonTuple(columns: readonly string[], tuple: readonly Value[]): string {
+function uniqueColumnEntries(columns: readonly string[]): ReadonlyArray<readonly [string, number]> {
   const last = new Map<string, number>();
   columns.forEach((name, index) => {
     last.set(name, index);
   });
-  return `{${[...last]
+  return [...last];
+}
+
+function jsonTuple(
+  entries: ReadonlyArray<readonly [string, number]>,
+  tuple: readonly Value[],
+): string {
+  return `{${entries
     .map(([name, index]) => `${JSON.stringify(name)}:${jsonScalar(tuple[index] ?? null)}`)
     .join(",")}}`;
 }
@@ -268,13 +275,18 @@ export function streamNdjson(
 ): ReadableStream<Uint8Array> {
   const iterator = openExportCursor(source, sql, options);
   let columns: readonly string[] | undefined;
+  let entries: ReadonlyArray<readonly [string, number]> | undefined;
   return textStream(iterator, (batch) => {
     const names = batch.columns.map((col) => col.name);
-    if (columns === undefined) columns = names;
-    else if (!sameColumns(columns, names)) throw new Error("Query cursor columns changed");
+    if (columns === undefined) {
+      columns = names;
+      entries = uniqueColumnEntries(names);
+    } else if (!sameColumns(columns, names)) {
+      throw new Error("Query cursor columns changed");
+    }
     const tuples = batch.tuples();
     return tuples.length === 0
       ? ""
-      : `${tuples.map((tuple) => jsonTuple(columns ?? [], tuple)).join("\n")}\n`;
+      : `${tuples.map((tuple) => jsonTuple(entries ?? [], tuple)).join("\n")}\n`;
   });
 }
