@@ -11,8 +11,9 @@ function json(file: string): Record<string, unknown> {
 describe("dependency hygiene", () => {
   it("keeps Monaco's workspace sanitizer override installed", () => {
     const root = json("package.json") as {
+      workspaces?: string[];
       devDependencies: Record<string, string>;
-      overrides?: Record<string, Record<string, string>>;
+      overrides?: unknown;
     };
     const site = json("apps/site/package.json") as {
       dependencies: Record<string, string>;
@@ -20,6 +21,11 @@ describe("dependency hygiene", () => {
     const workspace = readFileSync(join(repoRoot, "pnpm-workspace.yaml"), "utf8");
     const lock = readFileSync(join(repoRoot, "pnpm-lock.yaml"), "utf8");
 
+    expect(root.overrides).toBeUndefined();
+    const workspacePackages = [...workspace.matchAll(/^\s*-\s*["']?([^"'\n]+)["']?\s*$/gm)].map(
+      (m) => m[1],
+    );
+    expect(root.workspaces).toEqual(workspacePackages);
     expect(root.devDependencies["monaco-editor"]).toBe(site.dependencies["monaco-editor"]);
     const match = /"monaco-editor>dompurify":\s*"([^"]+)"/.exec(workspace);
     const patchedVersion = match?.[1];

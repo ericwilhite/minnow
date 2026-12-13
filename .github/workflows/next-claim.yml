@@ -146,7 +146,16 @@ jobs:
           for arm in control candidate; do
             ref=$([ "$arm" = control ] && echo "$CONTROL" || echo "$CANDIDATE")
             git worktree add --detach "$RUNNER_TEMP/$arm" "$ref"
-            (cd "$RUNNER_TEMP/$arm" && pnpm install --frozen-lockfile --ignore-scripts && pnpm exec tsc -b packages/core)
+            (
+              cd "$RUNNER_TEMP/$arm"
+              if [ -f pnpm-lock.yaml ]; then
+                pnpm install --frozen-lockfile --ignore-scripts
+                pnpm exec tsc -b packages/core
+              else
+                npm ci --ignore-scripts --no-audit --no-fund
+                npx tsc -b packages/core
+              fi
+            )
           done
       - name: Measure
         shell: bash

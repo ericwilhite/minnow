@@ -44,7 +44,7 @@ export function renderUnsupportedFeatures(features: readonly MatrixFeature[]): s
 }
 
 function format(source: string): string {
-  return execFileSync("npx", ["prettier", "--stdin-filepath", outputPath], {
+  return execFileSync("pnpm", ["exec", "prettier", "--stdin-filepath", outputPath], {
     input: source,
     encoding: "utf8",
     cwd: root,

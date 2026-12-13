@@ -66,8 +66,13 @@ jobs:
         run: |
           git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
           cd "$RUNNER_TEMP/candidate"
-          pnpm install --frozen-lockfile --ignore-scripts
-          pnpm exec tsc -b packages/core
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile --ignore-scripts
+            pnpm exec tsc -b packages/core
+          else
+            npm ci --ignore-scripts --no-audit --no-fund
+            npx tsc -b packages/core
+          fi
       - name: Unpack the published engine
         if: env.CANDIDATE == ''
         shell: bash

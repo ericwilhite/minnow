@@ -77,7 +77,7 @@ describe("published package shape", () => {
       scripts?: Record<string, string>;
     };
     expect(manifest.scripts?.clean).toBe("node scripts/clean-output.mjs");
-    expect(manifest.scripts?.build).toMatch(/^npm run clean && /u);
+    expect(manifest.scripts?.build).toMatch(/^pnpm run clean && /u);
   });
 
   it("has no emitted core JavaScript without a current source file", async () => {

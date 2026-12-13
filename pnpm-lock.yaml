@@ -205,6 +205,9 @@ importers:
       '@minnowdb/kysely':
         specifier: '>=1.0.0 <2.0.0'
         version: link:packages/kysely
+      '@minnowdb/react':
+        specifier: '>=1.0.0 <2.0.0'
+        version: link:packages/react
       '@playwright/test':
         specifier: ^1.62.1
         version: 1.62.1

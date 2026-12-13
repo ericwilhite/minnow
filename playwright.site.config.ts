@@ -14,7 +14,7 @@ export default defineConfig({
     // Build, then serve the static export with a plain foreground server that also applies the
     // cross-origin isolation headers Vercel serves from vercel.json, so the
     // benchmarks page is tested on the code path it ships on.
-    command: `npm run build --workspace @minnowdb/site && node apps/site/tests/serve-dist.mjs ${String(port)}`,
+    command: `pnpm --filter @minnowdb/site run build && node apps/site/tests/serve-dist.mjs ${String(port)}`,
     url: localUrl(port),
     reuseExistingServer: false,
     timeout: 300_000,

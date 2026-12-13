@@ -306,7 +306,7 @@ jobs:
         env:
           MINNOW_R6_MODE: "observe"
         run: >-
-          pnpm run test:browser:next-owner --
+          pnpm run test:browser:next-owner
           packages/core/browser-tests/next-owner-latency.spec.ts
           2>&1 | tee owner-lane.txt
       - name: Upload the results
