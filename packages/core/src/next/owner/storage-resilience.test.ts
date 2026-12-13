@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { StoreLockedError as RootStoreLockedError } from "../storage-errors.js";
 import { StoreLockedError as ContractStoreLockedError } from "../storage/contract.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { createOpfsBackend, type OpfsDirectoryLike } from "../storage/opfs.js";
+import { installNativeOwnerWorker, type NativeWorkerScope } from "./native-worker.js";
 import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
 import { connectNativeClient, subscribeClientStatus } from "./client-connect.js";
@@ -521,5 +523,118 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
     expect(events).toEqual(["superseded"]);
     await client.close();
     expect(events).toEqual(["superseded", "closed"]);
+  });
+
+  it("surfaces StoreLockedError (not OwnerUnresponsiveError) through startNativeOwnerHost even when backendFor is slow", async () => {
+    const locks = makeLocks();
+    const { port1: clientPort, port2: pagePort } = new MessageChannel();
+    const statuses: OwnerHostStatus[] = [];
+    const busyDirectory: OpfsDirectoryLike = {
+      async getFileHandle(fileName: string) {
+        return {
+          async createSyncAccessHandle() {
+            if (fileName === "data") {
+              throw new DOMException("Access handle already open", "NoModificationAllowedError");
+            }
+            return {
+              getSize: () => 0,
+              read: () => 0,
+              write: (buf: ArrayBufferView) => buf.byteLength,
+              truncate: () => undefined,
+              flush: () => undefined,
+              close: () => undefined,
+            };
+          },
+          async getFile() {
+            return new Blob();
+          },
+        };
+      },
+    };
+
+    let caught: unknown;
+    try {
+      await startNativeOwnerHost(
+        {
+          t: "minnow:host",
+          database: "my-locked-db",
+          build: "b1",
+          clientPort,
+          brokerPort: null,
+          settings: {},
+        },
+        async (database) => {
+          // Simulate a slow chooseBackend() probe before backend.acquire() runs.
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          return createOpfsBackend({
+            directory: busyDirectory,
+            name: database,
+            locks: webLocks(locks),
+          });
+        },
+        {},
+        {
+          locks,
+          acquireTimeoutMs: 350,
+          post: (status) => statuses.push(status),
+        },
+      );
+    } catch (error) {
+      caught = error;
+    } finally {
+      clientPort.close();
+      pagePort.close();
+    }
+
+    expect(caught).toBeInstanceOf(StoreLockedError);
+    expect((caught as StoreLockedError).storeName).toBe("my-locked-db");
+    const failed = statuses.find((s) => s.t === "minnow:failed");
+    expect(failed?.t).toBe("minnow:failed");
+    if (failed?.t === "minnow:failed") {
+      const rehydrated = fromWireError(failed.error, ownerErrorRegistry);
+      expect(rehydrated).toBeInstanceOf(StoreLockedError);
+      expect((rehydrated as StoreLockedError).storeName).toBe("my-locked-db");
+    }
+  });
+
+  it("installNativeOwnerWorker forwards indexeddb.durability options to backendFor", async () => {
+    const locks = makeLocks();
+    const { port1: clientPort, port2: pagePort } = new MessageChannel();
+    const received: Array<{
+      readonly database: string;
+      readonly options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } };
+    }> = [];
+    const scope: NativeWorkerScope = {
+      onmessage: null,
+      postMessage: () => undefined,
+    };
+    const worker = installNativeOwnerWorker(
+      scope,
+      async (database, options) => {
+        received.push({ database, ...(options === undefined ? {} : { options }) });
+        return new MemoryBackend({ locks: webLocks(locks), name: database });
+      },
+      { indexeddb: { durability: "relaxed" } },
+      { locks },
+    );
+
+    scope.onmessage?.({
+      data: {
+        t: "minnow:host",
+        database: "worker-durability-db",
+        build: "b1",
+        clientPort,
+        brokerPort: null,
+        settings: {},
+      } satisfies OwnerHostInit,
+    });
+
+    await worker.ready;
+    expect(received).toEqual([
+      { database: "worker-durability-db", options: { indexeddb: { durability: "relaxed" } } },
+    ]);
+    await worker.close();
+    clientPort.close();
+    pagePort.close();
   });
 });

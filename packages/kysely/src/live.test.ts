@@ -745,4 +745,96 @@ describe("Kysely live queries", () => {
       await database.close();
     }
   });
+
+  it("does not trap React Suspense cold loads in an idle-eviction loop (idle=0, 1, slow load)", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.migrate(shopSchema);
+    const db = createKysely({ driver: database, schema: shopSchema });
+    await db.insertInto("orders").values({ id: 1, status: "pending", total: 10 }).execute();
+
+    try {
+      for (const idleTimeoutMs of [0, 1, 30_000]) {
+        const live = createKyselyLiveQueries({
+          driver: database,
+          db,
+          dedupe: true,
+          idleTimeoutMs,
+        });
+        try {
+          const q = db.selectFrom("orders").select(["id", "status"]).orderBy("id");
+          let renders = 0;
+          let settled = false;
+          let unsubscribe: (() => void) | null = null;
+          while (renders < 20) {
+            renders += 1;
+            const store = live(q);
+            if (store.getSnapshot().status === "loading") {
+              await store.refresh();
+              // React schedules the post-Suspense retry render on a later macrotask.
+              await new Promise((resolve) => setTimeout(resolve, 5));
+              continue;
+            }
+            unsubscribe = store.subscribe(() => undefined);
+            expect(store.getSnapshot().rows).toEqual([{ id: 1, status: "pending" }]);
+            settled = true;
+            break;
+          }
+          expect(settled, `idleTimeoutMs=${String(idleTimeoutMs)}`).toBe(true);
+          expect(renders, `idleTimeoutMs=${String(idleTimeoutMs)}`).toBe(2);
+          unsubscribe?.();
+        } finally {
+          await live.close();
+        }
+      }
+
+      // Initial load slower than idleTimeoutMs (60ms decode vs 15ms idleTimeoutMs).
+      const slowDb = db.withPlugin({
+        transformQuery: ({ node }) => node,
+        transformResult: async ({ result }) => {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          return result;
+        },
+      });
+      const slowLive = createKyselyLiveQueries({
+        driver: database,
+        db: slowDb,
+        dedupe: true,
+        idleTimeoutMs: 15,
+      });
+      try {
+        const q = slowDb.selectFrom("orders").select(["id", "status"]).orderBy("id");
+        let renders = 0;
+        let settled = false;
+        let unsubscribe: (() => void) | null = null;
+        while (renders < 10) {
+          renders += 1;
+          const store = slowLive(q);
+          if (store.getSnapshot().status === "loading") {
+            await store.refresh();
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            continue;
+          }
+          unsubscribe = store.subscribe(() => undefined);
+          expect(store.getSnapshot().rows).toEqual([{ id: 1, status: "pending" }]);
+          settled = true;
+          break;
+        }
+        expect(settled).toBe(true);
+        expect(renders).toBe(2);
+        unsubscribe?.();
+
+        // A discarded Suspense load that never subscribes still evicts after the grace window.
+        const qDiscarded = slowDb.selectFrom("other").select("id").orderBy("id");
+        const discarded = slowLive(qDiscarded);
+        await discarded.refresh();
+        await new Promise((resolve) => setTimeout(resolve, 160));
+        expect(() => discarded.subscribe(() => undefined)).toThrow(/closed/i);
+      } finally {
+        await slowLive.close();
+      }
+    } finally {
+      await db.destroy();
+      await database.close();
+    }
+  });
 });

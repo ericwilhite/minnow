@@ -9,12 +9,14 @@ export {
   OPFS_NAMESPACE,
   INDEXEDDB_PREFIX,
   DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
+  DEFAULT_IDB_PROBE_TIMEOUT_MS,
 } from "../../../storage/select.js";
 export type {
   ChooseBackendOptions,
   ChosenBackend,
   DatabaseInfo,
   DeleteDatabaseOptions,
+  ListDatabasesOptions,
   StoragePlatform,
 } from "../../../storage/select.js";
 export { StoreLockedError } from "../../../storage-errors.js";

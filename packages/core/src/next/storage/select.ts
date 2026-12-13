@@ -273,9 +273,48 @@ export async function chooseBackend(
  * `indexedDB.databases()` is unavailable. Results merge OPFS + IndexedDB flags per `(name, legacy)`
  * entry and are sorted deterministically by `name` then `legacy` (`false` before `true`).
  */
+/** Default per-database IndexedDB probe timeout during `listDatabases()` (ms). */
+export const DEFAULT_IDB_PROBE_TIMEOUT_MS = 1_000;
+
+/** Maximum character length 0.x allowed for legacy database names. */
+const MAX_LEGACY_DATABASE_NAME_CHARACTERS = 256;
+
+function isWellFormedUnicode(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateLegacyStoreName(name: string): void {
+  if (typeof name !== "string") throw new TypeError("Legacy database name must be a string");
+  if (name.length > MAX_LEGACY_DATABASE_NAME_CHARACTERS)
+    throw new RangeError(
+      `Legacy database name exceeds ${String(MAX_LEGACY_DATABASE_NAME_CHARACTERS)} characters`,
+    );
+  if (!isWellFormedUnicode(name))
+    throw new TypeError("Legacy database name must be well-formed Unicode");
+}
+
+export interface ListDatabasesOptions {
+  /** Maximum time (ms) to wait when probing each unprefixed IndexedDB database for a 0.x layout. */
+  readonly probeTimeoutMs?: number;
+}
+
 export async function listDatabases(
   platform: StoragePlatform = globalThis,
+  options: ListDatabasesOptions = {},
 ): Promise<readonly DatabaseInfo[]> {
+  const probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_IDB_PROBE_TIMEOUT_MS;
+  if (!Number.isSafeInteger(probeTimeoutMs) || probeTimeoutMs < 0)
+    throw new RangeError("probeTimeoutMs must be a non-negative safe integer");
   const entries = new Map<
     string,
     { readonly name: string; opfs: boolean; indexeddb: boolean; readonly legacy: boolean }
@@ -330,14 +369,19 @@ export async function listDatabases(
         if (typeof dbName !== "string" || dbName.length === 0) continue;
         if (dbName.startsWith(INDEXEDDB_PREFIX)) {
           const logical = dbName.slice(INDEXEDDB_PREFIX.length);
-          if (logical.length > 0) record(logical, false, "indexeddb");
+          try {
+            validateStoreName(logical);
+            record(logical, false, "indexeddb");
+          } catch {
+            // Skip invalid/corrupt minnow-core: names that 1.0 cannot open or delete.
+          }
           continue;
         }
         try {
-          const stores = await indexedDbStores(factory, dbName);
+          const stores = await indexedDbStores(factory, dbName, probeTimeoutMs);
           if (stores !== null && isLegacyIndexedDb(stores)) record(dbName, true, "indexeddb");
         } catch {
-          // Do not let an unreadable or blocked unrelated IndexedDB database break listing.
+          // Do not let an unreadable, blocked, or stalled unrelated IndexedDB database break listing.
         }
       }
     }
@@ -422,7 +466,7 @@ export async function deleteLegacyDatabase(
   platform: StoragePlatform = globalThis,
   options: DeleteDatabaseOptions = {},
 ): Promise<boolean> {
-  validateStoreName(name);
+  validateLegacyStoreName(name);
   const { signal, blockedTimeoutMs = DEFAULT_IDB_DELETE_BLOCKED_MS } = options;
   if (!Number.isSafeInteger(blockedTimeoutMs) || blockedTimeoutMs < 0)
     throw new RangeError("blockedTimeoutMs must be a non-negative safe integer");
@@ -462,7 +506,7 @@ export async function deleteLegacyDatabase(
 
   if (platform.indexedDB !== undefined) {
     signal?.throwIfAborted();
-    const stores = await indexedDbStores(platform.indexedDB, name);
+    const stores = await indexedDbStores(platform.indexedDB, name, blockedTimeoutMs);
     if (stores !== null && isLegacyIndexedDb(stores)) {
       await deleteRawIndexedDbUnlocked(name, platform.indexedDB, blockedTimeoutMs, signal);
       deleted = true;

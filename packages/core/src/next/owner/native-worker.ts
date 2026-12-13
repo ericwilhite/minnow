@@ -48,7 +48,10 @@ function progressPostMs(settings: Readonly<Record<string, unknown>>): number {
 
 export function installNativeOwnerWorker(
   scope: NativeWorkerScope,
-  backendFor: (database: string) => StorageBackend | Promise<StorageBackend>,
+  backendFor: (
+    database: string,
+    options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } },
+  ) => StorageBackend | Promise<StorageBackend>,
   options: Omit<NativeBootOptions, "backend" | "signal">,
   deps: Omit<OwnerHostDeps, "post">,
 ) {
@@ -89,8 +92,11 @@ export function installNativeOwnerWorker(
         scope.postMessage({ t: "minnow:progress", phase: "worker started" });
         starting = startNativeOwnerHost(
           init,
-          async (database) => {
-            const backend = await backendFor(database);
+          async (database, backendOptions) => {
+            const backend =
+              backendOptions === undefined
+                ? await backendFor(database)
+                : await backendFor(database, backendOptions);
             if (closed) throw new ClientClosedError();
             return backend;
           },

@@ -691,7 +691,7 @@
               "name": "OutcomeUnknownError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class OutcomeUnknownError extends Error {\n    readonly code = \"MINNOW_OUTCOME_UNKNOWN\";\n    readonly name = \"OutcomeUnknownError\";\n    readonly reason: \"unresponsive\" | \"expired\";\n    constructor(reason: \"unresponsive\" | \"expired\", options?: ErrorOptions);\n}"
+                "export declare class OutcomeUnknownError extends Error {\n    readonly code = \"MINNOW_OUTCOME_UNKNOWN\";\n    readonly name = \"OutcomeUnknownError\";\n    readonly reason: \"unresponsive\" | \"expired\" | \"closed\";\n    constructor(reason: \"unresponsive\" | \"expired\" | \"closed\", options?: ErrorOptions);\n}"
               ]
             },
             {
@@ -1698,7 +1698,7 @@
               "name": "OutcomeUnknownError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class OutcomeUnknownError extends Error {\n    readonly code = \"MINNOW_OUTCOME_UNKNOWN\";\n    readonly name = \"OutcomeUnknownError\";\n    readonly reason: \"unresponsive\" | \"expired\";\n    constructor(reason: \"unresponsive\" | \"expired\", options?: ErrorOptions);\n}"
+                "export declare class OutcomeUnknownError extends Error {\n    readonly code = \"MINNOW_OUTCOME_UNKNOWN\";\n    readonly name = \"OutcomeUnknownError\";\n    readonly reason: \"unresponsive\" | \"expired\" | \"closed\";\n    constructor(reason: \"unresponsive\" | \"expired\" | \"closed\", options?: ErrorOptions);\n}"
               ]
             },
             {
@@ -2970,6 +2970,13 @@
               ]
             },
             {
+              "name": "DEFAULT_IDB_PROBE_TIMEOUT_MS",
+              "kind": "value",
+              "declarations": [
+                "DEFAULT_IDB_PROBE_TIMEOUT_MS = 1000"
+              ]
+            },
+            {
               "name": "deleteDatabase",
               "kind": "value",
               "declarations": [
@@ -3015,7 +3022,14 @@
               "name": "listDatabases",
               "kind": "value",
               "declarations": [
-                "export declare function listDatabases(platform?: StoragePlatform): Promise<readonly DatabaseInfo[]>;"
+                "export declare function listDatabases(platform?: StoragePlatform, options?: ListDatabasesOptions): Promise<readonly DatabaseInfo[]>;"
+              ]
+            },
+            {
+              "name": "ListDatabasesOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface ListDatabasesOptions {\n    readonly probeTimeoutMs?: number;\n}"
               ]
             },
             {
@@ -3370,6 +3384,13 @@
               ]
             },
             {
+              "name": "DEFAULT_IDB_PROBE_TIMEOUT_MS",
+              "kind": "value",
+              "declarations": [
+                "DEFAULT_IDB_PROBE_TIMEOUT_MS = 1000"
+              ]
+            },
+            {
               "name": "deleteDatabase",
               "kind": "value",
               "declarations": [
@@ -3408,7 +3429,7 @@
               "name": "installNativeOwnerWorker",
               "kind": "value",
               "declarations": [
-                "export declare function installNativeOwnerWorker(scope: NativeWorkerScope, backendFor: (database: string) => StorageBackend | Promise<StorageBackend>, options: Omit<NativeBootOptions, \"backend\" | \"signal\">, deps: Omit<OwnerHostDeps, \"post\">): {\n    ready: Promise<OwnerHost>;\n    close: () => Promise<void>;\n};"
+                "export declare function installNativeOwnerWorker(scope: NativeWorkerScope, backendFor: (database: string, options?: {\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n}) => StorageBackend | Promise<StorageBackend>, options: Omit<NativeBootOptions, \"backend\" | \"signal\">, deps: Omit<OwnerHostDeps, \"post\">): {\n    ready: Promise<OwnerHost>;\n    close: () => Promise<void>;\n};"
               ]
             },
             {
@@ -3422,7 +3443,14 @@
               "name": "listDatabases",
               "kind": "value",
               "declarations": [
-                "export declare function listDatabases(platform?: StoragePlatform): Promise<readonly DatabaseInfo[]>;"
+                "export declare function listDatabases(platform?: StoragePlatform, options?: ListDatabasesOptions): Promise<readonly DatabaseInfo[]>;"
+              ]
+            },
+            {
+              "name": "ListDatabasesOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface ListDatabasesOptions {\n    readonly probeTimeoutMs?: number;\n}"
               ]
             },
             {
@@ -3568,7 +3596,7 @@
               "name": "installNativeOwnerWorker",
               "kind": "value",
               "declarations": [
-                "export declare function installNativeOwnerWorker(scope: NativeWorkerScope, backendFor: (database: string) => StorageBackend | Promise<StorageBackend>, options: Omit<NativeBootOptions, \"backend\" | \"signal\">, deps: Omit<OwnerHostDeps, \"post\">): {\n    ready: Promise<OwnerHost>;\n    close: () => Promise<void>;\n};"
+                "export declare function installNativeOwnerWorker(scope: NativeWorkerScope, backendFor: (database: string, options?: {\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n}) => StorageBackend | Promise<StorageBackend>, options: Omit<NativeBootOptions, \"backend\" | \"signal\">, deps: Omit<OwnerHostDeps, \"post\">): {\n    ready: Promise<OwnerHost>;\n    close: () => Promise<void>;\n};"
               ]
             },
             {
@@ -3602,7 +3630,7 @@
               "name": "installNativeOwnerWorker",
               "kind": "value",
               "declarations": [
-                "export declare function installNativeOwnerWorker(scope: NativeWorkerScope, backendFor: (database: string) => StorageBackend | Promise<StorageBackend>, options: Omit<NativeBootOptions, \"backend\" | \"signal\">, deps: Omit<OwnerHostDeps, \"post\">): {\n    ready: Promise<OwnerHost>;\n    close: () => Promise<void>;\n};"
+                "export declare function installNativeOwnerWorker(scope: NativeWorkerScope, backendFor: (database: string, options?: {\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n}) => StorageBackend | Promise<StorageBackend>, options: Omit<NativeBootOptions, \"backend\" | \"signal\">, deps: Omit<OwnerHostDeps, \"post\">): {\n    ready: Promise<OwnerHost>;\n    close: () => Promise<void>;\n};"
               ]
             },
             {
@@ -3671,7 +3699,7 @@
               "name": "installNativeOwnerWorker",
               "kind": "value",
               "declarations": [
-                "export declare function installNativeOwnerWorker(scope: NativeWorkerScope, backendFor: (database: string) => StorageBackend | Promise<StorageBackend>, options: Omit<NativeBootOptions, \"backend\" | \"signal\">, deps: Omit<OwnerHostDeps, \"post\">): {\n    ready: Promise<OwnerHost>;\n    close: () => Promise<void>;\n};"
+                "export declare function installNativeOwnerWorker(scope: NativeWorkerScope, backendFor: (database: string, options?: {\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n}) => StorageBackend | Promise<StorageBackend>, options: Omit<NativeBootOptions, \"backend\" | \"signal\">, deps: Omit<OwnerHostDeps, \"post\">): {\n    ready: Promise<OwnerHost>;\n    close: () => Promise<void>;\n};"
               ]
             },
             {

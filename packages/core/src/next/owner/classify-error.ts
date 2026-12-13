@@ -73,23 +73,29 @@ export interface ErrorClassification {
 const MAX_CAUSE_DEPTH = 8;
 const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/u;
 
-interface ErrorLike {
-  readonly name?: unknown;
-  readonly code?: unknown;
-  readonly sqlState?: unknown;
-  readonly sqlstate?: unknown;
-  readonly effect?: unknown;
-  readonly reason?: unknown;
-  readonly reopenError?: unknown;
-  readonly cause?: unknown;
+function safeGet(record: object, key: string): unknown {
+  try {
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
 }
 
-function asRecord(error: unknown): ErrorLike | null {
+function safeInstanceOf(error: unknown, ctor: abstract new (...args: never[]) => Error): boolean {
+  try {
+    return error instanceof ctor;
+  } catch {
+    return false;
+  }
+}
+
+function asRecord(error: unknown): object | null {
   return typeof error === "object" && error !== null ? error : null;
 }
 
-function readSqlState(error: ErrorLike): string | null {
-  const raw = typeof error.sqlState === "string" ? error.sqlState : error.sqlstate;
+function readSqlState(record: object): string | null {
+  const first = safeGet(record, "sqlState");
+  const raw = typeof first === "string" ? first : safeGet(record, "sqlstate");
   if (typeof raw !== "string") return null;
   const normalized = raw.toUpperCase();
   return SQLSTATE_PATTERN.test(normalized) ? normalized : null;
@@ -97,14 +103,14 @@ function readSqlState(error: ErrorLike): string | null {
 
 function matchIdentity(
   error: unknown,
-  record: ErrorLike,
+  record: object,
   ctor: abstract new (...args: never[]) => Error,
   name: string,
   code?: string,
 ): boolean {
-  if (error instanceof ctor) return true;
-  if (record.name === name) return true;
-  if (code !== undefined && record.code === code) return true;
+  if (safeInstanceOf(error, ctor)) return true;
+  if (safeGet(record, "name") === name) return true;
+  if (code !== undefined && safeGet(record, "code") === code) return true;
   return false;
 }
 
@@ -244,10 +250,39 @@ const RECORDED_CODE_CLASSIFICATIONS: Readonly<Record<string, ErrorClassification
   },
 };
 
-function classifyDirect(error: unknown): ErrorClassification | null {
+function findUnknownOutcomeInCause(error: unknown): ErrorClassification | null {
+  const seen = new Set<unknown>();
+  if (typeof error === "object" && error !== null) seen.add(error);
+  const rootRecord = asRecord(error);
+  let current = rootRecord === null ? undefined : safeGet(rootRecord, "cause");
+  for (
+    let depth = 0;
+    depth < MAX_CAUSE_DEPTH && current !== undefined && current !== null;
+    depth++
+  ) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const classified = classifyDirect(current, false);
+    if (classified?.mayHavePublished === true) return classified;
+    const currentRecord = asRecord(current);
+    current = currentRecord === null ? undefined : safeGet(currentRecord, "cause");
+  }
+  return null;
+}
+
+function classifyDirect(
+  error: unknown,
+  checkCauseBeforeSqlState = true,
+): ErrorClassification | null {
   const record = asRecord(error);
   if (record === null) return null;
   const sqlstate = readSqlState(record);
+  const name = safeGet(record, "name");
+  const code = safeGet(record, "code");
+  const effect = safeGet(record, "effect");
+  const reason = safeGet(record, "reason");
+  const reopenError = safeGet(record, "reopenError");
+  const cause = safeGet(record, "cause");
 
   // 1. Unknown-outcome / already-published-without-result errors (safety-critical).
   if (
@@ -263,7 +298,7 @@ function classifyDirect(error: unknown): ErrorClassification | null {
       kind: "unknown-outcome",
       retryable: false,
       mayHavePublished: true,
-      connectionUsable: record.reason === "expired",
+      connectionUsable: reason === "expired",
       sqlstate,
     };
   }
@@ -326,7 +361,7 @@ function classifyDirect(error: unknown): ErrorClassification | null {
     };
   }
   if (matchIdentity(error, record, SessionLostError, "SessionLostError", "MINNOW_SESSION_LOST")) {
-    if (record.effect === "none") {
+    if (effect === "none") {
       return {
         kind: "transient",
         retryable: true,
@@ -352,19 +387,19 @@ function classifyDirect(error: unknown): ErrorClassification | null {
       "MINNOW_OWNER_UNREACHABLE",
     )
   ) {
-    if (record.effect === "unknown") {
+    if (effect === "none") {
       return {
-        kind: "unknown-outcome",
-        retryable: false,
-        mayHavePublished: true,
+        kind: "connection-lost",
+        retryable: true,
+        mayHavePublished: false,
         connectionUsable: false,
         sqlstate,
       };
     }
     return {
-      kind: "connection-lost",
-      retryable: true,
-      mayHavePublished: false,
+      kind: "unknown-outcome",
+      retryable: false,
+      mayHavePublished: true,
       connectionUsable: false,
       sqlstate,
     };
@@ -378,8 +413,8 @@ function classifyDirect(error: unknown): ErrorClassification | null {
       "MINNOW_WRITE_PATH_FAILED",
     ) ||
     matchIdentity(error, record, SpaceFailedError, "SpaceFailedError", "MINNOW_SPACE_FAILED") ||
-    record.name === "ReleaseUnsettledError" ||
-    record.code === "MINNOW_RELEASE_UNSETTLED"
+    name === "ReleaseUnsettledError" ||
+    code === "MINNOW_RELEASE_UNSETTLED"
   ) {
     return {
       kind: "unknown-outcome",
@@ -400,8 +435,8 @@ function classifyDirect(error: unknown): ErrorClassification | null {
       "MINNOW_IMPORT_NOT_PUBLISHED",
     )
   ) {
-    const connectionUsable = record.reopenError === undefined;
-    const causeClass = record.cause !== undefined ? classifyDirect(record.cause) : null;
+    const connectionUsable = reopenError === undefined;
+    const causeClass = cause !== undefined ? classifyDirect(cause, false) : null;
     if (causeClass?.kind === "quota") {
       return {
         kind: "quota",
@@ -439,7 +474,7 @@ function classifyDirect(error: unknown): ErrorClassification | null {
       "MINNOW_CONNECTION_REFUSED",
     )
   ) {
-    if (record.reason === "superseded" || record.reason === "version") {
+    if (reason === "superseded" || reason === "version") {
       return {
         kind: "superseded",
         retryable: false,
@@ -464,8 +499,8 @@ function classifyDirect(error: unknown): ErrorClassification | null {
       "OwnerUnresponsiveError",
       "MINNOW_OWNER_UNRESPONSIVE",
     ) ||
-    record.name === "OwnershipLostError" ||
-    record.code === "MINNOW_OWNERSHIP_LOST"
+    name === "OwnershipLostError" ||
+    code === "MINNOW_OWNERSHIP_LOST"
   ) {
     return {
       kind: "connection-lost",
@@ -483,8 +518,8 @@ function classifyDirect(error: unknown): ErrorClassification | null {
       "DatabaseReplacedError",
       "MINNOW_DATABASE_REPLACED",
     ) ||
-    record.name === "ProtocolError" ||
-    record.code === "MINNOW_PROTOCOL"
+    name === "ProtocolError" ||
+    code === "MINNOW_PROTOCOL"
   ) {
     return {
       kind: "connection-lost",
@@ -554,12 +589,12 @@ function classifyDirect(error: unknown): ErrorClassification | null {
     };
   }
   if (
-    error instanceof StoreCorruptionError ||
-    error instanceof LogCorruptionError ||
-    error instanceof ManifestCorruptionError ||
-    error instanceof DurableFormatError ||
-    (typeof record.name === "string" && CORRUPTION_NAMES.has(record.name)) ||
-    (typeof record.code === "string" && CORRUPTION_CODES.has(record.code))
+    safeInstanceOf(error, StoreCorruptionError) ||
+    safeInstanceOf(error, LogCorruptionError) ||
+    safeInstanceOf(error, ManifestCorruptionError) ||
+    safeInstanceOf(error, DurableFormatError) ||
+    (typeof name === "string" && CORRUPTION_NAMES.has(name)) ||
+    (typeof code === "string" && CORRUPTION_CODES.has(code))
   ) {
     return {
       kind: "corruption",
@@ -574,7 +609,7 @@ function classifyDirect(error: unknown): ErrorClassification | null {
   if (
     matchIdentity(error, record, StoreQuotaError, "StoreQuotaError", "MINNOW_STORE_QUOTA") ||
     matchIdentity(error, record, SpillQuotaError, "SpillQuotaError", "MINNOW_SPILL_QUOTA") ||
-    record.name === "QuotaExceededError"
+    name === "QuotaExceededError"
   ) {
     return {
       kind: "quota",
@@ -588,10 +623,10 @@ function classifyDirect(error: unknown): ErrorClassification | null {
   // 7. Closed client/store.
   if (
     matchIdentity(error, record, ClientClosedError, "ClientClosedError", "MINNOW_CLIENT_CLOSED") ||
-    record.name === "StoreClosedError" ||
-    record.code === "MINNOW_STORE_CLOSED" ||
-    record.name === "WritePathClosedError" ||
-    record.code === "MINNOW_WRITE_PATH_CLOSED"
+    name === "StoreClosedError" ||
+    code === "MINNOW_STORE_CLOSED" ||
+    name === "WritePathClosedError" ||
+    code === "MINNOW_WRITE_PATH_CLOSED"
   ) {
     return {
       kind: "closed",
@@ -602,12 +637,13 @@ function classifyDirect(error: unknown): ErrorClassification | null {
     };
   }
 
-  // 8. Cancellation.
+  // 8. Cancellation (including AbortSignal.timeout -> DOMException("TimeoutError")).
   if (
     matchIdentity(error, record, CancelledError, "CancelledError", "MINNOW_CANCELLED") ||
-    record.name === "QueryCancelledError" ||
-    record.code === "MINNOW_QUERY_CANCELLED" ||
-    record.name === "AbortError"
+    name === "QueryCancelledError" ||
+    code === "MINNOW_QUERY_CANCELLED" ||
+    name === "AbortError" ||
+    name === "TimeoutError"
   ) {
     return {
       kind: "cancelled",
@@ -661,8 +697,8 @@ function classifyDirect(error: unknown): ErrorClassification | null {
       "SnapshotSourceChangedError",
       "MINNOW_SNAPSHOT_SOURCE_CHANGED",
     ) ||
-    record.name === "PlanStaleError" ||
-    record.code === "MINNOW_PLAN_STALE"
+    name === "PlanStaleError" ||
+    code === "MINNOW_PLAN_STALE"
   ) {
     return {
       kind: "transient",
@@ -674,16 +710,23 @@ function classifyDirect(error: unknown): ErrorClassification | null {
   }
 
   // 10. Ledger-recorded failures carry only the original code.
-  if (error instanceof RecordedFailureError || record.name === "RecordedFailureError") {
-    if (typeof record.code === "string") {
-      const recorded = RECORDED_CODE_CLASSIFICATIONS[record.code];
+  if (safeInstanceOf(error, RecordedFailureError) || name === "RecordedFailureError") {
+    if (typeof code === "string") {
+      const recorded = RECORDED_CODE_CLASSIFICATIONS[code];
       if (recorded !== undefined) return recorded;
     }
     return null;
   }
 
   // 11. PostgreSQL SQLSTATE errors (constraint violations, serialization, cancellation, SQL errors).
-  if (sqlstate !== null) return classifySqlState(sqlstate);
+  // Never let a wrapper's SQLSTATE downgrade an unknown-outcome cause to mayHavePublished: false.
+  if (sqlstate !== null) {
+    if (checkCauseBeforeSqlState) {
+      const unknownOutcome = findUnknownOutcomeInCause(error);
+      if (unknownOutcome !== null) return unknownOutcome;
+    }
+    return classifySqlState(sqlstate);
+  }
 
   return null;
 }
@@ -693,7 +736,9 @@ function classifyDirect(error: unknown): ErrorClassification | null {
  *
  * Recognizes 1.0 error classes by `instanceof`, `name`, `code`, and `sqlState`/`sqlstate` so
  * worker-rehydrated and cross-realm errors classify identically. Unrecognized wrapper errors
- * unwrap their `cause` chain (cycle-safe, bounded depth).
+ * unwrap their `cause` chain (cycle-safe, bounded depth). Unrecognized plain errors and non-Error
+ * values default to `{ kind: "unknown", retryable: false, mayHavePublished: false,
+ * connectionUsable: true, sqlstate: null }`.
  */
 export function classifyError(error: unknown): ErrorClassification {
   const direct = classifyDirect(error);
@@ -701,7 +746,8 @@ export function classifyError(error: unknown): ErrorClassification {
 
   const seen = new Set<unknown>();
   if (typeof error === "object" && error !== null) seen.add(error);
-  let current = asRecord(error)?.cause;
+  const rootRecord = asRecord(error);
+  let current = rootRecord === null ? undefined : safeGet(rootRecord, "cause");
   for (
     let depth = 0;
     depth < MAX_CAUSE_DEPTH && current !== undefined && current !== null;
@@ -711,7 +757,8 @@ export function classifyError(error: unknown): ErrorClassification {
     seen.add(current);
     const classified = classifyDirect(current);
     if (classified !== null) return classified;
-    current = asRecord(current)?.cause;
+    const currentRecord = asRecord(current);
+    current = currentRecord === null ? undefined : safeGet(currentRecord, "cause");
   }
 
   return {

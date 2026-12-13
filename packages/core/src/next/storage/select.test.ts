@@ -1,7 +1,7 @@
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
 import { encodeSegment } from "../../storage/opfs/files.js";
-import { encodeStoreName, InvalidStoreNameError } from "../store-name.js";
+import { encodeStoreName } from "../store-name.js";
 import {
   LegacyDataError,
   StoreConflictError,
@@ -396,8 +396,18 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       "minnow-core:app",
     ]);
 
-    // Validates name, blockedTimeoutMs, and AbortSignal.
-    await expect(deleteLegacyDatabase("", platform)).rejects.toBeInstanceOf(InvalidStoreNameError);
+    // Validates legacy name length/well-formedness, blockedTimeoutMs, and AbortSignal.
+    // Legacy 0.x allowed empty segment "%" and names up to 256 characters (longer than 1.0's 80-byte limit).
+    const longLegacyName = "é".repeat(50); // 100 UTF-8 bytes (> 80-byte 1.0 cap), 50 chars (<= 256 0.x cap)
+    await legacyNs.getDirectoryHandle(encodeLegacySegment(""), { create: true });
+    await legacyNs.getDirectoryHandle(encodeLegacySegment(longLegacyName), { create: true });
+    expect(await deleteLegacyDatabase("", platform)).toBe(true);
+    expect(legacyNs.children.has(encodeLegacySegment(""))).toBe(false);
+    expect(await deleteLegacyDatabase(longLegacyName, platform)).toBe(true);
+    expect(legacyNs.children.has(encodeLegacySegment(longLegacyName))).toBe(false);
+
+    await expect(deleteLegacyDatabase("a".repeat(257), platform)).rejects.toThrow(RangeError);
+    await expect(deleteLegacyDatabase("\uD800", platform)).rejects.toThrow(TypeError);
     await expect(deleteLegacyDatabase("app", platform, { blockedTimeoutMs: -1 })).rejects.toThrow(
       RangeError,
     );
@@ -434,5 +444,40 @@ describe("listDatabases and deleteLegacyDatabase", () => {
     await expect(
       deleteLegacyDatabase("stuck-old", { indexedDB: blockedFactory }, { blockedTimeoutMs: 15 }),
     ).rejects.toThrow(/blocked/u);
+  });
+
+  it("listDatabases skips stalled foreign IDB probes and invalid minnow-core: names", async () => {
+    const stalledFactory = {
+      async databases() {
+        return [
+          { name: "minnow-core:valid-10", version: 1 },
+          { name: `minnow-core:${"x".repeat(200)}`, version: 1 },
+          { name: "foreign-blocked-upgrade", version: 1 },
+          { name: "legacy-ok", version: 1 },
+        ];
+      },
+      open(name: string) {
+        const req: Record<string, unknown> = {};
+        if (name === "foreign-blocked-upgrade") {
+          // Simulates a foreign IDB whose upgrade is blocked behind another tab's open connection:
+          // neither onsuccess nor onerror fires.
+          return req;
+        }
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: ["catalog", "manifests", "blocks"],
+            close: () => undefined,
+          };
+          (req.onsuccess as () => void)();
+        });
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    const listed = await listDatabases({ indexedDB: stalledFactory }, { probeTimeoutMs: 25 });
+    expect(listed).toEqual([
+      { name: "legacy-ok", backends: { opfs: false, indexeddb: true }, legacy: true },
+      { name: "valid-10", backends: { opfs: false, indexeddb: true }, legacy: false },
+    ]);
   });
 });

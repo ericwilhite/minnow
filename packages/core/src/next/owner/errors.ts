@@ -216,19 +216,23 @@ export class StatementWithoutResultError extends Error {
  *   and collects the terminal reply in the background, so the ledger stays exact.
  * - `expired`: no owner answered within the retry window (format/ledger.ts
  *   `CLIENT_RETRY_WINDOW_MS`), so the ledger can no longer say.
+ * - `closed`: the client closed while the write had already been sent to an owner (`cause`
+ *   preserves `ClientClosedError`), so the write may or may not have committed.
  * `queryOnly` requests (`query()`, `cursor()`) never get this error; they keep their reachability
- * error. Any `execute()` statement (`queryOnly: false`) may write and receives this error on
- * `giveUp()`, retaining its wire seq for late terminal collection.
+ * or close error. Any `execute()` statement (`queryOnly: false`) or batch write may mutate and
+ * receives this error on `giveUp()` or `close()` after send.
  */
 export class OutcomeUnknownError extends Error {
   readonly code = "MINNOW_OUTCOME_UNKNOWN";
   override readonly name = "OutcomeUnknownError";
-  readonly reason: "unresponsive" | "expired";
-  constructor(reason: "unresponsive" | "expired", options?: ErrorOptions) {
+  readonly reason: "unresponsive" | "expired" | "closed";
+  constructor(reason: "unresponsive" | "expired" | "closed", options?: ErrorOptions) {
     super(
       reason === "unresponsive"
         ? "The database owner stopped answering; the write may still commit"
-        : "No database owner answered within the retry window; the write may or may not have committed",
+        : reason === "closed"
+          ? "The database client closed while the write was in flight; the write may or may not have committed"
+          : "No database owner answered within the retry window; the write may or may not have committed",
       options,
     );
     this.reason = reason;

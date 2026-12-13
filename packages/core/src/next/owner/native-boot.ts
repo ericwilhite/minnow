@@ -894,12 +894,26 @@ export async function startNativeOwnerHost(
     resources: Resources | null;
   }
   const factory: OwnerEngineFactory<Fence> = {
-    async openFence(database) {
+    async openFence(database, acquireOptions) {
+      const startedAt = Date.now();
       const backend =
         settings.indexeddb === undefined
           ? await backendFor(database)
           : await backendFor(database, { indexeddb: settings.indexeddb });
-      return { backend, lease: await backend.acquire(), resources: null };
+      let leaseTimeoutMs: number | undefined;
+      if (acquireOptions?.timeoutMs !== undefined) {
+        const remaining = acquireOptions.timeoutMs - (Date.now() - startedAt);
+        // Leave a small cushion before the outer acquireFenced deadline so a specific inner
+        // refusal (such as StoreLockedError on an orphan OPFS handle) surfaces instead of being
+        // raced out by the outer OwnerUnresponsiveError timer.
+        const cushion = Math.min(50, Math.floor(Math.max(0, remaining) / 5));
+        leaseTimeoutMs = Math.max(1, remaining - cushion);
+      }
+      const lease =
+        leaseTimeoutMs === undefined
+          ? await backend.acquire()
+          : await backend.acquire({ timeoutMs: leaseTimeoutMs });
+      return { backend, lease, resources: null };
     },
     async open(fence) {
       const resources = await openResources(fence.backend, fence.lease, settings);

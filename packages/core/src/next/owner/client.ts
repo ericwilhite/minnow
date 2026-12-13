@@ -832,7 +832,16 @@ export class ProtocolClient {
     const welcome = this.#welcome;
     this.#welcome = null;
     welcome?.reject(formatted(new ClientClosedError()));
-    for (const pending of [...this.#pending.values()]) this.#fail(pending, new ClientClosedError());
+    for (const pending of [...this.#pending.values()]) {
+      this.#fail(
+        pending,
+        pending.sent && pending.mutation
+          ? formatted(
+              new OutcomeUnknownError("closed", { cause: formatted(new ClientClosedError()) }),
+            )
+          : formatted(new ClientClosedError()),
+      );
+    }
     this.#sessions.clear();
     this.#lostCauses.clear();
     this.#preparedKinds.clear();
@@ -1574,7 +1583,7 @@ export class ProtocolClient {
     // may release a prepared handle this request uses (held behind it, as it is pending) or close
     // the client (which settles it). Read before, the release overtook the execution and failed
     // it, and a request registered on the closed client stayed pending (#84 round 8 review, P3).
-    if (body.t === "statement" && (kind === "other" || kind === "unknown"))
+    if ((body.t === "statement" && (kind === "other" || kind === "unknown")) || body.t === "admin")
       pending.mutation = options.mutation === true && !readOnly(body);
     if (this.#pending.get(seq) !== pending)
       return { seq, promise, retired, sent: () => pending.sent };
@@ -2017,7 +2026,13 @@ export class ProtocolClient {
         } catch (error) {
           // A frame out of order or a broken delta: fail this request, never the handler.
           this.cancel(message.seq);
-          this.#fail(pending, error instanceof Error ? error : new Error(String(error)));
+          const raw = error instanceof Error ? error : new Error(String(error));
+          this.#fail(
+            pending,
+            pending.sent && pending.mutation
+              ? formatted(new OutcomeUnknownError("unresponsive", { cause: formatted(raw) }))
+              : raw,
+          );
           return;
         }
         if (pending.cursor !== null && (pending.columns !== null || message.t === "done")) {

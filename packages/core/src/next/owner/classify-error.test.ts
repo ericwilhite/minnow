@@ -15,7 +15,12 @@ import {
   SnapshotSourceChangedError,
 } from "../snapshot-errors.js";
 import { OwnershipLostError, StoreClosedError } from "../storage/contract.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { classifyError, type ErrorClassification } from "./classify-error.js";
+import { ProtocolClient } from "./client.js";
+import { MinnowDatabase } from "./database.js";
+import { openNativeOwner } from "./native-boot.js";
+import { decodeResult } from "./result.js";
 import {
   CancelledError,
   ClientClosedError,
@@ -75,6 +80,17 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: true,
+          sqlstate: null,
+        },
+      ],
+      [
+        "OutcomeUnknownError (closed)",
+        new OutcomeUnknownError("closed", { cause: new ClientClosedError() }),
+        {
+          kind: "unknown-outcome",
+          retryable: false,
+          mayHavePublished: true,
+          connectionUsable: false,
           sqlstate: null,
         },
       ],
@@ -194,6 +210,30 @@ describe("1.0 classifyError()", () => {
       sqlstate: null,
     });
     expect(classifyError(wireRoundTrip(unreachableNone))).toEqual(classifyError(unreachableNone));
+
+    // Real default constructor sets effect: "none"; missing or unexpected effect stays unknown-outcome.
+    expect(classifyError(new OwnerUnreachableError("offline"))).toEqual({
+      kind: "connection-lost",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+    for (const malformed of [
+      { name: "OwnerUnreachableError" },
+      { code: "MINNOW_OWNER_UNREACHABLE", effect: "unexpected" },
+      { name: "SessionLostError" },
+      { code: "MINNOW_SESSION_LOST", effect: "unexpected" },
+    ]) {
+      expect(classifyError(malformed)).toEqual({
+        kind: "unknown-outcome",
+        retryable: false,
+        mayHavePublished: true,
+        connectionUsable:
+          malformed.name === "SessionLostError" || malformed.code === "MINNOW_SESSION_LOST",
+        sqlstate: null,
+      });
+    }
   });
 
   it("classifies connection-lost, superseded, locked, legacy-data, store-conflict, closed, quota, and corruption", () => {
@@ -348,6 +388,13 @@ describe("1.0 classifyError()", () => {
       sqlstate: "57014",
     });
     expect(classifyError(new DOMException("aborted", "AbortError"))).toEqual({
+      kind: "cancelled",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+    expect(classifyError(new DOMException("timed out", "TimeoutError"))).toEqual({
       kind: "cancelled",
       retryable: false,
       mayHavePublished: false,
@@ -529,6 +576,175 @@ describe("1.0 classifyError()", () => {
         connectionUsable: true,
         sqlstate: null,
       });
+    }
+
+    // Wrapper carrying its own sqlState must not hide an unknown-outcome cause.
+    expect(
+      classifyError({
+        sqlState: "23505",
+        cause: new OutcomeUnknownError("unresponsive"),
+      }),
+    ).toEqual({
+      kind: "unknown-outcome",
+      retryable: false,
+      mayHavePublished: true,
+      connectionUsable: false,
+      sqlstate: null,
+    });
+
+    // Hostile Proxy throwing on property access never throws from classifyError().
+    const hostile = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("trap");
+        },
+        getPrototypeOf() {
+          throw new Error("proto trap");
+        },
+      },
+    );
+    expect(classifyError(hostile)).toEqual({
+      kind: "unknown",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlstate: null,
+    });
+  });
+
+  it("classifies a sent in-flight write aborted by protocol.close() as mayHavePublished: true", async () => {
+    const owner = await openNativeOwner({ backend: new MemoryBackend() });
+    const toOwner = new MessageChannel();
+    const toClient = new MessageChannel();
+    const protocol = new ProtocolClient();
+    let dropReplies = false;
+
+    try {
+      // Relay between client and owner: lets handshake and DDL through, then drops owner replies.
+      toClient.port2.onmessage = (event) => {
+        toOwner.port1.postMessage(event.data);
+      };
+      toOwner.port1.onmessage = (event) => {
+        if (!dropReplies) {
+          toClient.port2.postMessage(event.data);
+        }
+      };
+
+      owner.accept(toOwner.port2);
+      await protocol.connect(toClient.port1);
+
+      await protocol.send(
+        {
+          t: "statement",
+          session: 0,
+          text: "CREATE TABLE items (id INTEGER PRIMARY KEY)",
+          prepared: null,
+          knownColumnsVersion: -1,
+          params: [],
+          queryOnly: false,
+          result: { windowBytes: 65_536, frameRows: null, wantRows: true, buffered: true },
+        },
+        { mutation: true },
+      ).promise;
+
+      dropReplies = true;
+
+      const sentWrite = protocol.send(
+        {
+          t: "statement",
+          session: 0,
+          text: "INSERT INTO items VALUES (1)",
+          prepared: null,
+          knownColumnsVersion: -1,
+          params: [],
+          queryOnly: false,
+          result: { windowBytes: 65_536, frameRows: null, wantRows: true, buffered: true },
+        },
+        { mutation: true },
+      );
+      const sentRead = protocol.send({
+        t: "statement",
+        session: 0,
+        text: "SELECT id FROM items",
+        prepared: null,
+        knownColumnsVersion: -1,
+        params: [],
+        queryOnly: true,
+        result: { windowBytes: 65_536, frameRows: null, wantRows: true, buffered: true },
+      });
+
+      // Wait briefly so the owner receives and commits the INSERT while replies are dropped.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      protocol.close();
+
+      let writeError: unknown;
+      try {
+        await sentWrite.promise;
+      } catch (error) {
+        writeError = error;
+      }
+      expect(writeError).toBeInstanceOf(OutcomeUnknownError);
+      expect((writeError as OutcomeUnknownError).reason).toBe("closed");
+      expect((writeError as OutcomeUnknownError).cause).toBeInstanceOf(ClientClosedError);
+      expect(classifyError(writeError)).toEqual({
+        kind: "unknown-outcome",
+        retryable: false,
+        mayHavePublished: true,
+        connectionUsable: false,
+        sqlstate: null,
+      });
+
+      // In-flight read still rejects with ClientClosedError (mayHavePublished: false).
+      let readError: unknown;
+      try {
+        await sentRead.promise;
+      } catch (error) {
+        readError = error;
+      }
+      expect(readError).toBeInstanceOf(ClientClosedError);
+      expect(classifyError(readError)).toEqual({
+        kind: "closed",
+        retryable: false,
+        mayHavePublished: false,
+        connectionUsable: false,
+        sqlstate: null,
+      });
+
+      // Verify the write really did commit on the owner.
+      const verifyChannel = new MessageChannel();
+      const verifier = new ProtocolClient();
+      try {
+        owner.accept(verifyChannel.port2);
+        await verifier.connect(verifyChannel.port1);
+        const rows = await verifier.query("SELECT id FROM items");
+        expect(decodeResult(rows).rows()).toEqual([{ id: 1 }]);
+      } finally {
+        verifier.close();
+        verifyChannel.port1.close();
+        verifyChannel.port2.close();
+      }
+    } finally {
+      protocol.close();
+      toOwner.port1.close();
+      toOwner.port2.close();
+      toClient.port1.close();
+      toClient.port2.close();
+      await owner.close();
+    }
+  });
+
+  it("emits closed status from local MinnowDatabase.onStatusChange()", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const statuses: string[] = [];
+    const unsubscribe = db.onStatusChange((status) => statuses.push(status));
+    try {
+      expect(db.status).toBe("ready");
+      await db.close();
+      expect(db.status).toBe("closed");
+      expect(statuses).toEqual(["closed"]);
+    } finally {
+      unsubscribe();
     }
   });
 });

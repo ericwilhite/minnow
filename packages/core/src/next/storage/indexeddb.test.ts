@@ -469,14 +469,16 @@ describe("IndexedDB durability option", () => {
     expect(writes.every((entry) => entry.durability === "relaxed")).toBe(true);
   });
 
-  it("rejects invalid durability values with TypeError", () => {
-    expect(() =>
-      createIndexedDbBackend({
-        database: () => simIndexedDb(new SimDisk()),
-        name: "bad-durability",
-        locks: new SimLocks(),
-        durability: "default" as never,
-      }),
-    ).toThrow(TypeError);
+  it("rejects invalid durability values (including null) with TypeError", () => {
+    for (const bad of ["default", "STRICT", null, 1]) {
+      expect(() =>
+        createIndexedDbBackend({
+          database: () => simIndexedDb(new SimDisk()),
+          name: "bad-durability",
+          locks: new SimLocks(),
+          durability: bad as never,
+        }),
+      ).toThrow(TypeError);
+    }
   });
 });

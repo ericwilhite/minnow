@@ -42,8 +42,12 @@ export interface CreateKyselyLiveQueriesConfig {
   readonly db?: QueryExecutorProvider;
   /**
    * Reuse one live store per compiled SQL, parameters, and live-query mode (`live`, `changes`,
-   * `window`). Repeated calls return the same store reference, keeping React hooks stable. Idle
-   * stores with no active subscribers are evicted and closed after `idleTimeoutMs`.
+   * `window`). Repeated calls return the same store reference, keeping React hooks stable.
+   *
+   * Because deduplicated stores are shared across callers, unsubscribe on unmount instead of
+   * calling `store.close()` per consumer — calling `store.close()` closes the shared store for
+   * every active subscriber. Idle stores with no active subscribers are evicted and closed
+   * automatically after `idleTimeoutMs`, or immediately when `live.close()` is called.
    *
    * Setting `idleTimeoutMs` enables deduplication unless `dedupe: false` is passed explicitly.
    */
@@ -51,7 +55,8 @@ export interface CreateKyselyLiveQueriesConfig {
   /**
    * Milliseconds an idle deduplicated store stays alive without subscribers before being evicted
    * and closed. Defaults to `30_000` when deduplication is enabled. Use `0` to close immediately
-   * when the last subscriber unsubscribes (or on the next timer tick if never subscribed).
+   * when the last subscriber unsubscribes (a cold `refresh()` still gets a brief post-settlement
+   * handoff window so React Suspense can commit and subscribe before eviction).
    */
   readonly idleTimeoutMs?: number;
 }
@@ -110,12 +115,21 @@ function resultDecoder(
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+/**
+ * Minimum post-settlement handoff window after a cold `refresh()` with zero subscribers so a
+ * React Suspense retry render on a subsequent macrotask can commit and subscribe before eviction
+ * (even when `idleTimeoutMs` is `0` or `1`).
+ */
+const SUSPENSE_HANDOFF_GRACE_MS = 100;
 
 interface DedupeEntry {
   readonly key: string;
   readonly store: NativeLiveStore<object>;
   readonly originalClose: () => Promise<void>;
   subscribers: number;
+  inFlightRefreshes: number;
+  everSubscribed: boolean;
+  refreshSettled: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
   keepAlive: (() => void) | null;
   closed: boolean;
@@ -219,17 +233,21 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     return closing;
   };
 
-  const scheduleIdle = (entry: DedupeEntry): void => {
-    if (entry.closed || entry.subscribers > 0) return;
+  const scheduleIdle = (entry: DedupeEntry, afterRefresh = false): void => {
+    if (entry.closed || entry.subscribers > 0 || entry.inFlightRefreshes > 0) return;
     if (entry.idleTimer !== null) {
       clearTimeout(entry.idleTimer);
     }
+    const delayMs =
+      afterRefresh && !entry.everSubscribed
+        ? Math.max(idleTimeoutMs, SUSPENSE_HANDOFF_GRACE_MS)
+        : idleTimeoutMs;
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
-      if (entry.subscribers === 0 && !entry.closed) {
+      if (entry.subscribers === 0 && entry.inFlightRefreshes === 0 && !entry.closed) {
         void closeEntry(entry).catch(() => undefined);
       }
-    }, idleTimeoutMs);
+    }, delayMs);
   };
 
   const acquire = <TStore extends NativeLiveStore<object>>(
@@ -239,23 +257,54 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     if (key === undefined) return track(create());
     const existing = cache.get(key);
     if (existing !== undefined && !existing.closed) {
-      if (existing.subscribers === 0) scheduleIdle(existing);
+      if (existing.subscribers === 0 && existing.inFlightRefreshes === 0) {
+        scheduleIdle(existing, existing.refreshSettled);
+      }
       return existing.store as TStore;
     }
     const store = create();
     const originalClose = store.close.bind(store);
     const originalSubscribe = store.subscribe.bind(store);
+    const originalRefresh = store.refresh.bind(store);
     const entry: DedupeEntry = {
       key,
       store,
       originalClose,
       subscribers: 0,
+      inFlightRefreshes: 0,
+      everSubscribed: false,
+      refreshSettled: false,
       idleTimer: null,
       keepAlive: null,
       closed: false,
       closing: null,
     };
     store.close = () => closeEntry(entry);
+    (store as { refresh: NativeLiveStore<object>["refresh"] }).refresh = () => {
+      if (entry.closed) return originalRefresh();
+      entry.inFlightRefreshes += 1;
+      if (entry.idleTimer !== null) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+      let promise: Promise<void>;
+      try {
+        promise = originalRefresh();
+      } catch (error) {
+        entry.inFlightRefreshes -= 1;
+        if (entry.inFlightRefreshes === 0 && entry.subscribers === 0) {
+          scheduleIdle(entry, entry.refreshSettled);
+        }
+        throw error;
+      }
+      return promise.finally(() => {
+        entry.inFlightRefreshes -= 1;
+        entry.refreshSettled = true;
+        if (entry.inFlightRefreshes === 0 && entry.subscribers === 0 && !entry.closed) {
+          scheduleIdle(entry, true);
+        }
+      });
+    };
     (store as { subscribe: NativeLiveStore<object>["subscribe"] }).subscribe = (listener) => {
       const unsubscribe = originalSubscribe(listener);
       if (entry.closed) {
@@ -267,6 +316,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         entry.idleTimer = null;
       }
       entry.subscribers += 1;
+      entry.everSubscribed = true;
       if (idleTimeoutMs > 0 && entry.keepAlive === null) {
         try {
           entry.keepAlive = originalSubscribe(() => undefined);
@@ -283,7 +333,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         active = false;
         unsubscribe();
         entry.subscribers -= 1;
-        if (entry.subscribers === 0 && !entry.closed) {
+        if (entry.subscribers === 0 && entry.inFlightRefreshes === 0 && !entry.closed) {
           if (idleTimeoutMs === 0) {
             void closeEntry(entry).catch(() => undefined);
           } else {

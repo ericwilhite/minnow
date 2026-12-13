@@ -127,7 +127,7 @@ const recentOrders = live.changes(
 );
 ```
 
-Call `live(query)` for an unkeyed live store, `live.changes(query, { key })` for keyed row diffs, or `live.window(query, { key, limit, offset })` for a paginated live window. See [Live queries](/docs/extensions/live-queries) and [React hooks](/docs/extensions/react) for subscribing and Suspense support.
+Call `live(query)` for an unkeyed live store, `live.changes(query, { key })` for keyed row diffs, or `live.window(query, { key, limit, offset })` for a paginated live window. When `dedupe: true` (or `idleTimeoutMs`) is enabled, repeated calls return the same shared store handle — unsubscribe on unmount instead of calling `store.close()` per consumer, and let `idleTimeoutMs` or `live.close()` own teardown. See [Live queries](/docs/extensions/live-queries) and [React hooks](/docs/extensions/react) for subscribing and Suspense support.
 
 ## Good to know
 

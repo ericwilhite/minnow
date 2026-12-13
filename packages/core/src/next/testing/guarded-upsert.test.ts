@@ -413,6 +413,18 @@ describe("guarded columnar upsert(..., { conflictWhere })", () => {
           conflictWhere: { column: "", operator: "=", value: 1 },
         }),
       ).rejects.toThrow(TypeError);
+
+      await expect(
+        db.insert("t", [{ id: 2, n: 20 }], {
+          conflictWhere: { column: "n", operator: "=", value: 10 },
+        } as unknown as Record<string, unknown>),
+      ).rejects.toThrow(TypeError);
+
+      await expect(
+        db.upsert("t", [{ id: 1, n: 20 }], {
+          ignoreConflicts: true,
+        } as unknown as Record<string, unknown>),
+      ).rejects.toThrow(TypeError);
     } finally {
       await db.close();
     }

@@ -452,6 +452,12 @@ class ClientSql implements SqlExecutor {
   ): Promise<Result> {
     this.check();
     options.signal?.throwIfAborted();
+    if (op !== "upsert" && options.conflictWhere !== undefined) {
+      throw new TypeError("conflictWhere is only supported on upsert()");
+    }
+    if (op !== "insert" && options.ignoreConflicts === true) {
+      throw new TypeError("ignoreConflicts is only supported on insert()");
+    }
     const conflictWhere =
       op === "upsert" && options.conflictWhere !== undefined
         ? normalizeConflictWhere(options.conflictWhere)

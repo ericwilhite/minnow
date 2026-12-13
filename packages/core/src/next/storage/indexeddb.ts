@@ -1542,10 +1542,10 @@ async function replaceIdentity(
 
 /** The IndexedDB `StorageBackend` (epoch fence, spill store). */
 export function createIndexedDbBackend(options: IndexedDbBackendOptions): StorageBackend {
-  const rawDurability: unknown = options.durability ?? "strict";
-  if (rawDurability !== "strict" && rawDurability !== "relaxed")
+  const rawDurability: unknown = options.durability;
+  if (rawDurability !== undefined && rawDurability !== "strict" && rawDurability !== "relaxed")
     throw new TypeError("IndexedDB durability must be strict or relaxed");
-  const durability: "strict" | "relaxed" = rawDurability;
+  const durability: "strict" | "relaxed" = rawDurability ?? "strict";
   const leases = new WeakSet<IdbLease>();
   const serialize = options.serializeTransactions ?? true;
   const drainMs = options.releaseDrainMs ?? IDB_CLOSE_DRAIN_MS;

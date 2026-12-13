@@ -101,7 +101,7 @@ type FenceRelease = Awaited<ReturnType<OwnerLease["release"]>>;
 /** How the host opens the engine on the fence; the composition root supplies it. */
 export interface OwnerEngineFactory<F> {
   /** Opens the fence: the store's sync handles. Busy errors are retried by `acquireFenced`. */
-  openFence(database: string): F | Promise<F>;
+  openFence(database: string, options?: { readonly timeoutMs?: number }): F | Promise<F>;
   /**
    * Closes the fence: the store's handles, or the IndexedDB connection. A graceful step-down
    * awaits it (the real backend's `lease.release()` drains in-flight transactions first); a
@@ -209,13 +209,16 @@ async function startHost<F>(
     acquired = await acquireFenced(
       webLocks(deps.locks),
       ownerLockName(database),
-      () => factory.openFence(database),
+      (remainingMs) => factory.openFence(database, { timeoutMs: remainingMs }),
       (fence) => {
         void Promise.resolve(factory.closeFence(fence)).catch((error: unknown) => {
           console.error("Owner acquisition release failed; reload this page", error);
         });
       },
-      deps.acquireTimeoutMs === undefined ? {} : { timeoutMs: deps.acquireTimeoutMs },
+      {
+        storeName: database,
+        ...(deps.acquireTimeoutMs === undefined ? {} : { timeoutMs: deps.acquireTimeoutMs }),
+      },
     );
   } catch (error) {
     deps.post({ t: "minnow:failed", error: toWireError(error) });

@@ -118,8 +118,10 @@ export function jsonBuildObject<O extends Record<string, Expression<unknown>>>(
  * Builds a JSON object when `keyColumn` is not NULL and returns NULL otherwise.
  *
  * Useful with `LEFT JOIN` projections so unmatched rows resolve to `null` instead of an object
- * filled with `null` fields. Enable `resultDecoding: { json: "parse" }` so the runtime value
- * matches the inferred object shape.
+ * filled with `null` fields. Enable `resultDecoding: { json: "parse" }` to decode the JSON text
+ * into a JS object (note that `JSON.parse` decodes JSON numbers as JS `number`, so `NUMERIC`
+ * trailing scale and `BIGINT` values beyond `Number.MAX_SAFE_INTEGER` follow standard JSON number
+ * rules unless cast to text inside the JSON object).
  */
 export function jsonBuildNullableObject<
   DB,
