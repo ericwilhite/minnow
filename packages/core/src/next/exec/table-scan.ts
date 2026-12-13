@@ -1071,15 +1071,9 @@ export class TableScan implements BatchSource {
       this.#options.filter !== null ||
       this.#options.emitLocator ||
       this.#options.locatorRun !== undefined ||
-      this.#rowsNeeded() === 0
-    )
-      return false;
-    const groupRef = segment.group;
-    if (
+      this.#rowsNeeded() === 0 ||
       segment.rowCount <= 0 ||
-      segment.rowCount !== groupRef.rowCount ||
-      groupRef.deletions !== null ||
-      groupRef.liveRowCount !== groupRef.rowCount
+      segment.liveRowCount !== segment.rowCount
     )
       return false;
     const chunks = this.#defs.map((def) => segment.chunk(def.id));
@@ -1092,11 +1086,18 @@ export class TableScan implements BatchSource {
     )
       return false;
     // Admit the 256-byte metadata credit first (preserving the ScanPageConsumer contract),
-    // then check summary-blob budget before reading any MAGS1 blob.
+    // then check group-root eligibility and summary-blob budget before reading any MAGS1 blob.
     if (!this.#memory.prepay(PAGE_CONSUMER_METADATA_BYTES)) return false;
     this.#memory.take(PAGE_CONSUMER_METADATA_BYTES);
     let batchLease: GroupAggregateBatchLease | null = null;
     try {
+      const groupRef = segment.group;
+      if (
+        segment.rowCount !== groupRef.rowCount ||
+        groupRef.deletions !== null ||
+        groupRef.liveRowCount !== groupRef.rowCount
+      )
+        return false;
       const needed = consumer.summaryColumns(chunks);
       if (needed === null || needed.length === 0) return false;
       // Certify no in-memory overlay deletions exist for this stored group either.

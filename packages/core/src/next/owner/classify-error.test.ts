@@ -619,6 +619,11 @@ describe("1.0 classifyError()", () => {
     const toClient = new MessageChannel();
     const protocol = new ProtocolClient();
     let dropReplies = false;
+    let writeReplySeq: number | null = null;
+    let resolveWriteReplied: (() => void) | null = null;
+    const writeReplied = new Promise<void>((resolve) => {
+      resolveWriteReplied = resolve;
+    });
 
     try {
       // Relay between client and owner: lets handshake and DDL through, then drops owner replies.
@@ -628,6 +633,11 @@ describe("1.0 classifyError()", () => {
       toOwner.port1.onmessage = (event) => {
         if (!dropReplies) {
           toClient.port2.postMessage(event.data);
+          return;
+        }
+        const message = event.data as { t?: unknown; seq?: unknown } | null;
+        if (message?.t === "done" && message.seq === writeReplySeq) {
+          resolveWriteReplied?.();
         }
       };
 
@@ -663,6 +673,7 @@ describe("1.0 classifyError()", () => {
         },
         { mutation: true },
       );
+      writeReplySeq = sentWrite.seq;
       const sentRead = protocol.send({
         t: "statement",
         session: 0,
@@ -674,8 +685,9 @@ describe("1.0 classifyError()", () => {
         result: { windowBytes: 65_536, frameRows: null, wantRows: true, buffered: true },
       });
 
-      // Wait briefly so the owner receives and commits the INSERT while replies are dropped.
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      // Wait deterministically until the owner has committed the INSERT and posted its
+      // (dropped) done reply before closing the client protocol.
+      await writeReplied;
       protocol.close();
 
       let writeError: unknown;
