@@ -39,11 +39,11 @@ export const INDEX_KEY_FIXED_SLACK = 16384 - 2 * (4096 + 4 * 65);
 export const SMALL_INDEX_IN_KEYS = 16;
 /**
  * Runtime break-even ratios for dynamic `= ANY(array)` index lookups vs vectorized `TableScan`
- * (calibrated against 50k-row stored tables: ~75 µs/probe and ~25 µs/scattered fetch vs
- * ~0.15 µs/row columnar scan).
+ * (calibrated against 50k–200k-row stored tables: ~75 µs/probe and ~40 µs/scattered row fetch vs
+ * ~0.04–0.15 µs/row columnar scan).
  */
 export const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 600;
-export const ARRAY_LOOKUP_FETCH_ROWS_RATIO = 250;
+export const ARRAY_LOOKUP_FETCH_ROWS_RATIO = 1500;
 
 /** Shared lockstep thresholds for both optional sizing (`readLookup`) and runtime (`runIndexAccess`). */
 function arrayLookupLimits(

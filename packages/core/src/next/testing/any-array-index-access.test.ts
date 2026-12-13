@@ -967,6 +967,45 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         const bigG = await tx.query("SELECT id FROM prod_big WHERE g = ANY($1)", [g601]);
         expect(bigG.rows()).toHaveLength(60_100);
       });
+
+      // Paired timing check: non-unique low-cardinality literal and parameter `g = ANY(...)`
+      // (100 rows/key on 100k rows -> 200-400 matched rows) fall back to scan rather than
+      // paying 2-3x scattered-fetch overhead, while selective `k = ANY('{k5,k77}')` stays fast.
+      const measureDb = async (sql: string, params: readonly unknown[] = [], rounds = 5) => {
+        await db.query(sql, params as never);
+        const start = performance.now();
+        let rows = 0;
+        for (let r = 0; r < rounds; r++) {
+          rows = (await db.query(sql, params as never)).rows().length;
+        }
+        return { ms: (performance.now() - start) / rounds, rows };
+      };
+      const litG2 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY('{3,4}')");
+      const litG4 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY('{3,4,5,6}')");
+      const paramG4 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY($1)", [
+        [3, 4, 5, 6],
+      ]);
+      const scanG4 = await measureDb("SELECT id, pad FROM prod_big WHERE g + 0 = ANY('{3,4,5,6}')");
+      const litK2 = await measureDb("SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}')");
+      const scanK2 = await measureDb(
+        "SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}') OR false",
+      );
+      expect(litG2.rows).toBe(200);
+      expect(litG4.rows).toBe(400);
+      expect(paramG4.rows).toBe(400);
+      expect(scanG4.rows).toBe(400);
+      expect(litK2.rows).toBe(2);
+      expect(scanK2.rows).toBe(2);
+      console.log(
+        `[perf 100k MinnowDatabase, non-unique literal & param]\n` +
+          `  g = ANY('{3,4}')     ${litG2.ms.toFixed(2)}ms\n` +
+          `  g = ANY('{3,4,5,6}') ${litG4.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(litG4.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
+          `  g = ANY($1 [4 keys]) ${paramG4.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(paramG4.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
+          `  k = ANY('{k5,k77}')  ${litK2.ms.toFixed(2)}ms vs scan ${scanK2.ms.toFixed(2)}ms (${(litK2.ms / Math.max(scanK2.ms, 0.001)).toFixed(2)}x)`,
+      );
+      expect(litG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.75);
+      expect(paramG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.75);
+      expect(litK2.ms).toBeLessThan(scanK2.ms);
     } finally {
       await db.close();
     }
