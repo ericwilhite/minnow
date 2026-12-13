@@ -77,7 +77,7 @@ Facts about this repository that are easy to get wrong:
   `packages/core/browser-tests/sql-differential.spec.ts`. Supported entries that differ from
   PostgreSQL also need an independently authored `packages/core/browser/sql-feature-probes.ts`
   probe. Before reporting, run
-  `pnpm run test:browser:library -- packages/core/browser-tests/sql-differential.spec.ts --project chromium`.
+  `pnpm run test:browser:library packages/core/browser-tests/sql-differential.spec.ts --project chromium`.
   Put the spec before `--project`: Playwright accepts several project names and otherwise treats
   the trailing spec as another project. The fast population test does not replace the browser run.
 - **Root `tsconfig.json` validates zero files.** It is `"files": []` plus project references.

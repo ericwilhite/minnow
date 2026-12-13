@@ -185,7 +185,7 @@ jobs:
             all) args+=(--update) ;;
             *) echo "Unknown recalibrate value $RECALIBRATE" >&2; exit 1 ;;
           esac
-          pnpm run benchmark:browser -- "${args[@]}" 2>&1 | tee browser-perf.txt
+          pnpm run benchmark:browser "${args[@]}" 2>&1 | tee browser-perf.txt
       - name: Storage microbench (rebuild core, recorded, not judged)
         # The rebuild core's storage in real Chromium on the runner's disk, OPFS and IndexedDB:
         # cache hits, a cold coalesced slab read, publish latency, commit latency with and without
@@ -340,7 +340,7 @@ jobs:
         env:
           MINNOW_R6_QUIET_RUNNER_ID: ${{ runner.name }}
           R6_OUTPUT: ${{ runner.temp }}/minnow-r6-${{ github.run_id }}-${{ github.run_attempt }}
-        run: pnpm run benchmark:owner:r6 -- --out "$R6_OUTPUT"
+        run: pnpm run benchmark:owner:r6 --out "$R6_OUTPUT"
       - name: Upload qualified acceptance evidence for review
         if: always()
         uses: actions/upload-artifact@v7

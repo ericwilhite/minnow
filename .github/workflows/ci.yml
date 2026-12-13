@@ -129,7 +129,7 @@ jobs:
           node-version: 24
       # Version, Prettier and ESLint on the changed files, and the whole typecheck. A change to
       # the lint configuration or a global input lints the whole repository.
-      - run: pnpm run check:fast -- --base HEAD^1 --skip-tests
+      - run: pnpm run check:fast --base HEAD^1 --skip-tests
         env:
           NODE_OPTIONS: --max-old-space-size=8192
       - name: Build the site
@@ -178,7 +178,7 @@ jobs:
       # --prepared: test the build above instead of rebuilding.
       - name: Test part ${{ matrix.part }}
         run: >-
-          pnpm run check:fast -- --selection selection.json --skip-static --prepared --shard=${{ matrix.part }}
+          pnpm run check:fast --selection selection.json --skip-static --prepared --shard=${{ matrix.part }}
           --reporter=default --reporter=json
           --outputFile.json=durations/vitest-affected-${{ strategy.job-index }}.json
       - name: Upload this part's report
@@ -331,7 +331,7 @@ jobs:
       # the coverage floors are judged.
       - name: Test ${{ matrix.part }}
         run: >-
-          pnpm run test:coverage -- --shard=${{ matrix.part }} --reporter=default --reporter=blob
+          pnpm run test:coverage --shard=${{ matrix.part }} --reporter=default --reporter=blob
           --reporter=json --outputFile.json=durations/vitest-coverage-${{ strategy.job-index }}.json
         env:
           MINNOW_COVERAGE_PART: "1"
@@ -379,7 +379,7 @@ jobs:
           merge-multiple: true
       # Replays every part's results, fails on any failed test, and enforces the coverage floors.
       - name: Merge the parts and enforce the coverage floors
-        run: pnpm run test:coverage -- --merge-reports
+        run: pnpm run test:coverage --merge-reports
       # The parts choose their files by measured duration; this proves from what each part
       # reported that together they ran every test file a whole run would, each exactly once.
       - uses: actions/download-artifact@v8
@@ -516,7 +516,7 @@ jobs:
       - name: Test library in ${{ matrix.name }}
         id: library
         if: matrix.part
-        run: pnpm run test:browser:library -- --project ${{ matrix.browser }}
+        run: pnpm run test:browser:library --project ${{ matrix.browser }}
         env:
           MINNOW_BROWSER: ${{ matrix.browser }}
           MINNOW_BROWSER_PART: ${{ matrix.part }}
@@ -544,7 +544,7 @@ jobs:
       - name: Test rebuild owner in ${{ matrix.browser }}
         id: next-owner
         if: matrix.site
-        run: pnpm run test:browser:next-owner -- --project ${{ matrix.browser }}
+        run: pnpm run test:browser:next-owner --project ${{ matrix.browser }}
       - name: Upload rebuild owner reports and traces
         if: always() && (steps.next-owner.outcome == 'success' || steps.next-owner.outcome == 'failure')
         uses: actions/upload-artifact@v7
@@ -557,7 +557,7 @@ jobs:
       - name: Test site in ${{ matrix.browser }}
         id: site
         if: matrix.site
-        run: pnpm run test:browser:site -- --project ${{ matrix.browser }}
+        run: pnpm run test:browser:site --project ${{ matrix.browser }}
       - name: Upload site reports, traces, and plans
         if: always() && (steps.site.outcome == 'success' || steps.site.outcome == 'failure')
         uses: actions/upload-artifact@v7
@@ -667,7 +667,7 @@ jobs:
       # Every project, so the maintenance workload runs in whichever shard holds it, alone and
       # after that shard's other files, as in a whole run.
       - run: >-
-          pnpm run test:unit -- --shard=${{ matrix.shard }} --reporter=default --reporter=json
+          pnpm run test:unit --shard=${{ matrix.shard }} --reporter=default --reporter=json
           --outputFile.json=durations/vitest-plain-${{ strategy.job-index }}.json
       # Per-file durations for refreshing the part weights (`pnpm run test:durations`).
       - name: Upload this part's durations

@@ -102,7 +102,7 @@ jobs:
         if: runner.os == 'Linux'
       # The run number advances the scheduled frontier and is printed in each plan attachment, so
       # every failure can be replayed exactly. Each engine runs that frontier over both real stores.
-      - run: pnpm run test:browser:conformance -- --project ${{ matrix.browser }}
+      - run: pnpm run test:browser:conformance --project ${{ matrix.browser }}
         env:
           MINNOW_BROWSER_INTERACTION_SEED_BASE: ${{ github.run_number }}
           MINNOW_SEED: ${{ github.run_number }}
@@ -137,4 +137,4 @@ jobs:
       # differential execution, cross-client simulation, and both compaction state machines.
       # A failure prints the exact suite and seed so it can be committed to regression-seeds.json
       # and replayed on every later change.
-      - run: pnpm run soak -- --rounds 5
+      - run: pnpm run soak --rounds 5

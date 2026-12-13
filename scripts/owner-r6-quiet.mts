@@ -8,7 +8,7 @@ import { QuietHost } from "./owner-r6-policy.js";
 
 const args = process.argv.slice(2);
 if (args.length !== 0 && (args.length !== 2 || args[0] !== "--out" || !args[1]))
-  throw new Error("Usage: npm run benchmark:owner:r6 -- [--out directory]");
+  throw new Error("Usage: pnpm run benchmark:owner:r6 [--out directory]");
 const out = args[1] === undefined ? mkdtempSync(join(tmpdir(), "minnow-r6-")) : resolve(args[1]);
 mkdirSync(out, { recursive: true });
 // A fresh output directory prevents stale accepted results surviving a refused invocation.
