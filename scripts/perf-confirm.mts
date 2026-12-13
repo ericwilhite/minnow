@@ -13,11 +13,9 @@ interface GateRun {
 const gateArguments = process.argv.slice(2);
 
 function runGate(): GateRun {
-  const result = spawnSync(
-    "npm",
-    ["run", "benchmark:gate:single", ...(gateArguments.length > 0 ? ["--", ...gateArguments] : [])],
-    { encoding: "utf8" },
-  );
+  const result = spawnSync("pnpm", ["run", "benchmark:gate:single", ...gateArguments], {
+    encoding: "utf8",
+  });
   const stdout = result.stdout ?? "";
   const stderr = result.stderr ?? "";
   process.stdout.write(stdout);

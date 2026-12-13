@@ -18,14 +18,14 @@ Minnow doesn't rely on hand-picked unit tests alone. Every change runs against d
 
 If you're contributing to Minnow or verifying a build from source:
 
-| Command                                                                           | What it runs                                                                                  |
-| --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `npm run check:fast`                                                              | Static checks + unit tests affected by your diff (also runs on `git push`).                   |
-| `npm run check`                                                                   | Full format, typecheck, lint, build, API contract, SQLLogicTest, and unit test suite.         |
-| `npm run typecheck`                                                               | Full monorepo TypeScript build + `scripts`, `browser`, and `browser-tests` checks.            |
-| `npm run test:browser:library`                                                    | Real-browser Playwright library & differential suites.                                        |
-| `npx playwright test --config playwright.next-owner.config.ts --project chromium` | Real-browser multi-tab failover, concurrency stress, and storage resiliency/integrity suites. |
-| `npm run api:check`                                                               | Verifies every public package export matches the checked declaration snapshot.                |
-| `npm run version:check`                                                           | Verifies workspace versions, `versions.json`, and `changelog.mdx` stay in sync.               |
+| Command                                                                                 | What it runs                                                                                  |
+| --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `pnpm run check:fast`                                                                   | Static checks + unit tests affected by your diff (also runs on `git push`).                   |
+| `pnpm run check`                                                                        | Full format, typecheck, lint, build, API contract, SQLLogicTest, and unit test suite.         |
+| `pnpm run typecheck`                                                                    | Full monorepo TypeScript build + `scripts`, `browser`, and `browser-tests` checks.            |
+| `pnpm run test:browser:library`                                                         | Real-browser Playwright library & differential suites.                                        |
+| `pnpm exec playwright test --config playwright.next-owner.config.ts --project chromium` | Real-browser multi-tab failover, concurrency stress, and storage resiliency/integrity suites. |
+| `pnpm run api:check`                                                                    | Verifies every public package export matches the checked declaration snapshot.                |
+| `pnpm run version:check`                                                                | Verifies workspace versions, `versions.json`, and `changelog.mdx` stay in sync.               |
 
 Want to measure performance on your own hardware? Run the live browser benchmarks at [/benchmarks](/benchmarks).

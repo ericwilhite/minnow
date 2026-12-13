@@ -80,12 +80,13 @@ it.each([0, 6])(
     }, 0);
     vi.spyOn(performance, "now").mockReturnValue(0);
     vi.spyOn(pipeline.taskClock, "now").mockImplementation(() => {
-      now += 0.25;
+      const step = pipeline.YIELD_INTERVAL_MS / 16;
+      now += step;
       return now;
     });
     pipeline.beginTask();
     const epoch = pipeline.taskClock.epoch;
-    now += prior;
+    now += prior > 0 ? pipeline.YIELD_INTERVAL_MS * 1.5 : 0;
     vi.spyOn(pipeline, "yieldTask").mockImplementation(async () => {
       yields++;
       await original();
@@ -131,12 +132,13 @@ it("carries the clock across many short traversals in one task", async () => {
     offsets.push(visited);
     await original();
   });
+  const step = pipeline.YIELD_INTERVAL_MS / 16;
   pipeline.beginTask();
   try {
     for (const delta of deltas) {
       const pending = delta.forEachSorted(Infinity, () => {
         visited++;
-        now += 0.25;
+        now += step;
       });
       if (pending instanceof Promise) await pending;
     }
@@ -163,9 +165,13 @@ it("keeps overlapping suspended traversals independent and cancels at a task bou
   }
   const actual: number[][] = [[], []];
   let now = 0;
-  vi.spyOn(pipeline.taskClock, "now").mockImplementation(() => ++now);
+  const tickStep = pipeline.YIELD_INTERVAL_MS / 4;
+  vi.spyOn(pipeline.taskClock, "now").mockImplementation(() => {
+    now += tickStep;
+    return now;
+  });
   pipeline.beginTask();
-  now += 6;
+  now += pipeline.YIELD_INTERVAL_MS * 1.5;
   try {
     const first = delta.forEachSorted(Infinity, (_a, _s, _e, rowId) => actual[0]?.push(rowId));
     const second = delta.forEachSorted(2, (_a, _s, _e, rowId) => actual[1]?.push(rowId));
@@ -175,7 +181,7 @@ it("keeps overlapping suspended traversals independent and cancels at a task bou
     expect(actual).toEqual(expected.map((rows) => rows.sort((a, b) => a - b)));
     const stopped = new Error("traversal cancelled"),
       controller = new AbortController();
-    now += 6;
+    now += pipeline.YIELD_INTERVAL_MS * 1.5;
     const cancelled = delta.forEachSorted(
       Infinity,
       () => undefined,

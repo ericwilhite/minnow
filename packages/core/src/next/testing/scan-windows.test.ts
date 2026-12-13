@@ -15,7 +15,7 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { ColumnDef } from "../access/catalog.js";
 import type { GroupSegment, TableSnapshot } from "../access/snapshot.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
-import { beginTask, taskClock } from "../exec/pipeline.js";
+import { YIELD_INTERVAL_MS, beginTask, taskClock } from "../exec/pipeline.js";
 import { chunkReads, type ChunkReads } from "../exec/scan.js";
 import { ownedSignal, signalIdentity } from "../signals.js";
 import { TableScan } from "../exec/table-scan.js";
@@ -564,7 +564,10 @@ describe("coalesced scan window task lifecycle", () => {
       await fc.assert(
         fc.asyncProperty(
           fc.constantFrom(16, 24),
-          fc.constantFrom({ priorWork: 3, tick: 1 }, { priorWork: 0, tick: 3 }),
+          fc.constantFrom(
+            { priorWork: YIELD_INTERVAL_MS * 0.75, tick: YIELD_INTERVAL_MS * 0.25 },
+            { priorWork: 0, tick: YIELD_INTERVAL_MS * 0.75 },
+          ),
           fc.boolean(),
           fc.boolean(),
           async (columns, { priorWork, tick }, cancel, follow) => {
@@ -663,10 +666,11 @@ describe("coalesced scan window task lifecycle", () => {
               if (follow && !cancel) {
                 expect(follower).toBeDefined();
                 reach.reach("concurrent follower");
-                if (columns === 24 && tick === 3) reach.reach("follower across later yield");
+                if (columns === 24 && tick === YIELD_INTERVAL_MS * 0.75)
+                  reach.reach("follower across later yield");
               }
               reach.reach(cancel ? "cancel message inside window" : "timer inside window");
-              if (priorWork === 3) {
+              if (priorWork > 0) {
                 expect(firstYieldCalls, "resolved storage must not restart the clock").toBe(1);
                 reach.reach("carried task budget");
               }

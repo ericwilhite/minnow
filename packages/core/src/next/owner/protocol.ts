@@ -215,9 +215,10 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   durable commits.
  * - **Reply:** one message; `columns` omitted when the client already has them for that prepared
  *   statement and catalog version.
- * - **Under load:** the executor yields at most every `YIELD_INTERVAL_MS` (0.5 ms, B4), and the
- *   owner handles each message as its own task, so a point read waits at most one slice on
- *   Chromium/Firefox (~0.5 ms) and stays well under 5 ms on WebKit (~2.3 ms p95).
+ * - **Under load:** cooperative loops yield on `YIELD_INTERVAL_MS` (0.5 ms, B4; scans check
+ *   between batches), and the owner handles each message as its own task. On the R6 stand-in
+ *   workload (`next-owner-latency.spec.ts`), loaded point-read p95 stays ~0.55–0.60 ms on Chromium
+ *   and ~2.2 ms on WebKit (both well under the 5 ms target).
  * - On WebKit a busy main thread in the owner's page delays messages to its worker (probe 7):
  *   outside these targets, documented.
  */
