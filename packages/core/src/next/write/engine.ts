@@ -1353,16 +1353,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (engine === null || !engine.#canRetireIdleForecasts()) return credits.reclaimRows();
       // Retire idle forecasts first; only spill live memtables/unpublished state when idle
       // forecast reclamation alone does not leave enough room for the waiting request.
-      // Spilling unconditionally starts a background flush (`#spilling = true`) that blocks
-      // an immediately following post-write reader from retiring forecasts while it drains.
+      // When `released > 0` and the request already fits under `capBytes`, return so the
+      // governor can immediately admit `includesProgress` waiters (which use `capBytes`) without
+      // starting a background flush (`#spilling = true`) that would block an immediately
+      // following post-write reader. If a waiter uses `capBytes - reserveBytes` and still
+      // cannot fit, the release-triggered re-drain invokes `reclaimWriter` again with
+      // `released === 0`, which then spills idle memtables.
       const released = credits.reclaimIdleForecasts();
-      const ceiling =
-        requestedBytes !== undefined &&
-        requestedBytes > input.governor.capBytes - input.governor.reserveBytes
-          ? input.governor.capBytes
-          : input.governor.capBytes - input.governor.reserveBytes;
-      const available = Math.max(0, ceiling - input.governor.usedBytes);
-      if (requestedBytes === undefined || requestedBytes > available) {
+      const available = Math.max(0, input.governor.capBytes - input.governor.usedBytes);
+      if (released === 0 || requestedBytes === undefined || requestedBytes > available) {
         engine.#spillIdleMemtables();
       }
       return released;
