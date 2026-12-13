@@ -914,9 +914,10 @@ describe("dynamic index lookup for col = ANY($1)", () => {
     const db = await openMinnow();
     try {
       await db.execute(
-        "CREATE TABLE prod_big (id INT PRIMARY KEY, g INT NOT NULL, k TEXT NOT NULL, pad TEXT NOT NULL)",
+        "CREATE TABLE prod_big (id INT PRIMARY KEY, g INT NOT NULL, h INT NOT NULL, k TEXT NOT NULL, pad TEXT NOT NULL)",
       );
       await db.execute("CREATE INDEX idx_prod_big_g ON prod_big(g)");
+      await db.execute("CREATE INDEX idx_prod_big_h ON prod_big(h)");
       await db.execute("CREATE INDEX idx_prod_big_k ON prod_big(k)");
 
       const total = 100_000;
@@ -925,15 +926,17 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       for (let start = 1; start <= total; start += batchSize) {
         const ids: number[] = [];
         const gs: number[] = [];
+        const hs: number[] = [];
         const ks: string[] = [];
         const pads: string[] = [];
         for (let i = start; i < start + batchSize; i++) {
           ids.push(i);
           gs.push(i % 1000);
+          hs.push(i % 20_000);
           ks.push(`k${String(i)}`);
           pads.push(`${pad}-${String(i)}`);
         }
-        await db.insert("prod_big", { columns: { id: ids, g: gs, k: ks, pad: pads } });
+        await db.insert("prod_big", { columns: { id: ids, g: gs, h: hs, k: ks, pad: pads } });
       }
 
       // P1-b: Without planning statistics, literal arrays still plan keyLookup (not scan).
@@ -980,34 +983,211 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         }
         return { ms: (performance.now() - start) / rounds, rows };
       };
+      const litG1 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY('{3}')");
       const litG2 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY('{3,4}')");
       const litG4 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY('{3,4,5,6}')");
       const paramG4 = await measureDb("SELECT id, pad FROM prod_big WHERE g = ANY($1)", [
         [3, 4, 5, 6],
       ]);
       const scanG4 = await measureDb("SELECT id, pad FROM prod_big WHERE g + 0 = ANY('{3,4,5,6}')");
+      const ids66 = Array.from({ length: 66 }, (_, i) => 1 + i * 37);
+      const ids67 = Array.from({ length: 67 }, (_, i) => 1 + i * 37);
+      const ids200 = Array.from({ length: 200 }, (_, i) => 1 + i * 37);
+      const pk66 = await measureDb("SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids66]);
+      const pk67 = await measureDb("SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids67]);
+      const pk200 = await measureDb("SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids200]);
+      const scanPk200 = await measureDb("SELECT id, pad FROM prod_big WHERE id + 0 = ANY($1)", [
+        ids200,
+      ]);
+      const hs14 = Array.from({ length: 14 }, (_, i) => 3 + i * 7);
+      const hs40 = Array.from({ length: 40 }, (_, i) => 3 + i * 7);
+      const h14 = await measureDb("SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs14]);
+      const h40 = await measureDb("SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs40]);
+      const scanH40 = await measureDb("SELECT id, pad FROM prod_big WHERE h + 0 = ANY($1)", [hs40]);
       const litK2 = await measureDb("SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}')");
       const scanK2 = await measureDb(
         "SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}') OR false",
       );
+      expect(litG1.rows).toBe(100);
       expect(litG2.rows).toBe(200);
       expect(litG4.rows).toBe(400);
       expect(paramG4.rows).toBe(400);
       expect(scanG4.rows).toBe(400);
+      expect(pk66.rows).toBe(66);
+      expect(pk67.rows).toBe(67);
+      expect(pk200.rows).toBe(200);
+      expect(scanPk200.rows).toBe(200);
+      expect(h14.rows).toBe(70);
+      expect(h40.rows).toBe(200);
+      expect(scanH40.rows).toBe(200);
       expect(litK2.rows).toBe(2);
       expect(scanK2.rows).toBe(2);
       console.log(
-        `[perf 100k MinnowDatabase, non-unique literal & param]\n` +
-          `  g = ANY('{3,4}')     ${litG2.ms.toFixed(2)}ms\n` +
-          `  g = ANY('{3,4,5,6}') ${litG4.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(litG4.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
-          `  g = ANY($1 [4 keys]) ${paramG4.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(paramG4.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
-          `  k = ANY('{k5,k77}')  ${litK2.ms.toFixed(2)}ms vs scan ${scanK2.ms.toFixed(2)}ms (${(litK2.ms / Math.max(scanK2.ms, 0.001)).toFixed(2)}x)`,
+        `[perf 100k MinnowDatabase, non-unique literal, boundary & param]\n` +
+          `  g = ANY('{3}')        ${litG1.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(litG1.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
+          `  g = ANY('{3,4}')      ${litG2.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(litG2.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
+          `  g = ANY('{3,4,5,6}')  ${litG4.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(litG4.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
+          `  g = ANY($1 [4 keys])  ${paramG4.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(paramG4.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
+          `  id = ANY($1 [66])     ${pk66.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk66.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
+          `  id = ANY($1 [67])     ${pk67.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk67.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
+          `  id = ANY($1 [200])    ${pk200.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk200.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
+          `  h = ANY($1 [14k])     ${h14.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h14.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
+          `  h = ANY($1 [40k])     ${h40.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h40.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
+          `  k = ANY('{k5,k77}')   ${litK2.ms.toFixed(2)}ms vs scan ${scanK2.ms.toFixed(2)}ms (${(litK2.ms / Math.max(scanK2.ms, 0.001)).toFixed(2)}x)`,
       );
-      expect(litG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.75);
-      expect(paramG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.75);
+      expect(litG1.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.4);
+      expect(litG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.4);
+      expect(paramG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.4);
+      expect(pk67.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.7);
+      expect(pk200.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.5);
+      expect(h14.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.5);
+      expect(h40.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.5);
       expect(litK2.ms).toBeLessThan(scanK2.ms);
     } finally {
       await db.close();
     }
   }, 90_000);
+
+  it("preserves exact semantics across scalar types, NULLs, float NaN/-0, DML, and abort on pre-probed fallback", async () => {
+    const db = await openMinnow();
+    try {
+      await db.execute(
+        "CREATE TABLE fallback_types (" +
+          "id INT PRIMARY KEY, " +
+          "b BIGINT, " +
+          "f DOUBLE PRECISION, " +
+          "flag BOOLEAN, " +
+          "t TEXT, " +
+          "dt DATE, " +
+          "ts TIMESTAMP, " +
+          "u UUID, " +
+          "d NUMERIC(12, 2))",
+      );
+      await db.execute("CREATE INDEX idx_ft_b ON fallback_types(b)");
+      await db.execute("CREATE INDEX idx_ft_f ON fallback_types(f)");
+      await db.execute("CREATE INDEX idx_ft_flag ON fallback_types(flag)");
+      await db.execute("CREATE INDEX idx_ft_t ON fallback_types(t)");
+      await db.execute("CREATE INDEX idx_ft_dt ON fallback_types(dt)");
+      await db.execute("CREATE INDEX idx_ft_ts ON fallback_types(ts)");
+      await db.execute("CREATE INDEX idx_ft_u ON fallback_types(u)");
+      await db.execute("CREATE INDEX idx_ft_d ON fallback_types(d)");
+
+      const uuidA = "11111111-2222-4333-8444-555555555555";
+      const uuidB = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+      const bigA = 9_007_199_254_740_995n;
+      const bigB = -9_007_199_254_740_997n;
+      const dateA = "2026-01-15";
+      const dateB = "2026-06-30";
+      const tsA = "2026-01-15T12:34:56.000Z";
+      const tsB = "2026-06-30T23:59:59.000Z";
+      const total = 200;
+      const ids: number[] = [];
+      const bs: Array<bigint | null> = [];
+      const fs: Array<number | null> = [];
+      const flags: Array<boolean | null> = [];
+      const texts: Array<string | null> = [];
+      const dts: Array<string | null> = [];
+      const tss: Array<string | null> = [];
+      const us: Array<string | null> = [];
+      const ds: Array<string | null> = [];
+      for (let i = 1; i <= total; i++) {
+        ids.push(i);
+        bs.push(i % 4 === 0 ? null : i % 2 === 0 ? bigA : bigB);
+        fs.push(i % 5 === 0 ? null : i % 3 === 0 ? Number.NaN : i % 2 === 0 ? -0 : 1.5);
+        flags.push(i % 5 === 0 ? null : i % 2 === 0);
+        texts.push(i % 5 === 0 ? null : i % 3 === 0 ? "" : i % 2 === 0 ? "café" : "beta");
+        dts.push(i % 5 === 0 ? null : i % 2 === 0 ? dateA : dateB);
+        tss.push(i % 5 === 0 ? null : i % 2 === 0 ? tsA : tsB);
+        us.push(i % 5 === 0 ? null : i % 2 === 0 ? uuidA : uuidB);
+        ds.push(i % 5 === 0 ? null : i % 2 === 0 ? "12.50" : "99.00");
+      }
+      await db.insert("fallback_types", {
+        columns: { id: ids, b: bs, f: fs, flag: flags, t: texts, dt: dts, ts: tss, u: us, d: ds },
+      });
+
+      // Every query below overflows `maxFetchRows = 32` on a 200-row table and enters the
+      // pre-probed fallback scan (`inList` pushdown for <=8 scalar elements, `array_any` for
+      // NUMERIC and >8 elements). Compare every result against a forced full scan.
+      const checkPair = async (sql: string, scanSql: string, params: unknown[] = []) => {
+        expect((await db.explain(sql)).text).toContain("keyLookup");
+        const got = (await db.query(sql, params as never)).rows().map((r) => r.id);
+        const want = (await db.query(scanSql, params as never)).rows().map((r) => r.id);
+        expect(got).toEqual(want);
+        expect(got.length).toBeGreaterThan(32);
+      };
+
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE b = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE b + 0 = ANY($1) ORDER BY id",
+        [[bigA, null]],
+      );
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE f = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE (f = ANY($1)) OR false ORDER BY id",
+        [[Number.NaN, 0, null]],
+      );
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE flag = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE (flag = ANY($1)) OR false ORDER BY id",
+        [[true, null]],
+      );
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE t = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE t || '' = ANY($1) ORDER BY id",
+        [["", "café", null]],
+      );
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE dt = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE (dt = ANY($1)) OR false ORDER BY id",
+        [[dateA, null]],
+      );
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE ts = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE (ts = ANY($1)) OR false ORDER BY id",
+        [[tsA, null]],
+      );
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE u = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE (u = ANY($1)) OR false ORDER BY id",
+        [[uuidA, null]],
+      );
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE d = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE d + 0 = ANY($1) ORDER BY id",
+        [["12.5", null]],
+      );
+      // >8 elements crosses MAX_FALLBACK_IN_LIST_ELEMENTS onto the O(1) array_any fallback path.
+      const manyIds = Array.from({ length: 50 }, (_, i) => i + 1);
+      await checkPair(
+        "SELECT id FROM fallback_types WHERE id = ANY($1) ORDER BY id",
+        "SELECT id FROM fallback_types WHERE id + 0 = ANY($1) ORDER BY id",
+        [manyIds],
+      );
+
+      // UPDATE & DELETE on the pre-probed overflow fast path (emitLocator: true).
+      const upd = await db.execute(
+        "UPDATE fallback_types SET t = 'updated' WHERE t = ANY($1) RETURNING id",
+        [["café"]],
+      );
+      expect(upd.rows().length).toBeGreaterThan(32);
+      const del = await db.execute("DELETE FROM fallback_types WHERE t = ANY($1) RETURNING id", [
+        ["updated"],
+      ]);
+      expect(del.rows().length).toBe(upd.rows().length);
+      expect(
+        (await db.query("SELECT id FROM fallback_types WHERE t = 'updated'")).rows(),
+      ).toHaveLength(0);
+
+      // Pre-aborted signal on pre-probed overflow fast path cancels cleanly.
+      const aborted = new AbortController();
+      aborted.abort(new Error("cancelled fallback"));
+      await expect(
+        db.query("SELECT id FROM fallback_types WHERE flag = ANY($1)", [[false]], {
+          signal: aborted.signal,
+        }),
+      ).rejects.toThrow();
+    } finally {
+      await db.close();
+    }
+  }, 30_000);
 });

@@ -77,11 +77,125 @@ const EQ_TEXT_LITERAL: ScalarExpr = {
   },
 };
 
-/** Reconstructs the exact scan filter (`prefix = k AND col = ANY(array)`) for adaptive fallback. */
+const MAX_FALLBACK_IN_LIST_ELEMENTS = 8;
+const MAX_FALLBACK_IN_LIST_ELEMENT_BYTES = 256;
+const MAX_FALLBACK_IN_LIST_TOTAL_BYTES = 4096;
+
+function literalScalarVector(
+  type: PhysicalType,
+  element: ArrayElement,
+): { readonly vector: FlatVector; readonly bytes: number } | null {
+  switch (type.kind) {
+    case "int32":
+    case "date":
+      return {
+        vector: {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "i32", values: new Int32Array([element as number]) },
+        },
+        bytes: 4,
+      };
+    case "int64":
+    case "time":
+    case "timestamp":
+      return {
+        vector: {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: {
+            layout: "int64",
+            values: { repr: "int64", values: new BigInt64Array([element as bigint]) },
+          },
+        },
+        bytes: 8,
+      };
+    case "float32":
+      return {
+        vector: {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "f32", values: new Float32Array([element as number]) },
+        },
+        bytes: 4,
+      };
+    case "float64":
+      return {
+        vector: {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "f64", values: new Float64Array([element as number]) },
+        },
+        bytes: 8,
+      };
+    case "bool":
+      return {
+        vector: {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "bool", values: new Uint8Array([element === true ? 1 : 0]) },
+        },
+        bytes: 1,
+      };
+    case "uuid": {
+      const bytes = element as Uint8Array;
+      if (bytes.byteLength !== 16) return null;
+      return {
+        vector: {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "fixed16", bytes: Uint8Array.from(bytes) },
+        },
+        bytes: 16,
+      };
+    }
+    case "text":
+    case "bytes": {
+      const bytes = element as Uint8Array;
+      if (bytes.byteLength > MAX_FALLBACK_IN_LIST_ELEMENT_BYTES) return null;
+      return {
+        vector: {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: {
+            layout: "varlen",
+            bytes: Uint8Array.from(bytes),
+            offsets: new Int32Array([0, bytes.byteLength]),
+          },
+        },
+        bytes: bytes.byteLength,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/** Reconstructs the exact scan filter (`prefix = k AND col = ANY(array)`) for adaptive fallback.
+ * For small pushable scalar arrays (<= 8 elements), emits `inList` so `TableScan` can push the
+ * predicate onto encoded pages and prune chunks/pages before decoding non-filter columns; larger
+ * arrays use `array_any`'s O(1) hash lookup instead of linear interval checks. */
 function buildArrayFallbackFilter(
   rel: Extract<Rel, { op: "keyLookup" }>,
   indexColumnIds: readonly number[],
-): ScalarExpr | null {
+  elemType: PhysicalType,
+  arrayBytes: Uint8Array,
+  arrayCount: number,
+): { readonly filter: ScalarExpr; readonly usesInList: boolean } | null {
   if (rel.arrayKeys === undefined) return null;
   const prefixTuple = rel.keys[0] ?? [];
   const conjuncts: ScalarExpr[] = [];
@@ -106,15 +220,58 @@ function buildArrayFallbackFilter(
   const arrayPos = rel.columns.indexOf(arrayColId);
   const arrayColType = rel.output[arrayPos]?.type;
   if (arrayPos === -1 || arrayColType === undefined) return null;
-  conjuncts.push({
-    op: "call",
-    fn: "array_any",
-    args: [{ op: "column", index: arrayPos, type: arrayColType }, rel.arrayKeys, EQ_TEXT_LITERAL],
-    type: { kind: "bool" },
-  });
+  let usesInList = false;
+  if (
+    arrayCount > 0 &&
+    arrayCount <= MAX_FALLBACK_IN_LIST_ELEMENTS &&
+    arrayColType.kind === elemType.kind
+  ) {
+    const list: ScalarExpr[] = [];
+    let totalBytes = 0;
+    let supported = true;
+    for (const item of arrayValueElements(elemType, arrayBytes, { begin: () => undefined })) {
+      if (isArrayDecodeScratch(item)) {
+        if (item.scratchBytes > 0) {
+          supported = false;
+          break;
+        }
+        continue;
+      }
+      if (item === null) continue;
+      const lit = literalScalarVector(arrayColType, item);
+      if (lit === null || totalBytes + lit.bytes > MAX_FALLBACK_IN_LIST_TOTAL_BYTES) {
+        supported = false;
+        break;
+      }
+      totalBytes += lit.bytes;
+      list.push({ op: "literal", type: arrayColType, value: lit.vector });
+    }
+    if (supported && list.length > 0) {
+      conjuncts.push({
+        op: "inList",
+        arg: { op: "column", index: arrayPos, type: arrayColType },
+        list,
+        negated: false,
+        collation: null,
+        type: { kind: "bool" },
+      });
+      usesInList = true;
+    }
+  }
+  if (!usesInList) {
+    conjuncts.push({
+      op: "call",
+      fn: "array_any",
+      args: [{ op: "column", index: arrayPos, type: arrayColType }, rel.arrayKeys, EQ_TEXT_LITERAL],
+      type: { kind: "bool" },
+    });
+  }
   const first = conjuncts[0];
   if (first === undefined) return null;
-  return conjuncts.length === 1 ? first : { op: "and", args: conjuncts, type: { kind: "bool" } };
+  return {
+    filter: conjuncts.length === 1 ? first : { op: "and", args: conjuncts, type: { kind: "bool" } },
+    usesInList,
+  };
 }
 export const indexFetchTarget = (cap: number) => Math.min(64 * 1024, batchTargetFor(cap, 4));
 export function cursorMinimum(runtime: QueryRuntime, rel: IndexRel): number {
@@ -342,10 +499,11 @@ export function lookupSegments(
   rel: IndexRel,
   keyMinimum: number,
   bound: number = BATCH_ROWS,
+  onOverflow?: (arrayCount: number) => void,
 ): Promise<WindowSegments | null> {
   return trackSizing(
     runtime.signal,
-    readLookup(runtime, plan, rel, keyMinimum, bound),
+    readLookup(runtime, plan, rel, keyMinimum, bound, onOverflow),
   ) as Promise<WindowSegments | null>;
 }
 
@@ -380,6 +538,7 @@ async function readLookup(
   rel: IndexRel,
   keyMinimum: number,
   bound: number,
+  onOverflow?: (arrayCount: number) => void,
 ): Promise<WindowSegments | null> {
   // A preparation admission (exec/preparation.ts): it never waits while the query holds memory.
   const { governor } = runtime,
@@ -419,7 +578,9 @@ async function readLookup(
     const out = new Float64Array(bound + 1);
     const list = new Uint32Array(bound);
     // Mutated by the cursor reads below.
-    const state = { filled: 0, over: false };
+    const state = { filled: 0, over: false, budgetOver: false };
+    let selectivityOverflow = false;
+    let overflowArrayCount = 0;
     // Parameters bind at reservation, after sizing: bind the ones the keys use here on the
     // scratch (freed with it). Others never reach a key: a wide value bound for another column
     // would take the scratch the range plan needs (`IndexRangePlan.open`).
@@ -443,6 +604,7 @@ async function readLookup(
       // Sizing is optional: a range larger than the scratch sizes the whole source instead.
       if (grant.held - grant.allocated < plan.minimumBytes) {
         state.over = true;
+        state.budgetOver = true;
         return;
       }
       const cursor = plan.open({ budget: grant, signal });
@@ -517,7 +679,10 @@ async function readLookup(
             );
             if (arrayCount > maxProbes) {
               state.over = true;
+              selectivityOverflow = true;
+              overflowArrayCount = arrayCount;
             } else {
+              let scratchDenied = false;
               const iter = arrayValueElements(elemType, arrayBytes, {
                 begin: () => undefined,
               });
@@ -532,6 +697,7 @@ async function readLookup(
                       !grant.allocate(item.scratchBytes)
                     ) {
                       state.over = true;
+                      scratchDenied = true;
                       break;
                     }
                     scratchHeld = item.scratchBytes;
@@ -548,12 +714,17 @@ async function readLookup(
                 releaseScratch();
                 if (encodedKey === null) {
                   state.over = true;
+                  scratchDenied = true;
                   break;
                 }
                 const plan = index.planProbe?.(encodedKey);
                 if (!plan) throw new TypeError("Native index has no probe cursor");
                 await read(plan, maxFetchRows);
                 if (state.over) break;
+              }
+              if (state.over && !state.budgetOver && !scratchDenied) {
+                selectivityOverflow = true;
+                overflowArrayCount = arrayCount;
               }
             }
           }
@@ -606,7 +777,10 @@ async function readLookup(
         await read(plan);
       }
     }
-    if (state.over) return null;
+    if (state.over) {
+      if (selectivityOverflow) onOverflow?.(overflowArrayCount);
+      return null;
+    }
     // The selected locators, distinct and ascending, copied into the charged list.
     const filled = state.filled;
     const locators = new Float64Array(filled);
@@ -841,6 +1015,8 @@ export async function runIndexAccess(
   stopped: () => boolean,
   canStop = true,
   rowsNeeded?: () => number,
+  fallbackTargetBytes: number = indexFetchTarget(runtime.governor.capBytes),
+  preprobedOverflowCount?: number,
 ): Promise<void> {
   const grant = await runtime.admit(`${rel.op}#${String(rel.id)}`, minimum, true, rel);
   const arena = new OutputArena(grant, BATCH_ROWS);
@@ -854,6 +1030,135 @@ export async function runIndexAccess(
     sequenceSession: runtime.request.sequenceSession,
     recordSequenceLsn: (lsn) => runtime.recordSequenceLsn(lsn),
   };
+  let pipelined = false;
+  const startPipeline = () => {
+    if (!pipelined) {
+      pipelined = true;
+      runtime.pipeline();
+    }
+  };
+  const runArrayFallbackScan = async (
+    table: TableSnapshot,
+    fallbackFilter: ScalarExpr,
+    filterCacheBytes: number,
+    abortSinkOnCancel: boolean,
+  ): Promise<boolean> => {
+    const scanGrant = runtime.governor.tryAdmit({
+      label: `query#${String(runtime.request.queryId)}/keyLookup-filter#${String(rel.id)}`,
+      minimumBytes: filterCacheBytes,
+      spillable: false,
+    });
+    if (scanGrant === null) return false;
+    startPipeline();
+    const scanArena = new OutputArena(scanGrant, BATCH_ROWS);
+    const scanContext: CompileContext = { ...context, arena: scanArena };
+    const directories = directoryCacheFor(runtime.view.pages);
+    let fallbackScan: TableScan | null = null;
+    try {
+      const scan = new TableScan({
+        table,
+        pages: runtime.readPages(runtime.view.pages),
+        reads: runtime.request.reads,
+        ...(directories === undefined
+          ? {}
+          : { directories, directoryOnce: !runtime.sourceRetains(rel.id) }),
+        budget: grant,
+        columns: rel.columns,
+        filter: fallbackFilter,
+        emitLocator: rel.emitLocator === true,
+        context: scanContext,
+        loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
+        retire: (work) => {
+          trackSizing(runtime.signal, work);
+        },
+        targetBytes: fallbackTargetBytes,
+        boundedMemory: true,
+        ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+      });
+      fallbackScan = scan;
+      runtime.onAbort((reason) => {
+        scan.abort();
+        if (abortSinkOnCancel) sink.abort(reason);
+      });
+      for (;;) {
+        runtime.signal.throwIfAborted();
+        if (stopped()) break;
+        const item = await scan.next();
+        if (item === null) break;
+        try {
+          if ((item.batch.selection?.count ?? item.batch.length) > 0) {
+            await pushAndWait(sink, item.batch);
+          }
+        } finally {
+          item.transfer?.release();
+        }
+      }
+      return true;
+    } finally {
+      fallbackScan?.abort();
+      scanArena.close();
+      scanGrant.close();
+    }
+  };
+
+  // When optional sizing already proved that a bare literal/parameter `= ANY(...)` overflows
+  // `arrayLookupLimits`, run the vectorized fallback scan directly without admitting key/sort
+  // workspaces or re-probing the index.
+  if (
+    preprobedOverflowCount !== undefined &&
+    rel.op === "keyLookup" &&
+    rel.arrayKeys !== undefined &&
+    (rel.keys[0]?.length ?? 0) === 0 &&
+    rel.arrayKeys.type.kind === "array" &&
+    (rel.arrayKeys.op === "literal" ||
+      (rel.arrayKeys.op === "param" &&
+        !runtime.params.pendingInitSlots?.has(rel.arrayKeys.slot) &&
+        runtime.params.slots[rel.arrayKeys.slot] !== undefined))
+  ) {
+    const arrayVector =
+      rel.arrayKeys.op === "literal"
+        ? rel.arrayKeys.value
+        : runtime.params.slots[rel.arrayKeys.slot];
+    const arrayBytes = arrayVector === undefined ? null : readArrayVectorBytes(arrayVector);
+    if (arrayBytes !== null) {
+      const elemType = rel.arrayKeys.type.element;
+      const index = runtime.view.index(rel.tableId, rel.indexId);
+      const table = await runtime.table(rel.tableId, grant);
+      const { maxProbes } = arrayLookupLimits(table.liveRowCount);
+      const built = buildArrayFallbackFilter(
+        rel,
+        index.def.columnIds,
+        elemType,
+        arrayBytes,
+        preprobedOverflowCount,
+      );
+      const filterCacheBytes =
+        (built?.usesInList === true ? 0 : Math.max(64, arrayBytes.byteLength * 4) * 2) +
+        BATCH_ROWS * 32 +
+        65_536;
+      const maxFallbackBytes = Math.floor(
+        (runtime.governor.capBytes - runtime.governor.reserveBytes) / 4,
+      );
+      const limitFavorsStreaming =
+        canStop &&
+        rowsNeeded !== undefined &&
+        rowsNeeded() <= 16 &&
+        preprobedOverflowCount > Math.max(500, maxProbes * 4);
+      if (
+        built !== null &&
+        filterCacheBytes <= maxFallbackBytes &&
+        !limitFavorsStreaming &&
+        (await runArrayFallbackScan(table, built.filter, filterCacheBytes, true))
+      ) {
+        try {
+          await sink.finish();
+        } finally {
+          arena.retireVarlen();
+        }
+        return;
+      }
+    }
+  }
   const keyGrant = await keyBudget();
   let keyLoan: Loan | null = null;
   const keyScratch = new OutputArena(keyGrant, 1);
@@ -964,7 +1269,7 @@ export async function runIndexAccess(
       activeCursor = null;
     }
   };
-  runtime.pipeline();
+  startPipeline();
   try {
     const index = runtime.view.index(rel.tableId, rel.indexId);
     if (rel.op === "keyLookup" && rel.arrayKeys !== undefined) {
@@ -1007,12 +1312,20 @@ export async function runIndexAccess(
           if (arrayCount > 0) {
             const table = await runtime.table(rel.tableId, grant);
             const { maxProbes, maxFetchRows } = arrayLookupLimits(table.liveRowCount);
-            const fallbackFilter = buildArrayFallbackFilter(rel, index.def.columnIds);
+            const built = buildArrayFallbackFilter(
+              rel,
+              index.def.columnIds,
+              elemType,
+              arrayBytes,
+              arrayCount,
+            );
             // TableScan runs on `grant` (which already carries the planner's full `read-bounds`
             // page-read and progress-loan room). `scanGrant` funds only the `array_any` lookup
             // cache + filter arena so chunk readers and page caches never starve.
             const filterCacheBytes =
-              Math.max(64, arrayBytes.byteLength * 4) * 2 + BATCH_ROWS * 32 + 65_536;
+              (built?.usesInList === true ? 0 : Math.max(64, arrayBytes.byteLength * 4) * 2) +
+              BATCH_ROWS * 32 +
+              65_536;
             const maxFallbackBytes = Math.floor(
               (runtime.governor.capBytes - runtime.governor.reserveBytes) / 4,
             );
@@ -1022,63 +1335,12 @@ export async function runIndexAccess(
               rowsNeeded() <= 16 &&
               arrayCount > Math.max(500, maxProbes * 4);
             const canFallbackToScan =
-              fallbackFilter !== null &&
-              filterCacheBytes <= maxFallbackBytes &&
-              !limitFavorsStreaming;
+              built !== null && filterCacheBytes <= maxFallbackBytes && !limitFavorsStreaming;
 
-            const runFallbackScan = async (): Promise<boolean> => {
-              if (fallbackFilter === null) return false;
-              const scanGrant = runtime.governor.tryAdmit({
-                label: `query#${String(runtime.request.queryId)}/keyLookup-filter#${String(rel.id)}`,
-                minimumBytes: filterCacheBytes,
-                spillable: false,
-              });
-              if (scanGrant === null) return false;
-              const scanArena = new OutputArena(scanGrant, BATCH_ROWS);
-              const scanContext: CompileContext = { ...context, arena: scanArena };
-              const directories = directoryCacheFor(runtime.view.pages);
-              let fallbackScan: TableScan | null = null;
-              try {
-                const scan = new TableScan({
-                  table,
-                  pages: runtime.readPages(runtime.view.pages),
-                  reads: runtime.request.reads,
-                  ...(directories === undefined ? {} : { directories }),
-                  budget: grant,
-                  columns: rel.columns,
-                  filter: fallbackFilter,
-                  emitLocator: rel.emitLocator === true,
-                  context: scanContext,
-                  loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
-                  retire: (work) => {
-                    trackSizing(runtime.signal, work);
-                  },
-                  targetBytes: indexFetchTarget(runtime.governor.capBytes),
-                  boundedMemory: true,
-                  ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
-                });
-                fallbackScan = scan;
-                runtime.onAbort(() => scan.abort());
-                for (;;) {
-                  runtime.signal.throwIfAborted();
-                  if (stopped()) break;
-                  const item = await scan.next();
-                  if (item === null) break;
-                  try {
-                    if ((item.batch.selection?.count ?? item.batch.length) > 0) {
-                      await pushAndWait(sink, item.batch);
-                    }
-                  } finally {
-                    item.transfer?.release();
-                  }
-                }
-                return true;
-              } finally {
-                fallbackScan?.abort();
-                scanArena.close();
-                scanGrant.close();
-              }
-            };
+            const runFallbackScan = (): Promise<boolean> =>
+              built === null
+                ? Promise.resolve(false)
+                : runArrayFallbackScan(table, built.filter, filterCacheBytes, false);
 
             const streamProbes = async (): Promise<void> => {
               for (const item of arrayValueElements(elemType, arrayBytes, {
@@ -1113,7 +1375,10 @@ export async function runIndexAccess(
             };
 
             let handled = false;
-            if (canFallbackToScan && arrayCount > maxProbes) {
+            if (
+              canFallbackToScan &&
+              (arrayCount > maxProbes || preprobedOverflowCount !== undefined)
+            ) {
               handled = await runFallbackScan();
             }
             if (!handled && canFallbackToScan) {
