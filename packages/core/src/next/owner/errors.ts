@@ -29,6 +29,7 @@ import {
   StoreQuotaError,
   SpillQuotaError,
   StoreCorruptionError,
+  StoreLockedError,
   LegacyDataError,
   StoreConflictError,
 } from "../storage-errors.js";
@@ -163,6 +164,7 @@ export {
   StoreQuotaError,
   SpillQuotaError,
   StoreCorruptionError,
+  StoreLockedError,
   LegacyDataError,
   StoreConflictError,
 };
@@ -538,6 +540,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["StoreQuotaError", StoreQuotaError],
   ["SpillQuotaError", SpillQuotaError],
   ["StoreCorruptionError", StoreCorruptionError],
+  ["StoreLockedError", StoreLockedError],
   ["StoreConflictError", StoreConflictError],
   ["LogCorruptionError", LogCorruptionError],
   ["ManifestCorruptionError", ManifestCorruptionError],

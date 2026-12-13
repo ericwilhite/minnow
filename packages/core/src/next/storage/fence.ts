@@ -6,7 +6,12 @@
  * not free a live owner's handle.
  */
 import { ownedOrNone } from "../signals.js";
-import { OwnerUnresponsiveError, OwnershipLostError, isBusyError } from "./contract.js";
+import {
+  OwnerUnresponsiveError,
+  OwnershipLostError,
+  StoreLockedError,
+  isBusyError,
+} from "./contract.js";
 
 /** The slice of the Web Locks API ownership needs (`navigator.locks` adapts to it). */
 export interface LockManagerLike {
@@ -143,7 +148,13 @@ export async function acquireFenced<T>(
     }
     if (!isBusyError(outcome.error) || Date.now() + delay > deadline) {
       lock.release();
-      throw isBusyError(outcome.error) ? new OwnerUnresponsiveError(timeoutMs) : outcome.error;
+      if (isBusyError(outcome.error)) {
+        if (stolen(lock)) throw new OwnershipLostError(0);
+        throw options.steal === true
+          ? new OwnerUnresponsiveError(timeoutMs)
+          : new StoreLockedError(name, timeoutMs, { cause: outcome.error });
+      }
+      throw outcome.error;
     }
     await sleep(delay);
     delay = Math.min(delay * 2, MAX_RETRY_MS);

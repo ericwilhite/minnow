@@ -9,6 +9,7 @@ import {
   DATA_ALIGN,
   OwnerUnresponsiveError,
   OwnershipLostError,
+  StoreLockedError,
   type StoreSession,
 } from "./contract.js";
 import { chooseRoot, decodeRootSlot, encodeRootSlot } from "./root-slot.js";
@@ -51,22 +52,56 @@ describe("fence acquisition", () => {
     return lock !== null;
   };
 
-  it("retries an asynchronous busy rejection, then gives up and releases the lock (review probe)", async () => {
+  it("retries an asynchronous busy rejection under a held lock, then throws StoreLockedError and releases the lock", async () => {
     const locks = new SimLocks();
     let tries = 0;
-    await expect(
-      acquireFenced(
+    const cause = busy();
+    // No peer holds the Web Lock (requestUntil acquired it without stealing), so persistent
+    // NoModificationAllowedError past the deadline indicates an OS/browser-locked store rather
+    // than multi-tab owner contention.
+    let caught: unknown;
+    try {
+      await acquireFenced(
         locks,
         "db",
         async () => {
           tries += 1;
-          throw busy();
+          throw cause;
         },
         () => undefined,
         { timeoutMs: 30 },
-      ),
-    ).rejects.toThrow(OwnerUnresponsiveError);
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(StoreLockedError);
+    expect(caught).toMatchObject({
+      name: "StoreLockedError",
+      code: "MINNOW_STORE_LOCKED",
+      storeName: "db",
+      waitedMs: 30,
+      cause,
+    });
     expect(tries).toBeGreaterThan(1);
+    expect(await lockIsFree(locks)).toBe(true);
+  });
+
+  it("throws OwnerUnresponsiveError when waiting for a peer-held Web Lock times out", async () => {
+    const locks = new SimLocks();
+    const peer = await locks.request("db", {});
+    try {
+      await expect(
+        acquireFenced(
+          locks,
+          "db",
+          () => "handle",
+          () => undefined,
+          { timeoutMs: 25 },
+        ),
+      ).rejects.toThrow(OwnerUnresponsiveError);
+    } finally {
+      peer.release();
+    }
     expect(await lockIsFree(locks)).toBe(true);
   });
 

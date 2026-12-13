@@ -396,7 +396,12 @@ export class OwnershipLostError extends Error {
 export { OwnerUnresponsiveError } from "../errors.js";
 
 /** Defined once in next/storage-errors.ts: storage, spill, owner and client share the same classes. */
-export { SpillQuotaError, StoreCorruptionError, StoreQuotaError } from "../storage-errors.js";
+export {
+  SpillQuotaError,
+  StoreCorruptionError,
+  StoreLockedError,
+  StoreQuotaError,
+} from "../storage-errors.js";
 
 export class StoreClosedError extends Error {
   readonly code = "MINNOW_STORE_CLOSED";

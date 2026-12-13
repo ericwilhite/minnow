@@ -1,26 +1,41 @@
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
 import { encodeSegment } from "../../storage/opfs/files.js";
+import { encodeStoreName, InvalidStoreNameError } from "../store-name.js";
 import {
   LegacyDataError,
   StoreConflictError,
   chooseBackend,
+  decodeLegacySegment,
+  deleteLegacyDatabase,
   encodeLegacySegment,
+  listDatabases,
   type StoragePlatform,
 } from "./select.js";
 import { SimLocks } from "./sim-disk.js";
+
+(globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 
 const named = (name: string) => Object.assign(new Error(name), { name });
 
 /** An OPFS directory tree: lookups without `create` throw NotFoundError, as the platform. */
 interface FakeDirectory {
+  readonly kind: "directory";
   readonly children: Map<string, FakeDirectory>;
+  readonly files: Set<string>;
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<FakeDirectory>;
-  getFileHandle(): Promise<{ createSyncAccessHandle(): Promise<object> }>;
+  getFileHandle(name?: string): Promise<{ createSyncAccessHandle(): Promise<object> }>;
+  removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
+  entries(): AsyncIterableIterator<[string, { readonly kind: "directory" | "file" }]>;
+  keys(): AsyncIterableIterator<string>;
 }
 function directory(): FakeDirectory {
   const children = new Map<string, FakeDirectory>();
+  const files = new Set<string>();
   return {
+    kind: "directory",
     children,
+    files,
     getDirectoryHandle: async (name, options) => {
       const found = children.get(name);
       if (found !== undefined) return found;
@@ -30,6 +45,18 @@ function directory(): FakeDirectory {
       return created;
     },
     getFileHandle: async () => ({ createSyncAccessHandle: async () => ({}) }),
+    removeEntry: async (name) => {
+      if (children.delete(name) || files.delete(name)) return;
+      throw named("NotFoundError");
+    },
+    async *entries() {
+      for (const [entryName, childDir] of children) yield [entryName, childDir];
+      for (const fileName of files) yield [fileName, { kind: "file" as const }];
+    },
+    async *keys() {
+      for (const entryName of children.keys()) yield entryName;
+      for (const fileName of files) yield fileName;
+    },
   };
 }
 
@@ -176,5 +203,236 @@ describe("backend choice", () => {
     expect(chosen.kind).toBe("memory");
     const lease = await chosen.backend.acquire();
     await lease.release();
+  });
+
+  it("threads indexeddb.durability through chooseBackend and rejects invalid values", async () => {
+    const idb = new IDBFactory();
+    const seenDurabilities: string[] = [];
+    const spyingFactory = new Proxy(idb, {
+      get(target, prop, receiver) {
+        const value: unknown = Reflect.get(target, prop, receiver);
+        if (prop !== "open" || typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          const req = (value as (...a: unknown[]) => IDBOpenDBRequest).apply(target, args);
+          const wrapDb = (db: IDBDatabase) => {
+            const originalTx = db.transaction.bind(db);
+            db.transaction = (
+              storeNames: string | string[],
+              mode?: IDBTransactionMode,
+              options?: IDBTransactionOptions,
+            ) => {
+              if (mode === "readwrite") seenDurabilities.push(options?.durability ?? "default");
+              return originalTx(storeNames, mode, options);
+            };
+          };
+          const origOnSuccess = req.onsuccess;
+          Object.defineProperty(req, "onsuccess", {
+            configurable: true,
+            get: () => origOnSuccess,
+            set(fn: ((this: IDBRequest<IDBDatabase>, ev: Event) => unknown) | null) {
+              Object.defineProperty(req, "onsuccess", {
+                configurable: true,
+                writable: true,
+                value:
+                  fn === null
+                    ? null
+                    : function (this: IDBRequest<IDBDatabase>, ev: Event) {
+                        wrapDb(this.result);
+                        return fn.call(this, ev);
+                      },
+              });
+            },
+          });
+          return req;
+        };
+      },
+    });
+    const chosen = await chooseBackend(
+      "relaxed-app",
+      { indexedDB: spyingFactory },
+      new SimLocks(),
+      { indexeddb: { durability: "relaxed" } },
+    );
+    expect(chosen.kind).toBe("indexeddb");
+    const lease = await chosen.backend.acquire();
+    const session = await chosen.backend.open(lease);
+    seenDurabilities.length = 0;
+    await session.publish(new Uint8Array([1, 2, 3]));
+    await session.flushLog();
+    expect(seenDurabilities).toEqual(["relaxed", "relaxed"]);
+    await session.close();
+    await lease.release();
+
+    await expect(
+      chooseBackend("bad", { indexedDB: new IDBFactory() }, new SimLocks(), {
+        indexeddb: { durability: "invalid" as never },
+      }),
+    ).rejects.toThrow(TypeError);
+  });
+});
+
+async function createFakeIdb(
+  idbFactory: IDBFactory,
+  name: string,
+  stores: readonly string[],
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const req = idbFactory.open(name, 1);
+    req.onupgradeneeded = () => {
+      for (const store of stores) req.result.createObjectStore(store);
+    };
+    req.onsuccess = () => {
+      req.result.close();
+      resolve();
+    };
+    req.onerror = () => reject(req.error ?? new Error(`Cannot create ${name}`));
+  });
+}
+
+describe("listDatabases and deleteLegacyDatabase", () => {
+  it("round-trips legacy segment encoding and decoding", () => {
+    for (const name of ["db", ".hidden", "a.b", "spaces and/slashes", "é", "日本", "x%y", "-_."])
+      expect(decodeLegacySegment(encodeLegacySegment(name)), name).toBe(name);
+    expect(decodeLegacySegment("%")).toBe("");
+    expect(decodeLegacySegment("%ZZ")).toBeNull();
+  });
+
+  it("enumerates 1.0 and legacy 0.x databases across OPFS and IndexedDB, excludes foreign IDBs, merges and sorts", async () => {
+    const root = directory();
+    const nativeNs = await root.getDirectoryHandle("minnow-core", { create: true });
+    await nativeNs.getDirectoryHandle(encodeStoreName("alpha"), { create: true });
+    await nativeNs.getDirectoryHandle(encodeStoreName("orders é/1"), { create: true });
+    await nativeNs.getDirectoryHandle(encodeStoreName("."), { create: true });
+    nativeNs.files.add("stray-file");
+    await nativeNs.getDirectoryHandle("%ZZ", { create: true }); // malformed segment ignored
+
+    const legacyNs = await root.getDirectoryHandle("minnowdb", { create: true });
+    await legacyNs.getDirectoryHandle(encodeLegacySegment("alpha"), { create: true });
+    await legacyNs.getDirectoryHandle(encodeLegacySegment(".hidden"), { create: true });
+    await legacyNs.getDirectoryHandle(encodeLegacySegment("old-both"), { create: true });
+
+    const idb = new IDBFactory();
+    await createFakeIdb(idb, "minnow-core:alpha", ["meta", "roots", "data", "log", "spill"]);
+    await createFakeIdb(idb, "minnow-core:beta", ["meta", "roots", "data", "log", "spill"]);
+    await createFakeIdb(idb, "old-both", ["catalog", "manifests", "blocks"]);
+    await createFakeIdb(idb, "old-idb-only", ["catalog", "manifests", "blocks", "segments"]);
+    // Foreign application IndexedDB stores MUST NEVER appear.
+    await createFakeIdb(idb, "fw-wq-cache", ["items"]);
+    await createFakeIdb(idb, "notes", ["catalog", "blocks"]); // missing manifests -> not Minnow 0.x
+
+    const listed = await listDatabases({
+      navigator: { storage: { getDirectory: async () => root } },
+      indexedDB: idb,
+    });
+
+    expect(listed).toEqual([
+      { name: ".", backends: { opfs: true, indexeddb: false }, legacy: false },
+      { name: ".hidden", backends: { opfs: true, indexeddb: false }, legacy: true },
+      { name: "alpha", backends: { opfs: true, indexeddb: true }, legacy: false },
+      { name: "alpha", backends: { opfs: true, indexeddb: false }, legacy: true },
+      { name: "beta", backends: { opfs: false, indexeddb: true }, legacy: false },
+      { name: "old-both", backends: { opfs: true, indexeddb: true }, legacy: true },
+      { name: "old-idb-only", backends: { opfs: false, indexeddb: true }, legacy: true },
+      { name: "orders é/1", backends: { opfs: true, indexeddb: false }, legacy: false },
+    ]);
+  });
+
+  it("skips OPFS on refusal and skips IndexedDB when databases() is unsupported", async () => {
+    const idbWithoutDatabases = {
+      open: new IDBFactory().open.bind(new IDBFactory()),
+    } as unknown as IDBFactory;
+    const listed = await listDatabases({
+      navigator: { storage: { getDirectory: () => Promise.reject(named("SecurityError")) } },
+      indexedDB: idbWithoutDatabases,
+    });
+    expect(listed).toEqual([]);
+
+    const root = directory();
+    const nativeNs = await root.getDirectoryHandle("minnow-core", { create: true });
+    await nativeNs.getDirectoryHandle(encodeStoreName("only-opfs"), { create: true });
+    expect(
+      await listDatabases({
+        navigator: { storage: { getDirectory: async () => root } },
+        indexedDB: idbWithoutDatabases,
+      }),
+    ).toEqual([{ name: "only-opfs", backends: { opfs: true, indexeddb: false }, legacy: false }]);
+  });
+
+  it("deleteLegacyDatabase removes only 0.x OPFS/IDB data, preserves 1.0 and foreign IDBs, and returns boolean", async () => {
+    const root = directory();
+    const nativeNs = await root.getDirectoryHandle("minnow-core", { create: true });
+    await nativeNs.getDirectoryHandle(encodeStoreName("app"), { create: true });
+    const legacyNs = await root.getDirectoryHandle("minnowdb", { create: true });
+    await legacyNs.getDirectoryHandle(encodeLegacySegment("app"), { create: true });
+    await legacyNs.getDirectoryHandle(encodeLegacySegment("keep-old"), { create: true });
+
+    const idb = new IDBFactory();
+    await createFakeIdb(idb, "minnow-core:app", ["meta", "roots"]);
+    await createFakeIdb(idb, "app", ["catalog", "manifests", "blocks"]);
+    await createFakeIdb(idb, "foreign-app", ["notes"]);
+
+    const platform: StoragePlatform = {
+      navigator: { storage: { getDirectory: async () => root } },
+      indexedDB: idb,
+    };
+
+    // Deleting legacy "app" removes minnowdb/app and bare IDB "app", leaving 1.0 stores intact.
+    expect(await deleteLegacyDatabase("app", platform)).toBe(true);
+    expect(legacyNs.children.has(encodeLegacySegment("app"))).toBe(false);
+    expect(legacyNs.children.has(encodeLegacySegment("keep-old"))).toBe(true);
+    expect(nativeNs.children.has(encodeStoreName("app"))).toBe(true);
+    expect((await idb.databases()).map((entry) => entry.name).sort()).toEqual([
+      "foreign-app",
+      "minnow-core:app",
+    ]);
+
+    // Second call is idempotent and reports false (nothing left to delete).
+    expect(await deleteLegacyDatabase("app", platform)).toBe(false);
+
+    // Foreign IndexedDB with matching name is NEVER deleted and returns false.
+    expect(await deleteLegacyDatabase("foreign-app", platform)).toBe(false);
+    expect((await idb.databases()).map((entry) => entry.name).sort()).toEqual([
+      "foreign-app",
+      "minnow-core:app",
+    ]);
+
+    // Validates name, blockedTimeoutMs, and AbortSignal.
+    await expect(deleteLegacyDatabase("", platform)).rejects.toBeInstanceOf(InvalidStoreNameError);
+    await expect(deleteLegacyDatabase("app", platform, { blockedTimeoutMs: -1 })).rejects.toThrow(
+      RangeError,
+    );
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelled"));
+    await expect(
+      deleteLegacyDatabase("keep-old", platform, { signal: aborted.signal }),
+    ).rejects.toThrow("cancelled");
+    expect(legacyNs.children.has(encodeLegacySegment("keep-old"))).toBe(true);
+  });
+
+  it("deleteLegacyDatabase honors blockedTimeoutMs when bare legacy IDB delete is blocked", async () => {
+    const blockedFactory = {
+      open() {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: ["catalog", "manifests", "blocks"],
+            close: () => undefined,
+          };
+          (req.onsuccess as () => void)();
+        });
+        return req;
+      },
+      deleteDatabase() {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          (req.onblocked as () => void)();
+        });
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    await expect(
+      deleteLegacyDatabase("stuck-old", { indexedDB: blockedFactory }, { blockedTimeoutMs: 15 }),
+    ).rejects.toThrow(/blocked/u);
   });
 });

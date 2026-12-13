@@ -7,8 +7,10 @@
 import { describe, expect, it } from "vitest";
 import { runStorageKit } from "./kit.js";
 import {
+  OwnerUnresponsiveError,
   OwnershipLostError,
   StoreCorruptionError,
+  StoreLockedError,
   StoreQuotaError,
   type SyncFile,
 } from "./contract.js";
@@ -316,6 +318,92 @@ describe("review B1-p2b: acquisition cleanup and the epoch counter", () => {
       const lease = await trickle().acquire();
       expect(lease.epoch).toBe(expected);
       await lease.release();
+    }
+  });
+});
+
+describe("OPFS StoreLockedError vs OwnerUnresponsiveError", () => {
+  it("throws StoreLockedError when no Minnow lock is held but a file handle stays busy past timeout", async () => {
+    const disk = new SimDisk();
+    const locks = new SimLocks();
+    const backend = createOpfsBackend({
+      name: "locked-app",
+      locks,
+      directory: simDirectory(disk),
+    });
+    // Initialize the store once, then simulate an orphan OS/browser file lock on `data`
+    // while NO Minnow Web Lock is held.
+    const initial = await backend.acquire();
+    await initial.release();
+    const orphanHandle = disk.open("data", true);
+    try {
+      let caught: unknown;
+      try {
+        await backend.acquire({ timeoutMs: 35 });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(StoreLockedError);
+      expect(caught).toMatchObject({
+        name: "StoreLockedError",
+        code: "MINNOW_STORE_LOCKED",
+        storeName: "locked-app",
+        waitedMs: 35,
+      });
+      expect((caught as Error).cause).toMatchObject({ name: "NoModificationAllowedError" });
+      expect(await locks.query()).toEqual([]);
+    } finally {
+      orphanHandle.close();
+    }
+    // Once the orphan handle closes, acquisition succeeds again.
+    const recovered = await backend.acquire({ timeoutMs: 200 });
+    expect(recovered.epoch).toBe(initial.epoch + 1);
+    await recovered.release();
+  });
+
+  it("throws StoreLockedError when epoch itself is browser-locked with no Minnow lock held", async () => {
+    const disk = new SimDisk();
+    const locks = new SimLocks();
+    const backend = createOpfsBackend({
+      name: "locked-epoch",
+      locks,
+      directory: simDirectory(disk),
+    });
+    const initial = await backend.acquire();
+    await initial.release();
+    const orphanEpoch = disk.open("epoch", true);
+    try {
+      let caught: unknown;
+      try {
+        await backend.acquire({ timeoutMs: 35 });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(StoreLockedError);
+      expect(caught).toMatchObject({
+        code: "MINNOW_STORE_LOCKED",
+        storeName: "locked-epoch",
+        waitedMs: 35,
+      });
+      expect(await locks.query()).toEqual([]);
+    } finally {
+      orphanEpoch.close();
+    }
+  });
+
+  it("still throws OwnerUnresponsiveError when a live peer owner holds the lock", async () => {
+    const disk = new SimDisk();
+    const locks = new SimLocks();
+    const backend = createOpfsBackend({
+      name: "contended-app",
+      locks,
+      directory: simDirectory(disk),
+    });
+    const live = await backend.acquire();
+    try {
+      await expect(backend.acquire({ timeoutMs: 35 })).rejects.toThrow(OwnerUnresponsiveError);
+    } finally {
+      await live.release();
     }
   });
 });

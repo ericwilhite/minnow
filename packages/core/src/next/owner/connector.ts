@@ -95,6 +95,7 @@ import {
   OwnerUnresponsiveError,
   StoreConflictError,
   StoreCorruptionError,
+  StoreLockedError,
   fromWireError,
   ownerErrorRegistry,
 } from "./errors.js";
@@ -119,6 +120,7 @@ function isTerminalStartupError(error: unknown): error is Error {
     error instanceof LegacyDataError ||
     error instanceof StoreCorruptionError ||
     error instanceof StoreConflictError ||
+    error instanceof StoreLockedError ||
     error instanceof LogCorruptionError ||
     error instanceof ManifestCorruptionError ||
     error instanceof DurableFormatError
@@ -292,6 +294,7 @@ export class OwnerConnector {
   #attachOwnerGone = false;
   /** Non-retryable startup refusal hit on the latest attempt: suppress automatic retries. */
   #terminalStartup = false;
+  readonly #stateListeners = new Set<() => void>();
   #everConnected = false;
   #watch: { readonly gone: AbortSignal; stop(): void } | null = null;
   #watchIdle: ReturnType<typeof setTimeout> | null = null;
@@ -335,6 +338,24 @@ export class OwnerConnector {
 
   get status(): ConnectorStatus {
     return this.#status;
+  }
+
+  /** Subscribes to connector status / unresponsiveness transitions; returns an unsubscribe function. */
+  subscribeState(listener: () => void): () => void {
+    this.#stateListeners.add(listener);
+    return () => {
+      this.#stateListeners.delete(listener);
+    };
+  }
+
+  #notifyState(): void {
+    for (const listener of [...this.#stateListeners]) {
+      try {
+        listener();
+      } catch {
+        // Isolate subscriber errors so one bad listener cannot disrupt the connector or others.
+      }
+    }
   }
 
   /** Whether this context runs the owner. */
@@ -382,6 +403,7 @@ export class OwnerConnector {
             this.#disarmUnresponsive();
             this.#lastFailure = detail;
             this.#client.giveUp(error.message, error);
+            this.#notifyState();
             this.#options.onUnreachable?.(detail);
             throw error;
           }
@@ -394,6 +416,7 @@ export class OwnerConnector {
           this.#status = "unreachable";
           this.#lastFailure = failure;
           this.#armUnresponsive();
+          this.#notifyState();
           this.#options.onUnreachable?.(failure);
           throw failure;
         }
@@ -502,6 +525,7 @@ export class OwnerConnector {
           (last === null ? "" : `; the last attempt failed: ${last.detail}`),
         new OwnerUnresponsiveError(ms),
       );
+      this.#notifyState();
     }, wait);
   }
 
@@ -598,6 +622,8 @@ export class OwnerConnector {
     if (hosting !== null) this.#stepDown(hosting, "closing");
     this.#broker?.close();
     for (const port of this.#oldBrokers.splice(0)) port.close();
+    this.#notifyState();
+    this.#stateListeners.clear();
   }
 
   // ---- connecting ----
@@ -621,7 +647,10 @@ export class OwnerConnector {
     for (;;) {
       this.#throwIfClosed();
       if (this.#status === "superseded") return;
-      this.#status = "connecting";
+      if (this.#status !== "connecting") {
+        this.#status = "connecting";
+        this.#notifyState();
+      }
       const registeredEpoch = this.#registeredEpoch;
       const answer =
         this.#options.openBroker === null
@@ -643,6 +672,7 @@ export class OwnerConnector {
           // The next deadline counts from now, with the backoff the rounds have reached: a resume
           // is not an answer (B5-p2d review 2, D2).
           this.#silence.roundAt = Date.now();
+          this.#notifyState();
           this.#activity();
           return;
         }
@@ -736,6 +766,7 @@ export class OwnerConnector {
         probeAt: null,
       };
       this.#status = "connected";
+      this.#notifyState();
       this.#activity();
       return true;
     } catch (error) {
@@ -1135,6 +1166,7 @@ export class OwnerConnector {
     // when no compatible connection can ever be made by this client version.
     const detail = "a newer database owner superseded this client; reload this page";
     this.#client.giveUp(detail, new OwnerUnreachableError(detail));
+    this.#notifyState();
     this.#options.onSuperseded?.();
   }
 
@@ -1149,6 +1181,7 @@ export class OwnerConnector {
     }
     this.#stopWatch();
     this.#status = "connecting";
+    this.#notifyState();
     void this.start().catch(() => undefined);
   }
 

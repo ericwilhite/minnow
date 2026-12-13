@@ -58,12 +58,19 @@ export interface NativeBootOptions {
   /** Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (128 MiB). */
   readonly memoryLimitBytes?: number;
   readonly durability?: "strict" | "relaxed";
+  /** Optional IndexedDB backend configuration threaded to `chooseBackend` / backend factories. */
+  readonly indexeddb?: {
+    readonly durability?: "strict" | "relaxed";
+  };
   readonly transactionIdleTimeoutMs?: number;
   readonly signal?: AbortSignal;
 }
 interface ResolvedNativeBootOptions {
   readonly memoryLimitBytes: number;
   readonly durability?: "strict" | "relaxed";
+  readonly indexeddb?: {
+    readonly durability?: "strict" | "relaxed";
+  };
   readonly transactionIdleTimeoutMs?: number;
   readonly signal?: AbortSignal;
 }
@@ -73,6 +80,17 @@ function checkLease(lease: OwnerLease): void {
 function validateDurability(value: unknown): void {
   if (value !== undefined && value !== "strict" && value !== "relaxed")
     throw new TypeError("durability must be strict or relaxed");
+}
+function validateIndexedDbOptions(
+  value: unknown,
+): { readonly durability?: "strict" | "relaxed" } | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new TypeError("indexeddb must be an object");
+  const durability = (value as { readonly durability?: unknown }).durability;
+  if (durability !== undefined && durability !== "strict" && durability !== "relaxed")
+    throw new TypeError("indexeddb.durability must be strict or relaxed");
+  return durability === undefined ? {} : { durability };
 }
 function resolveMemoryLimit(value: unknown): number {
   if (value === undefined) return DEFAULT_MEMORY_LIMIT_BYTES;
@@ -84,6 +102,7 @@ function resolveMemoryLimit(value: unknown): number {
 function validate(options: Omit<NativeBootOptions, "backend">): ResolvedNativeBootOptions {
   const memoryLimitBytes = resolveMemoryLimit(options.memoryLimitBytes);
   validateDurability(options.durability);
+  const indexeddb = validateIndexedDbOptions(options.indexeddb);
   if (
     options.transactionIdleTimeoutMs !== undefined &&
     (!Number.isSafeInteger(options.transactionIdleTimeoutMs) ||
@@ -94,6 +113,7 @@ function validate(options: Omit<NativeBootOptions, "backend">): ResolvedNativeBo
   return {
     memoryLimitBytes,
     ...(options.durability === undefined ? {} : { durability: options.durability }),
+    ...(indexeddb === undefined ? {} : { indexeddb }),
     ...(options.transactionIdleTimeoutMs === undefined
       ? {}
       : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
@@ -833,7 +853,10 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
  * machinery. Entry-point side effects and exported worker barrels remain a cutover step. */
 export async function startNativeOwnerHost(
   init: OwnerHostInit,
-  backendFor: (database: string) => StorageBackend | Promise<StorageBackend>,
+  backendFor: (
+    database: string,
+    options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } },
+  ) => StorageBackend | Promise<StorageBackend>,
   options: Omit<NativeBootOptions, "backend" | "signal">,
   deps: OwnerHostDeps,
 ) {
@@ -847,6 +870,11 @@ export async function startNativeOwnerHost(
   const durability = Object.hasOwn(supplied, "durability")
     ? supplied.durability
     : defaults.durability;
+  const rawIndexedDb =
+    Object.hasOwn(supplied, "indexeddb") && supplied.indexeddb !== undefined
+      ? supplied.indexeddb
+      : defaults.indexeddb;
+  const indexeddb = validateIndexedDbOptions(rawIndexedDb);
   const idle = Object.hasOwn(supplied, "transactionIdleTimeoutMs")
     ? supplied.transactionIdleTimeoutMs
     : defaults.transactionIdleTimeoutMs;
@@ -857,6 +885,7 @@ export async function startNativeOwnerHost(
   const settings = validate({
     memoryLimitBytes,
     ...(durability === undefined ? {} : { durability }),
+    ...(indexeddb === undefined ? {} : { indexeddb }),
     ...(idle === undefined ? {} : { transactionIdleTimeoutMs: idle }),
   }); // Refuse bad settings before the first mutation-authority acquisition.
   interface Fence {
@@ -866,7 +895,10 @@ export async function startNativeOwnerHost(
   }
   const factory: OwnerEngineFactory<Fence> = {
     async openFence(database) {
-      const backend = await backendFor(database);
+      const backend =
+        settings.indexeddb === undefined
+          ? await backendFor(database)
+          : await backendFor(database, { indexeddb: settings.indexeddb });
       return { backend, lease: await backend.acquire(), resources: null };
     },
     async open(fence) {

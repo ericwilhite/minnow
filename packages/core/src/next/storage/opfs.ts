@@ -55,6 +55,7 @@ import {
   OwnerUnresponsiveError,
   isBusyError,
   StoreCorruptionError,
+  StoreLockedError,
   StoreQuotaError,
   type AcquireOptions,
   type OwnerLease,
@@ -624,49 +625,62 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
   return {
     fence: "handle",
     async acquire(acquire: AcquireOptions = {}): Promise<OwnerLease> {
-      const inspect = async (): Promise<OwnerIdentity> => {
+      const timeoutMs = acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
+      const acquireDeadline = Date.now() + timeoutMs;
+      const readInspect = async (): Promise<OwnerIdentity> => {
         await refuseLegacyOpfs(options.directory, options.name, OPFS_FILE_NAMES);
+        await checkExistingFormats(options.directory);
+        let handle: OpfsFileHandleLike;
         try {
-          await checkExistingFormats(options.directory);
-          let handle: OpfsFileHandleLike;
-          try {
-            handle = await options.directory.getFileHandle("epoch", { create: false });
-          } catch (error) {
-            if (errorName(error) === "NotFoundError") return EMPTY_IDENTITY;
-            throw error;
-          }
-          if (handle.getFile !== undefined) {
-            const blob = await handle.getFile();
-            const slots = await Promise.all(
-              [0, 1].map(async (slot) =>
-                decodeOwnerIdentity(
-                  new Uint8Array(
-                    await blob
-                      .slice(
-                        slot * EPOCH_SLOT_BYTES,
-                        slot * EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES,
-                      )
-                      .arrayBuffer(),
-                  ),
+          handle = await options.directory.getFileHandle("epoch", { create: false });
+        } catch (error) {
+          if (errorName(error) === "NotFoundError") return EMPTY_IDENTITY;
+          throw error;
+        }
+        if (handle.getFile !== undefined) {
+          const blob = await handle.getFile();
+          const slots = await Promise.all(
+            [0, 1].map(async (slot) =>
+              decodeOwnerIdentity(
+                new Uint8Array(
+                  await blob
+                    .slice(slot * EPOCH_SLOT_BYTES, slot * EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES)
+                    .arrayBuffer(),
                 ),
               ),
-            );
-            return chooseIdentity(slots, await existingUnused(options.directory)).identity;
-          }
-          const file = await handle.createSyncAccessHandle();
+            ),
+          );
+          return chooseIdentity(slots, await existingUnused(options.directory)).identity;
+        }
+        const file = await handle.createSyncAccessHandle();
+        try {
+          return readIdentity(file, await existingUnused(options.directory)).identity;
+        } finally {
+          closeAll([file]);
+        }
+      };
+      const inspect = async (): Promise<OwnerIdentity> => {
+        let delay = 1;
+        for (;;) {
           try {
-            return readIdentity(file, await existingUnused(options.directory)).identity;
-          } finally {
-            closeAll([file]);
+            return await readInspect();
+          } catch (error) {
+            if (!isBusyError(error)) throw error;
+            // Some engines deny even read-only Blob snapshots while a SAH is held. A names
+            // snapshot supplies only the immutable target hint; owned handles still do the CAS.
+            const held = await options.locks.query?.();
+            const hinted = identityFromNames(options.name, held ?? []);
+            if (hinted !== undefined) return hinted;
+            if (Date.now() + delay > acquireDeadline) {
+              throw acquire.steal === true || held === undefined
+                ? new OwnerUnresponsiveError(timeoutMs)
+                : new StoreLockedError(options.name, timeoutMs, { cause: error });
+            }
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, delay);
+            });
+            delay = Math.min(delay * 2, 100);
           }
-        } catch (error) {
-          if (!isBusyError(error)) throw error;
-          // Some engines deny even read-only Blob snapshots while a SAH is held. A names
-          // snapshot supplies only the immutable target hint; owned handles still do the CAS.
-          const hinted = identityFromNames(options.name, (await options.locks.query?.()) ?? []);
-          if (hinted === undefined)
-            throw new OwnerUnresponsiveError(acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS);
-          return hinted;
         }
       };
       const { authority, opened } = await acquireNative(
@@ -675,8 +689,7 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
         inspect,
         async (expected, next, deadline) => {
           const beforeMutation = () => {
-            if (Date.now() > deadline)
-              throw new OwnerUnresponsiveError(acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS);
+            if (Date.now() > deadline) throw new OwnerUnresponsiveError(timeoutMs);
           };
           let delay = 1;
           for (;;) {
@@ -694,7 +707,11 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
               if (!isBusyError(error)) throw error;
               // A busy open can outlive the pre-fence snapshot while a healthy owner recovers.
               requireIdentity(await inspect(), expected);
-              beforeMutation();
+              if (Date.now() + delay > deadline) {
+                throw acquire.steal === true
+                  ? new OwnerUnresponsiveError(timeoutMs)
+                  : new StoreLockedError(options.name, timeoutMs, { cause: error });
+              }
               await new Promise<void>((resolve) => {
                 setTimeout(resolve, delay);
               });

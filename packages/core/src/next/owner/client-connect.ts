@@ -7,18 +7,40 @@ import {
   type ConnectorOptions,
   type OwnerHandle,
 } from "./connector.js";
-import { MinnowDatabaseClient } from "./database-client.js";
+import { MinnowDatabaseClient, type ClientLifecycle } from "./database-client.js";
 import { ClientClosedError, OwnerUnreachableError } from "./errors.js";
 import type { ClientStatus } from "./api.js";
 export interface NativeClientConnectionOptions extends Omit<ConnectorOptions, "client"> {
   readonly protocolOptions?: ProtocolClientOptions;
   readonly onOwnerError?: ProtocolClient["onOwnerError"];
+  /** Called whenever the derived `ClientStatus` transitions to a different value. */
+  readonly onStatusChange?: (status: ClientStatus) => void;
   /** Explicit null suppresses page listeners (e.g. a host which relays them itself). */
   readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;
 }
+
+const clientStatusSubscribers = new WeakMap<
+  MinnowDatabaseClient,
+  (listener: (status: ClientStatus) => void) => () => void
+>();
+
+/**
+ * Subscribes to derived `ClientStatus` transitions on a client created by `connectNativeClient`.
+ * Listeners are deduped (only called when the status changes) and errors thrown by one listener
+ * are isolated from the connector and other listeners.
+ */
+export function subscribeClientStatus(
+  client: MinnowDatabaseClient,
+  listener: (status: ClientStatus) => void,
+): () => void {
+  const subscribe = clientStatusSubscribers.get(client);
+  if (subscribe === undefined) throw new TypeError("Client was not created by connectNativeClient");
+  return subscribe(listener);
+}
+
 /** A single existing protocol/election state machine; never a second dispatcher or executor. */
 export function connectNativeClient(options: NativeClientConnectionOptions): MinnowDatabaseClient {
-  const { protocolOptions, onOwnerError, lifecycleTarget, ...input } = options;
+  const { protocolOptions, onOwnerError, onStatusChange, lifecycleTarget, ...input } = options;
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
   const protocol = new ProtocolClient({
     ...protocolOptions,
@@ -118,6 +140,29 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
     if (protocol.gaveUp) return "unresponsive";
     return protocol.ownerId === null ? "connecting" : "reconnecting";
   };
+  const statusListeners = new Set<(status: ClientStatus) => void>();
+  if (onStatusChange !== undefined) statusListeners.add(onStatusChange);
+  let lastStatus: ClientStatus = status();
+  const notifyStatus = () => {
+    const next = status();
+    if (next === lastStatus) return;
+    lastStatus = next;
+    for (const listener of [...statusListeners]) {
+      try {
+        listener(next);
+      } catch {
+        // Isolate subscriber errors so one bad listener cannot break the client or other listeners.
+      }
+    }
+  };
+  const unsubState = connector.subscribeState(notifyStatus);
+  const subscribeStatus = (listener: (status: ClientStatus) => void): (() => void) => {
+    if (closed || connector.status === "closed") return () => undefined;
+    statusListeners.add(listener);
+    return () => {
+      statusListeners.delete(listener);
+    };
+  };
   const ready = async () => {
     if (isClosed()) throw new ClientClosedError();
     if (connector.status !== "connected") await connector.start();
@@ -125,19 +170,26 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
     if (connector.status !== "connected" || !protocol.connected)
       throw new OwnerUnreachableError("no compatible native owner connected");
   };
-  return new MinnowDatabaseClient(protocol, {
+  const lifecycle: ClientLifecycle = {
     get ready() {
       return ready();
     },
     status,
+    subscribeStatus,
     async close() {
       closed = true;
+      notifyStatus();
+      unsubState();
       unlisten();
       connector.close();
+      statusListeners.clear();
       // No later owner start is allowed. Pending construction reserved its token before
       // calling out, so even reentrant close cannot miss a late returned native handle.
       while (lifetimes.size) await Promise.allSettled([...lifetimes]);
       if (failure) throw failure.reason;
     },
-  });
+  };
+  const client = new MinnowDatabaseClient(protocol, lifecycle);
+  clientStatusSubscribers.set(client, subscribeStatus);
+  return client;
 }
