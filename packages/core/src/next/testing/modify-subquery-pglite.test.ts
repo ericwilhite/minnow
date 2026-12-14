@@ -610,13 +610,21 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       );
     }
 
-    // 5. Top-level unqualified WHERE predicate filters correlation probes before MINNOW_SINGLE_VALUE
+    // 5. Unqualified WHERE predicate filters correlation probes regardless of projection order or nesting
     await runParameterizedDiff(
       "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t WHERE id = 2",
       [2],
     );
+    await runParameterizedDiff(
+      "SELECT id, (SELECT MAX(x) FROM u WHERE u.k = t.id) AS a, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t WHERE id = 2",
+      [2],
+    );
+    await runParameterizedDiff(
+      "SELECT sub.id, sub.b FROM (SELECT id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t WHERE id = 2) sub",
+      [2],
+    );
 
-    // 6. Post-LIMIT expression evaluation (outer derived wrappers evaluate after LIMIT; same-block expressions evaluate before Sort/LIMIT)
+    // 6. Post-LIMIT vs pre-LIMIT expression evaluation boundary and LIMIT 0/-1 bound precedence
     for (const limit of [2, -1] as const) {
       await runParameterizedDiff(
         "SELECT id, (SELECT SUM(1 / (s.x - 100))::INT FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS sum_inv FROM t ORDER BY id",
@@ -627,8 +635,18 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "SELECT id, (SELECT 1 / (s.x - 100) FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS inv FROM t ORDER BY id",
       [1],
     );
+    for (const limit of [0, -1, 1] as const) {
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) RETURNING id, v",
+        [limit],
+      );
+    }
     await runParameterizedDiff(
-      "SELECT id, (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) AS inv FROM t ORDER BY id",
+      "DELETE FROM t WHERE (SELECT s.y + 1 FROM (SELECT 1 / (x - 100) AS y FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1) s) >= 0 RETURNING id",
+      [],
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT SUM(s.y) FROM (SELECT 1 / (x - 100) AS y FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) >= 0 RETURNING id",
       [1],
     );
 
@@ -665,6 +683,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "SELECT t.id, (SELECT COUNT(*) FROM (SELECT MAX(x) AS y FROM u WHERE u.k = t.id LIMIT $1) s) FROM t ORDER BY t.id",
           [2],
+        ],
+        [
+          "DELETE FROM t WHERE (SELECT 42 FROM (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) s) IS NULL RETURNING id",
+          [1],
         ],
         [
           "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s",
