@@ -3603,11 +3603,35 @@ function decorrelateExistsWithProbes(
   );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, references);
+  const innerAliases = new Set([inner.base.alias, ...inner.joins.map((join) => join.alias)]);
+  const anyJoinRefsOuter = inner.joins.some((join) => {
+    const refs: string[] = [];
+    collectExpressionOutsideReferences(join.left, innerAliases, refs);
+    collectExpressionOutsideReferences(join.right, innerAliases, refs);
+    if (join.on !== undefined) {
+      collectExpressionOutsideReferences(join.on, innerAliases, refs);
+    }
+    return refs.some((reference) => scope.has(reference.split(".")[0] ?? ""));
+  });
+  if (anyJoinRefsOuter && inner.joins.some((join) => join.full === true)) {
+    throw new TypeError(
+      "Correlated outer references in JOIN ON with FULL JOIN of a subquery are not supported",
+    );
+  }
   replacePlanReferences(
     inner,
     new Map(references.map((reference, index) => [reference, probeReferences[index] ?? null])),
   );
-  inner.joins.push(crossJoinPlan({ table: probesAlias, alias: probesAlias, derived: probes }));
+  const probeJoinSource = crossJoinPlan({
+    table: probesAlias,
+    alias: probesAlias,
+    derived: probes,
+  });
+  if (anyJoinRefsOuter) {
+    inner.joins.unshift(probeJoinSource);
+  } else {
+    inner.joins.push(probeJoinSource);
+  }
 
   const flagsAlias = nextAlias();
   const flags: CompiledQuery = {
@@ -3686,13 +3710,47 @@ function replaceExpressionReferences(
   return rewrite(expression);
 }
 
+function filterScopedReplacements(
+  replacements: ReadonlyMap<string, Expression | null>,
+  shadowedAliases: ReadonlySet<string>,
+): ReadonlyMap<string, Expression | null> {
+  for (const key of replacements.keys()) {
+    const dot = key.indexOf(".");
+    if (dot !== -1 && shadowedAliases.has(key.slice(0, dot))) {
+      return new Map(
+        [...replacements].filter(([ref]) => {
+          const i = ref.indexOf(".");
+          return i === -1 || !shadowedAliases.has(ref.slice(0, i));
+        }),
+      );
+    }
+  }
+  return replacements;
+}
+
 /** Rebinds qualified references everywhere below one plan without touching the probe definition. */
 function replacePlanReferences(
   block: CompiledQuery,
   replacements: ReadonlyMap<string, Expression | null>,
 ): void {
-  mapBlockExpressions(block, (expression) => replaceExpressionReferences(expression, replacements));
-  forEachNestedBlock(block, (nested) => replacePlanReferences(nested, replacements));
+  const localAliases = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
+  const scoped = filterScopedReplacements(replacements, localAliases);
+  if (scoped.size > 0) {
+    mapBlockExpressions(block, (expression) => replaceExpressionReferences(expression, scoped));
+  }
+  for (const source of [block.base, ...block.joins]) {
+    const sourceReplacements = source.lateral === true ? scoped : replacements;
+    if (sourceReplacements.size === 0) continue;
+    if (source.derived !== undefined) replacePlanReferences(source.derived, sourceReplacements);
+    source.union?.blocks.forEach((member) => replacePlanReferences(member, sourceReplacements));
+    if (source.windowed !== undefined) {
+      replacePlanReferences(source.windowed.block, sourceReplacements);
+    }
+    if (source.recursive !== undefined) {
+      replacePlanReferences(source.recursive.base, sourceReplacements);
+      replacePlanReferences(source.recursive.step, sourceReplacements);
+    }
+  }
 }
 
 /** Distinct outer key tuples, preserving the FROM joins needed by every referenced source. */
@@ -4070,6 +4128,23 @@ function probeOuterReferences(
   scope: ReadonlySet<string>,
   label: string,
 ): string[] {
+  const localAliases = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
+  const joinRefsOuter = (join: JoinPlan): boolean => {
+    const refs: string[] = [];
+    collectExpressionOutsideReferences(join.left, localAliases, refs);
+    collectExpressionOutsideReferences(join.right, localAliases, refs);
+    if (join.on !== undefined) {
+      collectExpressionOutsideReferences(join.on, localAliases, refs);
+    }
+    return refs.some((reference) => scope.has(reference.split(".")[0] ?? ""));
+  };
+  if (
+    block.joins.some((join) => (join.kind === "left" || join.full === true) && joinRefsOuter(join))
+  ) {
+    throw new TypeError(
+      "Correlated outer references in LEFT or FULL JOIN ON of a subquery are not supported",
+    );
+  }
   const nestedFromRefs: string[] = [];
   for (const source of [block.base, ...block.joins]) {
     if (source.derived !== undefined) {

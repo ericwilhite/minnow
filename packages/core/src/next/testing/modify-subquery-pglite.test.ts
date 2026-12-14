@@ -1552,4 +1552,85 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R14 gaps: preserves inner/derived alias shadowing in probe replacement and refuses correlated outer LEFT/FULL JOIN ON (0A000)", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // P0 #1: nested EXISTS re-declaring alias `t` (`FROM u t`) keeps its local `t.id`.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 WHERE t.id = 2 AND EXISTS (SELECT 1 FROM u t WHERE t.id = 2)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 WHERE t.id = 2 AND EXISTS (SELECT 1 FROM u t WHERE t.id = 2)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 WHERE t.id = 2 AND EXISTS (SELECT 1 FROM u t WHERE t.id = 1)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    // P1 #1: derived FROM source re-declaring alias `t` (`FROM u t`) keeps its local `t.id`.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT t.id AS z FROM u t) d WHERE t.id = 2 AND d.z = 1) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT 1 AS w) e WHERE EXISTS (SELECT 1 FROM (SELECT t.id AS z FROM u t) d WHERE t.id = 2 AND d.z = 1) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    // INNER JOIN ON referencing outer `t.id` inside EXISTS also executes cleanly matching PostgreSQL.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u INNER JOIN u2 c ON u.id = c.id AND t.id = u.id) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    // P1 #2: correlated outer LEFT / FULL JOIN ON inside EXISTS refuses cleanly with 0A000 (never XX000).
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      for (const sql of [
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+      ]) {
+        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      }
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });
