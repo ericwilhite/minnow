@@ -1348,8 +1348,10 @@ function compareDecimals(
   bScale: number,
 ): number | undefined {
   if (aCoeff === 0n && bCoeff === 0n) return 0;
-  if (aCoeff <= 0n && bCoeff > 0n) return -1;
-  if (aCoeff >= 0n && bCoeff < 0n) return 1;
+  if (aCoeff === 0n) return bCoeff > 0n ? -1 : 1;
+  if (bCoeff === 0n) return aCoeff > 0n ? 1 : -1;
+  if (aCoeff < 0n && bCoeff > 0n) return -1;
+  if (aCoeff > 0n && bCoeff < 0n) return 1;
   const diff = aScale - bScale;
   if (Math.abs(diff) <= 1000) {
     const lhs = diff < 0 ? aCoeff * 10n ** BigInt(-diff) : aCoeff;
@@ -1408,6 +1410,7 @@ function evalConstantBoolExpr(expr: ScalarExpr): boolean | null | undefined {
       let sawNull = false;
       let sawUnknown = false;
       for (const arg of expr.args) {
+        if (zeroSourceMayError(arg)) return undefined;
         const v = evalConstantBoolExpr(arg);
         if (v === false) return false;
         if (v === undefined) sawUnknown = true;
@@ -1419,6 +1422,7 @@ function evalConstantBoolExpr(expr: ScalarExpr): boolean | null | undefined {
       let sawNull = false;
       let sawUnknown = false;
       for (const arg of expr.args) {
+        if (zeroSourceMayError(arg)) return undefined;
         const v = evalConstantBoolExpr(arg);
         if (v === true) return true;
         if (v === undefined) sawUnknown = true;
@@ -1518,29 +1522,42 @@ function isStrictlyFalseExpr(expr: ScalarExpr): boolean {
 }
 
 function zeroSourceMayError(expr: ScalarExpr): boolean {
-  if (evalConstantBoolExpr(expr) !== undefined) return false;
   switch (expr.op) {
     case "literal":
     case "param":
     case "column":
       return false;
     case "call":
-    case "cast":
       return true;
+    case "cast":
+      return zeroSourceMayError(expr.input) || evalConstantBoolExpr(expr) === undefined;
     case "not":
     case "isNull":
       return zeroSourceMayError(expr.arg);
     case "and":
+      for (const arg of expr.args) {
+        if (zeroSourceMayError(arg)) return true;
+        if (evalConstantBoolExpr(arg) === false) return false;
+      }
+      return false;
     case "or":
-      return expr.args.some(zeroSourceMayError);
+      for (const arg of expr.args) {
+        if (zeroSourceMayError(arg)) return true;
+        if (evalConstantBoolExpr(arg) === true) return false;
+      }
+      return false;
     case "compare":
     case "distinctFrom":
       return zeroSourceMayError(expr.left) || zeroSourceMayError(expr.right);
     case "case":
-      return (
-        expr.branches.some((b) => zeroSourceMayError(b.when) || zeroSourceMayError(b.then)) ||
-        (expr.otherwise !== null && zeroSourceMayError(expr.otherwise))
-      );
+      for (const branch of expr.branches) {
+        if (zeroSourceMayError(branch.when)) return true;
+        const cond = evalConstantBoolExpr(branch.when);
+        if (cond === false || cond === null) continue;
+        if (cond === true) return zeroSourceMayError(branch.then);
+        if (zeroSourceMayError(branch.then)) return true;
+      }
+      return expr.otherwise !== null && zeroSourceMayError(expr.otherwise);
     default:
       return true;
   }
@@ -1831,14 +1848,18 @@ function orderInner(
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
   let priorStrictlyFalseOpen = false;
+  let priorZeroErrorOpen = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
     if (conjunct.sources.size === 0) {
-      if (isStrictlyFalseExpr(conjunct.typed.expr)) {
+      if (zeroSourceMayError(conjunct.typed.expr)) {
+        priorZeroErrorOpen = true;
+      } else if (isStrictlyFalseExpr(conjunct.typed.expr)) {
         priorStrictlyFalseOpen = true;
       }
       continue;
     }
+    if (priorZeroErrorOpen) continue;
     if (priorStrictlyFalseOpen) {
       const expr = conjunct.typed.expr;
       const isSimpleColEq =

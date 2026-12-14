@@ -2124,6 +2124,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT v FROM t WHERE '😀' < 'Ｚ' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT v FROM t WHERE 'x' = '\uFEFFx' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT v FROM t WHERE 1.0 = 2.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      // R78: constant-comparison auto-parameterization guard, decimal zero comparison at large
+      // scale, left-to-right zeroSourceMayError in OR, and open-conjunct join error barrier.
+      "UPDATE t SET v = (SELECT v FROM t WHERE 1 / 2 = 1 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE ABS(1) = 2 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE '1'::text::int = 2 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE 1e-1002 < 0.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE (1 / 0 = 0 OR TRUE) AND v = 4) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 1 / 0 = 0 AND b.v + c.v = 4) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }

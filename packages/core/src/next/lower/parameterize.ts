@@ -417,6 +417,36 @@ export function liftedSlotsAreEquivalent(
   /** `expr` is a lifted slot, possibly under widening casts. */
   const liftedOperand = (expr: ScalarExpr): boolean =>
     isLifted(expr) || (widening(expr) && expr.op === "cast" && liftedOperand(expr.input));
+  const exprHasColumn = (expr: ScalarExpr): boolean => {
+    switch (expr.op) {
+      case "column":
+        return true;
+      case "literal":
+      case "param":
+        return false;
+      case "cast":
+        return exprHasColumn(expr.input);
+      case "not":
+      case "isNull":
+        return exprHasColumn(expr.arg);
+      case "compare":
+      case "distinctFrom":
+        return exprHasColumn(expr.left) || exprHasColumn(expr.right);
+      case "and":
+      case "or":
+      case "call":
+        return expr.args.some(exprHasColumn);
+      case "case":
+        return (
+          expr.branches.some((b) => exprHasColumn(b.when) || exprHasColumn(b.then)) ||
+          (expr.otherwise !== null && exprHasColumn(expr.otherwise))
+        );
+      case "like":
+        return exprHasColumn(expr.arg) || exprHasColumn(expr.pattern);
+      default:
+        return true;
+    }
+  };
   let safe = true;
   // Walks every value of the plan; `allowed` marks expressions already judged as permitted uses.
   const allowed = new Set<object>();
@@ -475,7 +505,7 @@ export function liftedSlotsAreEquivalent(
           compare.cmp === "=" &&
           liftedOperand(side) &&
           !liftedOperand(other) &&
-          other.op !== "literal" &&
+          exprHasColumn(other) &&
           sameBase(side.type, other.type)
         )
           permit(side);
