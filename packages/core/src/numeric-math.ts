@@ -317,40 +317,72 @@ function estimateLnDweight(c: bigint, s: number): number {
 }
 
 /**
- * PostgreSQL's 4-NBASE-digit `log10(absA * 10^-as)` estimate used by `power_var`/`power_var_int`
- * when sizing display `rscale` (reads the leading four base-10000 digits, matching both
- * `POWER(3.16228, -2)` -> 17 and `POWER(3.16227766016838, -62)` -> 46).
+ * PostgreSQL 18 `power_var_int` display scale estimate (`src/backend/utils/adt/numeric.c:11534`):
+ * accumulates up to 4 leading base-10000 digits into `f` with decimal power `p`, then computes
+ * `exp * (log10(f) + p)` and `clamp(max(16 - trunc(est), as, bs), 0, 1000)`.
  */
-function pgFourNbaseLog10(absA: bigint, as: number): number {
-  const msdPos = decimalDigitCount(absA) - as - 1;
-  const nweight = Math.floor(msdPos / 4);
-  const shift = 4 * (nweight - 3) + as;
-  const top = shift >= 0 ? absA / 10n ** BigInt(shift) : absA * 10n ** BigInt(-shift);
-  return Math.log10(Number(top) / 1e12) + nweight * 4;
+function pgPowerIntDisplayScale(absA: bigint, as: number, intExp: number, bs: number): number {
+  const digits = decimalDigitCount(absA);
+  const msdPos = digits - as - 1;
+  const weight = Math.floor(msdPos / 4);
+  const minNweight = -Math.ceil(as / 4);
+  let lowestTakenWeight = Math.max(minNweight, weight - 3);
+  const shift = 4 * lowestTakenWeight + as;
+  let top: bigint;
+  let hasLower = false;
+  if (shift >= 0) {
+    const pow = 10n ** BigInt(shift);
+    top = absA / pow;
+    hasLower = absA % pow !== 0n;
+  } else {
+    top = absA * 10n ** BigInt(-shift);
+  }
+  // PostgreSQL `strip_var` strips trailing zero base-10000 digits from `var->digits`.
+  if (!hasLower) {
+    while (lowestTakenWeight < weight && top % 10000n === 0n) {
+      top /= 10000n;
+      lowestTakenWeight += 1;
+    }
+  }
+  const f = Number(top);
+  const p = lowestTakenWeight * 4;
+  return pgNumericDisplayScale(intExp * (Math.log10(f) + p), as, bs);
 }
 
-/** PostgreSQL display `rscale` for `POWER(absA, bc)`, matching `numeric.c`'s 4-NBASE-digit estimate. */
-function pgPowerDisplayScale(
+/**
+ * PostgreSQL 18 `power_var` display scale estimate (`src/backend/utils/adt/numeric.c:11435`):
+ * computes low-precision `ln(absA)` at `max(8 - estimate_ln_dweight(absA), 0)`, multiplies by `b`
+ * at the same scale, converts to double, multiplies by `0.434294481903252`, and truncates.
+ */
+function pgPowerNonIntDisplayScale(
   absA: bigint,
   as: number,
   bc: bigint,
   bs: number,
+  estLn: number,
   estLog10: number,
 ): number {
-  if (!Number.isFinite(estLog10)) return pgNumericDisplayScale(estLog10, as, bs);
-  const digits = decimalDigitCount(absA);
-  const exp10 = digits - 1 - as;
-  const nearOne =
-    (exp10 === 0 || exp10 === -1) &&
-    (() => {
-      const unit = 10n ** BigInt(as);
-      const diff = absA >= unit ? absA - unit : unit - absA;
-      return diff * 10n <= unit;
-    })();
-  if (nearOne) return pgNumericDisplayScale(estLog10, as, bs);
-  const bFloat = decimalToFloatLocal(bc, bs);
-  if (!Number.isFinite(bFloat)) return pgNumericDisplayScale(estLog10, as, bs);
-  return pgNumericDisplayScale(bFloat * pgFourNbaseLog10(absA, as), as, bs);
+  if (Math.abs(estLn) > PG_EXP_OVERFLOW_LN * 1.005) {
+    return estLn < 0
+      ? NUMERIC_MAX_DISPLAY_SCALE
+      : Math.min(NUMERIC_MAX_DISPLAY_SCALE, Math.max(0, as, bs));
+  }
+  const lnDweight = estimateLnDweight(absA, as);
+  const localRscale = Math.max(0, 8 - lnDweight);
+  if (localRscale > 1500) {
+    return pgNumericDisplayScale(estLog10, as, bs);
+  }
+  const lnBase = fixedLn(absA, as, localRscale);
+  // mul_var(&ln_base, exp, &ln_num, local_rscale): exact product rounded to local_rscale.
+  const prod = lnBase * bc;
+  const lnNum = bs > 0 ? roundDecimalCoefficientLocal(prod, localRscale + bs, localRscale) : prod;
+  const val = decimalToFloatLocal(lnNum, localRscale);
+  if (Math.abs(val) > PG_EXP_OVERFLOW_LN * 1.005) {
+    return val < 0
+      ? NUMERIC_MAX_DISPLAY_SCALE
+      : Math.min(NUMERIC_MAX_DISPLAY_SCALE, Math.max(0, as, bs));
+  }
+  return pgNumericDisplayScale(val * 0.434294481903252, as, bs);
 }
 
 /** PostgreSQL display `rscale` for transcendental numeric results. */
@@ -488,26 +520,23 @@ export function numericLogBase(
     NUMERIC_MAX_DISPLAY_SCALE,
     Math.max(0, NUMERIC_MIN_SIG_DIGITS - sweight, bs, xs),
   );
-  // Retain full significant digits for near-1 operands (`dweight < 0`) and large quotients (`sweight > 0`)
-  // so `LOG(1 + 1e-21, 1 + 2e-21)` keeps second-order terms and `LOG(1 + 1e-1021, 2)` never rounds `lnB` to 0.
-  // Round quotient to `rscale + 8` half-away-from-zero before rounding to `rscale`, matching PostgreSQL's
-  // `div_var(..., local_rscale, true)` + `round_var(..., rscale)` in `log_var`.
-  const sigDigits = rscale + Math.max(0, sweight) + 24;
-  const workX = sigDigits + Math.max(0, -xDweight);
-  const workB = sigDigits + Math.max(0, -bDweight);
+  // Exact PostgreSQL 18 `log_var` (`src/backend/utils/adt/numeric.c`):
+  //   ln_base_rscale = Max(rscale + result_dweight - ln_base_dweight + 8, 0)
+  //   ln_num_rscale  = Max(rscale + result_dweight - ln_num_dweight + 8, 0)
+  //   div_var_fast(&ln_num, &ln_base, result, rscale, true)
+  const workB = Math.max(0, rscale + sweight - bDweight + 8);
+  const workX = Math.max(0, rscale + sweight - xDweight + 8);
   const lnX = fixedLn(xc, xs, workX);
   const lnB = fixedLn(bc, bs, workB);
   if (lnB === 0n) return DIV_ZERO_ERR;
-  const localScale = rscale + 12;
-  const shift = localScale + workB - workX;
+  const shift = rscale + workB - workX;
   const num = shift >= 0 ? lnX * 10n ** BigInt(shift) : lnX;
   const den = shift >= 0 ? lnB : lnB * 10n ** BigInt(-shift);
   const q0 = num / den;
   const rem = num - q0 * den;
   const absRem = rem < 0n ? -rem : rem;
   const absDen = den < 0n ? -den : den;
-  const q = absRem * 2n >= absDen ? q0 + (num < 0n === den < 0n ? 1n : -1n) : q0;
-  const val = roundDecimalCoefficientLocal(q, localScale, rscale);
+  const val = absRem * 2n >= absDen ? q0 + (num < 0n === den < 0n ? 1n : -1n) : q0;
   return okCheckedDecimal(val, rscale);
 }
 
@@ -585,9 +614,13 @@ export function numericPower(
   }
   const { estLn, estLog10 } = est;
   if (estLog10 > NUMERIC_MAX_INTEGER_DIGITS + 0.001) return OVERFLOW_ERR;
-  const rscale = pgPowerDisplayScale(absA, as, bc, bs, estLog10);
-  if (isIntExp) {
-    const intExp = bc / 10n ** BigInt(bs);
+  const intExp = isIntExp ? bc / 10n ** BigInt(bs) : undefined;
+  const usesIntFastPath =
+    intExp !== undefined && intExp >= -2_147_483_648n && intExp <= 2_147_483_647n;
+  const rscale = usesIntFastPath
+    ? pgPowerIntDisplayScale(absA, as, Number(intExp), bs)
+    : pgPowerNonIntDisplayScale(absA, as, bc, bs, estLn, estLog10);
+  if (usesIntFastPath) {
     if (intExp === 0n) return okDecimal(10n ** BigInt(rscale), rscale);
     const [effA, effS] = stripTrailingZeros(absA, as);
     const absExp = intExp < 0n ? -intExp : intExp;
@@ -605,21 +638,19 @@ export function numericPower(
       if (negative) coeff = -coeff;
       return okCheckedDecimal(coeff, rscale);
     }
-    if (intExp >= -2_147_483_648n && intExp <= 2_147_483_647n) {
-      const resIntDigits = Math.max(0, Math.ceil(estLog10));
-      const work = rscale + resIntDigits + Math.ceil(Math.log10(Number(absExp) + 2)) + 24;
-      let raw: bigint;
-      if (intExp > 0n) {
-        raw = fixedPowInt(effA, effS, absExp, work);
-      } else {
-        const num = 10n ** BigInt(work + effS);
-        const recip = (2n * num + effA) / (2n * effA);
-        raw = fixedPowInt(recip, work, absExp, work);
-      }
-      let coeff = roundDecimalCoefficientLocal(raw, work, rscale);
-      if (negative) coeff = -coeff;
-      return okCheckedDecimal(coeff, rscale);
+    const resIntDigits = Math.max(0, Math.ceil(estLog10));
+    const work = rscale + resIntDigits + Math.ceil(Math.log10(Number(absExp) + 2)) + 24;
+    let raw: bigint;
+    if (intExp > 0n) {
+      raw = fixedPowInt(effA, effS, absExp, work);
+    } else {
+      const num = 10n ** BigInt(work + effS);
+      const recip = (2n * num + effA) / (2n * effA);
+      raw = fixedPowInt(recip, work, absExp, work);
     }
+    let coeff = roundDecimalCoefficientLocal(raw, work, rscale);
+    if (negative) coeff = -coeff;
+    return okCheckedDecimal(coeff, rscale);
   }
   // Non-integer (or out-of-int4 integer) exponent uses ln/exp with PostgreSQL's 6000 ln guard.
   // Allow a ±1 margin around 6000 for float estimation, then check the exact `prod` against 6000.
