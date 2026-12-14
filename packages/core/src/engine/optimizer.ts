@@ -973,12 +973,8 @@ function runJoinScopeAndCorrelation(
     const rewriteLocal = makeRewrite(local, false);
     for (const item of block.select) item.expression = rewriteLocal(item.expression);
     for (const predicate of block.predicates) {
-      const { scope: predScope, aliases: predAliases } = predicateScope(
-        allBlockSources,
-        local,
-        predicate,
-      );
-      const rewritePred = predAliases === undefined ? rewriteLocal : makeRewrite(predScope, false);
+      const { scope: predScope } = predicateScope(allBlockSources, local, predicate);
+      const rewritePred = makeRewrite(predScope, predScope.allKnown && blockHasSubqueries(block));
       predicate.left = rewritePred(predicate.left);
       predicate.right = rewritePred(predicate.right);
     }
@@ -3283,7 +3279,8 @@ function scalarShape(inner: CompiledQuery): ScalarShape {
       rows.having.length > 0 ||
       rows.orderBy.length > 0 ||
       blockHasRowWindow(rows) ||
-      rows.distinctWildcard === true
+      rows.distinctWildcard === true ||
+      derived.select.some((selectItem) => selectItem.expression.kind === "wildcard")
     ) {
       break;
     }
@@ -3293,7 +3290,12 @@ function scalarShape(inner: CompiledQuery): ScalarShape {
       derived.having.length > 0 ||
       derived.select.some((selectItem) => hasAggregate(selectItem.expression));
     if (derivedAgg) {
-      if (outerAgg || derived.groupBy.length > 0 || derived.having.length > 0) {
+      if (
+        outerAgg ||
+        derived.groupBy.length > 0 ||
+        derived.having.length > 0 ||
+        (blockHasRowWindow(derived) && expression.kind !== "column")
+      ) {
         break;
       }
       const inlined = inlineDerivedProjection(expression, rows.base.alias, derived);
@@ -3310,6 +3312,22 @@ function scalarShape(inner: CompiledQuery): ScalarShape {
     if (blockHasRowWindow(derived)) {
       windowDerived = { alias: rows.base.alias };
       rows = derived;
+      break;
+    }
+    // Do not inline across a non-window derived block if `expression` references an outer alias
+    // that `derived` locally shadows (e.g. `SELECT s.y + t.id FROM (SELECT x AS y FROM u t ...) s`).
+    const derivedLocalAliases = new Set([
+      derived.base.alias,
+      ...derived.joins.map((join) => join.alias),
+    ]);
+    const outerRefsInExpr: string[] = [];
+    collectExpressionOutsideReferences(expression, new Set([rows.base.alias]), outerRefsInExpr);
+    if (
+      outerRefsInExpr.some((ref) => {
+        const dot = ref.indexOf(".");
+        return dot !== -1 && derivedLocalAliases.has(ref.slice(0, dot));
+      })
+    ) {
       break;
     }
     expression = inlineDerivedProjection(expression, rows.base.alias, derived);
@@ -3410,11 +3428,26 @@ function decorrelateGeneralScalar(
       ? shape.expression
       : inlineDerivedProjection(shape.expression, shape.windowDerived.alias, rows);
   const expressionOutside: string[] = [];
-  collectExpressionOutsideReferences(
-    inlinedShapeExpression,
-    new Set([rows.base.alias, ...rows.joins.map((join) => join.alias)]),
-    expressionOutside,
-  );
+  const innerSourceAliases = new Set([rows.base.alias, ...rows.joins.map((join) => join.alias)]);
+  if (shape.windowDerived === undefined) {
+    collectExpressionOutsideReferences(shape.expression, innerSourceAliases, expressionOutside);
+  } else {
+    // Outer references in `shape.expression` live in the outer wrapper's scope (`{ s }`), NOT in
+    // `rows`'s scope — so an outer `t.id` is still recognized as an outer reference even if `rows`
+    // locally aliases a table as `t` (`FROM u t`). References inside `rows.select` live in `rows`'s scope.
+    collectExpressionOutsideReferences(
+      shape.expression,
+      new Set([shape.windowDerived.alias]),
+      expressionOutside,
+    );
+    for (const selectItem of rows.select) {
+      collectExpressionOutsideReferences(
+        selectItem.expression,
+        innerSourceAliases,
+        expressionOutside,
+      );
+    }
+  }
   const probeLifted =
     forceProbeLifted ||
     expressionOutside.length > 0 ||
@@ -3442,11 +3475,10 @@ function decorrelateGeneralScalar(
       references.map((reference, index) => [reference, probeReferences[index] ?? null]),
     );
     replacePlanReferences(rows, replacements);
-    const shapeScope = new Set([
-      rows.base.alias,
-      ...rows.joins.map((join) => join.alias),
-      ...(shape.windowDerived === undefined ? [] : [shape.windowDerived.alias]),
-    ]);
+    // For `windowDerived`, `shape.expression` only shadows the derived alias (`s`), never
+    // `rows`'s internal table aliases (`u t`), so outer `t.id` rewrites to its probe column.
+    const shapeScope =
+      shape.windowDerived === undefined ? innerSourceAliases : new Set([shape.windowDerived.alias]);
     const shapeReplacements = filterScopedReplacements(replacements, shapeScope);
     if (shapeReplacements.size > 0) {
       shape.expression = replaceExpressionReferences(shape.expression, shapeReplacements);
@@ -3609,124 +3641,255 @@ function decorrelateGeneralScalar(
         ],
       };
 
-  // Short-circuit `rawRows` before projecting inner expressions when LIMIT is 0 or negative
-  // (or OFFSET is negative), so eager inner errors like 1/0 never mask NULL (LIMIT 0) or
-  // 2201W/2201X bound errors from `guardParameterizedScalarBounds`.
-  const rawBoundGuards: Predicate[] = [];
+  // Short-circuit inner predicates and projections when LIMIT is 0 or negative (or OFFSET is
+  // negative), wrapping inner predicates in CASE so vectorized AND / scan pushdown cannot evaluate
+  // eager inner errors like 1/(x-100) before NULL (LIMIT 0) or 2201W/2201X bound errors.
+  const boundConditions: Expression[] = [];
   if (declaredTypesActive()) {
     if (rows.limit === 0) {
-      rawBoundGuards.push({
-        left: { kind: "literal", value: 1 },
-        operator: "=",
-        right: { kind: "literal", value: 0 },
-      });
+      boundConditions.push({ kind: "literal", value: false });
     } else if (rows.limitParameter !== undefined) {
-      rawBoundGuards.push({
+      boundConditions.push({
+        kind: "logical",
+        operator: "or",
         left: {
-          kind: "logical",
-          operator: "or",
-          left: {
-            kind: "condition",
-            operator: "IS NULL",
-            left: { kind: "parameter", index: rows.limitParameter },
-            right: { kind: "literal", value: null },
-          },
-          right: {
-            kind: "condition",
-            operator: ">",
-            left: { kind: "parameter", index: rows.limitParameter },
-            right: { kind: "literal", value: 0 },
-          },
+          kind: "condition",
+          operator: "IS NULL",
+          left: { kind: "parameter", index: rows.limitParameter },
+          right: { kind: "literal", value: null },
         },
-        operator: "IS TRUE",
-        right: { kind: "literal", value: true },
+        right: {
+          kind: "condition",
+          operator: ">",
+          left: { kind: "parameter", index: rows.limitParameter },
+          right: { kind: "literal", value: 0 },
+        },
       });
     }
     if (rows.offsetParameter !== undefined) {
-      rawBoundGuards.push({
+      boundConditions.push({
+        kind: "logical",
+        operator: "or",
         left: {
-          kind: "logical",
-          operator: "or",
-          left: {
-            kind: "condition",
-            operator: "IS NULL",
-            left: { kind: "parameter", index: rows.offsetParameter },
-            right: { kind: "literal", value: null },
-          },
-          right: {
-            kind: "condition",
-            operator: ">=",
-            left: { kind: "parameter", index: rows.offsetParameter },
-            right: { kind: "literal", value: 0 },
-          },
+          kind: "condition",
+          operator: "IS NULL",
+          left: { kind: "parameter", index: rows.offsetParameter },
+          right: { kind: "literal", value: null },
         },
-        operator: "IS TRUE",
-        right: { kind: "literal", value: true },
+        right: {
+          kind: "condition",
+          operator: ">=",
+          left: { kind: "parameter", index: rows.offsetParameter },
+          right: { kind: "literal", value: 0 },
+        },
       });
     }
   }
+  const boundCondition: Expression | undefined = boundConditions.reduce<Expression | undefined>(
+    (acc, cond) =>
+      acc === undefined ? cond : { kind: "logical", operator: "and", left: acc, right: cond },
+    undefined,
+  );
+  const guardInnerPredicates = (predicates: readonly Predicate[]): Predicate[] => {
+    if (boundCondition === undefined) return [...predicates];
+    if (predicates.length === 0) {
+      return [
+        {
+          left: clonePlanTree(boundCondition),
+          operator: "IS TRUE",
+          right: { kind: "literal", value: true },
+        },
+      ];
+    }
+    return predicates.map((predicate) => ({
+      left: {
+        kind: "case",
+        branches: [
+          {
+            when: clonePlanTree(boundCondition),
+            then:
+              predicate.operator === "IS TRUE"
+                ? predicate.left
+                : {
+                    kind: "condition",
+                    operator: predicate.operator,
+                    left: predicate.left,
+                    right: predicate.right,
+                    ...(predicate.escape === undefined ? {} : { escape: predicate.escape }),
+                  },
+          },
+        ],
+        otherwise: { kind: "literal", value: false },
+      },
+      operator: "IS TRUE",
+      right: { kind: "literal", value: true },
+    }));
+  };
 
   const innerRowsAlias = nextAlias();
-  const rawRows: CompiledQuery = {
-    sql: "(correlated scalar input rows)",
-    base: rows.base,
-    joins: rows.joins,
-    select: [
-      ...(probeLifted ? probeReferences : keys.map((key) => key.inner)).map(
-        (expression, index) => ({
+  const deferInnerEval =
+    declaredTypesActive() &&
+    !probeLifted &&
+    !projected.some((item) => expressionHasAnySubquery(item.expression)) &&
+    !rows.predicates.some(
+      (predicate) =>
+        expressionHasAnySubquery(predicate.left) || expressionHasAnySubquery(predicate.right),
+    );
+  let rawRows: CompiledQuery;
+  let matched: CompiledQuery;
+  if (deferInnerEval) {
+    // Evaluate inner predicates and projected expressions on `matched` AFTER joining with
+    // `probes`, so unmatched inner keys and filtered-out outer probes never trigger eager 22012.
+    const rawColAliases = new Map<string, string>();
+    const rawColItems: Array<{ expression: Expression; alias: string }> = [];
+    let rawColSeq = 0;
+    const remapInnerExpr = (expression: Expression): Expression => {
+      if (expression.kind === "column") {
+        let alias = rawColAliases.get(expression.reference);
+        if (alias === undefined) {
+          alias = correlationInputAlias(100000 + rawColSeq++);
+          rawColAliases.set(expression.reference, alias);
+          rawColItems.push({ expression: clonePlanTree(expression), alias });
+        }
+        return { kind: "column", reference: `${innerRowsAlias}.${alias}` };
+      }
+      return mapChildExpressions(expression, remapInnerExpr);
+    };
+    const matchedProjected = projected.map(({ expression, alias }) => ({
+      expression: remapInnerExpr(expression),
+      alias,
+    }));
+    const matchedPredicates = guardInnerPredicates(
+      rows.predicates.map((predicate) => ({
+        ...predicate,
+        left: remapInnerExpr(predicate.left),
+        right: remapInnerExpr(predicate.right),
+      })),
+    );
+    const boundValidationFields = {
+      ...(boundCondition !== undefined && rows.limitParameter !== undefined
+        ? { limitValidationParameters: [rows.limitParameter] }
+        : {}),
+      ...(boundCondition !== undefined && rows.offsetParameter !== undefined
+        ? { offsetValidationParameters: [rows.offsetParameter] }
+        : {}),
+    };
+    rawRows = {
+      sql: "(correlated scalar input rows)",
+      base: rows.base,
+      joins: rows.joins,
+      select: [
+        ...keys.map((key, index) => ({
+          expression: key.inner,
+          alias: correlationKeyAlias(index),
+        })),
+        ...rawColItems,
+      ],
+      // Mirror outer probe range predicates onto inner keys for index pruning, and short-circuit
+      // scanning completely when LIMIT is 0 / negative or OFFSET is negative.
+      predicates: [
+        ...(boundCondition === undefined
+          ? []
+          : [
+              {
+                left: clonePlanTree(boundCondition),
+                operator: "IS TRUE" as const,
+                right: { kind: "literal" as const, value: true },
+              },
+            ]),
+        ...mirrorPredicatesThroughKeys(probes.predicates, keys),
+      ],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+      ...boundValidationFields,
+    };
+    matched = {
+      sql: "(correlated scalar matched probes)",
+      base: { table: probesAlias, alias: probesAlias, derived: probes },
+      joins: [
+        generalCorrelationJoin(
+          innerRowsAlias,
+          rawRows,
+          correlationKeyColumns(innerRowsAlias, keys),
+          probeReferences,
+          keys.map(({ operator }) => operator),
+        ),
+      ],
+      select: [
+        ...probeReferences.map((expression, index) => ({
           expression,
           alias: correlationKeyAlias(index),
-        }),
-      ),
-      ...projected,
-    ],
-    // Every inner row must equal a surviving probe on the keys, so what the probe block filters
-    // on its key columns filters the inner scan too: the range on the outer key becomes a
-    // range on the inner key, and the scan prunes blocks by it instead of reading the table.
-    predicates: [
-      ...rawBoundGuards,
-      ...rows.predicates,
-      ...(probeLifted ? [] : mirrorPredicatesThroughKeys(probes.predicates, keys)),
-    ],
-    groupBy: [],
-    having: [],
-    orderBy: [],
-    ...(rawBoundGuards.length > 0 && rows.limitParameter !== undefined
-      ? { limitValidationParameters: [rows.limitParameter] }
-      : {}),
-    ...(rawBoundGuards.length > 0 && rows.offsetParameter !== undefined
-      ? { offsetValidationParameters: [rows.offsetParameter] }
-      : {}),
-  };
-  const matched: CompiledQuery = probeLifted
-    ? rawRows
-    : {
-        sql: "(correlated scalar matched probes)",
-        base: { table: probesAlias, alias: probesAlias, derived: probes },
-        joins: [
-          generalCorrelationJoin(
-            innerRowsAlias,
-            rawRows,
-            correlationKeyColumns(innerRowsAlias, keys),
-            probeReferences,
-            keys.map(({ operator }) => operator),
-          ),
-        ],
-        select: [
-          ...probeReferences.map((expression, index) => ({
+        })),
+        ...matchedProjected,
+      ],
+      predicates: matchedPredicates,
+      groupBy: [],
+      having: [],
+      orderBy: [],
+      ...boundValidationFields,
+    };
+  } else {
+    rawRows = {
+      sql: "(correlated scalar input rows)",
+      base: rows.base,
+      joins: rows.joins,
+      select: [
+        ...(probeLifted ? probeReferences : keys.map((key) => key.inner)).map(
+          (expression, index) => ({
             expression,
             alias: correlationKeyAlias(index),
-          })),
-          ...projected.map(({ alias }) => ({
-            expression: { kind: "column" as const, reference: `${innerRowsAlias}.${alias}` },
-            alias,
-          })),
-        ],
-        predicates: [],
-        groupBy: [],
-        having: [],
-        orderBy: [],
-      };
+          }),
+        ),
+        ...projected,
+      ],
+      // Every inner row must equal a surviving probe on the keys, so what the probe block filters
+      // on its key columns filters the inner scan too: the range on the outer key becomes a
+      // range on the inner key, and the scan prunes blocks by it instead of reading the table.
+      predicates: [
+        ...guardInnerPredicates(rows.predicates),
+        ...(probeLifted ? [] : mirrorPredicatesThroughKeys(probes.predicates, keys)),
+      ],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+      ...(boundCondition !== undefined && rows.limitParameter !== undefined
+        ? { limitValidationParameters: [rows.limitParameter] }
+        : {}),
+      ...(boundCondition !== undefined && rows.offsetParameter !== undefined
+        ? { offsetValidationParameters: [rows.offsetParameter] }
+        : {}),
+    };
+    matched = probeLifted
+      ? rawRows
+      : {
+          sql: "(correlated scalar matched probes)",
+          base: { table: probesAlias, alias: probesAlias, derived: probes },
+          joins: [
+            generalCorrelationJoin(
+              innerRowsAlias,
+              rawRows,
+              correlationKeyColumns(innerRowsAlias, keys),
+              probeReferences,
+              keys.map(({ operator }) => operator),
+            ),
+          ],
+          select: [
+            ...probeReferences.map((expression, index) => ({
+              expression,
+              alias: correlationKeyAlias(index),
+            })),
+            ...projected.map(({ alias }) => ({
+              expression: { kind: "column" as const, reference: `${innerRowsAlias}.${alias}` },
+              alias,
+            })),
+          ],
+          predicates: [],
+          groupBy: [],
+          having: [],
+          orderBy: [],
+        };
+  }
 
   const kept = grouped && !windowBeforeAggregate ? aggregateRowKept(rows) : true;
   let finalRows = matched;
