@@ -40,6 +40,7 @@ import {
   recordDiscardedExists,
   recordedJoinScopesOf,
   scalarFunctionNames,
+  scopedAliasesOf,
   splitCondition,
   statementDatetimeNames,
   volatileScalarFunctionNames,
@@ -3025,7 +3026,13 @@ function decorrelateGeneralScalar(
       references.map((reference, index) => [reference, probeReferences[index] ?? null]),
     );
     replacePlanReferences(rows, replacements);
-    shape.expression = replaceExpressionReferences(shape.expression, replacements);
+    const shapeReplacements = filterScopedReplacements(
+      replacements,
+      new Set([rows.base.alias, ...rows.joins.map((join) => join.alias)]),
+    );
+    if (shapeReplacements.size > 0) {
+      shape.expression = replaceExpressionReferences(shape.expression, shapeReplacements);
+    }
     const source = { table: probesAlias, alias: probesAlias, derived: probes };
     const missingProbe: Expression = { kind: "literal", value: null };
     const keyProbes = keys.map((key) => {
@@ -3732,18 +3739,26 @@ function filterScopedReplacements(
   return replacements;
 }
 
-function visibleAliasesAtJoinStep(block: CompiledQuery, index: number): Set<string> {
+function scopedAliasesSet(node: object): ReadonlySet<string> | undefined {
+  const aliases = scopedAliasesOf(node);
+  return aliases === undefined ? undefined : new Set(aliases);
+}
+
+function visibleAliasesAtJoinStep(block: CompiledQuery, index: number): ReadonlySet<string> {
+  const join = block.joins[index];
+  const recorded = join === undefined ? undefined : scopedAliasesSet(join);
+  if (recorded !== undefined) return recorded;
   let commaWindowStart = -1;
   for (let i = 0; i <= index; i++) {
-    const join = block.joins[i];
-    if (join !== undefined && isCommaJoinBoundary(join)) commaWindowStart = i;
+    const entry = block.joins[i];
+    if (entry !== undefined && isCommaJoinBoundary(entry)) commaWindowStart = i;
   }
   const aliases = new Set<string>();
   if (commaWindowStart < 0) aliases.add(block.base.alias);
   const start = commaWindowStart < 0 ? 0 : commaWindowStart;
   for (let i = start; i <= index; i++) {
-    const join = block.joins[i];
-    if (join !== undefined) aliases.add(join.alias);
+    const entry = block.joins[i];
+    if (entry !== undefined) aliases.add(entry.alias);
   }
   return aliases;
 }
@@ -3759,7 +3774,7 @@ function replacePlanReferences(
     for (const item of block.select) {
       item.expression = replaceExpressionReferences(item.expression, scoped);
     }
-    for (const predicate of [...block.predicates, ...block.having]) {
+    for (const predicate of block.having) {
       predicate.left = replaceExpressionReferences(predicate.left, scoped);
       predicate.right = replaceExpressionReferences(predicate.right, scoped);
     }
@@ -3769,6 +3784,14 @@ function replacePlanReferences(
     for (const order of block.orderBy) {
       order.expression = replaceExpressionReferences(order.expression, scoped);
     }
+  }
+  for (const predicate of block.predicates) {
+    const predAliases = scopedAliasesSet(predicate);
+    const predScoped =
+      predAliases === undefined ? scoped : filterScopedReplacements(replacements, predAliases);
+    if (predScoped.size === 0) continue;
+    predicate.left = replaceExpressionReferences(predicate.left, predScoped);
+    predicate.right = replaceExpressionReferences(predicate.right, predScoped);
   }
   for (let i = 0; i < block.joins.length; i++) {
     const join = block.joins[i];
@@ -4171,7 +4194,13 @@ function collectOutsideReferences(
 ): void {
   const scope = new Set([...outer, block.base.alias, ...block.joins.map((join) => join.alias)]);
   for (const item of block.select) collectExpressionOutsideReferences(item.expression, scope, refs);
-  for (const predicate of [...block.predicates, ...block.having]) {
+  for (const predicate of block.predicates) {
+    const predAliases = scopedAliasesSet(predicate);
+    const predScope = predAliases === undefined ? scope : new Set([...outer, ...predAliases]);
+    collectExpressionOutsideReferences(predicate.left, predScope, refs);
+    collectExpressionOutsideReferences(predicate.right, predScope, refs);
+  }
+  for (const predicate of block.having) {
     collectExpressionOutsideReferences(predicate.left, scope, refs);
     collectExpressionOutsideReferences(predicate.right, scope, refs);
   }
@@ -4312,7 +4341,8 @@ function takeCorrelationPredicates(
   const keys: CorrelationKey[] = [];
   const kept: Predicate[] = [];
   for (const predicate of inner.predicates) {
-    const key = correlationComparison(predicate, innerScope, outerScope, comparisons);
+    const predScope = scopedAliasesSet(predicate) ?? innerScope;
+    const key = correlationComparison(predicate, predScope, outerScope, comparisons);
     if (key === undefined) kept.push(predicate);
     else keys.push(key);
   }

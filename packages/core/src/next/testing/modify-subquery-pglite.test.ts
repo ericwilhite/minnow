@@ -1698,4 +1698,100 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R16 gaps: scalar MAX(t.id) local shadowing and parse-time parenthesized JOIN ON / hoisted predicate alias scopes", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // P0 #1: scalar `shape.expression` (`MAX(t.id)`) keeps local `CROSS JOIN u2 t` while earlier
+    // `JOIN ON t.id = u.id` binds to outer `t`.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE (SELECT MAX(t.id) FROM u JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t) = 1 RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE (SELECT MAX(t.id) FROM u JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t) = 1 RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE (SELECT MAX(t.id) FROM u JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t) = 3 RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    // P0 #2: parenthesized inner join `(u JOIN u2 c ON u.id=c.id AND t.id=u.id)` after `u2 t CROSS JOIN`
+    // does not see preceding `u2 t` inside its ON clause; `t.id` binds to outer `t`.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON u.id = c.id AND t.id = u.id)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON u.id = c.id AND t.id = u.id)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    // P0 #3: hoisted parenthesized `ON u.id = c.id AND t.id = u.id` before `CROSS JOIN u2 t`
+    // preserves its parse-time scope `{u, c, b}`, so `t.id` binds to outer `t`.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 WHERE t.id = 2 AND EXISTS (SELECT 1 FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    // P0 #2 LEFT JOIN variant: preceding `u2 t CROSS JOIN (u LEFT JOIN u2 c ON ... AND t.id = u.id)`
+    // must still trigger the outer LEFT JOIN ON 0A000 guard (never bypass into XX000).
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      for (const sql of [
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id) WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id) WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+      ]) {
+        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      }
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

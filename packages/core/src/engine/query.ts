@@ -3763,6 +3763,23 @@ function copyJoinLeftAliases(source: object, target: object): void {
   if (aliases !== undefined) joinLeftAliasesByJoin.set(target, [...aliases]);
 }
 
+const scopedAliasesByNode = new WeakMap<object, readonly string[]>();
+
+/** Records the exact parse-time visible FROM aliases for a JOIN ON clause or hoisted predicate
+ * before parenthesized joins are flattened, surviving clones and AND-splitting. */
+export function markScopedAliases(node: object, aliases: readonly string[]): void {
+  if (aliases.length > 0) scopedAliasesByNode.set(node, [...aliases]);
+}
+
+export function scopedAliasesOf(node: object): readonly string[] | undefined {
+  return scopedAliasesByNode.get(node);
+}
+
+function copyScopedAliases(source: object, target: object): void {
+  const aliases = scopedAliasesByNode.get(source);
+  if (aliases !== undefined) scopedAliasesByNode.set(target, [...aliases]);
+}
+
 const mergedJoinColumnsByJoin = new WeakMap<object, readonly string[]>();
 
 /** Preserves the merged column list of a FULL USING/NATURAL join after `mergeJoinColumns`
@@ -3843,6 +3860,7 @@ function cloneTreeValue(value: unknown): unknown {
   copyCommaJoinBoundary(value, copy);
   copyRecordedJoinScopes(value, copy);
   copyJoinLeftAliases(value, copy);
+  copyScopedAliases(value, copy);
   copyMergedJoinColumns(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
@@ -6643,6 +6661,31 @@ export function foldIdentifierCase(
           markJoinLeftAliases(
             join,
             leftAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+          );
+        }
+        const joinAliases = scopedAliasesOf(join);
+        if (joinAliases !== undefined) {
+          markScopedAliases(
+            join,
+            joinAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+          );
+        }
+        if (join.on !== undefined) {
+          const onAliases = scopedAliasesOf(join.on);
+          if (onAliases !== undefined) {
+            markScopedAliases(
+              join.on,
+              onAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+            );
+          }
+        }
+      }
+      for (const predicate of block.predicates) {
+        const predAliases = scopedAliasesOf(predicate);
+        if (predAliases !== undefined) {
+          markScopedAliases(
+            predicate,
+            predAliases.map((alias) => aliasRenames.get(alias) ?? alias),
           );
         }
       }
@@ -12097,6 +12140,7 @@ class Parser {
           visibleAliases: [...windowAliases],
           hoisted: true,
         });
+        markScopedAliases(onCondition, windowAliases);
         groupConditions.push(onCondition);
         joins.push(crossJoinPlan(operand.base), ...operand.joins);
         rightJoins += operand.rightJoins;
@@ -12136,6 +12180,7 @@ class Parser {
           expr: condition,
           visibleAliases: [...windowAliases],
         });
+        markScopedAliases(condition, windowAliases);
       }
       const merged = using === undefined ? {} : { using };
       let addedJoin: JoinPlan;
@@ -12160,6 +12205,7 @@ class Parser {
           ...merged,
         };
       }
+      if (using === undefined) markScopedAliases(addedJoin, windowAliases);
       if (using !== undefined) markJoinLeftAliases(addedJoin, leftOperandAliases);
       joins.push(addedJoin);
       if (right) {
@@ -12178,7 +12224,7 @@ class Parser {
           base = joinSource;
           // The merged USING columns are the right side's values, which is now the base: the
           // marker stays on the join, whose left owner binding finds in the new base.
-          joins[0] = {
+          const mirrored: JoinPlan = {
             ...previousBase,
             kind: "left",
             left,
@@ -12186,6 +12232,8 @@ class Parser {
             ...(only.on === undefined ? {} : { on: only.on }),
             ...(using === undefined ? {} : { using }),
           };
+          if (using === undefined) markScopedAliases(mirrored, windowAliases);
+          joins[0] = mirrored;
         }
       }
     }
@@ -17212,20 +17260,27 @@ function desugarWindows(
  * boolean expression becomes a single IS TRUE predicate evaluated with three-valued logic.
  */
 export function splitCondition(expression: Expression): Predicate[] {
+  const aliases = scopedAliasesOf(expression);
+  const tag = (predicates: Predicate[]): Predicate[] => {
+    if (aliases !== undefined) {
+      for (const predicate of predicates) markScopedAliases(predicate, aliases);
+    }
+    return predicates;
+  };
   if (expression.kind === "logical" && expression.operator === "and") {
-    return [...splitCondition(expression.left), ...splitCondition(expression.right)];
+    return tag([...splitCondition(expression.left), ...splitCondition(expression.right)]);
   }
   if (expression.kind === "condition") {
-    return [
+    return tag([
       {
         left: expression.left,
         operator: expression.operator,
         right: expression.right,
         ...(expression.escape === undefined ? {} : { escape: expression.escape }),
       },
-    ];
+    ]);
   }
-  return [{ left: expression, operator: "IS TRUE", right: { kind: "literal", value: null } }];
+  return tag([{ left: expression, operator: "IS TRUE", right: { kind: "literal", value: null } }]);
 }
 
 /**
