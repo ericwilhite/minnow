@@ -2625,7 +2625,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               input,
               minimum +
                 arrayQuantifiedCacheBytes(jsonExprCache, runtime.params) +
-                slots * (jsonWidths.get(runtime) ?? 1),
+                slots * (jsonWidths.get(runtime) ?? 1) +
+                fts.extra(runtime, rel.id),
               BATCH_ROWS,
               (context) =>
                 new JsonExpressions(
@@ -2686,7 +2687,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   available: () => runtime.projectionAvailable(grant),
                   ...(rowHost !== null ? { host: rowHost } : {}),
                   releaseIdle: () => {
-                    const idle = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
+                    const effectiveMinimum = Math.max(4096, minimum + fts.extra(runtime, rel.id));
+                    const idle =
+                      grant.held - Math.max(effectiveMinimum, grant.allocated) - grant.loaned;
                     if (idle > 0) grant.release(idle);
                   },
                   grow: async (bytes: number) => {
@@ -2789,7 +2792,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             runtime,
             rel,
             input,
-            minimum + arrayQuantifiedCacheBytes(exprCache, runtime.params),
+            minimum +
+              arrayQuantifiedCacheBytes(exprCache, runtime.params) +
+              fts.extra(runtime, rel.id),
             BATCH_ROWS,
             (context, grant) =>
               rel.op === "limit"

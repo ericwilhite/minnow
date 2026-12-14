@@ -30,6 +30,14 @@ export interface LiveHandle {
   refresh(): void;
   close(): void;
 }
+interface ResultFingerprint {
+  readonly h0: number;
+  readonly h1: number;
+  readonly h2: number;
+  readonly h3: number;
+  readonly columns: number;
+  readonly frames: number;
+}
 interface Entry {
   readonly sql: string;
   params: readonly WireValue[];
@@ -52,6 +60,7 @@ interface Entry {
   sentAt: number;
   acknowledgedLsn: number | null;
   retained: LiveDelivery | null;
+  fingerprint: ResultFingerprint | null;
   bytes: number;
   stage: LiveDelivery | null;
   stageBytes: number;
@@ -61,8 +70,145 @@ interface Entry {
   failed: boolean;
   session: EngineSession | null;
   plan: PlannedStatement | null;
+  cachedPlan: PlannedStatement | null;
+  cachedCatalogVersion: number;
+  estimatedBytes: number;
 }
 const EMPTY_CAPTURE: readonly never[] = Object.freeze([]);
+const F64_SCRATCH = new Float64Array(1);
+const U32_SCRATCH = new Uint32Array(F64_SCRATCH.buffer);
+
+function fmix32(h: number): number {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+class FingerprintHasher {
+  h0 = 0x811c9dc5;
+  h1 = 0x9e3779b9;
+  h2 = 0x243f6a88;
+  h3 = 0xb7e15162;
+
+  mix32(v: number): void {
+    const x = v >>> 0;
+    this.h0 = Math.imul(this.h0 ^ x, 0x01000193) >>> 0;
+    this.h1 = Math.imul((this.h1 + x) ^ (this.h1 >>> 13), 0x85ebca6b) >>> 0;
+    this.h2 = Math.imul(this.h2 ^ ((x << 7) | (x >>> 25)), 0xc2b2ae35) >>> 0;
+    this.h3 = Math.imul((this.h3 ^ x) + 0x9e3779b9, 0x27d4eb2f) >>> 0;
+  }
+
+  mixString(value: string): void {
+    this.mix32(value.length);
+    for (let i = 0; i < value.length; i++) this.mix32(value.charCodeAt(i));
+  }
+
+  mixBytes(bytes: Uint8Array): void {
+    const len = bytes.length;
+    this.mix32(len);
+    let i = 0;
+    for (; i + 3 < len; i += 4) {
+      this.mix32(
+        (bytes[i] ?? 0) |
+          ((bytes[i + 1] ?? 0) << 8) |
+          ((bytes[i + 2] ?? 0) << 16) |
+          ((bytes[i + 3] ?? 0) << 24),
+      );
+    }
+    for (; i < len; i++) this.mix32(bytes[i] ?? 0);
+  }
+
+  mixValue(value: unknown): void {
+    if (value === undefined) {
+      this.mix32(1);
+      return;
+    }
+    if (value === null) {
+      this.mix32(2);
+      return;
+    }
+    const kind = typeof value;
+    if (kind === "boolean") {
+      this.mix32(3);
+      this.mix32(value === true ? 1 : 0);
+      return;
+    }
+    if (kind === "number") {
+      this.mix32(4);
+      const n = value as number;
+      if (Number.isNaN(n)) {
+        // Canonicalize NaN to match Object.is(NaN, NaN).
+        this.mix32(0x7ff80000);
+        this.mix32(0);
+      } else {
+        F64_SCRATCH[0] = n;
+        this.mix32(U32_SCRATCH[0] ?? 0);
+        this.mix32(U32_SCRATCH[1] ?? 0);
+      }
+      return;
+    }
+    if (kind === "bigint") {
+      this.mix32(5);
+      this.mixString((value as bigint).toString(16));
+      return;
+    }
+    if (kind === "string") {
+      this.mix32(6);
+      this.mixString(value as string);
+      return;
+    }
+    if (ArrayBuffer.isView(value)) {
+      this.mix32(7);
+      this.mixString(value.constructor.name);
+      this.mixBytes(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+      return;
+    }
+    if (Array.isArray(value)) {
+      this.mix32(8);
+      this.mix32(value.length);
+      for (const item of value) this.mixValue(item);
+      return;
+    }
+    this.mix32(9);
+    const keys = Object.keys(value);
+    this.mix32(keys.length);
+    for (const key of keys) {
+      this.mixString(key);
+      this.mixValue(Reflect.get(value, key));
+    }
+  }
+}
+
+function fingerprintDelivery(
+  columns: readonly WireColumnMeta[],
+  frames: readonly FramePayload[],
+): ResultFingerprint {
+  const hasher = new FingerprintHasher();
+  hasher.mixValue(columns);
+  hasher.mixValue(frames);
+  return {
+    h0: fmix32(hasher.h0),
+    h1: fmix32(hasher.h1),
+    h2: fmix32(hasher.h2),
+    h3: fmix32(hasher.h3),
+    columns: columns.length,
+    frames: frames.length,
+  };
+}
+
+function fingerprintsEqual(left: ResultFingerprint, right: ResultFingerprint): boolean {
+  return (
+    left.h0 === right.h0 &&
+    left.h1 === right.h1 &&
+    left.h2 === right.h2 &&
+    left.h3 === right.h3 &&
+    left.columns === right.columns &&
+    left.frames === right.frames
+  );
+}
 
 function equal(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
@@ -146,8 +292,11 @@ export class LiveRuntime {
         for (const entry of this.#entries) {
           // An error delivery owns copy credit, not the last accepted data baseline.
           if (entry.waiting !== null && entry.waitingResult) continue;
+          if (entry.retained !== null && entry.fingerprint === null) {
+            entry.fingerprint = fingerprintDelivery(entry.retained.columns, entry.retained.frames);
+          }
           freed += entry.bytes;
-          this.#releaseBaseline(entry);
+          this.#releaseBaseline(entry, false);
           if (freed >= wanted) break;
         }
         return freed;
@@ -170,9 +319,14 @@ export class LiveRuntime {
       throw error;
     }
     this.#poll = setInterval(() => {
-      if (this.#seen !== feed.probe()) {
+      if (this.#seen !== feed.probe() && !feed.hasPendingDispatch()) {
         this.#seen = feed.probe();
-        for (const entry of this.#entries) entry.dirty = true;
+        for (const entry of this.#entries) {
+          entry.dirty = true;
+          entry.dependenciesKnown = false;
+          entry.cachedPlan = null;
+          entry.cachedCatalogVersion = -1;
+        }
       }
       const now = Date.now();
       for (const entry of this.#entries) {
@@ -268,6 +422,7 @@ export class LiveRuntime {
         sentAt: 0,
         acknowledgedLsn: null,
         retained: null,
+        fingerprint: null,
         bytes: 0,
         stage: null,
         stageBytes: 0,
@@ -277,6 +432,9 @@ export class LiveRuntime {
         failed: false,
         session: null,
         plan: null,
+        cachedPlan: null,
+        cachedCatalogVersion: -1,
+        estimatedBytes: 0,
       };
       // Parameter capture is consumer code too; it cannot publish after retirement.
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- capture may have reentered close.
@@ -319,7 +477,12 @@ export class LiveRuntime {
     const missed = event.previousLsn !== this.#seen;
     this.#seen = event.lsn;
     if (missed || event.catalog || event.replacement || event.unknown) {
-      for (const entry of this.#entries) entry.dirty = true;
+      for (const entry of this.#entries) {
+        entry.dirty = true;
+        entry.dependenciesKnown = false;
+        entry.cachedPlan = null;
+        entry.cachedCatalogVersion = -1;
+      }
     } else {
       for (const entry of this.#entries) if (!entry.dependenciesKnown) entry.dirty = true;
       for (let i = 0; i < event.tableCount; i++) {
@@ -330,7 +493,14 @@ export class LiveRuntime {
   }
   #schedule(): void {
     if (this.#closed || this.#sweeping || this.#timer !== null) return;
-    if (![...this.#entries].some((entry) => entry.dirty && entry.waiting === null)) return;
+    let hasReady = false;
+    for (const entry of this.#entries) {
+      if (entry.dirty && entry.waiting === null) {
+        hasReady = true;
+        break;
+      }
+    }
+    if (!hasReady) return;
     this.#timer = setTimeout(() => {
       this.#timer = null;
       // Publish the resource fence before synchronous planning/admission can retire the owner.
@@ -441,13 +611,14 @@ export class LiveRuntime {
     if (this.#closed) return;
     this.#sweeping = true;
     // Per-entry metadata prepays this bounded cohort and eight worker continuations.
-    const cohort = [...this.#entries].filter((entry) => entry.dirty && entry.waiting === null);
+    const cohort: Entry[] = [];
+    for (const entry of this.#entries) {
+      if (entry.dirty && entry.waiting === null) cohort.push(entry);
+    }
     const lsn = this.feed.probe();
     for (const entry of cohort) {
       entry.dirty = false;
       entry.running = true;
-      // A failed replan cannot keep using the previous catalog's dependency proof.
-      entry.dependenciesKnown = false;
     }
     try {
       const durable = this.engine.durable(lsn);
@@ -466,19 +637,123 @@ export class LiveRuntime {
           // an await (`#execute`): pin it here, before planning, so the cohort shares one state
           // and each plan is lowered at its snapshot's catalog.
           entry.session.pinSnapshot();
-          entry.plan = entry.session.plan(entry.sql);
-          if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
-          this.#dependencies(entry, entry.plan);
+          const catalogVersion = entry.session.catalogVersion;
+          if (
+            entry.dependenciesKnown &&
+            entry.cachedPlan !== null &&
+            entry.cachedCatalogVersion === catalogVersion
+          ) {
+            entry.plan = entry.cachedPlan;
+          } else {
+            // A failed replan cannot keep using the previous catalog's dependency proof.
+            entry.dependenciesKnown = false;
+            entry.cachedPlan = null;
+            entry.cachedCatalogVersion = -1;
+            entry.plan = entry.session.plan(entry.sql);
+            if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
+            this.#dependencies(entry, entry.plan);
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- dependency admission can close entry reentrantly.
+            if (!entry.closed) {
+              entry.cachedPlan = entry.plan;
+              entry.cachedCatalogVersion = catalogVersion;
+            }
+          }
         } catch (error) {
           this.#prepareFailure(entry, error);
         }
       }
+      // Headroom-aware worker gate: keeps up to 8 concurrent workers when governor headroom is
+      // plentiful (overlapping async I/O) while accounting for each in-flight query's expected
+      // working set (including async FTS/scan fixed-buffer reservations before they admit) so
+      // concurrent sweeps never exhaust the governor cap or evict baselines. Always permits >= 1
+      // active worker.
+      const usable = Math.max(0, this.governor.capBytes - this.governor.reserveBytes);
+      const headroomFloor = Math.floor(usable * 0.3);
+      const defaultFtsEstimate = Math.min(36 << 20, Math.max(4 << 20, Math.floor(usable * 0.35)));
+      const defaultSqlEstimate = Math.min(4 << 20, Math.max(1 << 20, Math.floor(usable * 0.04)));
+      const initialEstimate = (entry: Entry): number => {
+        if (entry.estimatedBytes > 0) return entry.estimatedBytes;
+        const lowered = entry.plan?.lowered;
+        const isFts =
+          lowered?.kind === "query" &&
+          ((lowered.plan.ftsQueries?.length ?? 0) > 0 || lowered.plan.root.op === "fts");
+        return isFts ? defaultFtsEstimate : defaultSqlEstimate;
+      };
+      let inFlight = 0;
+      const inFlightTokens = new Set<{ estimate: number; observed: number }>();
+      const waiters: Array<{ readonly estimate: number; readonly wake: () => void }> = [];
+      const reservedUnobserved = (): number => {
+        let sum = 0;
+        for (const token of inFlightTokens) sum += Math.max(0, token.estimate - token.observed);
+        return sum;
+      };
+      const hasHeadroom = (estimate: number): boolean =>
+        inFlight === 0 ||
+        usable - this.governor.usedBytes - reservedUnobserved() >=
+          Math.max(headroomFloor, estimate);
+      const wakeWaiters = (): void => {
+        for (let i = 0; i < waiters.length;) {
+          const waiter = waiters[i];
+          if (waiter !== undefined && hasHeadroom(waiter.estimate)) {
+            waiters.splice(i, 1);
+            waiter.wake();
+            // Wake one waiter at a time; once it acquires, inFlight/reserved update.
+            break;
+          }
+          i++;
+        }
+      };
+      const gate = {
+        acquire: async (entry: Entry): Promise<{ estimate: number; observed: number } | null> => {
+          const estimate = initialEstimate(entry);
+          while (!entry.closed && !this.#closed && !hasHeadroom(estimate)) {
+            await new Promise<void>((resolve) => {
+              const record = { estimate, wake: done };
+              function onAbort() {
+                const idx = waiters.indexOf(record);
+                if (idx >= 0) waiters.splice(idx, 1);
+                resolve();
+              }
+              function done() {
+                entry.abort.signal.removeEventListener("abort", onAbort);
+                resolve();
+              }
+              if (entry.abort.signal.aborted) {
+                resolve();
+                return;
+              }
+              entry.abort.signal.addEventListener("abort", onAbort, { once: true });
+              waiters.push(record);
+            });
+          }
+          if (entry.closed || this.#closed) return null;
+          inFlight++;
+          const token = { estimate, observed: 0 };
+          inFlightTokens.add(token);
+          // If more headroom remains, allow the next queued waiter to check.
+          if (waiters.length > 0) wakeWaiters();
+          return token;
+        },
+        observe: (
+          entry: Entry,
+          token: { estimate: number; observed: number },
+          bytes: number,
+        ): void => {
+          if (bytes > token.observed) token.observed = bytes;
+          if (bytes > entry.estimatedBytes) entry.estimatedBytes = bytes;
+        },
+        release: (token: { estimate: number; observed: number }): void => {
+          inFlightTokens.delete(token);
+          inFlight--;
+          wakeWaiters();
+        },
+      };
       let next = 0;
       const worker = async () => {
         for (;;) {
           const entry = cohort[next++];
           if (entry === undefined) return;
-          if (!entry.closed && !entry.failed) await this.#execute(entry, lsn);
+          if (!entry.closed && !entry.failed) await this.#execute(entry, lsn, gate);
         }
       };
       await Promise.all(Array.from({ length: Math.min(8, cohort.length) }, worker));
@@ -492,14 +767,19 @@ export class LiveRuntime {
         }
         const result = entry.stage;
         if (result === null) continue;
-        if (
+        const unchanged =
           !entry.errored &&
-          entry.retained !== null &&
-          equal(entry.retained.columns, result.columns) &&
-          equal(entry.retained.frames, result.frames) &&
           result.rekeys.length === 0 &&
-          !result.reset
-        ) {
+          !result.reset &&
+          (entry.retained !== null
+            ? equal(entry.retained.columns, result.columns) &&
+              equal(entry.retained.frames, result.frames)
+            : entry.fingerprint !== null &&
+              fingerprintsEqual(
+                entry.fingerprint,
+                fingerprintDelivery(result.columns, result.frames),
+              ));
+        if (unchanged) {
           entry.acknowledgedLsn = Math.max(entry.acknowledgedLsn ?? -1, result.lsn);
           this.#free(entry.stageBytes);
           entry.stageBytes = 0;
@@ -566,7 +846,15 @@ export class LiveRuntime {
       this.#schedule();
     }
   }
-  async #execute(entry: Entry, lsn: number): Promise<void> {
+  async #execute(
+    entry: Entry,
+    lsn: number,
+    gate: {
+      acquire(entry: Entry): Promise<{ estimate: number; observed: number } | null>;
+      observe(entry: Entry, token: { estimate: number; observed: number }, bytes: number): void;
+      release(token: { estimate: number; observed: number }): void;
+    },
+  ): Promise<void> {
     const session = entry.session,
       plan = entry.plan;
     if (session === null || plan === null) return;
@@ -576,6 +864,14 @@ export class LiveRuntime {
       this.#prepareFailure(entry, error);
       return;
     }
+    const token = await gate.acquire(entry);
+    if (token === null) {
+      entry.session?.close();
+      entry.session = null;
+      entry.plan = null;
+      return;
+    }
+    const usedBefore = this.governor.usedBytes;
     let run;
     try {
       run = session.run(plan, entry.params, {
@@ -584,8 +880,13 @@ export class LiveRuntime {
         windowBytes: 64 * 1024,
         frameRows: null,
       });
+      gate.observe(entry, token, this.governor.usedBytes - usedBefore);
     } catch (error) {
       this.#prepareFailure(entry, error);
+      entry.session?.close();
+      entry.session = null;
+      entry.plan = null;
+      gate.release(token);
       return;
     }
     // Observe the rejection while draining the stream; it may fail before next().
@@ -596,6 +897,7 @@ export class LiveRuntime {
     try {
       for (;;) {
         const frame = await run.results.next();
+        gate.observe(entry, token, this.governor.usedBytes - usedBefore);
         if (frame === null) break;
         try {
           const durable = this.engine.durable(frame.requiresLsn);
@@ -678,10 +980,12 @@ export class LiveRuntime {
       entry.session?.close();
       entry.session = null;
       entry.plan = null;
+      gate.release(token);
     }
   }
-  #releaseBaseline(entry: Entry): void {
+  #releaseBaseline(entry: Entry, clearFingerprint = true): void {
     entry.retained = null;
+    if (clearFingerprint) entry.fingerprint = null;
     const bytes = entry.bytes;
     entry.bytes = 0;
     this.#free(bytes);
@@ -690,6 +994,8 @@ export class LiveRuntime {
     if (entry.retired) return;
     entry.retired = true;
     entry.params = EMPTY_CAPTURE;
+    entry.cachedPlan = null;
+    entry.cachedCatalogVersion = -1;
     entry.failure = null;
     const failureBytes = entry.failureBytes;
     entry.failureBytes = 0;

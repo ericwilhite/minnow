@@ -14,12 +14,11 @@ import type { Vector } from "../vector/vector.js";
 import { coefficientAt, scaleAt } from "./kernels/numeric.js";
 import { flatOf, slotIndex, isValidSlot } from "./kernels/vectors.js";
 
-/** NFKC expands a scalar by at most 18 code units (Unicode normalization conformance);
- * default lowercase by at most 3. Account input + both strings + regex slice + 4096
- * bounded token objects/strings. emitRun streams code points, never Array.from(normalized).
- * One arena shares this scratch across synchronous cells/nodes, not per input row. */
+/** NFKC + lowercase expansion + regex match + bounded token list (at most 4096 tokens of <= 32
+ * UTF-16 code units). emitRun streams code points, never Array.from(normalized). One arena shares
+ * this scratch across synchronous cells/nodes, sized from actual source bytes (capped at 16 KiB). */
 export function ftsWorkspaceBytes(inputBytes: number): number {
-  return 64 * 1024 + 512 * Math.min(16384, Math.max(0, inputBytes));
+  return 32 * 1024 + 32 * Math.min(16384, Math.max(0, inputBytes));
 }
 export const FTS_WORKSPACE_BYTES = ftsWorkspaceBytes(16384);
 /** Numeric scale can render many zeros from a tiny coefficient; encoded bytes alone do

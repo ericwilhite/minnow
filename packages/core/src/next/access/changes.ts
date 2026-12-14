@@ -149,6 +149,11 @@ export class ChangeFeed {
   probe(): number {
     return this.#event.lsn;
   }
+  /** True while a coalesced table-scoped dispatch is already scheduled or actively delivering.
+   * Callers polling probe() can defer global invalidation until the queued task delivers. */
+  hasPendingDispatch(): boolean {
+    return !this.#closed && (this.#timer !== null || this.#dispatching);
+  }
   observe(listener: (change: CommittedChange) => void): () => void {
     if (this.#closed) throw new Error("Publication feed is closed");
     if (this.#observerEpoch === Number.MAX_SAFE_INTEGER)
