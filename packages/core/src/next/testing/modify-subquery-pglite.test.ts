@@ -998,6 +998,49 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT a.val FROM (SELECT k, 600 / (x - 100) AS val FROM u WHERE x <> 100) a WHERE a.k = t.id AND a.val > 0 ORDER BY a.val LIMIT 1) RETURNING id, v",
       [],
     );
+    // R10 regressions: preserve pulled-up derived ORDER BY through correlation joins and defer
+    // fallible ORDER BY expressions, isolate fallible CASE probe guards above IN/EXISTS/NOT IN/
+    // FROM joins, and preserve derived WHERE before fallible join ON and enclosing predicates
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x) a WHERE a.k = t.id LIMIT 1) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
+      [1],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x DESC) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
+      [1],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN 1 / id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE t.id IN (SELECT k FROM u WHERE k = 2) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END FROM (SELECT 2 AS k) f WHERE t.id = f.k RETURNING t.id, t.v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.k = 2) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE t.id NOT IN (SELECT id FROM t WHERE id <> 2) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE x <> 100) a WHERE a.k = t.id AND 10000 / (a.x - 100) > 0) RETURNING id, v",
+      [],
+    );
     for (const sql of [
       "UPDATE t SET v = CASE WHEN 10 / t.id > 1 THEN (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) WHERE 10 / t.id > 1 RETURNING id, v",
