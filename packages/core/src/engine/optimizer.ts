@@ -7815,6 +7815,17 @@ function combineRoundDirs(
 function leadingNbaseDigit(mag: UnfoldedNumericMagnitude): number {
   const mod = ((mag.exp10 % 4) + 4) % 4;
   if (mag.exact !== undefined) {
+    if (mag.offset !== undefined && mag.offset.num !== 0n) {
+      const diff = mag.exp10 - mag.offset.exp10;
+      if (diff >= 0 && diff <= 16) {
+        const pDiff = 10n ** BigInt(diff);
+        const pMod = 10n ** BigInt(mod);
+        const totalNum =
+          (mag.exact.num * mag.offset.den * pDiff + mag.offset.num * mag.exact.den) * pMod;
+        const totalDen = mag.exact.den * mag.offset.den * pDiff;
+        return Math.min(9999, Math.max(1, Number(totalNum / totalDen)));
+      }
+    }
     return Number((mag.exact.num * 10n ** BigInt(mod)) / mag.exact.den);
   }
   return Math.min(9999, Math.max(1, Math.floor(mag.mantissa * Math.pow(10, mod) + 1e-12)));
@@ -8099,10 +8110,119 @@ function makeExactUnfoldedMagnitude(
   roundDir: -1 | 0 | 1 = 0,
   offset?: ExactRationalOffset,
   roundErr?: ScientificErrorBound,
+  allowRecenter = true,
 ): UnfoldedNumericMagnitude | undefined {
   const norm = normalizeExactRational(exp10, num, den);
   if (norm === undefined) return undefined;
   const cleanOffset = offset !== undefined && offset.num !== 0n ? offset : undefined;
+  // When `exact` and `offset` are within 100 orders of magnitude and merge cleanly inside
+  // `MAX_EXACT_RATIONAL_HEX`, absorb `offset` into `exact` so downstream division/multiplication
+  // sees a pure exact rational (e.g. `0.1 + 1e-12 -> 100000000001 / 10^12`).
+  if (norm.exact !== undefined && roundDir === 0 && cleanOffset !== undefined) {
+    const offDiff = norm.exp10 - cleanOffset.exp10;
+    if (offDiff >= -10 && offDiff <= 100) {
+      const eNum = offDiff >= 0 ? norm.exact.num * 10n ** BigInt(offDiff) : norm.exact.num;
+      const eDen = offDiff >= 0 ? norm.exact.den : norm.exact.den * 10n ** BigInt(-offDiff);
+      const totNum = eNum * cleanOffset.den + cleanOffset.num * eDen;
+      const totDen = eDen * cleanOffset.den;
+      if (totNum > 0n) {
+        const absorbed = normalizeExactRational(cleanOffset.exp10, totNum, totDen);
+        if (absorbed?.exact !== undefined) {
+          return {
+            exp10: absorbed.exp10,
+            mantissa: absorbed.mantissa,
+            exact: absorbed.exact,
+            exactExp10: true,
+            estLog10: absorbed.exp10 + Math.log10(absorbed.mantissa),
+            rscale,
+            negative,
+          };
+        }
+      }
+    }
+  }
+  // Keep `exp10` and `mantissa` normalized when `cleanOffset` is within 16 digits of `exp10`.
+  let effMantissa = norm.mantissa;
+  if (cleanOffset !== undefined) {
+    const offDiff = norm.exp10 - cleanOffset.exp10;
+    if (offDiff >= 0 && offDiff <= 16) {
+      const absOff = cleanOffset.num < 0n ? -cleanOffset.num : cleanOffset.num;
+      const offMant = Number((absOff * 100_000_000_000_000n) / cleanOffset.den) / 1e14;
+      const signedOff = cleanOffset.num < 0n ? -offMant : offMant;
+      const combined = norm.mantissa + signedOff * Math.pow(10, -offDiff);
+      if (allowRecenter && norm.exact !== undefined && roundDir === 0) {
+        if (
+          cleanOffset.num > 0n &&
+          comparePositiveScaledRatios(
+            cleanOffset.num,
+            cleanOffset.den,
+            cleanOffset.exp10,
+            10n * norm.exact.den - norm.exact.num,
+            norm.exact.den,
+            norm.exp10,
+          ) >= 0
+        ) {
+          const shiftTerm = makeCompactOffset(
+            norm.exact.num - 10n * norm.exact.den,
+            norm.exact.den,
+            norm.exp10,
+          );
+          const recenteredOff =
+            shiftTerm !== undefined ? addCompactOffsets(cleanOffset, shiftTerm) : undefined;
+          if (recenteredOff !== undefined) {
+            return makeExactUnfoldedMagnitude(
+              norm.exp10 + 1,
+              1n,
+              1n,
+              rscale,
+              negative,
+              0,
+              recenteredOff,
+              undefined,
+              false,
+            );
+          }
+        } else if (cleanOffset.num < 0n && combined > 0.11) {
+          const borrows =
+            norm.exact.num === norm.exact.den ||
+            comparePositiveScaledRatios(
+              -cleanOffset.num,
+              cleanOffset.den,
+              cleanOffset.exp10,
+              norm.exact.num - norm.exact.den,
+              norm.exact.den,
+              norm.exp10,
+            ) > 0;
+          if (borrows) {
+            const d = BigInt(Math.max(1, Math.min(9, Math.floor(combined * 10))));
+            const shiftTerm = makeCompactOffset(
+              10n * norm.exact.num - d * norm.exact.den,
+              norm.exact.den,
+              norm.exp10 - 1,
+            );
+            const recenteredOff =
+              shiftTerm !== undefined ? addCompactOffsets(cleanOffset, shiftTerm) : undefined;
+            if (recenteredOff !== undefined) {
+              return makeExactUnfoldedMagnitude(
+                norm.exp10 - 1,
+                d,
+                1n,
+                rscale,
+                negative,
+                0,
+                recenteredOff,
+                undefined,
+                false,
+              );
+            }
+          }
+        }
+      }
+      if (combined >= 1 && combined < 10) {
+        effMantissa = combined;
+      }
+    }
+  }
   const exactOverflow =
     norm.exact === undefined
       ? decideOverflowFromExactRational(
@@ -8116,14 +8236,14 @@ function makeExactUnfoldedMagnitude(
       : undefined;
   return {
     exp10: norm.exp10,
-    mantissa: norm.mantissa,
+    mantissa: effMantissa,
     ...(norm.exact !== undefined ? { exact: norm.exact } : {}),
     ...(cleanOffset !== undefined ? { offset: cleanOffset } : {}),
     exactExp10: true,
     ...(exactOverflow !== undefined ? { exactOverflow } : {}),
     ...(roundDir !== 0 ? { roundDir } : {}),
     ...(roundDir !== 0 && roundErr !== undefined ? { roundErr } : {}),
-    estLog10: norm.exp10 + Math.log10(norm.mantissa),
+    estLog10: norm.exp10 + Math.log10(effMantissa),
     rscale,
     negative,
   };
@@ -8229,6 +8349,86 @@ function exactPowerOfTenExponent(abs: bigint, scale: number, rawText?: string): 
   return undefined;
 }
 
+const OFFSET_LOWER_BOUND_DIGITS = 30;
+const OFFSET_LOWER_BOUND_SCALE = 10n ** BigInt(OFFSET_LOWER_BOUND_DIGITS);
+
+/**
+ * Computes a compact rational lower bound `lb <= offset < lb + 10^(offset.exp10 - 30)` with at most
+ * 31 decimal digits (~26 hex digits), used when exact offset scaling exceeds `MAX_EXACT_RATIONAL_HEX`.
+ */
+function compactOffsetLowerBound(
+  offset: ExactRationalOffset,
+): { readonly bound: ExactRationalOffset; readonly exact: boolean } | undefined {
+  if (offset.num === 0n) return { bound: { num: 0n, den: 1n, exp10: 0 }, exact: true };
+  if (offset.num > 0n) {
+    const scaled = offset.num * OFFSET_LOWER_BOUND_SCALE;
+    const q = scaled / offset.den;
+    if (q === 0n) return undefined;
+    const bound = makeCompactOffset(q, OFFSET_LOWER_BOUND_SCALE, offset.exp10);
+    return bound !== undefined ? { bound, exact: scaled % offset.den === 0n } : undefined;
+  }
+  const scaled = -offset.num * OFFSET_LOWER_BOUND_SCALE;
+  const rem = scaled % offset.den;
+  const q = scaled / offset.den + (rem === 0n ? 0n : 1n);
+  const bound = makeCompactOffset(-q, OFFSET_LOWER_BOUND_SCALE, offset.exp10);
+  return bound !== undefined ? { bound, exact: rem === 0n } : undefined;
+}
+
+function makeScaledOffsetLowerBoundProduct(
+  offMag: UnfoldedNumericMagnitude,
+  exactMag: UnfoldedNumericMagnitude,
+  exactRat: ExactRationalOffset,
+  rscale: number,
+  negative: boolean,
+): UnfoldedNumericMagnitude | undefined {
+  if (
+    offMag.exact === undefined ||
+    exactMag.exact === undefined ||
+    offMag.offset === undefined ||
+    offMag.offset.num === 0n
+  ) {
+    return undefined;
+  }
+  const lb = compactOffsetLowerBound(offMag.offset);
+  if (lb === undefined) return undefined;
+  const scaledLb = makeCompactOffset(
+    lb.bound.num * exactRat.num,
+    lb.bound.den * exactRat.den,
+    lb.bound.exp10 + exactRat.exp10,
+  );
+  if (scaledLb === undefined) return undefined;
+  const normMain = normalizeExactRational(
+    offMag.exp10 + exactMag.exp10,
+    offMag.exact.num * exactMag.exact.num,
+    offMag.exact.den * exactMag.exact.den,
+  );
+  if (normMain === undefined) return undefined;
+  const diff = normMain.exp10 - scaledLb.exp10;
+  if (diff < -10 || diff > 100) return undefined;
+  const mNum = diff >= 0 ? normMain.rawNum * 10n ** BigInt(diff) : normMain.rawNum;
+  const mDen = diff >= 0 ? normMain.rawDen : normMain.rawDen * 10n ** BigInt(-diff);
+  const totNum = mNum * scaledLb.den + scaledLb.num * mDen;
+  const totDen = mDen * scaledLb.den;
+  if (totNum <= 0n) return undefined;
+  const roundDir: 0 | 1 = lb.exact ? 0 : 1;
+  const lbErr = lb.exact
+    ? undefined
+    : makeErrBound(
+        exactMag.mantissa,
+        offMag.offset.exp10 + exactMag.exp10 - OFFSET_LOWER_BOUND_DIGITS,
+      );
+  return makeExactUnfoldedMagnitude(
+    scaledLb.exp10,
+    totNum,
+    totDen,
+    rscale,
+    negative,
+    roundDir,
+    undefined,
+    lbErr,
+  );
+}
+
 function multiplyUnfoldedMagnitudes(
   lMag: UnfoldedNumericMagnitude,
   rMag: UnfoldedNumericMagnitude,
@@ -8266,6 +8466,15 @@ function multiplyUnfoldedMagnitudes(
               lMag.offset.exp10 + rRat.exp10,
             )
           : undefined;
+      if (scaledOff === undefined && rRat !== undefined) {
+        const lbExact = makeScaledOffsetLowerBoundProduct(lMag, rMag, rRat, rscale, negative);
+        if (
+          lbExact !== undefined &&
+          (lbExact.exact !== undefined || isUnfoldedMagnitudeOverflow(lbExact))
+        ) {
+          return lbExact;
+        }
+      }
       const fallbackErr =
         scaledOff !== undefined
           ? undefined
@@ -8283,7 +8492,14 @@ function multiplyUnfoldedMagnitudes(
         scaledOff,
         fallbackErr,
       );
-      if (exact !== undefined) return exact;
+      if (
+        exact !== undefined &&
+        (scaledOff !== undefined ||
+          lMag.exp10 - lMag.offset.exp10 > 16 ||
+          isUnfoldedMagnitudeOverflow(exact))
+      ) {
+        return exact;
+      }
     } else if (rHasOff && !lHasOff && (lMag.roundDir ?? 0) === 0) {
       const lRat = magToCompactRational(lMag);
       const scaledOff =
@@ -8294,6 +8510,15 @@ function multiplyUnfoldedMagnitudes(
               rMag.offset.exp10 + lRat.exp10,
             )
           : undefined;
+      if (scaledOff === undefined && lRat !== undefined) {
+        const lbExact = makeScaledOffsetLowerBoundProduct(rMag, lMag, lRat, rscale, negative);
+        if (
+          lbExact !== undefined &&
+          (lbExact.exact !== undefined || isUnfoldedMagnitudeOverflow(lbExact))
+        ) {
+          return lbExact;
+        }
+      }
       const fallbackErr =
         scaledOff !== undefined
           ? undefined
@@ -8311,7 +8536,14 @@ function multiplyUnfoldedMagnitudes(
         scaledOff,
         fallbackErr,
       );
-      if (exact !== undefined) return exact;
+      if (
+        exact !== undefined &&
+        (scaledOff !== undefined ||
+          rMag.exp10 - rMag.offset.exp10 > 16 ||
+          isUnfoldedMagnitudeOverflow(exact))
+      ) {
+        return exact;
+      }
     } else {
       const roundDir = combineRoundDirs(lDir, rDir);
       if (roundDir !== undefined) {
@@ -8326,7 +8558,14 @@ function multiplyUnfoldedMagnitudes(
           undefined,
           mulErr,
         );
-        if (exact !== undefined) return exact;
+        if (
+          exact !== undefined &&
+          (((!lHasOff || lMag.exp10 - lMag.offset.exp10 > 16) &&
+            (!rHasOff || rMag.exp10 - rMag.offset.exp10 > 16)) ||
+            isUnfoldedMagnitudeOverflow(exact))
+        ) {
+          return exact;
+        }
       }
     }
   }
@@ -8373,10 +8612,11 @@ function divideUnfoldedMagnitudes(
         );
         if (exact !== undefined) {
           if (forDirectCheck) return exact;
+          const hasExactOff = exact.offset !== undefined && exact.offset.num !== 0n;
           if (exact.exact !== undefined) {
             const shift = exact.exp10 + divScale;
-            if (!lHasOff && shift < -1) return undefined;
-            if (!lHasOff && shift <= 16) {
+            if (!hasExactOff && shift < -1) return undefined;
+            if (!hasExactOff && shift <= 16) {
               const scaledNum =
                 shift >= 0 ? exact.exact.num * 10n ** BigInt(shift) : exact.exact.num;
               const scaledDen =
@@ -8385,7 +8625,7 @@ function divideUnfoldedMagnitudes(
               if (rounded === 0n) return undefined;
               return makeExactUnfoldedMagnitude(-divScale, rounded, 1n, divScale, negative, 0);
             }
-            const frac = fractionalPartMod1(exact.exact, exact.exp10, unroundedOffset, divScale);
+            const frac = fractionalPartMod1(exact.exact, exact.exp10, exact.offset, divScale);
             if (frac !== undefined) {
               if (frac.num === 0n) {
                 return exact;
@@ -8397,7 +8637,7 @@ function divideUnfoldedMagnitudes(
                 -divScale,
               );
               const newOffset =
-                delta !== undefined ? addCompactOffsets(unroundedOffset, delta) : undefined;
+                delta !== undefined ? addCompactOffsets(exact.offset, delta) : undefined;
               if (newOffset !== undefined) {
                 return makeExactUnfoldedMagnitude(
                   exact.exp10,
@@ -8409,7 +8649,7 @@ function divideUnfoldedMagnitudes(
                   newOffset,
                 );
               }
-              if (!lHasOff) {
+              if (!hasExactOff) {
                 const roundDir: -1 | 1 = roundUp ? 1 : -1;
                 const roundErr = rationalErrBound(
                   roundUp ? frac.den - frac.num : frac.num,
@@ -8420,13 +8660,15 @@ function divideUnfoldedMagnitudes(
               }
             }
           }
-          return {
-            exp10: exact.exp10,
-            mantissa: exact.mantissa,
-            estLog10: exact.estLog10,
-            rscale: exact.rscale,
-            negative: exact.negative,
-          };
+          if (!hasExactOff || exact.exp10 - exact.offset.exp10 > 16) {
+            return {
+              exp10: exact.exp10,
+              mantissa: exact.mantissa,
+              estLog10: exact.estLog10,
+              rscale: exact.rscale,
+              negative: exact.negative,
+            };
+          }
         }
       }
     }
@@ -8474,6 +8716,18 @@ function isDivisionUnderflowToZero(quot: UnfoldedNumericMagnitude, divScale: num
             quot.exact.den,
             quot.exp10,
           ) > 0
+        );
+      }
+      if ((quot.roundDir ?? 0) > 0) {
+        return (
+          quot.exact.num < 5n * quot.exact.den &&
+          quot.roundErr !== undefined &&
+          errBoundStrictlyLessThanRatio(
+            quot.roundErr,
+            divScale,
+            5n * quot.exact.den - quot.exact.num,
+            10n * quot.exact.den,
+          )
         );
       }
       return quot.exact.num < 5n * quot.exact.den;
@@ -8609,17 +8863,16 @@ function addSameSignMagnitudes(
   const diff = hi.exp10 - lo.exp10;
   const rscale = Math.max(lMag.rscale, rMag.rscale);
   if (hi.exact !== undefined && lo.exact !== undefined) {
-    // Large `hi` (`exp10 > 200`) plus smaller exact `lo` (`diff > 16`, strictly below float64
-    // mantissa precision): fold `lo` into `hi.offset` only when `diff > 125` (too small to fit in
-    // `hi.exact`) or `hi` already carries a negative offset at comparable scale
-    // (`lo.exp10 <= hi.offset.exp10 + 2`), so significant main-term addends always stay in
-    // `hi.exact` / `mantissa` while offset-scale addends cancel cleanly.
+    // Large `hi` (`exp10 > 200`) plus smaller exact `lo`: fold `lo` into `hi.offset` only when
+    // `diff > 125` (too small to fit in `hi.exact`) or `hi` already carries a negative offset at
+    // comparable scale (`lo.exp10 <= hi.offset.exp10 + 2`) without carrying `mantissa` past 10.
     if (
       hi.exp10 > 200 &&
       (hi.roundDir ?? 0) === 0 &&
-      diff > 16 &&
+      diff > 2 &&
       (diff > 125 ||
-        (hi.offset !== undefined && hi.offset.num < 0n && lo.exp10 <= hi.offset.exp10 + 2))
+        (hi.offset !== undefined && hi.offset.num < 0n && lo.exp10 <= hi.offset.exp10 + 2)) &&
+      (diff > 16 || hi.mantissa + lo.mantissa * Math.pow(10, -diff) < 9.999999)
     ) {
       const loRat = magToCompactRational(lo);
       if (loRat !== undefined) {
@@ -8677,7 +8930,11 @@ function addSameSignMagnitudes(
           combinedOff,
         );
         if (exact?.exact !== undefined) return exact;
-        if (hi.exp10 > 200 && diff > 16) {
+        if (
+          hi.exp10 > 200 &&
+          diff > 2 &&
+          (diff > 16 || hi.mantissa + lo.mantissa * Math.pow(10, -diff) < 9.999999)
+        ) {
           const loRat = magToCompactRational(lo);
           const foldedOff = loRat !== undefined ? addCompactOffsets(hi.offset, loRat) : undefined;
           if (foldedOff !== undefined) {
@@ -8700,6 +8957,10 @@ function addSameSignMagnitudes(
     const loDir = effectiveRoundDir(lo);
     const roundDir = combineRoundDirs(hiDir, loDir);
     if (roundDir !== undefined) {
+      const hiNearOff =
+        hi.offset !== undefined && hi.offset.num !== 0n && hi.exp10 - hi.offset.exp10 <= 16;
+      const loNearOff =
+        lo.offset !== undefined && lo.offset.num !== 0n && hi.exp10 - lo.offset.exp10 <= 16;
       if (diff <= 125) {
         const pow10 = 10n ** BigInt(diff);
         const sumNum = hi.exact.num * lo.exact.den * pow10 + lo.exact.num * hi.exact.den;
@@ -8715,21 +8976,28 @@ function addSameSignMagnitudes(
           undefined,
           addErr,
         );
-        if (exact !== undefined) return exact;
+        if (
+          exact !== undefined &&
+          ((!hiNearOff && !loNearOff) || isUnfoldedMagnitudeOverflow(exact))
+        ) {
+          return exact;
+        }
       }
-      // `hi.exact.den < 10^121`, so `lo < 10^(hi.exp10 - 125)` cannot carry into `10^(hi.exp10 + 1)`.
-      const mantissa = Math.min(hi.mantissa, 9.999999999999998);
-      const fallbackErr = roundDir !== 0 ? combineAddErrBound(hi, lo, hiDir, loDir) : undefined;
-      return {
-        exp10: hi.exp10,
-        mantissa,
-        exactExp10: true,
-        ...(roundDir !== 0 ? { roundDir } : {}),
-        ...(roundDir !== 0 && fallbackErr !== undefined ? { roundErr: fallbackErr } : {}),
-        estLog10: hi.estLog10,
-        rscale,
-        negative,
-      };
+      if (!hiNearOff) {
+        // `hi.exact.den < 10^121`, so `lo < 10^(hi.exp10 - 125)` cannot carry into `10^(hi.exp10 + 1)`.
+        const mantissa = Math.min(hi.mantissa, 9.999999999999998);
+        const fallbackErr = roundDir !== 0 ? combineAddErrBound(hi, lo, hiDir, loDir) : undefined;
+        return {
+          exp10: hi.exp10,
+          mantissa,
+          exactExp10: true,
+          ...(roundDir !== 0 ? { roundDir } : {}),
+          ...(roundDir !== 0 && fallbackErr !== undefined ? { roundErr: fallbackErr } : {}),
+          estLog10: hi.estLog10,
+          rscale,
+          negative,
+        };
+      }
     }
   }
   const sumMantissa = diff > 16 ? hi.mantissa : hi.mantissa + lo.mantissa * Math.pow(10, -diff);
@@ -9354,8 +9622,14 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
       if (sEv.ok && sEv.val.kind === "int" && intFitsType(sEv.val.value, "int4")) {
         const sc = Number(sEv.val.value);
         const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
-        if (inner !== undefined && inner.estLog10 + Math.min(0, sc) > 12) {
-          return roundUnfoldedMagnitude(inner, expr.name, sc);
+        if (inner !== undefined) {
+          if (inner.estLog10 + Math.min(0, sc) > 12) {
+            return roundUnfoldedMagnitude(inner, expr.name, sc);
+          }
+          if (inner.exact !== undefined && inner.exp10 + sc >= 0) {
+            const rounded = roundUnfoldedMagnitude(inner, expr.name, sc);
+            if (rounded.exact !== undefined) return rounded;
+          }
         }
       }
     }
