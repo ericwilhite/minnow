@@ -5906,6 +5906,31 @@ function joinHasVolatileOrSequence(join: JoinPlan): boolean {
 
 /** PostgreSQL `MIN_ARRAY_SIZE_FOR_HASHED_SAOP`: constant IN/NOT IN lists of 9+ items hash in O(1). */
 const HASHED_IN_LIST_MIN_ITEMS = 9;
+const INT32_MIN = -2147483648;
+const INT32_MAX = 2147483647;
+const STRICT_NULL_COMPARE_OPS = new Set<PredicateOperator>([
+  "=",
+  "!=",
+  "<>",
+  ">",
+  ">=",
+  "<",
+  "<=",
+  "LIKE",
+  "NOT LIKE",
+  "ILIKE",
+  "NOT ILIKE",
+  "SIMILAR TO",
+  "NOT SIMILAR TO",
+]);
+
+type ConstantEval =
+  | {
+      readonly ok: true;
+      readonly value: Extract<Expression, { kind: "literal" }>["value"];
+      readonly int32?: true;
+    }
+  | { readonly ok: false; readonly mayError: boolean };
 
 function unwrapGuardedExpression(expression: Expression): Expression {
   let current = expression;
@@ -5919,37 +5944,243 @@ function unwrapGuardedExpression(expression: Expression): Expression {
   return current;
 }
 
+function tryEvalSafeConstant(expression: Expression): ConstantEval {
+  switch (expression.kind) {
+    case "literal": {
+      const int32 =
+        typeof expression.value === "number" &&
+        expression.decimal !== true &&
+        Number.isInteger(expression.value) &&
+        expression.value >= INT32_MIN &&
+        expression.value <= INT32_MAX;
+      return int32
+        ? { ok: true, value: expression.value, int32: true }
+        : { ok: true, value: expression.value };
+    }
+    case "parameter":
+      return { ok: false, mayError: false };
+    case "binary": {
+      const l = tryEvalSafeConstant(expression.left);
+      const r = tryEvalSafeConstant(expression.right);
+      if (!l.ok || !r.ok) {
+        return {
+          ok: false,
+          mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError),
+        };
+      }
+      if (l.value === null || r.value === null) return { ok: true, value: null };
+      if (expression.operator === "||") {
+        return { ok: true, value: `${String(l.value)}${String(r.value)}` };
+      }
+      if (typeof l.value !== "number" || typeof r.value !== "number") {
+        return { ok: false, mayError: true };
+      }
+      if ((expression.operator === "/" || expression.operator === "%") && r.value === 0) {
+        return { ok: false, mayError: true };
+      }
+      const int32 = expression.integer === true || (l.int32 === true && r.int32 === true);
+      let result: number;
+      if (expression.operator === "+") result = l.value + r.value;
+      else if (expression.operator === "-") result = l.value - r.value;
+      else if (expression.operator === "*") result = l.value * r.value;
+      else if (expression.operator === "/") {
+        if (int32) {
+          if (l.value === INT32_MIN && r.value === -1) return { ok: false, mayError: true };
+          result = Math.trunc(l.value / r.value);
+        } else {
+          result = l.value / r.value;
+        }
+      } else {
+        result = l.value % r.value;
+      }
+      if (!Number.isFinite(result)) return { ok: false, mayError: true };
+      if (int32 && (result < INT32_MIN || result > INT32_MAX)) {
+        return { ok: false, mayError: true };
+      }
+      return int32 ? { ok: true, value: result, int32: true } : { ok: true, value: result };
+    }
+    case "call": {
+      if (expression.name === "CAST") {
+        const arg = expression.arguments[0];
+        const target = expression.arguments[1];
+        if (arg === undefined) return { ok: false, mayError: true };
+        const ev = tryEvalSafeConstant(arg);
+        if (!ev.ok) return ev;
+        if (ev.value === null) return { ok: true, value: null };
+        const targetName =
+          target?.kind === "literal" ? (target.declaredTypeName ?? String(target.value)) : "";
+        if (
+          targetName === "integer" ||
+          targetName === "smallint" ||
+          targetName === "bigint" ||
+          targetName === "real" ||
+          targetName === "double precision" ||
+          targetName === "number" ||
+          targetName === "number-integer" ||
+          targetName === "number-bigint"
+        ) {
+          const num =
+            typeof ev.value === "number"
+              ? ev.value
+              : typeof ev.value === "string" && /^[+-]?\d+(\.\d+)?$/.test(ev.value.trim())
+                ? Number(ev.value.trim())
+                : Number.NaN;
+          if (!Number.isFinite(num)) return { ok: false, mayError: true };
+          if (targetName === "smallint" && (num < -32768 || num > 32767)) {
+            return { ok: false, mayError: true };
+          }
+          if (
+            (targetName === "integer" || targetName === "number-integer") &&
+            (num < INT32_MIN || num > INT32_MAX)
+          ) {
+            return { ok: false, mayError: true };
+          }
+          return { ok: true, value: num };
+        }
+        return { ok: false, mayError: false };
+      }
+      if (expression.name === "ABS" && expression.arguments[0] !== undefined) {
+        const ev = tryEvalSafeConstant(expression.arguments[0]);
+        if (!ev.ok) return ev;
+        if (ev.value === null) return { ok: true, value: null };
+        if (typeof ev.value === "number") {
+          if (ev.value === INT32_MIN) return { ok: false, mayError: true };
+          return { ok: true, value: Math.abs(ev.value) };
+        }
+        return { ok: false, mayError: false };
+      }
+      if (expression.name === "COALESCE") {
+        for (const arg of expression.arguments) {
+          const ev = tryEvalSafeConstant(arg);
+          if (!ev.ok) return ev;
+          if (ev.value !== null) return ev;
+        }
+        return { ok: true, value: null };
+      }
+      if (expression.name === "SQRT" && expression.arguments[0] !== undefined) {
+        const ev = tryEvalSafeConstant(expression.arguments[0]);
+        if (!ev.ok) return ev;
+        if (ev.value === null) return { ok: true, value: null };
+        if (typeof ev.value === "number" && ev.value < 0) return { ok: false, mayError: true };
+        return { ok: false, mayError: false };
+      }
+      if (
+        (expression.name === "LN" || expression.name === "LOG" || expression.name === "LOG10") &&
+        expression.arguments[0] !== undefined
+      ) {
+        const ev = tryEvalSafeConstant(expression.arguments[0]);
+        if (!ev.ok) return ev;
+        if (ev.value === null) return { ok: true, value: null };
+        if (typeof ev.value === "number" && ev.value <= 0) return { ok: false, mayError: true };
+        return { ok: false, mayError: false };
+      }
+      if (
+        (expression.name === "DIV" || expression.name === "MOD") &&
+        expression.arguments[0] !== undefined &&
+        expression.arguments[1] !== undefined
+      ) {
+        const l = tryEvalSafeConstant(expression.arguments[0]);
+        const r = tryEvalSafeConstant(expression.arguments[1]);
+        if (!l.ok || !r.ok) {
+          return { ok: false, mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError) };
+        }
+        if (r.value === 0) return { ok: false, mayError: true };
+        return { ok: false, mayError: false };
+      }
+      return { ok: false, mayError: false };
+    }
+    default:
+      return { ok: false, mayError: false };
+  }
+}
+
+function hasConstantErrorCandidate(expression: Expression): boolean {
+  const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "binary" || expr.kind === "call") {
+    const ev = tryEvalSafeConstant(expr);
+    if (!ev.ok && ev.mayError) return true;
+  }
+  if (expr.kind === "subquery" || expr.kind === "exists") return false;
+  return childExpressions(expr).some(hasConstantErrorCandidate);
+}
+
 function isFoldableConstant(expression: Expression): boolean {
   switch (expression.kind) {
     case "literal":
     case "parameter":
       return true;
-    case "binary":
+    case "binary": {
+      const ev = tryEvalSafeConstant(expression);
+      if (ev.ok) return true;
+      if (ev.mayError) return false;
       if (expression.operator === "/" || expression.operator === "%") {
-        if (
-          expression.right.kind !== "literal" ||
-          typeof expression.right.value !== "number" ||
-          expression.right.value === 0
-        ) {
-          return false;
-        }
+        const r = tryEvalSafeConstant(expression.right);
+        if (!r.ok || typeof r.value !== "number" || r.value === 0) return false;
       }
       return isFoldableConstant(expression.left) && isFoldableConstant(expression.right);
-    case "call":
+    }
+    case "call": {
+      const ev = tryEvalSafeConstant(expression);
+      if (ev.ok) return true;
+      if (ev.mayError) return false;
       return (
         expression.name === "CAST" &&
         expression.arguments[0] !== undefined &&
         isFoldableConstant(expression.arguments[0])
       );
+    }
     default:
       return false;
   }
 }
 
+function isConstantNull(expression: Expression): boolean {
+  const ev = tryEvalSafeConstant(expression);
+  return ev.ok && ev.value === null;
+}
+
+function isAlwaysFalseOrNullOrBranch(expression: Expression): boolean {
+  if (expression.kind === "literal") {
+    return expression.value === false || expression.value === null;
+  }
+  if (expression.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expression.operator)) {
+    if (isConstantNull(expression.left) || isConstantNull(expression.right)) return true;
+    const l = tryEvalSafeConstant(expression.left);
+    const r = tryEvalSafeConstant(expression.right);
+    if (l.ok && r.ok && typeof l.value === "number" && typeof r.value === "number") {
+      if (expression.operator === "=" && l.value !== r.value) return true;
+      if ((expression.operator === "<>" || expression.operator === "!=") && l.value === r.value) {
+        return true;
+      }
+      if (expression.operator === "<" && !(l.value < r.value)) return true;
+      if (expression.operator === "<=" && !(l.value <= r.value)) return true;
+      if (expression.operator === ">" && !(l.value > r.value)) return true;
+      if (expression.operator === ">=" && !(l.value >= r.value)) return true;
+    }
+  }
+  return false;
+}
+
+function collectOrBranches(expression: Expression, out: Expression[]): void {
+  if (expression.kind === "logical" && expression.operator === "or") {
+    collectOrBranches(expression.left, out);
+    collectOrBranches(expression.right, out);
+    return;
+  }
+  out.push(expression);
+}
+
 function inListEvalCost(left: Expression, right: Extract<Expression, { kind: "list" }>): number {
   if (rewriteSource(right) === 6) {
+    const nonNull = right.items.filter((item) => !isConstantNull(item));
+    if (nonNull.length === 0) return 0;
     const leftCost = expressionEvalCost(left);
-    return right.items.reduce((sum, item) => sum + 1 + leftCost + expressionEvalCost(item), 0);
+    const unique = new Set(nonNull.map((item) => encodeQueryIdentity(item)));
+    if (unique.size === 1) {
+      const only = nonNull[0];
+      return only === undefined ? 0 : 1 + leftCost + expressionEvalCost(only);
+    }
+    return nonNull.reduce((sum, item) => sum + 1 + leftCost + expressionEvalCost(item), 0);
   }
   if (right.items.length >= HASHED_IN_LIST_MIN_ITEMS && right.items.every(isFoldableConstant)) {
     return 2 + expressionEvalCost(left);
@@ -5983,8 +6214,21 @@ function expressionEvalCost(expression: Expression): number {
         return 0.5 + expressionEvalCost(expr.left);
       }
       return 1 + expressionEvalCost(expr.left) + expressionEvalCost(expr.right);
-    case "logical":
+    case "logical": {
+      if (expr.operator === "or") {
+        const branches: Expression[] = [];
+        collectOrBranches(expr, branches);
+        const kept = branches.filter((branch) => !isAlwaysFalseOrNullOrBranch(branch));
+        if (kept.length === 0) return 0;
+        const unique = new Set(kept.map((branch) => encodeQueryIdentity(branch)));
+        if (unique.size === 1) {
+          const only = kept[0];
+          return only === undefined ? 0 : expressionEvalCost(only);
+        }
+        return kept.reduce((sum, branch) => sum + expressionEvalCost(branch), 0);
+      }
       return expressionEvalCost(expr.left) + expressionEvalCost(expr.right);
+    }
     case "case":
       return (
         expr.branches.reduce(
@@ -6001,6 +6245,9 @@ function expressionEvalCost(expression: Expression): number {
 }
 
 function predicateEvalCost(predicate: Predicate): number {
+  if (hasConstantErrorCandidate(predicate.left) || hasConstantErrorCandidate(predicate.right)) {
+    return -1;
+  }
   if (predicate.operator === "IS TRUE") return expressionEvalCost(predicate.left);
   if (
     (predicate.operator === "IN" || predicate.operator === "NOT IN") &&

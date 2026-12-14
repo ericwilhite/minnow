@@ -431,6 +431,36 @@ export function liftedSlotsAreEquivalent(
       return;
     }
     const node = value as Record<string, unknown>;
+    if (node.op === "or") {
+      // Same-column `x = $a OR x = $b` can collapse to a single equality when all values match
+      // (affecting predicate cost ordering), so do not share one plan across distinct values.
+      const orNode = node as unknown as Extract<ScalarExpr, { op: "or" }>;
+      const flat: ScalarExpr[] = [];
+      const flattenOr = (e: ScalarExpr): void => {
+        if (e.op === "or") {
+          for (const arg of e.args) flattenOr(arg);
+        } else {
+          flat.push(e);
+        }
+      };
+      flattenOr(orNode);
+      const seenTargets = new Set<string>();
+      for (const branch of flat) {
+        if (branch.op !== "compare" || branch.cmp !== "=") continue;
+        const target = liftedOperand(branch.left)
+          ? branch.right
+          : liftedOperand(branch.right)
+            ? branch.left
+            : null;
+        if (target === null || liftedOperand(target)) continue;
+        const key = JSON.stringify(target);
+        if (seenTargets.has(key)) {
+          safe = false;
+          return;
+        }
+        seenTargets.add(key);
+      }
+    }
     if (node.op === "compare") {
       const compare = node as unknown as Extract<ScalarExpr, { op: "compare" }>;
       for (const [side, other] of [
@@ -441,6 +471,7 @@ export function liftedSlotsAreEquivalent(
           compare.cmp === "=" &&
           liftedOperand(side) &&
           !liftedOperand(other) &&
+          other.op !== "literal" &&
           sameBase(side.type, other.type)
         )
           permit(side);
