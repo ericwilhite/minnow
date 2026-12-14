@@ -88,6 +88,79 @@ export class UpsertExpressions {
     this.assignments = rel.onConflict?.assignments.map((a) => compileExpr(a.expr, context)) ?? [];
   }
 }
+interface IndexLimitSpec {
+  readonly scalar: boolean;
+  readonly limit: number;
+  readonly fixedCost: number;
+  readonly alwaysExceeds: boolean;
+  readonly dynamicCols: ReadonlyArray<{
+    readonly pos: number;
+    readonly kind: "varlen" | "decimal";
+  }>;
+}
+
+function buildIndexLimitSpecs(table: TableDef): readonly IndexLimitSpec[] {
+  const specs: IndexLimitSpec[] = [];
+  for (const index of table.indexes) {
+    const scalar =
+      index.keyLimit === "scalar" ||
+      (index.keyLimit === undefined && index.role === "primary" && index.columnIds.length === 1);
+    const limit = scalar || index.role === "primary" ? 16_384 : 65_536;
+    let fixedCost = 0;
+    let alwaysExceeds = false;
+    const dynamicCols: Array<{ readonly pos: number; readonly kind: "varlen" | "decimal" }> = [];
+    for (const colId of index.columnIds) {
+      const pos = table.columns.findIndex((column) => column.id === colId);
+      const column = table.columns[pos];
+      if (column === undefined) continue;
+      switch (column.type.kind) {
+        case "bool":
+          fixedCost += 1;
+          break;
+        case "int32":
+        case "int64":
+        case "float32":
+        case "float64":
+        case "timestamp":
+          fixedCost += 16;
+          break;
+        case "uuid":
+          fixedCost += 285;
+          break;
+        case "date":
+          fixedCost += 155;
+          break;
+        case "time":
+          fixedCost += 180;
+          break;
+        case "interval":
+          fixedCost += 355;
+          break;
+        case "enum": {
+          let maxLabel = 0;
+          for (const label of column.type.labels)
+            if (label.length > maxLabel) maxLabel = label.length;
+          // Worst-case JSON-escaped domain + name + label + rank upper bound.
+          const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
+          if (units > 16_384) alwaysExceeds = true;
+          fixedCost += 5 * units + 5;
+          break;
+        }
+        case "decimal":
+          dynamicCols.push({ pos, kind: "decimal" });
+          break;
+        default:
+          dynamicCols.push({ pos, kind: "varlen" });
+          break;
+      }
+    }
+    if (alwaysExceeds || dynamicCols.length > 0 || (!scalar && fixedCost > limit)) {
+      specs.push({ scalar, limit, fixedCost, alwaysExceeds, dynamicCols });
+    }
+  }
+  return specs;
+}
+
 export class UpsertWriter implements Operator {
   readonly #insert: ReturnType<Statement["table"]>;
   readonly #update: ReturnType<Statement["table"]>;
@@ -109,8 +182,7 @@ export class UpsertWriter implements Operator {
   readonly #seenLocators = new Set<number>();
   readonly #batchUpdatedLocators = new Set<number>();
   readonly #notNullCols: readonly number[];
-  readonly #arbiterVarlenCols: readonly number[];
-  readonly #arbiterSafeBytes: number;
+  readonly #indexLimitSpecs: readonly IndexLimitSpec[];
   readonly #hasOrderSensitiveConstraints: boolean;
   readonly #updatesArbiter: boolean;
   readonly #canBatchUpdate: boolean;
@@ -172,23 +244,9 @@ export class UpsertWriter implements Operator {
     const arbiterColumnIds = new Set<number>();
     for (const index of arbiterIndexes)
       for (const colId of index.columnIds) arbiterColumnIds.add(colId);
-    const varlenKinds = new Set(["text", "bytes", "json", "jsonb", "array", "enum", "decimal"]);
-    this.#arbiterVarlenCols = table.columns.flatMap((column, idx) =>
-      arbiterColumnIds.has(column.id) && varlenKinds.has(column.type.kind) ? [idx] : [],
-    );
-    const allScalarPrimary =
-      arbiterIndexes.length > 0 &&
-      arbiterIndexes.every(
-        (index) =>
-          index.keyLimit === "scalar" ||
-          (index.keyLimit === undefined &&
-            index.role === "primary" &&
-            index.columnIds.length === 1),
-      );
-    // Conservative pre-flight byte threshold below IndexKeyLimitError limits (16,384 scalar units
-    // or floor(16,384 / 5) = 3,276 composite primary tuple units) so oversized keys on later rows
-    // never mask earlier rows' errors during batch conflict probing.
-    this.#arbiterSafeBytes = allScalarPrimary ? 8192 : 2048;
+    // Honest per-index upper-bound specs mirroring write/index-limits.ts so oversized keys on
+    // later rows never mask earlier rows' errors during batch conflict probing or bulk inserts.
+    this.#indexLimitSpecs = buildIndexLimitSpecs(table);
     const assignments = conflict?.assignments ?? [];
     this.#updatesArbiter =
       conflict?.action === "update" &&
@@ -479,47 +537,57 @@ export class UpsertWriter implements Operator {
       }
     }
   }
-  #hasOversizedArbiterKey(
-    tableCols: readonly Vector[],
-    batch: Batch,
-    activeCount: number,
-  ): boolean {
-    const cols = this.#arbiterVarlenCols;
-    if (cols.length === 0) return false;
-    const limit = this.#arbiterSafeBytes;
-    if (cols.length === 1) {
-      const col = tableCols[cols[0] ?? 0];
-      if (col === undefined) return false;
-      const flat = flatOf(col);
-      if (flat.data.layout === "decimal") return flat.data.coefficients.repr === "wide";
-      if (flat.data.layout !== "varlen") return false;
-      const offsets = flat.data.offsets;
-      if (col.form === "flat" && (offsets[batch.length] ?? 0) <= limit) return false;
+  #hasOversizedIndexKey(tableCols: readonly Vector[], batch: Batch, activeCount: number): boolean {
+    const specs = this.#indexLimitSpecs;
+    if (specs.length === 0) return false;
+    for (const spec of specs) {
+      if (spec.alwaysExceeds || (!spec.scalar && spec.fixedCost > spec.limit)) return true;
+      const dyn = spec.dynamicCols;
+      if (dyn.length === 0) continue;
+      // O(1) batch-level fast skip when a single flat varlen column's total batch bytes fit under
+      // the single-row limit (covers ordinary short text keys without per-row iteration).
+      if (dyn.length === 1 && dyn[0]?.kind === "varlen") {
+        const col = tableCols[dyn[0].pos];
+        if (col?.form === "flat" && col.data.layout === "varlen") {
+          const maxRowBytes = spec.scalar
+            ? 16_384
+            : Math.floor((spec.limit - spec.fixedCost - 5) / 5);
+          if ((col.data.offsets[batch.length] ?? 0) <= maxRowBytes) continue;
+        }
+      }
       for (let k = 0; k < activeCount; k++) {
         const row = batch.selection?.rows[k] ?? k;
-        if (!isValidSlot(col, row)) continue;
-        const slot = slotIndex(col, row);
-        if ((offsets[slot + 1] ?? 0) - (offsets[slot] ?? 0) > limit) return true;
-      }
-      return false;
-    }
-    for (const colIdx of cols) {
-      const col = tableCols[colIdx];
-      if (col === undefined) continue;
-      const flat = flatOf(col);
-      if (flat.data.layout === "decimal" && flat.data.coefficients.repr === "wide") return true;
-    }
-    for (let k = 0; k < activeCount; k++) {
-      const row = batch.selection?.rows[k] ?? k;
-      let total = 0;
-      for (const colIdx of cols) {
-        const col = tableCols[colIdx];
-        if (col === undefined || !isValidSlot(col, row)) continue;
-        const flat = flatOf(col);
-        if (flat.data.layout !== "varlen") continue;
-        const slot = slotIndex(col, row);
-        total += (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0);
-        if (total > limit) return true;
+        let total = spec.fixedCost;
+        for (const entry of dyn) {
+          const col = tableCols[entry.pos];
+          if (col === undefined || !isValidSlot(col, row)) continue;
+          const flat = flatOf(col);
+          const slot = slotIndex(col, row);
+          let units = 0;
+          if (flat.data.layout === "varlen") {
+            units = (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0);
+          } else if (flat.data.layout === "decimal") {
+            if ((flat.data.specials?.[slot] ?? 0) !== 0) {
+              units = 32;
+            } else {
+              const scale = flat.data.scales?.[slot] ?? flat.data.scale ?? 0;
+              const coeffs = flat.data.coefficients;
+              const digitsUpper =
+                coeffs.repr === "wide"
+                  ? (coeffs.values[slot]?.toString().length ?? 0)
+                  : coeffs.repr === "int128"
+                    ? 39
+                    : 20;
+              const n = scale <= 0 ? digitsUpper - scale : Math.max(digitsUpper + 1, scale + 2);
+              units = 24 + n;
+            }
+          }
+          if (units > 16_384) return true;
+          if (!spec.scalar) {
+            total += 5 * units + 5;
+            if (total > spec.limit) return true;
+          }
+        }
       }
     }
     return false;
@@ -570,13 +638,13 @@ export class UpsertWriter implements Operator {
       this.context.arena.retireVarlen();
       this.scope?.retire(this.table.id);
       if (this.signal.aborted) throw error;
-      if (error instanceof ExpressionMemoryError || conflict.action === "update") {
-        await this.#writeRowByRow(batch, conflict);
-        return;
-      }
-      throw error;
+      // scope.prepare runs before Statement.guard(), so falling back to #writeRowByRow on any
+      // preparation error (for both DO NOTHING and DO UPDATE) preserves exact first-failing-row
+      // error precedence (e.g. row 0 key-too-long before row 1 CHECK violation).
+      await this.#writeRowByRow(batch, conflict);
+      return;
     }
-    if (conflict.action === "update" && this.#notNullCols.length > 0) {
+    if (this.#notNullCols.length > 0) {
       for (const colIdx of this.#notNullCols) {
         const col = preparedTableCols[colIdx];
         if (col === undefined) continue;
@@ -592,7 +660,7 @@ export class UpsertWriter implements Operator {
         }
       }
     }
-    if (this.#hasOversizedArbiterKey(preparedTableCols, batch, activeCount)) {
+    if (this.#hasOversizedIndexKey(preparedTableCols, batch, activeCount)) {
       this.scope?.retire(this.table.id);
       await this.#writeRowByRow(batch, conflict);
       return;

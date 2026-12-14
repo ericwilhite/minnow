@@ -278,6 +278,58 @@ describe("vectorized bulk upsert", () => {
       const preserved = await core.execute("SELECT id, v FROM k ORDER BY id");
       if (!("batches" in preserved)) throw new Error("Expected rows");
       expect(oracleRows(preserved)).toEqual([{ id: "a", v: 1 }]);
+
+      // Composite PK with TEXT + two NUMERIC(10, 800) columns (R4 P2 #1a):
+      // rendered key > 16,384 units even though TEXT alone is 1,900 bytes (< 2,048).
+      await core.execute(
+        "CREATE TABLE k_num (a TEXT, b NUMERIC(10, 800), c NUMERIC(10, 800), v INTEGER, PRIMARY KEY (a, b, c))",
+      );
+      await core.execute("INSERT INTO k_num VALUES ('a', 0, 0, 1)");
+      const text1900 = "x".repeat(1900);
+      await expect(
+        core.execute(
+          `INSERT INTO k_num VALUES ('a', 0, 0, 0), ('${text1900}', 1e-800, 1e-800, 2) ON CONFLICT (a, b, c) DO UPDATE SET v = 10 / EXCLUDED.v`,
+        ),
+      ).rejects.toMatchObject({ sqlState: "22012" });
+      await expect(
+        core.execute(
+          `INSERT INTO k_num VALUES ('a', 0, 0, 2), ('a', 0, 0, 3), ('${text1900}', 1e-800, 1e-800, 4) ON CONFLICT (a, b, c) DO UPDATE SET v = EXCLUDED.v`,
+        ),
+      ).rejects.toMatchObject({ sqlState: "21000" });
+
+      // Composite PK with TEXT (2,048 bytes) + 22 UUID columns (R4 P2 #1b):
+      // 22 * 285 + 5 * 2048 + 5 = 16,515 > 16,384 units.
+      const uuidCols = Array.from({ length: 22 }, (_, i) => `u${String(i)} UUID`).join(", ");
+      const uuidNames = Array.from({ length: 22 }, (_, i) => `u${String(i)}`).join(", ");
+      const uuidVals = Array.from(
+        { length: 22 },
+        () => "'00000000-0000-4000-8000-000000000000'::uuid",
+      ).join(", ");
+      await core.execute(
+        `CREATE TABLE k_uuid (a TEXT, ${uuidCols}, v INTEGER, PRIMARY KEY (a, ${uuidNames}))`,
+      );
+      await core.execute(`INSERT INTO k_uuid VALUES ('a', ${uuidVals}, 1)`);
+      const text2048 = "x".repeat(2048);
+      await expect(
+        core.execute(
+          `INSERT INTO k_uuid VALUES ('a', ${uuidVals}, 0), ('${text2048}', ${uuidVals}, 2) ON CONFLICT (a, ${uuidNames}) DO UPDATE SET v = 10 / EXCLUDED.v`,
+        ),
+      ).rejects.toMatchObject({ sqlState: "22012" });
+
+      // DO NOTHING: earlier oversized key must not be masked by later row's CHECK or NOT NULL (R4 P2 #2).
+      await core.execute(
+        "CREATE TABLE k_dn (id TEXT PRIMARY KEY, v INTEGER NOT NULL CHECK (v >= 0))",
+      );
+      await expect(
+        core.execute(
+          `INSERT INTO k_dn VALUES ('${tooLong}', 1), ('b', -1) ON CONFLICT (id) DO NOTHING`,
+        ),
+      ).rejects.toMatchObject({ code: "MINNOW_INDEX_KEY_TOO_LONG" });
+      await expect(
+        core.execute(
+          `INSERT INTO k_dn VALUES ('${tooLong}', 1), ('b', NULL) ON CONFLICT (id) DO NOTHING`,
+        ),
+      ).rejects.toMatchObject({ code: "MINNOW_INDEX_KEY_TOO_LONG" });
     } finally {
       await core.close();
     }
