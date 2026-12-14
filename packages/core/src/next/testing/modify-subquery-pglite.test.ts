@@ -628,6 +628,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [2],
     );
     await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) FROM (SELECT id AS other FROM t) j WHERE t.id = j.other AND other = 2 RETURNING t.id, t.v",
+      [2],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) FROM (SELECT id AS other FROM t) j WHERE t.id = j.other AND j.other = 2 RETURNING t.id, t.v",
+      [2],
+    );
+    await runParameterizedDiff(
       "SELECT t.id, (SELECT MAX(x) FROM u WHERE u.k = t.id) AS a, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE id = 2",
       [2],
     );
@@ -657,6 +665,16 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 100) = 0 ORDER BY x OFFSET $1) RETURNING id, v",
       [-1],
     );
+    for (const limit of [0, -1] as const) {
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.id = u.id AND 1 / (u.x - 100) = 0 WHERE u.k = t.id ORDER BY u.x LIMIT $1) RETURNING id, v",
+        [limit],
+      );
+    }
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.id = u.id AND 1 / (u.x - 100) = 0 WHERE u.k = t.id ORDER BY u.x OFFSET $1) RETURNING id, v",
+      [-1],
+    );
     await runParameterizedDiff(
       "UPDATE t SET v = (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) WHERE id = 2 RETURNING id, v",
       [1],
@@ -681,6 +699,34 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "SELECT id, (SELECT s.x + 1 FROM (SELECT * FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS val FROM t ORDER BY id",
       [1],
     );
+    await runParameterizedDiff(
+      "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT t.y + t.id FROM (SELECT x AS y FROM u t WHERE t.k = j.id ORDER BY x DESC LIMIT $1) t) = 303 RETURNING t.id",
+      [1],
+    );
+    // Unmatched inner row (99, 99, 900) must not trigger 22012 in inner WHERE predicate
+    {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+      try {
+        for (const stmt of [...schema, "INSERT INTO u VALUES (99, 99, 900)"]) {
+          await db.execute(stmt);
+          await pg.exec(stmt);
+        }
+        const sql =
+          "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 900) = 0 ORDER BY x LIMIT $1) RETURNING id, v";
+        const minnowRes = await db.execute(sql, [1]);
+        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+          id: resultCell(minnowRes, r, 0),
+          v: resultCell(minnowRes, r, 1),
+        })).sort((a, b) => Number(a.id) - Number(b.id));
+        const pgRows = (
+          (await pg.query(sql, [1])).rows as Array<{ id: number; v: number | null }>
+        ).sort((a, b) => a.id - b.id);
+        expect(minnowRows).toEqual(pgRows);
+      } finally {
+        await db.close();
+      }
+    }
 
     // 7. JSON projection under LIMIT defers row-demanded CardinalityError (21000) on rows beyond LIMIT
     await runParameterizedDiff(
@@ -695,6 +741,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
 
   it("refuses WITH TIES + OFFSET, nested correlated aggregate derived tables, and parameterized LATERAL bounds (0A000)", async () => {
     const schema = [
+      "CREATE SEQUENCE seq",
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
       "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
@@ -722,6 +769,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ],
         [
           "UPDATE t SET v = (SELECT 1 / (s.y - 300) FROM (SELECT MAX(x) AS y FROM u WHERE u.k = t.id OFFSET $1) s) RETURNING id, v",
+          [1],
+        ],
+        [
+          "DELETE FROM t WHERE id = 1 AND (SELECT nextval('seq')::int FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) = 3 RETURNING id",
+          [1],
+        ],
+        [
+          "DELETE FROM t WHERE id = 1 AND (SELECT nextval('seq')::int FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) = 3 RETURNING id",
           [1],
         ],
         [

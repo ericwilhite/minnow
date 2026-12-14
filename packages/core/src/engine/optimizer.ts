@@ -2168,6 +2168,32 @@ function splitAndConditionToPredicates(expression: Expression): Predicate[] {
   return [{ left: expression, operator: "IS TRUE", right: { kind: "literal", value: true } }];
 }
 
+function expressionHasVolatileOrSequenceCall(expression: Expression): boolean {
+  if (
+    expression.kind === "call" &&
+    (volatileScalarFunctionNames.has(expression.name) ||
+      expression.name === "NEXTVAL" ||
+      expression.name === "CURRVAL")
+  ) {
+    return true;
+  }
+  if (expression.kind === "subquery" || expression.kind === "exists") {
+    return blockHasVolatileOrSequenceCall(expression.block);
+  }
+  return childExpressions(expression).some(expressionHasVolatileOrSequenceCall);
+}
+
+function blockHasVolatileOrSequenceCall(block: CompiledQuery): boolean {
+  let found = false;
+  forEachBlockExpression(block, (expression) => {
+    if (!found && expressionHasVolatileOrSequenceCall(expression)) found = true;
+  });
+  forEachNestedBlock(block, (nested) => {
+    if (!found && blockHasVolatileOrSequenceCall(nested)) found = true;
+  });
+  return found;
+}
+
 function blockHasStatementScopedCall(block: CompiledQuery): boolean {
   let found = false;
   const visit = (expression: Expression): void => {
@@ -3354,6 +3380,9 @@ function inlineDerivedProjection(
       const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
       const matches = derived.select.filter((item) => item.alias === name);
       if (matches.length === 1) return clonePlanTree(matches[0]?.expression ?? node);
+      if (parts.length === 2 && parts[0] === alias && matches.length === 0) {
+        throw new TypeError(`column ${alias}.${name} does not exist`);
+      }
       return node;
     }
     return mapChildExpressions(node, rewrite);
@@ -3422,6 +3451,15 @@ function decorrelateGeneralScalar(
     ((rows.offset ?? 0) > 0 || rows.offsetParameter !== undefined)
   ) {
     throw new TypeError("Correlated subqueries with OFFSET and WITH TIES are not supported");
+  }
+  if (
+    declaredTypesActive() &&
+    blockHasRowWindow(rows) &&
+    (blockHasVolatileOrSequenceCall(rows) || expressionHasVolatileOrSequenceCall(shape.expression))
+  ) {
+    throw new TypeError(
+      "Correlated subqueries with volatile or sequence expressions and LIMIT/OFFSET are not supported",
+    );
   }
   const inlinedShapeExpression =
     shape.windowDerived === undefined
@@ -3551,6 +3589,9 @@ function decorrelateGeneralScalar(
     const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
     const matches = rows.select.filter((item) => item.alias === name);
     if (matches.length === 1) return matches[0]?.expression;
+    if (parts.length === 2 && parts[0] === wd.alias && matches.length === 0) {
+      throw new TypeError(`column ${wd.alias}.${name} does not exist`);
+    }
     return undefined;
   };
   const projectAfterWindow = (expression: Expression): Expression => {
@@ -3690,23 +3731,41 @@ function decorrelateGeneralScalar(
       acc === undefined ? cond : { kind: "logical", operator: "and", left: acc, right: cond },
     undefined,
   );
-  const guardInnerPredicates = (predicates: readonly Predicate[]): Predicate[] => {
-    if (boundCondition === undefined) return [...predicates];
+  // Anchor inner predicates to `probesAlias` so `lower/from.ts` cannot push them below the
+  // correlation join onto unmatched inner rows (e.g. an unmatched key with `1/(x-900)=0`).
+  const probeAnchor: Expression | undefined =
+    declaredTypesActive() && probeReferences[0] !== undefined
+      ? {
+          kind: "condition",
+          operator: "IS NOT DISTINCT FROM",
+          left: clonePlanTree(probeReferences[0]),
+          right: clonePlanTree(probeReferences[0]),
+        }
+      : undefined;
+  const predicateGuard: Expression | undefined =
+    boundCondition !== undefined && probeAnchor !== undefined
+      ? { kind: "logical", operator: "and", left: probeAnchor, right: boundCondition }
+      : (boundCondition ?? probeAnchor);
+  const guardInnerPredicates = (predicates: readonly Predicate[], anchor: boolean): Predicate[] => {
     if (predicates.length === 0) {
-      return [
-        {
-          left: clonePlanTree(boundCondition),
-          operator: "IS TRUE",
-          right: { kind: "literal", value: true },
-        },
-      ];
+      return boundCondition === undefined
+        ? []
+        : [
+            {
+              left: clonePlanTree(boundCondition),
+              operator: "IS TRUE",
+              right: { kind: "literal", value: true },
+            },
+          ];
     }
+    const guard = anchor ? predicateGuard : boundCondition;
+    if (guard === undefined) return [...predicates];
     return predicates.map((predicate) => ({
       left: {
         kind: "case",
         branches: [
           {
-            when: clonePlanTree(boundCondition),
+            when: clonePlanTree(guard),
             then:
               predicate.operator === "IS TRUE"
                 ? predicate.left
@@ -3723,6 +3782,32 @@ function decorrelateGeneralScalar(
       },
       operator: "IS TRUE",
       right: { kind: "literal", value: true },
+    }));
+  };
+
+  const guardInnerJoins = (joins: readonly JoinPlan[]): JoinPlan[] => {
+    if (boundCondition === undefined || joins.length === 0) return [...joins];
+    const guardKey = (expr: Expression): Expression =>
+      expr.kind === "column" || expr.kind === "literal" || expr.kind === "parameter"
+        ? expr
+        : {
+            kind: "case",
+            branches: [{ when: clonePlanTree(boundCondition), then: expr }],
+            otherwise: { kind: "literal", value: null },
+          };
+    return joins.map((join) => ({
+      ...join,
+      left: guardKey(join.left),
+      right: guardKey(join.right),
+      ...(join.on === undefined
+        ? {}
+        : {
+            on: {
+              kind: "case" as const,
+              branches: [{ when: clonePlanTree(boundCondition), then: join.on }],
+              otherwise: { kind: "literal" as const, value: false },
+            },
+          }),
     }));
   };
 
@@ -3765,6 +3850,7 @@ function decorrelateGeneralScalar(
         left: remapInnerExpr(predicate.left),
         right: remapInnerExpr(predicate.right),
       })),
+      true,
     );
     const boundValidationFields = {
       ...(boundCondition !== undefined && rows.limitParameter !== undefined
@@ -3777,7 +3863,7 @@ function decorrelateGeneralScalar(
     rawRows = {
       sql: "(correlated scalar input rows)",
       base: rows.base,
-      joins: rows.joins,
+      joins: guardInnerJoins(rows.joins),
       select: [
         ...keys.map((key, index) => ({
           expression: key.inner,
@@ -3833,7 +3919,7 @@ function decorrelateGeneralScalar(
     rawRows = {
       sql: "(correlated scalar input rows)",
       base: rows.base,
-      joins: rows.joins,
+      joins: guardInnerJoins(rows.joins),
       select: [
         ...(probeLifted ? probeReferences : keys.map((key) => key.inner)).map(
           (expression, index) => ({
@@ -3847,7 +3933,7 @@ function decorrelateGeneralScalar(
       // on its key columns filters the inner scan too: the range on the outer key becomes a
       // range on the inner key, and the scan prunes blocks by it instead of reading the table.
       predicates: [
-        ...guardInnerPredicates(rows.predicates),
+        ...guardInnerPredicates(rows.predicates, probeLifted),
         ...(probeLifted ? [] : mirrorPredicatesThroughKeys(probes.predicates, keys)),
       ],
       groupBy: [],
@@ -4629,13 +4715,21 @@ function outerProbePrefix(
       return index;
     });
   });
-  let lastFullJoin = -1;
+  let lastFilteringJoin = -1;
   for (let k = 0; k < block.joins.length; k++) {
-    if (block.joins[k]?.full === true) lastFullJoin = k + 1;
+    const join = block.joins[k];
+    if (
+      join?.full === true ||
+      (declaredTypesActive() &&
+        k < userSourceCount - 1 &&
+        (join?.kind === "inner" || join?.kind === "semi" || join?.kind === "anti"))
+    ) {
+      lastFilteringJoin = k + 1;
+    }
   }
   const lastSource = Math.max(
     ...sourceIndexes,
-    lastFullJoin,
+    lastFilteringJoin,
     Math.min(minLastSource, sources.length - 1),
   );
   const retained = new Set(sources.slice(0, lastSource + 1).map((source) => source.alias));
@@ -5420,8 +5514,15 @@ function pushdownTarget(
   for (const source of sources) {
     const derived = source.derived;
     // A filter pushed below LIMIT or OFFSET — literal or placeholder — would change which rows
-    // the window keeps, so a paged block only ever receives the predicate above it.
-    if (derived === undefined || blockHasRowWindow(derived)) continue;
+    // the window keeps, so a paged block only ever receives the predicate above it. Never push
+    // post-probe-join predicates back into `(correlated scalar input rows)`, which would evaluate
+    // them on unmatched inner rows before the correlation join filters them out.
+    if (
+      derived === undefined ||
+      blockHasRowWindow(derived) ||
+      derived.sql === "(correlated scalar input rows)"
+    )
+      continue;
     const left = rewriteForInner(predicate.left, source, derived, singleSource);
     if (left === undefined) continue;
     const right = rewriteForInner(predicate.right, source, derived, singleSource);
