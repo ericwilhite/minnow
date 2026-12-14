@@ -8268,11 +8268,16 @@ function makeTruncatedCompactBound(
       const roundUp = 2n * rem >= rawDen;
       boundNum = roundUp ? q + 1n : q;
       boundDir = roundUp ? -1 : 1;
-      boundErr = makeErrBound(0.5, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
+      boundErr = rationalErrBound(
+        roundUp ? rawDen - rem : rem,
+        rawDen,
+        exp10 - TRUNCATED_BOUND_DEC_DIGITS,
+      );
       if (boundErr === undefined) return undefined;
     }
   } else if (baseDir > 0) {
-    const truncErr = rem === 0n ? undefined : makeErrBound(1, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
+    const truncErr =
+      rem === 0n ? undefined : rationalErrBound(rem, rawDen, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
     if (rem !== 0n && truncErr === undefined) return undefined;
     boundNum = q;
     boundDir = 1;
@@ -8284,7 +8289,10 @@ function makeTruncatedCompactBound(
           : addErrBounds(baseErr, truncErr);
   } else {
     if (baseErr === undefined) return undefined;
-    const truncErr = rem === 0n ? undefined : makeErrBound(1, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
+    const truncErr =
+      rem === 0n
+        ? undefined
+        : rationalErrBound(rawDen - rem, rawDen, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
     if (rem !== 0n && truncErr === undefined) return undefined;
     boundNum = rem === 0n ? q : q + 1n;
     boundDir = -1;
@@ -8735,16 +8743,21 @@ function pickBetterCompactBound(
   }
   const curLog = compactBoundErrorLog10(effCur);
   const candLog = compactBoundErrorLog10(effCand);
-  if (candLog < curLog) return effCand;
-  if (curLog < candLog) return effCur;
-  // On equal error width, prefer the simpler denominator (e.g. exact integer anchor `2/1`).
+  // When both finite bounds have comparable error width (within 1 order of magnitude, e.g. after
+  // opposite-direction intersection where `hi - lo` matches a 110-digit truncation error), prefer
+  // the simpler exact denominator (such as `1/33` or `2/1`) so downstream cancellations stay exact.
   if (
+    Number.isFinite(curLog) &&
+    Number.isFinite(candLog) &&
+    Math.abs(candLog - curLog) <= 1 &&
     effCur.exact !== undefined &&
     effCand.exact !== undefined &&
-    effCand.exact.den < effCur.exact.den
+    effCand.exact.den !== effCur.exact.den
   ) {
-    return effCand;
+    return effCand.exact.den < effCur.exact.den ? effCand : effCur;
   }
+  if (candLog < curLog) return effCand;
+  if (curLog < candLog) return effCur;
   return effCur;
 }
 

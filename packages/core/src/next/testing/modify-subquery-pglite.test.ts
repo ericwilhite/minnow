@@ -2044,6 +2044,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1 + 2e-61) / (2 * POWER(10.0, 5000) * (1 + 1e-61) * (1 + 1e-61))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R68: use tight rational truncation error (rem/rawDen or (rawDen-rem)/rawDen) in
+      // makeTruncatedCompactBound instead of a full ULP so retruncating upper/lower bounds
+      // preserves integer-boundary proofs for FLOOR/CEIL/TRUNC/ROUND.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR((POWER(10.0, 5000) / POWER(10.0, 5000)) * (2 + 1e-111) * (1 + 2e-111) * (1 - 1e-11) + (8 + 2e-11)) * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (49e-1001 / FLOOR((POWER(10.0, 5000) / POWER(10.0, 5000)) * (2 + 1e-111) * (1 + 2e-111) * (1 - 1e-11) + (8 + 2e-11))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
