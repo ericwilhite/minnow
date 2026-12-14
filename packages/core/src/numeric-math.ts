@@ -316,6 +316,17 @@ function estimateLnDweight(c: bigint, s: number): number {
   return Math.trunc(Math.log10(Math.abs(lnVar)));
 }
 
+function exactRoundedLog10Float(n: bigint): number {
+  const work = 28;
+  const lnN = fixedLn(n, 0, work);
+  const ln10 = fixedLn10(work);
+  const scaled = (lnN * 10n ** BigInt(work)) / ln10;
+  const s = scaled.toString().padStart(work + 1, "0");
+  const intPart = s.slice(0, s.length - work);
+  const fracPart = s.slice(s.length - work);
+  return Number(`${intPart}.${fracPart}`);
+}
+
 /**
  * PostgreSQL 18 `power_var_int` display scale estimate (`src/backend/utils/adt/numeric.c:11534`):
  * accumulates up to 4 leading base-10000 digits into `f` with decimal power `p`, then computes
@@ -346,7 +357,13 @@ function pgPowerIntDisplayScale(absA: bigint, as: number, intExp: number, bs: nu
   }
   const f = Number(top);
   const p = lowestTakenWeight * 4;
-  return pgNumericDisplayScale(intExp * (Math.log10(f) + p), as, bs);
+  let est = intExp * (Math.log10(f) + p);
+  // V8's `Math.log10` can differ from correctly-rounded C `libm` `log10` by 1 ULP; near an integer
+  // truncation boundary, refine with 0.5-ULP-rounded `log10(top)`.
+  if (Number.isFinite(est) && Math.abs(est - Math.round(est)) < 1e-11) {
+    est = intExp * (exactRoundedLog10Float(top) + p);
+  }
+  return pgNumericDisplayScale(est, as, bs);
 }
 
 /**
@@ -520,23 +537,41 @@ export function numericLogBase(
     NUMERIC_MAX_DISPLAY_SCALE,
     Math.max(0, NUMERIC_MIN_SIG_DIGITS - sweight, bs, xs),
   );
-  // Exact PostgreSQL 18 `log_var` (`src/backend/utils/adt/numeric.c`):
+  // Exact PostgreSQL 18 `log_var` (`src/backend/utils/adt/numeric.c:11317-11328`):
   //   ln_base_rscale = Max(rscale + result_dweight - ln_base_dweight + 8, 0)
   //   ln_num_rscale  = Max(rscale + result_dweight - ln_num_dweight + 8, 0)
-  //   div_var_fast(&ln_num, &ln_base, result, rscale, true)
+  //   div_var(&ln_num, &ln_base, result, rscale, true, false)
+  // `div_var` promotes `exact = false` to `exact = true` when `var2ndigits <= 2 * (DIV_GUARD_DIGITS + 2) = 12`;
+  // otherwise it produces `ceil(rscale / 4) + 1 + DIV_GUARD_DIGITS` NBASE fractional digits before `round_var`.
   const workB = Math.max(0, rscale + sweight - bDweight + 8);
   const workX = Math.max(0, rscale + sweight - xDweight + 8);
   const lnX = fixedLn(xc, xs, workX);
   const lnB = fixedLn(bc, bs, workB);
   if (lnB === 0n) return DIV_ZERO_ERR;
-  const shift = rscale + workB - workX;
+  const absLnB = lnB < 0n ? -lnB : lnB;
+  const bWeight = Math.floor((decimalDigitCount(absLnB) - workB - 1) / 4);
+  const bMinWeight = -Math.ceil(workB / 4);
+  const padDigits = -bMinWeight * 4 - workB;
+  let alignedLnB = padDigits > 0 ? absLnB * 10n ** BigInt(padDigits) : absLnB;
+  let bLowWeight = bMinWeight;
+  while (bLowWeight < bWeight && alignedLnB % 10000n === 0n) {
+    alignedLnB /= 10000n;
+    bLowWeight += 1;
+  }
+  const bNdigits = bWeight - bLowWeight + 1;
+  const divTargetScale = bNdigits <= 12 ? rscale : (Math.ceil(rscale / 4) + 5) * 4;
+  const shift = divTargetScale + workB - workX;
   const num = shift >= 0 ? lnX * 10n ** BigInt(shift) : lnX;
   const den = shift >= 0 ? lnB : lnB * 10n ** BigInt(-shift);
   const q0 = num / den;
   const rem = num - q0 * den;
   const absRem = rem < 0n ? -rem : rem;
   const absDen = den < 0n ? -den : den;
-  const val = absRem * 2n >= absDen ? q0 + (num < 0n === den < 0n ? 1n : -1n) : q0;
+  const qRounded = absRem * 2n >= absDen ? q0 + (num < 0n === den < 0n ? 1n : -1n) : q0;
+  const val =
+    divTargetScale === rscale
+      ? qRounded
+      : roundDecimalCoefficientLocal(qRounded, divTargetScale, rscale);
   return okCheckedDecimal(val, rscale);
 }
 
