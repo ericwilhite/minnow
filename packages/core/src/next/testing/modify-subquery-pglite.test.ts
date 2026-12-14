@@ -1417,4 +1417,74 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
   });
+
+  it("closes R12 gaps: refuses right-nested/post-comma FULL or RIGHT JOIN (0A000) and qualifies parenthesized correlated ON subqueries", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // P1: parenthesized correlated `ON EXISTS (SELECT 1 WHERE id = 2)` qualifies `id` against
+    // the parenthesized scope `(u LEFT/INNER JOIN u2 c USING(id) JOIN b)`, excluding outer `e.id`.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u INNER JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 WHERE id = 3))) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    // Leftmost parenthesized FULL JOIN remains valid left-deep SQL.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM (u FULL JOIN u2 c ON u.id = c.id) JOIN (SELECT 1 AS w) e ON true WHERE EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      // P0: right-nested and post-comma FULL / RIGHT JOIN cannot be flattened into a left-deep
+      // spine; refuse cleanly with 0A000 without mutating any rows.
+      for (const sql of [
+        "DELETE FROM t USING (SELECT c.id FROM (SELECT 1 AS w WHERE FALSE) e CROSS JOIN (u FULL JOIN u2 c ON u.id = c.id) WHERE EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id",
+        "DELETE FROM t USING (SELECT c.id FROM (SELECT 1 AS w) e CROSS JOIN (u FULL JOIN u2 c ON u.id = c.id) WHERE EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id",
+        "DELETE FROM t USING (SELECT c.id FROM (SELECT 1 AS w WHERE FALSE) e, u FULL JOIN u2 c ON u.id = c.id WHERE EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id",
+        "DELETE FROM t USING (SELECT c.id FROM (SELECT 1 AS w) e, (u FULL JOIN u2 c ON u.id = c.id)) s WHERE t.id = s.id RETURNING t.id",
+        "DELETE FROM t USING (SELECT c.id FROM (SELECT 1 AS w WHERE FALSE) e CROSS JOIN (u RIGHT JOIN u2 c ON u.id = c.id)) s WHERE t.id = s.id RETURNING t.id",
+      ]) {
+        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      }
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

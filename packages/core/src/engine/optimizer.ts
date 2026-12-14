@@ -441,13 +441,30 @@ function runJoinScopeAndCorrelation(
         forbiddenAliases,
         undefined,
         qualifyBare,
+        qualifyBare,
       );
+    }
+  };
+  const replaceColumnInPlace = (
+    node: Extract<Expression, { kind: "column" }>,
+    scope: ScopeInfo,
+  ): void => {
+    const replacement = scope.byColumnExpr.get(node.reference)?.[0];
+    if (replacement !== undefined && replacement.kind !== "column") {
+      delete (node as { reference?: string }).reference;
+      Object.assign(node, clonePlanTree(replacement));
+    } else {
+      node.reference =
+        replacement?.kind === "column"
+          ? replacement.reference
+          : `${scope.byColumn.get(node.reference)?.[0] ?? ""}.${node.reference}`;
     }
   };
   const validateBlockScope = (
     sub: CompiledQuery,
     subEnclosing: readonly ScopeInfo[],
     forbiddenAliases: ReadonlySet<string>,
+    qualifyOuterInPlace = false,
   ): void => {
     validateBlockRecordedScopes(sub, subEnclosing);
     const subScope = blockScope(sub);
@@ -456,17 +473,57 @@ function runJoinScopeAndCorrelation(
     for (const subJoin of sub.joins) subForbidden.delete(subJoin.alias);
     const subSelectAliases = new Set(sub.select.map((item) => item.alias));
     for (const item of sub.select) {
-      validateJoinOnScope(item.expression, subScope, subEnclosing, subForbidden);
+      validateJoinOnScope(
+        item.expression,
+        subScope,
+        subEnclosing,
+        subForbidden,
+        undefined,
+        false,
+        qualifyOuterInPlace,
+      );
     }
     for (const predicate of [...sub.predicates, ...sub.having]) {
-      validateJoinOnScope(predicate.left, subScope, subEnclosing, subForbidden);
-      validateJoinOnScope(predicate.right, subScope, subEnclosing, subForbidden);
+      validateJoinOnScope(
+        predicate.left,
+        subScope,
+        subEnclosing,
+        subForbidden,
+        undefined,
+        false,
+        qualifyOuterInPlace,
+      );
+      validateJoinOnScope(
+        predicate.right,
+        subScope,
+        subEnclosing,
+        subForbidden,
+        undefined,
+        false,
+        qualifyOuterInPlace,
+      );
     }
     for (const group of sub.groupBy) {
-      validateJoinOnScope(group, subScope, subEnclosing, subForbidden, subSelectAliases);
+      validateJoinOnScope(
+        group,
+        subScope,
+        subEnclosing,
+        subForbidden,
+        subSelectAliases,
+        false,
+        qualifyOuterInPlace,
+      );
     }
     for (const order of sub.orderBy) {
-      validateJoinOnScope(order.expression, subScope, subEnclosing, subForbidden, subSelectAliases);
+      validateJoinOnScope(
+        order.expression,
+        subScope,
+        subEnclosing,
+        subForbidden,
+        subSelectAliases,
+        false,
+        qualifyOuterInPlace,
+      );
     }
     for (let j = 0; j < sub.joins.length; j++) {
       const subJoin = sub.joins[j];
@@ -474,26 +531,65 @@ function runJoinScopeAndCorrelation(
       const subJoinScope = sourcesScope([sub.base, ...sub.joins.slice(0, j + 1)]);
       const subJoinForbidden = new Set(subForbidden);
       for (const later of sub.joins.slice(j + 1)) subJoinForbidden.add(later.alias);
-      validateJoinOnScope(subJoin.left, subJoinScope, subEnclosing, subJoinForbidden);
-      validateJoinOnScope(subJoin.right, subJoinScope, subEnclosing, subJoinForbidden);
+      validateJoinOnScope(
+        subJoin.left,
+        subJoinScope,
+        subEnclosing,
+        subJoinForbidden,
+        undefined,
+        false,
+        qualifyOuterInPlace,
+      );
+      validateJoinOnScope(
+        subJoin.right,
+        subJoinScope,
+        subEnclosing,
+        subJoinForbidden,
+        undefined,
+        false,
+        qualifyOuterInPlace,
+      );
       if (subJoin.on !== undefined) {
-        validateJoinOnScope(subJoin.on, subJoinScope, subEnclosing, subJoinForbidden);
+        validateJoinOnScope(
+          subJoin.on,
+          subJoinScope,
+          subEnclosing,
+          subJoinForbidden,
+          undefined,
+          false,
+          qualifyOuterInPlace,
+        );
       }
     }
     for (const source of [sub.base, ...sub.joins]) {
       const sourceEnclosing = source.lateral === true ? [subScope, ...subEnclosing] : subEnclosing;
       if (source.derived !== undefined) {
-        validateBlockScope(source.derived, sourceEnclosing, subForbidden);
+        validateBlockScope(source.derived, sourceEnclosing, subForbidden, qualifyOuterInPlace);
       }
       source.union?.blocks.forEach((member) =>
-        validateBlockScope(member, sourceEnclosing, subForbidden),
+        validateBlockScope(member, sourceEnclosing, subForbidden, qualifyOuterInPlace),
       );
       if (source.windowed !== undefined) {
-        validateBlockScope(source.windowed.block, sourceEnclosing, subForbidden);
+        validateBlockScope(
+          source.windowed.block,
+          sourceEnclosing,
+          subForbidden,
+          qualifyOuterInPlace,
+        );
       }
       if (source.recursive !== undefined) {
-        validateBlockScope(source.recursive.base, sourceEnclosing, subForbidden);
-        validateBlockScope(source.recursive.step, sourceEnclosing, subForbidden);
+        validateBlockScope(
+          source.recursive.base,
+          sourceEnclosing,
+          subForbidden,
+          qualifyOuterInPlace,
+        );
+        validateBlockScope(
+          source.recursive.step,
+          sourceEnclosing,
+          subForbidden,
+          qualifyOuterInPlace,
+        );
       }
     }
   };
@@ -504,6 +600,7 @@ function runJoinScopeAndCorrelation(
     forbiddenAliases: ReadonlySet<string>,
     selectAliases?: ReadonlySet<string>,
     qualifyBareInPlace = false,
+    qualifyOuterInPlace = false,
   ): void => {
     const chain = [currentScope, ...enclosingScopes];
     const allKnown = chain.every((entry) => entry.allKnown);
@@ -536,30 +633,39 @@ function runJoinScopeAndCorrelation(
           throw new TypeError(`column reference "${node.reference}" is ambiguous`);
         }
         if (localOwners.length === 1 && qualifyBareInPlace && currentScope.allKnown) {
-          const replacement = currentScope.byColumnExpr.get(node.reference)?.[0];
-          if (replacement !== undefined && replacement.kind !== "column") {
-            delete (node as { reference?: string }).reference;
-            Object.assign(node, clonePlanTree(replacement));
-          } else {
-            node.reference =
-              replacement?.kind === "column"
-                ? replacement.reference
-                : `${localOwners[0] ?? ""}.${node.reference}`;
-          }
+          replaceColumnInPlace(node, currentScope);
           return;
         }
         if (localOwners.length === 0) {
-          const inOuter = enclosingScopes.some(
-            (entry) => (entry.byColumn.get(node.reference)?.length ?? 0) > 0,
-          );
-          if (!inOuter && allKnown) {
+          let resolvedOuter: ScopeInfo | undefined;
+          for (const entry of enclosingScopes) {
+            const owners = entry.byColumn.get(node.reference) ?? [];
+            if (owners.length === 0) continue;
+            if (owners.length > 1) {
+              throw new TypeError(`column reference "${node.reference}" is ambiguous`);
+            }
+            resolvedOuter = entry;
+            break;
+          }
+          if (resolvedOuter !== undefined) {
+            if (qualifyOuterInPlace && resolvedOuter.allKnown) {
+              replaceColumnInPlace(node, resolvedOuter);
+            }
+            return;
+          }
+          if (allKnown) {
             throw new TypeError(`column "${node.reference}" does not exist`);
           }
         }
         return;
       }
       if (node.kind === "subquery" || node.kind === "exists") {
-        validateBlockScope(node.block, [currentScope, ...enclosingScopes], forbiddenAliases);
+        validateBlockScope(
+          node.block,
+          [currentScope, ...enclosingScopes],
+          forbiddenAliases,
+          qualifyOuterInPlace,
+        );
         return;
       }
       if (node.kind === "window") {

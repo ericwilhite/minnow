@@ -12000,6 +12000,15 @@ class Parser {
     let rightJoins = first.rightJoins;
     let windowBase = first.base;
     let windowAliases = [base.alias, ...first.joins.map((join) => join.alias)];
+    let hasComma = false;
+    const rejectRightNestedOuter = (operand: {
+      joins: readonly JoinPlan[];
+      rightJoins: number;
+    }): void => {
+      if (operand.joins.some((join) => join.full === true) || operand.rightJoins > 0) {
+        throw new TypeError("Right-nested FULL or RIGHT JOIN is not supported");
+      }
+    };
     while (
       this.#peek().text === "," ||
       this.#isKeyword("NATURAL") ||
@@ -12013,7 +12022,9 @@ class Parser {
       if (this.#punctuation(",")) {
         // F041-07: a comma between table references is a cross join, and in PostgreSQL starts a
         // fresh FROM-item scope (subsequent JOIN ... ON cannot see items before the comma).
+        hasComma = true;
         const operand = this.#joinOperand(select, groupConditions, recordedScopes);
+        rejectRightNestedOuter(operand);
         const entry = crossJoinPlan(operand.base);
         markCommaJoinBoundary(entry);
         joins.push(entry, ...operand.joins);
@@ -12026,6 +12037,7 @@ class Parser {
         this.#keyword("CROSS");
         this.#keyword("JOIN");
         const operand = this.#joinOperand(select, groupConditions, recordedScopes);
+        rejectRightNestedOuter(operand);
         joins.push(crossJoinPlan(operand.base), ...operand.joins);
         rightJoins += operand.rightJoins;
         windowAliases.push(operand.base.alias, ...operand.joins.map((join) => join.alias));
@@ -12056,6 +12068,9 @@ class Parser {
       }
       if (this.#isKeyword("OUTER")) this.#keyword("OUTER");
       this.#keyword("JOIN");
+      if (hasComma && (full || right)) {
+        throw new TypeError("Right-nested FULL or RIGHT JOIN is not supported");
+      }
       const operand = this.#joinOperand(select, groupConditions, recordedScopes);
       if (operand.group) {
         // Flattening keeps an inner join's answer: its ON filters the product. An outer,
@@ -12065,6 +12080,7 @@ class Parser {
             "A parenthesized join can only follow a comma, CROSS JOIN, or INNER JOIN",
           );
         }
+        rejectRightNestedOuter(operand);
         if (this.#isKeyword("USING")) {
           throw new TypeError("A parenthesized join takes an ON condition, not USING");
         }
