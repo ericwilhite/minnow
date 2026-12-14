@@ -1878,6 +1878,22 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / SQRT(1 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (0 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1e-1001 * POWER(10.0, 3000) / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R44: IEEE-754 fdlibm/musl `log10(double)` in `pgPowerIntDisplayScale`, exact rational offset
+      // tracking across chained `/`, `*`, `+`, `FLOOR`/`TRUNC`/`CEIL`/`ROUND`, weight-aware unfolded
+      // `SQRT` display scale, and `'NaN'`/`'Infinity'::numeric` zero-division classification.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.9120108393559097, 25) - 0.09999999999999988) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.9120108393559097, 25) - 0.0999999999999999) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(0.0218416636182868, 56) - 1e-93) * 1e110 - 160) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / 2 * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 * 30 + 1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(POWER(10.0, 6000)) / 7 * 7 * POWER(10.0, 128072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / 'NaN') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / 'NaN', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / 'Infinity'::numeric, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }

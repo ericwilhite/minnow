@@ -316,15 +316,49 @@ function estimateLnDweight(c: bigint, s: number): number {
   return Math.trunc(Math.log10(Math.abs(lnVar)));
 }
 
-function exactRoundedLog10Float(n: bigint): number {
-  const work = 28;
-  const lnN = fixedLn(n, 0, work);
-  const ln10 = fixedLn10(work);
-  const scaled = (lnN * 10n ** BigInt(work)) / ln10;
-  const s = scaled.toString().padStart(work + 1, "0");
-  const intPart = s.slice(0, s.length - work);
-  const fracPart = s.slice(s.length - work);
-  return Number(`${intPart}.${fracPart}`);
+const FDLIBM_F64_VIEW = new DataView(new ArrayBuffer(8));
+
+/**
+ * Exact IEEE-754 fdlibm / musl `log10(double)` for positive normal `x > 0`, matching PostgreSQL's
+ * C `libm` `log10(f)` in `power_var_int` bit-for-bit across JS engines whose `Math.log10` can
+ * differ by 1 ULP near integer truncation boundaries.
+ */
+function fdlibmLog10(x: number): number {
+  const ivln10hi = 4.34294481878168880939e-1;
+  const ivln10lo = 2.50829467116452752298e-11;
+  const log10_2hi = 3.01029995663611771306e-1;
+  const log10_2lo = 3.69423907715893078616e-13;
+  const Lg1 = 6.66666666666673513e-1;
+  const Lg2 = 3.999999999940941908e-1;
+  const Lg3 = 2.857142874366239149e-1;
+  const Lg4 = 2.222219843214978396e-1;
+  const Lg5 = 1.818357216161805012e-1;
+  const Lg6 = 1.531383769920937332e-1;
+  const Lg7 = 1.479819860511658591e-1;
+  FDLIBM_F64_VIEW.setFloat64(0, x, false);
+  let hx = FDLIBM_F64_VIEW.getUint32(0, false);
+  const lx = FDLIBM_F64_VIEW.getUint32(4, false);
+  hx = (hx + (0x3ff00000 - 0x3fe6a09e)) >>> 0;
+  const k = (hx >>> 20) - 0x3ff;
+  hx = ((hx & 0x000fffff) + 0x3fe6a09e) >>> 0;
+  FDLIBM_F64_VIEW.setUint32(0, hx, false);
+  FDLIBM_F64_VIEW.setUint32(4, lx, false);
+  const f = FDLIBM_F64_VIEW.getFloat64(0, false) - 1.0;
+  const hfsq = 0.5 * f * f;
+  const s = f / (2.0 + f);
+  const z = s * s;
+  const w = z * z;
+  const t1 = w * (Lg2 + w * (Lg4 + w * Lg6));
+  const t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
+  const R = t2 + t1;
+  FDLIBM_F64_VIEW.setFloat64(0, f - hfsq, false);
+  FDLIBM_F64_VIEW.setUint32(4, 0, false);
+  const hi = FDLIBM_F64_VIEW.getFloat64(0, false);
+  const lo = f - hi - hfsq + s * (hfsq + R);
+  const valHi = hi * ivln10hi;
+  const y = k;
+  const valLo = y * log10_2lo + (lo + hi) * ivln10lo + lo * ivln10hi;
+  return y * log10_2hi + (valHi + valLo);
 }
 
 /**
@@ -357,13 +391,7 @@ function pgPowerIntDisplayScale(absA: bigint, as: number, intExp: number, bs: nu
   }
   const f = Number(top);
   const p = lowestTakenWeight * 4;
-  let est = intExp * (Math.log10(f) + p);
-  // V8's `Math.log10` can differ from correctly-rounded C `libm` `log10` by 1 ULP; near an integer
-  // truncation boundary, refine with 0.5-ULP-rounded `log10(top)`.
-  if (Number.isFinite(est) && Math.abs(est - Math.round(est)) < 1e-11) {
-    est = intExp * (exactRoundedLog10Float(top) + p);
-  }
-  return pgNumericDisplayScale(est, as, bs);
+  return pgNumericDisplayScale(intExp * (fdlibmLog10(f) + p), as, bs);
 }
 
 /**
