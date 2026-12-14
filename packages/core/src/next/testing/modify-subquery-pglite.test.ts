@@ -1858,4 +1858,57 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R18 P1: validateBlockScope and validateBlockRecordedScopes honor parse-time scopedAliases in nested JOIN ON and hoisted predicates", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // Repro #1 (validateBlockScope): nested EXISTS inside JOIN ON containing a parenthesized
+    // join `(u JOIN u2 c ON t.v = 10)` after `u2 t CROSS JOIN` (and hoisted-predicate variant).
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u d JOIN u2 e ON EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON t.v = 10))) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u d JOIN u2 e ON EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON t.v = 10))) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u d JOIN u2 e ON EXISTS (SELECT 1 FROM u JOIN (u2 c CROSS JOIN u2 b) ON t.v = 10 CROSS JOIN u2 t)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    // Repro #2 (validateBlockRecordedScopes scopesOnly): subquery nested inside a parenthesized
+    // JOIN ON (`u2 t CROSS JOIN (u JOIN u2 c ON EXISTS (SELECT 1 FROM u d JOIN u2 e ON t.v = 10))`).
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON EXISTS (SELECT 1 FROM u d JOIN u2 e ON t.v = 10))) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON EXISTS (SELECT 1 FROM u d JOIN u2 e ON t.v = 10))) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u JOIN (u2 c CROSS JOIN u2 b) ON EXISTS (SELECT 1 FROM u d JOIN u2 e ON t.v = 10) CROSS JOIN u2 t) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+  });
 });
