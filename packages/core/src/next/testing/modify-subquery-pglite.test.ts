@@ -1931,6 +1931,17 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // propagate conservative `roundErrExp10` across multiplication and same-sign addition.
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 130970) / 3 * 3e101, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101) + POWER(10.0, 131071) / 3::numeric(102, 101) * 2, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R49: tight scientific `roundErr = (mant, exp10)` avoids 10x power-of-10 inflation across
+      // chained `TRUNC`/`ROUND` + addition/multiplication at adjacent negative scales, including
+      // `shift > 118` bounded-error grid resolution.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951), -130952) * 15 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 126071) / 3 * TRUNC(POWER(10.0, 5000) / 6, -4880), -130952) * 180 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130953) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130952) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130951) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130800) * 3, -130801) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 3::numeric(102, 101) * 3) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6, -130800), -130801) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
