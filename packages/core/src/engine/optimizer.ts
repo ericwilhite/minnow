@@ -8780,16 +8780,15 @@ function pickBetterCompactBound(
   const candLog = compactBoundErrorLog10(effCand);
   // When both finite bounds have comparable error width (within 1 order of magnitude, e.g. after
   // opposite-direction intersection where `hi - lo` matches a 110-digit truncation error), prefer
-  // the simpler exact denominator (such as `1/33` or `2/1`) so downstream cancellations stay exact.
+  // the propagated algebraic candidate `effCand` over a 110-digit decimal truncation `effCur` so
+  // downstream rational cancellations (like `(1/31)*(1-1e-111)*31`) stay exact.
   if (
     Number.isFinite(curLog) &&
     Number.isFinite(candLog) &&
     Math.abs(candLog - curLog) <= 1 &&
-    effCur.exact !== undefined &&
-    effCand.exact !== undefined &&
-    effCand.exact.den !== effCur.exact.den
+    effCand.exact !== undefined
   ) {
-    return effCand.exact.den < effCur.exact.den ? effCand : effCur;
+    return effCand;
   }
   if (candLog < curLog) return effCand;
   if (curLog < candLog) return effCur;

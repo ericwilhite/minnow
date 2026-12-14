@@ -2053,6 +2053,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // cannot prove the rounding boundary (e.g. partial-absorbed 1/13 * 1/7 * 13 * 7 + 1).
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 13)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 7)) * 13 * 7 + 1) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 13)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 7)) * 13 * 7 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R70: prefer the propagated algebraic compactBound over a 110-digit decimal truncation when
+      // opposite-direction intersection yields comparable error width (e.g. (1/31)*(1-1e-111)*31).
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 1e-111)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 1e-111))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
