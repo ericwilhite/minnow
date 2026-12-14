@@ -8710,6 +8710,42 @@ function compactBoundErrorLog10(mag: UnfoldedNumericMagnitude): number {
   return err !== undefined ? err.exp10 + Math.log10(err.mant) : Infinity;
 }
 
+/**
+ * Computes a sound upper bound on `err - (hi - lo)` where `hi > lo` are exact positive rationals
+ * and `err` is an upper bound on `hi - T` (or `T - lo`). Uses a strictly conservative floored
+ * lower bound on `hi - lo` so subtraction can never underestimate the remaining error width.
+ */
+function shrinkErrByRationalGap(
+  err: ScientificErrorBound,
+  hiNum: bigint,
+  hiDen: bigint,
+  hiExp: number,
+  loNum: bigint,
+  loDen: bigint,
+  loExp: number,
+): ScientificErrorBound {
+  const diff = hiExp - loExp;
+  if (diff !== 0 && diff !== 1) return err;
+  const scale = diff === 1 ? 10n : 1n;
+  const gapNum = hiNum * loDen * scale - loNum * hiDen;
+  if (gapNum <= 0n) return err;
+  const gapDen = hiDen * loDen;
+  const shift = gapNum.toString().length - gapDen.toString().length;
+  let num = gapNum;
+  let d = gapDen;
+  if (shift > 0) d *= 10n ** BigInt(shift);
+  else if (shift < 0) num *= 10n ** BigInt(-shift);
+  const scaledFloor = (num * 1_000_000_000_000n) / d;
+  const gapLoMant = (Number(scaledFloor) / 1e12) * (1 - 1e-11);
+  if (!Number.isFinite(gapLoMant) || gapLoMant <= 0) return err;
+  const gapExp = loExp + shift;
+  const dExp = err.exp10 - gapExp;
+  if (dExp < -1 || dExp > 14) return err;
+  const sub = gapLoMant * Math.pow(10, -dExp);
+  const remMant = Math.max(err.mant - sub, 0) + 1e-12 * err.mant;
+  return makeErrBound(remMant, err.exp10) ?? err;
+}
+
 function mergeSameDirCompactBound(
   cur: UnfoldedNumericMagnitude | undefined,
   cand: UnfoldedNumericMagnitude,
@@ -8723,8 +8759,8 @@ function mergeSameDirCompactBound(
   if (effectiveRoundDir(cur) === 0) return cur;
   if (effectiveRoundDir(cand) === 0) return cand;
   // Exact same-direction interval intersection:
-  // - Upper-anchored (`dir < 0`): smaller upper endpoint strictly dominates with `err <= min(e1, e2)`.
-  // - Lower-anchored (`dir > 0`): larger lower endpoint strictly dominates with `err <= min(e1, e2)`.
+  // - Upper-anchored (`dir < 0`): `U_min - T <= e_max - (U_max - U_min)`.
+  // - Lower-anchored (`dir > 0`): `T - L_max <= e_min - (L_max - L_min)`.
   if (cur.offset === undefined && cand.offset === undefined) {
     const cmp = comparePositiveScaledRatios(
       cur.exact.num,
@@ -8734,16 +8770,53 @@ function mergeSameDirCompactBound(
       cand.exact.den,
       cand.exp10,
     );
-    const mergedErr =
-      cur.roundErr !== undefined && cand.roundErr !== undefined
-        ? minErrBound(cur.roundErr, cand.roundErr)
-        : (cur.roundErr ?? cand.roundErr);
     let best: UnfoldedNumericMagnitude;
+    let other: UnfoldedNumericMagnitude;
     if (dir < 0) {
-      best = cmp < 0 ? cur : cmp > 0 ? cand : cand.exact.den < cur.exact.den ? cand : cur;
+      if (cmp < 0 || (cmp === 0 && cand.exact.den >= cur.exact.den)) {
+        best = cur;
+        other = cand;
+      } else {
+        best = cand;
+        other = cur;
+      }
+    } else if (cmp > 0 || (cmp === 0 && cand.exact.den >= cur.exact.den)) {
+      best = cur;
+      other = cand;
     } else {
-      best = cmp > 0 ? cur : cmp < 0 ? cand : cand.exact.den < cur.exact.den ? cand : cur;
+      best = cand;
+      other = cur;
     }
+    const bestExact = best === cur ? cur.exact : cand.exact;
+    const otherExact = other === cur ? cur.exact : cand.exact;
+    const shrunkOtherErr =
+      other.roundErr === undefined
+        ? undefined
+        : cmp === 0
+          ? other.roundErr
+          : dir < 0
+            ? shrinkErrByRationalGap(
+                other.roundErr,
+                otherExact.num,
+                otherExact.den,
+                other.exp10,
+                bestExact.num,
+                bestExact.den,
+                best.exp10,
+              )
+            : shrinkErrByRationalGap(
+                other.roundErr,
+                bestExact.num,
+                bestExact.den,
+                best.exp10,
+                otherExact.num,
+                otherExact.den,
+                other.exp10,
+              );
+    const mergedErr =
+      best.roundErr !== undefined && shrunkOtherErr !== undefined
+        ? minErrBound(best.roundErr, shrunkOtherErr)
+        : (best.roundErr ?? shrunkOtherErr);
     return mergedErr !== undefined && mergedErr !== best.roundErr
       ? { ...best, roundErr: mergedErr }
       : best;
@@ -9261,8 +9334,32 @@ function divideUnfoldedMagnitudes(
               effL.exp10 + rErr.exp10 - 2 * effR.exp10,
             );
           }
+        } else if (lDir > 0 && rDir < 0) {
+          quotDir = 1;
+          const lErr = effectiveErrBound(effL);
+          const rErr = effectiveErrBound(effR);
+          if (lErr !== undefined && rErr !== undefined && rErr.exp10 < effR.exp10 - 1) {
+            const t1 = makeErrBound((2 * lErr.mant) / effR.mantissa, lErr.exp10 - effR.exp10);
+            const t2 = makeErrBound(
+              (2 * effL.mantissa * rErr.mant) / (effR.mantissa * effR.mantissa),
+              effL.exp10 + rErr.exp10 - 2 * effR.exp10,
+            );
+            quotErr = addErrBounds(t1, t2);
+          }
+        } else if (lDir < 0 && rDir > 0) {
+          quotDir = -1;
+          const lErr = effectiveErrBound(effL);
+          const rErr = effectiveErrBound(effR);
+          if (lErr !== undefined && rErr !== undefined) {
+            const t1 = makeErrBound(lErr.mant / effR.mantissa, lErr.exp10 - effR.exp10);
+            const t2 = makeErrBound(
+              (effL.mantissa * rErr.mant) / (effR.mantissa * effR.mantissa),
+              effL.exp10 + rErr.exp10 - 2 * effR.exp10,
+            );
+            quotErr = addErrBounds(t1, t2);
+          }
         }
-        if (quotDir !== undefined && (quotDir === 0 || quotErr !== undefined)) {
+        if (quotDir !== undefined) {
           const boundedQuot = makeExactUnfoldedMagnitude(
             effL.exp10 - effR.exp10,
             effL.exact.num * effR.exact.den,
