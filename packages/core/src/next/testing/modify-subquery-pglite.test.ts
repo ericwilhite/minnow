@@ -1226,6 +1226,77 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406)) AS a(kk, xx) JOIN u z ON z.x = a.xx WHERE a.kk = t.id AND 1 / (a.xx - 100) = 0) WHERE id = 1 RETURNING id, v",
       [],
     );
+    // R14 regressions: preserve predicate eval costs through synthetic CASE guards and OR-to-IN
+    // coalescing (both directions across joined derived tables), and recognize foldable constants
+    // (-1, casts, constant arithmetic, bound $1) in IN/NOT IN lists
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406, 407, 408)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405)) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406, 407, 408)) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0 AND (a.x = 400 OR a.x = 401 OR a.x = 402)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0 AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 403)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x = 400 OR x = 401 OR x = 402) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x = 400 OR x = 401 OR x = 402 OR x = 403) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND CASE WHEN a.x = 400 THEN true WHEN a.x = 401 THEN true WHEN a.x = 402 THEN true WHEN a.x = 403 THEN true ELSE false END) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE CASE WHEN x = 400 THEN true WHEN x = 401 THEN true WHEN x = 402 THEN true ELSE false END) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (-1, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (1, 2::int, 1 + 1, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN ($1, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [400],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN ($1, 2, 3, 4, 5, 6, 7) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [400],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x NOT IN (100, 200, 300, 400, 500, 600, 700) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x NOT IN (100, 200, 300, 400, 500, 600, 700, 800, 900) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+      [],
+    );
     for (const sql of [
       "UPDATE t SET v = CASE WHEN 10 / t.id > 1 THEN (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) WHERE 10 / t.id > 1 RETURNING id, v",

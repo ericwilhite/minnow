@@ -2,6 +2,7 @@ import {
   copyJsonCall,
   jsonCallSource,
   rememberRewrite,
+  rewriteSource,
   rowFieldSource,
 } from "./json-call-sources.js";
 import {
@@ -1994,7 +1995,7 @@ function simplifyNegations(expression: Expression): Expression {
     return list;
   }
   if (expression.kind === "case") {
-    return {
+    const rewritten: Expression = {
       ...expression,
       branches: expression.branches.map((branch) => ({
         when: simplifyNegations(branch.when),
@@ -2004,6 +2005,8 @@ function simplifyNegations(expression: Expression): Expression {
         ? {}
         : { otherwise: simplifyNegations(expression.otherwise) }),
     };
+    copyJsonCall(expression, rewritten);
+    return rewritten;
   }
   return expression;
 }
@@ -2111,10 +2114,12 @@ function coalesceOrEqualityLists(block: CompiledQuery): void {
     if (predicate.operator !== "IS TRUE" || predicate.left.kind !== "logical") return predicate;
     const coalesced = sameColumnOrEqualities(predicate.left);
     if (coalesced === undefined) return predicate;
+    const list: Expression = { kind: "list", items: coalesced.values };
+    rememberRewrite(6, list);
     return {
       left: { kind: "column", reference: coalesced.reference },
       operator: "IN",
-      right: { kind: "list", items: coalesced.values },
+      right: list,
     } satisfies Predicate;
   });
 }
@@ -4444,8 +4449,8 @@ function decorrelateGeneralScalar(
           ];
     }
     if (guard === undefined) return [...predicates];
-    return predicates.map((predicate) => ({
-      left: {
+    return predicates.map((predicate) => {
+      const guarded: Expression = {
         kind: "case",
         branches: [
           {
@@ -4463,10 +4468,14 @@ function decorrelateGeneralScalar(
           },
         ],
         otherwise: { kind: "literal", value: false },
-      },
-      operator: "IS TRUE",
-      right: { kind: "literal", value: true },
-    }));
+      };
+      rememberRewrite(7, guarded);
+      return {
+        left: guarded,
+        operator: "IS TRUE",
+        right: { kind: "literal", value: true },
+      };
+    });
   };
   const predicateGuard = combineAnd(combineAnd(probeKeyGuard, probeAnchor), boundCondition);
   const guardInnerPredicates = (
@@ -5898,52 +5907,90 @@ function joinHasVolatileOrSequence(join: JoinPlan): boolean {
 /** PostgreSQL `MIN_ARRAY_SIZE_FOR_HASHED_SAOP`: constant IN/NOT IN lists of 9+ items hash in O(1). */
 const HASHED_IN_LIST_MIN_ITEMS = 9;
 
-function inListEvalCost(left: Expression, items: readonly Expression[]): number {
-  if (items.length >= HASHED_IN_LIST_MIN_ITEMS && items.every((item) => item.kind === "literal")) {
+function unwrapGuardedExpression(expression: Expression): Expression {
+  let current = expression;
+  while (
+    current.kind === "case" &&
+    rewriteSource(current) === 7 &&
+    current.branches[0] !== undefined
+  ) {
+    current = current.branches[0].then;
+  }
+  return current;
+}
+
+function isFoldableConstant(expression: Expression): boolean {
+  switch (expression.kind) {
+    case "literal":
+    case "parameter":
+      return true;
+    case "binary":
+      if (expression.operator === "/" || expression.operator === "%") {
+        if (
+          expression.right.kind !== "literal" ||
+          typeof expression.right.value !== "number" ||
+          expression.right.value === 0
+        ) {
+          return false;
+        }
+      }
+      return isFoldableConstant(expression.left) && isFoldableConstant(expression.right);
+    case "call":
+      return (
+        expression.name === "CAST" &&
+        expression.arguments[0] !== undefined &&
+        isFoldableConstant(expression.arguments[0])
+      );
+    default:
+      return false;
+  }
+}
+
+function inListEvalCost(left: Expression, right: Extract<Expression, { kind: "list" }>): number {
+  if (rewriteSource(right) === 6) {
+    const leftCost = expressionEvalCost(left);
+    return right.items.reduce((sum, item) => sum + 1 + leftCost + expressionEvalCost(item), 0);
+  }
+  if (right.items.length >= HASHED_IN_LIST_MIN_ITEMS && right.items.every(isFoldableConstant)) {
     return 2 + expressionEvalCost(left);
   }
   return (
-    0.5 * items.length +
+    0.5 * right.items.length +
     expressionEvalCost(left) +
-    items.reduce((sum, item) => sum + expressionEvalCost(item), 0)
+    right.items.reduce((sum, item) => sum + expressionEvalCost(item), 0)
   );
 }
 
 function expressionEvalCost(expression: Expression): number {
-  switch (expression.kind) {
-    case "literal":
-    case "parameter":
+  const expr = unwrapGuardedExpression(expression);
+  if (isFoldableConstant(expr)) return 0;
+  switch (expr.kind) {
     case "column":
       return 0;
     case "list":
-      return expression.items.reduce((sum, item) => sum + expressionEvalCost(item), 0);
+      return expr.items.reduce((sum, item) => sum + expressionEvalCost(item), 0);
     case "binary":
-      return 1 + expressionEvalCost(expression.left) + expressionEvalCost(expression.right);
+      return 1 + expressionEvalCost(expr.left) + expressionEvalCost(expr.right);
     case "not":
-      return 1 + expressionEvalCost(expression.operand);
+      return 1 + expressionEvalCost(expr.operand);
     case "call":
-      return (
-        1 + expression.arguments.reduce((sum, argument) => sum + expressionEvalCost(argument), 0)
-      );
+      return 1 + expr.arguments.reduce((sum, argument) => sum + expressionEvalCost(argument), 0);
     case "condition":
-      if (
-        (expression.operator === "IN" || expression.operator === "NOT IN") &&
-        expression.right.kind === "list"
-      ) {
-        return inListEvalCost(expression.left, expression.right.items);
+      if ((expr.operator === "IN" || expr.operator === "NOT IN") && expr.right.kind === "list") {
+        return inListEvalCost(expr.left, expr.right);
       }
-      if (expression.operator === "IS NULL" || expression.operator === "IS NOT NULL") {
-        return 0.5 + expressionEvalCost(expression.left);
+      if (expr.operator === "IS NULL" || expr.operator === "IS NOT NULL") {
+        return 0.5 + expressionEvalCost(expr.left);
       }
-      return 1 + expressionEvalCost(expression.left) + expressionEvalCost(expression.right);
+      return 1 + expressionEvalCost(expr.left) + expressionEvalCost(expr.right);
     case "logical":
-      return expressionEvalCost(expression.left) + expressionEvalCost(expression.right);
+      return expressionEvalCost(expr.left) + expressionEvalCost(expr.right);
     case "case":
       return (
-        expression.branches.reduce(
+        expr.branches.reduce(
           (sum, branch) => sum + expressionEvalCost(branch.when) + expressionEvalCost(branch.then),
           0,
-        ) + (expression.otherwise === undefined ? 0 : expressionEvalCost(expression.otherwise))
+        ) + (expr.otherwise === undefined ? 0 : expressionEvalCost(expr.otherwise))
       );
     case "subquery":
     case "exists":
@@ -5959,12 +6006,37 @@ function predicateEvalCost(predicate: Predicate): number {
     (predicate.operator === "IN" || predicate.operator === "NOT IN") &&
     predicate.right.kind === "list"
   ) {
-    return inListEvalCost(predicate.left, predicate.right.items);
+    return inListEvalCost(predicate.left, predicate.right);
   }
   if (predicate.operator === "IS NULL" || predicate.operator === "IS NOT NULL") {
     return 0.5 + expressionEvalCost(predicate.left);
   }
   return 1 + expressionEvalCost(predicate.left) + expressionEvalCost(predicate.right);
+}
+
+function isPredicateSortSafe(expression: Expression): boolean {
+  const expr = unwrapGuardedExpression(expression);
+  if (isFoldableConstant(expr)) return true;
+  switch (expr.kind) {
+    case "column":
+      return true;
+    case "list":
+      return expr.items.every(isPredicateSortSafe);
+    case "not":
+      return isPredicateSortSafe(expr.operand);
+    case "condition":
+    case "logical":
+      return isPredicateSortSafe(expr.left) && isPredicateSortSafe(expr.right);
+    case "case":
+      return (
+        expr.branches.every(
+          (branch) => isPredicateSortSafe(branch.when) && isPredicateSortSafe(branch.then),
+        ) &&
+        (expr.otherwise === undefined || isPredicateSortSafe(expr.otherwise))
+      );
+    default:
+      return false;
+  }
 }
 
 function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[] {
@@ -5974,7 +6046,7 @@ function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[]
       pred,
       index,
       cost: predicateEvalCost(pred),
-      fallible: isFallibleFreeExpression(pred.left) && isFallibleFreeExpression(pred.right) ? 0 : 1,
+      fallible: isPredicateSortSafe(pred.left) && isPredicateSortSafe(pred.right) ? 0 : 1,
     }))
     .sort((a, b) => a.cost - b.cost || a.fallible - b.fallible || a.index - b.index)
     .map((entry) => entry.pred);
@@ -7203,7 +7275,13 @@ function rewriteForInner(
       otherwise = rewriteForInner(expression.otherwise, source, derived, singleSource);
       if (otherwise === undefined) return undefined;
     }
-    return { ...expression, branches, ...(otherwise === undefined ? {} : { otherwise }) };
+    const rewritten: Expression = {
+      ...expression,
+      branches,
+      ...(otherwise === undefined ? {} : { otherwise }),
+    };
+    copyJsonCall(expression, rewritten);
+    return rewritten;
   }
   // A full-text document is defined against its own scan source; never push it inward.
   if (expression.kind === "fts") return undefined;

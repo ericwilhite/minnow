@@ -5366,7 +5366,7 @@ export function mapChildExpressions(
     return mapped;
   }
   if (expression.kind === "case") {
-    return {
+    const mapped: Expression = {
       ...expression,
       branches: expression.branches.map((branch) => ({
         when: map(branch.when),
@@ -5374,6 +5374,8 @@ export function mapChildExpressions(
       })),
       ...(expression.otherwise === undefined ? {} : { otherwise: map(expression.otherwise) }),
     };
+    copyJsonCall(expression, mapped);
+    return mapped;
   }
   return expression;
 }
