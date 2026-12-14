@@ -8709,6 +8709,41 @@ function pickBetterCompactBound(
   let effCand = cand;
   const curDir = effectiveRoundDir(cur);
   const candDir = effectiveRoundDir(cand);
+  // Same-direction interval intersection:
+  // - Both upper-anchored (`T in [U1-e1, U1) ∩ [U2-e2, U2)`): the smaller upper endpoint strictly
+  //   dominates with error `<= min(e1, e2)` (since `U_min - T <= U_min - (U_max - e_max) < e_max`).
+  // - Both lower-anchored (`T in (L1, L1+e1] ∩ (L2, L2+e2]`): the larger lower endpoint strictly
+  //   dominates with error `<= min(e1, e2)` (since `T - L_max <= (L_min + e_min) - L_max < e_min`).
+  if (
+    cur.exact !== undefined &&
+    cand.exact !== undefined &&
+    cur.offset === undefined &&
+    cand.offset === undefined &&
+    curDir !== 0 &&
+    candDir === curDir
+  ) {
+    const cmp = comparePositiveScaledRatios(
+      cur.exact.num,
+      cur.exact.den,
+      cur.exp10,
+      cand.exact.num,
+      cand.exact.den,
+      cand.exp10,
+    );
+    const mergedErr =
+      cur.roundErr !== undefined && cand.roundErr !== undefined
+        ? minErrBound(cur.roundErr, cand.roundErr)
+        : (cur.roundErr ?? cand.roundErr);
+    let best: UnfoldedNumericMagnitude;
+    if (curDir < 0) {
+      best = cmp < 0 ? cur : cmp > 0 ? cand : cand.exact.den < cur.exact.den ? cand : cur;
+    } else {
+      best = cmp > 0 ? cur : cmp < 0 ? cand : cand.exact.den < cur.exact.den ? cand : cur;
+    }
+    return mergedErr !== undefined && mergedErr !== best.roundErr
+      ? { ...best, roundErr: mergedErr }
+      : best;
+  }
   // When two sound directional bounds enclose the true value from opposite sides (`lo < T < hi`),
   // tighten both error bounds by `hi - lo` so a crisp boundary anchor (e.g. `2` with `roundDir=-1`)
   // inherits the precision of a 110-digit bound instead of being discarded as coarser.
@@ -9636,6 +9671,9 @@ function roundUnfoldedMagnitude(
   const primary = roundUnfoldedMagnitudeCore(stripCompactBound(inner), fnName, targetScale);
   if (inner.compactBound === undefined) return primary;
   const boundRounded = roundUnfoldedMagnitudeCore(inner.compactBound, fnName, targetScale);
+  if (primary.exact === undefined && isProvenExactRounded(boundRounded)) {
+    return boundRounded;
+  }
   return isProvenRoundedCompactBound(boundRounded)
     ? (attachCompactBound(primary, boundRounded) ?? primary)
     : primary;
