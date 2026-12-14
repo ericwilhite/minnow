@@ -7940,7 +7940,7 @@ function errBoundStrictlyLessThanRatio(
 ): boolean {
   if (distNum <= 0n || distDen <= 0n) return false;
   const epsExp10 = errBound.exp10 + targetScale;
-  if (epsExp10 >= 1 && distNum <= distDen) return false;
+  if (epsExp10 >= 1 && distNum < 10n * distDen) return false;
   if (epsExp10 <= -130 && distDen.toString(16).length <= 105) return true;
   if (epsExp10 <= -130) return false;
   const mantScaled = BigInt(Math.ceil(errBound.mant * 1e12));
@@ -7948,6 +7948,7 @@ function errBoundStrictlyLessThanRatio(
   if (shift >= 0) {
     return mantScaled * distDen < distNum * 10n ** BigInt(shift);
   }
+  if (shift < -100) return false;
   return mantScaled * distDen * 10n ** BigInt(-shift) < distNum;
 }
 
@@ -8405,9 +8406,26 @@ function isDivisionUnderflowToZero(quot: UnfoldedNumericMagnitude, divScale: num
 
 function isUnfoldedMagnitudeOverflow(mag: UnfoldedNumericMagnitude): boolean {
   if (mag.exact !== undefined) {
-    if (mag.exp10 > NUMERIC_MAX_INTEGER_DIGITS) return true;
+    const dir = effectiveRoundDir(mag);
+    if (mag.exp10 > NUMERIC_MAX_INTEGER_DIGITS) {
+      if (dir >= 0) return true;
+      const errBound = effectiveErrBound(mag);
+      return errBound !== undefined && errBoundStrictlyLessThanRatio(errBound, -mag.exp10, 9n, 10n);
+    }
     if (mag.exp10 < NUMERIC_MAX_INTEGER_DIGITS) return false;
-    if (mag.exact.num > mag.exact.den) return true;
+    if (mag.exact.num > mag.exact.den) {
+      if (dir >= 0) return true;
+      const errBound = effectiveErrBound(mag);
+      return (
+        errBound !== undefined &&
+        errBoundStrictlyLessThanRatio(
+          errBound,
+          -NUMERIC_MAX_INTEGER_DIGITS,
+          mag.exact.num - mag.exact.den,
+          mag.exact.den,
+        )
+      );
+    }
     // Exact main term equals `10^131072`: overflows iff exact offset >= 0 (or roundDir >= 0).
     if (mag.offset !== undefined) return mag.offset.num >= 0n;
     return (mag.roundDir ?? 0) >= 0;

@@ -1948,6 +1948,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(-POWER(10.0, 131071) / 6666666666, -130941), -130951) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 9090909091, -130940), -130950) * 90909090910 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6666666666, -130931), -130941) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R51: when `exact.num > exact.den` at `exp10 = 131072` with a negative rounding error
+      // (`roundDir < 0`), only report overflow when `roundErr < ((num - den) / den) * 10^131072`
+      // (`10 + 1e-119` fits, while `10 + 2e-119` overflows with `22003`).
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 4000000000.4, -130931) * 0.2, -130941) * 20000000002 * (10 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 4000000000.4, -130931) * 0.2, -130941) * 20000000002 * (10 + 2e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
