@@ -6824,6 +6824,43 @@ function classifyConstantNumericValue(val: ConstantValue): LogOperandKind {
 }
 
 /**
+ * Extracts a selected constant value from a `COALESCE` or `CASE` even when an untaken branch
+ * has an unknown SQL type (e.g. a column `x`), without committing to a resolved SQL type.
+ * Safe ONLY for type-invariant checks (zero divisor detection, finite/non-NULL LOG operand
+ * classification) — never for division truncation or OR-branch deduplication.
+ */
+function tryEvalUntypedSelectedConstant(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): ConstantValue | undefined {
+  const expr = unwrapGuardedExpression(expression);
+  const direct = tryEvalSafeConstant(expr, memo);
+  if (direct.ok) return direct.val;
+  if (direct.mayError) return undefined;
+  if (expr.kind === "call" && expr.name === "COALESCE") {
+    for (const arg of expr.arguments) {
+      const ev = tryEvalSafeConstant(arg, memo);
+      if (!ev.ok) return undefined;
+      if (ev.val.kind !== "null") return ev.val;
+    }
+    return undefined;
+  }
+  if (expr.kind === "case") {
+    for (const branch of expr.branches) {
+      if (hasConstantErrorCandidate(branch.when, memo)) return undefined;
+      const cond = tryEvalConstantBool(branch.when, memo);
+      if (cond === undefined) return undefined;
+      if (cond === false || cond === null) continue;
+      return tryEvalUntypedSelectedConstant(branch.then, memo);
+    }
+    return expr.otherwise === undefined
+      ? { kind: "null" }
+      : tryEvalUntypedSelectedConstant(expr.otherwise, memo);
+  }
+  return undefined;
+}
+
+/**
  * Classifies an operand of 2-arg `LOG(base, x)` to match PostgreSQL's `numeric_log`
  * special-value and strict-NULL rules (`NULL` / `NaN` / `±Infinity` / `<= 0` / `= 1` / finite).
  */
@@ -6832,6 +6869,8 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
   const ev = tryEvalSafeConstant(expr, memo);
   if (ev.ok) return classifyConstantNumericValue(ev.val);
   if (ev.mayError) return "unknown";
+  const selected = tryEvalUntypedSelectedConstant(expr, memo);
+  if (selected !== undefined) return classifyConstantNumericValue(selected);
   if (expr.kind === "call") {
     if (expr.name === "CAST" && expr.arguments[0] !== undefined) {
       const info = parseCastTarget(expr.arguments[1]);
@@ -7030,6 +7069,27 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
             ? inferConstantSqlType(expr.arguments[1], memo)
             : undefined;
         result = nullifResultSqlType(l, r);
+      } else if (STRICT_STRING_TO_INT_FNS.has(expr.name)) {
+        result = "int4";
+      } else if (
+        (expr.name === "ROUND" ||
+          expr.name === "FLOOR" ||
+          expr.name === "CEIL" ||
+          expr.name === "TRUNC" ||
+          expr.name === "SIGN") &&
+        expr.arguments[0] !== undefined
+      ) {
+        if ((expr.name === "ROUND" || expr.name === "TRUNC") && expr.arguments.length >= 2) {
+          result = "numeric";
+        } else {
+          const argType = inferConstantSqlType(expr.arguments[0], memo);
+          result =
+            argType === "numeric"
+              ? "numeric"
+              : argType === null || argType === "unknown" || isNumericSqlType(argType)
+                ? "float8"
+                : undefined;
+        }
       }
       break;
     }
@@ -7190,10 +7250,28 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
       const l = tryEvalSafeConstant(expression.left, memo);
       const r = tryEvalSafeConstant(expression.right, memo);
       if (!l.ok || !r.ok) {
-        return {
-          ok: false,
-          mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError),
-        };
+        if ((!l.ok && l.mayError) || (!r.ok && r.mayError)) {
+          return { ok: false, mayError: true };
+        }
+        // Division/modulo by a selected constant zero (e.g. `1 / COALESCE(0, NULLIF(1, x))`)
+        // always raises 22012 regardless of the untaken branch's SQL type, unless left is NULL.
+        if (
+          (expression.operator === "/" || expression.operator === "%") &&
+          !(l.ok && l.val.kind === "null")
+        ) {
+          const rSel = r.ok ? r.val : tryEvalUntypedSelectedConstant(expression.right, memo);
+          if (rSel !== undefined && rSel.kind !== "null" && isZeroConstantValue(rSel)) {
+            const lSel = l.ok ? l.val : tryEvalUntypedSelectedConstant(expression.left, memo);
+            if (
+              lSel !== undefined &&
+              lSel.kind !== "null" &&
+              !(lSel.kind === "float" && Number.isNaN(lSel.value))
+            ) {
+              return { ok: false, mayError: true };
+            }
+          }
+        }
+        return { ok: false, mayError: false };
       }
       const lType: InferredSqlType =
         l.val.kind === "null"
@@ -7542,15 +7620,6 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         expression.arguments[0] !== undefined
       ) {
         if (expression.name === "LOG" && expression.arguments.length >= 2) {
-          // Strict function arguments evaluate before LOG itself: propagate any constant error
-          // inside non-foldable argument subtrees (e.g. `ROUND(NULL::numeric, 1/0)`).
-          if (
-            hasConstantErrorCandidate(expression.arguments[0], memo) ||
-            (expression.arguments[1] !== undefined &&
-              hasConstantErrorCandidate(expression.arguments[1], memo))
-          ) {
-            return { ok: false, mayError: true };
-          }
           const base = tryEvalSafeConstant(expression.arguments[0], memo);
           const arg =
             expression.arguments[1] !== undefined
@@ -7568,15 +7637,27 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             const aConv = convertConstantToSqlType(arg.val, "numeric");
             if (!aConv.ok && aConv.mayError) return { ok: false, mayError: true };
           }
+          // Only fold LOG to `{ ok: true, val: null }` when an operand itself folded cleanly
+          // to NULL; when a non-foldable strict call classifies as `"null"` (e.g. `ROUND(NULL, 1/0)`),
+          // return `{ ok: false, mayError: false }` so `hasConstantErrorCandidate` still checks
+          // the argument subtrees for errors without falsely raising a LOG domain error.
+          if (
+            (base.ok && base.val.kind === "null") ||
+            (arg?.ok === true && arg.val.kind === "null")
+          ) {
+            return { ok: true, val: { kind: "null", sqlType: "numeric" } };
+          }
           const baseKind = classifyLogOperand(expression.arguments[0], memo);
           const argKind =
             expression.arguments[1] !== undefined
               ? classifyLogOperand(expression.arguments[1], memo)
               : "unknown";
-          if (baseKind === "null" || argKind === "null") {
-            return { ok: true, val: { kind: "null", sqlType: "numeric" } };
-          }
-          if (baseKind === "nan" || argKind === "nan") {
+          if (
+            baseKind === "null" ||
+            argKind === "null" ||
+            baseKind === "nan" ||
+            argKind === "nan"
+          ) {
             return { ok: false, mayError: false };
           }
           // PostgreSQL `numeric_log`: <= 0 (including -Infinity) raises 2201E against any
@@ -7781,6 +7862,8 @@ function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEv
       if (commonType !== null && branchConversionMayError(arg, commonType, memo)) return true;
       const ev = tryEvalSafeConstant(arg, memo);
       if (ev.ok && ev.val.kind !== "null") return false;
+      const kind = classifyLogOperand(arg, memo);
+      if (kind !== "null" && kind !== "unknown") return false;
     }
     return false;
   }
