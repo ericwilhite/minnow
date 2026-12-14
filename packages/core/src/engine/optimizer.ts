@@ -9289,6 +9289,111 @@ function divideUnfoldedMagnitudes(
     }
   }
   if (forDirectCheck) {
+    let combinedQuot: UnfoldedNumericMagnitude | undefined;
+    // Exact cross-product quotient check for two exact+offset operands (`roundDir === 0`):
+    // `(L_main + L_off) / (R_main + R_off) - L_main / R_main
+    //   = (L_off * R_main - L_main * R_off) / (R_main * (R_main + R_off))`.
+    // Resolves same-sign offsets and exact cancellation at arbitrary `offDiff` in O(1).
+    if (
+      lMag.exact !== undefined &&
+      rMag.exact !== undefined &&
+      (lMag.roundDir ?? 0) === 0 &&
+      (rMag.roundDir ?? 0) === 0 &&
+      ((lMag.offset !== undefined && lMag.offset.num !== 0n) ||
+        (rMag.offset !== undefined && rMag.offset.num !== 0n))
+    ) {
+      const lOff = lMag.offset ?? { num: 0n, den: 1n, exp10: 0 };
+      const rOff = rMag.offset ?? { num: 0n, den: 1n, exp10: 0 };
+      const lPos =
+        lOff.num >= 0n ||
+        comparePositiveScaledRatios(
+          lMag.exact.num,
+          lMag.exact.den,
+          lMag.exp10,
+          -lOff.num,
+          lOff.den,
+          lOff.exp10,
+        ) > 0;
+      const rPos =
+        rOff.num >= 0n ||
+        comparePositiveScaledRatios(
+          rMag.exact.num,
+          rMag.exact.den,
+          rMag.exp10,
+          -rOff.num,
+          rOff.den,
+          rOff.exp10,
+        ) > 0;
+      if (lPos && rPos) {
+        const t1Num = lOff.num * rMag.exact.num;
+        const t1Den = lOff.den * rMag.exact.den;
+        const t1Exp = lOff.exp10 + rMag.exp10;
+        const t2Num = lMag.exact.num * rOff.num;
+        const t2Den = lMag.exact.den * rOff.den;
+        const t2Exp = lMag.exp10 + rOff.exp10;
+        let deltaSign: -1 | 0 | 1;
+        if (t1Num === 0n && t2Num === 0n) {
+          deltaSign = 0;
+        } else if (t1Num >= 0n && t2Num <= 0n) {
+          deltaSign = 1;
+        } else if (t1Num <= 0n && t2Num >= 0n) {
+          deltaSign = -1;
+        } else if (t1Num > 0n && t2Num > 0n) {
+          deltaSign = comparePositiveScaledRatios(t1Num, t1Den, t1Exp, t2Num, t2Den, t2Exp);
+        } else {
+          const cmp = comparePositiveScaledRatios(-t1Num, t1Den, t1Exp, -t2Num, t2Den, t2Exp);
+          deltaSign = cmp === 0 ? 0 : cmp > 0 ? -1 : 1;
+        }
+        let crossErr: ScientificErrorBound | undefined;
+        if (deltaSign !== 0) {
+          const e1 = t1Num !== 0n ? rationalErrBound(t1Num, t1Den, t1Exp) : undefined;
+          const e2 = t2Num !== 0n ? rationalErrBound(t2Num, t2Den, t2Exp) : undefined;
+          const sameSign = (t1Num > 0n && t2Num > 0n) || (t1Num < 0n && t2Num < 0n);
+          const diffErr =
+            sameSign && e1 !== undefined && e2 !== undefined
+              ? e1.exp10 + Math.log10(e1.mant) >= e2.exp10 + Math.log10(e2.mant)
+                ? e1
+                : e2
+              : e1 === undefined
+                ? e2
+                : e2 === undefined
+                  ? e1
+                  : addErrBounds(e1, e2);
+          if (diffErr !== undefined) {
+            const rMainMant = Math.max(
+              1,
+              Number((rMag.exact.num * 100_000_000_000_000n) / rMag.exact.den) / 1e14,
+            );
+            const rOffErr =
+              rOff.num !== 0n ? rationalErrBound(rOff.num, rOff.den, rOff.exp10) : undefined;
+            if (rOff.num >= 0n) {
+              crossErr = makeErrBound(
+                diffErr.mant / (rMainMant * rMainMant),
+                diffErr.exp10 - 2 * rMag.exp10,
+              );
+            } else if (rOffErr !== undefined && rOffErr.exp10 < rMag.exp10 - 1) {
+              crossErr = makeErrBound(
+                (2 * diffErr.mant) / (rMainMant * rMainMant),
+                diffErr.exp10 - 2 * rMag.exp10,
+              );
+            }
+          }
+        }
+        const crossQuot = makeExactUnfoldedMagnitude(
+          lMag.exp10 - rMag.exp10,
+          lMag.exact.num * rMag.exact.den,
+          lMag.exact.den * rMag.exact.num,
+          divScale,
+          negative,
+          deltaSign,
+          undefined,
+          crossErr,
+        );
+        if (crossQuot !== undefined) {
+          combinedQuot = attachCompactBound(crossQuot, crossQuot) ?? crossQuot;
+        }
+      }
+    }
     const collectDirectCandidates = (mag: UnfoldedNumericMagnitude): UnfoldedNumericMagnitude[] => {
       const out: UnfoldedNumericMagnitude[] = [];
       if (mag.exact !== undefined) {
@@ -9332,7 +9437,6 @@ function divideUnfoldedMagnitudes(
     };
     const lCandidates = collectDirectCandidates(lMag);
     const rCandidates = collectDirectCandidates(rMag);
-    let combinedQuot: UnfoldedNumericMagnitude | undefined;
     for (const effL of lCandidates) {
       for (const effR of rCandidates) {
         if (effL.exact === undefined || effR.exact === undefined) {

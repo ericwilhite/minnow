@@ -2074,6 +2074,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * 5e-1001) / ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R74: exact cross-product sign `(L_off * R_main - L_main * R_off)` in direct division
+      // resolves same-direction offsets and exact cancellation at arbitrary `offDiff` (22012, 22003,
+      // OK controls, and exact offset cancellation 22003).
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2900 * 5e-1000) / (POWER(10.0, 3000) / 3e2899)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2899 * 5e-1002) / (POWER(10.0, 3000) / 3e2900)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 6e2900 * 2e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
