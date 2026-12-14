@@ -3683,6 +3683,23 @@ function copyDiscardedExists(source: object, target: object): void {
   if (list !== undefined) discardedExistsByBlock.set(target, [...list]);
 }
 
+const mutationBaseExcludedJoinsByBlock = new WeakMap<object, number>();
+
+/** Marks the first `count` joins of a synthetic UPDATE...FROM / DELETE...USING block so their
+ * JOIN ON clauses exclude the mutation target (`block.base`) from lexical scope, as in PostgreSQL. */
+export function markMutationBaseExcludedFromJoins(owner: CompiledQuery, count: number): void {
+  if (count > 0) mutationBaseExcludedJoinsByBlock.set(owner, count);
+}
+
+export function mutationBaseExcludedJoinCount(owner: CompiledQuery): number {
+  return mutationBaseExcludedJoinsByBlock.get(owner) ?? 0;
+}
+
+function copyMutationBaseExcludedJoins(source: object, target: object): void {
+  const count = mutationBaseExcludedJoinsByBlock.get(source);
+  if (count !== undefined) mutationBaseExcludedJoinsByBlock.set(target, count);
+}
+
 export function clonePlanRoot<T>(value: T): T {
   return asTransientCopy(() => clonePlanTree(value));
 }
@@ -3741,6 +3758,7 @@ function cloneTreeValue(value: unknown): unknown {
     copyCatalogDeclarations(value, copy);
     copyDiscardedExists(value, copy);
   }
+  copyMutationBaseExcludedJoins(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);

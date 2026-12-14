@@ -566,4 +566,239 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("rejects outer-only aggregates in EXISTS (42803) while allowing outer refs outside/mixed in inner aggregates", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (2, 2, 6)",
+    ];
+    // Repro B: outer column outside aggregate (`count(*) + t.id`), mixed (`count(t.id + u.x)`),
+    // and FILTER with inner column (`sum(t.id) FILTER (WHERE u.x > 0)`) must all succeed like PGlite.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT count(*) + t.id FROM u WHERE u.k = t.id) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT count(t.id + u.x) FROM u WHERE u.k = t.id) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT sum(t.id) FILTER (WHERE u.x > 0) FROM u WHERE u.k = t.id) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      // Repro A: aggregate referencing ONLY outer columns belongs to outer query -> 42803.
+      for (const sql of [
+        "DELETE FROM t WHERE EXISTS (SELECT count(t.id) FROM u WHERE u.k = t.id) RETURNING id",
+        "DELETE FROM t WHERE EXISTS (SELECT sum(t.v + 1) FROM u WHERE u.k = t.id) RETURNING id",
+        "DELETE FROM t WHERE EXISTS (SELECT count(t.id) FROM u WHERE u.k = t.id LIMIT 0) RETURNING id",
+        "DELETE FROM t WHERE EXISTS (SELECT count(*) + u.x FROM u WHERE u.k = t.id) RETURNING id",
+      ]) {
+        await expect(pg.query(sql), `pg should reject 42803: ${sql}`).rejects.toMatchObject({
+          code: "42803",
+        });
+        await expect(db.execute(sql), `minnow should reject 42803: ${sql}`).rejects.toMatchObject({
+          sqlState: "42803",
+        });
+      }
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("propagates runtime errors in correlated aggregate EXISTS WHERE and aggregate arguments (22012)", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20)",
+      "INSERT INTO u VALUES (1, 1, 5)",
+    ];
+    // LIMIT 0 still short-circuits cleanly without evaluating 10/(x-x), matching PGlite.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.id AND 10 / (u.x - u.x) > 0 LIMIT 0) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT sum(10 / (u.x - u.x)) FROM u WHERE u.k = t.id LIMIT 0) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      for (const sql of [
+        "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.id AND 10 / (u.x - u.x) > 0) RETURNING id",
+        "DELETE FROM t WHERE EXISTS (SELECT sum(10 / (u.x - u.x)) FROM u WHERE u.k = t.id) RETURNING id",
+        "DELETE FROM t WHERE EXISTS (SELECT count(*) + 1 / 0 FROM u WHERE u.k = t.id) RETURNING id",
+      ]) {
+        await expect(pg.query(sql), `pg should throw 22012: ${sql}`).rejects.toMatchObject({
+          code: "22012",
+        });
+        await expect(db.execute(sql), `minnow should throw 22012: ${sql}`).rejects.toMatchObject({
+          sqlState: "22012",
+        });
+      }
+      // Verify no rows were deleted after the division-by-zero errors.
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("rejects unqualified forward refs and mutation-target refs in JOIN ON subqueries", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+    // Legal unqualified reference to `b.v` inside USING JOIN ON (where `t` is excluded from scope)
+    // must remain unambiguous and match PGlite after hoisting.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING u JOIN t b ON u.k = b.id AND v = 10 AND EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) WHERE t.id = u.k RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      // Repro A: unqualified forward ref to `key2` (only on later join `u2 c`) -> 42703.
+      const unqualFwd =
+        "DELETE FROM t USING u JOIN t b ON u.k = b.id AND key2 = b.id AND EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) JOIN u2 c ON c.key2 = b.id WHERE t.id = u.k RETURNING t.id";
+      await expect(pg.query(unqualFwd)).rejects.toMatchObject({ code: "42703" });
+      await expect(db.execute(unqualFwd)).rejects.toMatchObject({ sqlState: "42703" });
+
+      // Unqualified forward ref inside subquery in JOIN ON -> 42703.
+      const subUnqualFwd =
+        "SELECT u.id FROM u JOIN t b ON u.k = b.id AND EXISTS (SELECT 1 FROM t a WHERE a.id = key2) JOIN u2 c ON c.key2 = b.id";
+      await expect(pg.query(subUnqualFwd)).rejects.toMatchObject({ code: "42703" });
+      await expect(db.execute(subUnqualFwd)).rejects.toMatchObject({ sqlState: "42703" });
+
+      // Repro B: illegal reference to mutation target `t` inside USING JOIN ON subquery -> 42P01.
+      const targetRef =
+        "DELETE FROM t USING u JOIN t b ON u.k = b.id AND EXISTS (SELECT 1 FROM t a WHERE a.id = t.id AND a.id = b.id) WHERE t.id = u.k RETURNING t.id";
+      await expect(pg.query(targetRef)).rejects.toMatchObject({ code: "42P01" });
+      await expect(db.execute(targetRef)).rejects.toMatchObject({ sqlState: "42P01" });
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("handles correlated EXISTS with ORDER BY and literal LIMIT >= 1 while validating ORDER BY columns", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+      "INSERT INTO u VALUES (1, 1, 50), (2, 2, 20), (3, 3, 10), (4, 3, 99)",
+    ];
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x LIMIT 1) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x DESC LIMIT 1) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE v = 40 OR EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x LIMIT 1) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x LIMIT 0) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      const badOrder =
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY missing LIMIT 1) RETURNING id";
+      await expect(pg.query(badOrder)).rejects.toMatchObject({ code: "42703" });
+      await expect(db.execute(badOrder)).rejects.toMatchObject({ sqlState: "42703" });
+
+      const badOrderType =
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x + true LIMIT 1) RETURNING id";
+      await expect(pg.query(badOrderType)).rejects.toMatchObject({ code: "42883" });
+      await expect(db.execute(badOrderType)).rejects.toMatchObject({ sqlState: "42883" });
+
+      const ungroupedOrder =
+        "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY x LIMIT 1) RETURNING id";
+      await expect(pg.query(ungroupedOrder)).rejects.toMatchObject({ code: "42803" });
+      await expect(db.execute(ungroupedOrder)).rejects.toMatchObject({ sqlState: "42803" });
+
+      const offsetOrder =
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x OFFSET 1) RETURNING id";
+      await expect(db.execute(offsetOrder)).rejects.toMatchObject({ sqlState: "0A000" });
+
+      const paramOrder =
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x LIMIT $1) RETURNING id";
+      await expect(db.execute(paramOrder, [0])).rejects.toMatchObject({ sqlState: "0A000" });
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+        { id: 4, v: 40 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

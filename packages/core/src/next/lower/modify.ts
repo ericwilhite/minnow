@@ -19,6 +19,7 @@ import {
   isDefaultInsertValue,
   isDeferredInsertExpression,
   isUpdateDefaultAssignment,
+  markMutationBaseExcludedFromJoins,
   type CompiledStatement,
   type InsertValue,
   type MutationSources,
@@ -666,6 +667,7 @@ function prepareMutationSubqueries(
   if (!blockHasSubqueries(synthetic)) {
     return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
   }
+  markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
   const prepared = prepareQuery(synthetic, builder.catalog);
   return {
     predicates: prepared.predicates,

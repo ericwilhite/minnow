@@ -423,6 +423,74 @@ function filteredArgument(value: Typed, filter: Typed | undefined): Typed {
   };
 }
 
+/** Outer correlation parameter slots active during `validateDiscardedExists` lowering. */
+const validationOuterSlots = new WeakMap<PlanBuilder, ReadonlySet<number>>();
+
+function scanAggregateSources(
+  expr: ScalarExpr,
+  outerSlots: ReadonlySet<number>,
+  found: { inner: boolean; outer: boolean },
+): void {
+  switch (expr.op) {
+    case "column":
+      found.inner = true;
+      return;
+    case "param":
+      if (outerSlots.has(expr.slot)) found.outer = true;
+      return;
+    case "literal":
+      return;
+    case "cast":
+      scanAggregateSources(expr.input, outerSlots, found);
+      return;
+    case "call":
+    case "and":
+    case "or":
+      for (const arg of expr.args) scanAggregateSources(arg, outerSlots, found);
+      return;
+    case "compare":
+    case "distinctFrom":
+      scanAggregateSources(expr.left, outerSlots, found);
+      scanAggregateSources(expr.right, outerSlots, found);
+      return;
+    case "not":
+    case "isNull":
+      scanAggregateSources(expr.arg, outerSlots, found);
+      return;
+    case "case":
+      for (const branch of expr.branches) {
+        scanAggregateSources(branch.when, outerSlots, found);
+        scanAggregateSources(branch.then, outerSlots, found);
+      }
+      if (expr.otherwise !== null) scanAggregateSources(expr.otherwise, outerSlots, found);
+      return;
+    case "inList":
+      scanAggregateSources(expr.arg, outerSlots, found);
+      for (const item of expr.list) scanAggregateSources(item, outerSlots, found);
+      return;
+    case "like":
+      scanAggregateSources(expr.arg, outerSlots, found);
+      scanAggregateSources(expr.pattern, outerSlots, found);
+      return;
+  }
+}
+
+/**
+ * In PostgreSQL, an aggregate whose arguments/FILTER/ORDER BY reference only outer-query columns
+ * (and zero inner columns) belongs to the outer query level and is forbidden inside WHERE (42803).
+ */
+function rejectOuterOnlyAggregate(draft: AggregateDraft, builder: PlanBuilder): void {
+  const outerSlots = validationOuterSlots.get(builder);
+  if (outerSlots === undefined || outerSlots.size === 0) return;
+  const found = { inner: false, outer: false };
+  for (const arg of draft.args) scanAggregateSources(arg.expr, outerSlots, found);
+  if (draft.filter !== undefined) scanAggregateSources(draft.filter.expr, outerSlots, found);
+  for (const key of draft.orderBy) scanAggregateSources(key.typed.expr, outerSlots, found);
+  if (found.outer && !found.inner) {
+    throw new PlanningError("aggregate functions are not allowed in WHERE", "42803");
+  }
+}
+
 /** The output of a block's GROUP BY: keys first, then aggregates. */
 class Grouping {
   readonly keys: Typed[] = [];
@@ -476,15 +544,15 @@ class Grouping {
       let position = this.#aggregateIdentities.get(identity);
       if (position === undefined) {
         position = this.aggregates.length;
-        this.aggregates.push(
-          array
-            ? arrayDraft(array, this.source, this.builder)
-            : aggregateDraft(
-                expression as Extract<Expression, { kind: "call" }>,
-                this.source,
-                this.builder,
-              ),
-        );
+        const draft = array
+          ? arrayDraft(array, this.source, this.builder)
+          : aggregateDraft(
+              expression as Extract<Expression, { kind: "call" }>,
+              this.source,
+              this.builder,
+            );
+        rejectOuterOnlyAggregate(draft, this.builder);
+        this.aggregates.push(draft);
         this.#aggregateIdentities.set(identity, position);
       }
       return this.#aggregateColumn(position);
@@ -533,6 +601,9 @@ class Grouping {
       column: (reference) => {
         const resolved = this.source.column(reference);
         if (resolved === undefined) return undefined;
+        // Outer correlated columns are bound as parameter slots and are constant per outer row,
+        // so PostgreSQL allows them outside GROUP BY (e.g. `SELECT count(*) + t.id`).
+        if (resolved.expr.op === "param") return resolved;
         const key =
           resolved.expr.op === "column" ? this.#keyColumns.get(resolved.expr.index) : undefined;
         if (key === undefined)
@@ -717,6 +788,8 @@ export function validateDiscardedExists(
     // Bind outer correlated columns as typed parameter slots on `child` so `lowerBlock` can build
     // the full relation and typecheck every expression without referencing foreign virtual indices.
     const boundOuter = new Map<string, Typed>();
+    const outerSlots = new Set<number>();
+    validationOuterSlots.set(child, outerSlots);
     const resolver: OuterResolver = Object.assign(
       (reference: string) => {
         const cached = boundOuter.get(reference);
@@ -724,6 +797,7 @@ export function validateDiscardedExists(
         const outerTyped = outerScope.column(reference) ?? parentOuter?.(reference);
         if (outerTyped === undefined) return undefined;
         const slot = child.slot(outerTyped.expr.type);
+        outerSlots.add(slot);
         const bound: Typed = {
           ...outerTyped,
           expr: { op: "param", slot, type: outerTyped.expr.type },
