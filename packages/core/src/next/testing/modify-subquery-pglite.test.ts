@@ -1966,6 +1966,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) / 3 * 90 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) * 29.9999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130949) * (1 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R54: compute `exactOverflow` from full normalized `(rawNum, rawDen)` before discarding
+      // rationals over the 100-hex cap, and fold `lo` into `hi.offset` when `hi.exact + lo.exact`
+      // exceeds the cap (`10^121 + 1`).
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130947) * 30 + POWER(10.0, 130951) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130947) * 3 + POWER(10.0, 130950)) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130831) + POWER(10.0, 130971)) * 3 * (10 - 1e-100) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }

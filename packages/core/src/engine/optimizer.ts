@@ -6027,6 +6027,8 @@ interface UnfoldedNumericMagnitude {
   readonly offset?: ExactRationalOffset;
   /** True when `exp10 = floor(log10(|value|))` was computed exactly even if `exact` exceeded the bit cap. */
   readonly exactExp10?: true;
+  /** Exact overflow decision computed from the full normalized rational when `exact` exceeded the bit cap. */
+  readonly exactOverflow?: boolean;
   /**
    * Rounding direction of an intermediate non-terminating numeric division/rounding when exact
    * offset exceeded the compact bound: `0`/omitted = exact, `+1` = rounded up, `-1` = rounded down.
@@ -7744,6 +7746,8 @@ function normalizeExactRational(
   | {
       readonly exp10: number;
       readonly exact: ExactNormalizedRational | undefined;
+      readonly rawNum: bigint;
+      readonly rawDen: bigint;
       readonly mantissa: number;
     }
   | undefined {
@@ -7780,7 +7784,7 @@ function normalizeExactRational(
     den.toString(16).length <= MAX_EXACT_RATIONAL_HEX
       ? { num, den }
       : undefined;
-  return { exp10: e, exact, mantissa };
+  return { exp10: e, exact, rawNum: num, rawDen: den, mantissa };
 }
 
 function powModBigInt(base: bigint, exp: bigint, mod: bigint): bigint {
@@ -7902,20 +7906,9 @@ function comparePositiveScaledRatios(
   const normB = normalizeExactRational(expB, numB, denB);
   if (normA === undefined || normB === undefined) return 0;
   if (normA.exp10 !== normB.exp10) return normA.exp10 > normB.exp10 ? 1 : -1;
-  const aEx = normA.exact;
-  const bEx = normB.exact;
-  if (aEx !== undefined && bEx !== undefined) {
-    const lhs = aEx.num * bEx.den;
-    const rhs = bEx.num * aEx.den;
-    return lhs === rhs ? 0 : lhs > rhs ? 1 : -1;
-  }
-  const diff = expA - expB;
-  if (Math.abs(diff) <= 130) {
-    const lhs = diff >= 0 ? numA * denB * 10n ** BigInt(diff) : numA * denB;
-    const rhs = diff >= 0 ? numB * denA : numB * denA * 10n ** BigInt(-diff);
-    return lhs === rhs ? 0 : lhs > rhs ? 1 : -1;
-  }
-  return normA.mantissa === normB.mantissa ? 0 : normA.mantissa > normB.mantissa ? 1 : -1;
+  const lhs = normA.rawNum * normB.rawDen;
+  const rhs = normB.rawNum * normA.rawDen;
+  return lhs === rhs ? 0 : lhs > rhs ? 1 : -1;
 }
 
 function effectiveRoundDir(mag: UnfoldedNumericMagnitude): -1 | 0 | 1 {
@@ -7976,14 +7969,14 @@ function errBoundStrictlyLessThanRatio(
   if (distNum <= 0n || distDen <= 0n) return false;
   const epsExp10 = errBound.exp10 + targetScale;
   if (epsExp10 >= 1 && distNum < 10n * distDen) return false;
-  if (epsExp10 <= -130 && distDen.toString(16).length <= 105) return true;
-  if (epsExp10 <= -130) return false;
-  const mantScaled = BigInt(Math.ceil(errBound.mant * 1e12));
+  const denDigits = Math.ceil(distDen.toString(16).length * 1.20412) + 2;
+  if (epsExp10 <= -(denDigits + 2)) return true;
   const shift = 12 - epsExp10;
+  if (shift > 500 || shift < -100) return false;
+  const mantScaled = BigInt(Math.ceil(errBound.mant * 1e12));
   if (shift >= 0) {
     return mantScaled * distDen < distNum * 10n ** BigInt(shift);
   }
-  if (shift < -100) return false;
   return mantScaled * distDen * 10n ** BigInt(-shift) < distNum;
 }
 
@@ -8110,12 +8103,24 @@ function makeExactUnfoldedMagnitude(
   const norm = normalizeExactRational(exp10, num, den);
   if (norm === undefined) return undefined;
   const cleanOffset = offset !== undefined && offset.num !== 0n ? offset : undefined;
+  const exactOverflow =
+    norm.exact === undefined
+      ? decideOverflowFromExactRational(
+          norm.exp10,
+          norm.rawNum,
+          norm.rawDen,
+          roundDir,
+          cleanOffset,
+          roundErr,
+        )
+      : undefined;
   return {
     exp10: norm.exp10,
     mantissa: norm.mantissa,
     ...(norm.exact !== undefined ? { exact: norm.exact } : {}),
     ...(cleanOffset !== undefined ? { offset: cleanOffset } : {}),
     exactExp10: true,
+    ...(exactOverflow !== undefined ? { exactOverflow } : {}),
     ...(roundDir !== 0 ? { roundDir } : {}),
     ...(roundDir !== 0 && roundErr !== undefined ? { roundErr } : {}),
     estLog10: norm.exp10 + Math.log10(norm.mantissa),
@@ -8478,76 +8483,95 @@ function isDivisionUnderflowToZero(quot: UnfoldedNumericMagnitude, divScale: num
   return false;
 }
 
-function isUnfoldedMagnitudeOverflow(mag: UnfoldedNumericMagnitude): boolean {
-  if (mag.exact !== undefined) {
-    if ((mag.roundDir ?? 0) === 0 && mag.offset !== undefined && mag.offset.num !== 0n) {
-      if (mag.exp10 > NUMERIC_MAX_INTEGER_DIGITS) {
-        if (mag.offset.num > 0n) return true;
-        if (mag.exp10 - mag.offset.exp10 > 1) return true;
-        return (
-          comparePositiveScaledRatios(
-            9n * mag.exact.num,
-            10n * mag.exact.den,
-            mag.exp10,
-            -mag.offset.num,
-            mag.offset.den,
-            mag.offset.exp10,
-          ) >= 0
-        );
-      }
-      if (mag.exp10 === NUMERIC_MAX_INTEGER_DIGITS) {
-        if (mag.offset.num > 0n) return true;
-        if (mag.exact.num === mag.exact.den) return false;
-        return (
-          comparePositiveScaledRatios(
-            mag.exact.num - mag.exact.den,
-            mag.exact.den,
-            NUMERIC_MAX_INTEGER_DIGITS,
-            -mag.offset.num,
-            mag.offset.den,
-            mag.offset.exp10,
-          ) >= 0
-        );
-      }
-      if (mag.exp10 === NUMERIC_MAX_INTEGER_DIGITS - 1) {
-        if (mag.offset.num < 0n) return false;
-        return (
-          comparePositiveScaledRatios(
-            mag.offset.num,
-            mag.offset.den,
-            mag.offset.exp10,
-            10n * mag.exact.den - mag.exact.num,
-            mag.exact.den,
-            NUMERIC_MAX_INTEGER_DIGITS - 1,
-          ) >= 0
-        );
-      }
-      return mag.offset.num > 0n && mag.offset.exp10 >= NUMERIC_MAX_INTEGER_DIGITS;
-    }
-    const dir = effectiveRoundDir(mag);
-    if (mag.exp10 > NUMERIC_MAX_INTEGER_DIGITS) {
-      if (dir >= 0) return true;
-      const errBound = effectiveErrBound(mag);
-      return errBound !== undefined && errBoundStrictlyLessThanRatio(errBound, -mag.exp10, 9n, 10n);
-    }
-    if (mag.exp10 < NUMERIC_MAX_INTEGER_DIGITS) return false;
-    if (mag.exact.num > mag.exact.den) {
-      if (dir >= 0) return true;
-      const errBound = effectiveErrBound(mag);
+function decideOverflowFromExactRational(
+  exp10: number,
+  num: bigint,
+  den: bigint,
+  roundDir: -1 | 0 | 1,
+  offset: ExactRationalOffset | undefined,
+  roundErr: ScientificErrorBound | undefined,
+): boolean {
+  if (roundDir === 0 && offset !== undefined && offset.num !== 0n) {
+    if (exp10 > NUMERIC_MAX_INTEGER_DIGITS) {
+      if (offset.num > 0n) return true;
+      if (exp10 - offset.exp10 > 1) return true;
       return (
-        errBound !== undefined &&
-        errBoundStrictlyLessThanRatio(
-          errBound,
-          -NUMERIC_MAX_INTEGER_DIGITS,
-          mag.exact.num - mag.exact.den,
-          mag.exact.den,
-        )
+        comparePositiveScaledRatios(
+          9n * num,
+          10n * den,
+          exp10,
+          -offset.num,
+          offset.den,
+          offset.exp10,
+        ) >= 0
       );
     }
-    // Exact main term equals `10^131072`: overflows iff exact offset >= 0 (or roundDir >= 0).
-    if (mag.offset !== undefined) return mag.offset.num >= 0n;
-    return (mag.roundDir ?? 0) >= 0;
+    if (exp10 === NUMERIC_MAX_INTEGER_DIGITS) {
+      if (offset.num > 0n) return true;
+      if (num === den) return false;
+      return (
+        comparePositiveScaledRatios(
+          num - den,
+          den,
+          NUMERIC_MAX_INTEGER_DIGITS,
+          -offset.num,
+          offset.den,
+          offset.exp10,
+        ) >= 0
+      );
+    }
+    if (exp10 === NUMERIC_MAX_INTEGER_DIGITS - 1) {
+      if (offset.num < 0n) return false;
+      return (
+        comparePositiveScaledRatios(
+          offset.num,
+          offset.den,
+          offset.exp10,
+          10n * den - num,
+          den,
+          NUMERIC_MAX_INTEGER_DIGITS - 1,
+        ) >= 0
+      );
+    }
+    return offset.num > 0n && offset.exp10 >= NUMERIC_MAX_INTEGER_DIGITS;
   }
+  const dir: -1 | 0 | 1 =
+    offset !== undefined && offset.num !== 0n ? (offset.num > 0n ? 1 : -1) : roundDir;
+  const errBound =
+    roundDir !== 0
+      ? roundErr
+      : offset !== undefined && offset.num !== 0n
+        ? rationalErrBound(offset.num, offset.den, offset.exp10)
+        : undefined;
+  if (exp10 > NUMERIC_MAX_INTEGER_DIGITS) {
+    if (dir >= 0) return true;
+    return errBound !== undefined && errBoundStrictlyLessThanRatio(errBound, -exp10, 9n, 10n);
+  }
+  if (exp10 < NUMERIC_MAX_INTEGER_DIGITS) return false;
+  if (num > den) {
+    if (dir >= 0) return true;
+    return (
+      errBound !== undefined &&
+      errBoundStrictlyLessThanRatio(errBound, -NUMERIC_MAX_INTEGER_DIGITS, num - den, den)
+    );
+  }
+  // Exact main term equals `10^131072`: overflows iff exact offset >= 0 (or roundDir >= 0).
+  if (offset !== undefined) return offset.num >= 0n;
+  return roundDir >= 0;
+}
+
+function isUnfoldedMagnitudeOverflow(mag: UnfoldedNumericMagnitude): boolean {
+  if (mag.exact !== undefined) {
+    return decideOverflowFromExactRational(
+      mag.exp10,
+      mag.exact.num,
+      mag.exact.den,
+      mag.roundDir ?? 0,
+      mag.offset,
+      mag.roundErr,
+    );
+  }
+  if (mag.exactOverflow !== undefined) return mag.exactOverflow;
   const nonExactDir = effectiveRoundDir(mag);
   if (mag.exactExp10 === true && nonExactDir >= 0) {
     return mag.exp10 >= NUMERIC_MAX_INTEGER_DIGITS;
@@ -8633,8 +8657,9 @@ function addSameSignMagnitudes(
         }
       }
     }
-    // When `diff <= 125` and both inputs have exact offsets (no crude roundDir), combine offsets
-    // directly even when they have opposite signs (e.g. `(-1/30) + (+1/30) = 0`).
+    // When `diff <= 125` and both inputs have exact offsets (no crude roundDir), combine into
+    // `hi.exact + lo.exact` first. If `sumNum / sumDen` exceeds the compact hex cap, try folding
+    // `lo` into `hi.offset` before falling back to the `exactOverflow`-tagged non-exact result.
     if (diff <= 125 && (hi.roundDir ?? 0) === 0 && (lo.roundDir ?? 0) === 0) {
       const combinedOff = addCompactOffsets(hi.offset, lo.offset);
       if (combinedOff !== undefined) {
@@ -8650,6 +8675,23 @@ function addSameSignMagnitudes(
           0,
           combinedOff,
         );
+        if (exact?.exact !== undefined) return exact;
+        if (hi.exp10 > 200 && diff > 2) {
+          const loRat = magToCompactRational(lo);
+          const foldedOff = loRat !== undefined ? addCompactOffsets(hi.offset, loRat) : undefined;
+          if (foldedOff !== undefined) {
+            const folded = makeExactUnfoldedMagnitude(
+              hi.exp10,
+              hi.exact.num,
+              hi.exact.den,
+              rscale,
+              negative,
+              0,
+              foldedOff,
+            );
+            if (folded !== undefined) return folded;
+          }
+        }
         if (exact !== undefined) return exact;
       }
     }
