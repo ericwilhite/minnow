@@ -3847,19 +3847,11 @@ function decorrelateGeneralScalar(
         left: inline(pred.left),
         right: inline(pred.right),
       }));
-      const combinedPreds = [...derived.predicates, ...nextOuterPreds];
-      const orderedPreds =
-        derived.predicates.length > 0 && nextOuterPreds.length > 0
-          ? combinedPreds
-              .map((pred, index) => ({ pred, index, cost: predicateEvalCost(pred) }))
-              .sort((a, b) => a.cost - b.cost || a.index - b.index)
-              .map((entry) => entry.pred)
-          : combinedPreds;
       rows.base = derived.base;
       rows.joins = derived.joins;
       rows.select = nextSelect;
       rows.orderBy = nextOrderBy;
-      rows.predicates = orderedPreds;
+      rows.predicates = sortPredicatesByEvalCost([...derived.predicates, ...nextOuterPreds]);
       shape.expression = nextShapeExpr;
     }
   }
@@ -4263,20 +4255,12 @@ function decorrelateGeneralScalar(
         if (parts.length === 1 && !singleSource) continue;
         const colName = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
         let innerExpr: Expression | undefined;
-        if (source.columnAliases !== undefined) {
-          const matchingIndices = source.columnAliases.reduce<number[]>(
-            (acc, name, index) => (name === colName ? [...acc, index] : acc),
-            [],
-          );
-          if (matchingIndices.length !== 1) continue;
-          const item = derived.select[matchingIndices[0] ?? -1];
-          if (item?.expression.kind !== "column") continue;
-          innerExpr = item.expression;
-        } else if (singleBaseWildcard) {
+        if (singleBaseWildcard && source.columnAliases === undefined) {
           innerExpr = { kind: "column", reference: `${derived.base.alias}.${colName}` };
         } else {
           const matchingItems = derived.select.filter(
-            (item) => derivedOutputLabel(item.alias) === colName,
+            (item, index) =>
+              (source.columnAliases?.[index] ?? derivedOutputLabel(item.alias)) === colName,
           );
           if (matchingItems.length !== 1) continue;
           const item = matchingItems[0];
@@ -4797,6 +4781,9 @@ function decorrelateGeneralScalar(
       (predicate) =>
         expressionHasAnySubquery(predicate.left) || expressionHasAnySubquery(predicate.right),
     );
+  const orderedRowsPreds = declaredTypesActive()
+    ? sortPredicatesByEvalCost(rows.predicates)
+    : rows.predicates;
   let rawRows: CompiledQuery;
   let matched: CompiledQuery;
   if (deferInnerEval) {
@@ -4843,10 +4830,10 @@ function decorrelateGeneralScalar(
     };
     const keepBasePredsInRaw =
       baseProbeMatchedCount === keys.length && rows.joins.length > 0 && keys.length > 0;
-    const rawBasePreds = keepBasePredsInRaw ? rows.predicates.filter(predOnlyReadsBase) : [];
+    const rawBasePreds = keepBasePredsInRaw ? orderedRowsPreds.filter(predOnlyReadsBase) : [];
     const deferredPreds = keepBasePredsInRaw
-      ? rows.predicates.filter((pred) => !predOnlyReadsBase(pred))
-      : rows.predicates;
+      ? orderedRowsPreds.filter((pred) => !predOnlyReadsBase(pred))
+      : orderedRowsPreds;
     const matchedPredicates = guardInnerPredicates(
       deferredPreds.map((predicate) => ({
         ...predicate,
@@ -4931,7 +4918,7 @@ function decorrelateGeneralScalar(
       // range on the inner key, and the scan prunes blocks by it instead of reading the table.
       predicates: [
         ...crossJoinKeyPredicates,
-        ...guardInnerPredicates(rows.predicates, probeLifted),
+        ...guardInnerPredicates(orderedRowsPreds, probeLifted),
         ...mirrored,
       ],
       groupBy: [],
@@ -5908,6 +5895,20 @@ function joinHasVolatileOrSequence(join: JoinPlan): boolean {
   return join.on !== undefined && expressionHasVolatileOrSequenceCall(join.on);
 }
 
+/** PostgreSQL `MIN_ARRAY_SIZE_FOR_HASHED_SAOP`: constant IN/NOT IN lists of 9+ items hash in O(1). */
+const HASHED_IN_LIST_MIN_ITEMS = 9;
+
+function inListEvalCost(left: Expression, items: readonly Expression[]): number {
+  if (items.length >= HASHED_IN_LIST_MIN_ITEMS && items.every((item) => item.kind === "literal")) {
+    return 2 + expressionEvalCost(left);
+  }
+  return (
+    0.5 * items.length +
+    expressionEvalCost(left) +
+    items.reduce((sum, item) => sum + expressionEvalCost(item), 0)
+  );
+}
+
 function expressionEvalCost(expression: Expression): number {
   switch (expression.kind) {
     case "literal":
@@ -5929,11 +5930,7 @@ function expressionEvalCost(expression: Expression): number {
         (expression.operator === "IN" || expression.operator === "NOT IN") &&
         expression.right.kind === "list"
       ) {
-        return (
-          0.5 * expression.right.items.length +
-          expressionEvalCost(expression.left) +
-          expressionEvalCost(expression.right)
-        );
+        return inListEvalCost(expression.left, expression.right.items);
       }
       if (expression.operator === "IS NULL" || expression.operator === "IS NOT NULL") {
         return 0.5 + expressionEvalCost(expression.left);
@@ -5962,16 +5959,25 @@ function predicateEvalCost(predicate: Predicate): number {
     (predicate.operator === "IN" || predicate.operator === "NOT IN") &&
     predicate.right.kind === "list"
   ) {
-    return (
-      0.5 * predicate.right.items.length +
-      expressionEvalCost(predicate.left) +
-      expressionEvalCost(predicate.right)
-    );
+    return inListEvalCost(predicate.left, predicate.right.items);
   }
   if (predicate.operator === "IS NULL" || predicate.operator === "IS NOT NULL") {
     return 0.5 + expressionEvalCost(predicate.left);
   }
   return 1 + expressionEvalCost(predicate.left) + expressionEvalCost(predicate.right);
+}
+
+function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[] {
+  if (predicates.length <= 1) return [...predicates];
+  return predicates
+    .map((pred, index) => ({
+      pred,
+      index,
+      cost: predicateEvalCost(pred),
+      fallible: isFallibleFreeExpression(pred.left) && isFallibleFreeExpression(pred.right) ? 0 : 1,
+    }))
+    .sort((a, b) => a.cost - b.cost || a.fallible - b.fallible || a.index - b.index)
+    .map((entry) => entry.pred);
 }
 
 function isFallibleFreeExpression(expression: Expression): boolean {
@@ -7068,6 +7074,9 @@ function pushPredicatesIntoDerived(block: CompiledQuery): void {
       continue;
     }
     target.derived.predicates.push(target.rewritten);
+    if (declaredTypesActive()) {
+      target.derived.predicates = sortPredicatesByEvalCost(target.derived.predicates);
+    }
     // The derived block was optimized before this predicate arrived; let it travel on to a
     // nested derived source when one exposes the column it names.
     pushPredicatesIntoDerived(target.derived);
@@ -7126,7 +7135,10 @@ function rewriteForInner(
     if (parts.length === 2 && parts[0] !== source.alias) return undefined;
     if (parts.length === 1 && !singleSource) return undefined;
     const name = parts.length === 2 ? parts[1] : parts[0];
-    const item = derived.select.find(({ alias }) => alias === name);
+    const matches = derived.select.filter(
+      (entry, index) => (source.columnAliases?.[index] ?? entry.alias) === name,
+    );
+    const item = matches.length === 1 ? matches[0] : undefined;
     if (item === undefined || item.expression.kind === "wildcard") return undefined;
     if (containsAggregateOrWindow(item.expression)) return undefined;
     if (derived.groupBy.length > 0) {
