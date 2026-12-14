@@ -8,6 +8,7 @@ import type { Grant } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
+import { varlenMatchesString } from "../vector/varlen.js";
 import { ColumnStore } from "./column-store.js";
 import { compileExpr, PendingSequenceError, type CompileContext } from "./kernels/compile.js";
 import {
@@ -113,10 +114,8 @@ interface UpdateIndexLimitSpec {
 
 interface ClosedSetColSpec {
   readonly pos: number;
-  readonly allowedUtf8: readonly Uint8Array[];
+  readonly allowed: readonly string[];
 }
-
-const UTF8_ENCODER = new TextEncoder();
 
 function buildIndexLimitSpecs(table: TableDef): readonly IndexLimitSpec[] {
   const specs: IndexLimitSpec[] = [];
@@ -302,30 +301,9 @@ function dynamicColumnKeyUnits(col: Vector, row: number): number {
   return 0;
 }
 
-function varlenBytesMatchAny(
-  bytes: Uint8Array,
-  start: number,
-  end: number,
-  allowedUtf8: readonly Uint8Array[],
-): boolean {
-  const len = end - start;
-  for (const candidate of allowedUtf8) {
-    if (candidate.length !== len) continue;
-    let same = true;
-    for (let i = 0; i < len; i++) {
-      if (bytes[start + i] !== candidate[i]) {
-        same = false;
-        break;
-      }
-    }
-    if (same) return true;
-  }
-  return false;
-}
-
 function hasInvalidClosedSet(
   col: Vector | undefined,
-  allowedUtf8: readonly Uint8Array[],
+  allowed: readonly string[],
   selection: Selection | null,
   activeCount: number,
 ): boolean {
@@ -336,9 +314,8 @@ function hasInvalidClosedSet(
     if (!isValidSlot(col, row)) continue;
     if (flat.data.layout !== "varlen") return true;
     const slot = slotIndex(col, row);
-    const start = flat.data.offsets[slot] ?? 0;
-    const end = flat.data.offsets[slot + 1] ?? 0;
-    if (!varlenBytesMatchAny(flat.data.bytes, start, end, allowedUtf8)) return true;
+    const data = flat.data;
+    if (!allowed.some((label) => varlenMatchesString(data, slot, label))) return true;
   }
   return false;
 }
@@ -368,7 +345,7 @@ export class UpsertWriter implements Operator {
   readonly #assignedNotNullWriteIdxs: readonly number[];
   readonly #assignedClosedSetSpecs: ReadonlyArray<{
     readonly writeIdx: number;
-    readonly allowedUtf8: readonly Uint8Array[];
+    readonly allowed: readonly string[];
   }>;
   readonly #indexLimitSpecs: readonly IndexLimitSpec[];
   readonly #updateIndexLimitSpecs: readonly UpdateIndexLimitSpec[];
@@ -420,9 +397,7 @@ export class UpsertWriter implements Operator {
     this.#matchedRows = new Uint16Array(BATCH_ROWS);
     this.#notNullCols = table.columns.flatMap((column, idx) => (column.nullable ? [] : [idx]));
     this.#closedSetCols = table.columns.flatMap((column, pos) =>
-      column.allowedValues !== undefined
-        ? [{ pos, allowedUtf8: column.allowedValues.map((label) => UTF8_ENCODER.encode(label)) }]
-        : [],
+      column.allowedValues !== undefined ? [{ pos, allowed: column.allowedValues }] : [],
     );
     const conflict = rel.onConflict;
     const arbiterIndexes =
@@ -454,7 +429,7 @@ export class UpsertWriter implements Operator {
     });
     this.#assignedClosedSetSpecs = this.#assignmentPositions.flatMap((pos, writeIdx) => {
       const spec = this.#closedSetCols.find((entry) => entry.pos === pos);
-      return spec !== undefined ? [{ writeIdx, allowedUtf8: spec.allowedUtf8 }] : [];
+      return spec !== undefined ? [{ writeIdx, allowed: spec.allowed }] : [];
     });
     this.#updateIndexLimitSpecs = buildUpdateIndexLimitSpecs(table, this.#assignmentPositions);
     this.#locator = context.arena.flat({ kind: "locator", tableId: table.id });
@@ -832,12 +807,7 @@ export class UpsertWriter implements Operator {
     }
     for (const spec of this.#assignedClosedSetSpecs) {
       if (
-        hasInvalidClosedSet(
-          batchedWrites[spec.writeIdx],
-          spec.allowedUtf8,
-          selection,
-          selection.count,
-        )
+        hasInvalidClosedSet(batchedWrites[spec.writeIdx], spec.allowed, selection, selection.count)
       )
         return true;
     }
@@ -913,12 +883,7 @@ export class UpsertWriter implements Operator {
     }
     for (const spec of this.#closedSetCols) {
       if (
-        hasInvalidClosedSet(
-          preparedTableCols[spec.pos],
-          spec.allowedUtf8,
-          batch.selection,
-          activeCount,
-        )
+        hasInvalidClosedSet(preparedTableCols[spec.pos], spec.allowed, batch.selection, activeCount)
       ) {
         this.scope?.retire(this.table.id);
         await this.#writeRowByRow(batch, conflict);

@@ -3,7 +3,7 @@
  * RETURNING order, intra-batch duplicates, conflictWhere, CHECK/NOT NULL/GENERATED columns,
  * and arbiter-updating fallbacks.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { setup } from "./live-runtime.test-support.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
@@ -482,6 +482,50 @@ describe("vectorized bulk upsert", () => {
       const preserved = await core.execute("SELECT id, tag, v FROM closed_rows ORDER BY id");
       if (!("batches" in preserved)) throw new Error("Expected rows");
       expect(oracleRows(preserved)).toEqual([{ id: 1, tag: "ok", v: 1 }]);
+
+      // Large unused allowedValues label must not trigger eager TextEncoder.encode() copies (R6 P2).
+      const bigUnusedLabel = "u".repeat(1 << 20);
+      await autocommit(core.harness.path, (st) =>
+        st.changeCatalog({
+          kind: "createTable",
+          table: tableInput("closed_big", [
+            column("id", INT, false),
+            {
+              ...column("tag", { kind: "text" }),
+              declared: {
+                ...column("tag", { kind: "text" }).declared,
+                enumValues: ["ok", bigUnusedLabel],
+              },
+              allowedValues: ["ok", bigUnusedLabel],
+            },
+            column("v", INT),
+          ]),
+        }),
+      );
+      await core.execute("INSERT INTO closed_big VALUES (1, 'ok', 1)");
+      const encodeSpy = vi.spyOn(TextEncoder.prototype, "encode");
+      try {
+        await expect(
+          core.execute(
+            "INSERT INTO closed_big VALUES (1, 'ok', 0), (2, 'bad', 2) ON CONFLICT (id) DO UPDATE SET v = 10 / EXCLUDED.v",
+          ),
+        ).rejects.toMatchObject({ sqlState: "22012" });
+        await core.execute(
+          "INSERT INTO closed_big VALUES (1, 'ok', 7), (2, 'ok', 8) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        );
+        const largeEncodes = encodeSpy.mock.calls.filter(
+          ([input]) => input !== undefined && input.length >= 1 << 18,
+        ).length;
+        expect(largeEncodes).toBe(0);
+      } finally {
+        encodeSpy.mockRestore();
+      }
+      const bigRows = await core.execute("SELECT id, tag, v FROM closed_big ORDER BY id");
+      if (!("batches" in bigRows)) throw new Error("Expected rows");
+      expect(oracleRows(bigRows)).toEqual([
+        { id: 1, tag: "ok", v: 7 },
+        { id: 2, tag: "ok", v: 8 },
+      ]);
     } finally {
       await core.close();
     }
