@@ -8256,16 +8256,24 @@ function makeTruncatedCompactBound(
   const scaled = rawNum * TRUNCATED_BOUND_DENOM;
   const q = scaled / rawDen;
   const rem = scaled - q * rawDen;
-  const truncErr = rem === 0n ? undefined : makeErrBound(1, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
-  if (rem !== 0n && truncErr === undefined) return undefined;
   let boundNum: bigint;
   let boundDir: -1 | 0 | 1;
   let boundErr: ScientificErrorBound | undefined;
   if (baseDir === 0) {
-    boundNum = q;
-    boundDir = rem === 0n ? 0 : 1;
-    boundErr = truncErr;
+    if (rem === 0n) {
+      boundNum = q;
+      boundDir = 0;
+      boundErr = undefined;
+    } else {
+      const roundUp = 2n * rem >= rawDen;
+      boundNum = roundUp ? q + 1n : q;
+      boundDir = roundUp ? -1 : 1;
+      boundErr = makeErrBound(0.5, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
+      if (boundErr === undefined) return undefined;
+    }
   } else if (baseDir > 0) {
+    const truncErr = rem === 0n ? undefined : makeErrBound(1, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
+    if (rem !== 0n && truncErr === undefined) return undefined;
     boundNum = q;
     boundDir = 1;
     boundErr =
@@ -8276,6 +8284,8 @@ function makeTruncatedCompactBound(
           : addErrBounds(baseErr, truncErr);
   } else {
     if (baseErr === undefined) return undefined;
+    const truncErr = rem === 0n ? undefined : makeErrBound(1, exp10 - TRUNCATED_BOUND_DEC_DIGITS);
+    if (rem !== 0n && truncErr === undefined) return undefined;
     boundNum = rem === 0n ? q : q + 1n;
     boundDir = -1;
     boundErr = truncErr === undefined ? baseErr : addErrBounds(baseErr, truncErr);
@@ -8293,6 +8303,46 @@ function makeTruncatedCompactBound(
     false,
   );
   return res?.exact !== undefined ? res : undefined;
+}
+
+/**
+ * Converts a bounded upper-anchored magnitude (`roundDir < 0`, `true in [exact - roundErr, exact)`)
+ * into a sound lower-anchored magnitude (`roundDir = +1`, `true in (lb, lb + lbErr]`) by stepping
+ * down one unit above `roundErr` (clamped to `TRUNCATED_BOUND_DEC_DIGITS`).
+ */
+function shiftUpperBoundToLower(
+  mag: UnfoldedNumericMagnitude,
+): UnfoldedNumericMagnitude | undefined {
+  if (
+    mag.exact === undefined ||
+    mag.offset !== undefined ||
+    (mag.roundDir ?? 0) >= 0 ||
+    mag.roundErr === undefined
+  ) {
+    return undefined;
+  }
+  const rawDelta = mag.exp10 - (mag.roundErr.exp10 + 1);
+  if (rawDelta < 1) return undefined;
+  const effDelta = Math.min(rawDelta, TRUNCATED_BOUND_DEC_DIGITS);
+  const effStepExp = mag.exp10 - effDelta;
+  const shiftPow = 10n ** BigInt(effDelta);
+  const qStep = (mag.exact.num * shiftPow) / mag.exact.den;
+  if (qStep <= 1n) return undefined;
+  const lbErr = makeErrBound(2, effStepExp);
+  if (lbErr === undefined) return undefined;
+  const lb = makeExactUnfoldedMagnitude(
+    mag.exp10,
+    qStep - 1n,
+    shiftPow,
+    mag.rscale,
+    mag.negative,
+    1,
+    undefined,
+    lbErr,
+    false,
+    false,
+  );
+  return lb?.exact !== undefined ? lb : undefined;
 }
 
 function makeExactUnfoldedMagnitude(
@@ -8629,10 +8679,73 @@ function stripCompactBound(mag: UnfoldedNumericMagnitude): UnfoldedNumericMagnit
   };
 }
 
+function minErrBound(
+  a: ScientificErrorBound | undefined,
+  b: ScientificErrorBound,
+): ScientificErrorBound {
+  if (a === undefined) return b;
+  return a.exp10 + Math.log10(a.mant) <= b.exp10 + Math.log10(b.mant) ? a : b;
+}
+
 function compactBoundErrorLog10(mag: UnfoldedNumericMagnitude): number {
   if (effectiveRoundDir(mag) === 0) return -Infinity;
   const err = effectiveErrBound(mag);
   return err !== undefined ? err.exp10 + Math.log10(err.mant) : Infinity;
+}
+
+function pickBetterCompactBound(
+  cur: UnfoldedNumericMagnitude,
+  cand: UnfoldedNumericMagnitude,
+): UnfoldedNumericMagnitude {
+  let effCur = cur;
+  let effCand = cand;
+  const curDir = effectiveRoundDir(cur);
+  const candDir = effectiveRoundDir(cand);
+  // When two sound directional bounds enclose the true value from opposite sides (`lo < T < hi`),
+  // tighten both error bounds by `hi - lo` so a crisp boundary anchor (e.g. `2` with `roundDir=-1`)
+  // inherits the precision of a 110-digit bound instead of being discarded as coarser.
+  if (
+    cur.exact !== undefined &&
+    cand.exact !== undefined &&
+    cur.offset === undefined &&
+    cand.offset === undefined &&
+    curDir !== 0 &&
+    candDir === -curDir
+  ) {
+    const lo = curDir > 0 ? cur : cand;
+    const hi = curDir > 0 ? cand : cur;
+    const loExact = curDir > 0 ? cur.exact : cand.exact;
+    const hiExact = curDir > 0 ? cand.exact : cur.exact;
+    const diff = hi.exp10 - lo.exp10;
+    if (diff === 0 || diff === 1) {
+      const scale = diff === 1 ? 10n : 1n;
+      const gapNum = hiExact.num * loExact.den * scale - loExact.num * hiExact.den;
+      if (gapNum > 0n) {
+        const gapErr = rationalErrBound(gapNum, hiExact.den * loExact.den, lo.exp10);
+        if (gapErr !== undefined) {
+          const tightLoErr = minErrBound(lo.roundErr, gapErr);
+          const tightHiErr = minErrBound(hi.roundErr, gapErr);
+          const tightLo = tightLoErr !== lo.roundErr ? { ...lo, roundErr: tightLoErr } : lo;
+          const tightHi = tightHiErr !== hi.roundErr ? { ...hi, roundErr: tightHiErr } : hi;
+          effCur = curDir > 0 ? tightLo : tightHi;
+          effCand = curDir > 0 ? tightHi : tightLo;
+        }
+      }
+    }
+  }
+  const curLog = compactBoundErrorLog10(effCur);
+  const candLog = compactBoundErrorLog10(effCand);
+  if (candLog < curLog) return effCand;
+  if (curLog < candLog) return effCur;
+  // On equal error width, prefer the simpler denominator (e.g. exact integer anchor `2/1`).
+  if (
+    effCur.exact !== undefined &&
+    effCand.exact !== undefined &&
+    effCand.exact.den < effCur.exact.den
+  ) {
+    return effCand;
+  }
+  return effCur;
 }
 
 function attachCompactBound(
@@ -8664,9 +8777,8 @@ function attachCompactBound(
   if (cleanBound.exact === undefined) {
     return mag;
   }
-  return compactBoundErrorLog10(cleanBound) < compactBoundErrorLog10(mag.compactBound)
-    ? { ...mag, compactBound: cleanBound }
-    : mag;
+  const chosen = pickBetterCompactBound(mag.compactBound, cleanBound);
+  return chosen === mag.compactBound ? mag : { ...mag, compactBound: chosen };
 }
 
 function multiplyUnfoldedMagnitudes(
@@ -8713,6 +8825,23 @@ function multiplyUnfoldedMagnitudesCore(
           mulErr,
         );
         if (exact !== undefined) return exact;
+      } else {
+        const lLower = lDir < 0 ? shiftUpperBoundToLower(lMag) : lMag;
+        const rLower = rDir < 0 ? shiftUpperBoundToLower(rMag) : rMag;
+        if (lLower?.exact !== undefined && rLower?.exact !== undefined) {
+          const mulErr = combineMulErrBound(lLower, rLower, 1, 1);
+          const exact = makeExactUnfoldedMagnitude(
+            lLower.exp10 + rLower.exp10,
+            lLower.exact.num * rLower.exact.num,
+            lLower.exact.den * rLower.exact.den,
+            rscale,
+            negative,
+            1,
+            undefined,
+            mulErr,
+          );
+          if (exact !== undefined) return exact;
+        }
       }
     } else if (lHasOff && !rHasOff && (rMag.roundDir ?? 0) === 0) {
       const rRat = magToCompactRational(rMag);
@@ -9129,6 +9258,9 @@ function isDivisionUnderflowToZero(quot: UnfoldedNumericMagnitude, divScale: num
           )
         );
       }
+      if ((quot.roundDir ?? 0) < 0) {
+        return quot.exact.num <= 5n * quot.exact.den;
+      }
       return quot.exact.num < 5n * quot.exact.den;
     }
     if (quot.compactBound?.exact !== undefined) {
@@ -9428,6 +9560,33 @@ function addSameSignMagnitudesCore(
           rscale,
           negative,
         };
+      }
+    } else if (diff <= 125 && hi.offset === undefined && lo.offset === undefined) {
+      const hiLower = hiDir < 0 ? shiftUpperBoundToLower(hi) : hi;
+      const loLower = loDir < 0 ? shiftUpperBoundToLower(lo) : lo;
+      if (hiLower?.exact !== undefined && loLower?.exact !== undefined) {
+        const hi2 = hiLower.exp10 >= loLower.exp10 ? hiLower : loLower;
+        const lo2 = hiLower.exp10 >= loLower.exp10 ? loLower : hiLower;
+        const hi2Exact = hi2.exact;
+        const lo2Exact = lo2.exact;
+        const diff2 = hi2.exp10 - lo2.exp10;
+        if (hi2Exact !== undefined && lo2Exact !== undefined && diff2 <= 125) {
+          const pow10 = 10n ** BigInt(diff2);
+          const sumNum = hi2Exact.num * lo2Exact.den * pow10 + lo2Exact.num * hi2Exact.den;
+          const sumDen = hi2Exact.den * lo2Exact.den * pow10;
+          const addErr = combineAddErrBound(hi2, lo2, 1, 1);
+          const exact = makeExactUnfoldedMagnitude(
+            hi2.exp10,
+            sumNum,
+            sumDen,
+            rscale,
+            negative,
+            1,
+            undefined,
+            addErr,
+          );
+          if (exact !== undefined) return exact;
+        }
       }
     }
   }
@@ -9891,6 +10050,23 @@ function roundUnfoldedMagnitudeCore(
         );
         if (updated !== undefined) return updated;
       }
+      if (monotonicUp && innerDir < 0 && inner.roundErr !== undefined) {
+        const lb = shiftUpperBoundToLower(inner);
+        if (lb?.exact !== undefined) {
+          const lbErr = addErrBounds(lb.roundErr, makeErrBound(1, -targetScale));
+          const updated = makeExactUnfoldedMagnitude(
+            lb.exp10,
+            lb.exact.num,
+            lb.exact.den,
+            outScale,
+            inner.negative,
+            1,
+            undefined,
+            lbErr,
+          );
+          if (updated !== undefined) return updated;
+        }
+      }
       if (monotonicDown && innerDir <= 0) {
         const updated = makeExactUnfoldedMagnitude(
           inner.exp10,
@@ -9903,6 +10079,27 @@ function roundUnfoldedMagnitudeCore(
           nextErr,
         );
         if (updated !== undefined) return updated;
+      }
+      if (monotonicDown && innerDir > 0 && inner.roundErr !== undefined) {
+        const rawDelta = inner.exp10 - (inner.roundErr.exp10 + 1);
+        if (rawDelta >= 1) {
+          const effDelta = Math.min(rawDelta, TRUNCATED_BOUND_DEC_DIGITS);
+          const effStepExp = inner.exp10 - effDelta;
+          const shiftPow = 10n ** BigInt(effDelta);
+          const qStep = (inner.exact.num * shiftPow) / inner.exact.den;
+          const ubErr = addErrBounds(makeErrBound(2, effStepExp), makeErrBound(1, -targetScale));
+          const updated = makeExactUnfoldedMagnitude(
+            inner.exp10,
+            qStep + 2n,
+            shiftPow,
+            outScale,
+            inner.negative,
+            -1,
+            undefined,
+            ubErr,
+          );
+          if (updated !== undefined) return updated;
+        }
       }
     }
   }

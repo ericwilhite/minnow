@@ -2038,6 +2038,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // multiplication/addition so CEIL/FLOOR/TRUNC/ROUND near integer boundaries match PG 18.3.
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 999999999999.99 / (CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R67: use round-to-nearest directional truncation and opposite-direction bound intersection
+      // so balanced cancellation products near integers retain upper/lower rounding proofs, and
+      // recognize strict upper-bounded quotients at 0.5 ULP as division underflow to zero.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1 + 2e-61) / (2 * POWER(10.0, 5000) * (1 + 1e-61) * (1 + 1e-61))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
