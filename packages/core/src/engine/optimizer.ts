@@ -6839,9 +6839,9 @@ function tryEvalUntypedSelectedConstant(
   if (direct.mayError) return undefined;
   if (expr.kind === "call" && expr.name === "COALESCE") {
     for (const arg of expr.arguments) {
-      const ev = tryEvalSafeConstant(arg, memo);
-      if (!ev.ok) return undefined;
-      if (ev.val.kind !== "null") return ev.val;
+      const val = tryEvalUntypedSelectedConstant(arg, memo);
+      if (val === undefined) return undefined;
+      if (val.kind !== "null") return val;
     }
     return undefined;
   }
@@ -6896,8 +6896,8 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
     if (STRICT_FINITE_NUMERIC_FNS.has(expr.name) && expr.arguments.length >= 1) {
       const kinds = expr.arguments.map((arg) => classifyLogOperand(arg, memo));
       if (kinds.includes("null")) return "null";
-      if (kinds.includes("nan")) return "nan";
       if (kinds.includes("unknown")) return "unknown";
+      if (kinds.includes("nan")) return "nan";
       if (kinds.every((k) => k === "non_pos" || k === "one" || k === "finite")) {
         return "finite";
       }
@@ -7265,7 +7265,12 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             if (
               lSel !== undefined &&
               lSel.kind !== "null" &&
-              !(lSel.kind === "float" && Number.isNaN(lSel.value))
+              !(lSel.kind === "float" && Number.isNaN(lSel.value)) &&
+              !(
+                lSel.kind === "text" &&
+                lSel.unknown === true &&
+                classifyNumericSpecialText(lSel.value) === "nan"
+              )
             ) {
               return { ok: false, mayError: true };
             }
@@ -7592,6 +7597,99 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         }
         return convertConstantToSqlType(selected.val, resolved.sqlType);
       }
+      if (expression.name === "LENGTH" && expression.arguments[0] !== undefined) {
+        const ev = tryEvalSafeConstant(expression.arguments[0], memo);
+        if (!ev.ok) return ev;
+        if (ev.val.kind === "null") {
+          return { ok: true, val: { kind: "null", sqlType: "int4" } };
+        }
+        if (ev.val.kind === "text") {
+          const text = ev.val.value;
+          let count = 0;
+          for (let i = 0; i < text.length; i++) {
+            count++;
+            if (
+              (text.charCodeAt(i) & 0xfc00) === 0xd800 &&
+              i + 1 < text.length &&
+              (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+            ) {
+              i++;
+            }
+          }
+          return {
+            ok: true,
+            val: { kind: "int", value: BigInt(count), sqlType: "int4" },
+          };
+        }
+        return { ok: false, mayError: false };
+      }
+      if (expression.name === "ROUND" && expression.arguments[0] !== undefined) {
+        const a0 = tryEvalSafeConstant(expression.arguments[0], memo);
+        const a1 =
+          expression.arguments[1] !== undefined
+            ? tryEvalSafeConstant(expression.arguments[1], memo)
+            : undefined;
+        if ((!a0.ok && a0.mayError) || (a1 !== undefined && !a1.ok && a1.mayError)) {
+          return { ok: false, mayError: true };
+        }
+        if (!a0.ok || (a1 !== undefined && !a1.ok)) {
+          return { ok: false, mayError: false };
+        }
+        if (a1 !== undefined) {
+          if (a0.val.kind === "null" || a1.val.kind === "null") {
+            return { ok: true, val: { kind: "null", sqlType: "numeric" } };
+          }
+          const dec =
+            a0.val.kind === "text" && a0.val.unknown === true
+              ? convertConstantToSqlType(a0.val, "numeric")
+              : a0;
+          if (!dec.ok) return dec;
+          const sc =
+            a1.val.kind === "text" && a1.val.unknown === true
+              ? convertConstantToSqlType(a1.val, "int4")
+              : a1;
+          if (!sc.ok) return sc;
+          if (
+            (dec.val.kind !== "numeric" && dec.val.kind !== "int") ||
+            sc.val.kind !== "int" ||
+            !intFitsType(sc.val.value, "int4")
+          ) {
+            return { ok: false, mayError: false };
+          }
+          const scale = Number(sc.val.value);
+          if (Math.abs(scale) > EXACT_DEC_MAX_DIGITS) return { ok: false, mayError: false };
+          const baseDec = toExactDecimal(dec.val);
+          if (baseDec === undefined) return { ok: false, mayError: false };
+          const rounded = applyNumericTypmod(baseDec, undefined, scale);
+          if (rounded === undefined) return { ok: false, mayError: false };
+          return { ok: true, val: { kind: "numeric", value: rounded, sqlType: "numeric" } };
+        }
+        if (a0.val.kind === "null") {
+          return {
+            ok: true,
+            val: { kind: "null", sqlType: a0.val.sqlType === "numeric" ? "numeric" : "float8" },
+          };
+        }
+        if (a0.val.kind === "numeric") {
+          const rounded = applyNumericTypmod(a0.val.value, undefined, 0);
+          if (rounded === undefined) return { ok: false, mayError: false };
+          return { ok: true, val: { kind: "numeric", value: rounded, sqlType: "numeric" } };
+        }
+        const fl =
+          a0.val.kind === "float"
+            ? { ok: true as const, val: a0.val }
+            : convertConstantToSqlType(a0.val, "float8");
+        if (!fl.ok) return fl;
+        if (fl.val.kind !== "float") return { ok: false, mayError: false };
+        const v = fl.val.value;
+        if (!Number.isFinite(v) || Math.abs(v) >= 2 ** 52) {
+          return { ok: true, val: { kind: "float", value: v, sqlType: "float8" } };
+        }
+        const floored = Math.floor(v);
+        const r = v - floored === 0.5 ? (floored % 2 === 0 ? floored : floored + 1) : Math.round(v);
+        const signed = r === 0 && (v < 0 || Object.is(v, -0)) ? -0 : r;
+        return { ok: true, val: { kind: "float", value: signed, sqlType: "float8" } };
+      }
       if (expression.name === "SQRT" && expression.arguments[0] !== undefined) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
@@ -7637,15 +7735,21 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             const aConv = convertConstantToSqlType(arg.val, "numeric");
             if (!aConv.ok && aConv.mayError) return { ok: false, mayError: true };
           }
-          // Only fold LOG to `{ ok: true, val: null }` when an operand itself folded cleanly
-          // to NULL; when a non-foldable strict call classifies as `"null"` (e.g. `ROUND(NULL, 1/0)`),
-          // return `{ ok: false, mayError: false }` so `hasConstantErrorCandidate` still checks
-          // the argument subtrees for errors without falsely raising a LOG domain error.
+          // Only fold LOG to `{ ok: true, val: null }` when one operand folded cleanly to NULL
+          // AND the other operand also folded cleanly without error; otherwise return
+          // `{ ok: false, mayError: false }` so `hasConstantErrorCandidate` still walks any
+          // non-foldable sibling subtree (e.g. `LOG(NULL::numeric, ROUND(2.0, 1/0))`).
+          if (
+            (base.ok && base.val.kind === "null" && arg?.ok === true) ||
+            (arg?.ok === true && arg.val.kind === "null" && base.ok)
+          ) {
+            return { ok: true, val: { kind: "null", sqlType: "numeric" } };
+          }
           if (
             (base.ok && base.val.kind === "null") ||
             (arg?.ok === true && arg.val.kind === "null")
           ) {
-            return { ok: true, val: { kind: "null", sqlType: "numeric" } };
+            return { ok: false, mayError: false };
           }
           const baseKind = classifyLogOperand(expression.arguments[0], memo);
           const argKind =
