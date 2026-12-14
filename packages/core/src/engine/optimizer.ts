@@ -5995,6 +5995,10 @@ interface CastTargetInfo {
 }
 
 interface UnfoldedNumericMagnitude {
+  /** Integer base-10 exponent such that `|value| ≈ mantissa * 10^exp10` with `1 <= mantissa < 10`. */
+  readonly exp10: number;
+  /** Leading significand in `[1, 10)` (keeps full float64 precision at `exp10 = 131071`). */
+  readonly mantissa: number;
   readonly estLog10: number;
   readonly rscale: number;
   readonly negative: boolean;
@@ -7599,10 +7603,31 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
   }
   if (
     expr.kind === "binary" &&
-    (expr.operator === "*" || expr.operator === "+" || expr.operator === "/")
+    (expr.operator === "*" ||
+      expr.operator === "+" ||
+      expr.operator === "-" ||
+      expr.operator === "/")
   ) {
+    if (expr.operator === "/") {
+      const lMag = unfoldedNumericExpOrPowerMagnitude(expr.left, memo);
+      const rMag = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
+      if (lMag !== undefined && rMag !== undefined) {
+        const quot = makeUnfoldedMagnitude(
+          lMag.exp10 - rMag.exp10,
+          lMag.mantissa / rMag.mantissa,
+          Math.max(lMag.rscale, rMag.rscale),
+          lMag.negative !== rMag.negative,
+        );
+        if (
+          quot !== undefined &&
+          quot.exp10 < -(Math.max(NUMERIC_MAX_DIV_SCALE, lMag.rscale, rMag.rscale) + 1)
+        ) {
+          return "non_pos";
+        }
+      }
+    }
     const mag = unfoldedNumericExpOrPowerMagnitude(expr, memo);
-    if (mag !== undefined && mag.estLog10 > 0 && mag.estLog10 < NUMERIC_MAX_INTEGER_DIGITS) {
+    if (mag !== undefined && mag.estLog10 > 0 && mag.exp10 < NUMERIC_MAX_INTEGER_DIGITS) {
       return mag.negative ? "non_pos" : "gt_one";
     }
   }
@@ -7668,49 +7693,114 @@ function unfoldedNumericExpOrPowerMagnitude(
   return computed;
 }
 
+function makeUnfoldedMagnitude(
+  exp10: number,
+  mantissa: number,
+  rscale: number,
+  negative: boolean,
+): UnfoldedNumericMagnitude | undefined {
+  if (!Number.isFinite(exp10) || !Number.isFinite(mantissa) || mantissa <= 0) return undefined;
+  let e = exp10;
+  let m = mantissa;
+  const adj = Math.floor(Math.log10(m));
+  if (adj !== 0) {
+    m /= Math.pow(10, adj);
+    e += adj;
+  }
+  while (m >= 10) {
+    m /= 10;
+    e += 1;
+  }
+  while (m < 1) {
+    m *= 10;
+    e -= 1;
+  }
+  return { exp10: e, mantissa: m, estLog10: e + Math.log10(m), rscale, negative };
+}
+
+function makeUnfoldedMagnitudeFromLog10(
+  estLog10: number,
+  rscale: number,
+  negative: boolean,
+): UnfoldedNumericMagnitude | undefined {
+  if (!Number.isFinite(estLog10)) return undefined;
+  const exp10 = Math.floor(estLog10);
+  return makeUnfoldedMagnitude(exp10, Math.pow(10, estLog10 - exp10), rscale, negative);
+}
+
+function makeUnfoldedMagnitudeFromDecimal(
+  abs: bigint,
+  scale: number,
+  negative: boolean,
+): UnfoldedNumericMagnitude | undefined {
+  if (abs === 0n) return undefined;
+  if (abs <= 9_007_199_254_740_991n) {
+    return makeUnfoldedMagnitude(-scale, Number(abs), scale, negative);
+  }
+  return makeUnfoldedMagnitudeFromLog10(approxNumericLog10(abs, scale), scale, negative);
+}
+
+/** If `abs * 10^-scale` is an exact power of 10 (`10^k`), returns `k`, else `undefined`. */
+function exactPowerOfTenExponent(abs: bigint, scale: number): number | undefined {
+  if (abs <= 0n) return undefined;
+  let n = abs;
+  let k = -scale;
+  while (n >= 10n && n % 10n === 0n) {
+    n /= 10n;
+    k += 1;
+  }
+  return n === 1n ? k : undefined;
+}
+
+function addSameSignMagnitudes(
+  lMag: UnfoldedNumericMagnitude,
+  rMag: UnfoldedNumericMagnitude,
+  negative: boolean,
+): UnfoldedNumericMagnitude | undefined {
+  const hi = lMag.exp10 >= rMag.exp10 ? lMag : rMag;
+  const lo = lMag.exp10 >= rMag.exp10 ? rMag : lMag;
+  const diff = hi.exp10 - lo.exp10;
+  const sumMantissa = diff > 16 ? hi.mantissa : hi.mantissa + lo.mantissa * Math.pow(10, -diff);
+  return makeUnfoldedMagnitude(hi.exp10, sumMantissa, Math.max(lMag.rscale, rMag.rscale), negative);
+}
+
 function unfoldedNumericExpOrPowerMagnitudeUncached(
   expression: Expression,
   memo: ConstEvalMemo,
 ): UnfoldedNumericMagnitude | undefined {
   const expr = unwrapGuardedExpression(expression);
   const direct = tryEvalSafeConstant(expr, memo);
-  if (direct.ok && direct.val.kind === "numeric" && direct.val.value.coeff !== 0n) {
-    const abs = direct.val.value.coeff < 0n ? -direct.val.value.coeff : direct.val.value.coeff;
-    const estLog10 = approxNumericLog10(abs, direct.val.value.scale);
-    if (Number.isFinite(estLog10)) {
-      return {
-        estLog10,
-        rscale: direct.val.value.scale,
-        negative: direct.val.value.coeff < 0n,
-      };
+  if (direct.ok) {
+    if (direct.val.kind === "numeric") {
+      if (direct.val.value.coeff === 0n) return undefined;
+      const abs = direct.val.value.coeff < 0n ? -direct.val.value.coeff : direct.val.value.coeff;
+      return makeUnfoldedMagnitudeFromDecimal(
+        abs,
+        direct.val.value.scale,
+        direct.val.value.coeff < 0n,
+      );
     }
-  }
-  if (direct.ok && direct.val.kind === "int" && direct.val.value !== 0n) {
-    const abs = direct.val.value < 0n ? -direct.val.value : direct.val.value;
-    const estLog10 = approxNumericLog10(abs, 0);
-    if (Number.isFinite(estLog10)) {
-      return {
-        estLog10,
-        rscale: 0,
-        negative: direct.val.value < 0n,
-      };
+    if (direct.val.kind === "int") {
+      if (direct.val.value === 0n) return undefined;
+      const abs = direct.val.value < 0n ? -direct.val.value : direct.val.value;
+      return makeUnfoldedMagnitudeFromDecimal(abs, 0, direct.val.value < 0n);
     }
+    return undefined;
   }
   if (expr.kind === "binary" && isUnaryMinusExpression(expr)) {
     const inner = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
-    return inner === undefined
-      ? undefined
-      : { estLog10: inner.estLog10, rscale: inner.rscale, negative: !inner.negative };
+    return inner === undefined ? undefined : { ...inner, negative: !inner.negative };
   }
   if (expr.kind === "binary" && expr.operator === "*") {
     const lMag = unfoldedNumericExpOrPowerMagnitude(expr.left, memo);
     const rMag = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
     if (lMag !== undefined && rMag !== undefined) {
-      return {
-        estLog10: lMag.estLog10 + rMag.estLog10,
-        rscale: lMag.rscale + rMag.rscale,
-        negative: lMag.negative !== rMag.negative,
-      };
+      return makeUnfoldedMagnitude(
+        lMag.exp10 + rMag.exp10,
+        lMag.mantissa * rMag.mantissa,
+        lMag.rscale + rMag.rscale,
+        lMag.negative !== rMag.negative,
+      );
     }
     return undefined;
   }
@@ -7718,11 +7808,19 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
     const lMag = unfoldedNumericExpOrPowerMagnitude(expr.left, memo);
     const rMag = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
     if (lMag !== undefined && rMag !== undefined) {
-      return {
-        estLog10: lMag.estLog10 - rMag.estLog10,
-        rscale: Math.max(lMag.rscale, rMag.rscale),
-        negative: lMag.negative !== rMag.negative,
-      };
+      const quot = makeUnfoldedMagnitude(
+        lMag.exp10 - rMag.exp10,
+        lMag.mantissa / rMag.mantissa,
+        Math.max(lMag.rscale, rMag.rscale),
+        lMag.negative !== rMag.negative,
+      );
+      if (
+        quot === undefined ||
+        quot.exp10 < -(Math.max(NUMERIC_MAX_DIV_SCALE, lMag.rscale, rMag.rscale) + 1)
+      ) {
+        return undefined;
+      }
+      return quot;
     }
     return undefined;
   }
@@ -7731,26 +7829,24 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
     const rMag = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
     if (lMag === undefined || rMag === undefined) return undefined;
     if (lMag.negative !== rMag.negative) return undefined;
-    const hi = Math.max(lMag.estLog10, rMag.estLog10);
-    const diff = Math.abs(lMag.estLog10 - rMag.estLog10);
-    const bump = diff > 15 ? 0 : Math.log10(1 + Math.pow(10, -diff));
-    return {
-      estLog10: hi + bump,
-      rscale: Math.max(lMag.rscale, rMag.rscale),
-      negative: lMag.negative,
-    };
+    return addSameSignMagnitudes(lMag, rMag, lMag.negative);
+  }
+  if (expr.kind === "binary" && expr.operator === "-") {
+    const lMag = unfoldedNumericExpOrPowerMagnitude(expr.left, memo);
+    const rMag = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
+    if (lMag === undefined || rMag === undefined) return undefined;
+    if (lMag.negative === rMag.negative) return undefined;
+    return addSameSignMagnitudes(lMag, rMag, lMag.negative);
   }
   if (expr.kind !== "call") return undefined;
   if (expr.name === "ABS" && expr.arguments.length === 1 && expr.arguments[0] !== undefined) {
     const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
-    return inner === undefined
-      ? undefined
-      : { estLog10: inner.estLog10, rscale: inner.rscale, negative: false };
+    return inner === undefined ? undefined : { ...inner, negative: false };
   }
   if (expr.name === "SQRT" && expr.arguments.length === 1 && expr.arguments[0] !== undefined) {
     const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
     if (inner === undefined || inner.negative) return undefined;
-    return { estLog10: inner.estLog10 / 2, rscale: Math.max(15, inner.rscale), negative: false };
+    return makeUnfoldedMagnitudeFromLog10(inner.estLog10 / 2, Math.max(15, inner.rscale), false);
   }
   if (
     (expr.name === "ROUND" ||
@@ -7762,7 +7858,7 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
     if (expr.arguments.length === 1) {
       const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
       if (inner === undefined || inner.estLog10 <= 12) return undefined;
-      return { estLog10: inner.estLog10, rscale: 0, negative: inner.negative };
+      return { ...inner, rscale: 0 };
     }
     if (
       (expr.name === "ROUND" || expr.name === "TRUNC") &&
@@ -7774,7 +7870,7 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
         const sc = Number(sEv.val.value);
         const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
         if (inner !== undefined && inner.estLog10 + Math.min(0, sc) > 12) {
-          return { estLog10: inner.estLog10, rscale: Math.max(0, sc), negative: inner.negative };
+          return { ...inner, rscale: Math.max(0, sc) };
         }
       }
     }
@@ -7786,11 +7882,11 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
       const fl = Number(exactDecimalToString(ev.val.value));
       if (Number.isFinite(fl) && fl < PG_EXP_OVERFLOW_LN) {
         const estLog10 = fl / Math.LN10;
-        return {
+        return makeUnfoldedMagnitudeFromLog10(
           estLog10,
-          rscale: pgNumericDisplayScale(estLog10, ev.val.value.scale),
-          negative: false,
-        };
+          pgNumericDisplayScale(estLog10, ev.val.value.scale),
+          false,
+        );
       }
     }
     return undefined;
@@ -7832,13 +7928,33 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
       return undefined;
     }
     const absA = aDec.coeff < 0n ? -aDec.coeff : aDec.coeff;
+    const pow10Base = exactPowerOfTenExponent(absA, aDec.scale);
+    const intExp = exactDecimalIntegerValue(bDec);
+    if (
+      pow10Base !== undefined &&
+      intExp !== undefined &&
+      intExp >= -2_147_483_648n &&
+      intExp <= 2_147_483_647n
+    ) {
+      const exactExp10 = pow10Base * Number(intExp);
+      const rscale = pgNumericDisplayScale(exactExp10, aDec.scale, bDec.scale);
+      if (exactExp10 < -(rscale + 1)) return undefined;
+      return makeUnfoldedMagnitude(
+        exactExp10,
+        1,
+        rscale,
+        isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec),
+      );
+    }
     const est = estimateNumericPowerLn(absA, aDec.scale, bDec.coeff, bDec.scale);
     if (est !== undefined) {
-      return {
-        estLog10: est.estLog10,
-        rscale: pgNumericDisplayScale(est.estLog10, aDec.scale, bDec.scale),
-        negative: isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec),
-      };
+      const rscale = pgNumericDisplayScale(est.estLog10, aDec.scale, bDec.scale);
+      if (est.estLog10 < -(rscale + 1)) return undefined;
+      return makeUnfoldedMagnitudeFromLog10(
+        est.estLog10,
+        rscale,
+        isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec),
+      );
     }
   }
   return undefined;
@@ -8208,27 +8324,45 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             ) {
               return { ok: false, mayError: true };
             }
+            if (
+              lSel === undefined &&
+              isKnownFiniteNumericKind(classifyLogOperand(expression.left, memo))
+            ) {
+              return { ok: false, mayError: true };
+            }
           }
         }
         if (
           expression.operator === "*" ||
           expression.operator === "/" ||
-          expression.operator === "+"
+          expression.operator === "+" ||
+          expression.operator === "-"
         ) {
           const lMag = unfoldedNumericExpOrPowerMagnitude(expression.left, memo);
           const rMag = unfoldedNumericExpOrPowerMagnitude(expression.right, memo);
           if (lMag !== undefined && rMag !== undefined) {
-            let estLog10: number | undefined;
+            let resMag: UnfoldedNumericMagnitude | undefined;
             if (expression.operator === "*") {
-              estLog10 = lMag.estLog10 + rMag.estLog10;
+              resMag = makeUnfoldedMagnitude(
+                lMag.exp10 + rMag.exp10,
+                lMag.mantissa * rMag.mantissa,
+                lMag.rscale + rMag.rscale,
+                lMag.negative !== rMag.negative,
+              );
             } else if (expression.operator === "/") {
-              estLog10 = lMag.estLog10 - rMag.estLog10;
-            } else if (lMag.negative === rMag.negative) {
-              const hi = Math.max(lMag.estLog10, rMag.estLog10);
-              const diff = Math.abs(lMag.estLog10 - rMag.estLog10);
-              estLog10 = hi + (diff > 15 ? 0 : Math.log10(1 + Math.pow(10, -diff)));
+              resMag = makeUnfoldedMagnitude(
+                lMag.exp10 - rMag.exp10,
+                lMag.mantissa / rMag.mantissa,
+                Math.max(lMag.rscale, rMag.rscale),
+                lMag.negative !== rMag.negative,
+              );
+            } else if (
+              (expression.operator === "+" && lMag.negative === rMag.negative) ||
+              (expression.operator === "-" && lMag.negative !== rMag.negative)
+            ) {
+              resMag = addSameSignMagnitudes(lMag, rMag, lMag.negative);
             }
-            if (estLog10 !== undefined && estLog10 >= NUMERIC_MAX_INTEGER_DIGITS) {
+            if (resMag !== undefined && resMag.exp10 >= NUMERIC_MAX_INTEGER_DIGITS) {
               return { ok: false, mayError: true };
             }
           }

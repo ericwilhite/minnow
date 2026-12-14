@@ -52,8 +52,13 @@ export function isNumericInRange(coefficient: bigint, scale: number): boolean {
   rangeCeiling ??= 10n ** BigInt(NUMERIC_MAX_INTEGER_DIGITS);
   rangeFloor ??= -rangeCeiling;
   if (coefficient >= rangeCeiling || coefficient <= rangeFloor) {
-    const digits = (coefficient < 0n ? -coefficient : coefficient).toString().length;
-    if (digits - scale > NUMERIC_MAX_INTEGER_DIGITS) return false;
+    if (scale === 0) return false;
+    const abs = coefficient < 0n ? -coefficient : coefficient;
+    // Fast O(N) bit-length check avoids O(N^2) base-10 `.toString()` on large scaled products.
+    const estLog10 = approxNumericLog10(abs, scale);
+    if (estLog10 < NUMERIC_MAX_INTEGER_DIGITS - 1) return true;
+    if (estLog10 > NUMERIC_MAX_INTEGER_DIGITS + 1) return false;
+    return abs < rangeCeiling * 10n ** BigInt(scale);
   }
   return true;
 }
@@ -312,19 +317,19 @@ function estimateLnDweight(c: bigint, s: number): number {
 }
 
 /**
- * PostgreSQL's 2-NBASE-digit `log10(absA * 10^-as)` estimate used by `power_var`/`power_var_int`
- * when sizing display `rscale` (reads only the leading two base-10000 digits, so e.g.
- * `POWER(3.16227766016838, -62)` uses `3.1622` -> dscale 46 while `POWER(10.0, -31)` uses `10` -> 47).
+ * PostgreSQL's 4-NBASE-digit `log10(absA * 10^-as)` estimate used by `power_var`/`power_var_int`
+ * when sizing display `rscale` (reads the leading four base-10000 digits, matching both
+ * `POWER(3.16228, -2)` -> 17 and `POWER(3.16227766016838, -62)` -> 46).
  */
-function pgTwoNbaseLog10(absA: bigint, as: number): number {
+function pgFourNbaseLog10(absA: bigint, as: number): number {
   const msdPos = decimalDigitCount(absA) - as - 1;
   const nweight = Math.floor(msdPos / 4);
-  const shift = 4 * (nweight - 1) + as;
+  const shift = 4 * (nweight - 3) + as;
   const top = shift >= 0 ? absA / 10n ** BigInt(shift) : absA * 10n ** BigInt(-shift);
-  return Math.log10(Number(top) / 10000) + nweight * 4;
+  return Math.log10(Number(top) / 1e12) + nweight * 4;
 }
 
-/** PostgreSQL display `rscale` for `POWER(absA, bc)`, matching `numeric.c`'s 2-NBASE-digit estimate. */
+/** PostgreSQL display `rscale` for `POWER(absA, bc)`, matching `numeric.c`'s 4-NBASE-digit estimate. */
 function pgPowerDisplayScale(
   absA: bigint,
   as: number,
@@ -345,7 +350,7 @@ function pgPowerDisplayScale(
   if (nearOne) return pgNumericDisplayScale(estLog10, as, bs);
   const bFloat = decimalToFloatLocal(bc, bs);
   if (!Number.isFinite(bFloat)) return pgNumericDisplayScale(estLog10, as, bs);
-  return pgNumericDisplayScale(bFloat * pgTwoNbaseLog10(absA, as), as, bs);
+  return pgNumericDisplayScale(bFloat * pgFourNbaseLog10(absA, as), as, bs);
 }
 
 /** PostgreSQL display `rscale` for transcendental numeric results. */
@@ -493,7 +498,7 @@ export function numericLogBase(
   const lnX = fixedLn(xc, xs, workX);
   const lnB = fixedLn(bc, bs, workB);
   if (lnB === 0n) return DIV_ZERO_ERR;
-  const localScale = rscale + 8;
+  const localScale = rscale + 12;
   const shift = localScale + workB - workX;
   const num = shift >= 0 ? lnX * 10n ** BigInt(shift) : lnX;
   const den = shift >= 0 ? lnB : lnB * 10n ** BigInt(-shift);
