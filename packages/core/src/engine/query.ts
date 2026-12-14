@@ -6614,7 +6614,10 @@ export function foldIdentifierCase(
           bareColumnName(item.expression.reference))
         : undefined,
     );
+    const foldedExprs = new WeakSet();
     const rewrite = (expression: Expression): void => {
+      if (foldedExprs.has(expression)) return;
+      foldedExprs.add(expression);
       if (expression.kind === "column") {
         if (
           orderByAliases.has(expression) ||

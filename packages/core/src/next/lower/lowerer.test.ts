@@ -4,6 +4,7 @@ import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { createLowerer } from "./create.js";
 import { PlanningError } from "./errors.js";
+import { frontEndCatalog, parseQuery, prepareQuery } from "./frontend.js";
 import type { LoweredStatement, LoweringContext } from "./lowerer.js";
 import { MemoryCatalog } from "./memory-catalog.js";
 
@@ -471,5 +472,39 @@ describe("other statements", () => {
       controlsTransaction: true,
     });
     expect(run("SHOW server_version")).toMatchObject({ kind: "utility", show: { value: "16.0" } });
+  });
+
+  it("prepares deeply nested JOIN ON EXISTS in linear O(N) catalog reads (R20)", () => {
+    const { catalog } = database(
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+    );
+    const buildNested = (depth: number): string => {
+      let sql = "SELECT 1 FROM u d JOIN u2 e ON d.id = e.id";
+      for (let i = 0; i < depth; i++) {
+        sql = `SELECT 1 FROM u d JOIN u2 e ON EXISTS (${sql})`;
+      }
+      return sql;
+    };
+    const front = frontEndCatalog(catalog.view);
+    const originalGet = front.columns.get.bind(front.columns);
+    let reads = 0;
+    const measure = (depth: number): number => {
+      reads = 0;
+      (front.columns as Map<string, readonly string[]>).get = (key: string) => {
+        reads += 1;
+        return originalGet(key);
+      };
+      try {
+        prepareQuery(parseQuery(buildNested(depth)), catalog.view);
+      } finally {
+        (front.columns as Map<string, readonly string[]>).get = originalGet;
+      }
+      return reads;
+    };
+    const shallowReads = measure(6);
+    const deepReads = measure(12);
+    expect(deepReads).toBeLessThan(350);
+    expect(deepReads / shallowReads).toBeLessThan(2.5);
   });
 });

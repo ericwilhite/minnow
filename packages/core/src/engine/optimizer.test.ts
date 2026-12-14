@@ -14,6 +14,7 @@ import {
   compileQuery,
   executeQuery,
   executeRowQuery,
+  foldIdentifierCase,
   recordedJoinScopesOf,
   type CompiledQuery,
 } from "./query.js";
@@ -1031,11 +1032,31 @@ describe("bound placeholders and correlation probes", () => {
       visit(root);
       return seen.size;
     };
-    const measureDepth = (depth: number): { blocks: number; reads: number } => {
+    const measureDepth = (
+      depth: number,
+    ): { blocks: number; reads: number; deepestSelectVisits: number } => {
       const parsed = compileQuery(buildNested(depth), { optimize: false });
       const cloned = clonePlanTree(parsed);
       expect(recordedJoinScopesOf(cloned.base)[0]?.expr).toBe(cloned.joins[0]?.on);
       const blocks = countReachableBlocks(cloned);
+      // Locate the deepest nested EXISTS block and instrument its `select` getter to prove
+      // traversal visits it O(1) times (killing any mutant that drops deduplication).
+      let deepest: CompiledQuery = cloned;
+      for (let i = 0; i < depth; i++) {
+        const on = deepest.joins[0]?.on;
+        if (on?.kind !== "exists") throw new Error("expected nested EXISTS join condition");
+        deepest = on.block;
+      }
+      const deepestSelect = deepest.select;
+      let deepestSelectVisits = 0;
+      Object.defineProperty(deepest, "select", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          deepestSelectVisits += 1;
+          return deepestSelect;
+        },
+      });
       const baseColumns = new Map<string, readonly string[]>([
         ["u", ["id", "k"]],
         ["u2", ["id", "key2"]],
@@ -1054,16 +1075,43 @@ describe("bound placeholders and correlation probes", () => {
         forEach: (cb) => baseColumns.forEach(cb),
         [Symbol.iterator]: () => baseColumns[Symbol.iterator](),
       };
+      foldIdentifierCase(cloned, countedColumns);
       validateRecordedJoinScopes(cloned, countedColumns, true);
       qualifyCorrelatedReferences(cloned, countedColumns);
-      return { blocks, reads };
+      return { blocks, reads, deepestSelectVisits };
     };
 
     const shallow = measureDepth(6);
     const deep = measureDepth(12);
     expect(shallow.blocks).toBe(7);
     expect(deep.blocks).toBe(13);
-    expect(deep.reads).toBeLessThan(200);
+    expect(deep.reads).toBeLessThan(300);
     expect(deep.reads / shallow.reads).toBeLessThan(2.5);
+    expect(deep.deepestSelectVisits).toBeLessThanOrEqual(10);
+  });
+
+  it("still rejects a shared EXISTS block reused under an illegal second scope (R20)", () => {
+    const plan = compileQuery(
+      "SELECT 1 FROM u a JOIN u2 b ON EXISTS (SELECT 1 FROM u e WHERE a.id = e.id), u c JOIN u2 d ON EXISTS (SELECT 1 FROM u e WHERE c.id = e.id)",
+      { optimize: false },
+    );
+    const firstOn = plan.joins[0]?.on;
+    const secondOn = plan.joins[2]?.on;
+    expect(firstOn?.kind).toBe("exists");
+    expect(secondOn?.kind).toBe("exists");
+    if (firstOn?.kind === "exists" && secondOn?.kind === "exists") {
+      // Share the exact same inner CompiledQuery object (`WHERE a.id = e.id`) across both scopes.
+      secondOn.block = firstOn.block;
+    }
+    const cols = new Map<string, readonly string[]>([
+      ["u", ["id", "k"]],
+      ["u2", ["id", "key2"]],
+    ]);
+    expect(() => validateRecordedJoinScopes(plan, cols, true)).toThrow(
+      /missing FROM-clause entry for table "a"/u,
+    );
+    expect(() => qualifyCorrelatedReferences(plan, cols)).toThrow(
+      /missing FROM-clause entry for table "a"/u,
+    );
   });
 });

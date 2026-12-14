@@ -169,9 +169,6 @@ function runJoinScopeAndCorrelation(
   }
   const qualified = scopesOnly ? plan : clonePlanRoot(plan);
   const changedReferences: string[] = [];
-  const validatedRecorded = new WeakSet<CompiledQuery>();
-  const validatedBlocks = new WeakSet<CompiledQuery>();
-  const qualifiedBlocks = new WeakSet<CompiledQuery>();
   const cachedBlockScopes = new WeakMap<CompiledQuery, ScopeInfo>();
   const cachedOutputColumns = new WeakMap<TableSource, readonly string[] | undefined>();
   interface ScopeInfo {
@@ -470,9 +467,8 @@ function runJoinScopeAndCorrelation(
   const validateBlockRecordedScopes = (
     block: CompiledQuery,
     enclosingScopes: readonly ScopeInfo[],
+    recordExprs: WeakSet<object>,
   ): void => {
-    if (validatedRecorded.has(block)) return;
-    validatedRecorded.add(block);
     const recorded = [...recordedJoinScopesOf(block), ...recordedJoinScopesOf(block.base)];
     if (recorded.length === 0) return;
     const allSources = [block.base, ...block.joins];
@@ -494,6 +490,8 @@ function runJoinScopeAndCorrelation(
         undefined,
         qualifyBare,
         qualifyBare,
+        undefined,
+        recordExprs,
       );
     }
   };
@@ -531,10 +529,8 @@ function runJoinScopeAndCorrelation(
     forbiddenAliases: ReadonlySet<string>,
     qualifyOuterInPlace = false,
   ): void => {
-    if (qualifyOuterInPlace ? qualifiedBlocks.has(sub) : validatedBlocks.has(sub)) return;
-    validatedBlocks.add(sub);
-    if (qualifyOuterInPlace) qualifiedBlocks.add(sub);
-    validateBlockRecordedScopes(sub, subEnclosing);
+    const localValidatedExprs = new WeakSet();
+    validateBlockRecordedScopes(sub, subEnclosing, localValidatedExprs);
     const subSources = [sub.base, ...sub.joins];
     const subScope = blockScope(sub);
     const subForbidden = new Set(forbiddenAliases);
@@ -575,6 +571,7 @@ function runJoinScopeAndCorrelation(
         undefined,
         false,
         qualifyOuterInPlace,
+        localValidatedExprs,
       );
       validateJoinOnScope(
         predicate.right,
@@ -584,6 +581,7 @@ function runJoinScopeAndCorrelation(
         undefined,
         false,
         qualifyOuterInPlace,
+        localValidatedExprs,
       );
     }
     for (const predicate of sub.having) {
@@ -654,6 +652,7 @@ function runJoinScopeAndCorrelation(
         undefined,
         false,
         qualifyOuterInPlace,
+        localValidatedExprs,
       );
       validateJoinOnScope(
         subJoin.right,
@@ -663,6 +662,7 @@ function runJoinScopeAndCorrelation(
         undefined,
         false,
         qualifyOuterInPlace,
+        localValidatedExprs,
       );
       if (subJoin.on !== undefined) {
         validateJoinOnScope(
@@ -673,6 +673,7 @@ function runJoinScopeAndCorrelation(
           undefined,
           false,
           qualifyOuterInPlace,
+          localValidatedExprs,
         );
       }
     }
@@ -716,10 +717,14 @@ function runJoinScopeAndCorrelation(
     selectAliases?: ReadonlySet<string>,
     qualifyBareInPlace = false,
     qualifyOuterInPlace = false,
+    skipExprs?: WeakSet<object>,
+    recordExprs?: WeakSet<object>,
   ): void => {
     const chain = [currentScope, ...enclosingScopes];
     const allKnown = chain.every((entry) => entry.allKnown);
     const visit = (node: Expression): void => {
+      if (skipExprs?.has(node) === true) return;
+      recordExprs?.add(node);
       if (node.kind === "column") {
         const dot = node.reference.indexOf(".");
         if (dot !== -1) {
@@ -807,16 +812,24 @@ function runJoinScopeAndCorrelation(
     };
     visit(expr);
   };
-  const resolveBlock = (block: CompiledQuery, outerScopes: readonly ScopeInfo[]): ScopeInfo => {
+  const resolveBlock = (
+    block: CompiledQuery,
+    outerScopes: readonly ScopeInfo[],
+    alreadyValidated = false,
+  ): ScopeInfo => {
     const allBlockSources = [block.base, ...block.joins];
     const local = blockScope(block);
-    validateBlockRecordedScopes(block, outerScopes);
+    const localValidatedExprs = new WeakSet();
+    if (!alreadyValidated) {
+      validateBlockRecordedScopes(block, outerScopes, localValidatedExprs);
+    }
     const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
     if (scopesOnly) {
       const visitWithScope = (currentScope: ScopeInfo) => {
         const visitExpr = (expression: Expression): void => {
+          if (localValidatedExprs.has(expression)) return;
           if (expression.kind === "subquery" || expression.kind === "exists") {
-            resolveBlock(expression.block, [currentScope, ...outerScopes]);
+            resolveBlock(expression.block, [currentScope, ...outerScopes], false);
             return;
           }
           if (expression.kind === "window") {
@@ -856,12 +869,12 @@ function runJoinScopeAndCorrelation(
       }
       for (const source of allBlockSources) {
         const sourceOuter = source.lateral === true ? [local, ...outerScopes] : outerScopes;
-        if (source.derived !== undefined) resolveBlock(source.derived, sourceOuter);
-        source.union?.blocks.forEach((member) => resolveBlock(member, sourceOuter));
-        if (source.windowed !== undefined) resolveBlock(source.windowed.block, sourceOuter);
+        if (source.derived !== undefined) resolveBlock(source.derived, sourceOuter, false);
+        source.union?.blocks.forEach((member) => resolveBlock(member, sourceOuter, false));
+        if (source.windowed !== undefined) resolveBlock(source.windowed.block, sourceOuter, false);
         if (source.recursive !== undefined) {
-          resolveBlock(source.recursive.base, sourceOuter);
-          resolveBlock(source.recursive.step, sourceOuter);
+          resolveBlock(source.recursive.base, sourceOuter, false);
+          resolveBlock(source.recursive.step, sourceOuter, false);
         }
       }
       return local;
@@ -903,7 +916,11 @@ function runJoinScopeAndCorrelation(
           return expression;
         }
         if (expression.kind === "subquery" || expression.kind === "exists") {
-          const innerInfo = resolveBlock(expression.block, [currentScope, ...outerScopes]);
+          const innerInfo = resolveBlock(
+            expression.block,
+            [currentScope, ...outerScopes],
+            alreadyValidated || localValidatedExprs.has(expression),
+          );
           if (expression.kind === "exists") {
             validateExistsProjection(expression.block, innerInfo, [currentScope, ...outerScopes]);
           }
@@ -960,27 +977,59 @@ function runJoinScopeAndCorrelation(
       if (join.on !== undefined) {
         join.on = rewriteJoin(join.on);
       }
-      if (hasSubqueryInOn || excludeBase || commaWindowStart >= 0 || i < block.joins.length - 1) {
+      if (
+        !alreadyValidated &&
+        (hasSubqueryInOn || excludeBase || commaWindowStart >= 0 || i < block.joins.length - 1)
+      ) {
         const visibleAliases = new Set(visibleSources.map((source) => source.alias));
         const forbiddenAliases = new Set<string>();
         for (const source of [block.base, ...block.joins]) {
           if (!visibleAliases.has(source.alias)) forbiddenAliases.add(source.alias);
         }
-        validateJoinOnScope(join.left, joinScope, outerScopes, forbiddenAliases);
-        validateJoinOnScope(join.right, joinScope, outerScopes, forbiddenAliases);
+        validateJoinOnScope(
+          join.left,
+          joinScope,
+          outerScopes,
+          forbiddenAliases,
+          undefined,
+          false,
+          false,
+          localValidatedExprs,
+        );
+        validateJoinOnScope(
+          join.right,
+          joinScope,
+          outerScopes,
+          forbiddenAliases,
+          undefined,
+          false,
+          false,
+          localValidatedExprs,
+        );
         if (join.on !== undefined) {
-          validateJoinOnScope(join.on, joinScope, outerScopes, forbiddenAliases);
+          validateJoinOnScope(
+            join.on,
+            joinScope,
+            outerScopes,
+            forbiddenAliases,
+            undefined,
+            false,
+            false,
+            localValidatedExprs,
+          );
         }
       }
     }
     for (const source of [block.base, ...block.joins]) {
       const sourceOuter = source.lateral === true ? [local, ...outerScopes] : outerScopes;
-      if (source.derived !== undefined) resolveBlock(source.derived, sourceOuter);
-      source.union?.blocks.forEach((member) => resolveBlock(member, sourceOuter));
-      if (source.windowed !== undefined) resolveBlock(source.windowed.block, sourceOuter);
+      if (source.derived !== undefined) resolveBlock(source.derived, sourceOuter, alreadyValidated);
+      source.union?.blocks.forEach((member) => resolveBlock(member, sourceOuter, alreadyValidated));
+      if (source.windowed !== undefined) {
+        resolveBlock(source.windowed.block, sourceOuter, alreadyValidated);
+      }
       if (source.recursive !== undefined) {
-        resolveBlock(source.recursive.base, sourceOuter);
-        resolveBlock(source.recursive.step, sourceOuter);
+        resolveBlock(source.recursive.base, sourceOuter, alreadyValidated);
+        resolveBlock(source.recursive.step, sourceOuter, alreadyValidated);
       }
     }
     return local;
