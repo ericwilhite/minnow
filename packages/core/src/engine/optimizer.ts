@@ -3726,9 +3726,11 @@ function decorrelateGeneralScalar(
     ) {
       const derived = rows.base.derived;
       const derivedAlias = rows.base.alias;
+      const orderConsumedByWindow =
+        (!hasAggregate(shape.expression) || shape.aggregateAboveDerived) && blockHasRowWindow(rows);
       if (
         blockHasRowWindow(derived) ||
-        (derived.orderBy.length > 0 && rows.orderBy.length > 0) ||
+        (derived.orderBy.length > 0 && (rows.orderBy.length > 0 || !orderConsumedByWindow)) ||
         derived.groupBy.length > 0 ||
         derived.having.length > 0 ||
         derived.distinctWildcard === true ||
@@ -3747,7 +3749,39 @@ function decorrelateGeneralScalar(
         break;
       }
       const derivedSources = [derived.base.alias, ...derived.joins.map((join) => join.alias)];
-      if (derivedSources.some((alias) => scope.has(alias))) break;
+      if (derivedSources.some((alias) => scope.has(alias))) {
+        if (derived.joins.length > 0) break;
+        const oldAlias = derived.base.alias;
+        const freshAlias = nextAlias();
+        const renameAlias = (expr: Expression): Expression => {
+          if (expr.kind === "column") {
+            const dot = expr.reference.indexOf(".");
+            if (dot < 0) return { kind: "column", reference: `${freshAlias}.${expr.reference}` };
+            if (expr.reference.slice(0, dot) === oldAlias) {
+              return {
+                kind: "column",
+                reference: `${freshAlias}.${expr.reference.slice(dot + 1)}`,
+              };
+            }
+            return expr;
+          }
+          return mapChildExpressions(expr, renameAlias);
+        };
+        derived.base = { ...derived.base, alias: freshAlias };
+        derived.select = derived.select.map((item) => ({
+          ...item,
+          expression: renameAlias(item.expression),
+        }));
+        derived.predicates = derived.predicates.map((pred) => ({
+          ...pred,
+          left: renameAlias(pred.left),
+          right: renameAlias(pred.right),
+        }));
+        derived.orderBy = derived.orderBy.map((order) => ({
+          ...order,
+          expression: renameAlias(scalarOrderExpression(order.expression, derived)),
+        }));
+      }
       const predicateReferencesOuter = (pred: Predicate): boolean =>
         [...expressionAliases(pred.left), ...expressionAliases(pred.right)].some((alias) =>
           scope.has(alias),
@@ -3785,11 +3819,18 @@ function decorrelateGeneralScalar(
         left: inline(pred.left),
         right: inline(pred.right),
       }));
+      const combinedPreds = [...derived.predicates, ...nextOuterPreds];
+      const safePreds = combinedPreds.filter(
+        (pred) => isFallibleFreeExpression(pred.left) && isFallibleFreeExpression(pred.right),
+      );
+      const falliblePreds = combinedPreds.filter(
+        (pred) => !isFallibleFreeExpression(pred.left) || !isFallibleFreeExpression(pred.right),
+      );
       rows.base = derived.base;
       rows.joins = derived.joins;
       rows.select = nextSelect;
       rows.orderBy = nextOrderBy;
-      rows.predicates = [...derived.predicates, ...nextOuterPreds];
+      rows.predicates = [...safePreds, ...falliblePreds];
       shape.expression = nextShapeExpr;
     }
   }
@@ -4043,11 +4084,10 @@ function decorrelateGeneralScalar(
       ? projectAfterWindow(shape.expression)
       : project(shape.expression, correlationValueAlias());
 
-  // Fallback for plain derived base tables that bypassed full pull-up (e.g. inner joins or
-  // shadowed outer aliases): lift predicates when every derived projection is a pure column or
-  // literal and there is no ORDER BY, so `deferInnerEval` filters by probes before inner 22012.
-  const isSafeInnerJoin = (join: JoinPlan): boolean =>
-    join.kind === "inner" &&
+  // Fallback for plain derived base tables that bypassed full pull-up (e.g. inner joins):
+  // when a join ON has potentially fallible expressions, keep fallible-free protective filters
+  // inside the derived table and only lift fallible predicates to run after probe filtering.
+  const joinOnIsFallibleFree = (join: JoinPlan): boolean =>
     isFallibleFreeExpression(join.left) &&
     isFallibleFreeExpression(join.right) &&
     (join.on === undefined || isFallibleFreeExpression(join.on));
@@ -4055,10 +4095,14 @@ function decorrelateGeneralScalar(
     declaredTypesActive() &&
     rows.base.derived !== undefined &&
     rows.base.columnAliases === undefined &&
-    rows.joins.every(isSafeInnerJoin)
+    rows.joins.every((join) => join.kind === "inner")
   ) {
     let liftedSeq = 0;
-    const liftFromDerived = (source: TableSource, targetPredicates: Predicate[]): void => {
+    const liftFromDerived = (
+      source: TableSource,
+      targetPredicates: Predicate[],
+      onlyFallible: boolean,
+    ): void => {
       const derived = source.derived;
       if (
         derived === undefined ||
@@ -4075,8 +4119,15 @@ function decorrelateGeneralScalar(
       ) {
         return;
       }
-      if (derived.base.derived !== undefined && derived.joins.every(isSafeInnerJoin)) {
-        liftFromDerived(derived.base, derived.predicates);
+      if (
+        derived.base.derived !== undefined &&
+        derived.joins.every((join) => join.kind === "inner")
+      ) {
+        liftFromDerived(
+          derived.base,
+          derived.predicates,
+          onlyFallible || !derived.joins.every(joinOnIsFallibleFree),
+        );
       }
       if (derived.predicates.length === 0) return;
       const derivedSources = new Set([
@@ -4101,9 +4152,12 @@ function decorrelateGeneralScalar(
         return mapChildExpressions(expr, remapCol);
       };
       const remaining: Predicate[] = [];
-      const lifted: Predicate[] = [];
+      const liftedSafe: Predicate[] = [];
+      const liftedFallible: Predicate[] = [];
       for (const pred of derived.predicates) {
+        const isSafe = isFallibleFreeExpression(pred.left) && isFallibleFreeExpression(pred.right);
         if (
+          (onlyFallible && isSafe) ||
           expressionHasAnySubquery(pred.left) ||
           expressionHasAnySubquery(pred.right) ||
           expressionHasVolatileOrSequenceCall(pred.left) ||
@@ -4114,16 +4168,33 @@ function decorrelateGeneralScalar(
           remaining.push(pred);
           continue;
         }
-        lifted.push({
+        const remapped: Predicate = {
           ...pred,
           left: remapCol(pred.left),
           right: remapCol(pred.right),
-        });
+        };
+        if (isSafe) liftedSafe.push(remapped);
+        else liftedFallible.push(remapped);
       }
       derived.predicates = remaining;
-      if (lifted.length > 0) targetPredicates.unshift(...lifted);
+      if (liftedSafe.length > 0 || liftedFallible.length > 0) {
+        const existingSafe = targetPredicates.filter(
+          (pred) => isFallibleFreeExpression(pred.left) && isFallibleFreeExpression(pred.right),
+        );
+        const existingFallible = targetPredicates.filter(
+          (pred) => !isFallibleFreeExpression(pred.left) || !isFallibleFreeExpression(pred.right),
+        );
+        targetPredicates.splice(
+          0,
+          targetPredicates.length,
+          ...liftedSafe,
+          ...existingSafe,
+          ...liftedFallible,
+          ...existingFallible,
+        );
+      }
     };
-    liftFromDerived(rows.base, rows.predicates);
+    liftFromDerived(rows.base, rows.predicates, !rows.joins.every(joinOnIsFallibleFree));
   }
 
   // Short-circuit inner predicates and projections when LIMIT is 0 or negative (or OFFSET is
