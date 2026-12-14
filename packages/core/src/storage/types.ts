@@ -206,11 +206,15 @@ export function validateSqlDomain(domain: SqlDomain, context: string): SqlDomain
       throw new TypeError(`Invalid NUMERIC domain metadata: ${context}`);
     }
   }
-  if (
-    domain.kind === "array" &&
-    (domain.element.trim().length === 0 || domain.element.trim() !== domain.element)
-  ) {
-    throw new TypeError(`ARRAY element type must be a trimmed non-empty name: ${context}`);
+  if (domain.kind === "array") {
+    if (typeof domain.element !== "string") {
+      throw new TypeError(
+        `column.array() expects a SQL element type name string such as "integer" or "text": ${context}`,
+      );
+    }
+    if (domain.element.trim().length === 0 || domain.element.trim() !== domain.element) {
+      throw new TypeError(`ARRAY element type must be a trimmed non-empty name: ${context}`);
+    }
   }
   if (domain.kind === "enum") {
     if (domain.name.trim().length === 0 || domain.name.trim() !== domain.name) {

@@ -627,59 +627,76 @@ function returningWithSources(
   };
 }
 
-export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWrite {
-  const table = targetTable(statement.table, builder);
-  let updatePredicates: readonly Predicate[] = statement.predicates;
-  let updateFrom = statement.from;
-  let updateAssignments = statement.assignments;
-  let extraJoins: readonly JoinPlan[] = [];
-  const assignmentSubqueryCheck: CompiledQuery = {
-    sql: "(update)",
-    base: { table: table.name, alias: statement.alias ?? table.name },
-    joins: [],
-    select: statement.assignments.map((assignment, index) => ({
-      expression: isUpdateDefaultAssignment(assignment.expression)
-        ? { kind: "literal", value: null }
-        : assignment.expression,
-      alias: `u${String(index)}`,
-    })),
-    predicates: [],
+function prepareMutationSubqueries(
+  table: TableDef,
+  alias: string | undefined,
+  predicates: readonly Predicate[],
+  sources: MutationSources | undefined,
+  builder: PlanBuilder,
+  assignments: ReadonlyArray<Update["assignments"][number]> = [],
+): {
+  readonly predicates: readonly Predicate[];
+  readonly sources: MutationSources | undefined;
+  readonly extraJoins: readonly JoinPlan[];
+  readonly assignments: ReadonlyArray<Update["assignments"][number]>;
+} {
+  const baseJoins: JoinPlan[] =
+    sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
+  const synthetic: CompiledQuery = {
+    sql: "(modify)",
+    base: { table: table.name, alias: alias ?? table.name },
+    joins: baseJoins,
+    select:
+      assignments.length === 0
+        ? [{ expression: { kind: "literal", value: 1 }, alias: "u0" }]
+        : assignments.map((assignment, index) => ({
+            expression: isUpdateDefaultAssignment(assignment.expression)
+              ? { kind: "literal", value: null }
+              : assignment.expression,
+            alias: `u${String(index)}`,
+          })),
+    predicates: [...predicates, ...(sources?.predicates ?? [])],
     groupBy: [],
     having: [],
     orderBy: [],
   };
-  if (blockHasSubqueries(assignmentSubqueryCheck)) {
-    const synthetic: CompiledQuery = {
-      ...assignmentSubqueryCheck,
-      joins:
-        statement.from === undefined
-          ? []
-          : [crossJoinPlan(statement.from.base), ...statement.from.joins],
-      predicates: [...statement.predicates, ...(statement.from?.predicates ?? [])],
-    };
-    const prepared = prepareQuery(synthetic, builder.catalog);
-    const baseJoinCount = synthetic.joins.length;
-    updatePredicates = prepared.predicates;
-    if (updateFrom !== undefined) {
-      updateFrom = { ...updateFrom, predicates: [] };
-    }
-    extraJoins = prepared.joins.slice(baseJoinCount);
-    updateAssignments = statement.assignments.map((assignment, index) =>
+  if (!blockHasSubqueries(synthetic)) {
+    return { predicates, sources, extraJoins: [], assignments };
+  }
+  const prepared = prepareQuery(synthetic, builder.catalog);
+  return {
+    predicates: prepared.predicates,
+    sources: undefined,
+    extraJoins: prepared.joins,
+    assignments: assignments.map((assignment, index) =>
       isUpdateDefaultAssignment(assignment.expression)
         ? assignment
         : {
             column: assignment.column,
             expression: prepared.select[index]?.expression ?? assignment.expression,
           },
-    );
-  }
+    ),
+  };
+}
+
+export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWrite {
+  const table = targetTable(statement.table, builder);
+  const prepared = prepareMutationSubqueries(
+    table,
+    statement.alias,
+    statement.predicates,
+    statement.from,
+    builder,
+    statement.assignments,
+  );
+  const updateAssignments = prepared.assignments;
   const target = targetRows(
     table,
     statement.alias,
-    updatePredicates,
-    updateFrom,
+    prepared.predicates,
+    prepared.sources,
     builder,
-    extraJoins,
+    prepared.extraJoins,
   );
   const scope = target.scope;
   const assigned: Array<{ def: ColumnDef; value: Typed }> = [];
@@ -808,7 +825,21 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
   const table = targetTable(statement.table, builder);
   if (statement.truncate === true)
     return lowerTruncate(table, builder, statement.restartIdentity === true);
-  const target = targetRows(table, statement.alias, statement.predicates, statement.from, builder);
+  const prepared = prepareMutationSubqueries(
+    table,
+    statement.alias,
+    statement.predicates,
+    statement.from,
+    builder,
+  );
+  const target = targetRows(
+    table,
+    statement.alias,
+    prepared.predicates,
+    prepared.sources,
+    builder,
+    prepared.extraJoins,
+  );
   const { returning, passthrough } = returningWithSources(statement, table, target, builder);
   const oldRow =
     returning === null

@@ -63,6 +63,20 @@ function fixedExpression(expr: ScalarExpr): boolean {
   }
   return true;
 }
+function countWorkTableRefs(node: Rel, workTable: number): number {
+  let count = node.op === "workTableScan" && node.workTable === workTable ? 1 : 0;
+  if (node.op === "recursive") {
+    count += countWorkTableRefs(node.base, workTable) + countWorkTableRefs(node.step, workTable);
+  }
+  if ("input" in node) count += countWorkTableRefs(node.input, workTable);
+  if ("left" in node) count += countWorkTableRefs(node.left, workTable);
+  if ("right" in node) count += countWorkTableRefs(node.right, workTable);
+  if ("inputs" in node) {
+    for (const input of node.inputs) count += countWorkTableRefs(input, workTable);
+  }
+  return count;
+}
+
 export function validateRecursive(rel: RecursiveRel): void {
   if (!rel.all)
     throw new UnsupportedPlanError("recursive UNION DISTINCT membership", {
@@ -104,8 +118,21 @@ export function validateRecursive(rel: RecursiveRel): void {
       checkStep(node.input);
       return;
     }
-    if (node.op !== "workTableScan" || node.workTable !== rel.workTable)
-      throw new UnsupportedPlanError("nonlinear recursive step", { construct: "recursive" });
+    if (node.op === "workTableScan") {
+      if (node.workTable !== rel.workTable)
+        throw new UnsupportedPlanError("recursive step referencing an outer work table", {
+          construct: "recursive",
+        });
+      return;
+    }
+    if (countWorkTableRefs(node, rel.workTable) > 1)
+      throw new UnsupportedPlanError("nonlinear recursive step (multiple self-references)", {
+        construct: "recursive",
+      });
+    throw new UnsupportedPlanError(
+      `recursive step operator "${node.op}" (only project/filter over the recursive work table is supported)`,
+      { construct: "recursive" },
+    );
   };
   checkBase(rel.base);
   checkStep(rel.step);
@@ -133,7 +160,10 @@ export function compileRecursiveStep(
         : new FilterOperator(rel.predicate, ctx, output);
     return compileRecursiveStep(rel.input, context, operator, wrap);
   }
-  throw new UnsupportedPlanError("nonlinear recursive step", { construct: "recursive" });
+  throw new UnsupportedPlanError(
+    `recursive step operator "${rel.op}" (only project/filter over the recursive work table is supported)`,
+    { construct: "recursive" },
+  );
 }
 class WorkQueue {
   readonly store: ColumnStore;

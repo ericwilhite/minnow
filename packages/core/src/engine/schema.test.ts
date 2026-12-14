@@ -226,6 +226,9 @@ describe("SQL-domain and composite-key schema declarations", () => {
       "Invalid NUMERIC domain metadata",
     );
     expect(() => column.array("  ")).toThrow("ARRAY element type must be a trimmed non-empty name");
+    expect(() => column.array(column.integer() as unknown as string)).toThrow(
+      /column\.array\(\) expects a SQL element type name string/i,
+    );
     expect(() =>
       table("bad_uuid", {
         id: column.integer().unique(),

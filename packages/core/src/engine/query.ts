@@ -4263,9 +4263,11 @@ export function inferBlockSchema(
     if (expression.name === "MINNOW_ARRAY_AT") {
       const argument = expression.arguments[0];
       const domain = argument === undefined ? undefined : inferDomain(argument);
-      return domain?.kind === "array"
-        ? (createTableTypeNames.get(domain.element.toUpperCase()) ?? "string")
-        : "string";
+      if (domain?.kind !== "array") return "string";
+      const element = domain.element.toUpperCase();
+      return element === "DOUBLE PRECISION"
+        ? "number"
+        : (createTableTypeNames.get(element) ?? "string");
     }
     if (
       expression.name === "MINNOW_ARRAY_FROM_JSON" ||
@@ -9189,7 +9191,6 @@ class Parser {
   readonly #cteReferences = new WeakSet<CompiledQuery>();
   /** Named windows of the block being parsed: `WINDOW w AS (...)`, referenced by `OVER w`. */
   #namedWindows = new Map<string, { start: number; end: number }>();
-  readonly #ctesInProgress = new Set<string>();
   readonly #recursiveCtes = new Map<string, RecursiveCte>();
   readonly #recursiveUses = new Set<string>();
   #recursiveCandidate: { name: string; reference: string } | undefined;
@@ -9216,7 +9217,7 @@ class Parser {
     }
     for (;;) {
       const name = this.#identifier();
-      if (this.#ctes.has(name) || this.#ctesInProgress.has(name) || this.#recursiveCtes.has(name)) {
+      if (this.#ctes.has(name) || this.#recursiveCtes.has(name)) {
         throw new TypeError(`Duplicate CTE name: ${name}`);
       }
       // `WITH months(month) AS (…)`: the CTE names its own output columns, whatever the block
@@ -9239,9 +9240,9 @@ class Parser {
       if (recursive) {
         this.#recursiveCte(name, columns);
       } else {
-        this.#ctesInProgress.add(name);
+        // Non-recursive CTEs are not in scope inside their own body, so references to the same
+        // name resolve to an underlying base table (or fail as an unknown relation if none exists).
         const block = this.#queryExpression("(cte)");
-        this.#ctesInProgress.delete(name);
         this.#expectPunctuation(")");
         if (columns !== undefined) renameBlockOutputs(block, columns, name);
         this.#ctes.set(name, block);
@@ -10490,18 +10491,34 @@ class Parser {
       };
     }
     if (word === "NUMERIC" || word === "DECIMAL") {
+      const numericDomain = this.#numericType();
+      if (this.#punctuation("[")) {
+        this.#expectPunctuation("]");
+        const arrayDomain: SqlDomain = { kind: "array", element: word };
+        const modifierError = typeModifierError(numericDomain);
+        if (modifierError !== undefined) rememberTypeModifierError(arrayDomain, modifierError);
+        return { type: "string", sqlDomain: arrayDomain };
+      }
       return {
         type: "string",
-        sqlDomain: this.#numericType(),
+        sqlDomain: numericDomain,
       };
     }
     if (["JSON", "JSONB", "UUID", "DATE", "TIME", "INTERVAL"].includes(word)) {
       // `TIME WITH TIME ZONE` stays the TIME domain: the zone tail is read with the type name.
       this.#multiWordTypeTail(word);
+      if (this.#punctuation("[")) {
+        this.#expectPunctuation("]");
+        return { type: "string", sqlDomain: { kind: "array", element: word } };
+      }
       return { type: "string", sqlDomain: { kind: word.toLowerCase() as "json" } };
     }
     if (word === "DOUBLE") {
       this.#keyword("PRECISION");
+      if (this.#punctuation("[")) {
+        this.#expectPunctuation("]");
+        return { type: "string", sqlDomain: { kind: "array", element: "DOUBLE PRECISION" } };
+      }
       return { type: "number", ...declaredType(word) };
     }
     const mapped = createTableTypeNames.get(word);
@@ -10536,9 +10553,19 @@ class Parser {
       }
     }
     if (mapped === "datetime") declaredType(word, width, multiWord);
-    if (!multiWord && this.#punctuation("[")) {
+    if (this.#punctuation("[")) {
       this.#expectPunctuation("]");
-      return { type: "string", sqlDomain: { kind: "array", element: word } };
+      const element =
+        mapped === "datetime"
+          ? word === "TIMESTAMPTZ" || zone === "with"
+            ? "TIMESTAMPTZ"
+            : "TIMESTAMP"
+          : word === "CHARACTER" && multiWord
+            ? "VARCHAR"
+            : word === "FLOAT" && width !== undefined && width <= 24
+              ? "REAL"
+              : word;
+      return { type: "string", sqlDomain: { kind: "array", element } };
     }
     if (mapped === "datetime") {
       // TIMESTAMP and TIMESTAMP WITHOUT TIME ZONE are PostgreSQL's `timestamp`, whose text has no
@@ -12335,9 +12362,6 @@ class Parser {
         alias: this.#sourceAlias() ?? table,
         ...(recordDeclaredTypes ? { workTable: true as const } : {}),
       };
-    }
-    if (this.#ctesInProgress.has(table)) {
-      throw new TypeError(`Recursive CTE references require WITH RECURSIVE: ${table}`);
     }
     const alias = this.#sourceAlias() ?? table;
     const cte = this.#ctes.get(table);
