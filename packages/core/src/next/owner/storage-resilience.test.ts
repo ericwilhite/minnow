@@ -11,6 +11,7 @@ import { OwnerConnector, workerOwner, type OwnerHandle, type StartOwner } from "
 import {
   OwnerUnreachableError,
   StoreLockedError,
+  SupersededError,
   fromWireError,
   ownerErrorRegistry,
   toWireError,
@@ -518,7 +519,7 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
       onStatusChange: (next) => events.push(next),
     });
 
-    await expect(client.ready()).rejects.toThrow(OwnerUnreachableError);
+    await expect(client.ready()).rejects.toThrow(SupersededError);
     expect(client.status).toBe("superseded");
     expect(events).toEqual(["superseded"]);
     await client.close();

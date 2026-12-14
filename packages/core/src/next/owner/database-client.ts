@@ -498,6 +498,7 @@ class ClientSql implements SqlExecutor {
 export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
   readonly #liveStores = new Set<{ close(): Promise<void> }>();
   readonly #snapshotStreams = new Set<{ close(): Promise<void> }>();
+  readonly #activeTransactions = new Set<Scope>();
   liveQuery<R extends object = Row>(
     sql: string,
     params: readonly Param[] = [],
@@ -563,8 +564,10 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
       failure: null,
     };
     const tx = new ClientSql(this.shared, session, scope, signal);
+    this.#activeTransactions.add(scope);
     const run = async () => {
       let begin: ProtocolTask | null = null;
+      let failed = false;
       try {
         begin = this.shared.protocol.send(
           { t: "begin", session, readOnly },
@@ -577,6 +580,7 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
         await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
         await Promise.allSettled([...scope.calls]);
         scope.active = false;
+        this.#activeTransactions.delete(scope);
         signal?.throwIfAborted();
         this.check();
         const committed = await this.track(
@@ -594,7 +598,9 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
         }
         return value;
       } catch (error) {
+        failed = true;
         scope.active = false;
+        this.#activeTransactions.delete(scope);
         await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
         await Promise.allSettled([...scope.calls]);
         // A BEGIN no owner saw opened nothing there: no ROLLBACK to send, nor a reply to wait for
@@ -611,8 +617,23 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
         throw error;
       } finally {
         scope.active = false;
-        for (const prepared of scope.preparations) prepared.close();
-        this.shared.protocol.retireSession(session);
+        this.#activeTransactions.delete(scope);
+        for (const prepared of scope.preparations) {
+          if (failed) {
+            try {
+              prepared.close();
+            } catch {
+              /* Cleanup must not mask the transaction's terminal failure. */
+            }
+          } else prepared.close();
+        }
+        if (failed) {
+          try {
+            this.shared.protocol.retireSession(session);
+          } catch {
+            /* Cleanup must not mask the transaction's terminal failure. */
+          }
+        } else this.shared.protocol.retireSession(session);
       }
     };
     // User callbacks may await close(). Only actual requests/cursors are teardown
@@ -690,11 +711,16 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
     const task = await this.track(
       callTask(
         this.shared.protocol,
-        this.shared.protocol.send({
-          t: "admin",
-          op: "reindex",
-          args: [tableName ?? null, indexName ?? null],
-        }),
+        this.shared.protocol.send(
+          {
+            t: "admin",
+            op: "reindex",
+            args: [tableName ?? null, indexName ?? null],
+          },
+          options.signal === undefined
+            ? { mutation: true }
+            : { signal: options.signal, mutation: true },
+        ),
         options.signal,
       ),
     );
@@ -837,7 +863,27 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
   ): Promise<void> {
     this.check();
     options.signal?.throwIfAborted();
-    return this.track(this.shared.protocol.importSnapshotStream(source, options));
+    const closeAbort = ownedController();
+    const linked =
+      options.signal === undefined ? null : linkSignals([options.signal, closeAbort.signal]);
+    const signal = linked === null ? closeAbort.signal : linked.signal;
+    const streams = this.#snapshotStreams;
+    let work: Promise<void> | null = null;
+    const handle = {
+      close: async () => {
+        streams.delete(handle);
+        closeAbort.abort(new ClientClosedError());
+        await work?.catch(() => undefined);
+      },
+    };
+    streams.add(handle);
+    work = this.track(
+      this.shared.protocol.importSnapshotStream(source, { ...options, signal }).finally(() => {
+        streams.delete(handle);
+        linked?.release();
+      }),
+    );
+    return work;
   }
   close(): Promise<void> {
     if (this.#close !== null) return this.#close;
@@ -848,6 +894,13 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
       try {
         await Promise.allSettled([...this.#liveStores].map((store) => store.close()));
         await Promise.allSettled([...this.#snapshotStreams].map((stream) => stream.close()));
+        // If this client holds an uncommitted open transaction (an active `transaction()` callback
+        // or a manual session-0 `BEGIN`), no further `COMMIT` can run once closing begins, so
+        // waiting on queued calls before closing the protocol would deadlock any write waiting on
+        // that transaction's writer turn. Close the protocol first to roll it back cleanly; when
+        // no open transaction is held locally, let in-flight autocommit calls drain in order.
+        if (this.#activeTransactions.size > 0 || this.shared.protocol.hasOpenDefaultTransaction)
+          this.shared.protocol.close();
         await Promise.allSettled([...this.shared.cursors].map((cursor) => cursor.close()));
         await Promise.allSettled([...this.shared.calls]);
       } finally {

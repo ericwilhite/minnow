@@ -24,10 +24,21 @@ import {
 import { MemoryAdmissionError } from "../memory-values.js";
 import { prepareLiveError } from "../live/errors.js";
 import { LIVE_ERROR_SCRATCH_BYTES } from "../live/constants.js";
-import { DatabaseReplacedError, fromWireError, ownerErrorRegistry } from "./errors.js";
+import {
+  ClientClosedError,
+  DatabaseReplacedError,
+  fromWireError,
+  ownerErrorRegistry,
+} from "./errors.js";
 const CLIENT_LIVE_CAP = 64 * 1048576;
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
 const accounts = new WeakMap<ProtocolClient, { used: number }>();
+
+function liveStoreClosedError(): ClientClosedError {
+  const error = new ClientClosedError();
+  error.message = "Live store is closed";
+  return error;
+}
 
 export interface NativeLiveOptions<R extends object> {
   readonly key?: LiveKeyOf<R>;
@@ -197,7 +208,7 @@ export class NativeLiveStore<R extends object = Row> {
     return this.#snapshot ?? cell;
   };
   readonly subscribe = (listener: () => void): (() => void) => {
-    if (this.#closed) throw new Error("Live store is closed");
+    if (this.#closed) throw liveStoreClosedError();
     const stop = this.#state.subscribe(() => {
       if (!this.#closed) listener();
     });
@@ -488,7 +499,7 @@ export class NativeLiveStore<R extends object = Row> {
     }
   }
   readonly refresh = (): Promise<void> => {
-    if (this.#closed) return Promise.reject(new Error("Live store is closed"));
+    if (this.#closed) return Promise.reject(liveStoreClosedError());
     if (this.#wait !== null) return this.#wait.promise;
     let resolve!: () => void;
     const promise = new Promise<void>((done) => {
@@ -504,7 +515,7 @@ export class NativeLiveStore<R extends object = Row> {
     return promise;
   };
   [Symbol.asyncIterator](): AsyncIterator<NativeStoreSnapshot<R>, undefined> {
-    if (this.#closed) throw new Error("Live store is closed");
+    if (this.#closed) throw liveStoreClosedError();
     if (!this.#allocate(1024)) throw new MemoryAdmissionError("live iterator", 1024, 0);
     let stopped = false,
       dirty = true,

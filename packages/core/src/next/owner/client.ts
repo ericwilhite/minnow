@@ -66,6 +66,7 @@ import {
   OutcomeUnknownError,
   OwnerUnresponsiveError,
   RequestExpiredError,
+  SupersededError,
   fromWireError,
   ownerErrorRegistry,
 } from "./errors.js";
@@ -230,6 +231,7 @@ interface ClientLiveState {
   params: readonly WireValue[];
   readonly options: ClientLiveOptions;
   delivering: boolean;
+  pendingRestart: boolean;
   initialErrorHandled: boolean;
   queued: QueuedLiveDelivery | null;
   seq: number;
@@ -244,7 +246,14 @@ type Body = Request extends infer R
   ? R extends Request
     ? Omit<
         R,
-        "seq" | "sentAtMs" | "resolvedThrough" | "live" | "resendable" | "retry" | "generation"
+        | "seq"
+        | "sentAtMs"
+        | "resolvedThrough"
+        | "live"
+        | "resendable"
+        | "retry"
+        | "generation"
+        | "cancelled"
       >
     : never
   : never;
@@ -409,6 +418,12 @@ export class ProtocolClient {
   /** Each session's transaction state, from replies: a non-idle session pins a snapshot. */
   readonly #sessions = new Map<number, TransactionState>();
   /**
+   * Callback sessions already retired while abandoned mutations on them are still collecting late
+   * replies: prevents `#acceptSummary` / `sessionAborted` from re-inserting them into `#sessions`
+   * (leaking `hasPins`). Cleared per session once its last abandoned pending entry settles.
+   */
+  readonly #retiredSessions = new Set<number>();
+  /**
    * Why each session is lost, as the sequence numbers of its loss causes (B5-p2d review 1, B1): 0
    * for a transaction open when a connection was lost, else an unanswered BEGIN or unknown
    * request. A boundary the owner confirms left the session idle (a ROLLBACK, a COMMIT answered
@@ -470,12 +485,15 @@ export class ProtocolClient {
   #closed = false;
   #databaseId: bigint | null = null;
   #replaced: DatabaseReplacedError | null = null;
+  #superseded: SupersededError | null = null;
   onSessionAborted: ((session: number) => void) | null = null;
   /** Called whenever requests in flight or pins change (the connector's liveness and watcher). */
   onActivity: (() => void) | null = null;
   /** Acquires the liveness lock and announces `liveness { held: true }` before posting pins. */
   ensureLiveness: (() => Promise<boolean>) | null = null;
   onStepDown: ((reason: StepDown["reason"]) => void) | null = null;
+  /** Optional handler for `connectionReset` (e.g. local in-page owner reattach). */
+  onConnectionReset: (() => void) | null = null;
   /** Stops reconnecting: replacement requires a fresh client, never transparent replay. */
   onDatabaseReplaced: ((error: DatabaseReplacedError) => void) | null = null;
   onOwnerError: ((event: { kind: string; context: string; error: Error }) => void) | null = null;
@@ -512,6 +530,19 @@ export class ProtocolClient {
     if (this.#cursors > 0 || this.#live.size > 0) return true;
     for (const state of this.#sessions.values()) if (state !== "idle") return true;
     return false;
+  }
+
+  /**
+   * Whether the default SQL session (session 0) currently has an open transaction with no
+   * COMMIT/ROLLBACK already in flight (meaning `close()` cannot wait for it to finish).
+   */
+  get hasOpenDefaultTransaction(): boolean {
+    if (this.#session0.transaction === "idle") return false;
+    for (const pending of this.#pending.values()) {
+      if (pending.session === 0 && (pending.kind === "commit" || pending.kind === "rollback"))
+        return false;
+    }
+    return true;
   }
 
   /** Whether a connection is open (welcomed and not lost). */
@@ -571,7 +602,13 @@ export class ProtocolClient {
     this.#unreachable = null;
     // Requests made while connecting were never sent: they go now, in issue order, as a
     // reconnect's would, and only then does a new request go at once.
-    for (const live of this.#live) live.generation = this.#generation;
+    for (const live of [...this.#live]) {
+      if (this.#pending.has(live.seq)) live.generation = this.#generation;
+      else {
+        this.#retireLive(live);
+        this.#startLive(live);
+      }
+    }
     this.#resendPending();
     return welcome;
   }
@@ -586,6 +623,7 @@ export class ProtocolClient {
   }
 
   #addCause(session: number, seq: number): void {
+    if (this.#retiredSessions.has(session)) return;
     const causes = this.#lostCauses.get(session);
     if (causes === undefined) this.#lostCauses.set(session, [seq]);
     else if (!causes.includes(seq)) causes.push(seq);
@@ -611,7 +649,8 @@ export class ProtocolClient {
     // every unanswered request.
     for (const [session, state] of this.#sessions) if (state !== "idle") this.#addCause(session, 0);
     if (this.#session0.transaction !== "idle") this.#addCause(0, 0);
-    for (const session of this.#lostCauses.keys()) this.#sessions.set(session, "idle");
+    for (const session of this.#lostCauses.keys())
+      if (!this.#retiredSessions.has(session)) this.#sessions.set(session, "idle");
     this.#session0.transaction = "idle";
     this.#unreachable = null;
     this.#restartLives();
@@ -680,8 +719,10 @@ export class ProtocolClient {
     detail: string,
     cause: Error = new OwnerUnresponsiveError(DEFAULT_UNRESPONSIVE_AFTER_MS),
   ): void {
-    if (this.#closed) return;
+    if (this.#closed || this.#superseded !== null) return;
     this.#unreachable = detail;
+    const pendingLiveSeqs = new Set<number>();
+    for (const live of this.#live) if (this.#pending.has(live.seq)) pendingLiveSeqs.add(live.seq);
     for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
       const effect = pending.sent && !changesNothing(pending) ? "unknown" : "none";
       if (
@@ -736,6 +777,12 @@ export class ProtocolClient {
           }),
         );
     }
+    // Notify active live subscriptions that were not awaiting an initial subscribe request
+    // (those with a pending subscribe request receive the error via `#startLive`'s `.catch`).
+    for (const live of [...this.#live]) {
+      if (live.closed || pendingLiveSeqs.has(live.seq)) continue;
+      this.#liveError(live, formatted(new OwnerUnreachableError(detail, { effect: "none" })));
+    }
   }
 
   /** Whether the client gave up (`giveUp`) and has not connected since. */
@@ -743,10 +790,71 @@ export class ProtocolClient {
     return this.#unreachable !== null;
   }
 
+  /** Terminal supersession error once a newer build superseded this client, or null. */
+  get supersededError(): SupersededError | null {
+    return this.#superseded;
+  }
+
+  /** Terminal replacement error once the database was replaced by a snapshot import, or null. */
+  get replacedError(): DatabaseReplacedError | null {
+    return this.#replaced;
+  }
+
+  /**
+   * Marks this client permanently superseded by a newer owner protocol: fails pending
+   * non-mutations and live subscriptions with `SupersededError`, preserves unknown-outcome
+   * classification for already-sent writes/transactions, and refuses all future calls.
+   */
+  markSuperseded(ownerProtocol: number): SupersededError {
+    if (this.#superseded !== null) return this.#superseded;
+    const error = formatted(new SupersededError(ownerProtocol));
+    this.#superseded = error;
+    this.#liveBySeq.clear();
+    for (const live of [...this.#live]) {
+      this.#live.delete(live);
+      live.token++;
+      live.pendingRestart = false;
+      live.queued = null;
+      live.params = EMPTY_LIVE_PARAMS;
+      this.#liveError(live, error);
+    }
+    this.#welcome?.reject(error);
+    this.#welcome = null;
+    for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
+      if (pending.sent && pending.mutation) {
+        this.#fail(pending, formatted(new OutcomeUnknownError("unresponsive", { cause: error })));
+      } else if (pending.sent && !changesNothing(pending)) {
+        this.#fail(
+          pending,
+          new OwnerUnreachableError(
+            "a newer database owner superseded this client; reload this page",
+            { sequence: pending.seq, effect: "unknown" },
+          ),
+        );
+      } else {
+        this.#fail(pending, error);
+      }
+    }
+    this.#takeReleases();
+    const port = this.#port;
+    this.#port = null;
+    try {
+      port?.postMessage({ t: "bye" });
+    } finally {
+      port?.close();
+    }
+    this.onActivity?.();
+    return error;
+  }
+
   #open(port: MessagePort, signal?: AbortSignal): Promise<Welcome> {
     if (this.#replaced !== null) {
       port.close();
       return Promise.reject(this.#replaced);
+    }
+    if (this.#superseded !== null) {
+      port.close();
+      return Promise.reject(this.#superseded);
     }
     // Releases name the old connection's streams, which ended with it.
     this.#takeReleases();
@@ -843,6 +951,7 @@ export class ProtocolClient {
       );
     }
     this.#sessions.clear();
+    this.#retiredSessions.clear();
     this.#lostCauses.clear();
     this.#preparedKinds.clear();
     this.#heldReleases.clear();
@@ -860,11 +969,13 @@ export class ProtocolClient {
   ): ClientLiveHandle {
     if (this.#closed) throw new ClientClosedError();
     if (this.#replaced !== null) throw this.#replaced;
+    if (this.#superseded !== null) throw this.#superseded;
     const state: ClientLiveState = {
       sql,
       params: structuredClone(params),
       options,
       delivering: false,
+      pendingRestart: false,
       initialErrorHandled: false,
       queued: null,
       seq: -1,
@@ -897,6 +1008,7 @@ export class ProtocolClient {
   }
   #retireLive(state: ClientLiveState): void {
     state.token++;
+    state.pendingRestart = false;
     state.queued = null;
     this.#liveBySeq.delete(state.seq);
     const pending = this.#pending.get(state.seq);
@@ -907,6 +1019,10 @@ export class ProtocolClient {
   #startLive(state: ClientLiveState): void {
     if (this.#replaced !== null) {
       this.#liveError(state, this.#replaced);
+      return;
+    }
+    if (this.#superseded !== null) {
+      this.#liveError(state, this.#superseded);
       return;
     }
     const token = ++state.token;
@@ -925,12 +1041,7 @@ export class ProtocolClient {
     state.seq = request.seq;
     this.#liveBySeq.set(state.seq, state);
     void request.promise.catch((error: unknown) => {
-      if (
-        !state.closed &&
-        state.token === token &&
-        generation === this.#generation &&
-        !state.initialErrorHandled
-      )
+      if (!state.closed && !this.#closed && state.token === token && !state.initialErrorHandled)
         this.#liveError(state, error);
     });
   }
@@ -987,7 +1098,8 @@ export class ProtocolClient {
           job.version !== null &&
           !state.closed &&
           job.token === state.token &&
-          generation === this.#generation
+          generation === this.#generation &&
+          !state.pendingRestart
         )
           this.#port?.postMessage({
             t: "liveAck",
@@ -995,6 +1107,14 @@ export class ProtocolClient {
             version: job.version,
             accepted,
           });
+        if (state.pendingRestart) {
+          state.pendingRestart = false;
+          if (!state.closed && !this.#closed && this.#live.has(state)) {
+            this.#retireLive(state);
+            this.#startLive(state);
+          }
+          return;
+        }
         const queued = state.queued;
         state.queued = null;
         if (!state.closed && queued?.token === state.token) this.#queueLive(state, queued);
@@ -1144,15 +1264,21 @@ export class ProtocolClient {
   }
 
   /** An ended callback never reuses its positive session id. Forget local recovery state
-   * only after all requests/cursors settled; default-session loss protection is unchanged. */
+   * only after all non-abandoned requests/cursors settled; abandoned mutations still collecting
+   * late replies defer full cleanup via `#retiredSessions` without re-inserting `#sessions`. */
   retireSession(session: number): void {
     if (!Number.isSafeInteger(session) || session <= 0)
       throw new TypeError("Only a callback session may retire");
-    for (const pending of this.#pending.values())
-      if (pending.session === session)
-        throw new TypeError("A callback session still has pending requests");
+    let hasAbandoned = false;
+    for (const pending of this.#pending.values()) {
+      if (pending.session !== session) continue;
+      if (!pending.abandoned) throw new TypeError("A callback session still has pending requests");
+      hasAbandoned = true;
+    }
     this.#sessions.delete(session);
     this.#lostCauses.delete(session);
+    if (hasAbandoned) this.#retiredSessions.add(session);
+    else this.#retiredSessions.delete(session);
   }
 
   #snapshotClient: SnapshotClient | undefined;
@@ -1160,7 +1286,11 @@ export class ProtocolClient {
     return (this.#snapshotClient ??= new SnapshotClient(
       async (op, args, signal) => {
         signal?.throwIfAborted();
-        const { seq, promise } = this.#request({ t: "admin", op, args });
+        const { seq, promise } = this.#request(
+          { t: "admin", op, args },
+          null,
+          op === "snapshotImportFinish" ? { mutation: true } : {},
+        );
         const abort = () => this.cancel(seq);
         ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
         if (signal?.aborted) abort();
@@ -1266,7 +1396,10 @@ export class ProtocolClient {
             release(frame);
             return { value: frame, done: false };
           }
-          if (queue.error !== null) throw queue.error;
+          if (queue.error !== null)
+            throw queue.error instanceof SessionLostError && this.#replaced !== null
+              ? this.#replaced
+              : queue.error;
           if (queue.done !== null) return { value: undefined, done: true };
           await new Promise<void>((resolve) => {
             queue.wake = resolve;
@@ -1316,7 +1449,7 @@ export class ProtocolClient {
       }
       return;
     }
-    this.#port?.postMessage({ t: "cancel", target: seq, close });
+    if (this.connected) this.#port?.postMessage({ t: "cancel", target: seq, close });
   }
 
   /** Facade adapter for an already-issued task. The SAME pending request owns its listener. */
@@ -1394,7 +1527,10 @@ export class ProtocolClient {
               this.#queueRelease(seq, frame.sequence, payloadBytes(frame), window);
               return { value: handle, done: false };
             }
-            if (queue.error !== null) throw queue.error;
+            if (queue.error !== null)
+              throw queue.error instanceof SessionLostError && this.#replaced !== null
+                ? this.#replaced
+                : queue.error;
             if (queue.stopped || queue.done !== null) return { value: undefined, done: true };
             await new Promise<void>((resolve) => {
               queue.wake = resolve;
@@ -1501,6 +1637,7 @@ export class ProtocolClient {
     const signal = options.signal;
     if (signal?.aborted) return this.#refuse(new CancelledError(), cursor, signal.reason);
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
+    if (this.#superseded !== null) return this.#refuse(this.#superseded, cursor);
     if (this.#closed) return this.#refuse(new ClientClosedError(), cursor);
     if (this.#unreachable !== null) {
       // Gave up on reaching an owner: never sent, so nothing takes effect. Still activity: the
@@ -1692,9 +1829,11 @@ export class ProtocolClient {
         body = { ...body, knownColumnsVersion: cached.catalogVersion };
       }
     }
+    const cancelled = retry && (pending.cancelRequested || pending.signal?.aborted === true);
     port.postMessage({
       ...body,
       ...(releases === null ? {} : { releases }),
+      ...(cancelled ? { cancelled: true } : {}),
       seq: pending.seq,
       sentAtMs: pending.sentAtMs,
       resolvedThrough: this.#sequencer.resolvedThrough,
@@ -1703,7 +1842,11 @@ export class ProtocolClient {
       retry,
       generation: pending.generation,
     });
-    if ((pending.cancelRequested || pending.signal?.aborted) && this.#pending.has(pending.seq))
+    if (
+      !cancelled &&
+      (pending.cancelRequested || pending.signal?.aborted) &&
+      this.#pending.has(pending.seq)
+    )
       this.cancel(pending.seq);
   }
 
@@ -1750,6 +1893,15 @@ export class ProtocolClient {
     const pending = this.#pending.get(seq);
     if (pending === undefined) return;
     this.#pending.delete(seq);
+    if (pending.session !== null && this.#retiredSessions.has(pending.session)) {
+      let remaining = false;
+      for (const other of this.#pending.values())
+        if (other.session === pending.session) {
+          remaining = true;
+          break;
+        }
+      if (!remaining) this.#retiredSessions.delete(pending.session);
+    }
     // A settled request leaves the queue now, not when the pump next runs: a disconnected client
     // may never pump again, and the entry holds the request's body and signal (#84 round 7 review,
     // P2: 64 cancelled offline INSERTs kept their signals and 64 KiB parameters past close).
@@ -1795,9 +1947,10 @@ export class ProtocolClient {
     if (pending.session === 0) this.#session0.transaction = summary.transaction;
     if (pending.session !== null) {
       if (
-        (pending.body.t === "commit" || pending.body.t === "rollback") &&
-        pending.body.retire === true &&
-        summary.transaction === "idle"
+        this.#retiredSessions.has(pending.session) ||
+        ((pending.body.t === "commit" || pending.body.t === "rollback") &&
+          pending.body.retire === true &&
+          summary.transaction === "idle")
       )
         this.#sessions.delete(pending.session);
       else this.#sessions.set(pending.session, summary.transaction);
@@ -1937,10 +2090,13 @@ export class ProtocolClient {
         return;
       }
       case "connectionReset":
-        this.giveUp("snapshot import ended this connection; reconnect before continuing");
         this.#port?.close();
         this.#port = null;
-        this.onStepDown?.("closing");
+        if (this.onConnectionReset !== null) this.onConnectionReset();
+        else {
+          this.giveUp("snapshot import ended this connection; reconnect before continuing");
+          this.onStepDown?.("closing");
+        }
         return;
       case "databaseReplaced":
         this.#markDatabaseReplaced();
@@ -1978,8 +2134,16 @@ export class ProtocolClient {
       case "liveEnded": {
         const state = this.#liveBySeq.get(message.seq);
         if (state !== undefined && !state.closed) {
-          this.#retireLive(state);
-          this.#startLive(state);
+          if (state.delivering) {
+            this.#liveBySeq.delete(state.seq);
+            const pending = this.#pending.get(state.seq);
+            if (pending !== undefined) this.#fail(pending, new SessionLostError("result"));
+            state.queued = null;
+            state.pendingRestart = true;
+          } else {
+            this.#retireLive(state);
+            this.#startLive(state);
+          }
         }
         return;
       }
@@ -2185,7 +2349,8 @@ export class ProtocolClient {
       }
       case "sessionAborted":
         if (message.session === 0) this.#session0.transaction = "timedOut";
-        this.#sessions.set(message.session, "timedOut");
+        if (!this.#retiredSessions.has(message.session))
+          this.#sessions.set(message.session, "timedOut");
         this.onSessionAborted?.(message.session);
         return;
       case "diagnostic": {

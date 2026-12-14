@@ -7,23 +7,22 @@
  * A request is registered before its options are read, so caller code in an option getter (a
  * release, a close) sees it pending (#84 round 8 review, P3).
  *
- * Gaps main has too are pinned. Each is `it.fails`: it fails at its law today, and turns red here
- * when its follow-up closes it. Three for #84b (the owner admits each client's requests in seq
- * order and voids a seq whose cancel found nothing, so the transport and reconnects cannot reorder
- * or replay what the client cancelled):
- * - An INSERT cancelled before a replacement connection's welcome still commits there (47 of 48
- *   on native MessagePorts).
- * - A request issued while an earlier numbered request binds its options is stored second: the
- *   row stores 21, where issue order gives 12 (the port receives [2, 1], which #84b's admission
- *   leaves as it is, so the pin asserts the value).
- * - An INSERT whose signal aborts while the client copies it to the port commits (45 of 48 ready,
- *   48 of 48 before the first connect): the client marks it sent before the copy, so the cancel
- *   reaches the owner ahead of the INSERT (#84 round 8 review, P2).
+ * Gaps closed here for #84b:
+ * - An INSERT cancelled before (or during) a replacement connection's welcome never commits there
+ *   (the client marks retried cancelled requests `cancelled: true`, and the owner consults the
+ *   ledger first so an already-committed write still replays exactly once while an uncommitted one
+ *   settles as cancelled without executing).
+ * - An INSERT whose signal aborts while the client copies it to the port never commits (`ready`
+ *   and `before the first connect`): the owner records out-of-order `cancel` seqs in a bounded
+ *   `#voidedSeqs` set pruned by `resolvedThrough`.
  *
- * And one for #84c, which #84b does not close: the facade copies a call's parameters before the
- * client numbers the call, so a call that a parameter getter issues is numbered first, and stores
- * 21 where issue order gives 12 (#84 round 8 review, P2; numbering at entry needs a reserved seq
- * that the release deferral and every refusal path honour).
+ * Remaining pinned gaps (`it.fails`):
+ * - #84b: A request issued while an earlier numbered request binds its options is stored second:
+ *   the row stores 21, where issue order gives 12 (the port receives [2, 1]).
+ * - #84c: the facade copies a call's parameters before the client numbers the call, so a call that
+ *   a parameter getter issues is numbered first, and stores 21 where issue order gives 12 (#84
+ *   round 8 review, P2; numbering at entry needs a reserved seq that the release deferral and
+ *   every refusal path honour).
  */
 import { expect, it } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
@@ -85,7 +84,7 @@ it("releasing a prepared handle follows an execution issued before it", async ()
   }
 });
 
-it.fails("#84b: an INSERT cancelled before a replacement's welcome never commits there", () =>
+it("#84b: an INSERT cancelled before a replacement's welcome never commits there", () =>
   withoutWallClockYields(async () => {
     const owner = await publicOwner();
     try {
@@ -129,8 +128,7 @@ it.fails("#84b: an INSERT cancelled before a replacement's welcome never commits
     } finally {
       await owner.close();
     }
-  }),
-);
+  }));
 
 it.fails(
   "#84b: a request issued while an earlier one binds its options is stored after it",
@@ -167,7 +165,7 @@ it.fails(
 );
 
 for (const mode of ["ready", "before the first connect"] as const)
-  it.fails(`#84b: an INSERT cancelled while the client copies it never commits (${mode})`, () =>
+  it(`#84b: an INSERT cancelled while the client copies it never commits (${mode})`, () =>
     withoutWallClockYields(async () => {
       const owner = await publicOwner();
       try {
@@ -209,8 +207,7 @@ for (const mode of ["ready", "before the first connect"] as const)
       } finally {
         await owner.close();
       }
-    }),
-  );
+    }));
 
 it.fails(
   "#84c: a facade call issued by an earlier call's parameter capture is stored after it",
@@ -302,3 +299,94 @@ it("a request whose option getter closes the client settles", async () => {
     await owner.close();
   }
 });
+
+it("#84b: an INSERT aborted before reconnect() begins never commits on replacement", () =>
+  withoutWallClockYields(async () => {
+    const owner = await publicOwner();
+    try {
+      await owner.client.query("CREATE TABLE t(id int PRIMARY KEY)");
+      const a = new MessageChannel(),
+        b = new MessageChannel(),
+        client = new ProtocolClient();
+      const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+      try {
+        owner.server.accept(a.port2);
+        await client.connect(a.port1);
+        a.port2.close();
+        const stop = new AbortController();
+        const work = db.execute("INSERT INTO t VALUES ($1)", [1], { signal: stop.signal }).then(
+          () => "committed",
+          (error: unknown) => error,
+        );
+        await Promise.resolve();
+        // Abort BEFORE reconnect() is even initiated (while old port is dead).
+        stop.abort("cancelled-before-reconnect");
+        owner.server.accept(b.port2);
+        await client.reconnect(b.port1);
+        expect(await work).toBe("cancelled-before-reconnect");
+        await client.query("SELECT 1");
+        expect((await owner.client.query("SELECT id FROM t")).rows()).toEqual([]);
+      } finally {
+        client.close();
+        a.port2.close();
+        b.port2.close();
+      }
+    } finally {
+      await owner.close();
+    }
+  }));
+
+it("#84b: aborting before reconnect still replays committed outcome from ledger", () =>
+  withoutWallClockYields(async () => {
+    const owner = await publicOwner();
+    try {
+      await owner.client.query("CREATE TABLE t(id int PRIMARY KEY)");
+      const a = new MessageChannel(),
+        b = new MessageChannel(),
+        client = new ProtocolClient();
+      const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+      const origPost = a.port2.postMessage.bind(a.port2);
+      let resolveDropped!: () => void;
+      const dropped = new Promise<void>((resolve) => {
+        resolveDropped = resolve;
+      });
+      let dropNextDone = true;
+      a.port2.postMessage = (
+        message: unknown,
+        options?: Transferable[] | StructuredSerializeOptions,
+      ) => {
+        const msg = message as { t?: string; summary?: { command?: string } };
+        if (dropNextDone && msg.t === "done" && msg.summary?.command === "INSERT") {
+          dropNextDone = false;
+          resolveDropped();
+          return;
+        }
+        if (Array.isArray(options)) origPost(message, options);
+        else origPost(message, options);
+      };
+      try {
+        owner.server.accept(a.port2);
+        await client.connect(a.port1);
+        const stop = new AbortController();
+        const work = db.execute("INSERT INTO t VALUES ($1)", [42], { signal: stop.signal });
+        // Wait until Owner 1 actually committed the INSERT and its reply was dropped.
+        await dropped;
+        a.port2.close();
+        // Now caller aborts BEFORE reconnecting to Owner 2.
+        stop.abort("too-late");
+        owner.server.accept(b.port2);
+        await client.reconnect(b.port1);
+        // Ledger must replay the committed outcome instead of falsely reporting cancellation!
+        const result = await work;
+        expect(result.replayed).toBe(true);
+        expect(result.affectedRows).toBe(1);
+        expect((await owner.client.query("SELECT id FROM t")).rows()).toEqual([[42]]);
+      } finally {
+        client.close();
+        a.port2.close();
+        b.port2.close();
+      }
+    } finally {
+      await owner.close();
+    }
+  }));

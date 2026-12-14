@@ -163,10 +163,15 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
       statusListeners.delete(listener);
     };
   };
+  const supersededError = () => protocol.supersededError;
   const ready = async () => {
     if (isClosed()) throw new ClientClosedError();
+    const initialSuperseded = supersededError();
+    if (initialSuperseded !== null) throw initialSuperseded;
     if (connector.status !== "connected") await connector.start();
     if (isClosed()) throw new ClientClosedError();
+    const afterSuperseded = supersededError();
+    if (afterSuperseded !== null) throw afterSuperseded;
     if (connector.status !== "connected" || !protocol.connected)
       throw new OwnerUnreachableError("no compatible native owner connected");
   };

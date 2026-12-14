@@ -1,4 +1,5 @@
 /** Ordinary cursor binding. Credit is returned on handout; held Result buffers never recycle. */
+import { SessionLostError } from "../errors.js";
 import { ownedOrNone } from "../signals.js";
 import type { Cursor, CursorOptions, Param, Row } from "./api.js";
 import { resultColumn } from "./api.js";
@@ -45,16 +46,24 @@ export function clientCursor<TRow = Row>(
   });
   const abort = () => client.cancel(raw.seq);
   let ended = false,
+    cleaned = false,
     pulling = false,
     closing: Promise<void> | null = null;
-  const end = () => {
-    if (ended) return;
-    ended = true;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     ownedOrNone(options.signal)?.removeEventListener("abort", abort);
     retired();
   };
+  const end = () => {
+    ended = true;
+    cleanup();
+  };
   ownedOrNone(options.signal)?.addEventListener("abort", abort, { once: true });
   if (options.signal?.aborted) abort();
+  // Clean up tracking and abort listeners even if an un-iterated cursor fails or aborts,
+  // without marking `ended = true` so a later `next()` still surfaces the failure.
+  void raw.done.catch(cleanup);
   const columns = raw.columns
     .then((meta) => meta.map(resultColumn))
     .catch((error: unknown) => {
@@ -103,6 +112,8 @@ export function clientCursor<TRow = Row>(
         };
       } catch (error) {
         end();
+        if (error instanceof SessionLostError && client.replacedError !== null)
+          throw client.replacedError;
         throw cancelledReason(error, options.signal);
       } finally {
         pulling = false;

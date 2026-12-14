@@ -28,6 +28,7 @@ import {
   skewChannelName,
   type HostContext,
 } from "../owner/election.js";
+import { SupersededError } from "../owner/errors.js";
 import { startOwnerHost, type OwnerEngineFactory, type OwnerHost } from "../owner/host.js";
 import {
   ALIVE_INTERVAL_MS,
@@ -2702,9 +2703,11 @@ describe("review P1: responsive discovery still has a deadline", () => {
               });
               let ended = false;
               let effect: string | undefined;
+              let waitingError: unknown;
               const waiting = client
                 .query("SELECT 1")
                 .catch((error: unknown) => {
+                  waitingError = error;
                   effect = (error as { effect?: string }).effect;
                 })
                 .finally(() => {
@@ -2804,7 +2807,9 @@ describe("review P1: responsive discovery still has a deadline", () => {
                 }
                 await vi.advanceTimersByTimeAsync(unresponsive + 1);
                 expect(ended).toBe(true);
-                expect(effect).toBe(sent ? "unknown" : "none");
+                if (mode === "handshake newer" && !sent)
+                  expect(waitingError).toBeInstanceOf(SupersededError);
+                else expect(effect).toBe(sent ? "unknown" : "none");
                 const entered = new Set([mode, sent ? "sent unanswered" : "never sent"]);
                 if (atEnd.stalled) entered.add("delayed event-loop turn");
                 reach.recordHistory(entered);

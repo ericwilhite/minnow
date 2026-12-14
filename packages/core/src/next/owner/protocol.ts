@@ -345,6 +345,13 @@ export interface RequestHeader {
    * had been a `release` signal. Absent or empty when none are pending.
    */
   readonly releases?: ReadonlyArray<{ readonly target: number; readonly through: number }>;
+  /**
+   * True when the client already requested cancellation for this retried request before reposting
+   * it on a replacement connection: the owner still consults the ledger first (to replay a commit
+   * that already took effect), and if admitted for execution settles it as cancelled without
+   * running it.
+   */
+  readonly cancelled?: boolean;
 }
 
 /**
@@ -900,6 +907,8 @@ export function parseClientMessage(value: unknown): ClientMessage {
       typeof header.retry !== "boolean"
     )
       throw new ProtocolError("Request live, resendable and retry must be booleans");
+    if (header.cancelled !== undefined && typeof header.cancelled !== "boolean")
+      throw new ProtocolError("Request cancelled must be a boolean");
     const releases = (header as { releases?: unknown }).releases;
     if (
       releases !== undefined &&
