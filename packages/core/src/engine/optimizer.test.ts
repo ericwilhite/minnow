@@ -1088,6 +1088,17 @@ describe("bound placeholders and correlation probes", () => {
     expect(deep.reads).toBeLessThan(300);
     expect(deep.reads / shallow.reads).toBeLessThan(2.5);
     expect(deep.deepestSelectVisits).toBeLessThanOrEqual(10);
+
+    // Depth-20 qualification check: linear O(N) finishes in <5 ms (21 blocks), whereas an
+    // exponential O(2^20 = 1,048,576) regression in qualifyCorrelatedReferences blows past 300 ms.
+    const veryDeep = clonePlanTree(compileQuery(buildNested(20), { optimize: false }));
+    const cols = new Map<string, readonly string[]>([
+      ["u", ["id", "k"]],
+      ["u2", ["id", "key2"]],
+    ]);
+    const started = performance.now();
+    qualifyCorrelatedReferences(veryDeep, cols);
+    expect(performance.now() - started).toBeLessThan(300);
   });
 
   it("still rejects a shared EXISTS block reused under an illegal second scope (R20)", () => {
@@ -1113,5 +1124,32 @@ describe("bound placeholders and correlation probes", () => {
     expect(() => qualifyCorrelatedReferences(plan, cols)).toThrow(
       /missing FROM-clause entry for table "a"/u,
     );
+  });
+
+  it("qualifies a constructed shared EXISTS block independently per outer scope (R21)", () => {
+    const plan = compileQuery(
+      "SELECT 1 FROM u a JOIN u2 b ON EXISTS (SELECT 1 FROM u2 e WHERE k = e.id), u c JOIN u2 d ON EXISTS (SELECT 1 FROM u2 e WHERE k = e.id)",
+      { optimize: false },
+    );
+    const firstOn = plan.joins[0]?.on;
+    const secondOn = plan.joins[2]?.on;
+    expect(firstOn?.kind).toBe("exists");
+    expect(secondOn?.kind).toBe("exists");
+    if (firstOn?.kind === "exists" && secondOn?.kind === "exists") {
+      secondOn.block = firstOn.block;
+    }
+    const cols = new Map<string, readonly string[]>([
+      ["u", ["id", "k"]],
+      ["u2", ["id", "key2"]],
+    ]);
+    const qualified = qualifyCorrelatedReferences(plan, cols);
+    const qFirst = qualified.joins[0]?.on;
+    const qSecond = qualified.joins[2]?.on;
+    expect(qFirst?.kind).toBe("exists");
+    expect(qSecond?.kind).toBe("exists");
+    if (qFirst?.kind === "exists" && qSecond?.kind === "exists") {
+      expect(qFirst.block.predicates[0]?.left).toEqual({ kind: "column", reference: "a.k" });
+      expect(qSecond.block.predicates[0]?.left).toEqual({ kind: "column", reference: "c.k" });
+    }
   });
 });

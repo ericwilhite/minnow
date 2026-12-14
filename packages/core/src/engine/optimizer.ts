@@ -168,6 +168,40 @@ function runJoinScopeAndCorrelation(
     return plan;
   }
   const qualified = scopesOnly ? plan : clonePlanRoot(plan);
+  // If a constructed DAG shares one subquery CompiledQuery across two distinct outer scopes,
+  // detach the second occurrence before in-place qualification mutates the first. Normal trees
+  // (where recordedJoinScopes shares the same wrapper expression node) incur zero clones.
+  if (!scopesOnly || qualifyHoisted) {
+    const seenBlocks = new WeakSet<CompiledQuery>();
+    const unshareExpr = (expression: Expression, seenExprs: WeakSet<object>): void => {
+      if (seenExprs.has(expression)) return;
+      seenExprs.add(expression);
+      if (expression.kind === "subquery" || expression.kind === "exists") {
+        if (seenBlocks.has(expression.block)) {
+          expression.block = clonePlanTree(expression.block);
+        }
+        unshareBlock(expression.block);
+        return;
+      }
+      if (expression.kind === "window") {
+        for (const item of expression.partitionBy) unshareExpr(item, seenExprs);
+        for (const order of expression.orderBy) unshareExpr(order.expression, seenExprs);
+        if (expression.argument !== undefined) unshareExpr(expression.argument, seenExprs);
+        return;
+      }
+      for (const child of childExpressions(expression)) unshareExpr(child, seenExprs);
+    };
+    const unshareBlock = (block: CompiledQuery): void => {
+      seenBlocks.add(block);
+      const seenExprs = new WeakSet();
+      forEachBlockExpression(block, (expression) => unshareExpr(expression, seenExprs));
+      for (const owner of [block, block.base]) {
+        for (const entry of recordedJoinScopesOf(owner)) unshareExpr(entry.expr, seenExprs);
+      }
+      forEachNestedBlock(block, unshareBlock);
+    };
+    unshareBlock(qualified);
+  }
   const changedReferences: string[] = [];
   const cachedBlockScopes = new WeakMap<CompiledQuery, ScopeInfo>();
   const cachedOutputColumns = new WeakMap<TableSource, readonly string[] | undefined>();
