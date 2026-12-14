@@ -85,12 +85,14 @@ it.fails(
           owner.server.accept(a.port2);
           await client.connect(a.port1);
           a.port2.close();
-          await new Promise<void>((resolve) => setImmediate(resolve));
           const stop = new AbortController();
           const work = db.execute("INSERT INTO t VALUES ($1)", [id], { signal: stop.signal }).then(
             () => "committed",
             (error: unknown) => error,
           );
+          // Let db.execute() post into the already-closed a.port2 (marking pending.sent = true)
+          // before reconnecting and cancelling on b.
+          await Promise.resolve();
           const next = client.reconnect(b.port1);
           stop.abort("cancelled");
           owner.server.accept(b.port2);
