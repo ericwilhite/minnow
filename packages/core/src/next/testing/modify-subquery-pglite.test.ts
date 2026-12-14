@@ -2029,6 +2029,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // 22003 overflow and 22012 division-by-zero errors without false positives.
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1 + 1e-101)) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * (1 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.76720000000000001 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R65: derive exact net offset direction for opposite-sign dual-offset products via
+      // comparePositiveScaledRatios so mixed-offset products retain sound compactBounds.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 1000000000000.25 / (CEIL((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }

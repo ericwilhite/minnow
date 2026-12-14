@@ -8666,7 +8666,43 @@ function multiplyUnfoldedMagnitudesCore(
       }
     } else {
       if (lHasOff && rHasOff && (lMag.roundDir ?? 0) === 0 && (rMag.roundDir ?? 0) === 0) {
-        const compactBoundDir: -1 | 1 | undefined = lDir === rDir && lDir !== 0 ? lDir : undefined;
+        const lAbs = absorbCompactOffset(lMag);
+        const rAbs = absorbCompactOffset(rMag);
+        let compactBoundDir: -1 | 0 | 1 | undefined;
+        if (lDir === rDir && lDir !== 0) {
+          compactBoundDir = lDir;
+        } else if (lDir !== 0 && rDir !== 0 && lDir === -rDir) {
+          const posMag = lDir === 1 ? lMag : rMag;
+          const posAbs = lDir === 1 ? lAbs : rAbs;
+          const negMag = lDir === 1 ? rMag : lMag;
+          const negAbs = lDir === 1 ? rAbs : lAbs;
+          if (
+            posMag.exact !== undefined &&
+            posMag.offset !== undefined &&
+            negMag.exact !== undefined &&
+            negMag.offset !== undefined
+          ) {
+            if (posAbs?.exact !== undefined) {
+              compactBoundDir = comparePositiveScaledRatios(
+                negMag.exact.num * posMag.offset.num,
+                negMag.exact.den * posMag.offset.den,
+                negMag.exp10 + posMag.offset.exp10,
+                posAbs.exact.num * -negMag.offset.num,
+                posAbs.exact.den * negMag.offset.den,
+                posAbs.exp10 + negMag.offset.exp10,
+              );
+            } else if (negAbs?.exact !== undefined) {
+              compactBoundDir = comparePositiveScaledRatios(
+                negAbs.exact.num * posMag.offset.num,
+                negAbs.exact.den * posMag.offset.den,
+                negAbs.exp10 + posMag.offset.exp10,
+                posMag.exact.num * -negMag.offset.num,
+                posMag.exact.den * negMag.offset.den,
+                posMag.exp10 + negMag.offset.exp10,
+              );
+            }
+          }
+        }
         const compactBound =
           compactBoundDir !== undefined
             ? makeExactUnfoldedMagnitude(
@@ -8677,11 +8713,9 @@ function multiplyUnfoldedMagnitudesCore(
                 negative,
                 compactBoundDir,
                 undefined,
-                combineMulErrBound(lMag, rMag, lDir, rDir),
+                compactBoundDir !== 0 ? combineMulErrBound(lMag, rMag, lDir, rDir) : undefined,
               )
             : undefined;
-        const lAbs = absorbCompactOffset(lMag);
-        const rAbs = absorbCompactOffset(rMag);
         if (lAbs?.exact !== undefined && rAbs?.exact !== undefined) {
           const exact = makeExactUnfoldedMagnitude(
             lAbs.exp10 + rAbs.exp10,
