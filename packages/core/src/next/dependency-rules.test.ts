@@ -76,6 +76,7 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
 const SHARED_LEAVES = new Set([
   join(SRC, "date-value.js"),
   join(SRC, "numeric-input.js"),
+  join(SRC, "numeric-math.js"),
   // The one seam for engine-made names (#109): it imports nothing, so next/'s storage catalog
   // mints the name of a foreign key's support index without loading the SQL front end (#111).
   join(SRC, "engine", "minted-names.js"),

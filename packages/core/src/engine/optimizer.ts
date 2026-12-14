@@ -19,6 +19,20 @@ import {
   epochDays,
 } from "../date-value.js";
 import { integerInput } from "../numeric-input.js";
+import {
+  NUMERIC_MAX_INTEGER_DIGITS,
+  NUMERIC_MIN_SIG_DIGITS,
+  PG_EXP_OVERFLOW_LN,
+  approxNumericLog10,
+  estimateNumericPowerLn,
+  numericExp,
+  numericLn,
+  numericLog10,
+  numericLogBase,
+  numericPower,
+  numericSqrt,
+  pgNumericDisplayScale,
+} from "../numeric-math.js";
 import { crossJoinPlan, DUAL_TABLE } from "../plan/model.js";
 import {
   blockHasRowWindow,
@@ -5995,8 +6009,8 @@ const INT4_MIN_BIG = -2147483648n;
 const INT4_MAX_BIG = 2147483647n;
 const INT8_MIN_BIG = -9223372036854775808n;
 const INT8_MAX_BIG = 9223372036854775807n;
-const EXACT_DEC_MAX_DIGITS = 2000;
-const NUMERIC_MIN_SIG_DIGITS = 16;
+const EXACT_DEC_MAX_DIGITS = 3000;
+const POWER_FOLD_MAX_LOG10 = 2610;
 const NUMERIC_MAX_DIV_SCALE = 1000;
 
 const CONST_F32 = new Float32Array(1);
@@ -6329,8 +6343,6 @@ function isAsciiOnly(text: string): boolean {
 }
 
 const MAX_CONST_TEXT_FOLD_LEN = 65536;
-const PG_EXP_OVERFLOW_LN = 6000;
-const PG_NUMERIC_MAX_INTEGER_DIGITS = 131_072;
 
 function compareCodePoints(a: string, b: string): number {
   let ia = 0;
@@ -6345,77 +6357,10 @@ function compareCodePoints(a: string, b: string): number {
   return ia < a.length ? 1 : ib < b.length ? -1 : 0;
 }
 
-function approxLog10AbsDecimal(dec: ExactDecimal): number {
+function isWithinNumericMathFoldBudget(dec: ExactDecimal): boolean {
+  if (dec.scale > EXACT_DEC_MAX_DIGITS) return false;
   const abs = dec.coeff < 0n ? -dec.coeff : dec.coeff;
-  if (abs === 0n) return -Infinity;
-  const str = abs.toString();
-  const leadLen = Math.min(str.length, 15);
-  return Math.log10(Number(str.slice(0, leadLen))) + (str.length - leadLen - dec.scale);
-}
-
-/**
- * Exact-near-1 natural log of `|dec|`, avoiding 15-digit cancellation when `|dec| ≈ 1`
- * (e.g. `1.0000000000000001` or `1.0 + 1e-301`).
- */
-function approxLnAbsDecimal(dec: ExactDecimal): {
-  readonly ln: number;
-  readonly log10AbsLn: number;
-  readonly sign: -1 | 0 | 1;
-} {
-  const abs = dec.coeff < 0n ? -dec.coeff : dec.coeff;
-  if (abs === 0n) return { ln: -Infinity, log10AbsLn: Infinity, sign: -1 };
-  const unit = 10n ** BigInt(dec.scale);
-  if (abs * 10n >= 9n * unit && abs * 10n <= 11n * unit) {
-    if (abs === unit) return { ln: 0, log10AbsLn: -Infinity, sign: 0 };
-    const sign: -1 | 1 = abs > unit ? 1 : -1;
-    const diff = abs > unit ? abs - unit : unit - abs;
-    const log10Delta = approxLog10AbsDecimal({ coeff: diff, scale: dec.scale });
-    if (log10Delta < -300) {
-      return { ln: 0, log10AbsLn: log10Delta, sign };
-    }
-    const delta = Math.pow(10, log10Delta);
-    const lnVal = Math.log1p(sign * delta);
-    return {
-      ln: lnVal,
-      log10AbsLn: Math.log10(Math.abs(lnVal)),
-      sign,
-    };
-  }
-  const lnVal = approxLog10AbsDecimal(dec) * Math.LN10;
-  return { ln: lnVal, log10AbsLn: Math.log10(Math.abs(lnVal)), sign: lnVal > 0 ? 1 : -1 };
-}
-
-/**
- * Computes `b * ln(|a|)` and `log10(|b * ln(|a|)|)` in log space so tiny near-1 bases
- * (`1.0 + 1e-301`) paired with huge exponents (`1e304`) never underflow to zero.
- */
-function estimatePowerLn(
-  aDec: ExactDecimal,
-  bDec: ExactDecimal,
-): { readonly estLn: number; readonly log10AbsLn: number; readonly sign: -1 | 0 | 1 } | undefined {
-  const lnA = approxLnAbsDecimal(aDec);
-  if (lnA.sign === 0 || !Number.isFinite(lnA.log10AbsLn)) return undefined;
-  const log10AbsB = approxLog10AbsDecimal(bDec);
-  if (!Number.isFinite(log10AbsB)) return undefined;
-  const log10AbsLn = log10AbsB + lnA.log10AbsLn;
-  const sign: -1 | 1 = lnA.sign * (bDec.coeff < 0n ? -1 : 1) > 0 ? 1 : -1;
-  if (log10AbsLn > 300) {
-    return { estLn: sign * Infinity, log10AbsLn, sign };
-  }
-  if (log10AbsLn < -300) {
-    return { estLn: 0, log10AbsLn, sign };
-  }
-  const bf = constantAsFloat8({ kind: "numeric", value: bDec, sqlType: "numeric" });
-  const estLn =
-    bf !== undefined && Number.isFinite(bf) && lnA.ln !== 0 && Number.isFinite(lnA.ln)
-      ? bf * lnA.ln
-      : sign * Math.pow(10, log10AbsLn);
-  return { estLn, log10AbsLn, sign };
-}
-
-function pgTranscendentalDisplayScale(estLog10: number, s1: number, s2 = 0): number {
-  const dweight = Number.isFinite(estLog10) ? Math.trunc(estLog10) : 0;
-  return Math.min(1000, Math.max(0, NUMERIC_MIN_SIG_DIGITS - dweight, s1, s2));
+  return abs.toString().length <= EXACT_DEC_MAX_DIGITS;
 }
 
 function isExactDecimalAbsOne(dec: ExactDecimal): boolean {
@@ -6430,16 +6375,6 @@ function isPowerNumericOverload(lType: InferredSqlType, rType: InferredSqlType):
   return lType === "numeric" || rType === "numeric";
 }
 
-function constantAsFloat8(val: ConstantValue): number | undefined {
-  if (val.kind === "float") return val.value;
-  if (val.kind === "int") return Number(val.value);
-  if (val.kind === "numeric") {
-    const fl = convertConstantToSqlType(val, "float8");
-    return fl.ok && fl.val.kind === "float" ? fl.val.value : undefined;
-  }
-  return undefined;
-}
-
 function isExactDecimalNegative(dec: ExactDecimal): boolean {
   return dec.coeff < 0n;
 }
@@ -6452,33 +6387,6 @@ function isExactDecimalOddInt(dec: ExactDecimal): boolean {
   const unit = 10n ** BigInt(dec.scale);
   if (dec.coeff % unit !== 0n) return false;
   return (dec.coeff / unit) % 2n !== 0n;
-}
-
-function bigintIsqrt(n: bigint): bigint {
-  if (n < 2n) return n;
-  let x = 1n << BigInt((n.toString(2).length + 1) >> 1);
-  for (;;) {
-    const next = (x + n / x) >> 1n;
-    if (next >= x) return x;
-    x = next;
-  }
-}
-
-/** Exact PostgreSQL `sqrt_var` for non-negative `numeric`, matching `rscale` and half-away-from-zero rounding. */
-function numericSqrt(dec: ExactDecimal): ExactDecimal | undefined {
-  const { coeff, scale } = dec;
-  if (coeff < 0n) return undefined;
-  const weight = coeff === 0n ? 0 : Math.floor((coeff.toString().length - 1 - scale) / 4);
-  const rscale = Math.max(0, Math.max(scale, NUMERIC_MIN_SIG_DIGITS - (weight * 2 + 1)));
-  const shift = 2 * rscale - scale;
-  if (shift < 0 || shift > EXACT_DEC_MAX_DIGITS * 2 || rscale > EXACT_DEC_MAX_DIGITS) {
-    return undefined;
-  }
-  if (coeff === 0n) return { coeff: 0n, scale: rscale };
-  const scaled = coeff * 10n ** BigInt(shift);
-  const q = bigintIsqrt(scaled);
-  const rounded = scaled - q * q > q ? q + 1n : q;
-  return { coeff: rounded, scale: rscale };
 }
 
 function truncateExactDecimal(dec: ExactDecimal, scale: number): ExactDecimal | undefined {
@@ -7219,84 +7127,6 @@ function classifyConstantNumericValue(val: ConstantValue): LogOperandKind {
 }
 
 /**
- * Coarse positive float approximation for comparing unfolded constant math expressions against
- * safe interior thresholds (e.g. `EXP(1.0) >= 2`, `LN(10.0) > 1`, `EXP(1e-16) < 1.49`).
- */
-function approxPositiveExprFloat(expression: Expression, memo: ConstEvalMemo): number | undefined {
-  const expr = unwrapGuardedExpression(expression);
-  const ev = tryEvalSafeConstant(expr, memo);
-  if (ev.ok) {
-    const fl = constantAsFloat8(ev.val);
-    return fl !== undefined && Number.isFinite(fl) && fl > 0 ? fl : undefined;
-  }
-  if (ev.mayError) return undefined;
-  if (expr.kind === "call" && expr.arguments[0] !== undefined) {
-    if (expr.name === "EXP" || expr.name === "POWER") {
-      const mag = unfoldedNumericExpOrPowerMagnitude(expr, memo);
-      if (mag !== undefined && !mag.negative) {
-        if (mag.estLog10 > 300) return Number.MAX_VALUE;
-        if (mag.estLog10 < -300) return 0;
-        return Math.pow(10, mag.estLog10);
-      }
-      return undefined;
-    }
-    const a = approxPositiveExprFloat(expr.arguments[0], memo);
-    if (a === undefined || a <= 0) return undefined;
-    if (expr.name === "LN") {
-      const v = Math.log(a);
-      return Number.isFinite(v) && v > 0 ? v : undefined;
-    }
-    if (expr.name === "LOG10" || (expr.name === "LOG" && expr.arguments.length === 1)) {
-      const v = Math.log10(a);
-      return Number.isFinite(v) && v > 0 ? v : undefined;
-    }
-    if (expr.name === "LOG" && expr.arguments.length === 2 && expr.arguments[1] !== undefined) {
-      const b = approxPositiveExprFloat(expr.arguments[1], memo);
-      if (b === undefined || b <= 0 || a === 1) return undefined;
-      const v = Math.log(b) / Math.log(a);
-      return Number.isFinite(v) && v > 0 ? v : undefined;
-    }
-    if (expr.name === "SQRT") return Math.sqrt(a);
-    if (expr.name === "ROUND" && expr.arguments.length === 1) return Math.round(a);
-    if (expr.name === "FLOOR" && expr.arguments.length === 1) return Math.floor(a);
-    if (expr.name === "CEIL" && expr.arguments.length === 1) return Math.ceil(a);
-    if (expr.name === "TRUNC" && expr.arguments.length === 1) return Math.trunc(a);
-  }
-  return undefined;
-}
-
-function isIntegerOrIntSqrtAtLeastTwo(expression: Expression, memo: ConstEvalMemo): boolean {
-  const expr = unwrapGuardedExpression(expression);
-  if (expr.kind !== "call" || expr.arguments.length !== 1 || expr.arguments[0] === undefined) {
-    return false;
-  }
-  if (
-    expr.name === "CEIL" ||
-    expr.name === "FLOOR" ||
-    expr.name === "TRUNC" ||
-    expr.name === "ROUND"
-  ) {
-    const v = approxPositiveExprFloat(expr, memo);
-    return v !== undefined && v >= 2;
-  }
-  if (expr.name === "SQRT") {
-    const inner = unwrapGuardedExpression(expr.arguments[0]);
-    if (
-      inner.kind === "call" &&
-      inner.arguments.length === 1 &&
-      (inner.name === "CEIL" ||
-        inner.name === "FLOOR" ||
-        inner.name === "TRUNC" ||
-        inner.name === "ROUND")
-    ) {
-      const iv = approxPositiveExprFloat(inner, memo);
-      return iv !== undefined && iv >= 4;
-    }
-  }
-  return false;
-}
-
-/**
  * Extracts a selected constant value from a `COALESCE` or `CASE` even when an untaken branch
  * has an unknown SQL type (e.g. a column `x`), without committing to a resolved SQL type.
  * Safe ONLY for type-invariant checks (zero divisor detection, finite/non-NULL LOG operand
@@ -7480,14 +7310,7 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       if (k === "nan") return "nan";
       if (k === "pos_inf") return "pos_inf";
       if (k === "one") return "one";
-      if (k === "gt_one") {
-        const v = approxPositiveExprFloat(expr.arguments[0], memo);
-        return v !== undefined && v > 1.000000001 ? "gt_one" : "non_null_finite";
-      }
-      if (k === "unit_open") {
-        const v = approxPositiveExprFloat(expr.arguments[0], memo);
-        return v !== undefined && v < 0.999999999 ? "unit_open" : "non_null_finite";
-      }
+      if (k === "gt_one" || k === "unit_open") return "non_null_finite";
       return "unknown";
     }
     if (
@@ -7511,13 +7334,6 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
           if (bEv.ok && xEv.ok && compareConstantValues(bEv.val, xEv.val) === 0) {
             return "one";
           }
-          const bVal = approxPositiveExprFloat(expr.arguments[0], memo);
-          const xVal = approxPositiveExprFloat(expr.arguments[1], memo);
-          if (bVal !== undefined && xVal !== undefined && bVal > 0 && xVal > 0 && bVal !== 1) {
-            const ratio = Math.log(xVal) / Math.log(bVal);
-            if (ratio > 1 + 1e-7) return "gt_one";
-            if (ratio > 1e-7 && ratio < 1 - 1e-7) return "unit_open";
-          }
           return "non_null_finite";
         }
         return "unknown";
@@ -7536,12 +7352,6 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
           ) {
             return "one";
           }
-        }
-        const v = approxPositiveExprFloat(expr.arguments[0], memo);
-        const threshold = expr.name === "LN" ? Math.E : 10;
-        if (v !== undefined) {
-          if (v > threshold * (1 + 1e-7)) return "gt_one";
-          if (v < threshold * (1 - 1e-7)) return "unit_open";
         }
         return "non_null_finite";
       }
@@ -7592,19 +7402,18 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
             if (isExactDecimalAbsOne(aDec)) {
               return isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec) ? "non_pos" : "one";
             }
-            const est = estimatePowerLn(aDec, bDec);
+            const absA = aDec.coeff < 0n ? -aDec.coeff : aDec.coeff;
+            const est = estimateNumericPowerLn(absA, aDec.scale, bDec.coeff, bDec.scale);
             if (est !== undefined) {
-              const estLn = est.estLn;
-              const estLog10 = estLn / Math.LN10;
               const usesIntFastPath = intExp !== undefined && intFitsType(intExp, "int4");
               if (usesIntFastPath) {
-                if (estLog10 >= PG_NUMERIC_MAX_INTEGER_DIGITS) return "unknown";
-              } else if (estLn >= PG_EXP_OVERFLOW_LN) {
+                if (est.estLog10 >= NUMERIC_MAX_INTEGER_DIGITS) return "unknown";
+              } else if (est.estLn >= PG_EXP_OVERFLOW_LN) {
                 return "unknown";
               }
-              const rscale = pgTranscendentalDisplayScale(estLog10, aDec.scale, bDec.scale);
-              if (estLog10 < -(rscale + 0.3011)) return "non_pos";
-              if (estLog10 <= -(rscale + 0.3009)) return "non_null_finite";
+              const rscale = pgNumericDisplayScale(est.estLog10, aDec.scale, bDec.scale);
+              if (est.estLog10 < -(rscale + 0.3011)) return "non_pos";
+              if (est.estLog10 <= -(rscale + 0.3009)) return "non_null_finite";
               if (isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec)) return "non_pos";
               if (est.log10AbsLn < -(rscale + 0.3011)) return "one";
               if (est.log10AbsLn <= -(rscale + 0.3009)) return "non_null_finite";
@@ -7644,23 +7453,7 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       if (k === "pos_inf") return "pos_inf";
       if (k === "neg_inf") return "non_pos";
       const ev = tryEvalSafeConstant(expr.arguments[0], memo);
-      if (ev.ok) {
-        if (ev.val.kind === "numeric") {
-          if (ev.val.value.coeff === 0n) return "one";
-          const fl = constantAsFloat8(ev.val);
-          if (fl !== undefined && Number.isFinite(fl)) {
-            if (fl >= PG_EXP_OVERFLOW_LN) return "unknown";
-            const estLog10 = fl / Math.LN10;
-            const rscale = pgTranscendentalDisplayScale(estLog10, ev.val.value.scale);
-            if (estLog10 < -(rscale + 0.3011)) return "non_pos";
-            if (estLog10 <= -(rscale + 0.3009)) return "non_null_finite";
-            const log10AbsV = approxLog10AbsDecimal(ev.val.value);
-            if (log10AbsV < -(rscale + 0.3011)) return "one";
-            if (log10AbsV <= -(rscale + 0.3009)) return "non_null_finite";
-            return ev.val.value.coeff > 0n ? "gt_one" : "unit_open";
-          }
-          return "unknown";
-        }
+      if (ev.ok && ev.val.kind !== "numeric") {
         const fl =
           ev.val.kind === "text" && ev.val.unknown === true
             ? parseFloatConstantText(ev.val.value, "float8")
@@ -7708,36 +7501,15 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
           if (k0 !== undefined && isPositiveFiniteKind(k0)) return "one";
           return "non_null_finite";
         }
-        if (expr.arguments.length === 1 && expr.arguments[0] !== undefined && k0 !== undefined) {
+        if (expr.arguments.length === 1 && k0 !== undefined) {
           if (expr.name === "CEIL") {
             if (k0 === "unit_open" || k0 === "one") return "one";
             if (k0 === "gt_one") return "gt_one";
           } else if (expr.name === "FLOOR" || expr.name === "TRUNC") {
             if (k0 === "unit_open") return "non_pos";
             if (k0 === "one") return "one";
-            if (k0 === "gt_one") {
-              if (isIntegerOrIntSqrtAtLeastTwo(expr.arguments[0], memo)) return "gt_one";
-              const v = approxPositiveExprFloat(expr.arguments[0], memo);
-              if (v !== undefined) {
-                if (v >= 2 + 1e-7) return "gt_one";
-                if (v < 2 - 1e-7) return "one";
-              }
-            }
           } else if (expr.name === "ROUND") {
             if (k0 === "one") return "one";
-            if (k0 === "unit_open") {
-              const v = approxPositiveExprFloat(expr.arguments[0], memo);
-              if (v !== undefined) {
-                if (v < 0.5 - 1e-7) return "non_pos";
-                if (v > 0.5 + 1e-7) return "one";
-              }
-            } else if (k0 === "gt_one") {
-              const v = approxPositiveExprFloat(expr.arguments[0], memo);
-              if (v !== undefined) {
-                if (v >= 1.5 + 1e-7) return "gt_one";
-                if (v < 1.5 - 1e-7) return "one";
-              }
-            }
           }
         }
         return "non_null_finite";
@@ -7848,6 +7620,18 @@ function unfoldedNumericExpOrPowerMagnitude(
   memo: ConstEvalMemo,
 ): { readonly estLog10: number; readonly rscale: number; readonly negative: boolean } | undefined {
   const expr = unwrapGuardedExpression(expression);
+  const direct = tryEvalSafeConstant(expr, memo);
+  if (direct.ok && direct.val.kind === "numeric" && direct.val.value.coeff !== 0n) {
+    const abs = direct.val.value.coeff < 0n ? -direct.val.value.coeff : direct.val.value.coeff;
+    const estLog10 = approxNumericLog10(abs, direct.val.value.scale);
+    if (Number.isFinite(estLog10)) {
+      return {
+        estLog10,
+        rscale: direct.val.value.scale,
+        negative: direct.val.value.coeff < 0n,
+      };
+    }
+  }
   if (expr.kind === "binary" && isUnaryMinusExpression(expr)) {
     const inner = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
     return inner === undefined
@@ -7875,7 +7659,7 @@ function unfoldedNumericExpOrPowerMagnitude(
   ) {
     if (expr.arguments.length === 1) {
       const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
-      if (inner === undefined || inner.estLog10 <= 0) return undefined;
+      if (inner === undefined || inner.estLog10 <= 12) return undefined;
       return { estLog10: inner.estLog10, rscale: 0, negative: inner.negative };
     }
     if (
@@ -7887,37 +7671,9 @@ function unfoldedNumericExpOrPowerMagnitude(
       if (sEv.ok && sEv.val.kind === "int" && intFitsType(sEv.val.value, "int4")) {
         const sc = Number(sEv.val.value);
         const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
-        if (inner !== undefined && inner.estLog10 > 0) {
-          if (sc >= 0) {
-            return { estLog10: inner.estLog10, rscale: sc, negative: inner.negative };
-          }
-          const shifted = inner.estLog10 + sc;
-          if (shifted > 12) {
-            return { estLog10: inner.estLog10, rscale: 0, negative: inner.negative };
-          }
-          if (shifted >= -0.35) {
-            const scaled = Math.pow(10, shifted);
-            const rounded = expr.name === "ROUND" ? Math.round(scaled) : Math.trunc(scaled);
-            if (rounded > 0) {
-              return { estLog10: Math.log10(rounded) - sc, rscale: 0, negative: inner.negative };
-            }
-          }
+        if (inner !== undefined && inner.estLog10 + Math.min(0, sc) > 12) {
+          return { estLog10: inner.estLog10, rscale: Math.max(0, sc), negative: inner.negative };
         }
-      }
-    }
-    return undefined;
-  }
-  if (expr.name === "EXP" && expr.arguments.length === 1 && expr.arguments[0] !== undefined) {
-    const ev = tryEvalSafeConstant(expr.arguments[0], memo);
-    if (ev.ok && ev.val.kind === "numeric" && ev.val.value.coeff !== 0n) {
-      const fl = constantAsFloat8(ev.val);
-      if (fl !== undefined && Number.isFinite(fl) && fl < PG_EXP_OVERFLOW_LN) {
-        const estLog10 = fl / Math.LN10;
-        return {
-          estLog10,
-          rscale: pgTranscendentalDisplayScale(estLog10, ev.val.value.scale),
-          negative: false,
-        };
       }
     }
     return undefined;
@@ -7958,12 +7714,12 @@ function unfoldedNumericExpOrPowerMagnitude(
     ) {
       return undefined;
     }
-    const est = estimatePowerLn(aDec, bDec);
-    if (est !== undefined) {
-      const estLog10 = est.estLn / Math.LN10;
+    const absA = aDec.coeff < 0n ? -aDec.coeff : aDec.coeff;
+    const est = estimateNumericPowerLn(absA, aDec.scale, bDec.coeff, bDec.scale);
+    if (est !== undefined && est.estLog10 > POWER_FOLD_MAX_LOG10) {
       return {
-        estLog10,
-        rscale: pgTranscendentalDisplayScale(estLog10, aDec.scale, bDec.scale),
+        estLog10: est.estLog10,
+        rscale: pgNumericDisplayScale(est.estLog10, aDec.scale, bDec.scale),
         negative: isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec),
       };
     }
@@ -7985,9 +7741,15 @@ function unfoldedNumericConversionMayError(
   expression: Expression,
   targetType: ConstantSqlType,
   memo: ConstEvalMemo,
+  precision?: number,
+  scale?: number,
 ): boolean {
   const mag = unfoldedNumericExpOrPowerMagnitude(expression, memo);
   if (mag === undefined) return false;
+  if (targetType === "numeric" && precision !== undefined) {
+    const maxIntDigits = precision - (scale ?? 0);
+    return mag.estLog10 >= maxIntDigits;
+  }
   if (targetType === "float4" || targetType === "float8") {
     const maxLog10 = targetType === "float4" ? FLOAT4_OVERFLOW_LOG10 : FLOAT8_OVERFLOW_LOG10;
     const minLog10 = targetType === "float4" ? FLOAT4_UNDERFLOW_LOG10 : FLOAT8_UNDERFLOW_LOG10;
@@ -8111,10 +7873,16 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
           expr.name === "TRUNC" ||
           expr.name === "SIGN" ||
           expr.name === "SQRT" ||
-          expr.name === "EXP") &&
+          expr.name === "EXP" ||
+          expr.name === "LN" ||
+          expr.name === "LOG10" ||
+          expr.name === "LOG") &&
         expr.arguments[0] !== undefined
       ) {
-        if ((expr.name === "ROUND" || expr.name === "TRUNC") && expr.arguments.length >= 2) {
+        if (
+          (expr.name === "ROUND" || expr.name === "TRUNC" || expr.name === "LOG") &&
+          expr.arguments.length >= 2
+        ) {
           result = "numeric";
         } else {
           const argType = inferConstantSqlType(expr.arguments[0], memo);
@@ -8505,7 +8273,9 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
               const raw = rawNumericLiteralText(arg);
               if (raw !== undefined) return parseRawNumericLiteralAsFloat(raw, info.sqlType);
             }
-            if (unfoldedNumericConversionMayError(arg, info.sqlType, memo)) {
+            if (
+              unfoldedNumericConversionMayError(arg, info.sqlType, memo, info.precision, info.scale)
+            ) {
               return { ok: false, mayError: true };
             }
           }
@@ -9256,20 +9026,64 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             if (isExactDecimalNegative(aDec) && !bIsInt) {
               return { ok: false, mayError: true };
             }
-            if (isExactDecimalZero(bDec) || isExactDecimalAbsOne(aDec)) {
+            if (
+              isExactDecimalZero(aDec) ||
+              isExactDecimalZero(bDec) ||
+              isExactDecimalAbsOne(aDec)
+            ) {
+              if (isWithinNumericMathFoldBudget(aDec) && isWithinNumericMathFoldBudget(bDec)) {
+                const res = numericPower(aDec.coeff, aDec.scale, 0, bDec.coeff, bDec.scale, 0);
+                if (!res.ok) return { ok: false, mayError: true };
+                if (res.special === 0) {
+                  return {
+                    ok: true,
+                    val: {
+                      kind: "numeric",
+                      value: { coeff: res.coefficient, scale: res.scale },
+                      sqlType: "numeric",
+                    },
+                  };
+                }
+              }
               return { ok: false, mayError: false };
             }
-            const est = estimatePowerLn(aDec, bDec);
+            const absA = aDec.coeff < 0n ? -aDec.coeff : aDec.coeff;
+            const est = estimateNumericPowerLn(absA, aDec.scale, bDec.coeff, bDec.scale);
             if (est !== undefined) {
-              const estLn = est.estLn;
-              const estLog10 = estLn / Math.LN10;
               const usesIntFastPath = intExp !== undefined && intFitsType(intExp, "int4");
               if (usesIntFastPath) {
-                if (estLog10 >= PG_NUMERIC_MAX_INTEGER_DIGITS) {
+                if (est.estLog10 >= NUMERIC_MAX_INTEGER_DIGITS) {
                   return { ok: false, mayError: true };
                 }
-              } else if (estLn >= PG_EXP_OVERFLOW_LN) {
+              } else if (est.estLn > PG_EXP_OVERFLOW_LN + 1) {
                 return { ok: false, mayError: true };
+              }
+              const rscale = pgNumericDisplayScale(est.estLog10, aDec.scale, bDec.scale);
+              // Leave non-integer POWER within 5e-5 of the half-ULP zero-rounding boundary unfolded
+              // to accommodate PostgreSQL's intermediate `ln(a)` truncation in `power_var`.
+              if (
+                !usesIntFastPath &&
+                Math.abs(est.estLog10 + rscale + Math.LOG10E * Math.LN2) < 0.00005
+              ) {
+                return { ok: false, mayError: false };
+              }
+              if (
+                est.estLog10 <= POWER_FOLD_MAX_LOG10 &&
+                isWithinNumericMathFoldBudget(aDec) &&
+                isWithinNumericMathFoldBudget(bDec)
+              ) {
+                const res = numericPower(aDec.coeff, aDec.scale, 0, bDec.coeff, bDec.scale, 0);
+                if (!res.ok) return { ok: false, mayError: true };
+                if (res.special === 0) {
+                  return {
+                    ok: true,
+                    val: {
+                      kind: "numeric",
+                      value: { coeff: res.coefficient, scale: res.scale },
+                      sqlType: "numeric",
+                    },
+                  };
+                }
               }
             }
           }
@@ -9316,9 +9130,20 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           };
         }
         if (ev.val.kind === "numeric") {
-          const v = constantAsFloat8(ev.val);
-          if (v !== undefined && v >= PG_EXP_OVERFLOW_LN) return { ok: false, mayError: true };
-          return { ok: false, mayError: false };
+          if (!isWithinNumericMathFoldBudget(ev.val.value)) {
+            return { ok: false, mayError: false };
+          }
+          const res = numericExp(ev.val.value.coeff, ev.val.value.scale, 0);
+          if (!res.ok) return { ok: false, mayError: true };
+          if (res.special !== 0) return { ok: false, mayError: false };
+          return {
+            ok: true,
+            val: {
+              kind: "numeric",
+              value: { coeff: res.coefficient, scale: res.scale },
+              sqlType: "numeric",
+            },
+          };
         }
         const fl =
           ev.val.kind === "float"
@@ -9352,9 +9177,20 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         }
         if (ev.val.kind === "numeric") {
           if (ev.val.value.coeff < 0n) return { ok: false, mayError: true };
-          const rooted = numericSqrt(ev.val.value);
-          if (rooted === undefined) return { ok: false, mayError: false };
-          return { ok: true, val: { kind: "numeric", value: rooted, sqlType: "numeric" } };
+          if (!isWithinNumericMathFoldBudget(ev.val.value)) {
+            return { ok: false, mayError: false };
+          }
+          const res = numericSqrt(ev.val.value.coeff, ev.val.value.scale, 0);
+          if (!res.ok) return { ok: false, mayError: true };
+          if (res.special !== 0) return { ok: false, mayError: false };
+          return {
+            ok: true,
+            val: {
+              kind: "numeric",
+              value: { coeff: res.coefficient, scale: res.scale },
+              sqlType: "numeric",
+            },
+          };
         }
         const fl =
           ev.val.kind === "float"
@@ -9411,6 +9247,44 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             }
             return { ok: true, val: { kind: "null", sqlType: "numeric" } };
           }
+          if (base.ok && arg?.ok === true) {
+            const bVal =
+              base.val.kind === "text" && base.val.unknown === true
+                ? convertConstantToSqlType(base.val, "numeric")
+                : base;
+            const aVal =
+              arg.val.kind === "text" && arg.val.unknown === true
+                ? convertConstantToSqlType(arg.val, "numeric")
+                : arg;
+            if (
+              bVal.ok &&
+              aVal.ok &&
+              (bVal.val.kind === "numeric" || bVal.val.kind === "int") &&
+              (aVal.val.kind === "numeric" || aVal.val.kind === "int")
+            ) {
+              const bDec = toExactDecimal(bVal.val);
+              const aDec = toExactDecimal(aVal.val);
+              if (
+                bDec !== undefined &&
+                aDec !== undefined &&
+                isWithinNumericMathFoldBudget(bDec) &&
+                isWithinNumericMathFoldBudget(aDec)
+              ) {
+                const res = numericLogBase(bDec.coeff, bDec.scale, 0, aDec.coeff, aDec.scale, 0);
+                if (!res.ok) return { ok: false, mayError: true };
+                if (res.special === 0) {
+                  return {
+                    ok: true,
+                    val: {
+                      kind: "numeric",
+                      value: { coeff: res.coefficient, scale: res.scale },
+                      sqlType: "numeric",
+                    },
+                  };
+                }
+              }
+            }
+          }
           const baseKind = classifyLogOperand(expression.arguments[0], memo);
           const argKind =
             expression.arguments[1] !== undefined
@@ -9464,6 +9338,23 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           (checked.val.kind === "float" && checked.val.value <= 0)
         ) {
           return { ok: false, mayError: true };
+        }
+        if (checked.val.kind === "numeric" && isWithinNumericMathFoldBudget(checked.val.value)) {
+          const res =
+            expression.name === "LN"
+              ? numericLn(checked.val.value.coeff, checked.val.value.scale, 0)
+              : numericLog10(checked.val.value.coeff, checked.val.value.scale, 0);
+          if (!res.ok) return { ok: false, mayError: true };
+          if (res.special === 0) {
+            return {
+              ok: true,
+              val: {
+                kind: "numeric",
+                value: { coeff: res.coefficient, scale: res.scale },
+                sqlType: "numeric",
+              },
+            };
+          }
         }
         return { ok: false, mayError: false };
       }
