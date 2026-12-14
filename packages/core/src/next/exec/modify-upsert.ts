@@ -99,6 +99,25 @@ interface IndexLimitSpec {
   }>;
 }
 
+interface UpdateIndexLimitSpec {
+  readonly scalar: boolean;
+  readonly limit: number;
+  readonly fixedCost: number;
+  readonly alwaysExceeds: boolean;
+  readonly hasUnchangedDynamic: boolean;
+  readonly assignedDynamicCols: ReadonlyArray<{
+    readonly writeIdx: number;
+    readonly kind: "varlen" | "decimal";
+  }>;
+}
+
+interface ClosedSetColSpec {
+  readonly pos: number;
+  readonly allowedUtf8: readonly Uint8Array[];
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
 function buildIndexLimitSpecs(table: TableDef): readonly IndexLimitSpec[] {
   const specs: IndexLimitSpec[] = [];
   for (const index of table.indexes) {
@@ -161,6 +180,169 @@ function buildIndexLimitSpecs(table: TableDef): readonly IndexLimitSpec[] {
   return specs;
 }
 
+function buildUpdateIndexLimitSpecs(
+  table: TableDef,
+  assignmentPositions: readonly number[],
+): readonly UpdateIndexLimitSpec[] {
+  if (assignmentPositions.length === 0) return [];
+  const writeIdxByPos = new Map<number, number>();
+  for (let i = 0; i < assignmentPositions.length; i++) {
+    const pos = assignmentPositions[i];
+    if (pos !== undefined && pos >= 0) writeIdxByPos.set(pos, i);
+  }
+  const specs: UpdateIndexLimitSpec[] = [];
+  for (const index of table.indexes) {
+    // Only unique indexes throw MINNOW_INDEX_KEY_TOO_LONG during update (#prepareKeyLimits).
+    if (!index.unique) continue;
+    let touchesAssigned = false;
+    for (const colId of index.columnIds) {
+      const pos = table.columns.findIndex((column) => column.id === colId);
+      if (writeIdxByPos.has(pos)) {
+        touchesAssigned = true;
+        break;
+      }
+    }
+    if (!touchesAssigned) continue;
+    const scalar =
+      index.keyLimit === "scalar" ||
+      (index.keyLimit === undefined && index.role === "primary" && index.columnIds.length === 1);
+    const limit = scalar || index.role === "primary" ? 16_384 : 65_536;
+    let fixedCost = 0;
+    let alwaysExceeds = false;
+    let hasUnchangedDynamic = false;
+    const assignedDynamicCols: Array<{
+      readonly writeIdx: number;
+      readonly kind: "varlen" | "decimal";
+    }> = [];
+    for (const colId of index.columnIds) {
+      const pos = table.columns.findIndex((column) => column.id === colId);
+      const column = table.columns[pos];
+      if (column === undefined) continue;
+      const writeIdx = writeIdxByPos.get(pos);
+      switch (column.type.kind) {
+        case "bool":
+          fixedCost += 1;
+          break;
+        case "int32":
+        case "int64":
+        case "float32":
+        case "float64":
+        case "timestamp":
+          fixedCost += 16;
+          break;
+        case "uuid":
+          fixedCost += 285;
+          break;
+        case "date":
+          fixedCost += 155;
+          break;
+        case "time":
+          fixedCost += 180;
+          break;
+        case "interval":
+          fixedCost += 355;
+          break;
+        case "enum": {
+          let maxLabel = 0;
+          for (const label of column.type.labels)
+            if (label.length > maxLabel) maxLabel = label.length;
+          const units = 38 + 6 * column.type.name.length + 6 * maxLabel;
+          if (units > 16_384) alwaysExceeds = true;
+          fixedCost += 5 * units + 5;
+          break;
+        }
+        case "decimal":
+          if (writeIdx !== undefined) assignedDynamicCols.push({ writeIdx, kind: "decimal" });
+          else hasUnchangedDynamic = true;
+          break;
+        default:
+          if (writeIdx !== undefined) assignedDynamicCols.push({ writeIdx, kind: "varlen" });
+          else hasUnchangedDynamic = true;
+          break;
+      }
+    }
+    if (
+      alwaysExceeds ||
+      hasUnchangedDynamic ||
+      assignedDynamicCols.length > 0 ||
+      (!scalar && fixedCost > limit)
+    ) {
+      specs.push({
+        scalar,
+        limit,
+        fixedCost,
+        alwaysExceeds,
+        hasUnchangedDynamic,
+        assignedDynamicCols,
+      });
+    }
+  }
+  return specs;
+}
+
+function dynamicColumnKeyUnits(col: Vector, row: number): number {
+  const flat = flatOf(col);
+  const slot = slotIndex(col, row);
+  if (flat.data.layout === "varlen") {
+    return (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0);
+  }
+  if (flat.data.layout === "decimal") {
+    if ((flat.data.specials?.[slot] ?? 0) !== 0) return 32;
+    const scale = flat.data.scales?.[slot] ?? flat.data.scale ?? 0;
+    const coeffs = flat.data.coefficients;
+    const digitsUpper =
+      coeffs.repr === "wide"
+        ? (coeffs.values[slot]?.toString().length ?? 0)
+        : coeffs.repr === "int128"
+          ? 39
+          : 20;
+    const n = scale <= 0 ? digitsUpper - scale : Math.max(digitsUpper + 1, scale + 2);
+    return 24 + n;
+  }
+  return 0;
+}
+
+function varlenBytesMatchAny(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  allowedUtf8: readonly Uint8Array[],
+): boolean {
+  const len = end - start;
+  for (const candidate of allowedUtf8) {
+    if (candidate.length !== len) continue;
+    let same = true;
+    for (let i = 0; i < len; i++) {
+      if (bytes[start + i] !== candidate[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return true;
+  }
+  return false;
+}
+
+function hasInvalidClosedSet(
+  col: Vector | undefined,
+  allowedUtf8: readonly Uint8Array[],
+  selection: Selection | null,
+  activeCount: number,
+): boolean {
+  if (col === undefined) return false;
+  const flat = flatOf(col);
+  for (let k = 0; k < activeCount; k++) {
+    const row = selection?.rows[k] ?? k;
+    if (!isValidSlot(col, row)) continue;
+    if (flat.data.layout !== "varlen") return true;
+    const slot = slotIndex(col, row);
+    const start = flat.data.offsets[slot] ?? 0;
+    const end = flat.data.offsets[slot + 1] ?? 0;
+    if (!varlenBytesMatchAny(flat.data.bytes, start, end, allowedUtf8)) return true;
+  }
+  return false;
+}
+
 export class UpsertWriter implements Operator {
   readonly #insert: ReturnType<Statement["table"]>;
   readonly #update: ReturnType<Statement["table"]>;
@@ -182,7 +364,14 @@ export class UpsertWriter implements Operator {
   readonly #seenLocators = new Set<number>();
   readonly #batchUpdatedLocators = new Set<number>();
   readonly #notNullCols: readonly number[];
+  readonly #closedSetCols: readonly ClosedSetColSpec[];
+  readonly #assignedNotNullWriteIdxs: readonly number[];
+  readonly #assignedClosedSetSpecs: ReadonlyArray<{
+    readonly writeIdx: number;
+    readonly allowedUtf8: readonly Uint8Array[];
+  }>;
   readonly #indexLimitSpecs: readonly IndexLimitSpec[];
+  readonly #updateIndexLimitSpecs: readonly UpdateIndexLimitSpec[];
   readonly #hasOrderSensitiveConstraints: boolean;
   readonly #updatesArbiter: boolean;
   readonly #canBatchUpdate: boolean;
@@ -230,6 +419,11 @@ export class UpsertWriter implements Operator {
     this.#updateRows = new Uint16Array(BATCH_ROWS);
     this.#matchedRows = new Uint16Array(BATCH_ROWS);
     this.#notNullCols = table.columns.flatMap((column, idx) => (column.nullable ? [] : [idx]));
+    this.#closedSetCols = table.columns.flatMap((column, pos) =>
+      column.allowedValues !== undefined
+        ? [{ pos, allowedUtf8: column.allowedValues.map((label) => UTF8_ENCODER.encode(label)) }]
+        : [],
+    );
     const conflict = rel.onConflict;
     const arbiterIndexes =
       conflict === null
@@ -254,6 +448,15 @@ export class UpsertWriter implements Operator {
     this.#assignmentPositions = assignments.map((assignment) =>
       table.columns.findIndex((column) => column.id === assignment.column),
     );
+    this.#assignedNotNullWriteIdxs = this.#assignmentPositions.flatMap((pos, writeIdx) => {
+      const column = table.columns[pos];
+      return column !== undefined && !column.nullable ? [writeIdx] : [];
+    });
+    this.#assignedClosedSetSpecs = this.#assignmentPositions.flatMap((pos, writeIdx) => {
+      const spec = this.#closedSetCols.find((entry) => entry.pos === pos);
+      return spec !== undefined ? [{ writeIdx, allowedUtf8: spec.allowedUtf8 }] : [];
+    });
+    this.#updateIndexLimitSpecs = buildUpdateIndexLimitSpecs(table, this.#assignmentPositions);
     this.#locator = context.arena.flat({ kind: "locator", tableId: table.id });
     this.#columnIds = table.columns.map((c) => c.id);
     this.#old = new ColumnStore(
@@ -561,27 +764,7 @@ export class UpsertWriter implements Operator {
         for (const entry of dyn) {
           const col = tableCols[entry.pos];
           if (col === undefined || !isValidSlot(col, row)) continue;
-          const flat = flatOf(col);
-          const slot = slotIndex(col, row);
-          let units = 0;
-          if (flat.data.layout === "varlen") {
-            units = (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0);
-          } else if (flat.data.layout === "decimal") {
-            if ((flat.data.specials?.[slot] ?? 0) !== 0) {
-              units = 32;
-            } else {
-              const scale = flat.data.scales?.[slot] ?? flat.data.scale ?? 0;
-              const coeffs = flat.data.coefficients;
-              const digitsUpper =
-                coeffs.repr === "wide"
-                  ? (coeffs.values[slot]?.toString().length ?? 0)
-                  : coeffs.repr === "int128"
-                    ? 39
-                    : 20;
-              const n = scale <= 0 ? digitsUpper - scale : Math.max(digitsUpper + 1, scale + 2);
-              units = 24 + n;
-            }
-          }
+          const units = dynamicColumnKeyUnits(col, row);
           if (units > 16_384) return true;
           if (!spec.scalar) {
             total += 5 * units + 5;
@@ -591,6 +774,74 @@ export class UpsertWriter implements Operator {
       }
     }
     return false;
+  }
+  #hasOversizedUpdatedIndexKey(
+    batchedWrites: readonly Vector[],
+    selection: Selection,
+    batchLength: number,
+  ): boolean {
+    const specs = this.#updateIndexLimitSpecs;
+    if (specs.length === 0) return false;
+    for (const spec of specs) {
+      if (
+        spec.alwaysExceeds ||
+        spec.hasUnchangedDynamic ||
+        (!spec.scalar && spec.fixedCost > spec.limit)
+      )
+        return true;
+      const dyn = spec.assignedDynamicCols;
+      if (dyn.length === 0) continue;
+      if (dyn.length === 1 && dyn[0]?.kind === "varlen") {
+        const col = batchedWrites[dyn[0].writeIdx];
+        if (col?.form === "flat" && col.data.layout === "varlen") {
+          const maxRowBytes = spec.scalar
+            ? 16_384
+            : Math.floor((spec.limit - spec.fixedCost - 5) / 5);
+          if ((col.data.offsets[batchLength] ?? 0) <= maxRowBytes) continue;
+        }
+      }
+      for (let k = 0; k < selection.count; k++) {
+        const row = selection.rows[k] ?? 0;
+        let total = spec.fixedCost;
+        for (const entry of dyn) {
+          const col = batchedWrites[entry.writeIdx];
+          if (col === undefined || !isValidSlot(col, row)) continue;
+          const units = dynamicColumnKeyUnits(col, row);
+          if (units > 16_384) return true;
+          if (!spec.scalar) {
+            total += 5 * units + 5;
+            if (total > spec.limit) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  #hasUpdatedValidationError(
+    batchedWrites: readonly Vector[],
+    selection: Selection,
+    batchLength: number,
+  ): boolean {
+    for (const writeIdx of this.#assignedNotNullWriteIdxs) {
+      const col = batchedWrites[writeIdx];
+      if (col === undefined || (col.form === "flat" && col.validity === null)) continue;
+      for (let k = 0; k < selection.count; k++) {
+        const row = selection.rows[k] ?? 0;
+        if (!isValidSlot(col, row)) return true;
+      }
+    }
+    for (const spec of this.#assignedClosedSetSpecs) {
+      if (
+        hasInvalidClosedSet(
+          batchedWrites[spec.writeIdx],
+          spec.allowedUtf8,
+          selection,
+          selection.count,
+        )
+      )
+        return true;
+    }
+    return this.#hasOversizedUpdatedIndexKey(batchedWrites, selection, batchLength);
   }
   async #write(batch: Batch): Promise<void> {
     const conflict = this.rel.onConflict;
@@ -658,6 +909,20 @@ export class UpsertWriter implements Operator {
             return;
           }
         }
+      }
+    }
+    for (const spec of this.#closedSetCols) {
+      if (
+        hasInvalidClosedSet(
+          preparedTableCols[spec.pos],
+          spec.allowedUtf8,
+          batch.selection,
+          activeCount,
+        )
+      ) {
+        this.scope?.retire(this.table.id);
+        await this.#writeRowByRow(batch, conflict);
+        return;
       }
     }
     if (this.#hasOversizedIndexKey(preparedTableCols, batch, activeCount)) {
@@ -774,6 +1039,13 @@ export class UpsertWriter implements Operator {
             batchedWrites = this.#kernels.assignments.map((kernel) =>
               kernel.evaluate(evalBatch, updateSelection),
             );
+            if (
+              updateSelection.count > 1 &&
+              this.#hasUpdatedValidationError(batchedWrites, updateSelection, batch.length)
+            ) {
+              this.context.arena.retireVarlen();
+              fallThroughToOrdered = true;
+            }
           }
         } catch (error) {
           this.context.arena.retireVarlen();

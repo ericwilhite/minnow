@@ -9,6 +9,7 @@ import { setup } from "./live-runtime.test-support.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
+import { autocommit, column, INT, tableInput } from "../write/test-support.js";
 
 describe("vectorized bulk upsert", () => {
   it("handles 0-conflict, all-conflict, and mixed bulk db.upsert with secondary indexes", async () => {
@@ -386,6 +387,101 @@ describe("vectorized bulk upsert", () => {
         { id: 1, u: 20 },
         { id: 2, u: 10 },
       ]);
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }, 30_000);
+
+  it("preserves row-1 MINNOW_INDEX_KEY_TOO_LONG over row-2 CHECK/NOT NULL on updated unique indexes (R5 P2 #1)", async () => {
+    const core = await new StorageCore(64).open();
+    try {
+      await core.execute(
+        "CREATE TABLE u_upd (id INTEGER PRIMARY KEY, s TEXT UNIQUE, v INTEGER NOT NULL CHECK (v >= 0))",
+      );
+      await core.execute("INSERT INTO u_upd VALUES (1, 'a', 1), (2, 'b', 2)");
+
+      // Single-column unique index updated to 13,107 chars (65,540 tuple units > 65,536) on row 1
+      // while row 2 fails CHECK (v = -1) or NOT NULL (NULLIF(2, 2) = NULL).
+      await expect(
+        core.execute(
+          "INSERT INTO u_upd VALUES (1, 'c', 1), (2, 'd', 2) ON CONFLICT (id) DO UPDATE SET s = repeat('x', 13107), v = 1 - EXCLUDED.v",
+        ),
+      ).rejects.toMatchObject({ code: "MINNOW_INDEX_KEY_TOO_LONG" });
+
+      await expect(
+        core.execute(
+          "INSERT INTO u_upd VALUES (1, 'c', 1), (2, 'd', 2) ON CONFLICT (id) DO UPDATE SET s = repeat('x', 13107), v = NULLIF(EXCLUDED.v, 2)",
+        ),
+      ).rejects.toMatchObject({ code: "MINNOW_INDEX_KEY_TOO_LONG" });
+
+      // Composite unique index mixing unchanged stored text (10,000 chars) + assigned text (4,000 chars):
+      // combined 70,010 tuple units > 65,536 on row 1 must win over row 2's CHECK violation.
+      await core.execute(
+        "CREATE TABLE u_comp (id INTEGER PRIMARY KEY, u TEXT, s TEXT, v INTEGER NOT NULL CHECK (v >= 0), UNIQUE (u, s))",
+      );
+      const tenK = "y".repeat(10_000);
+      await core.execute(`INSERT INTO u_comp VALUES (1, '${tenK}', 'a', 1), (2, 'short', 'b', 2)`);
+      await expect(
+        core.execute(
+          "INSERT INTO u_comp VALUES (1, 'z', 'c', 1), (2, 'z', 'd', 2) ON CONFLICT (id) DO UPDATE SET s = repeat('x', 4000), v = 1 - EXCLUDED.v",
+        ),
+      ).rejects.toMatchObject({ code: "MINNOW_INDEX_KEY_TOO_LONG" });
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }, 30_000);
+
+  it("preserves earlier 22012/21000/CHECK errors before later closed-set allowedValues violations (R5 P2 #2)", async () => {
+    const core = await new StorageCore(64).open();
+    try {
+      await autocommit(core.harness.path, (st) =>
+        st.changeCatalog({
+          kind: "createTable",
+          table: tableInput("closed_rows", [
+            column("id", INT, false),
+            {
+              ...column("tag", { kind: "text" }),
+              declared: {
+                ...column("tag", { kind: "text" }).declared,
+                enumValues: ["ok", "yes"],
+              },
+              allowedValues: ["ok", "yes"],
+            },
+            column("v", INT),
+          ]),
+        }),
+      );
+      await core.execute("INSERT INTO closed_rows VALUES (1, 'ok', 1)");
+
+      // Row 1 fails 22012 (10 / 0) before row 2's invalid closed-set value 'bad'.
+      await expect(
+        core.execute(
+          "INSERT INTO closed_rows VALUES (1, 'ok', 0), (2, 'bad', 2) ON CONFLICT (id) DO UPDATE SET v = 10 / EXCLUDED.v",
+        ),
+      ).rejects.toMatchObject({ sqlState: "22012" });
+
+      // Row 1+2 repeat existing key (21000) before row 3's invalid closed-set value 'bad'.
+      await expect(
+        core.execute(
+          "INSERT INTO closed_rows VALUES (1, 'ok', 1), (1, 'ok', 2), (2, 'bad', 3) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        ),
+      ).rejects.toMatchObject({
+        sqlState: "21000",
+        message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
+      });
+
+      // Row 1 has no error; row 2's 'bad' still raises MINNOW_CLOSED_SET_VIOLATION.
+      await expect(
+        core.execute(
+          "INSERT INTO closed_rows VALUES (1, 'ok', 5), (2, 'bad', 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        ),
+      ).rejects.toMatchObject({ code: "MINNOW_CLOSED_SET_VIOLATION" });
+
+      const preserved = await core.execute("SELECT id, tag, v FROM closed_rows ORDER BY id");
+      if (!("batches" in preserved)) throw new Error("Expected rows");
+      expect(oracleRows(preserved)).toEqual([{ id: 1, tag: "ok", v: 1 }]);
     } finally {
       await core.close();
     }
