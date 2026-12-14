@@ -25,6 +25,7 @@ import {
   PG_EXP_OVERFLOW_LN,
   approxNumericLog10,
   estimateNumericPowerLn,
+  isNumericInRange,
   numericExp,
   numericLn,
   numericLog10,
@@ -32,6 +33,7 @@ import {
   numericPower,
   numericSqrt,
   pgNumericDisplayScale,
+  type NumericMathOutcome,
 } from "../numeric-math.js";
 import { crossJoinPlan, DUAL_TABLE } from "../plan/model.js";
 import {
@@ -5992,6 +5994,12 @@ interface CastTargetInfo {
   readonly invalid?: true;
 }
 
+interface UnfoldedNumericMagnitude {
+  readonly estLog10: number;
+  readonly rscale: number;
+  readonly negative: boolean;
+}
+
 interface ConstEvalMemo {
   readonly evals: Map<Expression, ConstantEval>;
   readonly bools: Map<Expression, boolean | null | undefined>;
@@ -6001,6 +6009,12 @@ interface ConstEvalMemo {
   readonly foldable: Map<Expression, boolean>;
   readonly costs: Map<Expression, number>;
   readonly safe: Map<Expression, boolean>;
+  /** Value-keyed cache for expensive numeric transcendental folds across identical AST nodes. */
+  readonly mathCache: Map<string, NumericMathOutcome>;
+  /** Memoized magnitude estimates for unfolded numeric EXP/POWER/product trees (prevents O(N^2) re-walks). */
+  readonly magnitudes: Map<Expression, UnfoldedNumericMagnitude | undefined>;
+  /** Cumulative estimated digit-work spent folding numeric transcendentals in this pass. */
+  mathWorkUsed: number;
 }
 
 const INT2_MIN_BIG = -32768n;
@@ -6011,6 +6025,7 @@ const INT8_MIN_BIG = -9223372036854775808n;
 const INT8_MAX_BIG = 9223372036854775807n;
 const EXACT_DEC_MAX_DIGITS = 3000;
 const POWER_FOLD_MAX_LOG10 = 2610;
+const NUMERIC_MATH_FOLD_WORK_BUDGET = 12_000;
 const NUMERIC_MAX_DIV_SCALE = 1000;
 
 const CONST_F32 = new Float32Array(1);
@@ -6026,7 +6041,25 @@ function createConstEvalMemo(): ConstEvalMemo {
     foldable: new Map(),
     costs: new Map(),
     safe: new Map(),
+    mathCache: new Map(),
+    magnitudes: new Map(),
+    mathWorkUsed: 0,
   };
+}
+
+function runBudgetedNumericMath(
+  memo: ConstEvalMemo,
+  key: string,
+  estWork: number,
+  compute: () => NumericMathOutcome,
+): NumericMathOutcome | undefined {
+  const cached = memo.mathCache.get(key);
+  if (cached !== undefined) return cached;
+  if (memo.mathWorkUsed + estWork > NUMERIC_MATH_FOLD_WORK_BUDGET) return undefined;
+  memo.mathWorkUsed += estWork;
+  const res = compute();
+  memo.mathCache.set(key, res);
+  return res;
 }
 
 function unwrapGuardedExpression(expression: Expression): Expression {
@@ -7564,6 +7597,12 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       return "non_null_finite";
     }
   }
+  if (expr.kind === "binary" && expr.operator === "*") {
+    const mag = unfoldedNumericExpOrPowerMagnitude(expr, memo);
+    if (mag !== undefined && mag.estLog10 > 0 && mag.estLog10 < NUMERIC_MAX_INTEGER_DIGITS) {
+      return mag.negative ? "non_pos" : "gt_one";
+    }
+  }
   return "unknown";
 }
 
@@ -7618,7 +7657,18 @@ function rawNumericLiteralText(expression: Expression): string | undefined {
 function unfoldedNumericExpOrPowerMagnitude(
   expression: Expression,
   memo: ConstEvalMemo,
-): { readonly estLog10: number; readonly rscale: number; readonly negative: boolean } | undefined {
+): UnfoldedNumericMagnitude | undefined {
+  if (memo.magnitudes.has(expression)) return memo.magnitudes.get(expression);
+  memo.magnitudes.set(expression, undefined);
+  const computed = unfoldedNumericExpOrPowerMagnitudeUncached(expression, memo);
+  memo.magnitudes.set(expression, computed);
+  return computed;
+}
+
+function unfoldedNumericExpOrPowerMagnitudeUncached(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): UnfoldedNumericMagnitude | undefined {
   const expr = unwrapGuardedExpression(expression);
   const direct = tryEvalSafeConstant(expr, memo);
   if (direct.ok && direct.val.kind === "numeric" && direct.val.value.coeff !== 0n) {
@@ -7637,6 +7687,18 @@ function unfoldedNumericExpOrPowerMagnitude(
     return inner === undefined
       ? undefined
       : { estLog10: inner.estLog10, rscale: inner.rscale, negative: !inner.negative };
+  }
+  if (expr.kind === "binary" && expr.operator === "*") {
+    const lMag = unfoldedNumericExpOrPowerMagnitude(expr.left, memo);
+    const rMag = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
+    if (lMag !== undefined && rMag !== undefined) {
+      return {
+        estLog10: lMag.estLog10 + rMag.estLog10,
+        rscale: lMag.rscale + rMag.rscale,
+        negative: lMag.negative !== rMag.negative,
+      };
+    }
+    return undefined;
   }
   if (expr.kind !== "call") return undefined;
   if (expr.name === "ABS" && expr.arguments.length === 1 && expr.arguments[0] !== undefined) {
@@ -7674,6 +7736,21 @@ function unfoldedNumericExpOrPowerMagnitude(
         if (inner !== undefined && inner.estLog10 + Math.min(0, sc) > 12) {
           return { estLog10: inner.estLog10, rscale: Math.max(0, sc), negative: inner.negative };
         }
+      }
+    }
+    return undefined;
+  }
+  if (expr.name === "EXP" && expr.arguments.length === 1 && expr.arguments[0] !== undefined) {
+    const ev = tryEvalSafeConstant(expr.arguments[0], memo);
+    if (ev.ok && ev.val.kind === "numeric") {
+      const fl = Number(exactDecimalToString(ev.val.value));
+      if (Number.isFinite(fl) && fl < PG_EXP_OVERFLOW_LN) {
+        const estLog10 = fl / Math.LN10;
+        return {
+          estLog10,
+          rscale: pgNumericDisplayScale(estLog10, ev.val.value.scale),
+          negative: false,
+        };
       }
     }
     return undefined;
@@ -8093,6 +8170,17 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             }
           }
         }
+        if (expression.operator === "*") {
+          const lMag = unfoldedNumericExpOrPowerMagnitude(expression.left, memo);
+          const rMag = unfoldedNumericExpOrPowerMagnitude(expression.right, memo);
+          if (
+            lMag !== undefined &&
+            rMag !== undefined &&
+            lMag.estLog10 + rMag.estLog10 > NUMERIC_MAX_INTEGER_DIGITS + 0.001
+          ) {
+            return { ok: false, mayError: true };
+          }
+        }
         return { ok: false, mayError: false };
       }
       const lType: InferredSqlType =
@@ -8177,11 +8265,13 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           }
           const ac = a.coeff * 10n ** BigInt(scale - a.scale);
           const bc = b.coeff * 10n ** BigInt(scale - b.scale);
+          const coeff = expression.operator === "+" ? ac + bc : ac - bc;
+          if (!isNumericInRange(coeff, scale)) return { ok: false, mayError: true };
           return {
             ok: true,
             val: {
               kind: "numeric",
-              value: { coeff: expression.operator === "+" ? ac + bc : ac - bc, scale },
+              value: { coeff, scale },
               sqlType: "numeric",
             },
           };
@@ -8189,11 +8279,32 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         if (expression.operator === "*") {
           const scale = a.scale + b.scale;
           if (scale > EXACT_DEC_MAX_DIGITS) return { ok: false, mayError: false };
+          if (a.coeff === 0n || b.coeff === 0n) {
+            return {
+              ok: true,
+              val: {
+                kind: "numeric",
+                value: { coeff: 0n, scale },
+                sqlType: "numeric",
+              },
+            };
+          }
+          const absA = a.coeff < 0n ? -a.coeff : a.coeff;
+          const absB = b.coeff < 0n ? -b.coeff : b.coeff;
+          const estLog10 = approxNumericLog10(absA, a.scale) + approxNumericLog10(absB, b.scale);
+          if (estLog10 > NUMERIC_MAX_INTEGER_DIGITS + 0.001) {
+            return { ok: false, mayError: true };
+          }
+          if (estLog10 + scale > EXACT_DEC_MAX_DIGITS) {
+            return { ok: false, mayError: false };
+          }
+          const coeff = a.coeff * b.coeff;
+          if (!isNumericInRange(coeff, scale)) return { ok: false, mayError: true };
           return {
             ok: true,
             val: {
               kind: "numeric",
-              value: { coeff: a.coeff * b.coeff, scale },
+              value: { coeff, scale },
               sqlType: "numeric",
             },
           };
@@ -8202,6 +8313,7 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         if (expression.operator === "/") {
           const q = divideExactDecimal(a, b);
           if (q === undefined) return { ok: false, mayError: false };
+          if (!isNumericInRange(q.coeff, q.scale)) return { ok: false, mayError: true };
           return { ok: true, val: { kind: "numeric", value: q, sqlType: "numeric" } };
         }
         const scale = Math.max(a.scale, b.scale);
@@ -8210,11 +8322,13 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         }
         const ac = a.coeff * 10n ** BigInt(scale - a.scale);
         const bc = b.coeff * 10n ** BigInt(scale - b.scale);
+        const rem = ac - (ac / bc) * bc;
+        if (!isNumericInRange(rem, scale)) return { ok: false, mayError: true };
         return {
           ok: true,
           val: {
             kind: "numeric",
-            value: { coeff: ac - (ac / bc) * bc, scale },
+            value: { coeff: rem, scale },
             sqlType: "numeric",
           },
         };
@@ -9072,7 +9186,18 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
                 isWithinNumericMathFoldBudget(aDec) &&
                 isWithinNumericMathFoldBudget(bDec)
               ) {
-                const res = numericPower(aDec.coeff, aDec.scale, 0, bDec.coeff, bDec.scale, 0);
+                const estWork = Math.max(
+                  16,
+                  Math.min(
+                    EXACT_DEC_MAX_DIGITS,
+                    rscale + (est.estLog10 > 0 ? Math.ceil(est.estLog10) : 0),
+                  ),
+                );
+                const key = `pow:${aDec.coeff.toString()}:${String(aDec.scale)}:${bDec.coeff.toString()}:${String(bDec.scale)}`;
+                const res = runBudgetedNumericMath(memo, key, estWork, () =>
+                  numericPower(aDec.coeff, aDec.scale, 0, bDec.coeff, bDec.scale, 0),
+                );
+                if (res === undefined) return { ok: false, mayError: false };
                 if (!res.ok) return { ok: false, mayError: true };
                 if (res.special === 0) {
                   return {
@@ -9130,10 +9255,28 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           };
         }
         if (ev.val.kind === "numeric") {
-          if (!isWithinNumericMathFoldBudget(ev.val.value)) {
+          const dec = ev.val.value;
+          const approx = Number(exactDecimalToString(dec));
+          if (approx >= PG_EXP_OVERFLOW_LN) return { ok: false, mayError: true };
+          if (!isWithinNumericMathFoldBudget(dec)) {
             return { ok: false, mayError: false };
           }
-          const res = numericExp(ev.val.value.coeff, ev.val.value.scale, 0);
+          const estWork =
+            approx < -PG_EXP_OVERFLOW_LN
+              ? 1
+              : Math.max(
+                  16,
+                  Math.min(
+                    EXACT_DEC_MAX_DIGITS,
+                    (approx > 0 ? Math.ceil(approx / Math.LN10) : 0) +
+                      pgNumericDisplayScale(approx / Math.LN10, dec.scale),
+                  ),
+                );
+          const key = `exp:${dec.coeff.toString()}:${String(dec.scale)}`;
+          const res = runBudgetedNumericMath(memo, key, estWork, () =>
+            numericExp(dec.coeff, dec.scale, 0),
+          );
+          if (res === undefined) return { ok: false, mayError: false };
           if (!res.ok) return { ok: false, mayError: true };
           if (res.special !== 0) return { ok: false, mayError: false };
           return {
@@ -9180,7 +9323,13 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           if (!isWithinNumericMathFoldBudget(ev.val.value)) {
             return { ok: false, mayError: false };
           }
-          const res = numericSqrt(ev.val.value.coeff, ev.val.value.scale, 0);
+          const dec = ev.val.value;
+          const key = `sqrt:${dec.coeff.toString()}:${String(dec.scale)}`;
+          const estWork = Math.max(16, Math.min(1000, dec.scale));
+          const res = runBudgetedNumericMath(memo, key, estWork, () =>
+            numericSqrt(dec.coeff, dec.scale, 0),
+          );
+          if (res === undefined) return { ok: false, mayError: false };
           if (!res.ok) return { ok: false, mayError: true };
           if (res.special !== 0) return { ok: false, mayError: false };
           return {
@@ -9270,17 +9419,29 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
                 isWithinNumericMathFoldBudget(bDec) &&
                 isWithinNumericMathFoldBudget(aDec)
               ) {
-                const res = numericLogBase(bDec.coeff, bDec.scale, 0, aDec.coeff, aDec.scale, 0);
-                if (!res.ok) return { ok: false, mayError: true };
-                if (res.special === 0) {
-                  return {
-                    ok: true,
-                    val: {
-                      kind: "numeric",
-                      value: { coeff: res.coefficient, scale: res.scale },
-                      sqlType: "numeric",
-                    },
-                  };
+                if (bDec.coeff <= 0n || aDec.coeff <= 0n || isExactDecimalAbsOne(bDec)) {
+                  return { ok: false, mayError: true };
+                }
+                const estWork = Math.max(
+                  32,
+                  Math.min(EXACT_DEC_MAX_DIGITS, bDec.scale + aDec.scale + 32),
+                );
+                const key = `logb:${bDec.coeff.toString()}:${String(bDec.scale)}:${aDec.coeff.toString()}:${String(aDec.scale)}`;
+                const res = runBudgetedNumericMath(memo, key, estWork, () =>
+                  numericLogBase(bDec.coeff, bDec.scale, 0, aDec.coeff, aDec.scale, 0),
+                );
+                if (res !== undefined) {
+                  if (!res.ok) return { ok: false, mayError: true };
+                  if (res.special === 0) {
+                    return {
+                      ok: true,
+                      val: {
+                        kind: "numeric",
+                        value: { coeff: res.coefficient, scale: res.scale },
+                        sqlType: "numeric",
+                      },
+                    };
+                  }
                 }
               }
             }
@@ -9340,10 +9501,16 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           return { ok: false, mayError: true };
         }
         if (checked.val.kind === "numeric" && isWithinNumericMathFoldBudget(checked.val.value)) {
-          const res =
+          const dec = checked.val.value;
+          const fnKey = expression.name === "LN" ? "ln" : "log10";
+          const estWork = Math.max(16, Math.min(1000, dec.scale + 32));
+          const key = `${fnKey}:${dec.coeff.toString()}:${String(dec.scale)}`;
+          const res = runBudgetedNumericMath(memo, key, estWork, () =>
             expression.name === "LN"
-              ? numericLn(checked.val.value.coeff, checked.val.value.scale, 0)
-              : numericLog10(checked.val.value.coeff, checked.val.value.scale, 0);
+              ? numericLn(dec.coeff, dec.scale, 0)
+              : numericLog10(dec.coeff, dec.scale, 0),
+          );
+          if (res === undefined) return { ok: false, mayError: false };
           if (!res.ok) return { ok: false, mayError: true };
           if (res.special === 0) {
             return {

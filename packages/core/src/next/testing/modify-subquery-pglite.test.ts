@@ -1789,6 +1789,19 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0 + 1e-301, 5999.999e301) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 100000)::numeric(10, 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(EXP(5999.9) * EXP(5999.9))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R39: exact POWER log10 display scale (no *LN10/LN10 loss, -Infinity -> 1000), near-1 LOG
+      // precision guard (`LOG(1+1e-21,1+2e-21)` & `LOG(1+1e-1021,2)`), SQRT display scale cap at
+      // 1000 (`SQRT(1e-2001)`), and budgeted folding + NUMERIC_MAX_INTEGER_DIGITS overflow on `*`.
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (398 + FLOOR(LOG(1 + 1e-21, 1 + 2e-21)))::int)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (399 + SIGN(SQRT(1e-2001)))::int)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (400 + SIGN(EXP(1 + POWER(10.0, -1e301)) - 2.7182818284590452))::int)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (400 + SIGN(LN(2.0 + POWER(10.0, -31)) - 0.6931471805599453094172321214582265680755001344))::int)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (FLOOR(LOG(1 + 1e-21, 1 + 2e-21)) - 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1 + 1e-1021, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(1e-2001)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ${Array.from({ length: 40 }, () => "EXP(5999.9)").join("*")} = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
+      `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ${Array.from({ length: 51 }, () => "EXP(5999.9)").join("*")} = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, EXP(5999.9) * EXP(5999.9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
