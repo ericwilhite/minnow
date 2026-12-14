@@ -1633,4 +1633,69 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R15 gaps: per-join local-alias visibility and correlated scalar/aggregate FULL JOIN refusal (0A000)", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // P0 #1: later `CROSS JOIN u2 t` must not shadow outer `t` in earlier `JOIN ON t.id = u.id`.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 WHERE t.id = 2 AND EXISTS (SELECT 1 FROM u JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 WHERE t.id = 2 AND EXISTS (SELECT 1 FROM u JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 WHERE t.id = 1 AND EXISTS (SELECT 1 FROM u JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t)) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      for (const sql of [
+        // P1 #1: later `CROSS JOIN u2 t` must not bypass the outer LEFT/FULL JOIN ON 0A000 guard.
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        // P0 #2: correlated scalar / aggregate subquery with inner FULL JOIN refuses cleanly (0A000).
+        "DELETE FROM t WHERE (SELECT COUNT(*) FROM u FULL JOIN u2 c ON u.id = c.id WHERE c.id = t.id + 0) = 0 RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 WHERE (SELECT COUNT(*) FROM u FULL JOIN u2 c ON u.id = c.id WHERE c.id = t.id + 0) = 0 RETURNING t.id, t.v",
+        "DELETE FROM t WHERE EXISTS (SELECT SUM(10 / (c.id - 2)) FROM u FULL JOIN u2 c ON u.id = c.id WHERE c.id = t.id + 0) RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT SUM(10 / (c.id - 2)) FROM u FULL JOIN u2 c ON u.id = c.id WHERE c.id = t.id + 0) RETURNING t.id, t.v",
+      ]) {
+        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      }
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

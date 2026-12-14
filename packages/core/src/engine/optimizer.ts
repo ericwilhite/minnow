@@ -33,7 +33,6 @@ import {
   isAggregateCall,
   isCommaJoinBoundary,
   joinLeftAliasesOf,
-  mapBlockExpressions,
   mapChildExpressions,
   mergedJoinColumnsOf,
   mutationBaseExcludedJoinCount,
@@ -2976,6 +2975,11 @@ function decorrelateGeneralScalar(
 ): Expression {
   const shape = scalarShape(inner);
   const rows = shape.rows;
+  if (rows.joins.some((join) => join.full === true)) {
+    throw new TypeError(
+      "Correlated scalar or aggregate subqueries with FULL JOIN are not supported",
+    );
+  }
   if (rows.groupBy.length > 0 || rows.having.length > 0) {
     throw new TypeError("A correlated scalar subquery cannot use GROUP BY or HAVING");
   }
@@ -3603,13 +3607,13 @@ function decorrelateExistsWithProbes(
   );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, references);
-  const innerAliases = new Set([inner.base.alias, ...inner.joins.map((join) => join.alias)]);
-  const anyJoinRefsOuter = inner.joins.some((join) => {
+  const anyJoinRefsOuter = inner.joins.some((join, index) => {
+    const stepAliases = visibleAliasesAtJoinStep(inner, index);
     const refs: string[] = [];
-    collectExpressionOutsideReferences(join.left, innerAliases, refs);
-    collectExpressionOutsideReferences(join.right, innerAliases, refs);
+    collectExpressionOutsideReferences(join.left, stepAliases, refs);
+    collectExpressionOutsideReferences(join.right, stepAliases, refs);
     if (join.on !== undefined) {
-      collectExpressionOutsideReferences(join.on, innerAliases, refs);
+      collectExpressionOutsideReferences(join.on, stepAliases, refs);
     }
     return refs.some((reference) => scope.has(reference.split(".")[0] ?? ""));
   });
@@ -3728,6 +3732,22 @@ function filterScopedReplacements(
   return replacements;
 }
 
+function visibleAliasesAtJoinStep(block: CompiledQuery, index: number): Set<string> {
+  let commaWindowStart = -1;
+  for (let i = 0; i <= index; i++) {
+    const join = block.joins[i];
+    if (join !== undefined && isCommaJoinBoundary(join)) commaWindowStart = i;
+  }
+  const aliases = new Set<string>();
+  if (commaWindowStart < 0) aliases.add(block.base.alias);
+  const start = commaWindowStart < 0 ? 0 : commaWindowStart;
+  for (let i = start; i <= index; i++) {
+    const join = block.joins[i];
+    if (join !== undefined) aliases.add(join.alias);
+  }
+  return aliases;
+}
+
 /** Rebinds qualified references everywhere below one plan without touching the probe definition. */
 function replacePlanReferences(
   block: CompiledQuery,
@@ -3736,11 +3756,36 @@ function replacePlanReferences(
   const localAliases = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
   const scoped = filterScopedReplacements(replacements, localAliases);
   if (scoped.size > 0) {
-    mapBlockExpressions(block, (expression) => replaceExpressionReferences(expression, scoped));
+    for (const item of block.select) {
+      item.expression = replaceExpressionReferences(item.expression, scoped);
+    }
+    for (const predicate of [...block.predicates, ...block.having]) {
+      predicate.left = replaceExpressionReferences(predicate.left, scoped);
+      predicate.right = replaceExpressionReferences(predicate.right, scoped);
+    }
+    block.groupBy = block.groupBy.map((expression) =>
+      replaceExpressionReferences(expression, scoped),
+    );
+    for (const order of block.orderBy) {
+      order.expression = replaceExpressionReferences(order.expression, scoped);
+    }
   }
-  for (const source of [block.base, ...block.joins]) {
-    const sourceReplacements = source.lateral === true ? scoped : replacements;
-    if (sourceReplacements.size === 0) continue;
+  for (let i = 0; i < block.joins.length; i++) {
+    const join = block.joins[i];
+    if (join === undefined) continue;
+    const joinScoped = filterScopedReplacements(replacements, visibleAliasesAtJoinStep(block, i));
+    if (joinScoped.size === 0) continue;
+    join.left = replaceExpressionReferences(join.left, joinScoped);
+    join.right = replaceExpressionReferences(join.right, joinScoped);
+    if (join.on !== undefined) {
+      join.on = replaceExpressionReferences(join.on, joinScoped);
+    }
+  }
+  const visitSource = (
+    source: TableSource,
+    sourceReplacements: ReadonlyMap<string, Expression | null>,
+  ): void => {
+    if (sourceReplacements.size === 0) return;
     if (source.derived !== undefined) replacePlanReferences(source.derived, sourceReplacements);
     source.union?.blocks.forEach((member) => replacePlanReferences(member, sourceReplacements));
     if (source.windowed !== undefined) {
@@ -3750,6 +3795,18 @@ function replacePlanReferences(
       replacePlanReferences(source.recursive.base, sourceReplacements);
       replacePlanReferences(source.recursive.step, sourceReplacements);
     }
+  };
+  visitSource(block.base, replacements);
+  for (let i = 0; i < block.joins.length; i++) {
+    const join = block.joins[i];
+    if (join === undefined) continue;
+    const priorAliases = new Set([
+      block.base.alias,
+      ...block.joins.slice(0, i).map((prior) => prior.alias),
+    ]);
+    const sourceReplacements =
+      join.lateral === true ? filterScopedReplacements(replacements, priorAliases) : replacements;
+    visitSource(join, sourceReplacements);
   }
 }
 
@@ -4113,12 +4170,50 @@ function collectOutsideReferences(
   refs: string[],
 ): void {
   const scope = new Set([...outer, block.base.alias, ...block.joins.map((join) => join.alias)]);
-  forEachBlockExpression(block, (expression) =>
-    collectExpressionOutsideReferences(expression, scope, refs),
-  );
-  forEachNestedBlock(block, (nested) => {
-    collectOutsideReferences(nested, scope, refs);
-  });
+  for (const item of block.select) collectExpressionOutsideReferences(item.expression, scope, refs);
+  for (const predicate of [...block.predicates, ...block.having]) {
+    collectExpressionOutsideReferences(predicate.left, scope, refs);
+    collectExpressionOutsideReferences(predicate.right, scope, refs);
+  }
+  for (const group of block.groupBy) collectExpressionOutsideReferences(group, scope, refs);
+  for (const order of block.orderBy) {
+    collectExpressionOutsideReferences(order.expression, scope, refs);
+  }
+  for (let i = 0; i < block.joins.length; i++) {
+    const join = block.joins[i];
+    if (join === undefined) continue;
+    const joinScope = new Set([...outer, ...visibleAliasesAtJoinStep(block, i)]);
+    collectExpressionOutsideReferences(join.left, joinScope, refs);
+    collectExpressionOutsideReferences(join.right, joinScope, refs);
+    if (join.on !== undefined) {
+      collectExpressionOutsideReferences(join.on, joinScope, refs);
+    }
+  }
+  const visitSource = (source: TableSource, sourceOuter: ReadonlySet<string>): void => {
+    if (source.derived !== undefined) collectOutsideReferences(source.derived, sourceOuter, refs);
+    source.union?.blocks.forEach((member) => collectOutsideReferences(member, sourceOuter, refs));
+    if (source.windowed !== undefined) {
+      collectOutsideReferences(source.windowed.block, sourceOuter, refs);
+    }
+    if (source.recursive !== undefined) {
+      collectOutsideReferences(source.recursive.base, sourceOuter, refs);
+      collectOutsideReferences(source.recursive.step, sourceOuter, refs);
+    }
+  };
+  visitSource(block.base, outer);
+  for (let i = 0; i < block.joins.length; i++) {
+    const join = block.joins[i];
+    if (join === undefined) continue;
+    const sourceOuter =
+      join.lateral === true
+        ? new Set([
+            ...outer,
+            block.base.alias,
+            ...block.joins.slice(0, i).map((prior) => prior.alias),
+          ])
+        : outer;
+    visitSource(join, sourceOuter);
+  }
 }
 
 /** Returns every available qualified outer reference used by a correlated block. */
@@ -4128,18 +4223,20 @@ function probeOuterReferences(
   scope: ReadonlySet<string>,
   label: string,
 ): string[] {
-  const localAliases = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
-  const joinRefsOuter = (join: JoinPlan): boolean => {
+  const joinRefsOuter = (join: JoinPlan, index: number): boolean => {
+    const stepAliases = visibleAliasesAtJoinStep(block, index);
     const refs: string[] = [];
-    collectExpressionOutsideReferences(join.left, localAliases, refs);
-    collectExpressionOutsideReferences(join.right, localAliases, refs);
+    collectExpressionOutsideReferences(join.left, stepAliases, refs);
+    collectExpressionOutsideReferences(join.right, stepAliases, refs);
     if (join.on !== undefined) {
-      collectExpressionOutsideReferences(join.on, localAliases, refs);
+      collectExpressionOutsideReferences(join.on, stepAliases, refs);
     }
     return refs.some((reference) => scope.has(reference.split(".")[0] ?? ""));
   };
   if (
-    block.joins.some((join) => (join.kind === "left" || join.full === true) && joinRefsOuter(join))
+    block.joins.some(
+      (join, index) => (join.kind === "left" || join.full === true) && joinRefsOuter(join, index),
+    )
   ) {
     throw new TypeError(
       "Correlated outer references in LEFT or FULL JOIN ON of a subquery are not supported",
