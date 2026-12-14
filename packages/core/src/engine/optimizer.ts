@@ -9126,7 +9126,7 @@ function addSameSignMagnitudesCore(
           return exact;
         }
       }
-      if (!hiNearOff) {
+      if (diff > 125 && !hiNearOff) {
         // `hi.exact.den < 10^121`, so `lo < 10^(hi.exp10 - 125)` cannot carry into `10^(hi.exp10 + 1)`.
         const mantissa = Math.min(hi.mantissa, 9.999999999999998);
         const fallbackErr = roundDir !== 0 ? combineAddErrBound(hi, lo, hiDir, loDir) : undefined;
@@ -9147,7 +9147,82 @@ function addSameSignMagnitudesCore(
   return makeUnfoldedMagnitude(hi.exp10, sumMantissa, rscale, negative);
 }
 
+function isProvenRoundedLowerBound(mag: UnfoldedNumericMagnitude): boolean {
+  return (
+    mag.exact !== undefined &&
+    (effectiveRoundDir(mag) >= 0 || mag.offset !== undefined || mag.roundErr !== undefined)
+  );
+}
+
 function roundUnfoldedMagnitude(
+  inner: UnfoldedNumericMagnitude,
+  fnName: "ROUND" | "FLOOR" | "CEIL" | "TRUNC",
+  targetScale: number,
+): UnfoldedNumericMagnitude {
+  const primary = roundUnfoldedMagnitudeCore(stripLowerBound(inner), fnName, targetScale);
+  if (inner.lowerBound === undefined) return primary;
+  const lbRounded = roundUnfoldedMagnitudeCore(inner.lowerBound, fnName, targetScale);
+  return isProvenRoundedLowerBound(lbRounded)
+    ? (attachLowerBound(primary, lbRounded) ?? primary)
+    : primary;
+}
+
+function tryRoundSmallShiftExactOrLowerBound(
+  inner: UnfoldedNumericMagnitude,
+  fnName: "ROUND" | "FLOOR" | "CEIL" | "TRUNC",
+  sc: number,
+): UnfoldedNumericMagnitude | undefined {
+  if (inner.exact !== undefined && inner.exp10 + sc >= 0) {
+    const rounded = roundUnfoldedMagnitude(inner, fnName, sc);
+    if (rounded.exact !== undefined) return rounded;
+  }
+  if (
+    inner.exact === undefined &&
+    inner.lowerBound?.exact !== undefined &&
+    inner.lowerBound.exp10 + sc >= 0
+  ) {
+    const lbRounded = roundUnfoldedMagnitudeCore(inner.lowerBound, fnName, sc);
+    if (!isProvenRoundedLowerBound(lbRounded)) return undefined;
+    const outScale = Math.max(0, sc);
+    const shift = inner.exp10 + sc;
+    let primary: UnfoldedNumericMagnitude | undefined;
+    if (shift > 12) {
+      primary = roundUnfoldedMagnitudeCore(stripLowerBound(inner), fnName, sc);
+    } else if (shift >= 0) {
+      const scaled = inner.mantissa * Math.pow(10, shift);
+      let roundedScaled: number;
+      if (fnName === "TRUNC") {
+        roundedScaled = Math.trunc(scaled);
+      } else if (fnName === "FLOOR") {
+        roundedScaled = inner.negative ? Math.ceil(scaled) : Math.floor(scaled);
+      } else if (fnName === "CEIL") {
+        roundedScaled = inner.negative ? Math.floor(scaled) : Math.ceil(scaled);
+      } else {
+        roundedScaled = Math.floor(scaled + 0.5);
+      }
+      if (roundedScaled > 0) {
+        primary = makeUnfoldedMagnitude(-sc, roundedScaled, outScale, inner.negative);
+      }
+    }
+    if (primary === undefined) return undefined;
+    if (
+      primary.exp10 < lbRounded.exp10 ||
+      (primary.exp10 === lbRounded.exp10 && primary.mantissa < lbRounded.mantissa)
+    ) {
+      primary = {
+        exp10: lbRounded.exp10,
+        mantissa: lbRounded.mantissa,
+        estLog10: lbRounded.estLog10,
+        rscale: outScale,
+        negative: inner.negative,
+      };
+    }
+    return attachLowerBound(primary, lbRounded);
+  }
+  return undefined;
+}
+
+function roundUnfoldedMagnitudeCore(
   inner: UnfoldedNumericMagnitude,
   fnName: "ROUND" | "FLOOR" | "CEIL" | "TRUNC",
   targetScale: number,
@@ -9769,8 +9844,13 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
   ) {
     if (expr.arguments.length === 1) {
       const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
-      if (inner === undefined || inner.estLog10 <= 12) return undefined;
-      return roundUnfoldedMagnitude(inner, expr.name, 0);
+      if (inner !== undefined) {
+        if (inner.estLog10 > 12) {
+          return roundUnfoldedMagnitude(inner, expr.name, 0);
+        }
+        return tryRoundSmallShiftExactOrLowerBound(inner, expr.name, 0);
+      }
+      return undefined;
     }
     if (
       (expr.name === "ROUND" || expr.name === "TRUNC") &&
@@ -9785,10 +9865,7 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
           if (inner.estLog10 + Math.min(0, sc) > 12) {
             return roundUnfoldedMagnitude(inner, expr.name, sc);
           }
-          if (inner.exact !== undefined && inner.exp10 + sc >= 0) {
-            const rounded = roundUnfoldedMagnitude(inner, expr.name, sc);
-            if (rounded.exact !== undefined) return rounded;
-          }
+          return tryRoundSmallShiftExactOrLowerBound(inner, expr.name, sc);
         }
       }
     }
