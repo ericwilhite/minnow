@@ -886,35 +886,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
     }
 
-    // 8. R7 regressions: derived filtering before volatile/fallible projections, typed CASE/WHERE
-    //    arithmetic never mirrored across differing key types or unmatched zero keys, and
-    //    short-circuited COALESCE(v, CASE WHEN ...) guards
-    {
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-      try {
-        for (const stmt of ["CREATE SEQUENCE seq", ...schema]) {
-          await db.execute(stmt);
-          await pg.exec(stmt);
-        }
-        const sql =
-          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, nextval('seq')::int AS x FROM u WHERE k = 2) a WHERE a.k = t.id) RETURNING id, v";
-        const minnowRes = await db.execute(sql);
-        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
-          id: resultCell(minnowRes, r, 0),
-          v: resultCell(minnowRes, r, 1),
-        })).sort((a, b) => Number(a.id) - Number(b.id));
-        const pgRows = ((await pg.query(sql)).rows as Array<{ id: number; v: number | null }>).sort(
-          (a, b) => a.id - b.id,
-        );
-        expect(minnowRows).toEqual(pgRows);
-        expect(await executeObjects(db, "SELECT nextval('seq')::int AS n")).toEqual(
-          (await pg.query("SELECT nextval('seq')::int AS n")).rows,
-        );
-      } finally {
-        await db.close();
-      }
-    }
+    // 8. R7 & R8 regressions: plain derived pull-up (filtering/computed/fallible projections and
+    //    aggregates), typed CASE/WHERE arithmetic never mirrored across differing key types or
+    //    unmatched zero keys, and short-circuited COALESCE(v, CASE WHEN ...) / CASE guards
     for (const colType of ["double precision", "real", "numeric"] as const) {
       for (const sql of [
         "UPDATE t SET v = CASE WHEN 1 / t.id = 0 THEN (SELECT x FROM z WHERE k = t.id) ELSE v END RETURNING id, v",
@@ -947,6 +921,30 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
     await runParameterizedDiff(
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, 600 / (x - 100) AS x FROM u WHERE x <> 100) a WHERE a.k = t.id ORDER BY a.x LIMIT 1) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.val FROM (SELECT k, 600 / (x - 100) AS val FROM u) a WHERE a.k = t.id) WHERE id + 0 = 2 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.val FROM (SELECT k, x + 1 AS val FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT MAX(a.val) FROM (SELECT k, x + 1 AS val FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE CASE WHEN id = 2 THEN (SELECT 1 / (x - 100) FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE 0 END IS NULL RETURNING id",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 100) = 0 ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "SELECT t.id, CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE u.k = t.id) ELSE 0 END AS val FROM t WHERE t.v > 10 ORDER BY t.id",
       [],
     );
     await runParameterizedDiff(
@@ -1060,6 +1058,38 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM (SELECT k, x FROM u OFFSET $3) b LIMIT $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
           [1, 0, -1],
+        ],
+        [
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM (SELECT k, x FROM u LIMIT $2) b LIMIT $1) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
+          [0, -1],
+        ],
+        [
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM (SELECT k, x FROM u OFFSET $2) b LIMIT $1) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
+          [0, -1],
+        ],
+        [
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM (SELECT k, x FROM u LIMIT $2) b LIMIT $1) a WHERE a.k = t.id) RETURNING id, v",
+          [0, -1],
+        ],
+        [
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM (SELECT k, x FROM u OFFSET $2) b LIMIT $1) a WHERE a.k = t.id) RETURNING id, v",
+          [0, -1],
+        ],
+        [
+          "DELETE FROM t WHERE CASE WHEN id = 2 THEN (SELECT x FROM u WHERE k = t.id AND nextval('seq') = 1) ELSE 0 END IS NULL RETURNING id",
+          [],
+        ],
+        [
+          "DELETE FROM t WHERE CASE WHEN id = 2 THEN EXISTS (SELECT 1 FROM u WHERE k = t.id AND nextval('seq') = 1) ELSE FALSE END RETURNING id",
+          [],
+        ],
+        [
+          "UPDATE t SET v = (SELECT a.val FROM (SELECT k, nextval('seq')::int AS val FROM u) a WHERE a.k = t.id) WHERE id + 0 = 2 RETURNING id, v",
+          [],
+        ],
+        [
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, nextval('seq')::int AS x FROM u WHERE k = 2) a WHERE a.k = t.id) RETURNING id, v",
+          [],
         ],
       ] as const) {
         await expect(

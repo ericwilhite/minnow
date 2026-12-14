@@ -112,6 +112,7 @@ type NextAlias = (() => string) & {
   readonly resolvedNames: boolean;
   probeJoinFloor?: number | undefined;
   inConditional?: boolean | undefined;
+  extraProbePredicates?: Predicate[] | undefined;
   activeSubqueries?: Set<CompiledQuery> | undefined;
 };
 
@@ -2564,29 +2565,68 @@ function rewriteCorrelatedExpression(
     return expression;
   }
   if (expression.kind === "case") {
-    const withConditional = <T>(conditional: boolean, run: () => T): T => {
+    const outerWasConditional = nextAlias.inConditional === true;
+    const priorWhens: Expression[] = [];
+    const canHoistGuard = (expr: Expression): boolean =>
+      declaredTypesActive() &&
+      !outerWasConditional &&
+      !expressionHasAnySubquery(expr) &&
+      !expressionHasVolatileOrSequenceCall(expr);
+    const buildGuardedPredicate = (target: Expression): Predicate | undefined => {
+      if (!canHoistGuard(target) || priorWhens.some((prior) => !canHoistGuard(prior))) {
+        return undefined;
+      }
+      return {
+        left:
+          priorWhens.length === 0
+            ? clonePlanTree(target)
+            : {
+                kind: "case",
+                branches: priorWhens.map((prior) => ({
+                  when: clonePlanTree(prior),
+                  then: { kind: "literal", value: false },
+                })),
+                otherwise: clonePlanTree(target),
+              },
+        operator: "IS TRUE",
+        right: { kind: "literal", value: true },
+      };
+    };
+    const withBranchGuard = <T>(
+      conditional: boolean,
+      predicate: Predicate | undefined,
+      run: () => T,
+    ): T => {
       const previousConditional = nextAlias.inConditional;
+      const previousExtras = nextAlias.extraProbePredicates;
       if (conditional) nextAlias.inConditional = true;
+      if (predicate !== undefined) {
+        nextAlias.extraProbePredicates = [...(previousExtras ?? []), predicate];
+      }
       try {
         return run();
       } finally {
         nextAlias.inConditional = previousConditional;
+        nextAlias.extraProbePredicates = previousExtras;
       }
     };
-    let seenBranch = false;
     for (const branch of expression.branches) {
-      branch.when = withConditional(seenBranch, () =>
-        rewriteCorrelatedExpression(block, branch.when, scope, nextAlias),
+      branch.when = withBranchGuard(
+        priorWhens.length > 0,
+        priorWhens.length > 0 ? buildGuardedPredicate({ kind: "literal", value: true }) : undefined,
+        () => rewriteCorrelatedExpression(block, branch.when, scope, nextAlias),
       );
-      branch.then = withConditional(true, () =>
+      branch.then = withBranchGuard(true, buildGuardedPredicate(branch.when), () =>
         rewriteCorrelatedExpression(block, branch.then, scope, nextAlias),
       );
-      seenBranch = true;
+      priorWhens.push(branch.when);
     }
     if (expression.otherwise !== undefined) {
       const otherwise = expression.otherwise;
-      expression.otherwise = withConditional(true, () =>
-        rewriteCorrelatedExpression(block, otherwise, scope, nextAlias),
+      expression.otherwise = withBranchGuard(
+        true,
+        priorWhens.length > 0 ? buildGuardedPredicate({ kind: "literal", value: true }) : undefined,
+        () => rewriteCorrelatedExpression(block, otherwise, scope, nextAlias),
       );
     }
     return expression;
@@ -2629,6 +2669,11 @@ function decorrelatePredicate(
     if (node.negated) negated = !negated;
     const rawInner = node.block;
     if (!blockReferencesOutside(rawInner)) return undefined;
+    if (declaredTypesActive() && blockHasVolatileOrSequenceCall(rawInner)) {
+      throw new TypeError(
+        "Correlated subqueries with volatile or sequence expressions are not supported",
+      );
+    }
     // Preserve the original EXISTS block so native lowering validates its FROM, WHERE, nested
     // subqueries, and projection types even after decorrelation/shortcutting drops them.
     recordDiscardedExists(block, clonePlanTree(rawInner));
@@ -2702,6 +2747,11 @@ function decorrelatePredicate(
         ? rewriteUncorrelatedIn(block, predicate, inner, nextAlias)
         : undefined;
     }
+    if (declaredTypesActive() && blockHasVolatileOrSequenceCall(inner)) {
+      throw new TypeError(
+        "Correlated subqueries with volatile or sequence expressions are not supported",
+      );
+    }
     rejectGroupedInner(inner, "IN");
     rejectCorrelatedLimitOffset(inner, "IN");
     const item = inner.select[0];
@@ -2762,6 +2812,11 @@ function decorrelatePredicate(
   if (quantified !== undefined && predicate.right.kind === "subquery") {
     const inner = predicate.right.block;
     if (!blockReferencesOutside(inner)) return undefined;
+    if (declaredTypesActive() && blockHasVolatileOrSequenceCall(inner)) {
+      throw new TypeError(
+        "Correlated subqueries with volatile or sequence expressions are not supported",
+      );
+    }
     rejectGroupedInner(inner, "ANY/ALL");
     rejectCorrelatedLimitOffset(inner, "ANY/ALL");
     const item = inner.select[0];
@@ -3098,6 +3153,11 @@ function decorrelateQuantifiedExpression(
   nextAlias: NextAlias,
   label: "IN" | "ANY/ALL",
 ): Expression {
+  if (declaredTypesActive() && blockHasVolatileOrSequenceCall(inner)) {
+    throw new TypeError(
+      "Correlated subqueries with volatile or sequence expressions are not supported",
+    );
+  }
   rejectGroupedInner(inner, label);
   rejectCorrelatedLimitOffset(inner, label);
   const item = inner.select[0];
@@ -3116,6 +3176,7 @@ function decorrelateQuantifiedExpression(
     nextAlias.resolvedNames,
     nextAlias.probeJoinFloor,
     nextAlias.activeSubqueries,
+    nextAlias.extraProbePredicates,
   );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, outerExpressions);
@@ -3256,6 +3317,11 @@ function decorrelateScalarSubquery(
   const inner = subquery.block;
   const passthrough = scalarPassthrough(inner);
   if (passthrough !== undefined) return passthrough;
+  if (declaredTypesActive() && blockHasVolatileOrSequenceCall(inner)) {
+    throw new TypeError(
+      "Correlated scalar subqueries with volatile or sequence expressions are not supported",
+    );
+  }
   // Native JSON result typing must precede an empty correlated-input fallback.
   // Hoist a literal COALESCE fallback around the existing scalar aggregate rewrite;
   // resolving COALESCE(NULL, '[]') alone would incorrectly settle it as TEXT.
@@ -3293,6 +3359,9 @@ function decorrelateScalarSubquery(
     (inner.limit !== undefined && inner.limit < 1) ||
     (inner.offset !== undefined && inner.offset > 0) ||
     blockHasRowWindow(inner) ||
+    (declaredTypesActive() &&
+      (inner.base.derived !== undefined ||
+        inner.joins.some((join) => join.derived !== undefined))) ||
     !canExtractCorrelation(inner, scope, "scalar", true)
   ) {
     return decorrelateGeneralScalar(block, inner, scope, nextAlias);
@@ -3573,12 +3642,136 @@ function decorrelateGeneralScalar(
   }
   if (
     declaredTypesActive() &&
-    blockHasRowWindow(rows) &&
     (blockHasVolatileOrSequenceCall(rows) || expressionHasVolatileOrSequenceCall(shape.expression))
   ) {
     throw new TypeError(
-      "Correlated subqueries with volatile or sequence expressions and LIMIT/OFFSET are not supported",
+      "Correlated scalar subqueries with volatile or sequence expressions are not supported",
     );
+  }
+  if (declaredTypesActive()) {
+    const checkNestedParamBounds = (nested: CompiledQuery, depth: number): void => {
+      if (nested.sql === "(correlation probes)") return;
+      if (
+        depth > 0 &&
+        (nested.limitParameter !== undefined || nested.offsetParameter !== undefined)
+      ) {
+        throw new TypeError(
+          "Nested parameterized LIMIT or OFFSET inside a correlated scalar subquery is not supported",
+        );
+      }
+      const nextDepth = depth + (blockHasRowWindow(nested) ? 1 : 0);
+      for (const source of [nested.base, ...nested.joins]) {
+        if (source.derived !== undefined) checkNestedParamBounds(source.derived, nextDepth);
+        if (source.union !== undefined) {
+          for (const member of source.union.blocks) checkNestedParamBounds(member, nextDepth);
+        }
+        if (source.windowed !== undefined) {
+          checkNestedParamBounds(source.windowed.block, nextDepth);
+        }
+      }
+    };
+    for (const source of [rows.base, ...rows.joins]) {
+      if (source.derived !== undefined) checkNestedParamBounds(source.derived, 0);
+      if (source.union !== undefined) {
+        for (const member of source.union.blocks) checkNestedParamBounds(member, 0);
+      }
+      if (source.windowed !== undefined) checkNestedParamBounds(source.windowed.block, 0);
+    }
+  }
+  // Pull up plain derived base tables into `rows` (matching PostgreSQL subquery pull-up) so
+  // `deferInnerEval` filters by surviving outer correlation keys BEFORE evaluating derived WHERE
+  // predicates or fallible derived projections (e.g. `1/(x-100)` or `600/(x-100)`).
+  if (
+    declaredTypesActive() &&
+    nextAlias.resolvedNames &&
+    shape.windowDerived === undefined &&
+    !expressionHasAnySubquery(shape.expression)
+  ) {
+    const predicateReferencesComputedDerived = (
+      expr: Expression,
+      derivedAlias: string,
+      derived: CompiledQuery,
+    ): boolean => {
+      if (expr.kind === "column") {
+        const parts = expr.reference.split(".");
+        if (parts.length === 2 && parts[0] !== derivedAlias) return false;
+        const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
+        const match = derived.select.find((item) => derivedOutputLabel(item.alias) === name);
+        return (
+          match !== undefined &&
+          match.expression.kind !== "column" &&
+          match.expression.kind !== "literal"
+        );
+      }
+      return childExpressions(expr).some((child) =>
+        predicateReferencesComputedDerived(child, derivedAlias, derived),
+      );
+    };
+    while (
+      rows.joins.length === 0 &&
+      rows.base.derived !== undefined &&
+      rows.base.columnAliases === undefined &&
+      !rows.predicates.some(
+        (pred) => expressionHasAnySubquery(pred.left) || expressionHasAnySubquery(pred.right),
+      ) &&
+      !rows.orderBy.some((order) => expressionHasAnySubquery(order.expression))
+    ) {
+      const derived = rows.base.derived;
+      const derivedAlias = rows.base.alias;
+      if (
+        blockHasRowWindow(derived) ||
+        derived.groupBy.length > 0 ||
+        derived.having.length > 0 ||
+        derived.distinctWildcard === true ||
+        derived.pendingSelectShape?.distinct === true ||
+        derived.joins.some((join) => join.full === true) ||
+        derived.select.some(
+          (item) =>
+            item.expression.kind === "wildcard" ||
+            containsAggregateOrWindow(item.expression) ||
+            expressionHasAnySubquery(item.expression),
+        ) ||
+        derived.predicates.some(
+          (pred) => expressionHasAnySubquery(pred.left) || expressionHasAnySubquery(pred.right),
+        )
+      ) {
+        break;
+      }
+      const derivedSources = [derived.base.alias, ...derived.joins.map((join) => join.alias)];
+      if (derivedSources.some((alias) => scope.has(alias))) break;
+      if (
+        derived.predicates.length > 0 &&
+        rows.predicates.some(
+          (pred) =>
+            predicateReferencesComputedDerived(pred.left, derivedAlias, derived) ||
+            predicateReferencesComputedDerived(pred.right, derivedAlias, derived),
+        )
+      ) {
+        break;
+      }
+      const inline = (expr: Expression): Expression =>
+        inlineDerivedProjection(expr, derivedAlias, derived, true);
+      const nextOrderBy = rows.orderBy.map((order) => ({
+        ...order,
+        expression: inline(scalarOrderExpression(order.expression, rows)),
+      }));
+      const nextSelect = rows.select.map((item) => ({
+        ...item,
+        expression: inline(item.expression),
+      }));
+      const nextShapeExpr = inline(shape.expression);
+      const nextOuterPreds = rows.predicates.map((pred) => ({
+        ...pred,
+        left: inline(pred.left),
+        right: inline(pred.right),
+      }));
+      rows.base = derived.base;
+      rows.joins = derived.joins;
+      rows.select = nextSelect;
+      rows.orderBy = nextOrderBy;
+      rows.predicates = [...derived.predicates, ...nextOuterPreds];
+      shape.expression = nextShapeExpr;
+    }
   }
   const inlinedShapeExpression =
     shape.windowDerived === undefined
@@ -3630,6 +3823,7 @@ function decorrelateGeneralScalar(
     nextAlias.resolvedNames,
     nextAlias.probeJoinFloor,
     nextAlias.activeSubqueries,
+    nextAlias.extraProbePredicates,
   );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, outerExpressions);
@@ -3828,84 +4022,6 @@ function decorrelateGeneralScalar(
     : shape.windowDerived !== undefined && !expressionHasAnySubquery(shape.expression)
       ? projectAfterWindow(shape.expression)
       : project(shape.expression, correlationValueAlias());
-
-  // Lift predicates out of plain derived base tables into `rows.predicates` so they run AFTER
-  // the correlation join (matching PostgreSQL subquery pull-up and preventing eager 22012 on
-  // unmatched inner rows such as `FROM (SELECT k, x FROM u WHERE 1/(x-100)=0) a WHERE a.k=t.id`).
-  if (
-    declaredTypesActive() &&
-    rows.base.derived !== undefined &&
-    rows.base.columnAliases === undefined &&
-    rows.joins.every((join) => join.kind === "inner")
-  ) {
-    let liftedSeq = 0;
-    const liftFromDerived = (source: TableSource, targetPredicates: Predicate[]): void => {
-      const derived = source.derived;
-      if (
-        derived === undefined ||
-        source.columnAliases !== undefined ||
-        blockHasRowWindow(derived) ||
-        derived.groupBy.length > 0 ||
-        derived.having.length > 0 ||
-        derived.distinctWildcard === true ||
-        derived.pendingSelectShape?.distinct === true ||
-        derived.select.some(
-          (item) => item.expression.kind !== "column" && item.expression.kind !== "literal",
-        )
-      ) {
-        return;
-      }
-      if (
-        derived.base.derived !== undefined &&
-        derived.joins.every((join) => join.kind === "inner")
-      ) {
-        liftFromDerived(derived.base, derived.predicates);
-      }
-      if (derived.predicates.length === 0) return;
-      const derivedSources = new Set([
-        derived.base.alias,
-        ...derived.joins.map((join) => join.alias),
-      ]);
-      const liftedCols = new Map<string, string>();
-      const remapCol = (expr: Expression): Expression => {
-        if (expr.kind === "column") {
-          const dot = expr.reference.indexOf(".");
-          if (dot >= 0 && !derivedSources.has(expr.reference.slice(0, dot))) {
-            return expr;
-          }
-          let alias = liftedCols.get(expr.reference);
-          if (alias === undefined) {
-            alias = correlationInputAlias(200000 + liftedSeq++);
-            liftedCols.set(expr.reference, alias);
-            derived.select.push({ expression: clonePlanTree(expr), alias });
-          }
-          return { kind: "column", reference: `${source.alias}.${alias}` };
-        }
-        return mapChildExpressions(expr, remapCol);
-      };
-      const remaining: Predicate[] = [];
-      for (const pred of derived.predicates) {
-        if (
-          expressionHasAnySubquery(pred.left) ||
-          expressionHasAnySubquery(pred.right) ||
-          expressionHasVolatileOrSequenceCall(pred.left) ||
-          expressionHasVolatileOrSequenceCall(pred.right) ||
-          containsAggregateOrWindow(pred.left) ||
-          containsAggregateOrWindow(pred.right)
-        ) {
-          remaining.push(pred);
-          continue;
-        }
-        targetPredicates.push({
-          ...pred,
-          left: remapCol(pred.left),
-          right: remapCol(pred.right),
-        });
-      }
-      derived.predicates = remaining;
-    };
-    liftFromDerived(rows.base, rows.predicates);
-  }
 
   // Short-circuit inner predicates and projections when LIMIT is 0 or negative (or OFFSET is
   // negative), wrapping inner predicates in CASE so vectorized AND / scan pushdown cannot evaluate
@@ -5048,6 +5164,11 @@ function decorrelateExistsExpression(
   nextAlias: NextAlias,
 ): Expression {
   const rawInner = exists.block;
+  if (declaredTypesActive() && blockHasVolatileOrSequenceCall(rawInner)) {
+    throw new TypeError(
+      "Correlated subqueries with volatile or sequence expressions are not supported",
+    );
+  }
   recordDiscardedExists(block, clonePlanTree(rawInner));
   const inner = unwrapExistsBlock(rawInner);
   const answered = decorrelateAggregateExists(block, inner, exists.negated, scope, nextAlias, true);
@@ -5170,6 +5291,7 @@ function decorrelateExistsWithProbes(
     nextAlias.resolvedNames,
     nextAlias.probeJoinFloor,
     nextAlias.activeSubqueries,
+    nextAlias.extraProbePredicates,
   );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, references);
@@ -5428,14 +5550,49 @@ function joinHasVolatileOrSequence(join: JoinPlan): boolean {
   return join.on !== undefined && expressionHasVolatileOrSequenceCall(join.on);
 }
 
+function isFallibleFreeExpression(expression: Expression): boolean {
+  switch (expression.kind) {
+    case "literal":
+    case "parameter":
+    case "column":
+      return true;
+    case "list":
+      return expression.items.every(isFallibleFreeExpression);
+    case "not":
+      return isFallibleFreeExpression(expression.operand);
+    case "condition":
+    case "logical":
+      return (
+        isFallibleFreeExpression(expression.left) && isFallibleFreeExpression(expression.right)
+      );
+    case "case":
+      return (
+        expression.branches.every(
+          (branch) =>
+            isFallibleFreeExpression(branch.when) && isFallibleFreeExpression(branch.then),
+        ) &&
+        (expression.otherwise === undefined || isFallibleFreeExpression(expression.otherwise))
+      );
+    default:
+      return false;
+  }
+}
+
 function outerProbeBlockWithMeta(
   block: CompiledQuery,
   outerExpressions: readonly Expression[],
   resolvedNames: boolean,
   minLastSource = 0,
   activeSubqueries?: ReadonlySet<CompiledQuery>,
+  extraPredicates: readonly Predicate[] = [],
 ): { probes: CompiledQuery; skippedVolatileFilter: boolean } {
-  const prefix = outerProbePrefix(block, outerExpressions, resolvedNames, minLastSource);
+  const prefix = outerProbePrefix(
+    block,
+    outerExpressions,
+    resolvedNames,
+    minLastSource,
+    extraPredicates,
+  );
   const retainedJoins = block.joins.slice(0, prefix.lastSource);
   if (
     declaredTypesActive() &&
@@ -5447,6 +5604,23 @@ function outerProbeBlockWithMeta(
       "Correlated subqueries over volatile or sequence FROM sources are not supported",
     );
   }
+  const baseProbes = probePredicates(block, prefix.retained, prefix.retainsAll, activeSubqueries);
+  const allOuterKept =
+    !prefix.skippedVolatileFilter && baseProbes.length === block.predicates.length;
+  const safeExtras = extraPredicates
+    .filter(
+      (predicate) =>
+        probeSafeExpression(predicate.left, prefix.retained, prefix.retainsAll, activeSubqueries) &&
+        probeSafeExpression(
+          predicate.right,
+          prefix.retained,
+          prefix.retainsAll,
+          activeSubqueries,
+        ) &&
+        (allOuterKept ||
+          (isFallibleFreeExpression(predicate.left) && isFallibleFreeExpression(predicate.right))),
+    )
+    .map((predicate) => clonePlanTree(predicate));
   const expressions = outerExpressions.map((expression) => clonePlanTree(expression));
   return {
     probes: {
@@ -5457,7 +5631,7 @@ function outerProbeBlockWithMeta(
         expression,
         alias: correlationProbeAlias(index),
       })),
-      predicates: probePredicates(block, prefix.retained, prefix.retainsAll, activeSubqueries),
+      predicates: [...baseProbes, ...safeExtras],
       groupBy: expressions,
       having: [],
       orderBy: [],
@@ -5472,6 +5646,7 @@ function outerProbeBlockForExpressions(
   resolvedNames: boolean,
   minLastSource = 0,
   activeSubqueries?: ReadonlySet<CompiledQuery>,
+  extraPredicates: readonly Predicate[] = [],
 ): CompiledQuery {
   return outerProbeBlockWithMeta(
     block,
@@ -5479,6 +5654,7 @@ function outerProbeBlockForExpressions(
     resolvedNames,
     minLastSource,
     activeSubqueries,
+    extraPredicates,
   ).probes;
 }
 
@@ -5509,6 +5685,7 @@ function outerProbePrefix(
   outerExpressions: readonly Expression[],
   resolvedNames: boolean,
   minLastSource = 0,
+  extraPredicates: readonly Predicate[] = [],
 ): {
   lastSource: number;
   retained: ReadonlySet<string>;
@@ -5557,7 +5734,7 @@ function outerProbePrefix(
     return join.on !== undefined && expressionHasStatementScoped(join.on);
   };
   const predicateAliases = new Set<string>();
-  for (const predicate of block.predicates) {
+  for (const predicate of [...block.predicates, ...extraPredicates]) {
     for (const alias of expressionAliases(predicate.left)) predicateAliases.add(alias);
     for (const alias of expressionAliases(predicate.right)) predicateAliases.add(alias);
   }
