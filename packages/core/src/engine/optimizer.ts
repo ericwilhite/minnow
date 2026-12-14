@@ -6368,12 +6368,15 @@ function approxLnAbsDecimal(dec: ExactDecimal): {
     if (abs === unit) return { ln: 0, log10AbsLn: -Infinity };
     const diff = abs > unit ? abs - unit : unit - abs;
     const log10Delta = approxLog10AbsDecimal({ coeff: diff, scale: dec.scale });
-    const delta = Math.pow(10, log10Delta);
-    if (log10Delta < -6) {
-      return { ln: abs > unit ? delta : -delta, log10AbsLn: log10Delta };
+    if (log10Delta < -300) {
+      return { ln: 0, log10AbsLn: log10Delta };
     }
-    const lnVal = Math.log(abs > unit ? 1 + delta : 1 - delta);
-    return { ln: lnVal, log10AbsLn: Math.log10(Math.abs(lnVal)) };
+    const delta = Math.pow(10, log10Delta);
+    const lnVal = Math.log1p(abs > unit ? delta : -delta);
+    return {
+      ln: lnVal,
+      log10AbsLn: log10Delta < -6 ? log10Delta : Math.log10(Math.abs(lnVal)),
+    };
   }
   const lnVal = approxLog10AbsDecimal(dec) * Math.LN10;
   return { ln: lnVal, log10AbsLn: Math.log10(Math.abs(lnVal)) };
@@ -7108,13 +7111,24 @@ type LogOperandKind =
   | "pos_inf"
   | "neg_inf"
   | "non_pos"
+  | "unit_open"
   | "one"
-  | "finite"
+  | "gt_one"
   | "non_null_finite"
   | "unknown";
 
+function isPositiveNotOneKind(k: LogOperandKind): boolean {
+  return k === "unit_open" || k === "gt_one";
+}
+
+function isPositiveFiniteKind(k: LogOperandKind): boolean {
+  return k === "unit_open" || k === "one" || k === "gt_one";
+}
+
 function isKnownFiniteNumericKind(k: LogOperandKind): boolean {
-  return k === "non_pos" || k === "one" || k === "finite" || k === "non_null_finite";
+  return (
+    k === "non_pos" || k === "unit_open" || k === "one" || k === "gt_one" || k === "non_null_finite"
+  );
 }
 
 function exactDecimalIntegerValue(dec: ExactDecimal): bigint | undefined {
@@ -7148,12 +7162,13 @@ function classifyConstantNumericValue(val: ConstantValue): LogOperandKind {
   if (val.kind === "int") {
     if (val.value <= 0n) return "non_pos";
     if (val.value === 1n) return "one";
-    return "finite";
+    return "gt_one";
   }
   if (val.kind === "numeric") {
     if (val.value.coeff <= 0n) return "non_pos";
-    if (val.value.coeff === 10n ** BigInt(val.value.scale)) return "one";
-    return "finite";
+    const unit = 10n ** BigInt(val.value.scale);
+    if (val.value.coeff === unit) return "one";
+    return val.value.coeff < unit ? "unit_open" : "gt_one";
   }
   if (val.kind === "float") {
     if (Number.isNaN(val.value)) return "nan";
@@ -7161,7 +7176,7 @@ function classifyConstantNumericValue(val: ConstantValue): LogOperandKind {
     if (val.value === -Infinity) return "neg_inf";
     if (val.value <= 0) return "non_pos";
     if (val.value === 1) return "one";
-    return "finite";
+    return val.value < 1 ? "unit_open" : "gt_one";
   }
   if (val.kind === "text" && val.unknown === true) {
     const special = classifyNumericSpecialText(val.value);
@@ -7170,6 +7185,50 @@ function classifyConstantNumericValue(val: ConstantValue): LogOperandKind {
     if (conv.ok) return classifyConstantNumericValue(conv.val);
   }
   return "unknown";
+}
+
+/**
+ * Coarse positive float approximation for comparing unfolded constant math expressions against
+ * safe interior thresholds (e.g. `EXP(1.0) >= 2`, `LN(10.0) > 1`, `EXP(1e-16) < 1.49`).
+ */
+function approxPositiveExprFloat(expression: Expression, memo: ConstEvalMemo): number | undefined {
+  const expr = unwrapGuardedExpression(expression);
+  const ev = tryEvalSafeConstant(expr, memo);
+  if (ev.ok) {
+    const fl = constantAsFloat8(ev.val);
+    return fl !== undefined && Number.isFinite(fl) && fl > 0 ? fl : undefined;
+  }
+  if (ev.mayError) return undefined;
+  const mag = unfoldedNumericExpOrPowerMagnitude(expr, memo);
+  if (mag !== undefined) {
+    if (mag.estLog10 > 300) return Number.MAX_VALUE;
+    if (mag.estLog10 < -300) return 0;
+    return Math.pow(10, mag.estLog10);
+  }
+  if (expr.kind === "call" && expr.arguments[0] !== undefined) {
+    const a = approxPositiveExprFloat(expr.arguments[0], memo);
+    if (a === undefined || a <= 0) return undefined;
+    if (expr.name === "LN") {
+      const v = Math.log(a);
+      return Number.isFinite(v) && v > 0 ? v : undefined;
+    }
+    if (expr.name === "LOG10" || (expr.name === "LOG" && expr.arguments.length === 1)) {
+      const v = Math.log10(a);
+      return Number.isFinite(v) && v > 0 ? v : undefined;
+    }
+    if (expr.name === "LOG" && expr.arguments.length === 2 && expr.arguments[1] !== undefined) {
+      const b = approxPositiveExprFloat(expr.arguments[1], memo);
+      if (b === undefined || b <= 0 || a === 1) return undefined;
+      const v = Math.log(b) / Math.log(a);
+      return Number.isFinite(v) && v > 0 ? v : undefined;
+    }
+    if (expr.name === "SQRT") return Math.sqrt(a);
+    if (expr.name === "ROUND" && expr.arguments.length === 1) return Math.round(a);
+    if (expr.name === "FLOOR" && expr.arguments.length === 1) return Math.floor(a);
+    if (expr.name === "CEIL" && expr.arguments.length === 1) return Math.ceil(a);
+    if (expr.name === "TRUNC" && expr.arguments.length === 1) return Math.trunc(a);
+  }
+  return undefined;
 }
 
 /**
@@ -7356,7 +7415,14 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       if (k === "nan") return "nan";
       if (k === "pos_inf") return "pos_inf";
       if (k === "one") return "one";
-      if (k === "finite") return "non_null_finite";
+      if (k === "gt_one") {
+        const v = approxPositiveExprFloat(expr.arguments[0], memo);
+        return v !== undefined && v > 1.000000001 ? "gt_one" : "non_null_finite";
+      }
+      if (k === "unit_open") {
+        const v = approxPositiveExprFloat(expr.arguments[0], memo);
+        return v !== undefined && v < 0.999999999 ? "unit_open" : "non_null_finite";
+      }
       return "unknown";
     }
     if (
@@ -7369,15 +7435,37 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
         if (bk === "null" || xk === "null") return "null";
         if (bk === "unknown" || xk === "unknown") return "unknown";
         if (bk === "nan" || xk === "nan") return "nan";
-        if (bk === "finite" && (xk === "one" || xk === "finite")) return "non_null_finite";
         if (bk === "one" && xk === "pos_inf") return "pos_inf";
+        if (isPositiveNotOneKind(bk) && isPositiveFiniteKind(xk)) {
+          if (xk === "one") return "non_pos";
+          if ((bk === "gt_one" && xk === "unit_open") || (bk === "unit_open" && xk === "gt_one")) {
+            return "non_pos";
+          }
+          const bVal = approxPositiveExprFloat(expr.arguments[0], memo);
+          const xVal = approxPositiveExprFloat(expr.arguments[1], memo);
+          if (bVal !== undefined && xVal !== undefined && bVal > 0 && xVal > 0 && bVal !== 1) {
+            const ratio = Math.log(xVal) / Math.log(bVal);
+            if (ratio > 1.001) return "gt_one";
+            if (ratio > 0.001 && ratio < 0.999) return "unit_open";
+          }
+          return "non_null_finite";
+        }
         return "unknown";
       }
       const k = classifyLogOperand(expr.arguments[0], memo);
       if (k === "null") return "null";
       if (k === "nan") return "nan";
       if (k === "pos_inf") return "pos_inf";
-      if (k === "one" || k === "finite") return "non_null_finite";
+      if (k === "one" || k === "unit_open") return "non_pos";
+      if (k === "gt_one") {
+        const v = approxPositiveExprFloat(expr.arguments[0], memo);
+        const threshold = expr.name === "LN" ? Math.E : 10;
+        if (v !== undefined) {
+          if (v > threshold * 1.001) return "gt_one";
+          if (v < threshold * 0.999) return "unit_open";
+        }
+        return "non_null_finite";
+      }
       return "unknown";
     }
     if (
@@ -7437,14 +7525,14 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
                 return "unknown";
               }
               const rscale = pgTranscendentalDisplayScale(estLog10, aDec.scale, bDec.scale);
-              if (estLog10 < -(rscale + 0.31)) return "non_pos";
-              if (estLog10 <= -(rscale + 0.29)) return "non_null_finite";
+              if (estLog10 < -(rscale + 0.3011)) return "non_pos";
+              if (estLog10 <= -(rscale + 0.3009)) return "non_null_finite";
               if (isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec)) return "non_pos";
               const log10AbsB = approxLog10AbsDecimal(bDec);
               const log10AbsLn = log10AbsB + lnA.log10AbsLn;
-              if (log10AbsLn < -(rscale + 0.31)) return "one";
-              if (log10AbsLn <= -(rscale + 0.29)) return "non_null_finite";
-              return "finite";
+              if (log10AbsLn < -(rscale + 0.3011)) return "one";
+              if (log10AbsLn <= -(rscale + 0.3009)) return "non_null_finite";
+              return estLn > 0 ? "gt_one" : "unit_open";
             }
           }
           return "unknown";
@@ -7466,7 +7554,7 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
           if (Number.isFinite(p) && (p !== 0 || af === 0)) {
             if (p <= 0) return "non_pos";
             if (p === 1) return "one";
-            return "finite";
+            return p < 1 ? "unit_open" : "gt_one";
           }
         }
       }
@@ -7488,12 +7576,12 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
             if (fl >= PG_EXP_OVERFLOW_LN) return "unknown";
             const estLog10 = fl / Math.LN10;
             const rscale = pgTranscendentalDisplayScale(estLog10, ev.val.value.scale);
-            if (estLog10 < -(rscale + 0.31)) return "non_pos";
-            if (estLog10 <= -(rscale + 0.29)) return "non_null_finite";
+            if (estLog10 < -(rscale + 0.3011)) return "non_pos";
+            if (estLog10 <= -(rscale + 0.3009)) return "non_null_finite";
             const log10AbsV = approxLog10AbsDecimal(ev.val.value);
-            if (log10AbsV < -(rscale + 0.31)) return "one";
-            if (log10AbsV <= -(rscale + 0.29)) return "non_null_finite";
-            return "finite";
+            if (log10AbsV < -(rscale + 0.3011)) return "one";
+            if (log10AbsV <= -(rscale + 0.3009)) return "non_null_finite";
+            return ev.val.value.coeff > 0n ? "gt_one" : "unit_open";
           }
           return "unknown";
         }
@@ -7504,7 +7592,8 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
         if (fl.ok && fl.val.kind === "float") {
           const r = Math.exp(fl.val.value);
           if (Number.isFinite(r) && r !== 0) {
-            return r === 1 ? "one" : "finite";
+            if (r === 1) return "one";
+            return r < 1 ? "unit_open" : "gt_one";
           }
         }
       }
@@ -7538,6 +7627,42 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       if (kinds.includes("unknown")) return "unknown";
       if (kinds.includes("nan")) return "nan";
       if (kinds.every(isKnownFiniteNumericKind)) {
+        const k0 = kinds[0];
+        if (expr.name === "SIGN" && expr.arguments.length === 1) {
+          if (k0 !== undefined && isPositiveFiniteKind(k0)) return "one";
+          return "non_null_finite";
+        }
+        if (expr.arguments.length === 1 && expr.arguments[0] !== undefined && k0 !== undefined) {
+          if (expr.name === "CEIL") {
+            if (k0 === "unit_open" || k0 === "one") return "one";
+            if (k0 === "gt_one") return "gt_one";
+          } else if (expr.name === "FLOOR" || expr.name === "TRUNC") {
+            if (k0 === "unit_open") return "non_pos";
+            if (k0 === "one") return "one";
+            if (k0 === "gt_one") {
+              const v = approxPositiveExprFloat(expr.arguments[0], memo);
+              if (v !== undefined) {
+                if (v >= 2.001) return "gt_one";
+                if (v < 1.999) return "one";
+              }
+            }
+          } else if (expr.name === "ROUND") {
+            if (k0 === "one") return "one";
+            if (k0 === "unit_open") {
+              const v = approxPositiveExprFloat(expr.arguments[0], memo);
+              if (v !== undefined) {
+                if (v < 0.499) return "non_pos";
+                if (v > 0.501) return "one";
+              }
+            } else if (k0 === "gt_one") {
+              const v = approxPositiveExprFloat(expr.arguments[0], memo);
+              if (v !== undefined) {
+                if (v >= 1.501) return "gt_one";
+                if (v < 1.499) return "one";
+              }
+            }
+          }
+        }
         return "non_null_finite";
       }
       if (
@@ -7569,12 +7694,15 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
         if (nonNull.includes("nan")) return "nan";
         if (nonNull.includes("pos_inf")) return "pos_inf";
         if (nonNull.every((k) => k === "neg_inf")) return "neg_inf";
-        return "finite";
+        if (nonNull.includes("gt_one")) return "gt_one";
+        if (nonNull.every((k) => k === "unit_open")) return "unit_open";
+        return "non_null_finite";
       }
       if (nonNull.every((k) => k === "nan")) return "nan";
       if (nonNull.includes("neg_inf")) return "neg_inf";
       if (nonNull.every((k) => k === "pos_inf" || k === "nan")) return "pos_inf";
-      return "finite";
+      if (nonNull.every((k) => k === "gt_one" || k === "pos_inf" || k === "nan")) return "gt_one";
+      return "non_null_finite";
     }
   }
   return "unknown";
@@ -7650,12 +7778,28 @@ function unfoldedNumericExpOrPowerMagnitude(
       expr.name === "FLOOR" ||
       expr.name === "CEIL" ||
       expr.name === "TRUNC") &&
-    expr.arguments.length === 1 &&
     expr.arguments[0] !== undefined
   ) {
-    const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
-    if (inner === undefined || inner.estLog10 <= 0) return undefined;
-    return { estLog10: inner.estLog10, rscale: 0 };
+    if (expr.arguments.length === 1) {
+      const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
+      if (inner === undefined || inner.estLog10 <= 0) return undefined;
+      return { estLog10: inner.estLog10, rscale: 0 };
+    }
+    if (
+      (expr.name === "ROUND" || expr.name === "TRUNC") &&
+      expr.arguments.length === 2 &&
+      expr.arguments[1] !== undefined
+    ) {
+      const sEv = tryEvalSafeConstant(expr.arguments[1], memo);
+      if (sEv.ok && sEv.val.kind === "int" && intFitsType(sEv.val.value, "int4")) {
+        const sc = Number(sEv.val.value);
+        const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
+        if (inner !== undefined && inner.estLog10 > Math.max(0, -sc)) {
+          return { estLog10: inner.estLog10, rscale: Math.max(0, sc) };
+        }
+      }
+    }
+    return undefined;
   }
   if (expr.name === "EXP" && expr.arguments.length === 1 && expr.arguments[0] !== undefined) {
     const ev = tryEvalSafeConstant(expr.arguments[0], memo);
@@ -7722,15 +7866,18 @@ function unfoldedNumericConversionMayError(
   const mag = unfoldedNumericExpOrPowerMagnitude(expression, memo);
   if (mag === undefined) return false;
   if (targetType === "float4" || targetType === "float8") {
-    const maxLog10 = targetType === "float4" ? 38.5318 : 308.2547;
-    const minLog10 = targetType === "float4" ? -44.853 : -323.301;
+    // Exact IEEE 754 overflow and subnormal half-way underflow log10 boundaries:
+    // float8: max = 1.7976931348623157e308 (log10 ≈ 308.25471556), half-min = 2.5e-324 (log10 ≈ -323.602060)
+    // float4: max = 3.4028235677973366e38 (log10 ≈ 38.53183944), half-min = 7.0064923e-46 (log10 ≈ -45.154499)
+    const maxLog10 = targetType === "float4" ? 38.5318395 : 308.2547156;
+    const minLog10 = targetType === "float4" ? -45.1545 : -323.6020605;
     if (mag.estLog10 > maxLog10) return true;
-    if (mag.estLog10 < minLog10 && mag.estLog10 > -(mag.rscale + 0.31)) return true;
+    if (mag.estLog10 < minLog10 && mag.estLog10 > -(mag.rscale + 0.3011)) return true;
     return false;
   }
-  if (targetType === "int2" && mag.estLog10 > 4.52) return true;
-  if (targetType === "int4" && mag.estLog10 > 9.34) return true;
-  if (targetType === "int8" && mag.estLog10 > 18.97) return true;
+  if (targetType === "int2" && mag.estLog10 > 4.51545) return true;
+  if (targetType === "int4" && mag.estLog10 > 9.33193) return true;
+  if (targetType === "int8" && mag.estLog10 > 18.96489) return true;
   return false;
 }
 
