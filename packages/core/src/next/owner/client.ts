@@ -1265,20 +1265,23 @@ export class ProtocolClient {
 
   /** An ended callback never reuses its positive session id. Forget local recovery state
    * only after all non-abandoned requests/cursors settled; abandoned mutations still collecting
-   * late replies defer full cleanup via `#retiredSessions` without re-inserting `#sessions`. */
-  retireSession(session: number): void {
+   * late replies (or forced error-path retirement) defer full cleanup via `#retiredSessions`
+   * without re-inserting `#sessions`. */
+  retireSession(session: number, options?: { readonly force?: boolean }): void {
     if (!Number.isSafeInteger(session) || session <= 0)
       throw new TypeError("Only a callback session may retire");
-    let hasAbandoned = false;
+    let hasRemaining = false;
     for (const pending of this.#pending.values()) {
       if (pending.session !== session) continue;
-      if (!pending.abandoned) throw new TypeError("A callback session still has pending requests");
-      hasAbandoned = true;
+      if (!pending.abandoned && options?.force !== true)
+        throw new TypeError("A callback session still has pending requests");
+      hasRemaining = true;
     }
     this.#sessions.delete(session);
     this.#lostCauses.delete(session);
-    if (hasAbandoned) this.#retiredSessions.add(session);
+    if (hasRemaining) this.#retiredSessions.add(session);
     else this.#retiredSessions.delete(session);
+    queueMicrotask(() => this.onActivity?.());
   }
 
   #snapshotClient: SnapshotClient | undefined;

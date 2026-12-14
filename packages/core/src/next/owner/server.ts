@@ -577,11 +577,8 @@ class Connection {
   async #snapshotRequest(request: Extract<Request, { t: "admin" }>): Promise<void> {
     if (!isSnapshotOp(request.op)) throw new ProtocolError("Not a snapshot command");
     if (this.#running.has(request.seq)) return;
-    if (request.cancelled === true || this.#voidedSeqs.delete(request.seq)) {
-      this.post({ t: "error", seq: request.seq, error: toWireError(new CancelledError()) });
-      return;
-    }
     if (request.retry || request.generation !== this.generation) {
+      this.#voidedSeqs.delete(request.seq);
       this.post({
         t: "error",
         seq: request.seq,
@@ -589,6 +586,10 @@ class Connection {
           new SnapshotHandleError("Snapshot connection changed; start a new transfer"),
         ),
       });
+      return;
+    }
+    if (request.cancelled === true || this.#voidedSeqs.delete(request.seq)) {
+      this.post({ t: "error", seq: request.seq, error: toWireError(new CancelledError()) });
       return;
     }
     const abort = ownedController();

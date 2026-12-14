@@ -214,6 +214,8 @@ interface Shared {
 }
 interface Scope {
   active: boolean;
+  readonly session: number;
+  rolledBack: boolean;
   readonly preparations: Set<PreparedStatement>;
   readonly calls: Set<Promise<unknown>>;
   readonly cursors: Set<Cursor<unknown>>;
@@ -558,6 +560,8 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
     const session = ++this.shared.nextSession;
     const scope: Scope = {
       active: true,
+      session,
+      rolledBack: false,
       calls: new Set(),
       cursors: new Set(),
       preparations: new Set(),
@@ -606,7 +610,8 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
         // A BEGIN no owner saw opened nothing there: no ROLLBACK to send, nor a reply to wait for
         // from an owner that may never connect (#84 round 4 review: cancelled before the first
         // connection, the transaction stayed pending on its ROLLBACK).
-        if (begin === null || begin.sent())
+        if (!scope.rolledBack && (begin === null || begin.sent())) {
+          scope.rolledBack = true;
           try {
             await this.track(
               this.shared.protocol.send({ t: "rollback", session, retire: true }).promise,
@@ -614,6 +619,7 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
           } catch {
             /* Preserve terminal cause, including unknown effect. */
           }
+        }
         throw error;
       } finally {
         scope.active = false;
@@ -628,11 +634,7 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
           } else prepared.close();
         }
         if (failed) {
-          try {
-            this.shared.protocol.retireSession(session);
-          } catch {
-            /* Cleanup must not mask the transaction's terminal failure. */
-          }
+          this.shared.protocol.retireSession(session, { force: true });
         } else this.shared.protocol.retireSession(session);
       }
     };
@@ -894,15 +896,33 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
       try {
         await Promise.allSettled([...this.#liveStores].map((store) => store.close()));
         await Promise.allSettled([...this.#snapshotStreams].map((stream) => stream.close()));
-        // If this client holds an uncommitted open transaction (an active `transaction()` callback
-        // or a manual session-0 `BEGIN`), no further `COMMIT` can run once closing begins, so
-        // waiting on queued calls before closing the protocol would deadlock any write waiting on
-        // that transaction's writer turn. Close the protocol first to roll it back cleanly; when
-        // no open transaction is held locally, let in-flight autocommit calls drain in order.
-        if (this.#activeTransactions.size > 0 || this.shared.protocol.hasOpenDefaultTransaction)
-          this.shared.protocol.close();
         await Promise.allSettled([...this.shared.cursors].map((cursor) => cursor.close()));
-        await Promise.allSettled([...this.shared.calls]);
+        // Roll back any locally held uncommitted transactions before draining independent calls:
+        // once closing begins, no further COMMIT can run, so rolling them back immediately
+        // releases any held writer turn and lets independent or queued writes finish cleanly
+        // without closing the protocol beneath them or deadlocking.
+        const rollbacks: Array<Promise<unknown>> = [];
+        if (this.shared.protocol.connected) {
+          for (const scope of [...this.#activeTransactions]) {
+            scope.active = false;
+            if (!scope.rolledBack) {
+              scope.rolledBack = true;
+              rollbacks.push(
+                this.shared.protocol
+                  .send({ t: "rollback", session: scope.session, retire: true })
+                  .promise.catch(() => undefined),
+              );
+            }
+          }
+          if (this.shared.protocol.hasOpenDefaultTransaction) {
+            rollbacks.push(
+              this.shared.protocol
+                .send({ t: "rollback", session: 0 })
+                .promise.catch(() => undefined),
+            );
+          }
+        }
+        await Promise.allSettled([...rollbacks, ...this.shared.calls]);
       } finally {
         this.shared.protocol.close();
         await this.#lifecycle.close?.();

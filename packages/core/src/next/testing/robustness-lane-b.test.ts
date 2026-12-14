@@ -612,30 +612,85 @@ describe("Lane B robustness regressions", () => {
       await db1.close();
     }
 
-    // 9b: blocked write queued behind open transaction
-    const db2 = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    // 9b: blocked write queued behind open write transaction resolves cleanly when db.close()
+    // rolls back the open transaction (no deadlock; row 1 rolled back, row 2 committed).
+    const backend9b = new MemoryBackend();
+    const db2 = await MinnowDatabase.open({ backend: backend9b });
     try {
       await db2.execute("CREATE TABLE t (id INT PRIMARY KEY)");
-      let blockedErr: unknown = null;
+      let blockedStatus = "pending";
       const txResult = db2
         .transaction(async (tx) => {
           await tx.execute("INSERT INTO t VALUES (1)");
           // Queued behind tx's writer turn on the owner!
           const blocked = db2.execute("INSERT INTO t VALUES (2)").then(
-            () => null,
-            (error: unknown) => error,
+            () => "ok",
+            (error: unknown) => (error as Error).name,
           );
           await db2.close();
-          blockedErr = await blocked;
+          blockedStatus = await blocked;
         })
         .then(
           () => null,
           (error: unknown) => error,
         );
       expect(await txResult).toBeInstanceOf(ClientClosedError);
-      expect(blockedErr).not.toBeNull();
+      expect(blockedStatus).toBe("ok");
     } finally {
       await db2.close();
+    }
+    const verify9b = await MinnowDatabase.open({ backend: backend9b });
+    try {
+      expect((await verify9b.query("SELECT id FROM t ORDER BY id")).rows()).toEqual([{ id: 2 }]);
+    } finally {
+      await verify9b.close();
+    }
+
+    // 9c (Opus Probe A): db.close() during an open transaction flushes independent in-flight
+    // writes and reads cleanly instead of turning them into OutcomeUnknownError.
+    for (const readOnly of [true, false] as const) {
+      const backendProbeA = new MemoryBackend();
+      const db3 = await MinnowDatabase.open({ backend: backendProbeA });
+      try {
+        await db3.execute("CREATE TABLE u (id INT PRIMARY KEY)");
+        const txEntered = deferred();
+        const tx = db3
+          .transaction(
+            async (t) => {
+              await t.query("SELECT 1");
+              txEntered.resolve();
+              await new Promise<void>((resolve) => setTimeout(resolve, 50));
+            },
+            { readOnly },
+          )
+          .then(
+            () => "committed",
+            (error: unknown) => error,
+          );
+        await txEntered.promise;
+
+        const writeOutcome = db3.execute("INSERT INTO u VALUES (7)").then(
+          () => "ok",
+          (error: unknown) => error,
+        );
+        const readOutcome = db3.query<{ n: number }>("SELECT 42 AS n").then(
+          (res) => res.rows(),
+          (error: unknown) => error,
+        );
+
+        await db3.close();
+        expect(await writeOutcome).toBe("ok");
+        expect(await readOutcome).toEqual([{ n: 42 }]);
+        expect(await tx).toBeInstanceOf(ClientClosedError);
+      } finally {
+        await db3.close();
+      }
+      const verifyA = await MinnowDatabase.open({ backend: backendProbeA });
+      try {
+        expect((await verifyA.query("SELECT id FROM u ORDER BY id")).rows()).toEqual([{ id: 7 }]);
+      } finally {
+        await verifyA.close();
+      }
     }
   });
 
@@ -910,6 +965,117 @@ describe("Lane B robustness regressions", () => {
     } finally {
       await targetDb.close();
       await snapSrc.close();
+    }
+  });
+
+  it("13 [P3]: resent snapshotImportFinish with cancelled: true refuses with MINNOW_SNAPSHOT_HANDLE, never false-safe CancelledError", async () => {
+    const owner = await openNativeOwner({ backend: new MemoryBackend() });
+    const ch = new MessageChannel();
+    const replies: Array<{ t: string; seq?: number; error?: { code?: string; name?: string } }> =
+      [];
+    try {
+      owner.accept(ch.port2);
+      const clientId = "0123456789abcdef0123456789abcdef";
+      const welcomed = deferred();
+      const answered = deferred();
+      ch.port1.onmessage = (event: MessageEvent) => {
+        const msg = event.data as {
+          t: string;
+          seq?: number;
+          error?: { code?: string; name?: string };
+        };
+        replies.push(msg);
+        if (msg.t === "welcome") welcomed.resolve();
+        if (msg.t === "error" && msg.seq === 1) answered.resolve();
+      };
+      ch.port1.postMessage({
+        t: "hello",
+        databaseId: null,
+        protocol: PROTOCOL_VERSION,
+        build: "test",
+        clientId,
+        livenessLock: `client:${clientId}`,
+        previousOwnerId: null,
+        generation: 2,
+      });
+      await welcomed.promise;
+
+      // Resend a snapshotImportFinish from generation 1 with retry: true AND cancelled: true.
+      ch.port1.postMessage({
+        t: "admin",
+        op: "snapshotImportFinish",
+        args: ["stale-handle"],
+        seq: 1,
+        sentAtMs: Date.now(),
+        resolvedThrough: 0,
+        live: false,
+        resendable: false,
+        retry: true,
+        cancelled: true,
+        generation: 1,
+      });
+      await answered.promise;
+
+      const reply = replies.find((m) => m.t === "error" && m.seq === 1);
+      expect(reply?.error?.name).toBe("SnapshotHandleError");
+      expect(reply?.error?.name).not.toBe("CancelledError");
+    } finally {
+      ch.port1.close();
+      ch.port2.close();
+      await owner.close();
+    }
+  });
+
+  it("14 [P3]: retireSession(session, { force: true }) clears hasPins and prevents late non-idle replies from re-pinning", async () => {
+    const owner = await publicOwner();
+    const post = owner.channel.port2.postMessage.bind(owner.channel.port2);
+    const heldMessages: Array<{
+      message: unknown;
+      options?: Transferable[] | StructuredSerializeOptions;
+    }> = [];
+    let holdReplies = false;
+    try {
+      await owner.client.query("CREATE TABLE p (id INT PRIMARY KEY)");
+      await owner.client.begin(1);
+      expect(owner.client.hasPins).toBe(true);
+
+      // Hold the reply for an in-transaction statement so a non-abandoned pending request exists.
+      holdReplies = true;
+      owner.channel.port2.postMessage = (
+        message: unknown,
+        options?: Transferable[] | StructuredSerializeOptions,
+      ) => {
+        if (holdReplies) {
+          heldMessages.push(options === undefined ? { message } : { message, options });
+          return;
+        }
+        if (Array.isArray(options)) post(message, options);
+        else post(message, options);
+      };
+
+      const stmt = owner.client.query("INSERT INTO p VALUES (1)", [], { session: 1 });
+      await until(() => heldMessages.length > 0);
+
+      // Default retireSession still refuses non-abandoned pending requests.
+      expect(() => owner.client.retireSession(1)).toThrow(
+        "A callback session still has pending requests",
+      );
+
+      // Forced error-path retirement clears local session pins immediately and blocks re-insertion.
+      owner.client.retireSession(1, { force: true });
+      expect(owner.client.hasPins).toBe(false);
+
+      // Deliver the held non-idle reply (`transaction: "open"`): must NOT re-insert session 1!
+      holdReplies = false;
+      for (const held of heldMessages.splice(0)) {
+        if (Array.isArray(held.options)) post(held.message, held.options);
+        else post(held.message, held.options);
+      }
+      await stmt;
+      expect(owner.client.hasPins).toBe(false);
+    } finally {
+      owner.channel.port2.postMessage = post;
+      await owner.close();
     }
   });
 });
