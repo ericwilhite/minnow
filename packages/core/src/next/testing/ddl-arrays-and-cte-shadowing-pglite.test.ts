@@ -1,9 +1,10 @@
 /**
  * PostgreSQL differential tests for:
- * 1. Multi-word and parameterized array types in SQL DDL (`DOUBLE PRECISION[]`,
- *    `CHARACTER VARYING[]`, `CHARACTER VARYING(50)[]`, `TIMESTAMP WITH TIME ZONE[]`,
- *    `TIMESTAMP WITHOUT TIME ZONE[]`, `NUMERIC(10, 2)[]`, `DECIMAL(10, 2)[]`, etc.)
- * 2. Non-recursive `WITH` CTEs shadowing base table names (and missing-table rejection).
+ * 1. Multi-word array types in SQL DDL (`DOUBLE PRECISION[]`, `CHARACTER VARYING[]`,
+ *    `TIMESTAMP WITH TIME ZONE[]`, `TIMESTAMP WITHOUT TIME ZONE[]`, `NUMERIC[]`, `DECIMAL[]`, etc.)
+ *    and explicit refusal of unenforced parameterized / fixed-length / json array column types.
+ * 2. Non-recursive `WITH` CTEs shadowing base table names, nested `WITH` shadowing outer CTEs,
+ *    unused CTE validation in SELECT/INSERT/UPDATE/DELETE, and quoted `"lateral"` table names.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -40,7 +41,7 @@ async function queryObjects(
 }
 
 describe("multi-word and parameterized array DDL types", () => {
-  it("parses, stores, queries, and reports metadata for multi-word and parameterized array columns", async () => {
+  it("parses, stores, queries, and reports metadata for multi-word array columns", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
     try {
@@ -49,17 +50,15 @@ describe("multi-word and parameterized array DDL types", () => {
           id INTEGER PRIMARY KEY,
           dbls DOUBLE PRECISION[],
           vchars CHARACTER VARYING[],
-          vchars50 CHARACTER VARYING(50)[],
           ts_tz TIMESTAMP WITH TIME ZONE[],
           ts_notz TIMESTAMP WITHOUT TIME ZONE[],
           ts6_tz TIMESTAMP(6) WITH TIME ZONE[],
           ts6_notz TIMESTAMP(6) WITHOUT TIME ZONE[],
-          nums NUMERIC(10, 2)[],
-          decs DECIMAL(10, 2)[],
-          nums_plain NUMERIC[],
+          nums NUMERIC[],
+          decs DECIMAL[],
           dates DATE[],
-          uuids UUID[],
-          jbs JSONB[]
+          times TIME WITHOUT TIME ZONE[],
+          uuids UUID[]
         )
       `;
       await db.execute(ddl);
@@ -70,58 +69,49 @@ describe("multi-word and parameterized array DDL types", () => {
           1,
           ARRAY[1.5, 2.25],
           ARRAY['alpha', 'beta'],
-          ARRAY['hello', 'world'],
           ARRAY['2025-01-02T03:04:05Z'::timestamptz],
           ARRAY['2025-01-02 03:04:05'::timestamp],
           ARRAY['2025-06-07T08:09:10Z'::timestamptz],
           ARRAY['2025-06-07 08:09:10'::timestamp],
           ARRAY[12.34, 56.78],
           ARRAY[0.50, 99.95],
-          ARRAY[100, 200],
           ARRAY[DATE '2025-01-15', DATE '2025-12-31'],
-          ARRAY['550e8400-e29b-41d4-a716-446655440000'::uuid],
-          NULL
+          ARRAY[TIME '08:30:00', TIME '17:45:00'],
+          ARRAY['550e8400-e29b-41d4-a716-446655440000'::uuid]
         )
       `;
       await db.execute(insertSql);
       await pg.exec(insertSql);
 
       const res = await db.query(
-        "SELECT id, dbls, vchars, vchars50, ts_tz, ts_notz, ts6_tz, ts6_notz, nums, decs, nums_plain, dates, uuids, jbs FROM typed_arrays ORDER BY id",
+        "SELECT id, dbls, vchars, ts_tz, ts_notz, ts6_tz, ts6_notz, nums, decs, dates, times, uuids FROM typed_arrays ORDER BY id",
       );
       expect(res.rowCount).toBe(1);
       expect(res.columns.map((c) => [c.name, c.type])).toEqual([
         ["id", { kind: "int32", bits: 32 }],
         ["dbls", { kind: "array", element: { kind: "float64" } }],
         ["vchars", { kind: "array", element: { kind: "text" } }],
-        ["vchars50", { kind: "array", element: { kind: "text" } }],
         ["ts_tz", { kind: "array", element: { kind: "timestamp", zoned: true } }],
         ["ts_notz", { kind: "array", element: { kind: "timestamp", zoned: false } }],
         ["ts6_tz", { kind: "array", element: { kind: "timestamp", zoned: true } }],
         ["ts6_notz", { kind: "array", element: { kind: "timestamp", zoned: false } }],
         ["nums", { kind: "array", element: { kind: "decimal", precision: null, scale: null } }],
         ["decs", { kind: "array", element: { kind: "decimal", precision: null, scale: null } }],
-        [
-          "nums_plain",
-          { kind: "array", element: { kind: "decimal", precision: null, scale: null } },
-        ],
         ["dates", { kind: "array", element: { kind: "date" } }],
+        ["times", { kind: "array", element: { kind: "time" } }],
         ["uuids", { kind: "array", element: { kind: "uuid" } }],
-        ["jbs", { kind: "array", element: { kind: "json", binary: true } }],
       ]);
 
       expect(resultCell(res, 0, 1)).toEqual([1.5, 2.25]);
       expect(resultCell(res, 0, 2)).toEqual(["alpha", "beta"]);
-      expect(resultCell(res, 0, 3)).toEqual(["hello", "world"]);
-      expect(resultCell(res, 0, 8)).toEqual(["12.34", "56.78"]);
-      expect(resultCell(res, 0, 9)).toEqual(["0.50", "99.95"]);
-      expect(resultCell(res, 0, 10)).toEqual(["100", "200"]);
-      expect(resultCell(res, 0, 12)).toEqual(["550e8400-e29b-41d4-a716-446655440000"]);
+      expect(resultCell(res, 0, 7)).toEqual(["12.34", "56.78"]);
+      expect(resultCell(res, 0, 8)).toEqual(["0.50", "99.95"]);
+      expect(resultCell(res, 0, 11)).toEqual(["550e8400-e29b-41d4-a716-446655440000"]);
 
-      // Also verify ALTER TABLE ADD COLUMN with multi-word & parameterized array types.
+      // Also verify ALTER TABLE ADD COLUMN with unparameterized multi-word array types.
       await db.execute("ALTER TABLE typed_arrays ADD COLUMN extra_dbl DOUBLE PRECISION[]");
-      await db.execute("ALTER TABLE typed_arrays ADD COLUMN extra_num NUMERIC(8, 3)[]");
-      await db.execute("ALTER TABLE typed_arrays ADD COLUMN extra_vc CHARACTER VARYING(20)[]");
+      await db.execute("ALTER TABLE typed_arrays ADD COLUMN extra_num NUMERIC[]");
+      await db.execute("ALTER TABLE typed_arrays ADD COLUMN extra_vc CHARACTER VARYING[]");
       const afterAlter = await db.query(
         "SELECT extra_dbl, extra_num, extra_vc FROM typed_arrays WHERE id = 1",
       );
@@ -138,12 +128,36 @@ describe("multi-word and parameterized array DDL types", () => {
     }
   });
 
-  it("still rejects invalid NUMERIC type modifiers on array columns", async () => {
+  it("refuses parameterized, fixed-length char, and json/jsonb array element types cleanly instead of silently dropping constraints", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
+      // Invalid type modifiers keep PostgreSQL's 22023 SQLSTATE.
       await expect(
         db.execute("CREATE TABLE bad_num_arr (a NUMERIC(0, 2)[])"),
       ).rejects.toMatchObject({ sqlState: "22023" });
+      await expect(
+        db.execute("CREATE TABLE bad_vc_arr (a CHARACTER VARYING(0)[])"),
+      ).rejects.toMatchObject({ sqlState: "22023" });
+      await expect(db.execute("CREATE TABLE bad_vc2_arr (a VARCHAR(0)[])")).rejects.toMatchObject({
+        sqlState: "22023",
+      });
+
+      // Unenforced element modifiers & unsupported array element types refuse with 0A000.
+      for (const sql of [
+        "CREATE TABLE p1 (a NUMERIC(10, 2)[])",
+        "CREATE TABLE p2 (a NUMERIC(10)[])",
+        "CREATE TABLE p3 (a DECIMAL(10, 2)[])",
+        "CREATE TABLE p4 (a CHARACTER VARYING(50)[])",
+        "CREATE TABLE p5 (a VARCHAR(10)[])",
+        "CREATE TABLE p6 (a CHARACTER(5)[])",
+        "CREATE TABLE p7 (a CHAR(5)[])",
+        "CREATE TABLE p8 (a CHARACTER[])",
+        "CREATE TABLE p9 (a CHAR[])",
+        "CREATE TABLE p10 (a JSON[])",
+        "CREATE TABLE p11 (a JSONB[])",
+      ]) {
+        await expect(db.execute(sql), sql).rejects.toMatchObject({ sqlState: "0A000" });
+      }
     } finally {
       await db.close();
     }
@@ -177,6 +191,9 @@ describe("non-recursive WITH CTE shadowing base tables (PGlite differential)", (
         "WITH emp(emp_id, pay) AS (SELECT id, sal FROM emp WHERE sal > 50) SELECT emp_id, pay FROM emp ORDER BY emp_id",
         // Earlier CTE `a` visible to later CTE `b` which shadows base table `dept`
         "WITH a AS (SELECT id, dept_id FROM emp WHERE sal >= 100), dept AS (SELECT d.id, d.title FROM dept d JOIN a ON a.dept_id = d.id) SELECT DISTINCT id, title FROM dept ORDER BY id",
+        // Nested WITH shadowing an outer CTE of the same name (and reading outer CTE in its body)
+        "WITH t AS (SELECT 1 AS id) SELECT * FROM (WITH t AS (SELECT * FROM t) SELECT * FROM t) s",
+        "WITH t AS (SELECT 1 AS id) SELECT outer_t.id AS o, inner_s.id AS i FROM t outer_t, (WITH t AS (SELECT id + 10 AS id FROM t) SELECT id FROM t) inner_s",
       ];
 
       for (const sql of queries) {
@@ -184,6 +201,41 @@ describe("non-recursive WITH CTE shadowing base tables (PGlite differential)", (
         const pgRows = (await pg.query(sql)).rows;
         expect(minnowRows, `mismatch for: ${sql}`).toEqual(pgRows);
       }
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("validates unused self-shadowing CTEs in SELECT, INSERT, UPDATE, and DELETE before execution", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+      await pg.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+      await db.execute("INSERT INTO t VALUES (1, 10)");
+      await pg.exec("INSERT INTO t VALUES (1, 10)");
+
+      // No base table `z`: unused CTE `z` referencing `z` must fail with 42P01 and NOT mutate `t`!
+      for (const sql of [
+        "WITH z AS (SELECT * FROM z) SELECT 1",
+        "WITH z AS (SELECT * FROM z) DELETE FROM t RETURNING id",
+        "WITH z AS (SELECT * FROM z) UPDATE t SET v = 99 RETURNING id",
+        "WITH z AS (SELECT * FROM z) INSERT INTO t VALUES (2, 20) RETURNING id",
+      ]) {
+        await expect(pg.query(sql), `pg should reject: ${sql}`).rejects.toThrow(/z/i);
+        await expect(db.execute(sql), `minnow should reject: ${sql}`).rejects.toMatchObject({
+          sqlState: "42P01",
+        });
+      }
+      expect(await queryObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([{ id: 1, v: 10 }]);
+
+      // Once base table `z` exists, unused CTE shadowing `z` succeeds identically to PostgreSQL!
+      await db.execute("CREATE TABLE z (id INTEGER PRIMARY KEY)");
+      await pg.exec("CREATE TABLE z (id INTEGER PRIMARY KEY)");
+      const delRes = await db.execute("WITH z AS (SELECT * FROM z) DELETE FROM t RETURNING id");
+      const pgDel = await pg.query("WITH z AS (SELECT * FROM z) DELETE FROM t RETURNING id");
+      expect(delRes.rowCount).toBe(pgDel.rows.length);
+      expect(resultCell(delRes, 0, 0)).toBe(1);
     } finally {
       await db.close();
     }
@@ -200,6 +252,24 @@ describe("non-recursive WITH CTE shadowing base tables (PGlite differential)", (
       await expect(
         db.query("WITH a AS (SELECT 1 AS x), a AS (SELECT 2 AS x) SELECT * FROM a"),
       ).rejects.toThrow(/Duplicate CTE name/i);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('allows querying a quoted table named "lateral"', async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of [
+        'CREATE TABLE "lateral" (id INTEGER PRIMARY KEY, label TEXT)',
+        "INSERT INTO \"lateral\" VALUES (1, 'ok')",
+      ]) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      const sql = 'SELECT id, label FROM "lateral" ORDER BY id';
+      expect(await queryObjects(db, sql)).toEqual((await pg.query(sql)).rows);
     } finally {
       await db.close();
     }

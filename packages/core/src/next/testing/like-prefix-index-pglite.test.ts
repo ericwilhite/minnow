@@ -131,6 +131,12 @@ describe("LIKE constant-prefix index range pushdown (PGlite differential + EXPLA
         [31, 2, "VIP-1"],
         [32, 2, "VIP-2-end"],
         [33, 2, null],
+        // Leading UTF-8 BOM (U+FEFF): TextDecoder must preserve it (ignoreBOM: true).
+        [34, 1, "\ufeffabc"],
+        [35, 1, "\ufeffabd"],
+        [36, 1, "\ufeffb"],
+        [37, 1, "abc"],
+        [38, 2, "\ufeffabc"],
       ];
 
       for (const [id, tenantId, code] of samples) {
@@ -164,7 +170,17 @@ describe("LIKE constant-prefix index range pushdown (PGlite differential + EXPLA
         "SELECT id, code FROM items WHERE code LIKE 'VIP-%' AND code < 'ZZZ' ORDER BY id",
         "SELECT id, code FROM items WHERE code < 'ZZZ' AND code LIKE 'VIP-%' ORDER BY id",
         "SELECT id, code FROM items WHERE code > 'AAA' AND code LIKE 'VIP-%' ORDER BY id",
+        // Leading U+FEFF (BOM) on single index, composite index, DESC, exact match, and non-BOM control
+        "SELECT id, code FROM items WHERE code LIKE '\ufeffa%' ORDER BY id",
+        "SELECT id, code FROM items WHERE code LIKE '\ufeffa%' ORDER BY id DESC",
+        "SELECT id, code FROM items WHERE code LIKE '\ufeffabc' ORDER BY id",
+        "SELECT id, code FROM items WHERE tenant_id = 1 AND code LIKE '\ufeffa%' ORDER BY id",
+        "SELECT id, code FROM items WHERE code LIKE 'a%' ORDER BY id",
       ];
+
+      // Verify leading U+FEFF uses indexRange and does not strip the BOM.
+      const bomExp = await db.explain("SELECT id, code FROM items WHERE code LIKE '\ufeffa%'");
+      expect(bomExp.text).toContain("indexRange");
 
       for (const sql of queries) {
         const minnowRows = await queryObjects(db, sql);
@@ -203,6 +219,14 @@ describe("LIKE constant-prefix index range pushdown (PGlite differential + EXPLA
       expect(deleteExp.text).toContain("indexRange");
       await db.execute("DELETE FROM items WHERE code LIKE 'café%'");
       await pg.exec("DELETE FROM items WHERE code LIKE 'café%'");
+      expect(await queryObjects(db, "SELECT id, tenant_id, code FROM items ORDER BY id")).toEqual(
+        (await pg.query("SELECT id, tenant_id, code FROM items ORDER BY id")).rows,
+      );
+
+      const bomDeleteExp = await db.explain("DELETE FROM items WHERE code LIKE '\ufeffa%'");
+      expect(bomDeleteExp.text).toContain("indexRange");
+      await db.execute("DELETE FROM items WHERE code LIKE '\ufeffa%'");
+      await pg.exec("DELETE FROM items WHERE code LIKE '\ufeffa%'");
       expect(await queryObjects(db, "SELECT id, tenant_id, code FROM items ORDER BY id")).toEqual(
         (await pg.query("SELECT id, tenant_id, code FROM items ORDER BY id")).rows,
       );

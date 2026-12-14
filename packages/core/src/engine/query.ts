@@ -3270,6 +3270,12 @@ export function blockHasSubqueries(plan: CompiledQuery): boolean {
     [...block.predicates, ...block.having].some(
       (predicate) => expressionHas(predicate.left) || expressionHas(predicate.right),
     ) ||
+    block.joins.some(
+      (join) =>
+        (join.on !== undefined && expressionHas(join.on)) ||
+        expressionHas(join.left) ||
+        expressionHas(join.right),
+    ) ||
     block.orderBy.some((order) => expressionHas(order.expression)) ||
     someNestedBlock(block, blockHas);
   return blockHas(plan);
@@ -9215,11 +9221,13 @@ class Parser {
       this.#keyword("RECURSIVE");
       recursive = true;
     }
+    const seen = new Set<string>();
     for (;;) {
       const name = this.#identifier();
-      if (this.#ctes.has(name) || this.#recursiveCtes.has(name)) {
+      if (seen.has(name)) {
         throw new TypeError(`Duplicate CTE name: ${name}`);
       }
+      seen.add(name);
       // `WITH months(month) AS (…)`: the CTE names its own output columns, whatever the block
       // inside called them. A recursive CTE takes the names before its step member parses,
       // because the step refers to the working set by these names and not by the base's.
@@ -9238,13 +9246,15 @@ class Parser {
       this.rowLocking = undefined;
       this.rowLockingCtes = [];
       if (recursive) {
+        this.#ctes.delete(name);
         this.#recursiveCte(name, columns);
       } else {
         // Non-recursive CTEs are not in scope inside their own body, so references to the same
-        // name resolve to an underlying base table (or fail as an unknown relation if none exists).
+        // name resolve to an outer CTE or underlying base table (or fail as unknown relation).
         const block = this.#queryExpression("(cte)");
         this.#expectPunctuation(")");
         if (columns !== undefined) renameBlockOutputs(block, columns, name);
+        this.#recursiveCtes.delete(name);
         this.#ctes.set(name, block);
       }
       const recursiveBody = this.#recursiveCtes.get(name);
@@ -9279,16 +9289,27 @@ class Parser {
     }
   }
 
-  /** A deferred cast error can be in an unused CTE. Retain every declaration on that path so
-   * normal binding, including FROM and earlier expressions, decides which error comes first. */
+  /** A deferred cast error or unused CTE must still be bound against the catalog so normal
+   * binding, including missing relations (42P01) and earlier expressions, runs before execution. */
   #publishDeclarations(query: object): void {
     const ordered = this.#hasInvalidNumericTarget;
     if (ordered) requireTypeAnalysis(query);
     const scopes = this.#declarationScopes;
     if (scopes === undefined) return;
-    if (ordered && !scopes.has(query)) scopes.set(query, []);
+    let hasAnyUnused = false;
+    for (const [, declarations] of scopes) {
+      if (declarations.some((body) => (this.#cteRefCounts.get(body) ?? 0) === 0)) {
+        hasAnyUnused = true;
+        break;
+      }
+    }
+    if ((ordered || hasAnyUnused) && !scopes.has(query)) {
+      retainCatalogDeclarations(query);
+      scopes.set(query, []);
+    }
     for (const [block, declarations] of scopes) {
       if (ordered) requireTypeAnalysis(block);
+      const hasUnused = declarations.some((body) => (this.#cteRefCounts.get(body) ?? 0) === 0);
       rememberCatalogDeclarations(
         block,
         () =>
@@ -9308,7 +9329,7 @@ class Parser {
                   }
                 : { table: mint("catalog subquery"), alias: mint("catalog alias"), derived: body };
             }),
-        ordered,
+        ordered || hasUnused || (hasAnyUnused && block === query),
       );
     }
   }
@@ -9332,12 +9353,12 @@ class Parser {
    * which the caller routes through the query pipeline.
    */
   parseStatementWithCtes(): CompiledStatement | undefined {
-    this.#withClause();
+    const declarations = this.#withClause();
     const token = this.#peek();
     const keyword =
       token.kind === "identifier" && token.quoted !== true ? token.text.toUpperCase() : "";
     if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE")
-      return this.parseMutation(keyword);
+      return this.parseMutation(keyword, declarations);
     return undefined;
   }
 
@@ -9360,6 +9381,7 @@ class Parser {
       // T122: a nested WITH belongs to its own query expression only, so the outer names are
       // restored afterwards and an inner CTE cannot leak out of the subquery that declared it.
       const outer = new Map(this.#ctes);
+      const outerRecursive = new Map(this.#recursiveCtes);
       try {
         const declarations = this.#withClause();
         const plan = this.#queryExpression(sql);
@@ -9368,6 +9390,8 @@ class Parser {
       } finally {
         this.#ctes.clear();
         for (const [name, block] of outer) this.#ctes.set(name, block);
+        this.#recursiveCtes.clear();
+        for (const [name, cte] of outerRecursive) this.#recursiveCtes.set(name, cte);
       }
     }
     // INTERSECT binds tighter than UNION and EXCEPT, matching PostgreSQL.
@@ -10494,10 +10518,16 @@ class Parser {
       const numericDomain = this.#numericType();
       if (this.#punctuation("[")) {
         this.#expectPunctuation("]");
-        const arrayDomain: SqlDomain = { kind: "array", element: word };
         const modifierError = typeModifierError(numericDomain);
-        if (modifierError !== undefined) rememberTypeModifierError(arrayDomain, modifierError);
-        return { type: "string", sqlDomain: arrayDomain };
+        if (modifierError !== undefined) {
+          const arrayDomain: SqlDomain = { kind: "array", element: word };
+          rememberTypeModifierError(arrayDomain, modifierError);
+          return { type: "string", sqlDomain: arrayDomain };
+        }
+        if (numericDomain.precision !== undefined || numericDomain.scale !== undefined) {
+          throw new TypeError(`Parameterized ${word} array types are not supported`);
+        }
+        return { type: "string", sqlDomain: { kind: "array", element: word } };
       }
       return {
         type: "string",
@@ -10509,6 +10539,9 @@ class Parser {
       this.#multiWordTypeTail(word);
       if (this.#punctuation("[")) {
         this.#expectPunctuation("]");
+        if (word === "JSON" || word === "JSONB") {
+          throw new TypeError(`${word}[] array types are not supported`);
+        }
         return { type: "string", sqlDomain: { kind: "array", element: word } };
       }
       return { type: "string", sqlDomain: { kind: word.toLowerCase() as "json" } };
@@ -10555,12 +10588,32 @@ class Parser {
     if (mapped === "datetime") declaredType(word, width, multiWord);
     if (this.#punctuation("[")) {
       this.#expectPunctuation("]");
+      const isVaryingChar = word === "VARCHAR" || (word === "CHARACTER" && multiWord);
+      const isFixedChar = word === "CHAR" || (word === "CHARACTER" && !multiWord);
+      if (isVaryingChar || isFixedChar) {
+        if (width !== undefined && width < 1) {
+          throw new SqlTypeModifierError(
+            `length for type ${isVaryingChar ? "varchar" : "char"} must be at least 1`,
+            typeToken.start,
+            0,
+            "22023",
+          );
+        }
+        if (isFixedChar) {
+          throw new TypeError(`Fixed-length ${word}[] array types are not supported`);
+        }
+        if (width !== undefined) {
+          throw new TypeError(
+            `Parameterized ${multiWord ? "CHARACTER VARYING" : word}(n)[] array types are not supported`,
+          );
+        }
+      }
       const element =
         mapped === "datetime"
           ? word === "TIMESTAMPTZ" || zone === "with"
             ? "TIMESTAMPTZ"
             : "TIMESTAMP"
-          : word === "CHARACTER" && multiWord
+          : isVaryingChar
             ? "VARCHAR"
             : word === "FLOAT" && width !== undefined && width <= 24
               ? "REAL"
@@ -10581,7 +10634,10 @@ class Parser {
     };
   }
 
-  parseMutation(keyword: "INSERT" | "UPDATE" | "DELETE"): CompiledStatement {
+  parseMutation(
+    keyword: "INSERT" | "UPDATE" | "DELETE",
+    declarations: readonly CompiledQuery[] = [],
+  ): CompiledStatement {
     const statement =
       keyword === "INSERT"
         ? this.#insertStatement()
@@ -10589,6 +10645,12 @@ class Parser {
           ? this.#updateStatement()
           : this.#deleteStatement();
     this.#take("eof");
+    if (recordDeclaredTypes && declarations.length > 0) {
+      retainCatalogDeclarations(statement);
+      const scopes = (this.#declarationScopes ??= new Map());
+      const inner = scopes.get(statement);
+      scopes.set(statement, inner === undefined ? declarations : [...declarations, ...inner]);
+    }
     this.#publishDeclarations(statement);
     this.legacy?.resolveStatementExactNumericConstants(statement);
     return statement;
@@ -12223,8 +12285,9 @@ class Parser {
       if (this.#punctuation("(")) this.#applyColumnAliases(derived);
       return this.#derivedSource(derived, alias);
     }
+    const tableToken = this.#peek();
     const table = this.#identifier();
-    if (table.toUpperCase() === "LATERAL") {
+    if (tableToken.quoted !== true && table.toUpperCase() === "LATERAL") {
       this.#expectPunctuation("(");
       const derived = this.#queryExpression("(lateral)");
       this.#expectPunctuation(")");

@@ -254,4 +254,156 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       ["SELECT id, name, status, score FROM customers ORDER BY id"],
     );
   });
+
+  it("preserves LIMIT 0 and refuses unsupported LIMIT/OFFSET in correlated EXISTS/IN subqueries", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20)",
+      "INSERT INTO u VALUES (1, 1, 10), (2, 1, 20), (3, 2, 20)",
+    ];
+    // EXISTS (... LIMIT 0) must delete/update zero rows; NOT EXISTS (... LIMIT 0) matches all rows.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id LIMIT 0) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.id LIMIT 0) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = 99 WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id LIMIT 0) RETURNING id, v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = 99 WHERE v = (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT 0) RETURNING id, v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      for (const stmt of schema) await db.execute(stmt);
+      // Correlated EXISTS with OFFSET > 0 or parameterized LIMIT/OFFSET must refuse (0A000).
+      await expect(
+        db.execute("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id OFFSET 1)"),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+      await expect(
+        db.execute("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id LIMIT $1)", [0]),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+      await expect(
+        db.execute("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id OFFSET $1)", [1]),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+      // Correlated IN / NOT IN with LIMIT or OFFSET must refuse (0A000) rather than drop it.
+      await expect(
+        db.execute(
+          "DELETE FROM t WHERE v IN (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1)",
+        ),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+      await expect(
+        db.execute("DELETE FROM t WHERE v NOT IN (SELECT x FROM u WHERE u.k = t.id LIMIT 0)"),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+      // Verify no rows were mutated by any refused statement.
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("validates EXISTS projection column names without evaluating runtime expressions like 1/0", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10)",
+      "INSERT INTO u VALUES (1, 1, 10)",
+    ];
+    // Runtime div-by-zero inside EXISTS projection is never evaluated in PostgreSQL.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1/0 FROM u WHERE u.k = t.id) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      const badMissing = "DELETE FROM t WHERE EXISTS (SELECT missing FROM u WHERE u.k = t.id)";
+      await expect(pg.query(badMissing)).rejects.toThrow();
+      await expect(db.execute(badMissing)).rejects.toMatchObject({ sqlState: "42703" });
+
+      const badQualified =
+        "UPDATE t SET v = 99 WHERE EXISTS (SELECT u.missing FROM u WHERE u.k = t.id)";
+      await expect(pg.query(badQualified)).rejects.toThrow();
+      await expect(db.execute(badQualified)).rejects.toMatchObject({ sqlState: "42703" });
+
+      const badAlias = "DELETE FROM t WHERE EXISTS (SELECT ghost.id FROM u WHERE u.k = t.id)";
+      await expect(pg.query(badAlias)).rejects.toThrow();
+      await expect(db.execute(badAlias)).rejects.toMatchObject({ sqlState: "42P01" });
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("decorrelates subqueries inside FROM/USING JOIN ON clauses", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 1), (2, 2, 2), (3, 3, 1)",
+    ];
+    await runDiff(
+      schema,
+      "DELETE FROM t USING u JOIN t b ON u.k = b.id AND EXISTS (SELECT 1 FROM u u2 WHERE u2.k = b.id AND u2.x = 2) WHERE t.id = b.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 100 FROM u JOIN t b ON u.k = b.id AND EXISTS (SELECT 1 FROM u u2 WHERE u2.k = b.id AND u2.x = 2) WHERE t.id = b.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+  });
+
+  it("does not raise 21000 from a SET scalar subquery on rows filtered out by WHERE EXISTS", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      // Row 1 has 2 matching rows in u (would trigger 21000 if not filtered out by WHERE).
+      // Row 2 has 1 matching row with x = 3.
+      "INSERT INTO t VALUES (1, 10), (2, 20)",
+      "INSERT INTO u VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3)",
+    ];
+    await runDiff(
+      schema,
+      "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id) WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.x = 3) RETURNING id, v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id) WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.x = 999) RETURNING id, v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+  });
 });

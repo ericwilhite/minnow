@@ -102,7 +102,10 @@ export interface OptimizeOptions {
 }
 
 /** The correlation alias generator, carrying whether subquery names are resolved. */
-type NextAlias = (() => string) & { readonly resolvedNames: boolean };
+type NextAlias = (() => string) & {
+  readonly resolvedNames: boolean;
+  probeJoinFloor?: number | undefined;
+};
 
 /**
  * The bind-time half of the calendar rewrite. Compilation runs before parameters exist, so
@@ -136,8 +139,14 @@ export function qualifyCorrelatedReferences(
   if (!blockHasSubqueries(plan)) return plan;
   const qualified = clonePlanRoot(plan);
   const changedReferences: string[] = [];
-  type Scope = ReadonlyMap<string, readonly string[]>;
-  const outputColumns = (source: TableSource): readonly string[] => {
+  interface ScopeInfo {
+    readonly byColumn: ReadonlyMap<string, readonly string[]>;
+    readonly byAlias: ReadonlyMap<string, readonly string[]>;
+    readonly allKnown: boolean;
+    readonly merged: ReadonlySet<string>;
+  }
+  const outputColumns = (source: TableSource): readonly string[] | undefined => {
+    if (isNoFromSource(source)) return [];
     if (source.columnAliases !== undefined) return source.columnAliases;
     if (source.derived !== undefined) return source.derived.select.map(({ alias }) => alias);
     if (source.union !== undefined) {
@@ -152,26 +161,83 @@ export function qualifyCorrelatedReferences(
     if (source.recursive !== undefined) {
       return source.recursive.base.select.map(({ alias }) => alias);
     }
-    return tableColumns.get(source.table) ?? [];
+    return tableColumns.get(source.table);
   };
-  const blockScope = (block: CompiledQuery): Scope => {
+  const blockScope = (block: CompiledQuery): ScopeInfo => {
     const byColumn = new Map<string, string[]>();
+    const byAlias = new Map<string, readonly string[]>();
+    let allKnown = true;
     for (const source of [block.base, ...block.joins]) {
-      for (const column of outputColumns(source)) {
+      const cols = outputColumns(source);
+      if (cols === undefined) {
+        allKnown = false;
+        continue;
+      }
+      if (!isNoFromSource(source)) byAlias.set(source.alias, cols);
+      for (const column of cols) {
         const aliases = byColumn.get(column) ?? [];
         aliases.push(source.alias);
         byColumn.set(column, aliases);
       }
     }
-    return byColumn;
+    const merged = new Set(block.joins.flatMap((join) => join.using ?? []));
+    return { byColumn, byAlias, allKnown, merged };
   };
-  const resolveBlock = (block: CompiledQuery, outerScopes: readonly Scope[]): void => {
+  /** Validates column references inside an EXISTS select list before decorrelation drops them. */
+  const validateExistsProjection = (
+    existsBlock: CompiledQuery,
+    innerInfo: ScopeInfo,
+    outerScopes: readonly ScopeInfo[],
+  ): void => {
+    if (!innerInfo.allKnown) return;
+    const chain = [innerInfo, ...outerScopes];
+    const allKnown = chain.every((entry) => entry.allKnown);
+    const check = (expression: Expression): void => {
+      if (expression.kind === "subquery" || expression.kind === "exists") return;
+      if (expression.kind === "column") {
+        const dot = expression.reference.indexOf(".");
+        if (dot !== -1) {
+          const qualifier = expression.reference.slice(0, dot);
+          const col = expression.reference.slice(dot + 1);
+          const owner = chain.find((entry) => entry.byAlias.has(qualifier));
+          if (owner === undefined) {
+            if (allKnown) {
+              throw new TypeError(`missing FROM-clause entry for table "${qualifier}"`);
+            }
+            return;
+          }
+          const cols = owner.byAlias.get(qualifier) ?? [];
+          if (!cols.includes(col)) {
+            throw new TypeError(`column ${expression.reference} does not exist`);
+          }
+          return;
+        }
+        const localOwners = innerInfo.byColumn.get(expression.reference) ?? [];
+        if (localOwners.length > 1 && !innerInfo.merged.has(expression.reference)) {
+          throw new TypeError(`column reference "${expression.reference}" is ambiguous`);
+        }
+        if (localOwners.length === 0 && allKnown) {
+          throw new TypeError(`column "${expression.reference}" does not exist`);
+        }
+        return;
+      }
+      if (expression.kind === "window") {
+        expression.partitionBy.forEach(check);
+        expression.orderBy.forEach((order) => check(order.expression));
+        if (expression.argument !== undefined) check(expression.argument);
+        return;
+      }
+      for (const child of childExpressions(expression)) check(child);
+    };
+    for (const item of existsBlock.select) check(item.expression);
+  };
+  const resolveBlock = (block: CompiledQuery, outerScopes: readonly ScopeInfo[]): ScopeInfo => {
     const local = blockScope(block);
     const rewrite = (expression: Expression): Expression => {
       if (expression.kind === "column" && !expression.reference.includes(".")) {
-        if ((local.get(expression.reference)?.length ?? 0) > 0) return expression;
+        if ((local.byColumn.get(expression.reference)?.length ?? 0) > 0) return expression;
         for (const outer of outerScopes) {
-          const aliases = outer.get(expression.reference) ?? [];
+          const aliases = outer.byColumn.get(expression.reference) ?? [];
           if (aliases.length === 0) continue;
           if (aliases.length > 1) {
             throw new TypeError(`Ambiguous outer column: ${expression.reference}`);
@@ -182,7 +248,10 @@ export function qualifyCorrelatedReferences(
         return expression;
       }
       if (expression.kind === "subquery" || expression.kind === "exists") {
-        resolveBlock(expression.block, [local, ...outerScopes]);
+        const innerInfo = resolveBlock(expression.block, [local, ...outerScopes]);
+        if (expression.kind === "exists") {
+          validateExistsProjection(expression.block, innerInfo, [local, ...outerScopes]);
+        }
         return expression;
       }
       if (expression.kind === "window") {
@@ -204,6 +273,7 @@ export function qualifyCorrelatedReferences(
         resolveBlock(source.recursive.step, sourceOuter);
       }
     }
+    return local;
   };
   resolveBlock(qualified, []);
   return changedReferences.length > 0 ? qualified : plan;
@@ -1141,46 +1211,126 @@ const correlationNonNullCountAlias = (): string => mint("correlation non-null co
 const correlationDecisionCountAlias = (): string => mint("correlation decision count");
 const correlationTruthCountAlias = (): string => mint("correlation truth count");
 
-function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
-  const scope = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
-  const rewritten: Predicate[] = [];
-  for (const predicate of block.predicates) {
-    const replacement = decorrelatePredicate(block, predicate, scope, nextAlias);
-    if (replacement === "consumed") continue;
-    rewritten.push(replacement ?? predicate);
+function expressionHasAnySubquery(expression: Expression): boolean {
+  if (expression.kind === "subquery" || expression.kind === "exists") return true;
+  return childExpressions(expression).some(expressionHasAnySubquery);
+}
+
+function splitAndConditionToPredicates(expression: Expression): Predicate[] {
+  if (expression.kind === "logical" && expression.operator === "and") {
+    return [
+      ...splitAndConditionToPredicates(expression.left),
+      ...splitAndConditionToPredicates(expression.right),
+    ];
   }
-  block.predicates = rewritten.map((predicate) => ({
-    ...predicate,
-    left: rewriteCorrelatedExpression(block, predicate.left, scope, nextAlias),
-    right: rewriteCorrelatedExpression(block, predicate.right, scope, nextAlias),
-  }));
-  const grouped =
-    block.groupBy.length > 0 || block.select.some((item) => containsAggregateCall(item.expression));
-  for (const item of block.select) {
-    if (!expressionHasCorrelatedSubquery(item.expression)) continue;
-    if (grouped) {
-      const groupedExpressions = new Set(block.groupBy.map((group) => encodeQueryIdentity(group)));
-      const outerReferences = correlatedOuterReferences(item.expression);
-      if (
-        containsAggregateCall(item.expression) ||
-        outerReferences.some(
-          (reference) =>
-            !groupedExpressions.has(
-              encodeQueryIdentity({ kind: "column", reference } satisfies Expression),
-            ),
-        )
-      ) {
-        throw new TypeError(
-          "A grouped correlated select-list subquery must reference only GROUP BY columns and cannot be nested inside an aggregate",
-        );
+  if (expression.kind === "condition") {
+    return [{ left: expression.left, operator: expression.operator, right: expression.right }];
+  }
+  return [{ left: expression, operator: "IS TRUE", right: { kind: "literal", value: true } }];
+}
+
+function blockHasStatementScopedCall(block: CompiledQuery): boolean {
+  let found = false;
+  const visit = (expression: Expression): void => {
+    if (found) return;
+    if (expression.kind === "call" && isStatementScopedCall(expression.name)) {
+      found = true;
+      return;
+    }
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      if (blockHasStatementScopedCall(expression.block)) found = true;
+      return;
+    }
+    for (const child of childExpressions(expression)) visit(child);
+  };
+  forEachBlockExpression(block, visit);
+  forEachNestedBlock(block, (nested) => {
+    if (!found && blockHasStatementScopedCall(nested)) found = true;
+  });
+  return found;
+}
+
+function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
+  const outerFloor = nextAlias.probeJoinFloor;
+  nextAlias.probeJoinFloor = undefined;
+  try {
+    const originalJoinCount = block.joins.length;
+    const scope = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
+    // An INNER JOIN ON condition containing a subquery is equivalent to a WHERE conjunct; hoisting
+    // it before predicate decorrelation lets EXISTS/IN/scalar subqueries decorrelate cleanly and
+    // keeps decorrelated joins visible in scope.
+    for (const join of block.joins) {
+      if (join.kind === "inner" && join.on !== undefined && expressionHasAnySubquery(join.on)) {
+        block.predicates.push(...splitAndConditionToPredicates(join.on));
+        delete join.on;
       }
     }
-    item.expression = rewriteCorrelatedExpression(block, item.expression, scope, nextAlias);
-    // The decorrelated value is functionally determined by the outer grouping keys. Carrying it
-    // as one additional key makes that dependency explicit to both grouped executors.
-    if (grouped) block.groupBy.push(clonePlanTree(item.expression));
+    const rewritten: Predicate[] = [];
+    for (const predicate of block.predicates) {
+      const replacement = decorrelatePredicate(block, predicate, scope, nextAlias);
+      if (replacement === "consumed") continue;
+      rewritten.push(replacement ?? predicate);
+    }
+    block.predicates = rewritten.map((predicate) => ({
+      ...predicate,
+      left: rewriteCorrelatedExpression(block, predicate.left, scope, nextAlias),
+      right: rewriteCorrelatedExpression(block, predicate.right, scope, nextAlias),
+    }));
+    const grouped =
+      block.groupBy.length > 0 ||
+      block.select.some((item) => containsAggregateCall(item.expression));
+    // When WHERE decorrelation appended filter joins (EXISTS / NOT EXISTS / IN / NOT IN),
+    // select-list and UPDATE SET scalar probes must retain them so rows filtered out by WHERE
+    // never trigger 21000 cardinality errors, while leaving plain outer-join probes untouched.
+    const canFloorProbes =
+      block.joins.length > originalJoinCount &&
+      block.joins.every(
+        (join) =>
+          (join.on === undefined ||
+            !blockHasStatementScopedCall({
+              ...block,
+              joins: [],
+              select: [],
+              predicates: [
+                { left: join.on, operator: "IS TRUE", right: { kind: "literal", value: true } },
+              ],
+              groupBy: [],
+              having: [],
+              orderBy: [],
+            })) &&
+          (join.derived === undefined || !blockHasStatementScopedCall(join.derived)),
+      );
+    if (canFloorProbes) nextAlias.probeJoinFloor = block.joins.length;
+    for (const item of block.select) {
+      if (!expressionHasCorrelatedSubquery(item.expression)) continue;
+      if (grouped) {
+        const groupedExpressions = new Set(
+          block.groupBy.map((group) => encodeQueryIdentity(group)),
+        );
+        const outerReferences = correlatedOuterReferences(item.expression);
+        if (
+          containsAggregateCall(item.expression) ||
+          outerReferences.some(
+            (reference) =>
+              !groupedExpressions.has(
+                encodeQueryIdentity({ kind: "column", reference } satisfies Expression),
+              ),
+          )
+        ) {
+          throw new TypeError(
+            "A grouped correlated select-list subquery must reference only GROUP BY columns and cannot be nested inside an aggregate",
+          );
+        }
+      }
+      item.expression = rewriteCorrelatedExpression(block, item.expression, scope, nextAlias);
+      // The decorrelated value is functionally determined by the outer grouping keys. Carrying it
+      // as one additional key makes that dependency explicit to both grouped executors.
+      if (grouped) block.groupBy.push(clonePlanTree(item.expression));
+    }
+    assertNoCorrelation(block);
+  } finally {
+    nextAlias.probeJoinFloor = outerFloor;
   }
-  assertNoCorrelation(block);
 }
 
 function containsAggregateCall(expression: Expression): boolean {
@@ -1329,6 +1479,7 @@ function decorrelatePredicate(
         right: { kind: "literal", value: true },
       };
     rejectGroupedInner(inner, "EXISTS");
+    rejectCorrelatedLimitOffset(inner, "EXISTS");
     if (!canExtractCorrelation(inner, scope, "EXISTS", true)) {
       const replacement = decorrelateExistsWithProbes(
         block,
@@ -1354,10 +1505,11 @@ function decorrelatePredicate(
       })),
       predicates: inner.predicates,
       // Grouping by the keys deduplicates, so the join multiplies no outer row. The parser's
-      // injected LIMIT 1 and any ORDER BY are dropped: existence ignores both.
+      // injected LIMIT 1 and any ORDER BY are dropped: existence ignores both; LIMIT 0 stays.
       groupBy: keys.map((key) => key.inner),
       having: [],
       orderBy: [],
+      ...(inner.limit === 0 ? { limit: 0 } : {}),
     };
     const general = keys.some((key) => key.operator !== "=");
     pushCorrelationJoin(
@@ -1389,6 +1541,7 @@ function decorrelatePredicate(
         : undefined;
     }
     rejectGroupedInner(inner, "IN");
+    rejectCorrelatedLimitOffset(inner, "IN");
     const item = inner.select[0];
     if (inner.select.length !== 1 || item === undefined || item.expression.kind === "wildcard") {
       throw new TypeError("An IN subquery must select exactly one column");
@@ -1753,6 +1906,7 @@ function decorrelateRangeNotIn(
     groupBy: probeReferences,
     having: [],
     orderBy: [],
+    ...(inner.limit === 0 ? { limit: 0 } : {}),
   };
   const flagsAlias = nextAlias();
   pushCorrelationJoin(
@@ -1782,6 +1936,7 @@ function decorrelateQuantifiedExpression(
   label: "IN" | "ANY/ALL",
 ): Expression {
   rejectGroupedInner(inner, label);
+  rejectCorrelatedLimitOffset(inner, label);
   const item = inner.select[0];
   if (inner.select.length !== 1 || item === undefined || item.expression.kind === "wildcard") {
     throw new TypeError(
@@ -1792,7 +1947,12 @@ function decorrelateQuantifiedExpression(
   }
   const keys = extractCorrelation(inner, scope, label, true);
   const outerExpressions = [...keys.map((key) => clonePlanTree(key.outer)), clonePlanTree(probe)];
-  const probes = outerProbeBlockForExpressions(block, outerExpressions, nextAlias.resolvedNames);
+  const probes = outerProbeBlockForExpressions(
+    block,
+    outerExpressions,
+    nextAlias.resolvedNames,
+    nextAlias.probeJoinFloor,
+  );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, outerExpressions);
 
@@ -1870,6 +2030,7 @@ function decorrelateQuantifiedExpression(
     groupBy: probeReferences,
     having: [],
     orderBy: [],
+    ...(inner.limit === 0 ? { limit: 0 } : {}),
   };
   const flagsAlias = nextAlias();
   pushNullSafeProbeJoin(block, flagsAlias, flags, outerExpressions);
@@ -1963,6 +2124,10 @@ function decorrelateScalarSubquery(
     inner.groupBy.length > 0 ||
     inner.having.length > 0 ||
     inner.orderBy.length > 0 ||
+    inner.limitParameter !== undefined ||
+    inner.offsetParameter !== undefined ||
+    (inner.limit !== undefined && inner.limit < 1) ||
+    (inner.offset !== undefined && inner.offset > 0) ||
     blockHasRowWindow(inner) ||
     !canExtractCorrelation(inner, scope, "scalar", true)
   ) {
@@ -2170,7 +2335,12 @@ function decorrelateGeneralScalar(
     ? references.map<Expression>((reference) => ({ kind: "column", reference }))
     : keys.map((key) => clonePlanTree(key.outer));
   const originalExpression = clonePlanTree(shape.expression);
-  const probes = outerProbeBlockForExpressions(block, outerExpressions, nextAlias.resolvedNames);
+  const probes = outerProbeBlockForExpressions(
+    block,
+    outerExpressions,
+    nextAlias.resolvedNames,
+    nextAlias.probeJoinFloor,
+  );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, outerExpressions);
   if (probeLifted) {
@@ -2636,6 +2806,7 @@ function decorrelateExistsExpression(
   const answered = existsOverAggregateRow(inner);
   if (answered !== undefined) return exists.negated ? { kind: "not", operand: answered } : answered;
   rejectGroupedInner(inner, "EXISTS");
+  rejectCorrelatedLimitOffset(inner, "EXISTS");
   if (!canExtractCorrelation(inner, scope, "EXISTS", true)) {
     return decorrelateExistsWithProbes(block, exists, scope, nextAlias);
   }
@@ -2659,6 +2830,7 @@ function decorrelateExistsExpression(
       groupBy: keys.map((key) => key.inner),
       having: [],
       orderBy: [],
+      ...(inner.limit === 0 ? { limit: 0 } : {}),
     };
     pushCorrelationJoin(block, flagsAlias, flags, keys, "left");
     return {
@@ -2708,6 +2880,7 @@ function decorrelateExistsExpression(
     groupBy: probeReferences,
     having: [],
     orderBy: [],
+    ...(inner.limit === 0 ? { limit: 0 } : {}),
   };
   const flagsAlias = nextAlias();
   pushCorrelationJoin(
@@ -2744,7 +2917,12 @@ function decorrelateExistsWithProbes(
     kind: "column",
     reference,
   }));
-  const probes = outerProbeBlockForExpressions(block, outerExpressions, nextAlias.resolvedNames);
+  const probes = outerProbeBlockForExpressions(
+    block,
+    outerExpressions,
+    nextAlias.resolvedNames,
+    nextAlias.probeJoinFloor,
+  );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, references);
   replacePlanReferences(
@@ -2769,6 +2947,7 @@ function decorrelateExistsWithProbes(
     groupBy: probeReferences,
     having: [],
     orderBy: [],
+    ...(inner.limit === 0 ? { limit: 0 } : {}),
   };
   const flagKeys = correlationKeyColumns(flagsAlias, outerExpressions);
   const probeConditions = outerExpressions.map<Expression>((outer, index) => ({
@@ -2855,8 +3034,9 @@ function outerProbeBlockForExpressions(
   block: CompiledQuery,
   outerExpressions: readonly Expression[],
   resolvedNames: boolean,
+  minLastSource = 0,
 ): CompiledQuery {
-  const prefix = outerProbePrefix(block, outerExpressions, resolvedNames);
+  const prefix = outerProbePrefix(block, outerExpressions, resolvedNames, minLastSource);
   const expressions = outerExpressions.map((expression) => clonePlanTree(expression));
   return {
     sql: "(correlation probes)",
@@ -2899,6 +3079,7 @@ function outerProbePrefix(
   block: CompiledQuery,
   outerExpressions: readonly Expression[],
   resolvedNames: boolean,
+  minLastSource = 0,
 ): { lastSource: number; retained: ReadonlySet<string>; retainsAll: boolean } {
   const sources: TableSource[] = [block.base, ...block.joins];
   const sourceIndexes = outerExpressions.flatMap((expression) => {
@@ -2912,7 +3093,7 @@ function outerProbePrefix(
       return index;
     });
   });
-  const lastSource = Math.max(...sourceIndexes);
+  const lastSource = Math.max(...sourceIndexes, Math.min(minLastSource, sources.length - 1));
   const retained = new Set(sources.slice(0, lastSource + 1).map((source) => source.alias));
   // An unqualified name resolves the same way only if the probe keeps every source — and only
   // once names are resolved, since before that it might belong to an enclosing query.
@@ -3389,6 +3570,32 @@ function existsOverAggregateRow(inner: CompiledQuery): Expression | undefined {
 function rejectGroupedInner(inner: CompiledQuery, label: string): void {
   if (inner.groupBy.length > 0 || inner.having.length > 0) {
     throw new TypeError(`Correlated ${label} subqueries cannot use GROUP BY or HAVING`);
+  }
+}
+
+function rejectCorrelatedLimitOffset(
+  inner: CompiledQuery,
+  label: "EXISTS" | "IN" | "ANY/ALL",
+): void {
+  if (label === "EXISTS") {
+    if (
+      inner.limitParameter !== undefined ||
+      inner.offsetParameter !== undefined ||
+      (inner.offset !== undefined && inner.offset > 0)
+    ) {
+      throw new TypeError(
+        "Correlated EXISTS subqueries cannot use OFFSET or parameterized LIMIT/OFFSET",
+      );
+    }
+    return;
+  }
+  if (
+    inner.limit !== undefined ||
+    inner.limitParameter !== undefined ||
+    inner.offsetParameter !== undefined ||
+    (inner.offset !== undefined && inner.offset > 0)
+  ) {
+    throw new TypeError(`Correlated ${label} subqueries cannot use LIMIT or OFFSET`);
   }
 }
 

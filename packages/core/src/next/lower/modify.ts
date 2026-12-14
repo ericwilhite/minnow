@@ -271,6 +271,7 @@ function repeatedDefault(def: ColumnDef, state: ExpressionState): Typed {
 }
 
 export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWrite {
+  builder.catalogDeclarations?.(statement as unknown as CompiledQuery);
   const table = targetTable(statement.table, builder);
   const explicitColumns = statement.columns.length > 0;
   const names = explicitColumns ? statement.columns : table.columns.map((def) => def.name);
@@ -680,6 +681,7 @@ function prepareMutationSubqueries(
 }
 
 export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWrite {
+  builder.catalogDeclarations?.(statement as unknown as CompiledQuery);
   const table = targetTable(statement.table, builder);
   const prepared = prepareMutationSubqueries(
     table,
@@ -822,6 +824,7 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
 }
 
 export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWrite {
+  builder.catalogDeclarations?.(statement as unknown as CompiledQuery);
   const table = targetTable(statement.table, builder);
   if (statement.truncate === true)
     return lowerTruncate(table, builder, statement.restartIdentity === true);

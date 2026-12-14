@@ -205,7 +205,7 @@ function byteCollation(collation: string | null): boolean {
   return collation === null || collation === "C" || collation === "default";
 }
 
-const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
  * Tightest valid UTF-8 string strictly greater than every string starting with `prefix`
@@ -405,7 +405,7 @@ function keyIdentity(expr: ScalarExpr): string | null {
   if (integer !== null) return `i${String(integer)}`;
   if (expr.op === "literal" && expr.value.data.layout === "varlen") {
     const data = expr.value.data;
-    return `t${new TextDecoder().decode(data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0))}`;
+    return `t${new TextDecoder("utf-8", { ignoreBOM: true }).decode(data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0))}`;
   }
   return null;
 }
