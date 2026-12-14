@@ -5952,6 +5952,8 @@ type ConstantValue =
       readonly sqlType: "text";
       /** True for untyped bare SQL string literals (`unknown` in PostgreSQL). */
       readonly unknown?: true;
+      /** Declared length typmod for `VARCHAR(n)` casts (absent for unconstrained `text`). */
+      readonly typmod?: string;
     }
   | { readonly kind: "int"; readonly value: bigint; readonly sqlType: "int2" | "int4" | "int8" }
   | {
@@ -5971,6 +5973,8 @@ interface CastTargetInfo {
   readonly sqlType: ConstantSqlType;
   readonly precision?: number;
   readonly scale?: number;
+  readonly maxLength?: number;
+  readonly fixedLength?: boolean;
   readonly invalid?: true;
 }
 
@@ -5978,6 +5982,7 @@ interface ConstEvalMemo {
   readonly evals: Map<Expression, ConstantEval>;
   readonly bools: Map<Expression, boolean | null | undefined>;
   readonly errors: Map<Expression, boolean>;
+  readonly unconditionalErrors: Map<Expression, boolean>;
   /** `null` = untyped bare NULL literal; `"unknown"` = bare string literal; `undefined` = unknown/non-constant type. */
   readonly types: Map<Expression, InferredSqlType>;
   readonly foldable: Map<Expression, boolean>;
@@ -6004,6 +6009,7 @@ function createConstEvalMemo(): ConstEvalMemo {
     evals: new Map(),
     bools: new Map(),
     errors: new Map(),
+    unconditionalErrors: new Map(),
     types: new Map(),
     foldable: new Map(),
     costs: new Map(),
@@ -6130,8 +6136,33 @@ function parseCastTarget(target: Expression | undefined): CastTargetInfo | undef
     };
   }
   if (targetName === "boolean") return { sqlType: "bool" };
-  if (targetName === "string" || targetName === "text") return { sqlType: "text" };
+  if (targetName === "string" || targetName === "text") {
+    const dl = target.declaredLength;
+    if (dl !== undefined) {
+      return { sqlType: "text", maxLength: dl.length, fixedLength: dl.fixed };
+    }
+    return { sqlType: "text" };
+  }
   return undefined;
+}
+
+function truncateCodePoints(text: string, maxLength: number): string {
+  if (maxLength <= 0) return "";
+  let count = 0;
+  let i = 0;
+  while (i < text.length && count < maxLength) {
+    count++;
+    if (
+      (text.charCodeAt(i) & 0xfc00) === 0xd800 &&
+      i + 1 < text.length &&
+      (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return i >= text.length ? text : text.slice(0, i);
 }
 
 function intFitsType(value: bigint, sqlType: "int2" | "int4" | "int8"): boolean {
@@ -6498,6 +6529,8 @@ function convertConstantToSqlType(
   target: ConstantSqlType,
   precision?: number,
   scale?: number,
+  maxLength?: number,
+  fixedLength?: boolean,
 ): ConstantEval {
   if (val.kind === "null") return { ok: true, val: { kind: "null", sqlType: target } };
   if (target === "int2" || target === "int4" || target === "int8") {
@@ -6612,6 +6645,18 @@ function convertConstantToSqlType(
     return { ok: false, mayError: true };
   }
   if (val.kind === "text") {
+    if (fixedLength === true) return { ok: false, mayError: false };
+    if (maxLength !== undefined) {
+      return {
+        ok: true,
+        val: {
+          kind: "text",
+          value: truncateCodePoints(val.value, maxLength),
+          sqlType: "text",
+          typmod: `varchar:${String(maxLength)}`,
+        },
+      };
+    }
     return { ok: true, val: { kind: "text", value: val.value, sqlType: "text" } };
   }
   return { ok: false, mayError: false };
@@ -6864,6 +6909,58 @@ function tryEvalUntypedSelectedConstant(
  * Classifies an operand of 2-arg `LOG(base, x)` to match PostgreSQL's `numeric_log`
  * special-value and strict-NULL rules (`NULL` / `NaN` / `±Infinity` / `<= 0` / `= 1` / finite).
  */
+const STRICT_TEXT_TO_TEXT_FNS = new Set([
+  "UPPER",
+  "LOWER",
+  "BTRIM",
+  "LTRIM",
+  "RTRIM",
+  "TRIM",
+  "REVERSE",
+  "REPEAT",
+  "REPLACE",
+  "LEFT",
+  "RIGHT",
+  "SUBSTRING",
+  "SUBSTR",
+  "LPAD",
+  "RPAD",
+  "INITCAP",
+]);
+
+function classifyTextNullability(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): "null" | "non_null" | "unknown" {
+  const expr = unwrapGuardedExpression(expression);
+  const ev = tryEvalSafeConstant(expr, memo);
+  if (ev.ok) {
+    if (ev.val.kind === "null") return "null";
+    if (ev.val.kind === "text") return "non_null";
+    return "unknown";
+  }
+  if (ev.mayError) return "unknown";
+  if (expr.kind === "call") {
+    if (expr.name === "CONCAT") return "non_null";
+    if (STRICT_TEXT_TO_TEXT_FNS.has(expr.name) && expr.arguments.length >= 1) {
+      let allNonNull = true;
+      for (const arg of expr.arguments) {
+        const argEv = tryEvalSafeConstant(arg, memo);
+        if (argEv.ok) {
+          if (argEv.val.kind === "null") return "null";
+          continue;
+        }
+        if (argEv.mayError) return "unknown";
+        const tk = classifyTextNullability(arg, memo);
+        if (tk === "null") return "null";
+        if (tk !== "non_null") allNonNull = false;
+      }
+      return allNonNull ? "non_null" : "unknown";
+    }
+  }
+  return "unknown";
+}
+
 function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOperandKind {
   const expr = unwrapGuardedExpression(expression);
   const ev = tryEvalSafeConstant(expr, memo);
@@ -6887,10 +6984,9 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       return "unknown";
     }
     if (STRICT_STRING_TO_INT_FNS.has(expr.name) && expr.arguments[0] !== undefined) {
-      const arg = tryEvalSafeConstant(expr.arguments[0], memo);
-      if (!arg.ok) return "unknown";
-      if (arg.val.kind === "null") return "null";
-      if (arg.val.kind === "text") return "finite";
+      const tk = classifyTextNullability(expr.arguments[0], memo);
+      if (tk === "null") return "null";
+      if (tk === "non_null") return "finite";
       return "unknown";
     }
     if (STRICT_FINITE_NUMERIC_FNS.has(expr.name) && expr.arguments.length >= 1) {
@@ -7462,7 +7558,14 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           return ev;
         }
         if (info === undefined) return { ok: false, mayError: false };
-        return convertConstantToSqlType(ev.val, info.sqlType, info.precision, info.scale);
+        return convertConstantToSqlType(
+          ev.val,
+          info.sqlType,
+          info.precision,
+          info.scale,
+          info.maxLength,
+          info.fixedLength,
+        );
       }
       if (expression.name === "ABS" && expression.arguments[0] !== undefined) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
@@ -7735,21 +7838,24 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             const aConv = convertConstantToSqlType(arg.val, "numeric");
             if (!aConv.ok && aConv.mayError) return { ok: false, mayError: true };
           }
-          // Only fold LOG to `{ ok: true, val: null }` when one operand folded cleanly to NULL
-          // AND the other operand also folded cleanly without error; otherwise return
-          // `{ ok: false, mayError: false }` so `hasConstantErrorCandidate` still walks any
-          // non-foldable sibling subtree (e.g. `LOG(NULL::numeric, ROUND(2.0, 1/0))`).
-          if (
-            (base.ok && base.val.kind === "null" && arg?.ok === true) ||
-            (arg?.ok === true && arg.val.kind === "null" && base.ok)
-          ) {
+          // When one operand folded cleanly to NULL, check only UNCONDITIONAL constant errors
+          // in the sibling (never descending into unfolded CASE branches such as
+          // `CASE WHEN FLOOR(2.0) > 0 THEN 2 ELSE 1/0 END`), while still catching unconditional
+          // argument errors such as `ROUND(2.0, 1/0)`.
+          if (base.ok && base.val.kind === "null") {
+            if (
+              expression.arguments[1] !== undefined &&
+              hasUnconditionalConstantError(expression.arguments[1], memo)
+            ) {
+              return { ok: false, mayError: true };
+            }
             return { ok: true, val: { kind: "null", sqlType: "numeric" } };
           }
-          if (
-            (base.ok && base.val.kind === "null") ||
-            (arg?.ok === true && arg.val.kind === "null")
-          ) {
-            return { ok: false, mayError: false };
+          if (arg?.ok === true && arg.val.kind === "null") {
+            if (hasUnconditionalConstantError(expression.arguments[0], memo)) {
+              return { ok: false, mayError: true };
+            }
+            return { ok: true, val: { kind: "null", sqlType: "numeric" } };
           }
           const baseKind = classifyLogOperand(expression.arguments[0], memo);
           const argKind =
@@ -7945,6 +8051,77 @@ function tryEvalConstantBool(
   return result;
 }
 
+/**
+ * Conservative subset of `hasConstantErrorCandidate` that ONLY reports errors guaranteed to
+ * execute unconditionally — never descending into branches of a `CASE` whose `WHEN` condition
+ * did not fold. Used when a strict sibling (e.g. `LOG(NULL, ...)`) has already folded to NULL.
+ */
+function hasUnconditionalConstantError(expression: Expression, memo: ConstEvalMemo): boolean {
+  const cached = memo.unconditionalErrors.get(expression);
+  if (cached !== undefined) return cached;
+  const computed = hasUnconditionalConstantErrorUncached(expression, memo);
+  memo.unconditionalErrors.set(expression, computed);
+  return computed;
+}
+
+function hasUnconditionalConstantErrorUncached(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): boolean {
+  const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "call" && expr.name === "COALESCE") {
+    const full = tryEvalSafeConstant(expr, memo);
+    if (!full.ok && full.mayError) return true;
+    const resolved = resolveCommonBranchType(expr.arguments, memo);
+    if (!resolved.ok && resolved.mayError) return true;
+    const commonType = resolved.ok ? resolved.sqlType : null;
+    for (const arg of expr.arguments) {
+      if (hasUnconditionalConstantError(arg, memo)) return true;
+      if (commonType !== null && branchConversionMayError(arg, commonType, memo)) return true;
+      const ev = tryEvalSafeConstant(arg, memo);
+      if (ev.ok && ev.val.kind !== "null") return false;
+      const kind = classifyLogOperand(arg, memo);
+      if (kind !== "null" && kind !== "unknown") return false;
+      if (classifyTextNullability(arg, memo) === "non_null") return false;
+    }
+    return false;
+  }
+  if (expr.kind === "case") {
+    const full = tryEvalSafeConstant(expr, memo);
+    if (!full.ok && full.mayError) return true;
+    const outputs: Expression[] = expr.branches.map((branch) => branch.then);
+    if (expr.otherwise !== undefined) outputs.push(expr.otherwise);
+    const resolved = resolveCommonBranchType(outputs, memo);
+    if (!resolved.ok && resolved.mayError) return true;
+    const commonType = resolved.ok ? resolved.sqlType : null;
+    for (const branch of expr.branches) {
+      if (hasUnconditionalConstantError(branch.when, memo)) return true;
+      const cond = tryEvalConstantBool(branch.when, memo);
+      if (cond === false || cond === null) continue;
+      if (cond === true) {
+        return (
+          hasUnconditionalConstantError(branch.then, memo) ||
+          (commonType !== null && branchConversionMayError(branch.then, commonType, memo))
+        );
+      }
+      // Unfolded WHEN condition: do not guess into potentially dead THEN/ELSE branches.
+      return false;
+    }
+    return (
+      expr.otherwise !== undefined &&
+      (hasUnconditionalConstantError(expr.otherwise, memo) ||
+        (commonType !== null && branchConversionMayError(expr.otherwise, commonType, memo)))
+    );
+  }
+  if (expr.kind === "binary" || expr.kind === "call") {
+    const ev = tryEvalSafeConstant(expr, memo);
+    if (ev.ok) return false;
+    if (ev.mayError) return true;
+  }
+  if (expr.kind === "subquery" || expr.kind === "exists") return false;
+  return childExpressions(expr).some((child) => hasUnconditionalConstantError(child, memo));
+}
+
 function hasConstantErrorCandidate(expression: Expression, memo: ConstEvalMemo): boolean {
   const cached = memo.errors.get(expression);
   if (cached !== undefined) return cached;
@@ -7968,6 +8145,7 @@ function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEv
       if (ev.ok && ev.val.kind !== "null") return false;
       const kind = classifyLogOperand(arg, memo);
       if (kind !== "null" && kind !== "unknown") return false;
+      if (classifyTextNullability(arg, memo) === "non_null") return false;
     }
     return false;
   }
@@ -8159,7 +8337,7 @@ function foldedConstantKey(val: ConstantValue): string {
     case "bool":
       return `const:bool:${String(val.value)}`;
     case "text":
-      return `const:text:${JSON.stringify(val.value)}`;
+      return `const:text:${JSON.stringify(val.value)}:${val.typmod ?? ""}`;
     case "int":
       return `const:${val.sqlType}:${val.value.toString()}`;
     case "numeric":
