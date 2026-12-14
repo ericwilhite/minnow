@@ -1121,13 +1121,18 @@ export function lowerFrom(
         const pushed: Typed[] = [...extra];
         if (!entry.nullSupplied) {
           let priorZeroSource = false;
+          let priorStrictlyFalse = false;
           for (const conjunct of pool) {
             if (!conjunct.used && conjunct.sources.size === 0) {
               priorZeroSource = true;
+              if (isStrictlyFalseExpr(conjunct.typed.expr)) {
+                priorStrictlyFalse = true;
+              }
               continue;
             }
             if (
               !conjunct.used &&
+              !priorStrictlyFalse &&
               conjunct.sources.size === 1 &&
               conjunct.sources.has(entry.source) &&
               !(
@@ -1260,6 +1265,25 @@ function positionIn(layout: readonly number[]): (index: number) => number {
       throw new PlanningError(`column ${String(index)} is not in this relation`, "XX000");
     return position;
   };
+}
+
+function isStrictlyFalseExpr(expr: ScalarExpr): boolean {
+  if (
+    expr.op === "distinctFrom" &&
+    expr.negated &&
+    expr.right.op === "literal" &&
+    expr.right.value.validity === null &&
+    expr.right.value.data.layout === "bool" &&
+    expr.right.value.data.values[0] === 1
+  ) {
+    return isStrictlyFalseExpr(expr.left);
+  }
+  return (
+    expr.op === "literal" &&
+    expr.value.validity === null &&
+    expr.value.data.layout === "bool" &&
+    expr.value.data.values[0] === 0
+  );
 }
 
 function isConstantFalseExpr(expr: ScalarExpr): boolean {
@@ -1502,12 +1526,17 @@ function orderInner(
   const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
   const coveredBy: Typed[][] = units.map(() => []);
   let priorZeroSource = false;
+  let priorStrictlyFalse = false;
   for (const conjunct of pool) {
     if (conjunct.used) continue;
     if (conjunct.sources.size === 0) {
       priorZeroSource = true;
+      if (isStrictlyFalseExpr(conjunct.typed.expr)) {
+        priorStrictlyFalse = true;
+      }
       continue;
     }
+    if (priorStrictlyFalse) continue;
     if ((priorZeroSource || hasConstantFalse) && exprUsesInitPlan(conjunct.typed.expr, initSlots))
       continue;
     const unit = unitIndexCovering(conjunct.sources);
@@ -1541,8 +1570,24 @@ function orderInner(
   const open: Array<{ readonly conjunct: Conjunct; readonly position: number; units: number[] }> =
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
+  let priorStrictlyFalseOpen = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
+    if (conjunct.sources.size === 0) {
+      if (isStrictlyFalseExpr(conjunct.typed.expr)) {
+        priorStrictlyFalseOpen = true;
+      }
+      continue;
+    }
+    if (priorStrictlyFalseOpen) {
+      const expr = conjunct.typed.expr;
+      const isSimpleColEq =
+        expr.op === "compare" &&
+        expr.cmp === "=" &&
+        expr.left.op === "column" &&
+        expr.right.op === "column";
+      if (!isSimpleColEq) continue;
+    }
     const units = unitsOf(conjunct.sources);
     if (units === null) continue;
     if (units.length > 0) {

@@ -1181,6 +1181,9 @@ function optimizeBlock(
   coalesceOrEqualityLists(block);
   rewriteCalendarEqualities(block);
   propagateJoinKeyConstants(block);
+  if (declaredTypesActive() && block.predicates.length > 1) {
+    block.predicates = promoteConstantErrorPredicates(block.predicates);
+  }
   pushPredicatesIntoDerived(block);
   pruneDerivedProjections(block);
   combineDerivedLimit(block);
@@ -4866,6 +4869,22 @@ function decorrelateGeneralScalar(
     const deferredPreds = keepBasePredsInRaw
       ? orderedRowsPreds.filter((pred) => !predOnlyReadsBase(pred))
       : orderedRowsPreds;
+    const deferredMemo = createConstEvalMemo();
+    const hasDeferredConstError =
+      keys.length > 0 &&
+      deferredPreds.some(
+        (pred) =>
+          hasConstantErrorCandidate(pred.left, deferredMemo) ||
+          hasConstantErrorCandidate(pred.right, deferredMemo),
+      );
+    const matchedGuard = hasDeferredConstError
+      ? combineAnd(matchedKeyGuard, {
+          kind: "condition",
+          operator: "IS NOT DISTINCT FROM",
+          left: { kind: "column", reference: `${innerRowsAlias}.${correlationKeyAlias(0)}` },
+          right: { kind: "column", reference: `${innerRowsAlias}.${correlationKeyAlias(0)}` },
+        })
+      : matchedKeyGuard;
     const matchedPredicates = guardInnerPredicates(
       deferredPreds.map((predicate) => ({
         ...predicate,
@@ -4873,7 +4892,7 @@ function decorrelateGeneralScalar(
         right: remapInnerExpr(predicate.right),
       })),
       true,
-      matchedKeyGuard,
+      matchedGuard,
     );
     const rawBoundPreds =
       rawBasePreds.length > 0
@@ -9188,6 +9207,44 @@ function multiplyUnfoldedMagnitudesCore(
   );
 }
 
+function signOfExactScaledSum(
+  terms: ReadonlyArray<{ readonly num: bigint; readonly den: bigint; readonly exp10: number }>,
+): -1 | 0 | 1 {
+  const active: Array<{ sign: -1 | 1; num: bigint; den: bigint; exp10: number }> = [];
+  for (const t of terms) {
+    if (t.num === 0n) continue;
+    const sign: -1 | 1 = t.num > 0n ? 1 : -1;
+    const norm = normalizeExactRational(t.exp10, t.num > 0n ? t.num : -t.num, t.den);
+    if (norm === undefined) return 0;
+    active.push({ sign, num: norm.rawNum, den: norm.rawDen, exp10: norm.exp10 });
+  }
+  while (active.length > 0) {
+    active.sort((a, b) => b.exp10 - a.exp10);
+    const a = active[0];
+    const b = active[1];
+    if (a === undefined) return 0;
+    if (b === undefined) return a.sign;
+    const diff = a.exp10 - b.exp10;
+    // Remaining `active.length - 1 <= 3` terms each have magnitude `< 10 * 10^b.exp10`,
+    // so their total magnitude is strictly `< 30 * 10^b.exp10 < 100 * 10^b.exp10 <= |a|`
+    // whenever `diff >= 2`.
+    if (diff >= 2 && active.length <= 4) {
+      return a.sign;
+    }
+    const scale = 10n ** BigInt(diff);
+    const sumNum = BigInt(a.sign) * a.num * scale * b.den + BigInt(b.sign) * b.num * a.den;
+    const sumDen = a.den * b.den;
+    active.splice(0, 2);
+    if (sumNum !== 0n) {
+      const sign: -1 | 1 = sumNum > 0n ? 1 : -1;
+      const norm = normalizeExactRational(b.exp10, sumNum > 0n ? sumNum : -sumNum, sumDen);
+      if (norm === undefined) return 0;
+      active.push({ sign, num: norm.rawNum, den: norm.rawDen, exp10: norm.exp10 });
+    }
+  }
+  return 0;
+}
+
 function divideUnfoldedMagnitudes(
   lMag: UnfoldedNumericMagnitude,
   rMag: UnfoldedNumericMagnitude,
@@ -9195,6 +9252,71 @@ function divideUnfoldedMagnitudes(
 ): UnfoldedNumericMagnitude | undefined {
   const divScale = pgSelectDivScale(lMag, rMag);
   const negative = lMag.negative !== rMag.negative;
+  // Exact O(1) overflow (`>= 10^131072`) and underflow-to-zero (`< 5 * 10^(-divScale - 1)`)
+  // decision for any pair of positive exact (with or without offset) operands via the exact
+  // 4-term identity `(L_main + L_off) - K * (R_main + R_off)`.
+  if (
+    forDirectCheck &&
+    lMag.exact !== undefined &&
+    rMag.exact !== undefined &&
+    (lMag.roundDir ?? 0) === 0 &&
+    (rMag.roundDir ?? 0) === 0
+  ) {
+    const lOff = lMag.offset ?? { num: 0n, den: 1n, exp10: 0 };
+    const rOff = rMag.offset ?? { num: 0n, den: 1n, exp10: 0 };
+    const lPos =
+      lOff.num >= 0n ||
+      comparePositiveScaledRatios(
+        lMag.exact.num,
+        lMag.exact.den,
+        lMag.exp10,
+        -lOff.num,
+        lOff.den,
+        lOff.exp10,
+      ) > 0;
+    const rPos =
+      rOff.num >= 0n ||
+      comparePositiveScaledRatios(
+        rMag.exact.num,
+        rMag.exact.den,
+        rMag.exp10,
+        -rOff.num,
+        rOff.den,
+        rOff.exp10,
+      ) > 0;
+    if (lPos && rPos) {
+      const ovfCmp = signOfExactScaledSum([
+        { num: lMag.exact.num, den: lMag.exact.den, exp10: lMag.exp10 },
+        { num: lOff.num, den: lOff.den, exp10: lOff.exp10 },
+        {
+          num: -rMag.exact.num,
+          den: rMag.exact.den,
+          exp10: NUMERIC_MAX_INTEGER_DIGITS + rMag.exp10,
+        },
+        { num: -rOff.num, den: rOff.den, exp10: NUMERIC_MAX_INTEGER_DIGITS + rOff.exp10 },
+      ]);
+      if (ovfCmp >= 0) {
+        return makeExactUnfoldedMagnitude(
+          NUMERIC_MAX_INTEGER_DIGITS,
+          1n,
+          1n,
+          divScale,
+          negative,
+          0,
+        );
+      }
+      const undCmp = signOfExactScaledSum([
+        { num: lMag.exact.num, den: lMag.exact.den, exp10: lMag.exp10 },
+        { num: lOff.num, den: lOff.den, exp10: lOff.exp10 },
+        { num: -5n * rMag.exact.num, den: rMag.exact.den, exp10: -divScale - 1 + rMag.exp10 },
+        { num: -5n * rOff.num, den: rOff.den, exp10: -divScale - 1 + rOff.exp10 },
+      ]);
+      if (undCmp < 0) {
+        return makeExactUnfoldedMagnitude(-divScale - 1, 5n, 1n, divScale, negative, -1);
+      }
+      return makeExactUnfoldedMagnitude(Math.max(0, -divScale), 1n, 1n, divScale, negative, 0);
+    }
+  }
   const effRMag =
     rMag.offset !== undefined && rMag.offset.num !== 0n && (rMag.roundDir ?? 0) === 0
       ? (absorbCompactOffset(rMag) ?? rMag)
@@ -9290,110 +9412,6 @@ function divideUnfoldedMagnitudes(
   }
   if (forDirectCheck) {
     let combinedQuot: UnfoldedNumericMagnitude | undefined;
-    // Exact cross-product quotient check for two exact+offset operands (`roundDir === 0`):
-    // `(L_main + L_off) / (R_main + R_off) - L_main / R_main
-    //   = (L_off * R_main - L_main * R_off) / (R_main * (R_main + R_off))`.
-    // Resolves same-sign offsets and exact cancellation at arbitrary `offDiff` in O(1).
-    if (
-      lMag.exact !== undefined &&
-      rMag.exact !== undefined &&
-      (lMag.roundDir ?? 0) === 0 &&
-      (rMag.roundDir ?? 0) === 0 &&
-      ((lMag.offset !== undefined && lMag.offset.num !== 0n) ||
-        (rMag.offset !== undefined && rMag.offset.num !== 0n))
-    ) {
-      const lOff = lMag.offset ?? { num: 0n, den: 1n, exp10: 0 };
-      const rOff = rMag.offset ?? { num: 0n, den: 1n, exp10: 0 };
-      const lPos =
-        lOff.num >= 0n ||
-        comparePositiveScaledRatios(
-          lMag.exact.num,
-          lMag.exact.den,
-          lMag.exp10,
-          -lOff.num,
-          lOff.den,
-          lOff.exp10,
-        ) > 0;
-      const rPos =
-        rOff.num >= 0n ||
-        comparePositiveScaledRatios(
-          rMag.exact.num,
-          rMag.exact.den,
-          rMag.exp10,
-          -rOff.num,
-          rOff.den,
-          rOff.exp10,
-        ) > 0;
-      if (lPos && rPos) {
-        const t1Num = lOff.num * rMag.exact.num;
-        const t1Den = lOff.den * rMag.exact.den;
-        const t1Exp = lOff.exp10 + rMag.exp10;
-        const t2Num = lMag.exact.num * rOff.num;
-        const t2Den = lMag.exact.den * rOff.den;
-        const t2Exp = lMag.exp10 + rOff.exp10;
-        let deltaSign: -1 | 0 | 1;
-        if (t1Num === 0n && t2Num === 0n) {
-          deltaSign = 0;
-        } else if (t1Num >= 0n && t2Num <= 0n) {
-          deltaSign = 1;
-        } else if (t1Num <= 0n && t2Num >= 0n) {
-          deltaSign = -1;
-        } else if (t1Num > 0n && t2Num > 0n) {
-          deltaSign = comparePositiveScaledRatios(t1Num, t1Den, t1Exp, t2Num, t2Den, t2Exp);
-        } else {
-          const cmp = comparePositiveScaledRatios(-t1Num, t1Den, t1Exp, -t2Num, t2Den, t2Exp);
-          deltaSign = cmp === 0 ? 0 : cmp > 0 ? -1 : 1;
-        }
-        let crossErr: ScientificErrorBound | undefined;
-        if (deltaSign !== 0) {
-          const e1 = t1Num !== 0n ? rationalErrBound(t1Num, t1Den, t1Exp) : undefined;
-          const e2 = t2Num !== 0n ? rationalErrBound(t2Num, t2Den, t2Exp) : undefined;
-          const sameSign = (t1Num > 0n && t2Num > 0n) || (t1Num < 0n && t2Num < 0n);
-          const diffErr =
-            sameSign && e1 !== undefined && e2 !== undefined
-              ? e1.exp10 + Math.log10(e1.mant) >= e2.exp10 + Math.log10(e2.mant)
-                ? e1
-                : e2
-              : e1 === undefined
-                ? e2
-                : e2 === undefined
-                  ? e1
-                  : addErrBounds(e1, e2);
-          if (diffErr !== undefined) {
-            const rMainMant = Math.max(
-              1,
-              Number((rMag.exact.num * 100_000_000_000_000n) / rMag.exact.den) / 1e14,
-            );
-            const rOffErr =
-              rOff.num !== 0n ? rationalErrBound(rOff.num, rOff.den, rOff.exp10) : undefined;
-            if (rOff.num >= 0n) {
-              crossErr = makeErrBound(
-                diffErr.mant / (rMainMant * rMainMant),
-                diffErr.exp10 - 2 * rMag.exp10,
-              );
-            } else if (rOffErr !== undefined && rOffErr.exp10 < rMag.exp10 - 1) {
-              crossErr = makeErrBound(
-                (2 * diffErr.mant) / (rMainMant * rMainMant),
-                diffErr.exp10 - 2 * rMag.exp10,
-              );
-            }
-          }
-        }
-        const crossQuot = makeExactUnfoldedMagnitude(
-          lMag.exp10 - rMag.exp10,
-          lMag.exact.num * rMag.exact.den,
-          lMag.exact.den * rMag.exact.num,
-          divScale,
-          negative,
-          deltaSign,
-          undefined,
-          crossErr,
-        );
-        if (crossQuot !== undefined) {
-          combinedQuot = attachCompactBound(crossQuot, crossQuot) ?? crossQuot;
-        }
-      }
-    }
     const collectDirectCandidates = (mag: UnfoldedNumericMagnitude): UnfoldedNumericMagnitude[] => {
       const out: UnfoldedNumericMagnitude[] = [];
       if (mag.exact !== undefined) {
@@ -12815,6 +12833,13 @@ function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEv
       }
     }
   }
+  if (expr.kind === "logical") {
+    if (hasConstantErrorCandidate(expr.left, memo)) return true;
+    const leftBool = tryEvalConstantBool(expr.left, memo);
+    if (expr.operator === "and" && leftBool === false) return false;
+    if (expr.operator === "or" && leftBool === true) return false;
+    return hasConstantErrorCandidate(expr.right, memo);
+  }
   if (expr.kind === "binary" || expr.kind === "call") {
     const ev = tryEvalSafeConstant(expr, memo);
     if (ev.ok) return false;
@@ -13027,10 +13052,45 @@ function expressionEvalCostUncached(expression: Expression, memo: ConstEvalMemo)
   }
 }
 
-function predicateEvalCost(predicate: Predicate, memo: ConstEvalMemo): number {
+function isConstantFalsePredicate(predicate: Predicate, memo: ConstEvalMemo): boolean {
   if (
     hasConstantErrorCandidate(predicate.left, memo) ||
     hasConstantErrorCandidate(predicate.right, memo)
+  ) {
+    return false;
+  }
+  if (predicate.operator === "IS TRUE") {
+    return tryEvalConstantBool(predicate.left, memo) === false;
+  }
+  if (
+    predicate.operator === "IS NULL" ||
+    predicate.operator === "IS NOT NULL" ||
+    STRICT_NULL_COMPARE_OPS.has(predicate.operator)
+  ) {
+    return (
+      tryEvalConstantBool(
+        {
+          kind: "condition",
+          operator: predicate.operator,
+          left: predicate.left,
+          right: predicate.right,
+        },
+        memo,
+      ) === false
+    );
+  }
+  return false;
+}
+
+function predicateEvalCost(
+  predicate: Predicate,
+  memo: ConstEvalMemo,
+  allowConstantErrorPromotion = true,
+): number {
+  if (
+    allowConstantErrorPromotion &&
+    (hasConstantErrorCandidate(predicate.left, memo) ||
+      hasConstantErrorCandidate(predicate.right, memo))
   ) {
     return -1;
   }
@@ -13081,14 +13141,61 @@ function isPredicateSortSafeUncached(expression: Expression, memo: ConstEvalMemo
   }
 }
 
+/**
+ * Promotes predicates with constant errors (`22003`, `22012`, etc.) ahead of row-dependent filters
+ * while respecting PostgreSQL's left-to-right `FALSE AND ...` short-circuiting and preserving the
+ * relative order of all non-error predicates.
+ */
+function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predicate[] {
+  const memo = createConstEvalMemo();
+  let firstFalseIndex = -1;
+  for (let i = 0; i < predicates.length; i++) {
+    const pred = predicates[i];
+    if (pred !== undefined && isConstantFalsePredicate(pred, memo)) {
+      firstFalseIndex = i;
+      break;
+    }
+  }
+  const promoted: Predicate[] = [];
+  const rest: Predicate[] = [];
+  for (let i = 0; i < predicates.length; i++) {
+    const pred = predicates[i];
+    if (pred === undefined) continue;
+    const beforeFalse = firstFalseIndex === -1 || i < firstFalseIndex;
+    if (
+      beforeFalse &&
+      (hasConstantErrorCandidate(pred.left, memo) || hasConstantErrorCandidate(pred.right, memo))
+    ) {
+      promoted.push(pred);
+    } else {
+      rest.push(pred);
+    }
+  }
+  return promoted.length === 0 ? [...predicates] : [...promoted, ...rest];
+}
+
 function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[] {
   if (predicates.length <= 1) return [...predicates];
   const memo = createConstEvalMemo();
+  // Match PostgreSQL `eval_const_expressions` left-to-right `AND` short-circuiting: a
+  // constant-FALSE predicate short-circuits any constant error to its right, while constant
+  // errors to its left still raise before FALSE is reached.
+  let firstFalseIndex = -1;
+  for (let i = 0; i < predicates.length; i++) {
+    const pred = predicates[i];
+    if (pred !== undefined && isConstantFalsePredicate(pred, memo)) {
+      firstFalseIndex = i;
+      break;
+    }
+  }
   return predicates
     .map((pred, index) => ({
       pred,
       index,
-      cost: predicateEvalCost(pred, memo),
+      cost:
+        index === firstFalseIndex
+          ? -0.5
+          : predicateEvalCost(pred, memo, firstFalseIndex === -1 || index < firstFalseIndex),
       fallible:
         isPredicateSortSafe(pred.left, memo) && isPredicateSortSafe(pred.right, memo) ? 0 : 1,
     }))
@@ -14183,10 +14290,20 @@ function pushPredicatesIntoDerived(block: CompiledQuery): void {
   const sources = [block.base, ...block.joins.filter((join) => join.kind === "inner")];
   const singleSource = block.joins.length === 0;
   const remaining: Predicate[] = [];
+  const pushMemo = declaredTypesActive() ? createConstEvalMemo() : undefined;
+  let priorConstantError = false;
   for (const predicate of block.predicates) {
+    const isConstError =
+      pushMemo !== undefined &&
+      (hasConstantErrorCandidate(predicate.left, pushMemo) ||
+        hasConstantErrorCandidate(predicate.right, pushMemo));
     const target = pushdownTarget(predicate, sources, singleSource);
-    if (target === undefined) {
+    if (
+      target === undefined ||
+      (priorConstantError && target.derived.sql === "(correlation probes)")
+    ) {
       remaining.push(predicate);
+      if (isConstError) priorConstantError = true;
       continue;
     }
     target.derived.predicates.push(target.rewritten);

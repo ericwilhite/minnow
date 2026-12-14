@@ -2082,6 +2082,25 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2899 * 5e-1002) / (POWER(10.0, 3000) / 3e2900)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 6e2900 * 2e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R75: exact 4-term threshold comparison `(L_main + L_off) - K * (R_main + R_off)` for
+      // near-threshold perturbations (22003, 22012, and OK controls — both correlated and
+      // uncorrelated), plus left-to-right constant-FALSE AND short-circuiting.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-102) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-102) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-101) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-101) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-102) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-102) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-101) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-101) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND FALSE AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND FALSE AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) AND FALSE) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899)) AND FALSE) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE FALSE AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE FALSE AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) AND FALSE) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899)) AND FALSE) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
