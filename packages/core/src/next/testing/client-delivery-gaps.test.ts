@@ -28,7 +28,22 @@
 import { expect, it } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { taskClock } from "../task.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+
+/** Keeps single-row INSERTs from yielding at the 0.5 ms wall-clock slice under CI CPU contention,
+ * which otherwise lets the trailing post-send `cancel` overtake the #84b leaked INSERT. */
+async function withoutWallClockYields<T>(run: () => Promise<T>): Promise<T> {
+  const realNow = taskClock.now;
+  taskClock.now = () => 0;
+  taskClock.begin();
+  try {
+    return await run();
+  } finally {
+    taskClock.now = realNow;
+    taskClock.begin();
+  }
+}
 
 it("releasing a prepared handle follows an execution issued before it", async () => {
   const owner = await publicOwner(),
@@ -70,9 +85,8 @@ it("releasing a prepared handle follows an execution issued before it", async ()
   }
 });
 
-it.fails(
-  "#84b: an INSERT cancelled before a replacement's welcome never commits there",
-  async () => {
+it.fails("#84b: an INSERT cancelled before a replacement's welcome never commits there", () =>
+  withoutWallClockYields(async () => {
     const owner = await publicOwner();
     try {
       await owner.client.query("CREATE TABLE t(id int PRIMARY KEY)");
@@ -115,7 +129,7 @@ it.fails(
     } finally {
       await owner.close();
     }
-  },
+  }),
 );
 
 it.fails(
@@ -153,9 +167,8 @@ it.fails(
 );
 
 for (const mode of ["ready", "before the first connect"] as const)
-  it.fails(
-    `#84b: an INSERT cancelled while the client copies it never commits (${mode})`,
-    async () => {
+  it.fails(`#84b: an INSERT cancelled while the client copies it never commits (${mode})`, () =>
+    withoutWallClockYields(async () => {
       const owner = await publicOwner();
       try {
         await owner.client.query("CREATE TABLE t(v int)");
@@ -196,7 +209,7 @@ for (const mode of ["ready", "before the first connect"] as const)
       } finally {
         await owner.close();
       }
-    },
+    }),
   );
 
 it.fails(
