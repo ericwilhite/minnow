@@ -6902,6 +6902,31 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
   return "unknown";
 }
 
+/**
+ * PostgreSQL `NULLIF(a, b)` result type: the left operand type of the resolved `=` operator
+ * (`transformAExprNullIf` in `parse_expr.c`).
+ */
+function nullifResultSqlType(
+  left: InferredSqlType,
+  right: InferredSqlType,
+): ConstantSqlType | null | undefined {
+  if (left === undefined || right === undefined) return undefined;
+  if (left === null && right === null) return null;
+  if (left === null || left === "unknown") {
+    return right === null || right === "unknown" ? "text" : right;
+  }
+  if (right === null || right === "unknown") return left;
+  if (left === right) return left;
+  const isInt = (t: ConstantSqlType): boolean => t === "int2" || t === "int4" || t === "int8";
+  if (isInt(left) && isInt(right)) return left;
+  if (isNumericSqlType(left) && isNumericSqlType(right)) {
+    if (left === "float4" || left === "float8") return left;
+    if (right === "float4" || right === "float8") return "float8";
+    return "numeric";
+  }
+  return undefined;
+}
+
 function rawNumericLiteralText(expression: Expression): string | undefined {
   const expr = unwrapGuardedExpression(expression);
   if (expr.kind === "literal" && expr.exactText !== undefined) return expr.exactText;
@@ -6999,8 +7024,12 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
         const resolved = resolveCommonBranchType(expr.arguments, memo);
         result = resolved.ok ? resolved.sqlType : undefined;
       } else if (expr.name === "NULLIF" && expr.arguments[0] !== undefined) {
-        const firstType = inferConstantSqlType(expr.arguments[0], memo);
-        result = firstType === "unknown" ? "text" : firstType;
+        const l = inferConstantSqlType(expr.arguments[0], memo);
+        const r =
+          expr.arguments[1] !== undefined
+            ? inferConstantSqlType(expr.arguments[1], memo)
+            : undefined;
+        result = nullifResultSqlType(l, r);
       }
       break;
     }
@@ -7415,17 +7444,48 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError),
           };
         }
-        if (l.val.kind === "null") return l;
-        if (l.val.kind === "text" && l.val.unknown === true && r.val.kind !== "text") {
-          return { ok: false, mayError: false };
+        const lType: InferredSqlType =
+          l.val.kind === "null"
+            ? (l.val.sqlType ?? null)
+            : l.val.kind === "text" && l.val.unknown === true
+              ? "unknown"
+              : l.val.sqlType;
+        const rType: InferredSqlType =
+          r.val.kind === "null"
+            ? (r.val.sqlType ?? null)
+            : r.val.kind === "text" && r.val.unknown === true
+              ? "unknown"
+              : r.val.sqlType;
+        const resType = nullifResultSqlType(lType, rType);
+        if (resType === undefined) {
+          return { ok: false, mayError: true };
         }
-        if (r.val.kind === "null") return l;
-        const cmp = compareConstantValuesResult(l.val, r.val);
+        if (r.val.kind === "text" && r.val.unknown === true && resType !== null) {
+          const rCheck = convertConstantToSqlType(r.val, resType);
+          if (!rCheck.ok && rCheck.mayError) return { ok: false, mayError: true };
+        }
+        if (l.val.kind === "null") {
+          return {
+            ok: true,
+            val: resType === null ? { kind: "null" } : { kind: "null", sqlType: resType },
+          };
+        }
+        const lCoerced: ConstantEval =
+          resType === null ||
+          (l.val.sqlType === resType && !(l.val.kind === "text" && l.val.unknown === true))
+            ? l
+            : convertConstantToSqlType(l.val, resType);
+        if (!lCoerced.ok) return lCoerced;
+        if (r.val.kind === "null") return lCoerced;
+        const cmp = compareConstantValuesResult(lCoerced.val, r.val);
         if (!cmp.ok) return cmp;
         if (cmp.cmp === 0) {
-          return { ok: true, val: { kind: "null", sqlType: l.val.sqlType } };
+          return {
+            ok: true,
+            val: resType === null ? { kind: "null" } : { kind: "null", sqlType: resType },
+          };
         }
-        return l;
+        return lCoerced;
       }
       if (expression.name === "COALESCE") {
         const resolved = resolveCommonBranchType(expression.arguments, memo);
@@ -7482,6 +7542,15 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         expression.arguments[0] !== undefined
       ) {
         if (expression.name === "LOG" && expression.arguments.length >= 2) {
+          // Strict function arguments evaluate before LOG itself: propagate any constant error
+          // inside non-foldable argument subtrees (e.g. `ROUND(NULL::numeric, 1/0)`).
+          if (
+            hasConstantErrorCandidate(expression.arguments[0], memo) ||
+            (expression.arguments[1] !== undefined &&
+              hasConstantErrorCandidate(expression.arguments[1], memo))
+          ) {
+            return { ok: false, mayError: true };
+          }
           const base = tryEvalSafeConstant(expression.arguments[0], memo);
           const arg =
             expression.arguments[1] !== undefined
