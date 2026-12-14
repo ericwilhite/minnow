@@ -1927,6 +1927,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(TRUNC(POWER(10.0, 131071) / 3, -130951), -130952) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -130951) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R48: preserve non-zero `roundDir` as non-exact when `roundErrExp10` is absent, and
+      // propagate conservative `roundErrExp10` across multiplication and same-sign addition.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 130970) / 3 * 3e101, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101) + POWER(10.0, 131071) / 3::numeric(102, 101) * 2, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }

@@ -7885,6 +7885,55 @@ function effectiveRoundDir(mag: UnfoldedNumericMagnitude): -1 | 0 | 1 {
   return mag.roundDir ?? 0;
 }
 
+/** Strict upper-bound decimal exponent `e` such that `|off| < 10^e`. */
+function offsetErrorExp10(off: ExactRationalOffset): number {
+  const absNum = off.num < 0n ? -off.num : off.num;
+  return absNum.toString().length - off.den.toString().length + 1;
+}
+
+/** Strict upper-bound decimal exponent `e` such that `|actual - exact| < 10^e`, when known. */
+function effectiveErrExp10(mag: UnfoldedNumericMagnitude): number | undefined {
+  if ((mag.roundDir ?? 0) !== 0) return mag.roundErrExp10;
+  if (mag.offset !== undefined && mag.offset.num !== 0n) return offsetErrorExp10(mag.offset);
+  return undefined;
+}
+
+function combineMulErrExp10(
+  lMag: UnfoldedNumericMagnitude,
+  rMag: UnfoldedNumericMagnitude,
+  lDir: -1 | 0 | 1,
+  rDir: -1 | 0 | 1,
+): number | undefined {
+  const lErr = effectiveErrExp10(lMag);
+  const rErr = effectiveErrExp10(rMag);
+  if (lDir !== 0 && rDir === 0) {
+    return lErr !== undefined ? lErr + rMag.exp10 + 1 : undefined;
+  }
+  if (rDir !== 0 && lDir === 0) {
+    return rErr !== undefined ? rErr + lMag.exp10 + 1 : undefined;
+  }
+  if (lDir !== 0 && rDir !== 0 && lErr !== undefined && rErr !== undefined) {
+    return Math.max(lErr + rMag.exp10 + 1, rErr + lMag.exp10 + 1, lErr + rErr) + 1;
+  }
+  return undefined;
+}
+
+function combineAddErrExp10(
+  lMag: UnfoldedNumericMagnitude,
+  rMag: UnfoldedNumericMagnitude,
+  lDir: -1 | 0 | 1,
+  rDir: -1 | 0 | 1,
+): number | undefined {
+  const lErr = effectiveErrExp10(lMag);
+  const rErr = effectiveErrExp10(rMag);
+  if (lDir !== 0 && rDir === 0) return lErr;
+  if (rDir !== 0 && lDir === 0) return rErr;
+  if (lDir !== 0 && rDir !== 0 && lErr !== undefined && rErr !== undefined) {
+    return Math.max(lErr, rErr) + 1;
+  }
+  return undefined;
+}
+
 /**
  * Computes the exact fractional part `fNum / fDen` in `[0, 1)` of
  * `((exact.num / exact.den) * 10^exp10 + offset) * 10^scale` modulo `1`, for `exp10 + scale >= 0`.
@@ -8060,17 +8109,7 @@ function multiplyUnfoldedMagnitudes(
     if (!lHasOff && !rHasOff) {
       const roundDir = combineRoundDirs(lDir, rDir);
       if (roundDir !== undefined) {
-        let mulErrExp10: number | undefined;
-        if (roundDir !== 0) {
-          if (lDir !== 0 && rDir === 0 && lMag.roundErrExp10 !== undefined) {
-            mulErrExp10 = lMag.roundErrExp10 + rMag.exp10 + 1;
-          } else if (rDir !== 0 && lDir === 0 && rMag.roundErrExp10 !== undefined) {
-            mulErrExp10 = rMag.roundErrExp10 + lMag.exp10 + 1;
-          } else if (lMag.roundErrExp10 !== undefined && rMag.roundErrExp10 !== undefined) {
-            mulErrExp10 =
-              Math.max(lMag.roundErrExp10 + rMag.exp10, rMag.roundErrExp10 + lMag.exp10) + 2;
-          }
-        }
+        const mulErrExp10 = roundDir !== 0 ? combineMulErrExp10(lMag, rMag, lDir, rDir) : undefined;
         const exact = makeExactUnfoldedMagnitude(
           lMag.exp10 + rMag.exp10,
           lMag.exact.num * rMag.exact.num,
@@ -8097,6 +8136,7 @@ function multiplyUnfoldedMagnitudes(
         negative,
         scaledOff !== undefined ? 0 : lDir,
         scaledOff,
+        scaledOff !== undefined ? undefined : offsetErrorExp10(lMag.offset) + rMag.exp10 + 1,
       );
       if (exact !== undefined) return exact;
     } else if (rHasOff && !lHasOff && (lMag.roundDir ?? 0) === 0) {
@@ -8113,11 +8153,13 @@ function multiplyUnfoldedMagnitudes(
         negative,
         scaledOff !== undefined ? 0 : rDir,
         scaledOff,
+        scaledOff !== undefined ? undefined : offsetErrorExp10(rMag.offset) + lMag.exp10 + 1,
       );
       if (exact !== undefined) return exact;
     } else {
       const roundDir = combineRoundDirs(lDir, rDir);
       if (roundDir !== undefined) {
+        const mulErrExp10 = roundDir !== 0 ? combineMulErrExp10(lMag, rMag, lDir, rDir) : undefined;
         const exact = makeExactUnfoldedMagnitude(
           lMag.exp10 + rMag.exp10,
           lMag.exact.num * rMag.exact.num,
@@ -8125,6 +8167,8 @@ function multiplyUnfoldedMagnitudes(
           rscale,
           negative,
           roundDir,
+          undefined,
+          mulErrExp10,
         );
         if (exact !== undefined) return exact;
       }
@@ -8307,6 +8351,8 @@ function addSameSignMagnitudes(
             rscale,
             negative,
             1,
+            undefined,
+            lo.exp10 + 1,
           );
         }
       }
@@ -8331,12 +8377,15 @@ function addSameSignMagnitudes(
         if (exact !== undefined) return exact;
       }
     }
-    const roundDir = combineRoundDirs(effectiveRoundDir(hi), effectiveRoundDir(lo));
+    const hiDir = effectiveRoundDir(hi);
+    const loDir = effectiveRoundDir(lo);
+    const roundDir = combineRoundDirs(hiDir, loDir);
     if (roundDir !== undefined) {
       if (diff <= 125) {
         const pow10 = 10n ** BigInt(diff);
         const sumNum = hi.exact.num * lo.exact.den * pow10 + lo.exact.num * hi.exact.den;
         const sumDen = hi.exact.den * lo.exact.den * pow10;
+        const addErrExp10 = roundDir !== 0 ? combineAddErrExp10(hi, lo, hiDir, loDir) : undefined;
         const exact = makeExactUnfoldedMagnitude(
           hi.exp10,
           sumNum,
@@ -8344,6 +8393,8 @@ function addSameSignMagnitudes(
           rscale,
           negative,
           roundDir,
+          undefined,
+          addErrExp10,
         );
         if (exact !== undefined) return exact;
       }
@@ -8383,13 +8434,9 @@ function roundUnfoldedMagnitude(
       if ((inner.roundDir ?? 0) === 0) {
         if (inner.offset !== undefined && inner.offset.num !== 0n) {
           errSign = inner.offset.num > 0n ? 1 : -1;
-          const absOffNum = inner.offset.num < 0n ? -inner.offset.num : inner.offset.num;
-          errBoundExp10 = Math.max(
-            0,
-            absOffNum.toString().length - inner.offset.den.toString().length + 1,
-          );
+          errBoundExp10 = offsetErrorExp10(inner.offset);
         }
-      } else if (inner.roundErrExp10 !== undefined) {
+      } else {
         errSign = inner.roundDir ?? 0;
         errBoundExp10 = inner.roundErrExp10;
       }
