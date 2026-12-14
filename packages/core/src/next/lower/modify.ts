@@ -25,6 +25,7 @@ import {
   type MutationSources,
   type ReturningItem,
 } from "../../engine/query.js";
+import { qualifyCorrelatedReferences } from "../../engine/optimizer.js";
 import { isMergeNothingAction } from "../../engine/catalog-ddl-sources.js";
 import type {
   CompiledQuery,
@@ -43,7 +44,7 @@ import {
   type ExpressionState,
   type Scope,
 } from "./expressions.js";
-import { parseQuery, prepareQuery } from "./frontend.js";
+import { frontEndCatalog, parseQuery, prepareQuery } from "./frontend.js";
 import { lowerFrom, SOURCE_STRIDE, sourceOf, virtual, type FromClause } from "./from.js";
 import {
   mapColumns,
@@ -664,7 +665,38 @@ function prepareMutationSubqueries(
     having: [],
     orderBy: [],
   };
-  if (!blockHasSubqueries(synthetic)) {
+  const hasSubqueries = blockHasSubqueries(synthetic);
+  if (sources !== undefined && sources.joins.length > 0) {
+    markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
+    // Validate FROM/USING JOIN ON lexical scope (excluding the mutation target) and qualify
+    // unambiguous bare column names before wildcard binding or optimization runs.
+    const scoped = qualifyCorrelatedReferences(synthetic, frontEndCatalog(builder.catalog).columns);
+    if (!hasSubqueries) {
+      return {
+        predicates: scoped.predicates,
+        sources: undefined,
+        extraJoins: scoped.joins,
+        assignments,
+        discardedExists: [],
+      };
+    }
+    const prepared = prepareQuery(scoped, builder.catalog);
+    return {
+      predicates: prepared.predicates,
+      sources: undefined,
+      extraJoins: prepared.joins,
+      assignments: assignments.map((assignment, index) =>
+        isUpdateDefaultAssignment(assignment.expression)
+          ? assignment
+          : {
+              column: assignment.column,
+              expression: prepared.select[index]?.expression ?? assignment.expression,
+            },
+      ),
+      discardedExists: discardedExistsOf(prepared),
+    };
+  }
+  if (!hasSubqueries) {
     return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
   }
   markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);

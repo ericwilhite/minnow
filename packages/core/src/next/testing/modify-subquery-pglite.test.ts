@@ -781,7 +781,21 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       const ungroupedOrder =
         "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY x LIMIT 1) RETURNING id";
       await expect(pg.query(ungroupedOrder)).rejects.toMatchObject({ code: "42803" });
-      await expect(db.execute(ungroupedOrder)).rejects.toMatchObject({ sqlState: "42803" });
+      await expect(db.execute(ungroupedOrder)).rejects.toMatchObject({ sqlState: "0A000" });
+
+      // P0-2 (R5): aggregate EXISTS with ORDER BY refuses cleanly with 0A000 instead of
+      // stripping ORDER BY and suppressing runtime errors like 22012.
+      for (const sql of [
+        "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY sum(10 / (x - x))) RETURNING id",
+        "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY 10 / (t.id - 2) LIMIT 1) RETURNING id",
+      ]) {
+        await expect(pg.query(sql), `pg should throw 22012: ${sql}`).rejects.toMatchObject({
+          code: "22012",
+        });
+        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      }
 
       const offsetOrder =
         "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x OFFSET 1) RETURNING id";
@@ -859,6 +873,28 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "DELETE FROM t WHERE CASE WHEN t.id = 1 THEN true ELSE EXISTS (SELECT sum(10 / (x - x)) FROM u WHERE k = t.id) END RETURNING id";
       await expect(db.execute(caseAggExists)).rejects.toMatchObject({ sqlState: "0A000" });
 
+      // P0-1 (R5): wildcard `EXISTS (SELECT * ...)` and no-subquery USING joins still enforce
+      // mutation-target exclusion (42P01) and forward-ref rejection (42703).
+      const wildcardTargetRef =
+        "DELETE FROM t USING u JOIN t b ON t.id = b.id WHERE EXISTS (SELECT * FROM t a WHERE a.id = b.id) RETURNING t.id";
+      await expect(pg.query(wildcardTargetRef)).rejects.toMatchObject({ code: "42P01" });
+      await expect(db.execute(wildcardTargetRef)).rejects.toMatchObject({ sqlState: "42P01" });
+
+      const wildcardForwardRef =
+        "DELETE FROM t USING u JOIN t b ON key2 = b.id JOIN u2 c ON c.key2 = b.id WHERE EXISTS (SELECT * FROM t a WHERE a.id = b.id) RETURNING t.id";
+      await expect(pg.query(wildcardForwardRef)).rejects.toMatchObject({ code: "42703" });
+      await expect(db.execute(wildcardForwardRef)).rejects.toMatchObject({ sqlState: "42703" });
+
+      const plainTargetRef =
+        "DELETE FROM t USING u JOIN t b ON t.id = b.id WHERE t.id = u.k RETURNING t.id";
+      await expect(pg.query(plainTargetRef)).rejects.toMatchObject({ code: "42P01" });
+      await expect(db.execute(plainTargetRef)).rejects.toMatchObject({ sqlState: "42P01" });
+
+      const plainForwardRef =
+        "DELETE FROM t USING u JOIN t b ON key2 = b.id JOIN u2 c ON c.key2 = b.id WHERE t.id = u.k RETURNING t.id";
+      await expect(pg.query(plainForwardRef)).rejects.toMatchObject({ code: "42703" });
+      await expect(db.execute(plainForwardRef)).rejects.toMatchObject({ sqlState: "42703" });
+
       // Verify none of the rejected statements mutated `t`.
       expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
         { id: 1, v: 10 },
@@ -868,5 +904,20 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     } finally {
       await db.close();
     }
+
+    // P1 (R5): unambiguous bare column `v = 10` (`b.v`) inside USING JOIN ON works both with
+    // and without a WHERE EXISTS subquery without colliding with target `t.v` (42702).
+    await runDiff(
+      schema,
+      "DELETE FROM t USING u JOIN t b ON v = 10 WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING u JOIN t b ON v = 10 WHERE t.id = u.k RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
   });
 });

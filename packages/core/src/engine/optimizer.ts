@@ -138,7 +138,7 @@ export function qualifyCorrelatedReferences(
   plan: CompiledQuery,
   tableColumns: ReadonlyMap<string, readonly string[]>,
 ): CompiledQuery {
-  if (!blockHasSubqueries(plan)) return plan;
+  if (!blockHasSubqueries(plan) && mutationBaseExcludedJoinCount(plan) === 0) return plan;
   const qualified = clonePlanRoot(plan);
   const changedReferences: string[] = [];
   interface ScopeInfo {
@@ -436,7 +436,7 @@ export function qualifyCorrelatedReferences(
         (join.on !== undefined && expressionHasAnySubquery(join.on)) ||
         expressionHasAnySubquery(join.left) ||
         expressionHasAnySubquery(join.right);
-      const qualifyUnambiguous = hasSubqueryInOn && (excludeBase || i < block.joins.length - 1);
+      const qualifyUnambiguous = excludeBase || (hasSubqueryInOn && i < block.joins.length - 1);
       const rewriteJoin = makeRewrite(joinScope, qualifyUnambiguous);
       join.left = rewriteJoin(join.left);
       join.right = rewriteJoin(join.right);
@@ -3909,9 +3909,11 @@ function decorrelateAggregateExists(
       "Correlated aggregate EXISTS subqueries are supported only as top-level WHERE conditions",
     );
   }
-  const visible = inner.select.filter((item) => !isMinted(item.alias));
-  const item = visible[0];
-  if (visible.length !== 1 || item === undefined || item.expression.kind === "wildcard") {
+  if (inner.orderBy.length > 0 || inner.select.some((item) => isMinted(item.alias))) {
+    throw new TypeError("Correlated aggregate EXISTS subqueries cannot use ORDER BY");
+  }
+  const item = inner.select[0];
+  if (inner.select.length !== 1 || item === undefined || item.expression.kind === "wildcard") {
     throw new TypeError(
       "Correlated aggregate EXISTS subqueries are supported only with a single select expression",
     );
