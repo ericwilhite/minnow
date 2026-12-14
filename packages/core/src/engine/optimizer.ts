@@ -6370,15 +6370,6 @@ function isPowerNumericOverload(lType: InferredSqlType, rType: InferredSqlType):
   return lType === "numeric" || rType === "numeric";
 }
 
-function isIntegerConstant(val: ConstantValue): boolean {
-  if (val.kind === "int") return true;
-  if (val.kind === "numeric") {
-    return val.value.scale === 0 || val.value.coeff % 10n ** BigInt(val.value.scale) === 0n;
-  }
-  if (val.kind === "float") return Number.isInteger(val.value);
-  return false;
-}
-
 function constantAsFloat8(val: ConstantValue): number | undefined {
   if (val.kind === "float") return val.value;
   if (val.kind === "int") return Number(val.value);
@@ -7086,7 +7077,26 @@ function resolveCommonBranchType(
 }
 
 type LogOperandKind =
-  "null" | "nan" | "pos_inf" | "neg_inf" | "non_pos" | "one" | "finite" | "unknown";
+  | "null"
+  | "nan"
+  | "pos_inf"
+  | "neg_inf"
+  | "non_pos"
+  | "one"
+  | "finite"
+  | "non_null_finite"
+  | "unknown";
+
+function isKnownFiniteNumericKind(k: LogOperandKind): boolean {
+  return k === "non_pos" || k === "one" || k === "finite" || k === "non_null_finite";
+}
+
+function exactDecimalIntegerValue(dec: ExactDecimal): bigint | undefined {
+  if (dec.scale === 0) return dec.coeff;
+  const unit = 10n ** BigInt(dec.scale);
+  if (dec.coeff % unit !== 0n) return undefined;
+  return dec.coeff / unit;
+}
 
 const STRICT_FINITE_NUMERIC_FNS = new Set(["ROUND", "FLOOR", "CEIL", "TRUNC", "SIGN"]);
 
@@ -7354,7 +7364,7 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       if (ak === "null" || bk === "null") return "null";
       if (ak === "unknown" || bk === "unknown") return "unknown";
       if (ak === "nan" || bk === "nan") return "nan";
-      if (ak === "one" && (bk === "non_pos" || bk === "one" || bk === "finite")) return "one";
+      if (ak === "one" && isKnownFiniteNumericKind(bk)) return "one";
       const aEv = tryEvalSafeConstant(expr.arguments[0], memo);
       const bEv = tryEvalSafeConstant(expr.arguments[1], memo);
       if (aEv.ok && bEv.ok) {
@@ -7381,7 +7391,8 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
               if (isExactDecimalNegative(bDec)) return "unknown";
               return isExactDecimalZero(bDec) ? "one" : "non_pos";
             }
-            const bIsInt = isIntegerConstant({ kind: "numeric", value: bDec, sqlType: "numeric" });
+            const intExp = exactDecimalIntegerValue(bDec);
+            const bIsInt = intExp !== undefined;
             if (isExactDecimalNegative(aDec) && !bIsInt) return "unknown";
             if (isExactDecimalZero(bDec)) return "one";
             if (isExactDecimalAbsOne(aDec)) {
@@ -7392,16 +7403,21 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
             if (bf !== undefined && Number.isFinite(bf) && Number.isFinite(log10AbsA)) {
               const estLog10 = bf * log10AbsA;
               const estLn = estLog10 * Math.LN10;
-              if (bIsInt) {
-                if (estLog10 >= PG_NUMERIC_MAX_INTEGER_DIGITS - 0.1) return "unknown";
-              } else if (estLn >= PG_EXP_OVERFLOW_LN - 0.5) {
+              const absIntExp = intExp !== undefined ? (intExp < 0n ? -intExp : intExp) : undefined;
+              const usesIntFastPath = absIntExp !== undefined && absIntExp <= INT4_MAX_BIG;
+              if (usesIntFastPath) {
+                if (estLog10 >= PG_NUMERIC_MAX_INTEGER_DIGITS) return "unknown";
+              } else if (estLn >= PG_EXP_OVERFLOW_LN) {
                 return "unknown";
               }
               const rscale = pgTranscendentalDisplayScale(estLog10, aDec.scale, bDec.scale);
-              if (estLog10 < -(rscale + 0.31)) return "non_pos";
-              if (estLog10 <= -(rscale + 0.29)) return "unknown";
+              if (estLog10 < -(rscale + 0.30103)) return "non_pos";
+              if (estLog10 <= -(rscale + 0.30102)) return "non_null_finite";
               if (isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec)) return "non_pos";
-              if (Math.abs(estLog10) < 1e-15) return "unknown";
+              const absEstLn = Math.abs(estLn);
+              const log10AbsLn = absEstLn > 0 ? Math.log10(absEstLn) : -Infinity;
+              if (log10AbsLn < -(rscale + 0.30103)) return "one";
+              if (log10AbsLn <= -(rscale + 0.30102)) return "non_null_finite";
               return "finite";
             }
           }
@@ -7443,12 +7459,14 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
           if (ev.val.value.coeff === 0n) return "one";
           const fl = constantAsFloat8(ev.val);
           if (fl !== undefined && Number.isFinite(fl)) {
-            if (fl >= PG_EXP_OVERFLOW_LN - 0.5) return "unknown";
+            if (fl >= PG_EXP_OVERFLOW_LN) return "unknown";
             const estLog10 = fl / Math.LN10;
             const rscale = pgTranscendentalDisplayScale(estLog10, ev.val.value.scale);
-            if (estLog10 < -(rscale + 0.31)) return "non_pos";
-            if (estLog10 <= -(rscale + 0.29)) return "unknown";
-            if (Math.abs(estLog10) < 1e-15) return "unknown";
+            if (estLog10 < -(rscale + 0.30103)) return "non_pos";
+            if (estLog10 <= -(rscale + 0.30102)) return "non_null_finite";
+            const log10AbsV = approxLog10AbsDecimal(ev.val.value);
+            if (log10AbsV < -(rscale + 0.30103)) return "one";
+            if (log10AbsV <= -(rscale + 0.30102)) return "non_null_finite";
             return "finite";
           }
           return "unknown";
@@ -7493,8 +7511,8 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       if (kinds.includes("null")) return "null";
       if (kinds.includes("unknown")) return "unknown";
       if (kinds.includes("nan")) return "nan";
-      if (kinds.every((k) => k === "non_pos" || k === "one" || k === "finite")) {
-        return "finite";
+      if (kinds.every(isKnownFiniteNumericKind)) {
+        return kinds.includes("non_null_finite") ? "non_null_finite" : "finite";
       }
       if (
         (expr.name === "ROUND" ||
@@ -8754,7 +8772,24 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         if ((!a0.ok && a0.mayError) || (!a1.ok && a1.mayError)) {
           return { ok: false, mayError: true };
         }
-        if (!a0.ok || !a1.ok) return { ok: false, mayError: false };
+        if (!a0.ok || !a1.ok) {
+          // Catch out-of-cap numeric literal coerced to float8 alongside a float operand (e.g. `POWER(NULL::float8, 1e4000)`).
+          if (!a0.ok && a1.ok && (a1.val.sqlType === "float4" || a1.val.sqlType === "float8")) {
+            const raw = rawNumericLiteralText(expression.arguments[0]);
+            if (raw !== undefined) {
+              const fl = parseFloatConstantText(raw, "float8");
+              if (!fl.ok && fl.mayError) return { ok: false, mayError: true };
+            }
+          }
+          if (!a1.ok && a0.ok && (a0.val.sqlType === "float4" || a0.val.sqlType === "float8")) {
+            const raw = rawNumericLiteralText(expression.arguments[1]);
+            if (raw !== undefined) {
+              const fl = parseFloatConstantText(raw, "float8");
+              if (!fl.ok && fl.mayError) return { ok: false, mayError: true };
+            }
+          }
+          return { ok: false, mayError: false };
+        }
         const isNumeric = isPowerNumericOverload(a0.val.sqlType, a1.val.sqlType);
         const c0: ConstantEval =
           a0.val.kind === "null"
@@ -8774,6 +8809,17 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
                 : parseFloatConstantText(a1.val.value, "float8")
               : a1;
         if (!c1.ok) return c1;
+        if (!isNumeric) {
+          // For float8 POWER, PostgreSQL coerces non-null numeric operands to float8 before strict NULL handling.
+          if (c0.val.kind !== "null" && c0.val.kind !== "float") {
+            const f0 = convertConstantToSqlType(c0.val, "float8");
+            if (!f0.ok) return f0;
+          }
+          if (c1.val.kind !== "null" && c1.val.kind !== "float") {
+            const f1 = convertConstantToSqlType(c1.val, "float8");
+            if (!f1.ok) return f1;
+          }
+        }
         if (c0.val.kind === "null" || c1.val.kind === "null") {
           return { ok: true, val: { kind: "null", sqlType: isNumeric ? "numeric" : "float8" } };
         }
@@ -8784,16 +8830,22 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             if (isExactDecimalZero(aDec) && isExactDecimalNegative(bDec)) {
               return { ok: false, mayError: true };
             }
-            const bIsInt = isIntegerConstant({ kind: "numeric", value: bDec, sqlType: "numeric" });
+            const intExp = exactDecimalIntegerValue(bDec);
+            const bIsInt = intExp !== undefined;
             if (isExactDecimalNegative(aDec) && !bIsInt) {
               return { ok: false, mayError: true };
+            }
+            if (isExactDecimalZero(bDec) || isExactDecimalAbsOne(aDec)) {
+              return { ok: false, mayError: false };
             }
             const bf = constantAsFloat8({ kind: "numeric", value: bDec, sqlType: "numeric" });
             const log10AbsA = approxLog10AbsDecimal(aDec);
             if (bf !== undefined && Number.isFinite(bf) && Number.isFinite(log10AbsA)) {
               const estLog10 = bf * log10AbsA;
               const estLn = estLog10 * Math.LN10;
-              if (bIsInt) {
+              const absIntExp = intExp !== undefined ? (intExp < 0n ? -intExp : intExp) : undefined;
+              const usesIntFastPath = absIntExp !== undefined && absIntExp <= INT4_MAX_BIG;
+              if (usesIntFastPath) {
                 if (estLog10 >= PG_NUMERIC_MAX_INTEGER_DIGITS) {
                   return { ok: false, mayError: true };
                 }
@@ -8961,8 +9013,9 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           if ((argKind === "non_pos" || argKind === "neg_inf") && baseKind !== "unknown") {
             return { ok: false, mayError: true };
           }
-          // Base = 1 raises 22012 against any finite positive sibling (`LOG(1, Infinity)` = Infinity).
-          if (baseKind === "one" && (argKind === "finite" || argKind === "one")) {
+          // Base = 1 raises 22012 against any positive finite sibling (and 2201E against <= 0);
+          // only `LOG(1, Infinity)` = Infinity is error-free.
+          if (baseKind === "one" && isKnownFiniteNumericKind(argKind)) {
             return { ok: false, mayError: true };
           }
           return { ok: false, mayError: false };
