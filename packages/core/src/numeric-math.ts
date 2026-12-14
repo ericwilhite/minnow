@@ -12,6 +12,7 @@ export const NUMERIC_MIN_SIG_DIGITS = 16;
 export const PG_EXP_OVERFLOW_LN = 6000;
 
 const LN10 = Math.LN10;
+const LOG10_16 = Math.log10(16);
 
 export interface DecimalResult {
   readonly coefficient: bigint;
@@ -184,7 +185,10 @@ function fixedExp(c: bigint, s: number, prec: number): bigint | null {
   const targetFactor = prec + intDigits > 200 ? 1_000_000 : 1000;
   const m =
     absApprox > 1 / targetFactor ? Math.max(0, Math.ceil(Math.log2(absApprox * targetFactor))) : 0;
-  const work = prec + m + intDigits + 24;
+  const work = Math.max(
+    prec + m + intDigits + 24,
+    absApprox < 1e-3 ? Math.min(s, prec * 2 + 32) : 0,
+  );
   const one = 10n ** BigInt(work);
   const xScaled =
     work >= s ? c * 10n ** BigInt(work - s) : roundDecimalCoefficientLocal(c, s - work, 0);
@@ -199,12 +203,13 @@ function fixedExp(c: bigint, s: number, prec: number): bigint | null {
   return roundDecimalCoefficientLocal(sum, work, prec);
 }
 
-/** Approximate base-10 log of positive `c * 10^(-s)` without float overflow. */
+/** Approximate base-10 log of positive `c * 10^(-s)` without float overflow or O(N^2) decimal conversion. */
 export function approxNumericLog10(c: bigint, s: number): number {
-  const digits = decimalDigitCount(c);
-  const lead = digits <= 15 ? Number(c) : Number(c / 10n ** BigInt(digits - 15));
-  const leadDigits = Math.min(digits, 15);
-  return Math.log10(lead) + (digits - leadDigits - s);
+  if (c <= 9_007_199_254_740_991n) return Math.log10(Number(c)) - s;
+  const hex = c.toString(16);
+  const leadLen = Math.min(hex.length, 13);
+  const lead = Number.parseInt(hex.slice(0, leadLen), 16);
+  return Math.log10(lead) + (hex.length - leadLen) * LOG10_16 - s;
 }
 
 /**
@@ -304,6 +309,43 @@ function estimateLnDweight(c: bigint, s: number): number {
   const lnVar = Math.log(Number(top) / 10000) + nweight * Math.log(10000);
   if (!Number.isFinite(lnVar) || lnVar === 0) return 0;
   return Math.trunc(Math.log10(Math.abs(lnVar)));
+}
+
+/**
+ * PostgreSQL's 2-NBASE-digit `log10(absA * 10^-as)` estimate used by `power_var`/`power_var_int`
+ * when sizing display `rscale` (reads only the leading two base-10000 digits, so e.g.
+ * `POWER(3.16227766016838, -62)` uses `3.1622` -> dscale 46 while `POWER(10.0, -31)` uses `10` -> 47).
+ */
+function pgTwoNbaseLog10(absA: bigint, as: number): number {
+  const msdPos = decimalDigitCount(absA) - as - 1;
+  const nweight = Math.floor(msdPos / 4);
+  const shift = 4 * (nweight - 1) + as;
+  const top = shift >= 0 ? absA / 10n ** BigInt(shift) : absA * 10n ** BigInt(-shift);
+  return Math.log10(Number(top) / 10000) + nweight * 4;
+}
+
+/** PostgreSQL display `rscale` for `POWER(absA, bc)`, matching `numeric.c`'s 2-NBASE-digit estimate. */
+function pgPowerDisplayScale(
+  absA: bigint,
+  as: number,
+  bc: bigint,
+  bs: number,
+  estLog10: number,
+): number {
+  if (!Number.isFinite(estLog10)) return pgNumericDisplayScale(estLog10, as, bs);
+  const digits = decimalDigitCount(absA);
+  const exp10 = digits - 1 - as;
+  const nearOne =
+    (exp10 === 0 || exp10 === -1) &&
+    (() => {
+      const unit = 10n ** BigInt(as);
+      const diff = absA >= unit ? absA - unit : unit - absA;
+      return diff * 10n <= unit;
+    })();
+  if (nearOne) return pgNumericDisplayScale(estLog10, as, bs);
+  const bFloat = decimalToFloatLocal(bc, bs);
+  if (!Number.isFinite(bFloat)) return pgNumericDisplayScale(estLog10, as, bs);
+  return pgNumericDisplayScale(bFloat * pgTwoNbaseLog10(absA, as), as, bs);
 }
 
 /** PostgreSQL display `rscale` for transcendental numeric results. */
@@ -443,15 +485,24 @@ export function numericLogBase(
   );
   // Retain full significant digits for near-1 operands (`dweight < 0`) and large quotients (`sweight > 0`)
   // so `LOG(1 + 1e-21, 1 + 2e-21)` keeps second-order terms and `LOG(1 + 1e-1021, 2)` never rounds `lnB` to 0.
+  // Round quotient to `rscale + 8` half-away-from-zero before rounding to `rscale`, matching PostgreSQL's
+  // `div_var(..., local_rscale, true)` + `round_var(..., rscale)` in `log_var`.
   const sigDigits = rscale + Math.max(0, sweight) + 24;
   const workX = sigDigits + Math.max(0, -xDweight);
   const workB = sigDigits + Math.max(0, -bDweight);
   const lnX = fixedLn(xc, xs, workX);
   const lnB = fixedLn(bc, bs, workB);
   if (lnB === 0n) return DIV_ZERO_ERR;
-  const shift = rscale + 2 + workB - workX;
-  const q = shift >= 0 ? (lnX * 10n ** BigInt(shift)) / lnB : lnX / (lnB * 10n ** BigInt(-shift));
-  const val = roundDecimalCoefficientLocal(q, rscale + 2, rscale);
+  const localScale = rscale + 8;
+  const shift = localScale + workB - workX;
+  const num = shift >= 0 ? lnX * 10n ** BigInt(shift) : lnX;
+  const den = shift >= 0 ? lnB : lnB * 10n ** BigInt(-shift);
+  const q0 = num / den;
+  const rem = num - q0 * den;
+  const absRem = rem < 0n ? -rem : rem;
+  const absDen = den < 0n ? -den : den;
+  const q = absRem * 2n >= absDen ? q0 + (num < 0n === den < 0n ? 1n : -1n) : q0;
+  const val = roundDecimalCoefficientLocal(q, localScale, rscale);
   return okCheckedDecimal(val, rscale);
 }
 
@@ -529,7 +580,7 @@ export function numericPower(
   }
   const { estLn, estLog10 } = est;
   if (estLog10 > NUMERIC_MAX_INTEGER_DIGITS + 0.001) return OVERFLOW_ERR;
-  const rscale = pgNumericDisplayScale(estLog10, as, bs);
+  const rscale = pgPowerDisplayScale(absA, as, bc, bs, estLog10);
   if (isIntExp) {
     const intExp = bc / 10n ** BigInt(bs);
     if (intExp === 0n) return okDecimal(10n ** BigInt(rscale), rscale);
@@ -571,7 +622,8 @@ export function numericPower(
   if (estLn < -PG_EXP_OVERFLOW_LN - 1) return okDecimal(0n, rscale);
   const resIntDigits = estLog10 > 0 ? Math.ceil(estLog10) + 2 : 0;
   const expIntDigits = Math.max(0, decimalDigitCount(bc < 0n ? -bc : bc) - bs);
-  const work = rscale + resIntDigits + expIntDigits + 24;
+  const lnAGuard = Math.max(0, -estimateLnDweight(absA, as));
+  const work = rscale + resIntDigits + expIntDigits + lnAGuard + 24;
   const lnA = fixedLn(absA, as, work);
   const bScaled =
     work >= bs ? bc * 10n ** BigInt(work - bs) : roundDecimalCoefficientLocal(bc, bs - work, 0);
