@@ -6364,6 +6364,51 @@ function parseFloatConstantText(raw: string, target: "float4" | "float8"): Const
   return { ok: true, val: { kind: "float", value: out, sqlType: target } };
 }
 
+function parseRawNumericLiteralAsFloat(raw: string, target: "float4" | "float8"): ConstantEval {
+  const fl = parseFloatConstantText(raw, target);
+  if (fl.ok && fl.val.kind === "float" && Object.is(fl.val.value, -0)) {
+    return { ok: true, val: { kind: "float", value: 0, sqlType: fl.val.sqlType } };
+  }
+  return fl;
+}
+
+function parsePgNumericText(raw: string): ExactDecimal | "22P02" | "uncapped" {
+  const trimmed = raw.trim();
+  if (/^[+-]?0[xXoObB]/.test(trimmed)) {
+    const hexMatch = /^([+-]?)0[xX]_?([0-9a-fA-F](?:_?[0-9a-fA-F])*)$/.exec(trimmed);
+    if (hexMatch !== null) {
+      const digits = (hexMatch[2] ?? "").replaceAll("_", "");
+      if (digits.length > EXACT_DEC_MAX_DIGITS) return "uncapped";
+      const val = BigInt(`0x${digits}`);
+      return { coeff: hexMatch[1] === "-" ? -val : val, scale: 0 };
+    }
+    const octMatch = /^([+-]?)0[oO]_?([0-7](?:_?[0-7])*)$/.exec(trimmed);
+    if (octMatch !== null) {
+      const digits = (octMatch[2] ?? "").replaceAll("_", "");
+      if (digits.length > EXACT_DEC_MAX_DIGITS) return "uncapped";
+      const val = BigInt(`0o${digits}`);
+      return { coeff: octMatch[1] === "-" ? -val : val, scale: 0 };
+    }
+    const binMatch = /^([+-]?)0[bB]_?([01](?:_?[01])*)$/.exec(trimmed);
+    if (binMatch !== null) {
+      const digits = (binMatch[2] ?? "").replaceAll("_", "");
+      if (digits.length > EXACT_DEC_MAX_DIGITS) return "uncapped";
+      const val = BigInt(`0b${digits}`);
+      return { coeff: binMatch[1] === "-" ? -val : val, scale: 0 };
+    }
+    return "22P02";
+  }
+  if (
+    !/^[+-]?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?$/.test(
+      trimmed,
+    )
+  ) {
+    return "22P02";
+  }
+  const dec = parseExactDecimal(trimmed.replaceAll("_", ""));
+  return dec ?? "uncapped";
+}
+
 function roundFloatToBigInt(v: number): bigint | undefined {
   if (!Number.isFinite(v)) return undefined;
   if (Math.abs(v) < 2 ** 52) {
@@ -6472,15 +6517,10 @@ function convertConstantToSqlType(
     } else if (val.kind === "text") {
       const trimmed = val.value.trim();
       if (/^[+-]?(?:nan|inf(?:inity)?)$/i.test(trimmed)) return { ok: false, mayError: false };
-      if (
-        !/^[+-]?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?$/.test(
-          trimmed,
-        )
-      ) {
-        return { ok: false, mayError: true };
-      }
-      dec = parseExactDecimal(trimmed.replaceAll("_", ""));
-      if (dec === undefined) return { ok: false, mayError: false };
+      const parsed = parsePgNumericText(trimmed);
+      if (parsed === "22P02") return { ok: false, mayError: true };
+      if (parsed === "uncapped") return { ok: false, mayError: false };
+      dec = parsed;
     } else {
       return { ok: false, mayError: true };
     }
@@ -6899,7 +6939,7 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           (resolved.sqlType === "float4" || resolved.sqlType === "float8")
         ) {
           const raw = rawNumericLiteralText(selectedExpr);
-          if (raw !== undefined) return parseFloatConstantText(raw, resolved.sqlType);
+          if (raw !== undefined) return parseRawNumericLiteralAsFloat(raw, resolved.sqlType);
         }
         return selected;
       }
@@ -7141,13 +7181,7 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             (info.sqlType === "float4" || info.sqlType === "float8")
           ) {
             const raw = rawNumericLiteralText(arg);
-            if (raw !== undefined) {
-              const fl = parseFloatConstantText(raw, info.sqlType);
-              if (fl.ok && fl.val.kind === "float" && Object.is(fl.val.value, -0)) {
-                return { ok: true, val: { kind: "float", value: 0, sqlType: fl.val.sqlType } };
-              }
-              return fl;
-            }
+            if (raw !== undefined) return parseRawNumericLiteralAsFloat(raw, info.sqlType);
           }
           return ev;
         }
@@ -7213,7 +7247,7 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           if (!ev.ok) {
             if (!ev.mayError && (resolved.sqlType === "float4" || resolved.sqlType === "float8")) {
               const raw = rawNumericLiteralText(arg);
-              if (raw !== undefined) return parseFloatConstantText(raw, resolved.sqlType);
+              if (raw !== undefined) return parseRawNumericLiteralAsFloat(raw, resolved.sqlType);
             }
             return ev;
           }
@@ -7253,6 +7287,41 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         (expression.name === "LN" || expression.name === "LOG" || expression.name === "LOG10") &&
         expression.arguments[0] !== undefined
       ) {
+        if (expression.name === "LOG" && expression.arguments.length >= 2) {
+          const base = tryEvalSafeConstant(expression.arguments[0], memo);
+          const arg =
+            expression.arguments[1] !== undefined
+              ? tryEvalSafeConstant(expression.arguments[1], memo)
+              : undefined;
+          if (!base.ok || (arg !== undefined && !arg.ok)) {
+            return {
+              ok: false,
+              mayError:
+                (!base.ok && base.mayError) || (arg !== undefined && !arg.ok && arg.mayError),
+            };
+          }
+          if (base.val.kind === "null" || arg?.val.kind === "null") {
+            return { ok: true, val: { kind: "null", sqlType: "numeric" } };
+          }
+          if (
+            (base.val.kind === "int" && (base.val.value <= 0n || base.val.value === 1n)) ||
+            (base.val.kind === "numeric" &&
+              (base.val.value.coeff <= 0n ||
+                base.val.value.coeff === 10n ** BigInt(base.val.value.scale))) ||
+            (base.val.kind === "float" && (base.val.value <= 0 || base.val.value === 1))
+          ) {
+            return { ok: false, mayError: true };
+          }
+          if (
+            arg !== undefined &&
+            ((arg.val.kind === "int" && arg.val.value <= 0n) ||
+              (arg.val.kind === "numeric" && arg.val.value.coeff <= 0n) ||
+              (arg.val.kind === "float" && arg.val.value <= 0))
+          ) {
+            return { ok: false, mayError: true };
+          }
+          return { ok: false, mayError: false };
+        }
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
         if (ev.val.kind === "null") {
