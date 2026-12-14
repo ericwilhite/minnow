@@ -12694,6 +12694,20 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
   }
 }
 
+const PG_BOOL_TRUE_SPELLING = new Set(["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"]);
+const PG_BOOL_FALSE_SPELLING = new Set([
+  "f",
+  "fa",
+  "fal",
+  "fals",
+  "false",
+  "n",
+  "no",
+  "of",
+  "off",
+  "0",
+]);
+
 function tryEvalConstantBool(
   expression: Expression,
   memo: ConstEvalMemo,
@@ -12727,16 +12741,9 @@ function tryEvalConstantBool(
             result = null;
           } else if (ev.val.kind === "text") {
             const s = trimAsciiSpace(ev.val.value).toLowerCase();
-            if (s === "true" || s === "t" || s === "yes" || s === "y" || s === "on" || s === "1") {
+            if (PG_BOOL_TRUE_SPELLING.has(s)) {
               result = true;
-            } else if (
-              s === "false" ||
-              s === "f" ||
-              s === "no" ||
-              s === "n" ||
-              s === "off" ||
-              s === "0"
-            ) {
+            } else if (PG_BOOL_FALSE_SPELLING.has(s)) {
               result = false;
             }
           }
@@ -12782,20 +12789,36 @@ function tryEvalConstantBool(
         }
       }
     } else if (STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
-      const l = tryEvalSafeConstant(expr.left, memo);
-      const r = tryEvalSafeConstant(expr.right, memo);
-      if (l.ok && r.ok) {
-        if (l.val.kind === "null" || r.val.kind === "null") {
+      const lb = tryEvalConstantBool(expr.left, memo);
+      const rb = tryEvalConstantBool(expr.right, memo);
+      if (lb !== undefined && rb !== undefined) {
+        if (lb === null || rb === null) {
           result = null;
         } else {
-          const cmp = compareConstantValues(l.val, r.val);
-          if (cmp !== undefined) {
-            if (expr.operator === "=") result = cmp === 0;
-            else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
-            else if (expr.operator === "<") result = cmp < 0;
-            else if (expr.operator === "<=") result = cmp <= 0;
-            else if (expr.operator === ">") result = cmp > 0;
-            else if (expr.operator === ">=") result = cmp >= 0;
+          const cmp = Number(lb) - Number(rb);
+          if (expr.operator === "=") result = cmp === 0;
+          else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
+          else if (expr.operator === "<") result = cmp < 0;
+          else if (expr.operator === "<=") result = cmp <= 0;
+          else if (expr.operator === ">") result = cmp > 0;
+          else if (expr.operator === ">=") result = cmp >= 0;
+        }
+      } else {
+        const l = tryEvalSafeConstant(expr.left, memo);
+        const r = tryEvalSafeConstant(expr.right, memo);
+        if (l.ok && r.ok) {
+          if (l.val.kind === "null" || r.val.kind === "null") {
+            result = null;
+          } else {
+            const cmp = compareConstantValues(l.val, r.val);
+            if (cmp !== undefined) {
+              if (expr.operator === "=") result = cmp === 0;
+              else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
+              else if (expr.operator === "<") result = cmp < 0;
+              else if (expr.operator === "<=") result = cmp <= 0;
+              else if (expr.operator === ">") result = cmp > 0;
+              else if (expr.operator === ">=") result = cmp >= 0;
+            }
           }
         }
       }
@@ -12806,11 +12829,13 @@ function tryEvalConstantBool(
     if (expr.operator === "and") {
       if (l === false || r === false) result = false;
       else if (l === true && r === true) result = true;
-      else if (l === null && r === null) result = null;
+      else if ((l === null && r !== undefined) || (r === null && l !== undefined)) result = null;
     } else if (l === true || r === true) {
       result = true;
     } else if (l === false && r === false) {
       result = false;
+    } else if ((l === null && r !== undefined) || (r === null && l !== undefined)) {
+      result = null;
     }
   } else if (expr.kind === "case") {
     const ev = tryEvalSafeConstant(expr, memo);

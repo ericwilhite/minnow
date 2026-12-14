@@ -211,6 +211,25 @@ function parseByteaInput(text: string): Uint8Array {
 
 const ARRAY_TEXT_ENCODER = new TextEncoder();
 
+const COERCE_BOOL_TRUE = new Set(["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"]);
+const COERCE_BOOL_FALSE = new Set(["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"]);
+
+function trimAsciiBoolSpace(raw: string): string {
+  let start = 0;
+  let end = raw.length;
+  while (start < end) {
+    const c = raw.charCodeAt(start);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0b || c === 0x0c || c === 0x0d) start++;
+    else break;
+  }
+  while (end > start) {
+    const c = raw.charCodeAt(end - 1);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0b || c === 0x0c || c === 0x0d) end--;
+    else break;
+  }
+  return start === 0 && end === raw.length ? raw : raw.slice(start, end);
+}
+
 function parsePgArrayLiteral(
   source: string,
   type: Extract<PhysicalType, { kind: "array" }>,
@@ -367,9 +386,9 @@ function parsePgArrayLiteral(
       case "bytes":
         return parseByteaInput(t);
       case "bool": {
-        const w = t.trim().toLowerCase();
-        if (["t", "true", "y", "yes", "on", "1"].includes(w)) return true;
-        if (["f", "false", "n", "no", "off", "0"].includes(w)) return false;
+        const w = trimAsciiBoolSpace(t).toLowerCase();
+        if (COERCE_BOOL_TRUE.has(w)) return true;
+        if (COERCE_BOOL_FALSE.has(w)) return false;
         throw new PlanningError(`invalid input syntax for type boolean: "${t}"`, "22P02");
       }
       case "int32":
@@ -476,9 +495,9 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
         ? textLiteral(text, type)
         : castTo(textLiteral(text), type, assignment);
     case "bool": {
-      const word = text.trim().toLowerCase();
-      if (["t", "true", "y", "yes", "on", "1"].includes(word)) return boolLiteral(true);
-      if (["f", "false", "n", "no", "off", "0"].includes(word)) return boolLiteral(false);
+      const word = trimAsciiBoolSpace(text).toLowerCase();
+      if (COERCE_BOOL_TRUE.has(word)) return boolLiteral(true);
+      if (COERCE_BOOL_FALSE.has(word)) return boolLiteral(false);
       throw new PlanningError(`invalid input syntax for type boolean: "${text}"`, "22P02");
     }
     case "int32":

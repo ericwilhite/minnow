@@ -2114,6 +2114,16 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT v FROM t WHERE 1 IS DISTINCT FROM 1 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT v FROM t WHERE 'false'::boolean AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT b.x FROM (SELECT k, x FROM u) b JOIN t c ON c.id = b.k WHERE FALSE AND c.v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      // R77: derivedjoin error-before-FALSE, PG boolean prefixes, 3VL logicals, boolean
+      // comparisons, UTF-8/BOM text comparisons, and decimal literal comparisons.
+      "UPDATE t SET v = (SELECT b.v FROM (SELECT id, v FROM t) b JOIN t c ON b.id = c.id WHERE b.v = 4 AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 'fa'::text::bool AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (NULL OR FALSE) IS TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (NULL AND TRUE) IS TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (1 = 2) = TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE '😀' < 'Ｚ' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE 'x' = '\uFEFFx' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE 1.0 = 2.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
