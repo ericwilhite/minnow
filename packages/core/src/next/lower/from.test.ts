@@ -246,6 +246,25 @@ describe("index ranges (ir.ts indexRange, lower/access-path.ts)", () => {
       range?.op === "indexRange" ? [range.lower?.inclusive, range.upper?.inclusive] : null,
     ).toEqual([true, false]);
   });
+
+  it("pushes constant-prefix LIKE onto ordered text indexes while keeping the LIKE residual", () => {
+    const { plan } = setup([...DDL, "CREATE INDEX events_kind ON events (kind)"], {
+      events: 1_000_000,
+    });
+    const prefixRoot = plan("SELECT id FROM events WHERE kind LIKE 'VIP-%'");
+    const [prefixRange] = ranges(prefixRoot);
+    expect(
+      prefixRange?.op === "indexRange"
+        ? [prefixRange.lower?.inclusive, prefixRange.upper?.inclusive]
+        : null,
+    ).toEqual([true, false]);
+    expect(all(prefixRoot).some((node) => node.op === "filter")).toBe(true);
+    expect(ranges(plan("SELECT id FROM events WHERE kind ILIKE 'VIP-%'"))).toHaveLength(0);
+    expect(ranges(plan("SELECT id FROM events WHERE kind LIKE '%VIP'"))).toHaveLength(0);
+    expect(
+      ranges(plan(`SELECT id FROM events WHERE kind COLLATE "en-US" LIKE 'VIP-%'`)),
+    ).toHaveLength(0);
+  });
 });
 
 describe("statistics basis (lowerer.ts LoweredPlanned.basis)", () => {

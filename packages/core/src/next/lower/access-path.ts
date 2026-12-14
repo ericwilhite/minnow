@@ -25,7 +25,7 @@ import { jsonExpression } from "../ir/json-expression.js";
 import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js";
 import { arrayValueCount } from "../vector/array-value.js";
 import type { Typed } from "./coerce.js";
-import { integerLiteralValue } from "./literals.js";
+import { integerLiteralValue, textLiteral } from "./literals.js";
 import { andOf, DEFAULT_TABLE_ROWS, required, type PlanBuilder, type TableRead } from "./plan.js";
 
 /** Index ranges are chosen only when they keep at most this fraction of the table's rows. */
@@ -181,7 +181,8 @@ function isArrayKey(expr: ScalarExpr): boolean {
 interface Bound {
   readonly key: ScalarExpr;
   readonly inclusive: boolean;
-  readonly conjunct: number;
+  /** Index of the consumed conjunct, or null for a derived conservative bound (keep residual). */
+  readonly conjunct: number | null;
 }
 
 /** What the conjuncts say about each read position. */
@@ -202,6 +203,106 @@ interface Facts {
  */
 function byteCollation(collation: string | null): boolean {
   return collation === null || collation === "C" || collation === "default";
+}
+
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+/**
+ * Tightest valid UTF-8 string strictly greater than every string starting with `prefix`
+ * (in both UTF-8 byte order and Unicode code-point order), or null when every code point
+ * in `prefix` is U+10FFFF.
+ */
+function prefixUpperBound(prefix: string): string | null {
+  let end = prefix.length;
+  while (end > 0) {
+    let start = end - 1;
+    const low = prefix.charCodeAt(start);
+    if (low >= 0xdc00 && low <= 0xdfff && start > 0) {
+      const high = prefix.charCodeAt(start - 1);
+      if (high >= 0xd800 && high <= 0xdbff) start -= 1;
+    }
+    const cp = prefix.codePointAt(start);
+    if (cp !== undefined && cp < 0x10ffff) {
+      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
+      return prefix.slice(0, start) + String.fromCodePoint(next);
+    }
+    end = start;
+  }
+  return null;
+}
+
+/**
+ * Extracts conservative byte-order range bounds from a constant-prefix `col LIKE 'prefix...'`
+ * predicate over a non-fixed `TEXT`/`VARCHAR` column under a byte collation.
+ * Returns null for `ILIKE`, `NOT LIKE`, `SIMILAR TO`, non-literal patterns, invalid or trailing
+ * escapes (which may raise 22025 at execution time), or empty prefixes.
+ */
+function likePrefixBounds(expr: Extract<ScalarExpr, { op: "like" }>): {
+  readonly lower: ScalarExpr;
+  readonly upper: ScalarExpr | null;
+  readonly exact: boolean;
+} | null {
+  if (expr.mode !== "like" || expr.negated) return null;
+  if (!byteCollation(expr.collation ?? null)) return null;
+  if (expr.arg.op !== "column" || expr.arg.type.kind !== "text" || expr.arg.type.fixed === true)
+    return null;
+  if (
+    expr.pattern.op !== "literal" ||
+    expr.pattern.type.kind !== "text" ||
+    expr.pattern.value.validity !== null ||
+    expr.pattern.value.data.layout !== "varlen"
+  )
+    return null;
+  const esc = expr.escape ?? "\\";
+  const escCp = esc.length === 0 ? -1 : (esc.codePointAt(0) ?? -1);
+  if (esc.length !== 0 && esc.length !== (escCp > 65535 ? 2 : 1)) return null;
+  const data = expr.pattern.value.data;
+  const bytes = data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0);
+  let pattern: string;
+  try {
+    pattern = textDecoder.decode(bytes);
+  } catch {
+    return null;
+  }
+  let prefix = "";
+  let inPrefix = true;
+  let exact = true;
+  let i = 0;
+  while (i < pattern.length) {
+    const cp = pattern.codePointAt(i);
+    if (cp === undefined) return null;
+    const step = cp > 0xffff ? 2 : 1;
+    if (cp === escCp) {
+      i += step;
+      // Leave trailing-escape patterns on the scan/filter so execution raises 22025 if reached.
+      if (i >= pattern.length) return null;
+      const escaped = pattern.codePointAt(i);
+      if (escaped === undefined) return null;
+      const escapedStep = escaped > 0xffff ? 2 : 1;
+      if (inPrefix) prefix += pattern.slice(i, i + escapedStep);
+      i += escapedStep;
+      continue;
+    }
+    if (cp === 37 || cp === 95) {
+      inPrefix = false;
+      exact = false;
+      i += step;
+      continue;
+    }
+    if (inPrefix) prefix += pattern.slice(i, i + step);
+    i += step;
+  }
+  if (prefix.length === 0) return null;
+  if (exact) {
+    const lit = textLiteral(prefix);
+    return { lower: lit, upper: lit, exact: true };
+  }
+  const upperText = prefixUpperBound(prefix);
+  return {
+    lower: textLiteral(prefix),
+    upper: upperText === null ? null : textLiteral(upperText),
+    exact: false,
+  };
 }
 
 function factsOf(conjuncts: readonly Typed[]): Facts {
@@ -247,6 +348,24 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
       )
         if (!facts.lists.has(position))
           facts.lists.set(position, { keys: expr.list, conjunct: index });
+      continue;
+    }
+    if (expr.op === "like") {
+      const bounds = likePrefixBounds(expr);
+      if (bounds !== null && expr.arg.op === "column") {
+        const position = expr.arg.index;
+        facts.nonNull.add(position);
+        if (!facts.lower.has(position)) {
+          facts.lower.set(position, { key: bounds.lower, inclusive: true, conjunct: null });
+        }
+        if (bounds.upper !== null && !facts.upper.has(position)) {
+          facts.upper.set(position, {
+            key: bounds.upper,
+            inclusive: bounds.exact,
+            conjunct: null,
+          });
+        }
+      }
       continue;
     }
     if (expr.op !== "compare") continue;
@@ -513,8 +632,8 @@ export function accessPath(
     builder.dependsOnStatistics();
     if (next !== undefined && (lower !== undefined || upper !== undefined)) {
       fraction *= rangeFraction(next, lower, upper, builder, table.id);
-      if (lower !== undefined) used.add(lower.conjunct);
-      if (upper !== undefined) used.add(upper.conjunct);
+      if (lower !== undefined && lower.conjunct !== null) used.add(lower.conjunct);
+      if (upper !== undefined && upper.conjunct !== null) used.add(upper.conjunct);
     }
     if (fraction > INDEX_RANGE_MAX_FRACTION || (best !== null && fraction >= best.fraction))
       continue;
