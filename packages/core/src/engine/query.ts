@@ -3763,6 +3763,24 @@ function copyJoinLeftAliases(source: object, target: object): void {
   if (aliases !== undefined) joinLeftAliasesByJoin.set(target, [...aliases]);
 }
 
+const mergedJoinColumnsByJoin = new WeakMap<object, readonly string[]>();
+
+/** Preserves the merged column list of a FULL USING/NATURAL join after `mergeJoinColumns`
+ * rewrites it into an explicit `ON` condition so later correlation qualification still resolves
+ * bare outer references to `COALESCE(left, right)`. */
+export function markMergedJoinColumns(join: JoinPlan, names: readonly string[]): void {
+  if (names.length > 0) mergedJoinColumnsByJoin.set(join, [...names]);
+}
+
+export function mergedJoinColumnsOf(join: JoinPlan): readonly string[] | undefined {
+  return mergedJoinColumnsByJoin.get(join);
+}
+
+function copyMergedJoinColumns(source: object, target: object): void {
+  const names = mergedJoinColumnsByJoin.get(source);
+  if (names !== undefined) mergedJoinColumnsByJoin.set(target, [...names]);
+}
+
 export function clonePlanRoot<T>(value: T): T {
   return asTransientCopy(() => clonePlanTree(value));
 }
@@ -3825,6 +3843,7 @@ function cloneTreeValue(value: unknown): unknown {
   copyCommaJoinBoundary(value, copy);
   copyRecordedJoinScopes(value, copy);
   copyJoinLeftAliases(value, copy);
+  copyMergedJoinColumns(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);
@@ -17496,6 +17515,7 @@ export function mergeJoinColumns(
           (left, right) => ({ kind: "logical", operator: "and", left, right }),
           { kind: "literal", value: true },
         );
+        markMergedJoinColumns(join, names);
         delete join.using;
         delete join.natural;
         return;

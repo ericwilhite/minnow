@@ -1341,4 +1341,80 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
   });
+
+  it("closes R11 gaps: correlated subquery reads COALESCE(u.id, c.id) from FULL JOIN USING and outerProbePrefix retains FULL JOIN NULL-extended rows", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // P0 #1: correlated scalar `(SELECT id)` over `u FULL JOIN u2 c USING(id)` resolves to `COALESCE(u.id, c.id)`,
+    // both WITH and WITHOUT an outer `CROSS JOIN (SELECT 1 AS w) h`, for both DELETE and UPDATE.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c USING (id) WHERE (SELECT id) IS NULL) s CROSS JOIN (SELECT 1 AS w) h WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c USING (id) WHERE (SELECT id) = 2) s CROSS JOIN (SELECT 1 AS w) h WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c USING (id) WHERE (SELECT id) IS NULL) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c USING (id) WHERE (SELECT id) = 2) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM u FULL JOIN u2 c USING (id) WHERE (SELECT id) IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM u FULL JOIN u2 c USING (id) WHERE (SELECT id) = 2) s CROSS JOIN (SELECT 1 AS w) h WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    // P0 #2: `outerProbePrefix` includes subsequent FULL JOIN so NULL-extended `u.id IS NULL` rows are probed.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c ON u.id = c.id WHERE NOT EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c ON u.id = c.id WHERE EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM u FULL JOIN u2 c ON u.id = c.id WHERE NOT EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM u FULL JOIN u2 c ON u.id = c.id WHERE EXISTS (SELECT 1 WHERE u.id IS NULL)) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+  });
 });

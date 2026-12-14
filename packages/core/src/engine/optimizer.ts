@@ -35,6 +35,7 @@ import {
   joinLeftAliasesOf,
   mapBlockExpressions,
   mapChildExpressions,
+  mergedJoinColumnsOf,
   mutationBaseExcludedJoinCount,
   parseQuantified,
   recordDiscardedExists,
@@ -286,8 +287,9 @@ function runJoinScopeAndCorrelation(
       const leftAliases = joinLeftAliasesOf(join);
       const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
       let mergedCols: readonly string[] = [];
-      if (join.using !== undefined) {
-        mergedCols = join.using;
+      const explicitMerged = join.using ?? mergedJoinColumnsOf(join);
+      if (explicitMerged !== undefined) {
+        mergedCols = explicitMerged;
       } else if (join.natural === true) {
         mergedCols = cols.filter((col) => {
           const existing = byColumn.get(col);
@@ -607,10 +609,10 @@ function runJoinScopeAndCorrelation(
           if (localOwners.length > 0) {
             if (qualifySingleOwner && localOwners.length === 1) {
               changedReferences.push(expression.reference);
-              return {
-                kind: "column",
-                reference: `${localOwners[0] ?? ""}.${expression.reference}`,
-              };
+              const expr = currentScope.byColumnExpr.get(expression.reference)?.[0];
+              return expr !== undefined
+                ? clonePlanTree(expr)
+                : { kind: "column", reference: `${localOwners[0] ?? ""}.${expression.reference}` };
             }
             return expression;
           }
@@ -621,7 +623,10 @@ function runJoinScopeAndCorrelation(
               throw new TypeError(`Ambiguous outer column: ${expression.reference}`);
             }
             changedReferences.push(expression.reference);
-            return { kind: "column", reference: `${aliases[0] ?? ""}.${expression.reference}` };
+            const expr = outer.byColumnExpr.get(expression.reference)?.[0];
+            return expr !== undefined
+              ? clonePlanTree(expr)
+              : { kind: "column", reference: `${aliases[0] ?? ""}.${expression.reference}` };
           }
           return expression;
         }
@@ -3625,7 +3630,15 @@ function outerProbePrefix(
       return index;
     });
   });
-  const lastSource = Math.max(...sourceIndexes, Math.min(minLastSource, sources.length - 1));
+  let lastFullJoin = -1;
+  for (let k = 0; k < block.joins.length; k++) {
+    if (block.joins[k]?.full === true) lastFullJoin = k + 1;
+  }
+  const lastSource = Math.max(
+    ...sourceIndexes,
+    lastFullJoin,
+    Math.min(minLastSource, sources.length - 1),
+  );
   const retained = new Set(sources.slice(0, lastSource + 1).map((source) => source.alias));
   // An unqualified name resolves the same way only if the probe keeps every source — and only
   // once names are resolved, since before that it might belong to an enclosing query.
