@@ -337,6 +337,85 @@ it("refuses a 1.x publisher before registry access, even for a dry run", () => {
   expect(existsSync(called)).toBe(false);
 });
 
+it("enforces CPU-aware baselineLoad1 and maxLoad1 qualification bounds without rounding", () => {
+  const base = validRecord();
+  // 2-vCPU dedicated VM (e.g. t3box): baseline <= 1.0, in-flight <= 4.0
+  expect(
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "linux",
+        cpus: 2,
+        baselineLoad1: 1,
+        maxLoad1: 4,
+        sampleCount: 40,
+      },
+    }).qualification.cpus,
+  ).toBe(2);
+  expect(() =>
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "linux",
+        cpus: 2,
+        baselineLoad1: 1.0001,
+        maxLoad1: 2.5,
+        sampleCount: 40,
+      },
+    }),
+  ).toThrow("baseline");
+  expect(() =>
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "linux",
+        cpus: 2,
+        baselineLoad1: 0.4,
+        maxLoad1: 4.0001,
+        sampleCount: 40,
+      },
+    }),
+  ).toThrow("host-load");
+
+  // 12-core workstation: baseline <= 6.0, in-flight <= 9.0
+  expect(
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "darwin",
+        cpus: 12,
+        baselineLoad1: 6,
+        maxLoad1: 9,
+        sampleCount: 40,
+      },
+    }).qualification.maxLoad1,
+  ).toBe(9);
+  expect(() =>
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "darwin",
+        cpus: 12,
+        baselineLoad1: 6.0001,
+        maxLoad1: 7,
+        sampleCount: 40,
+      },
+    }),
+  ).toThrow("baseline");
+  expect(() =>
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "darwin",
+        cpus: 12,
+        baselineLoad1: 2,
+        maxLoad1: 9.0001,
+        sampleCount: 40,
+      },
+    }),
+  ).toThrow("host-load");
+});
+
 it("cannot generate an acceptance record from a failed or incomplete quiet run", () => {
   expect(() =>
     acceptanceFromQuietRun({ status: "targets-missed" }, [{ load: [0, 0, 0] }], "linux"),

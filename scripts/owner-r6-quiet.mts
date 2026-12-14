@@ -15,9 +15,24 @@ mkdirSync(out, { recursive: true });
 const accepted = join(out, "report.json");
 if (existsSync(accepted) || existsSync(join(out, "acceptance.json")))
   throw new Error("Choose a fresh output directory");
-const host = new QuietHost();
+const cpus = availableParallelism();
+const host = new QuietHost(cpus);
+const baselineSamples: number[] = [];
 function sample() {
   host.observe(loadavg());
+}
+async function waitForBaseline(label: string) {
+  for (let attempt = 0; (loadavg()[0] ?? Infinity) > host.maxBaselineLoad1; attempt++) {
+    if (attempt === 120) throw new Error(`${label} cooldown exceeded ten minutes`);
+    if (attempt % 3 === 0)
+      console.log(
+        `Waiting for ${label} load to decay to <= ${String(host.maxBaselineLoad1)} (cpus=${String(cpus)})...`,
+      );
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
+  const current = loadavg();
+  host.assertBaselineQuiet(current);
+  baselineSamples.push(current[0] ?? Infinity);
 }
 function save(name: string, value: unknown) {
   writeFileSync(join(out, name), JSON.stringify(value, null, 2) + "\n");
@@ -72,6 +87,8 @@ try {
     );
   if (process.platform === "win32")
     throw new Error("R6 requires an OS load average; Windows does not supply one");
+  const preflight = loadavg();
+  host.assertBaselineQuiet(preflight);
   sample();
   host.assertQuiet();
   save("preflight.json", host.samples);
@@ -83,11 +100,7 @@ try {
   );
   if (built.code !== 0) throw new Error("Core build failed");
   // Build CPU is not a measurement; wait for its load history to decay, bounded to ten minutes.
-  for (let attempt = 0; (loadavg()[0] ?? Infinity) > 1; attempt++) {
-    if (attempt === 120) throw new Error("Build cooldown exceeded ten minutes");
-    if (attempt % 3 === 0) console.log("Waiting for build load to decay below 1...");
-    await new Promise((resolve) => setTimeout(resolve, 5000));
-  }
+  await waitForBaseline("build");
   host.samples.length = 0;
   // Component absolute targets also belong to this audited host, never the shared observer.
   const components = await command(
@@ -104,6 +117,9 @@ try {
   const records = [];
   let passed = true;
   for (const browser of ["chromium", "firefox", "webkit"]) {
+    // Cool down between browsers so each browser starts from a genuinely quiet baseline
+    // without residual load from the previous browser's processes.
+    await waitForBaseline(`pre-${browser}`);
     for (const lane of ["latency", "scheduling"]) {
       const name = `${browser}-${lane}`;
       const result = await command(
@@ -232,15 +248,16 @@ try {
     schemaVersion: 1,
     revision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
     node: process.version,
-    cpus: availableParallelism(),
+    cpus,
     qualifiedRunner: process.env.MINNOW_R6_QUIET_RUNNER_ID,
     status: passed ? "pass" : "targets-missed",
     quantum: "candidate only; decide from quiet latency and fixed-work completion times",
     records,
     summary,
   };
+  const baselineLoad1 = baselineSamples.reduce((max, value) => Math.max(max, value), 0);
   const acceptance = passed
-    ? acceptanceFromQuietRun(report, host.samples, process.platform)
+    ? acceptanceFromQuietRun(report, host.samples, process.platform, undefined, baselineLoad1)
     : undefined;
   save("report.json", report);
   if (acceptance !== undefined) save("acceptance.json", acceptance);
