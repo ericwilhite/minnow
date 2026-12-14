@@ -1080,6 +1080,109 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t ORDER BY x DESC) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
       [1],
     );
+    // R12 regressions: push correlation probes beneath derived bases via SEMI JOIN without
+    // lifting predicates past joins, preserve evaluation boundaries for protective filters and
+    // derived ORDER BY on unmatched keys, and order pulled-up predicates by cost (not safe-first)
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x / 2 WHERE a.k = t.id) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x / 2 WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 403)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND CASE WHEN a.x = 400 THEN true WHEN a.x = 401 THEN true WHEN a.x = 402 THEN true WHEN a.x = 403 THEN true ELSE false END) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT * FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) AS a(kk, xx) WHERE a.kk = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT MAX(a.x) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT MAX(a.x) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT $1) WHERE v = 20 RETURNING id, v",
+      [1],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT $1) WHERE id = 2 RETURNING id, v",
+      [0],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT $1) WHERE id = 2 RETURNING id, v",
+      [-1],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE abs(x) <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x + 0 <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE coalesce(x, 0) <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x::bigint <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) = 400 AND v = 20 RETURNING id",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT u.k, u.x FROM u JOIN u z ON z.x = 10000 / (u.x - 100) WHERE 1 / (u.x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.x = 10000 / (u.x - 100) WHERE u.x <> 100 AND u.k = t.id) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT b.x FROM (SELECT a.k, a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a) b JOIN u z ON z.x = b.x WHERE b.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.mx FROM (SELECT k, MAX(x) AS mx FROM u WHERE 1 / (x - 100) = 0 GROUP BY k) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x + t.v FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM u z JOIN (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
     for (const sql of [
       "UPDATE t SET v = CASE WHEN 10 / t.id > 1 THEN (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) WHERE 10 / t.id > 1 RETURNING id, v",
