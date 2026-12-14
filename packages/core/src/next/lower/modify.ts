@@ -667,24 +667,27 @@ function prepareMutationSubqueries(
     having: [],
     orderBy: [],
   };
-  const hasDerivedSource =
+  const hasDerivedOrNatural =
     sources !== undefined &&
-    [sources.base, ...sources.joins].some(
+    ([sources.base, ...sources.joins].some(
       (source) =>
         source.derived !== undefined ||
         source.union !== undefined ||
         source.windowed !== undefined ||
         source.recursive !== undefined,
-    );
-  const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedSource;
+    ) ||
+      sources.joins.some((join) => join.natural === true));
+  const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedOrNatural;
+  const catalogColumns = frontEndCatalog(builder.catalog).columns;
   if (sources !== undefined) {
     recordJoinScopes(synthetic, recordedJoinScopesOf(sources.base));
   }
   if (sources !== undefined && sources.joins.length > 0) {
     markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
-    // Validate parse-time FROM/USING JOIN ON lexical scopes (excluding the mutation target)
-    // and qualify unambiguous bare column names before wildcard binding or optimization runs.
-    const scoped = qualifyCorrelatedReferences(synthetic, frontEndCatalog(builder.catalog).columns);
+    // Validate parse-time FROM/USING JOIN ON lexical scopes (excluding the mutation target) and
+    // qualify unambiguous bare columns in hoisted parenthesized ON expressions before cloning.
+    validateRecordedJoinScopes(synthetic, catalogColumns, true);
+    const scoped = qualifyCorrelatedReferences(synthetic, catalogColumns);
     if (!needsPrepare) {
       return {
         predicates: scoped.predicates,
@@ -711,7 +714,7 @@ function prepareMutationSubqueries(
     };
   }
   if (!needsPrepare) {
-    validateRecordedJoinScopes(synthetic, frontEndCatalog(builder.catalog).columns);
+    validateRecordedJoinScopes(synthetic, catalogColumns, true);
     return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
   }
   markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);

@@ -3719,6 +3719,7 @@ function copyCommaJoinBoundary(source: object, target: object): void {
 export interface RecordedJoinScope {
   readonly expr: Expression;
   readonly visibleAliases: readonly string[];
+  readonly hoisted?: true;
 }
 
 const recordedJoinScopesByOwner = new WeakMap<object, readonly RecordedJoinScope[]>();
@@ -3740,8 +3741,26 @@ function copyRecordedJoinScopes(source: object, target: object): void {
     scopes.map((scope) => ({
       expr: cloneTreeValue(scope.expr) as Expression,
       visibleAliases: [...scope.visibleAliases],
+      ...(scope.hoisted === true ? { hoisted: true as const } : {}),
     })),
   );
+}
+
+const joinLeftAliasesByJoin = new WeakMap<object, readonly string[]>();
+
+/** Records the exact left-operand aliases visible to a NATURAL or USING join at parse time
+ * (before parenthesized join flattening), so expansion never crosses paren or comma boundaries. */
+export function markJoinLeftAliases(join: JoinPlan, aliases: readonly string[]): void {
+  if (aliases.length > 0) joinLeftAliasesByJoin.set(join, aliases);
+}
+
+export function joinLeftAliasesOf(join: JoinPlan): readonly string[] | undefined {
+  return joinLeftAliasesByJoin.get(join);
+}
+
+function copyJoinLeftAliases(source: object, target: object): void {
+  const aliases = joinLeftAliasesByJoin.get(source);
+  if (aliases !== undefined) joinLeftAliasesByJoin.set(target, [...aliases]);
 }
 
 export function clonePlanRoot<T>(value: T): T {
@@ -3805,6 +3824,7 @@ function cloneTreeValue(value: unknown): unknown {
   copyMutationBaseExcludedJoins(value, copy);
   copyCommaJoinBoundary(value, copy);
   copyRecordedJoinScopes(value, copy);
+  copyJoinLeftAliases(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);
@@ -6592,8 +6612,20 @@ export function foldIdentifierCase(
           scopes.map((entry) => ({
             expr: entry.expr,
             visibleAliases: entry.visibleAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+            ...(entry.hoisted === true ? { hoisted: true as const } : {}),
           })),
         );
+      }
+    }
+    if (!pass.probing && aliasRenames.size > 0) {
+      for (const join of block.joins) {
+        const leftAliases = joinLeftAliasesOf(join);
+        if (leftAliases !== undefined) {
+          markJoinLeftAliases(
+            join,
+            leftAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+          );
+        }
       }
     }
     // A bare column's implicit output name is the folded name, as PostgreSQL's would be:
@@ -12021,8 +12053,9 @@ class Parser {
         const onCondition = this.#expression();
         windowAliases.push(operand.base.alias, ...operand.joins.map((join) => join.alias));
         recordedScopes.push({
-          expr: clonePlanTree(onCondition),
+          expr: onCondition,
           visibleAliases: [...windowAliases],
+          hoisted: true,
         });
         groupConditions.push(onCondition);
         joins.push(crossJoinPlan(operand.base), ...operand.joins);
@@ -12030,6 +12063,7 @@ class Parser {
         continue;
       }
       const source = operand.base;
+      const leftOperandAliases = [...windowAliases];
       windowAliases.push(source.alias);
       if (natural) {
         if (this.#isKeyword("ON") || this.#isKeyword("USING")) {
@@ -12040,14 +12074,16 @@ class Parser {
           // has to see; a natural right join would resolve against the wrong side.
           throw new TypeError("NATURAL RIGHT JOIN is not supported; write it as a LEFT join");
         }
-        joins.push({
+        const naturalJoin: JoinPlan = {
           ...source,
           kind,
           left: { kind: "literal", value: null },
           right: { kind: "literal", value: null },
           natural: true,
           ...(full ? { full } : {}),
-        });
+        };
+        markJoinLeftAliases(naturalJoin, leftOperandAliases);
+        joins.push(naturalJoin);
         continue;
       }
       const using = this.#isKeyword("USING") ? this.#usingColumns() : undefined;
@@ -12057,23 +12093,24 @@ class Parser {
           : usingCondition(windowBase.alias, source.alias, using);
       if (using === undefined) {
         recordedScopes.push({
-          expr: clonePlanTree(condition),
+          expr: condition,
           visibleAliases: [...windowAliases],
         });
       }
       const merged = using === undefined ? {} : { using };
+      let addedJoin: JoinPlan;
       if (condition.kind === "condition" && condition.operator === "=") {
-        joins.push({
+        addedJoin = {
           ...source,
           kind,
           left: condition.left,
           right: condition.right,
           ...(full ? { full } : {}),
           ...merged,
-        });
+        };
       } else {
         // Any other boolean condition becomes a nested-loop join.
-        joins.push({
+        addedJoin = {
           ...source,
           kind,
           left: { kind: "literal", value: null },
@@ -12081,8 +12118,10 @@ class Parser {
           on: condition,
           ...(full ? { full } : {}),
           ...merged,
-        });
+        };
       }
+      if (using !== undefined) markJoinLeftAliases(addedJoin, leftOperandAliases);
+      joins.push(addedJoin);
       if (right) {
         // A RIGHT JOIN is the mirrored LEFT JOIN; with a single join the sources just swap.
         if (joins.length !== 1 || rightJoins !== 1) {
@@ -16300,7 +16339,11 @@ export function expandNaturalJoins(
       };
       // One prefix per NATURAL join: quadratic in the join count, so metered first.
       if (copyMeterActive()) chargeSlotArrays([index + 1]);
-      const preceding = sources.slice(0, index + 1);
+      const leftAliases = joinLeftAliasesOf(join);
+      const preceding =
+        leftAliases === undefined
+          ? sources.slice(0, index + 1)
+          : sources.slice(0, index + 1).filter((source) => leftAliases.includes(source.alias));
       const shared: Array<{ left: string; name: string }> = [];
       for (const name of columnsFor(join)) {
         const owner = preceding.find((source) => columnsFor(source).includes(name));
@@ -17240,7 +17283,11 @@ function joinMergedNames(
   if (join.using !== undefined) return join.using;
   if (join.natural !== true) return [];
   if (copyMeterActive()) chargeSlotArrays([index]);
-  const preceding = sources.slice(0, index);
+  const leftAliases = joinLeftAliasesOf(join);
+  const preceding =
+    leftAliases === undefined
+      ? sources.slice(0, index)
+      : sources.slice(0, index).filter((source) => leftAliases.includes(source.alias));
   return (columnsFor(join) ?? []).filter((name) =>
     preceding.some((source) => columnsFor(source)?.includes(name) === true),
   );
@@ -17267,16 +17314,32 @@ function mergedWildcardColumns(
       reference: `${source.alias}.${name}`,
       qualifier: source.alias,
     }));
-  let columns = own(block.base);
+  let committed: Array<{ name: string; reference: string; qualifier?: string }> = [];
+  let windowCols = own(block.base);
   block.joins.forEach((join, index) => {
     const right = own(join);
-    const names = joinMergedNames(sources, index + 1, columnsFor);
-    if (names.length === 0) {
-      columns = [...columns, ...right];
+    if (isCommaJoinBoundary(join)) {
+      committed = [...committed, ...windowCols];
+      windowCols = right;
       return;
     }
+    const names = joinMergedNames(sources, index + 1, columnsFor);
+    if (names.length === 0) {
+      windowCols = [...windowCols, ...right];
+      return;
+    }
+    const leftAliases = joinLeftAliasesOf(join);
+    const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
+    const untouched =
+      leftSet === null
+        ? []
+        : windowCols.filter((col) => col.qualifier === undefined || !leftSet.has(col.qualifier));
+    const leftPart =
+      leftSet === null
+        ? windowCols
+        : windowCols.filter((col) => col.qualifier !== undefined && leftSet.has(col.qualifier));
     const merged = names.flatMap((name) => {
-      const column = columns.find((candidate) => candidate.name === name);
+      const column = leftPart.find((candidate) => candidate.name === name);
       return column === undefined
         ? []
         : [
@@ -17285,13 +17348,14 @@ function mergedWildcardColumns(
               : column,
           ];
     });
-    columns = [
+    windowCols = [
+      ...untouched,
       ...merged,
-      ...columns.filter((column) => !names.includes(column.name)),
+      ...leftPart.filter((column) => !names.includes(column.name)),
       ...right.filter((column) => !names.includes(column.name)),
     ];
   });
-  return columns;
+  return [...committed, ...windowCols];
 }
 
 /**
@@ -17327,10 +17391,13 @@ export function mergeJoinColumns(
       const conditions: Expression[] | null = nativeFull ? [] : null;
       // One prefix per merged name per join: metered before each is built.
       if (copyMeterActive()) chargeSlotArrays(names.map(() => index + 1));
+      const leftAliases = joinLeftAliasesOf(join);
+      const preceding =
+        leftAliases === undefined
+          ? sources.slice(0, index + 1)
+          : sources.slice(0, index + 1).filter((source) => leftAliases.includes(source.alias));
       const owners = names.map((name) => {
-        const owner = sources
-          .slice(0, index + 1)
-          .find((source) => columnsFor(source)?.includes(name) === true);
+        const owner = preceding.find((source) => columnsFor(source)?.includes(name) === true);
         if (owner === undefined) {
           throw new TypeError(`Join column ${name} is not a column of the join's left side`);
         }

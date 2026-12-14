@@ -32,6 +32,7 @@ import {
   hasAggregate,
   isAggregateCall,
   isCommaJoinBoundary,
+  joinLeftAliasesOf,
   mapBlockExpressions,
   mapChildExpressions,
   mutationBaseExcludedJoinCount,
@@ -151,14 +152,16 @@ export function qualifyCorrelatedReferences(
 export function validateRecordedJoinScopes(
   plan: CompiledQuery,
   tableColumns: ReadonlyMap<string, readonly string[]>,
+  qualifyHoisted = false,
 ): void {
-  runJoinScopeAndCorrelation(plan, tableColumns, true);
+  runJoinScopeAndCorrelation(plan, tableColumns, true, qualifyHoisted);
 }
 
 function runJoinScopeAndCorrelation(
   plan: CompiledQuery,
   tableColumns: ReadonlyMap<string, readonly string[]>,
   scopesOnly: boolean,
+  qualifyHoisted = false,
 ): CompiledQuery {
   if (!scopesOnly && !blockHasSubqueries(plan) && mutationBaseExcludedJoinCount(plan) === 0) {
     return plan;
@@ -169,7 +172,6 @@ function runJoinScopeAndCorrelation(
     readonly byColumn: ReadonlyMap<string, readonly string[]>;
     readonly byAlias: ReadonlyMap<string, readonly string[]>;
     readonly allKnown: boolean;
-    readonly merged: ReadonlySet<string>;
   }
   const blockOutputColumns = (block: CompiledQuery): readonly string[] | undefined => {
     const out: string[] = [];
@@ -187,33 +189,63 @@ function runJoinScopeAndCorrelation(
         out.push(...cols);
         continue;
       }
-      // Unqualified `*`: compute PostgreSQL's exact output column list across USING/NATURAL joins.
-      let cols: readonly string[] | undefined = outputColumns(block.base);
-      if (cols === undefined) return undefined;
+      // Unqualified `*`: compute PostgreSQL's exact output column list across comma windows
+      // and USING/NATURAL joins (never merging across a comma boundary or outer paren scope).
+      const baseCols: readonly string[] | undefined = outputColumns(block.base);
+      if (baseCols === undefined) return undefined;
+      const committed: string[] = [];
+      let windowCols: Array<{ col: string; alias: string }> = baseCols.map((col) => ({
+        col,
+        alias: block.base.alias,
+      }));
       for (const join of block.joins) {
         const rightCols: readonly string[] | undefined = outputColumns(join);
         if (rightCols === undefined) return undefined;
-        if (join.using !== undefined) {
-          const merged = new Set(join.using);
-          cols = [
-            ...join.using,
-            ...cols.filter((col) => !merged.has(col)),
-            ...rightCols.filter((col) => !merged.has(col)),
-          ];
-        } else if (join.natural === true) {
-          const rightSet = new Set(rightCols);
-          const shared: string[] = cols.filter((col) => rightSet.has(col));
-          const merged = new Set(shared);
-          cols = [
-            ...shared,
-            ...cols.filter((col) => !merged.has(col)),
-            ...rightCols.filter((col) => !merged.has(col)),
+        if (isCommaJoinBoundary(join)) {
+          committed.push(...windowCols.map((entry) => entry.col));
+          windowCols = rightCols.map((col) => ({ col, alias: join.alias }));
+          continue;
+        }
+        if (join.using !== undefined || join.natural === true) {
+          const leftAliases = joinLeftAliasesOf(join);
+          const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
+          const untouched =
+            leftSet === null ? [] : windowCols.filter((entry) => !leftSet.has(entry.alias));
+          const leftPart =
+            leftSet === null ? windowCols : windowCols.filter((entry) => leftSet.has(entry.alias));
+          let mergedNames: readonly string[];
+          if (join.using !== undefined) {
+            mergedNames = join.using;
+          } else {
+            const rightSet = new Set(rightCols);
+            const seen = new Set<string>();
+            const shared: string[] = [];
+            for (const entry of leftPart) {
+              if (rightSet.has(entry.col) && !seen.has(entry.col)) {
+                seen.add(entry.col);
+                shared.push(entry.col);
+              }
+            }
+            mergedNames = shared;
+          }
+          const mergedSet = new Set(mergedNames);
+          const mergedEntries = mergedNames.map((col) => ({
+            col,
+            alias: leftPart.find((entry) => entry.col === col)?.alias ?? join.alias,
+          }));
+          windowCols = [
+            ...untouched,
+            ...mergedEntries,
+            ...leftPart.filter((entry) => !mergedSet.has(entry.col)),
+            ...rightCols
+              .filter((col) => !mergedSet.has(col))
+              .map((col) => ({ col, alias: join.alias })),
           ];
         } else {
-          cols = [...cols, ...rightCols];
+          windowCols = [...windowCols, ...rightCols.map((col) => ({ col, alias: join.alias }))];
         }
       }
-      out.push(...cols);
+      out.push(...committed, ...windowCols.map((entry) => entry.col));
     }
     return out;
   };
@@ -237,10 +269,7 @@ function runJoinScopeAndCorrelation(
     }
     return tableColumns.get(source.table);
   };
-  const sourcesScope = (
-    sources: readonly TableSource[],
-    joinsForUsing: readonly JoinPlan[],
-  ): ScopeInfo => {
+  const sourcesScope = (sources: readonly TableSource[]): ScopeInfo => {
     const byColumn = new Map<string, string[]>();
     const byAlias = new Map<string, readonly string[]>();
     let allKnown = true;
@@ -251,17 +280,45 @@ function runJoinScopeAndCorrelation(
         continue;
       }
       if (!isNoFromSource(source)) byAlias.set(source.alias, cols);
+      const join = source as JoinPlan;
+      const leftAliases = joinLeftAliasesOf(join);
+      const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
+      let mergedCols: readonly string[] = [];
+      if (join.using !== undefined) {
+        mergedCols = join.using;
+      } else if (join.natural === true) {
+        mergedCols = cols.filter((col) => {
+          const existing = byColumn.get(col);
+          if (existing === undefined || existing.length === 0) return false;
+          return leftSet === null || existing.some((owner) => leftSet.has(owner));
+        });
+      }
+      const mergedSet = new Set(mergedCols);
       for (const column of cols) {
-        const aliases = byColumn.get(column) ?? [];
-        aliases.push(source.alias);
-        byColumn.set(column, aliases);
+        const existing = byColumn.get(column) ?? [];
+        if (mergedSet.has(column)) {
+          const leftIdx = existing.findIndex((owner) => leftSet === null || leftSet.has(owner));
+          if (leftIdx >= 0) {
+            const surviving = existing[leftIdx] ?? source.alias;
+            const kept = existing.filter(
+              (owner, idx) => idx === leftIdx || (leftSet !== null && !leftSet.has(owner)),
+            );
+            if (kept.length === 0) kept.push(surviving);
+            byColumn.set(column, kept);
+          } else {
+            existing.push(source.alias);
+            byColumn.set(column, existing);
+          }
+        } else {
+          existing.push(source.alias);
+          byColumn.set(column, existing);
+        }
       }
     }
-    const merged = new Set(joinsForUsing.flatMap((join) => join.using ?? []));
-    return { byColumn, byAlias, allKnown, merged };
+    return { byColumn, byAlias, allKnown };
   };
   const blockScope = (block: CompiledQuery): ScopeInfo =>
-    sourcesScope([block.base, ...block.joins], block.joins);
+    sourcesScope([block.base, ...block.joins]);
   /** Validates column references inside an EXISTS select list before decorrelation drops them. */
   const validateExistsProjection = (
     existsBlock: CompiledQuery,
@@ -286,13 +343,17 @@ function runJoinScopeAndCorrelation(
             return;
           }
           const cols = owner.byAlias.get(qualifier) ?? [];
-          if (!cols.includes(col)) {
+          const matches = cols.filter((candidate) => candidate === col).length;
+          if (matches === 0) {
             throw new TypeError(`column ${expression.reference} does not exist`);
+          }
+          if (matches > 1) {
+            throw new TypeError(`column reference "${col}" is ambiguous`);
           }
           return;
         }
         const localOwners = innerInfo.byColumn.get(expression.reference) ?? [];
-        if (localOwners.length > 1 && !innerInfo.merged.has(expression.reference)) {
+        if (localOwners.length > 1) {
           throw new TypeError(`column reference "${expression.reference}" is ambiguous`);
         }
         if (localOwners.length === 0 && allKnown) {
@@ -326,13 +387,19 @@ function runJoinScopeAndCorrelation(
     for (const entry of recorded) {
       const visibleSet = new Set(entry.visibleAliases);
       const visibleSources = allSources.filter((source) => visibleSet.has(source.alias));
-      const visibleJoins = block.joins.filter((join) => visibleSet.has(join.alias));
-      const joinScope = sourcesScope(visibleSources, visibleJoins);
+      const joinScope = sourcesScope(visibleSources);
       const forbiddenAliases = new Set<string>();
       for (const source of allSources) {
         if (!visibleSet.has(source.alias)) forbiddenAliases.add(source.alias);
       }
-      validateJoinOnScope(entry.expr, joinScope, enclosingScopes, forbiddenAliases);
+      validateJoinOnScope(
+        entry.expr,
+        joinScope,
+        enclosingScopes,
+        forbiddenAliases,
+        undefined,
+        qualifyHoisted && entry.hoisted === true,
+      );
     }
   };
   const validateBlockScope = (
@@ -362,10 +429,7 @@ function runJoinScopeAndCorrelation(
     for (let j = 0; j < sub.joins.length; j++) {
       const subJoin = sub.joins[j];
       if (subJoin === undefined) continue;
-      const subJoinScope = sourcesScope(
-        [sub.base, ...sub.joins.slice(0, j + 1)],
-        sub.joins.slice(0, j + 1),
-      );
+      const subJoinScope = sourcesScope([sub.base, ...sub.joins.slice(0, j + 1)]);
       const subJoinForbidden = new Set(subForbidden);
       for (const later of sub.joins.slice(j + 1)) subJoinForbidden.add(later.alias);
       validateJoinOnScope(subJoin.left, subJoinScope, subEnclosing, subJoinForbidden);
@@ -397,6 +461,7 @@ function runJoinScopeAndCorrelation(
     enclosingScopes: readonly ScopeInfo[],
     forbiddenAliases: ReadonlySet<string>,
     selectAliases?: ReadonlySet<string>,
+    qualifyBareInPlace = false,
   ): void => {
     const chain = [currentScope, ...enclosingScopes];
     const allKnown = chain.every((entry) => entry.allKnown);
@@ -414,15 +479,23 @@ function runJoinScopeAndCorrelation(
             return;
           }
           const cols = owner.byAlias.get(qualifier) ?? [];
-          if (!cols.includes(col)) {
+          const matches = cols.filter((candidate) => candidate === col).length;
+          if (matches === 0) {
             throw new TypeError(`column ${node.reference} does not exist`);
+          }
+          if (matches > 1) {
+            throw new TypeError(`column reference "${col}" is ambiguous`);
           }
           return;
         }
         if (selectAliases?.has(node.reference) === true) return;
         const localOwners = currentScope.byColumn.get(node.reference) ?? [];
-        if (localOwners.length > 1 && !currentScope.merged.has(node.reference)) {
+        if (localOwners.length > 1) {
           throw new TypeError(`column reference "${node.reference}" is ambiguous`);
+        }
+        if (localOwners.length === 1 && qualifyBareInPlace && currentScope.allKnown) {
+          node.reference = `${localOwners[0] ?? ""}.${node.reference}`;
+          return;
         }
         if (localOwners.length === 0) {
           const inOuter = enclosingScopes.some(
@@ -543,11 +616,7 @@ function runJoinScopeAndCorrelation(
           : excludeBase
             ? block.joins.slice(0, i + 1)
             : [block.base, ...block.joins.slice(0, i + 1)];
-      const visibleJoins =
-        commaWindowStart >= 0
-          ? block.joins.slice(commaWindowStart, i + 1)
-          : block.joins.slice(0, i + 1);
-      const joinScope = sourcesScope(visibleSources, visibleJoins);
+      const joinScope = sourcesScope(visibleSources);
       const hasSubqueryInOn =
         (join.on !== undefined && expressionHasAnySubquery(join.on)) ||
         expressionHasAnySubquery(join.left) ||
