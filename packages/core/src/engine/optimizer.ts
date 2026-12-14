@@ -2104,7 +2104,7 @@ function sameColumnOrEqualities(
     if (leaf === undefined) return false;
     reference ??= leaf.reference;
     if (leaf.reference !== reference) return false;
-    orientations.add(leaf.reversed);
+    if (!isConstantNull(leaf.value)) orientations.add(leaf.reversed);
     values.push(leaf.value);
     return true;
   };
@@ -5930,11 +5930,13 @@ const STRICT_NULL_COMPARE_OPS = new Set<PredicateOperator>([
   "NOT SIMILAR TO",
 ]);
 
+type ConstantSqlType = "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "text" | "bool";
+
 type ConstantEval =
   | {
       readonly ok: true;
       readonly value: Extract<Expression, { kind: "literal" }>["value"];
-      readonly int32?: true;
+      readonly sqlType?: ConstantSqlType;
     }
   | { readonly ok: false; readonly mayError: boolean };
 
@@ -5950,21 +5952,54 @@ function unwrapGuardedExpression(expression: Expression): Expression {
   return current;
 }
 
+function combinedNumericSqlType(
+  left: ConstantSqlType | undefined,
+  right: ConstantSqlType | undefined,
+  integerFlag: boolean,
+): ConstantSqlType | undefined {
+  if (left === "float8" || right === "float8") return "float8";
+  if (left === "float4" || right === "float4") return "float4";
+  if (left === "numeric" || right === "numeric") return "numeric";
+  if (left === "int8" || right === "int8") return "int8";
+  if (integerFlag || left === "int4" || right === "int4") return "int4";
+  if (left === "int2" && right === "int2") return "int2";
+  return undefined;
+}
+
 function tryEvalSafeConstant(expression: Expression): ConstantEval {
   switch (expression.kind) {
     case "literal": {
-      const int32 =
-        typeof expression.value === "number" &&
-        expression.decimal !== true &&
-        Number.isInteger(expression.value) &&
-        expression.value >= INT32_MIN &&
-        expression.value <= INT32_MAX;
-      return int32
-        ? { ok: true, value: expression.value, int32: true }
-        : { ok: true, value: expression.value };
+      if (expression.value === null) return { ok: true, value: null };
+      if (typeof expression.value === "boolean") {
+        return { ok: true, value: expression.value, sqlType: "bool" };
+      }
+      if (typeof expression.value === "string") {
+        return { ok: true, value: expression.value, sqlType: "text" };
+      }
+      if (typeof expression.value === "number") {
+        if (expression.decimal === true || !Number.isInteger(expression.value)) {
+          return { ok: true, value: expression.value, sqlType: "numeric" };
+        }
+        const sqlType: ConstantSqlType =
+          expression.value >= INT32_MIN && expression.value <= INT32_MAX ? "int4" : "int8";
+        return { ok: true, value: expression.value, sqlType };
+      }
+      return { ok: true, value: expression.value };
     }
     case "parameter":
       return { ok: false, mayError: false };
+    case "case": {
+      for (const branch of expression.branches) {
+        if (hasConstantErrorCandidate(branch.when)) return { ok: false, mayError: true };
+        const cond = tryEvalConstantBool(branch.when);
+        if (cond === undefined) return { ok: false, mayError: false };
+        if (cond === false || cond === null) continue;
+        return tryEvalSafeConstant(branch.then);
+      }
+      return expression.otherwise === undefined
+        ? { ok: true, value: null }
+        : tryEvalSafeConstant(expression.otherwise);
+    }
     case "binary": {
       const l = tryEvalSafeConstant(expression.left);
       const r = tryEvalSafeConstant(expression.right);
@@ -5976,7 +6011,7 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
       }
       if (l.value === null || r.value === null) return { ok: true, value: null };
       if (expression.operator === "||") {
-        return { ok: true, value: `${String(l.value)}${String(r.value)}` };
+        return { ok: true, value: `${String(l.value)}${String(r.value)}`, sqlType: "text" };
       }
       if (typeof l.value !== "number" || typeof r.value !== "number") {
         return { ok: false, mayError: true };
@@ -5984,14 +6019,20 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
       if ((expression.operator === "/" || expression.operator === "%") && r.value === 0) {
         return { ok: false, mayError: true };
       }
-      const int32 = expression.integer === true || (l.int32 === true && r.int32 === true);
+      const sqlType = combinedNumericSqlType(l.sqlType, r.sqlType, expression.integer === true);
+      const isInt2 = sqlType === "int2";
+      const isInt4 = sqlType === "int4";
+      const isInt = isInt2 || isInt4 || sqlType === "int8";
       let result: number;
       if (expression.operator === "+") result = l.value + r.value;
       else if (expression.operator === "-") result = l.value - r.value;
       else if (expression.operator === "*") result = l.value * r.value;
       else if (expression.operator === "/") {
-        if (int32) {
-          if (l.value === INT32_MIN && r.value === -1) return { ok: false, mayError: true };
+        if (isInt) {
+          if (isInt2 && l.value === -32768 && r.value === -1) return { ok: false, mayError: true };
+          if (isInt4 && l.value === INT32_MIN && r.value === -1) {
+            return { ok: false, mayError: true };
+          }
           result = Math.trunc(l.value / r.value);
         } else {
           result = l.value / r.value;
@@ -6000,10 +6041,13 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
         result = l.value % r.value;
       }
       if (!Number.isFinite(result)) return { ok: false, mayError: true };
-      if (int32 && (result < INT32_MIN || result > INT32_MAX)) {
+      if (isInt2 && (result < -32768 || result > 32767)) return { ok: false, mayError: true };
+      if (isInt4 && (result < INT32_MIN || result > INT32_MAX)) {
         return { ok: false, mayError: true };
       }
-      return int32 ? { ok: true, value: result, int32: true } : { ok: true, value: result };
+      return sqlType === undefined
+        ? { ok: true, value: result }
+        : { ok: true, value: result, sqlType };
     }
     case "call": {
       if (expression.name === "CAST") {
@@ -6012,42 +6056,60 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
         if (arg === undefined) return { ok: false, mayError: true };
         const ev = tryEvalSafeConstant(arg);
         if (!ev.ok) return ev;
-        if (ev.value === null) return { ok: true, value: null };
         const targetName =
           target?.kind === "literal" ? (target.declaredTypeName ?? String(target.value)) : "";
-        if (
-          targetName === "integer" ||
-          targetName === "smallint" ||
-          targetName === "bigint" ||
-          targetName === "real" ||
-          targetName === "double precision" ||
-          targetName === "number" ||
-          targetName === "number-integer" ||
-          targetName === "number-bigint"
-        ) {
-          const num =
-            typeof ev.value === "number"
-              ? ev.value
-              : typeof ev.value === "string" && /^[+-]?\d+(\.\d+)?$/.test(ev.value.trim())
-                ? Number(ev.value.trim())
-                : Number.NaN;
+        const targetSqlType: ConstantSqlType | undefined =
+          targetName === "smallint"
+            ? "int2"
+            : targetName === "integer" || targetName === "number-integer"
+              ? "int4"
+              : targetName === "bigint" || targetName === "number-bigint"
+                ? "int8"
+                : targetName === "real"
+                  ? "float4"
+                  : targetName === "double precision" || targetName === "number"
+                    ? "float8"
+                    : targetName === "numeric" || targetName === "decimal"
+                      ? "numeric"
+                      : undefined;
+        if (ev.value === null) {
+          return targetSqlType === undefined
+            ? { ok: true, value: null }
+            : { ok: true, value: null, sqlType: targetSqlType };
+        }
+        if (targetSqlType !== undefined) {
+          const isIntTarget =
+            targetSqlType === "int2" || targetSqlType === "int4" || targetSqlType === "int8";
+          let num: number;
+          if (typeof ev.value === "number") {
+            if (!isIntTarget) {
+              num = ev.value;
+            } else if (ev.sqlType === "float4" || ev.sqlType === "float8") {
+              const floored = Math.floor(ev.value);
+              num =
+                ev.value - floored === 0.5
+                  ? floored % 2 === 0
+                    ? floored
+                    : floored + 1
+                  : Math.round(ev.value);
+            } else {
+              num = Math.sign(ev.value) * Math.floor(Math.abs(ev.value) + 0.5);
+            }
+          } else if (typeof ev.value === "string") {
+            const trimmed = ev.value.trim();
+            const pattern = isIntTarget ? /^[+-]?\d+$/ : /^[+-]?\d+(\.\d+)?$/;
+            num = pattern.test(trimmed) ? Number(trimmed) : Number.NaN;
+          } else {
+            num = Number.NaN;
+          }
           if (!Number.isFinite(num)) return { ok: false, mayError: true };
-          if (targetName === "smallint" && (num < -32768 || num > 32767)) {
+          if (targetSqlType === "int2" && (num < -32768 || num > 32767)) {
             return { ok: false, mayError: true };
           }
-          if (
-            (targetName === "integer" || targetName === "number-integer") &&
-            (num < INT32_MIN || num > INT32_MAX)
-          ) {
+          if (targetSqlType === "int4" && (num < INT32_MIN || num > INT32_MAX)) {
             return { ok: false, mayError: true };
           }
-          const isInt32Target =
-            targetName === "smallint" ||
-            targetName === "integer" ||
-            targetName === "number-integer";
-          return isInt32Target
-            ? { ok: true, value: Math.trunc(num), int32: true }
-            : { ok: true, value: num };
+          return { ok: true, value: num, sqlType: targetSqlType };
         }
         return { ok: false, mayError: false };
       }
@@ -6056,11 +6118,12 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
         if (!ev.ok) return ev;
         if (ev.value === null) return { ok: true, value: null };
         if (typeof ev.value === "number") {
-          if (ev.value === INT32_MIN) return { ok: false, mayError: true };
+          if (ev.sqlType === "int2" && ev.value === -32768) return { ok: false, mayError: true };
+          if (ev.sqlType === "int4" && ev.value === INT32_MIN) return { ok: false, mayError: true };
           const absVal = Math.abs(ev.value);
-          return ev.int32 === true
-            ? { ok: true, value: absVal, int32: true }
-            : { ok: true, value: absVal };
+          return ev.sqlType === undefined
+            ? { ok: true, value: absVal }
+            : { ok: true, value: absVal, sqlType: ev.sqlType };
         }
         return { ok: false, mayError: false };
       }
@@ -6104,9 +6167,14 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
         if (typeof l.value === "number" && typeof r.value === "number") {
           const out = expression.name === "DIV" ? Math.trunc(l.value / r.value) : l.value % r.value;
           if (!Number.isFinite(out)) return { ok: false, mayError: true };
-          return l.int32 === true && r.int32 === true
-            ? { ok: true, value: out, int32: true }
-            : { ok: true, value: out };
+          // PostgreSQL DIV(numeric, numeric) always returns NUMERIC; MOD inherits operand type.
+          const outType: ConstantSqlType | undefined =
+            expression.name === "DIV"
+              ? "numeric"
+              : combinedNumericSqlType(l.sqlType, r.sqlType, false);
+          return outType === undefined
+            ? { ok: true, value: out }
+            : { ok: true, value: out, sqlType: outType };
         }
         return { ok: false, mayError: false };
       }
@@ -6212,6 +6280,8 @@ function isFoldableConstant(expression: Expression): boolean {
         isFoldableConstant(expression.arguments[0])
       );
     }
+    case "case":
+      return tryEvalSafeConstant(expression).ok;
     default:
       return false;
   }
@@ -6255,7 +6325,7 @@ function collectOrBranches(expression: Expression, out: Expression[]): void {
 
 function foldedOrBranchKey(expression: Expression): string {
   const ev = tryEvalSafeConstant(expression);
-  if (ev.ok) return `const:${typeof ev.value}:${String(ev.value)}`;
+  if (ev.ok) return `const:${ev.sqlType ?? typeof ev.value}:${String(ev.value)}`;
   if (expression.kind === "condition") {
     return `cond:${expression.operator}:${foldedOrBranchKey(expression.left)}:${foldedOrBranchKey(expression.right)}`;
   }
