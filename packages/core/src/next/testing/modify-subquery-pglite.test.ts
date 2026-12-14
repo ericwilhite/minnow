@@ -1547,6 +1547,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = '0b10' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = (-0.0)::real OR a.x = (-0.0)::real OR a.x = (-0.0)::real OR a.x = COALESCE(-0e4000, 0::real))) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = (-0.0)::double precision OR a.x = (-0.0)::double precision OR a.x = (-0.0)::double precision OR a.x = CASE WHEN true THEN -0e4000 ELSE 0::double precision END)) WHERE id = 1 RETURNING id, v",
+      // R24: nested 2-arg LOG preserves constant domain errors when the other arg is non-foldable
+      // (and handles quoted unknown operands); C-locale ASCII whitespace trimming rejects Unicode
+      // NBSP (\u00a0) in numeric/float/bool text casts.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LOG(2, 8)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(LOG(2, 8), 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('1', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a00x1'::text AS numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a01'::text AS real) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a01'::text AS integer) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }

@@ -6140,8 +6140,15 @@ function intFitsType(value: bigint, sqlType: "int2" | "int4" | "int8"): boolean 
   return value >= INT8_MIN_BIG && value <= INT8_MAX_BIG;
 }
 
+/** Strip only PostgreSQL C-locale ASCII whitespace (`[ \t\n\v\f\r]`), never Unicode spaces like NBSP. */
+function trimAsciiSpace(raw: string): string {
+  return raw.replace(/^[ \t\n\v\f\r]+|[ \t\n\v\f\r]+$/g, "");
+}
+
 function parseExactDecimal(raw: string): ExactDecimal | undefined {
-  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(raw.trim());
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(
+    trimAsciiSpace(raw),
+  );
   if (match === null) return undefined;
   const sign = match[1] === "-" ? -1n : 1n;
   const whole = match[2] ?? "";
@@ -6275,7 +6282,9 @@ function compareDecimalTextToFloat64(text: string, d: number): number | undefine
   if (Number.isNaN(d)) return -1;
   if (d === Infinity) return -1;
   if (d === -Infinity) return 1;
-  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text.trim());
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(
+    trimAsciiSpace(text),
+  );
   if (match === null) return undefined;
   const sign = match[1] === "-" ? -1n : 1n;
   const whole = match[2] ?? "";
@@ -6332,7 +6341,7 @@ function singleRoundFloat32(text: string, parsed: number): number | undefined {
 
 /** Parse PostgreSQL float text into `float4` or `float8`, catching overflow and underflow (`22003`). */
 function parseFloatConstantText(raw: string, target: "float4" | "float8"): ConstantEval {
-  const trimmed = raw.trim();
+  const trimmed = trimAsciiSpace(raw);
   if (/^[+-]?nan$/i.test(trimmed)) {
     return { ok: true, val: { kind: "float", value: Number.NaN, sqlType: target } };
   }
@@ -6373,7 +6382,7 @@ function parseRawNumericLiteralAsFloat(raw: string, target: "float4" | "float8")
 }
 
 function parsePgNumericText(raw: string): ExactDecimal | "22P02" | "uncapped" {
-  const trimmed = raw.trim();
+  const trimmed = trimAsciiSpace(raw);
   if (/^[+-]?0[xXoObB]/.test(trimmed)) {
     const hexMatch = /^([+-]?)0[xX]_?([0-9a-fA-F](?:_?[0-9a-fA-F])*)$/.exec(trimmed);
     if (hexMatch !== null) {
@@ -6515,7 +6524,7 @@ function convertConstantToSqlType(
       dec = floatToExactDecimal(val.value, val.sqlType === "float4" ? 6 : 15);
       if (dec === undefined) return { ok: false, mayError: false };
     } else if (val.kind === "text") {
-      const trimmed = val.value.trim();
+      const trimmed = trimAsciiSpace(val.value);
       if (/^[+-]?(?:nan|inf(?:inity)?)$/i.test(trimmed)) return { ok: false, mayError: false };
       const parsed = parsePgNumericText(trimmed);
       if (parsed === "22P02") return { ok: false, mayError: true };
@@ -6583,7 +6592,7 @@ function convertConstantToSqlType(
       return { ok: true, val: { kind: "bool", value: val.value !== 0n, sqlType: "bool" } };
     }
     if (val.kind === "text") {
-      const w = val.value.trim().toLowerCase();
+      const w = trimAsciiSpace(val.value).toLowerCase();
       if (["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"].includes(w)) {
         return { ok: true, val: { kind: "bool", value: true, sqlType: "bool" } };
       }
@@ -6739,6 +6748,21 @@ function resolveCommonBranchType(
     }
   }
   return { ok: true, sqlType: common };
+}
+
+function isPureConstantExpression(expression: Expression): boolean {
+  if (
+    expression.kind === "column" ||
+    expression.kind === "parameter" ||
+    expression.kind === "subquery" ||
+    expression.kind === "exists"
+  ) {
+    return false;
+  }
+  if (expression.kind === "call" && volatileScalarFunctionNames.has(expression.name)) {
+    return false;
+  }
+  return childExpressions(expression).every(isPureConstantExpression);
 }
 
 function rawNumericLiteralText(expression: Expression): string | undefined {
@@ -7274,10 +7298,15 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             val: { kind: "null", sqlType: ev.val.sqlType === "numeric" ? "numeric" : "float8" },
           };
         }
+        const checked =
+          ev.val.kind === "text" && ev.val.unknown === true
+            ? parseFloatConstantText(ev.val.value, "float8")
+            : ev;
+        if (!checked.ok) return checked;
         if (
-          (ev.val.kind === "int" && ev.val.value < 0n) ||
-          (ev.val.kind === "numeric" && ev.val.value.coeff < 0n) ||
-          (ev.val.kind === "float" && ev.val.value < 0)
+          (checked.val.kind === "int" && checked.val.value < 0n) ||
+          (checked.val.kind === "numeric" && checked.val.value.coeff < 0n) ||
+          (checked.val.kind === "float" && checked.val.value < 0)
         ) {
           return { ok: false, mayError: true };
         }
@@ -7293,32 +7322,49 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             expression.arguments[1] !== undefined
               ? tryEvalSafeConstant(expression.arguments[1], memo)
               : undefined;
-          if (!base.ok || (arg !== undefined && !arg.ok)) {
-            return {
-              ok: false,
-              mayError:
-                (!base.ok && base.mayError) || (arg !== undefined && !arg.ok && arg.mayError),
-            };
+          if ((!base.ok && base.mayError) || (arg !== undefined && !arg.ok && arg.mayError)) {
+            return { ok: false, mayError: true };
           }
-          if (base.val.kind === "null" || arg?.val.kind === "null") {
+          if (
+            (base.ok && base.val.kind === "null") ||
+            (arg?.ok === true && arg.val.kind === "null")
+          ) {
             return { ok: true, val: { kind: "null", sqlType: "numeric" } };
           }
-          if (
-            (base.val.kind === "int" && (base.val.value <= 0n || base.val.value === 1n)) ||
-            (base.val.kind === "numeric" &&
-              (base.val.value.coeff <= 0n ||
-                base.val.value.coeff === 10n ** BigInt(base.val.value.scale))) ||
-            (base.val.kind === "float" && (base.val.value <= 0 || base.val.value === 1))
-          ) {
-            return { ok: false, mayError: true };
+          if (!isPureConstantExpression(expression)) {
+            return { ok: false, mayError: false };
           }
-          if (
-            arg !== undefined &&
-            ((arg.val.kind === "int" && arg.val.value <= 0n) ||
-              (arg.val.kind === "numeric" && arg.val.value.coeff <= 0n) ||
-              (arg.val.kind === "float" && arg.val.value <= 0))
-          ) {
-            return { ok: false, mayError: true };
+          if (base.ok) {
+            const bConv =
+              base.val.kind === "text" && base.val.unknown === true
+                ? convertConstantToSqlType(base.val, "numeric")
+                : base;
+            if (!bConv.ok && bConv.mayError) return { ok: false, mayError: true };
+            if (
+              bConv.ok &&
+              ((bConv.val.kind === "int" && (bConv.val.value <= 0n || bConv.val.value === 1n)) ||
+                (bConv.val.kind === "numeric" &&
+                  (bConv.val.value.coeff <= 0n ||
+                    bConv.val.value.coeff === 10n ** BigInt(bConv.val.value.scale))) ||
+                (bConv.val.kind === "float" && (bConv.val.value <= 0 || bConv.val.value === 1)))
+            ) {
+              return { ok: false, mayError: true };
+            }
+          }
+          if (arg?.ok === true) {
+            const aConv =
+              arg.val.kind === "text" && arg.val.unknown === true
+                ? convertConstantToSqlType(arg.val, "numeric")
+                : arg;
+            if (!aConv.ok && aConv.mayError) return { ok: false, mayError: true };
+            if (
+              aConv.ok &&
+              ((aConv.val.kind === "int" && aConv.val.value <= 0n) ||
+                (aConv.val.kind === "numeric" && aConv.val.value.coeff <= 0n) ||
+                (aConv.val.kind === "float" && aConv.val.value <= 0))
+            ) {
+              return { ok: false, mayError: true };
+            }
           }
           return { ok: false, mayError: false };
         }
@@ -7330,10 +7376,15 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             val: { kind: "null", sqlType: ev.val.sqlType === "numeric" ? "numeric" : "float8" },
           };
         }
+        const checked =
+          ev.val.kind === "text" && ev.val.unknown === true
+            ? parseFloatConstantText(ev.val.value, "float8")
+            : ev;
+        if (!checked.ok) return checked;
         if (
-          (ev.val.kind === "int" && ev.val.value <= 0n) ||
-          (ev.val.kind === "numeric" && ev.val.value.coeff <= 0n) ||
-          (ev.val.kind === "float" && ev.val.value <= 0)
+          (checked.val.kind === "int" && checked.val.value <= 0n) ||
+          (checked.val.kind === "numeric" && checked.val.value.coeff <= 0n) ||
+          (checked.val.kind === "float" && checked.val.value <= 0)
         ) {
           return { ok: false, mayError: true };
         }
