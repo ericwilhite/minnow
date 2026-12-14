@@ -297,6 +297,10 @@ function runJoinScopeAndCorrelation(
       for (const column of cols) {
         const existing = byColumn.get(column) ?? [];
         if (mergedSet.has(column)) {
+          const leftOwners = existing.filter((owner) => leftSet === null || leftSet.has(owner));
+          if (leftOwners.length > 1) {
+            throw new TypeError(`column reference "${column}" is ambiguous`);
+          }
           const leftIdx = existing.findIndex((owner) => leftSet === null || leftSet.has(owner));
           if (leftIdx >= 0) {
             const surviving = existing[leftIdx] ?? source.alias;
@@ -392,13 +396,15 @@ function runJoinScopeAndCorrelation(
       for (const source of allSources) {
         if (!visibleSet.has(source.alias)) forbiddenAliases.add(source.alias);
       }
+      const qualifyBare =
+        qualifyHoisted && (entry.hoisted === true || visibleSources.length < allSources.length);
       validateJoinOnScope(
         entry.expr,
         joinScope,
         enclosingScopes,
         forbiddenAliases,
         undefined,
-        qualifyHoisted && entry.hoisted === true,
+        qualifyBare,
       );
     }
   };

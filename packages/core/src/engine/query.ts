@@ -17194,33 +17194,45 @@ export function splitCondition(expression: Expression): Predicate[] {
  */
 function rewriteMergedReferences(
   parts: Pick<CompiledQuery, "select" | "predicates" | "groupBy" | "having" | "orderBy" | "joins">,
-  replacements: ReadonlyMap<string, Expression>,
+  blockReplacements: ReadonlyMap<string, Expression>,
+  joinReplacements?: ReadonlyArray<ReadonlyMap<string, Expression>>,
 ): void {
-  const rewrite = (expression: Expression): Expression => {
-    if (expression.kind === "column") {
-      const replacement = expression.reference.includes(".")
-        ? undefined
-        : replacements.get(expression.reference);
-      return replacement === undefined ? expression : copyLowered(replacement);
-    }
-    if (expression.kind === "subquery" || expression.kind === "exists") return expression;
-    return mapChildExpressions(expression, rewrite);
+  const makeRewrite = (map: ReadonlyMap<string, Expression>) => {
+    const rewrite = (expression: Expression): Expression => {
+      if (expression.kind === "column") {
+        const replacement = expression.reference.includes(".")
+          ? undefined
+          : map.get(expression.reference);
+        return replacement === undefined ? expression : copyLowered(replacement);
+      }
+      if (expression.kind === "subquery" || expression.kind === "exists") return expression;
+      return mapChildExpressions(expression, rewrite);
+    };
+    return rewrite;
   };
-  const aliases = new Set(parts.select.map((item) => item.alias));
-  for (const item of parts.select) {
-    if (item.expression.kind !== "wildcard") item.expression = rewrite(item.expression);
+  if (blockReplacements.size > 0) {
+    const rewrite = makeRewrite(blockReplacements);
+    const aliases = new Set(parts.select.map((item) => item.alias));
+    for (const item of parts.select) {
+      if (item.expression.kind !== "wildcard") item.expression = rewrite(item.expression);
+    }
+    for (const predicate of [...parts.predicates, ...parts.having]) {
+      predicate.left = rewrite(predicate.left);
+      predicate.right = rewrite(predicate.right);
+    }
+    parts.groupBy = parts.groupBy.map(rewrite);
+    for (const order of parts.orderBy) {
+      const expression = order.expression;
+      if (expression.kind === "column" && aliases.has(expression.reference)) continue;
+      order.expression = rewrite(expression);
+    }
   }
-  for (const predicate of [...parts.predicates, ...parts.having]) {
-    predicate.left = rewrite(predicate.left);
-    predicate.right = rewrite(predicate.right);
-  }
-  parts.groupBy = parts.groupBy.map(rewrite);
-  for (const order of parts.orderBy) {
-    const expression = order.expression;
-    if (expression.kind === "column" && aliases.has(expression.reference)) continue;
-    order.expression = rewrite(expression);
-  }
-  for (const join of parts.joins) {
+  for (let i = 0; i < parts.joins.length; i++) {
+    const join = parts.joins[i];
+    if (join === undefined) continue;
+    const map = joinReplacements !== undefined ? joinReplacements[i] : blockReplacements;
+    if (map === undefined || map.size === 0) continue;
+    const rewrite = makeRewrite(map);
     join.left = rewrite(join.left);
     join.right = rewrite(join.right);
     if (join.on !== undefined) join.on = rewrite(join.on);
@@ -17383,40 +17395,98 @@ export function mergeJoinColumns(
     };
     forEachBlockExpression(block, nested);
     const sources = [block.base, ...block.joins];
-    const replacements = new Map<string, Expression>();
+    const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
     const nativeFull = recordDeclaredTypes && block.joins.some((join) => join.full === true);
+    interface SurvivingOwner {
+      readonly alias: string;
+      expr: Expression;
+      merged: boolean;
+    }
+    const ownersByCol = new Map<string, SurvivingOwner[]>();
+    for (const col of columnsFor(block.base) ?? []) {
+      ownersByCol.set(col, [
+        {
+          alias: block.base.alias,
+          expr: { kind: "column", reference: `${block.base.alias}.${col}` },
+          merged: false,
+        },
+      ]);
+    }
+    const joinReplacements: Array<Map<string, Expression>> = [];
+    let commaWindowStart = -1;
     block.joins.forEach((join, index) => {
-      if (join.using === undefined && join.natural !== true) return;
+      if (isCommaJoinBoundary(join)) commaWindowStart = index;
+      const joinCols = columnsFor(join) ?? [];
+      const isMerged = join.using !== undefined || join.natural === true;
+      if (!isMerged) {
+        for (const col of joinCols) {
+          const list = ownersByCol.get(col) ?? [];
+          list.push({
+            alias: join.alias,
+            expr: { kind: "column", reference: `${join.alias}.${col}` },
+            merged: false,
+          });
+          ownersByCol.set(col, list);
+        }
+        const visibleSources =
+          commaWindowStart >= 0
+            ? block.joins.slice(commaWindowStart, index + 1)
+            : index < excludedBaseJoins
+              ? block.joins.slice(0, index + 1)
+              : [block.base, ...block.joins.slice(0, index + 1)];
+        const visibleAliases = new Set(visibleSources.map((source) => source.alias));
+        const map = new Map<string, Expression>();
+        for (const [col, list] of ownersByCol) {
+          const visible = list.filter((entry) => visibleAliases.has(entry.alias));
+          if (visible.length === 1 && visible[0]?.merged === true) {
+            map.set(col, visible[0].expr);
+          }
+        }
+        joinReplacements.push(map);
+        return;
+      }
+      joinReplacements.push(new Map());
       const names = joinMergedNames(sources, index + 1, columnsFor);
+      const mergedSet = new Set(names);
       const conditions: Expression[] | null = nativeFull ? [] : null;
       // One prefix per merged name per join: metered before each is built.
       if (copyMeterActive()) chargeSlotArrays(names.map(() => index + 1));
       const leftAliases = joinLeftAliasesOf(join);
-      const preceding =
-        leftAliases === undefined
-          ? sources.slice(0, index + 1)
-          : sources.slice(0, index + 1).filter((source) => leftAliases.includes(source.alias));
+      const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
       const owners = names.map((name) => {
-        const owner = preceding.find((source) => columnsFor(source)?.includes(name) === true);
-        if (owner === undefined) {
+        const list = ownersByCol.get(name) ?? [];
+        const leftOwners = list.filter((entry) => leftSet === null || leftSet.has(entry.alias));
+        const [leftEntry] = leftOwners;
+        if (leftEntry === undefined) {
           throw new TypeError(`Join column ${name} is not a column of the join's left side`);
         }
-        if (columnsFor(join)?.includes(name) !== true) {
+        if (leftOwners.length > 1) {
+          throw new TypeError(`column reference "${name}" is ambiguous`);
+        }
+        if (!joinCols.includes(name)) {
           throw new TypeError(`Join column ${name} is not a column of ${join.alias}`);
         }
-        let left = replacements.get(name);
-        if (left === undefined) {
-          left = { kind: "column", reference: `${owner.alias}.${name}` };
-          replacements.set(name, left);
-        }
+        const left = leftEntry.expr;
+        leftEntry.merged = true;
         if (conditions !== null) {
           const right: Expression = { kind: "column", reference: `${join.alias}.${name}` };
-          if (join.full === true)
-            replacements.set(name, { kind: "call", name: "COALESCE", arguments: [left, right] });
+          if (join.full === true) {
+            leftEntry.expr = { kind: "call", name: "COALESCE", arguments: [left, right] };
+          }
           conditions.push({ kind: "condition", operator: "=", left, right });
         }
-        return owner;
+        return sources.find((source) => source.alias === leftEntry.alias) ?? block.base;
       });
+      for (const col of joinCols) {
+        if (mergedSet.has(col)) continue;
+        const list = ownersByCol.get(col) ?? [];
+        list.push({
+          alias: join.alias,
+          expr: { kind: "column", reference: `${join.alias}.${col}` },
+          merged: false,
+        });
+        ownersByCol.set(col, list);
+      }
       if (conditions !== null) {
         // These conditions use the merged left value at this join, before later FULL joins
         // extend it. The final replacement is only for the block's unqualified references.
@@ -17448,7 +17518,15 @@ export function mergeJoinColumns(
         }
       }
     });
-    if (replacements.size > 0) rewriteMergedReferences(block, replacements);
+    const blockReplacements = new Map<string, Expression>();
+    for (const [col, list] of ownersByCol) {
+      if (list.length === 1 && list[0]?.merged === true) {
+        blockReplacements.set(col, list[0].expr);
+      }
+    }
+    if (blockReplacements.size > 0 || joinReplacements.some((map) => map.size > 0)) {
+      rewriteMergedReferences(block, blockReplacements, joinReplacements);
+    }
   };
   const merged = clonePlanRoot(plan);
   mergeBlock(merged);

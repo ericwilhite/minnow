@@ -1214,4 +1214,86 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R9 gaps: scoped merged-column rewrites, duplicate left-side NATURAL owners, and inner parenthesized ON bare qualification", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // P0-3: comma group 2's `ON id = 1` resolves to `b.id = 1` (NOT comma group 1's merged `u.id = 1`),
+    // so `WHERE b.id = 2` matches 0 rows just like PGlite.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT u.id FROM u JOIN u2 c USING (id), t b JOIN (SELECT k FROM u) d ON id = 1 WHERE b.id = 2) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT u.id FROM u JOIN u2 c USING (id), t b JOIN (SELECT k FROM u) d ON id = 1 WHERE b.id = 2) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    // P1: inner parenthesized `ON id = 1` qualifies to `b.id = 1` without colliding with outer `u.id` or target `t.id`.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING u JOIN (t b JOIN (SELECT k FROM u) c ON id = 1) ON b.id = 1 WHERE t.id = u.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM u JOIN (t b JOIN (SELECT k FROM u) c ON id = 1) ON b.id = 1 WHERE t.id = u.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      for (const [sql, expectedState] of [
+        // P0-1: `WHERE id = 1` conflicts between target `t.id` and merged `u NATURAL JOIN u2 c` -> 42702.
+        ["DELETE FROM t USING u NATURAL JOIN u2 c WHERE id = 1 RETURNING t.id", "42702"],
+        ["UPDATE t SET v = 99 FROM u NATURAL JOIN u2 c WHERE id = 1 RETURNING t.id", "42702"],
+        // P0-2: duplicate left-side owners (`u.id` and `c.id`) feeding `NATURAL JOIN t b` -> 42702.
+        [
+          "DELETE FROM t USING (SELECT u.id FROM u JOIN u2 c ON u.id = c.id NATURAL JOIN t b JOIN (SELECT v FROM t) d ON id = 1) s WHERE t.id = s.id RETURNING t.id",
+          "42702",
+        ],
+        [
+          "UPDATE t SET v = 99 FROM (SELECT u.id FROM u JOIN u2 c ON u.id = c.id NATURAL JOIN t b JOIN (SELECT v FROM t) d ON id = 1) s WHERE t.id = s.id RETURNING t.id",
+          "42702",
+        ],
+      ] as const) {
+        await expect(
+          pg.query(sql),
+          `pg should reject ${expectedState}: ${sql}`,
+        ).rejects.toMatchObject({ code: expectedState });
+        await expect(
+          db.execute(sql),
+          `minnow should reject ${expectedState}: ${sql}`,
+        ).rejects.toMatchObject({ sqlState: expectedState });
+      }
+
+      // Verify post-error table contents remain completely unchanged.
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

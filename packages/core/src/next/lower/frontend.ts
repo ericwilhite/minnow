@@ -237,7 +237,7 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
   };
   if (front.views.size > 0) plan = expandViewSources(plan, viewBody);
   bindQuotedIdentifiers(plan, columnsOf);
-  validateRecordedJoinScopes(plan, front.columns);
+  validateRecordedJoinScopes(plan, front.columns, true);
   const rowLocking = expandedRowLock(
     parsed,
     bodies.values(),
