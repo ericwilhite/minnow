@@ -7,6 +7,7 @@ import {
   StoreConflictError,
   chooseBackend,
   decodeLegacySegment,
+  deleteDatabase,
   deleteLegacyDatabase,
   encodeLegacySegment,
   listDatabases,
@@ -23,8 +24,12 @@ interface FakeDirectory {
   readonly kind: "directory";
   readonly children: Map<string, FakeDirectory>;
   readonly files: Set<string>;
+  readonly fileSizes: Map<string, number>;
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<FakeDirectory>;
-  getFileHandle(name?: string): Promise<{ createSyncAccessHandle(): Promise<object> }>;
+  getFileHandle(
+    name: string,
+    options?: { create?: boolean },
+  ): Promise<{ createSyncAccessHandle(): Promise<object>; getFile(): Promise<{ size: number }> }>;
   removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
   entries(): AsyncIterableIterator<[string, { readonly kind: "directory" | "file" }]>;
   keys(): AsyncIterableIterator<string>;
@@ -32,10 +37,12 @@ interface FakeDirectory {
 function directory(): FakeDirectory {
   const children = new Map<string, FakeDirectory>();
   const files = new Set<string>();
+  const fileSizes = new Map<string, number>();
   return {
     kind: "directory",
     children,
     files,
+    fileSizes,
     getDirectoryHandle: async (name, options) => {
       const found = children.get(name);
       if (found !== undefined) return found;
@@ -44,9 +51,22 @@ function directory(): FakeDirectory {
       children.set(name, created);
       return created;
     },
-    getFileHandle: async () => ({ createSyncAccessHandle: async () => ({}) }),
+    getFileHandle: async (name, options) => {
+      if (!files.has(name)) {
+        if (options?.create !== true) throw named("NotFoundError");
+        files.add(name);
+        fileSizes.set(name, 0);
+      }
+      return {
+        createSyncAccessHandle: async () => ({}),
+        getFile: async () => ({ size: fileSizes.get(name) ?? 0 }),
+      };
+    },
     removeEntry: async (name) => {
-      if (children.delete(name) || files.delete(name)) return;
+      if (children.delete(name) || files.delete(name)) {
+        fileSizes.delete(name);
+        return;
+      }
       throw named("NotFoundError");
     },
     async *entries() {
@@ -193,7 +213,7 @@ describe("backend choice", () => {
     ).rejects.toThrow(StoreConflictError);
   });
 
-  it("never opens IndexedDB or Memory over a visible OPFS store (3-step split-brain regression)", async () => {
+  it("never opens IndexedDB or Memory over a visible OPFS store with data, but ignores an empty leftover OPFS directory", async () => {
     const root = directory();
     const databases = new Map<string, string[]>();
     const idb = factory(databases);
@@ -201,10 +221,30 @@ describe("backend choice", () => {
     // Step 1: Dedicated worker (sync handles available) creates the database in OPFS.
     const step1 = await chooseBackend("app", withOpfs(root, databases), new SimLocks());
     expect(step1.kind).toBe("opfs");
-    expect(root.children.get("minnow-core")?.children.has(encodeStoreName("app"))).toBe(true);
+    const appDir = root.children.get("minnow-core")?.children.get(encodeStoreName("app"));
+    expect(appDir).toBeDefined();
 
-    // Step 2: Main thread / SharedWorker (OPFS root visible, no createSyncAccessHandle) MUST refuse
-    // with StoreConflictError instead of silently creating a split-brain IndexedDB store.
+    // Before any store file is non-empty (leftover empty directory from an aborted open before
+    // acquire), falling back to IndexedDB or Memory does NOT cause a false StoreConflictError.
+    appDir?.files.add("epoch");
+    appDir?.fileSizes.set("epoch", 1024);
+    appDir?.files.add("root-0");
+    appDir?.fileSizes.set("root-0", 0);
+    const emptyLeftover = await chooseBackend(
+      "app",
+      {
+        navigator: { storage: { getDirectory: async () => root } },
+        FileSystemFileHandle: { prototype: {} },
+        indexedDB: idb,
+      },
+      new SimLocks(),
+    );
+    expect(emptyLeftover.kind).toBe("indexeddb");
+
+    // Once the OPFS store has non-empty data (root-0 / log / data), Step 2 (main thread /
+    // SharedWorker without createSyncAccessHandle) MUST refuse with StoreConflictError instead
+    // of silently creating a split-brain IndexedDB store.
+    appDir?.fileSizes.set("root-0", 128);
     await expect(
       chooseBackend(
         "app",
@@ -218,7 +258,7 @@ describe("backend choice", () => {
     ).rejects.toThrow(StoreConflictError);
     expect([...databases.keys()]).toEqual([]);
 
-    // Falling back to Memory when indexedDB is absent must also refuse while OPFS store is visible.
+    // Falling back to Memory when indexedDB is absent must also refuse while OPFS store has data.
     await expect(
       chooseBackend(
         "app",
@@ -235,17 +275,27 @@ describe("backend choice", () => {
     expect(step3.kind).toBe("opfs");
   });
 
-  it("falls back cleanly when navigator.locks is missing or indexedDB throws/rejects refusals", async () => {
-    // Missing navigator.locks (Safari Lockdown Mode / insecure HTTP) must not throw TypeError.
-    const memoryNoLocks = await chooseBackend("db", {});
+  it("refuses persistent OPFS/IDB without navigator.locks, allows memory fallback, and refuses transient UnknownError", async () => {
+    // Missing navigator.locks with no persistent storage (Safari Lockdown Mode) -> Memory succeeds.
+    const memoryNoLocks = await chooseBackend("test", {});
     expect(memoryNoLocks.kind).toBe("memory");
     const memLease = await memoryNoLocks.backend.acquire();
     await memLease.release();
 
-    const idbNoLocks = await chooseBackend("db-idb", { indexedDB: new IDBFactory() });
-    expect(idbNoLocks.kind).toBe("indexeddb");
-    const idbLease = await idbNoLocks.backend.acquire();
-    await idbLease.release();
+    // Missing navigator.locks with persistent IndexedDB or OPFS -> refuses instead of silently
+    // attaching single-process SimLocks that would let two tabs fence each other.
+    await expect(chooseBackend("shared", { indexedDB: new IDBFactory() })).rejects.toThrow(
+      /Web Locks|navigator\.locks/u,
+    );
+
+    const opfsRoot = directory();
+    await expect(
+      chooseBackend("shared-opfs", {
+        navigator: { storage: { getDirectory: async () => opfsRoot } },
+        FileSystemFileHandle: SyncCapableHandle,
+      }),
+    ).rejects.toThrow(/Web Locks|navigator\.locks/u);
+    expect([...opfsRoot.children.keys()]).toEqual([]);
 
     // Throwing indexedDB getter (sandboxed iframe / cookies disabled) falls back to OPFS or Memory.
     const throwingGetterPlatform = (withSyncOpfs: boolean): StoragePlatform => {
@@ -262,12 +312,14 @@ describe("backend choice", () => {
       });
       return base;
     };
-    expect((await chooseBackend("db", throwingGetterPlatform(true))).kind).toBe("opfs");
+    expect((await chooseBackend("db", throwingGetterPlatform(true), new SimLocks())).kind).toBe(
+      "opfs",
+    );
     expect((await chooseBackend("db", throwingGetterPlatform(false))).kind).toBe("memory");
     expect(await listDatabases(throwingGetterPlatform(false))).toEqual([]);
 
-    // indexedDB.open() rejecting SecurityError / InvalidStateError / UnknownError falls back cleanly.
-    for (const errName of ["SecurityError", "InvalidStateError", "UnknownError"]) {
+    // indexedDB.open() rejecting SecurityError / InvalidStateError / NotSupportedError falls back cleanly.
+    for (const errName of ["SecurityError", "InvalidStateError", "NotSupportedError"]) {
       const rejectingIdb = {
         open() {
           const req: Record<string, unknown> = {};
@@ -282,11 +334,15 @@ describe("backend choice", () => {
         databases: () => Promise.reject(named(errName)),
       } as unknown as IDBFactory;
 
-      const toOpfs = await chooseBackend("db", {
-        navigator: { storage: { getDirectory: async () => directory() } },
-        FileSystemFileHandle: SyncCapableHandle,
-        indexedDB: rejectingIdb,
-      });
+      const toOpfs = await chooseBackend(
+        "db",
+        {
+          navigator: { storage: { getDirectory: async () => directory() } },
+          FileSystemFileHandle: SyncCapableHandle,
+          indexedDB: rejectingIdb,
+        },
+        new SimLocks(),
+      );
       expect(toOpfs.kind, errName).toBe("opfs");
 
       const toMemory = await chooseBackend("db", { indexedDB: rejectingIdb });
@@ -294,6 +350,96 @@ describe("backend choice", () => {
 
       expect(await listDatabases({ indexedDB: rejectingIdb }), errName).toEqual([]);
     }
+
+    // Transient UnknownError from indexedDB.open (e.g. Chrome backing-store I/O error) MUST reject
+    // and NEVER create an OPFS directory or silently fall back to Memory!
+    const transientUnknownIdb = {
+      open() {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          req.error = named("UnknownError");
+          (req.onerror as (e: { preventDefault(): void }) => void)({
+            preventDefault: () => undefined,
+          });
+        });
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    const cleanOpfs = directory();
+    await expect(
+      chooseBackend(
+        "db",
+        {
+          navigator: { storage: { getDirectory: async () => cleanOpfs } },
+          FileSystemFileHandle: SyncCapableHandle,
+          indexedDB: transientUnknownIdb,
+        },
+        new SimLocks(),
+      ),
+    ).rejects.toThrow("UnknownError");
+    expect([...cleanOpfs.children.keys()]).toEqual([]);
+
+    await expect(
+      chooseBackend("db", { indexedDB: transientUnknownIdb }, new SimLocks()),
+    ).rejects.toThrow("UnknownError");
+
+    // Conflict probe failure (after legacy probe succeeded) MUST also reject rather than assuming absent.
+    let openCalls = 0;
+    const flakyConflictIdb = {
+      open() {
+        openCalls++;
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          if (openCalls === 1) {
+            const upgrade = { aborted: false };
+            req.transaction = { abort: () => (upgrade.aborted = true) };
+            (req.onupgradeneeded as () => void)();
+            req.error = named("AbortError");
+            (req.onerror as (e: { preventDefault(): void }) => void)({
+              preventDefault: () => undefined,
+            });
+          } else {
+            req.error = named("SecurityError");
+            (req.onerror as (e: { preventDefault(): void }) => void)({
+              preventDefault: () => undefined,
+            });
+          }
+        });
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    const cleanOpfs2 = directory();
+    await expect(
+      chooseBackend(
+        "db",
+        {
+          navigator: { storage: { getDirectory: async () => cleanOpfs2 } },
+          FileSystemFileHandle: SyncCapableHandle,
+          indexedDB: flakyConflictIdb,
+        },
+        new SimLocks(),
+      ),
+    ).rejects.toThrow("SecurityError");
+    expect([...cleanOpfs2.children.keys()]).toEqual([]);
+  });
+
+  it("deleteDatabase propagates failures from factory.deleteDatabase instead of silently succeeding", async () => {
+    const failingDeleteIdb = {
+      deleteDatabase() {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          req.error = named("UnknownError");
+          (req.onerror as () => void)();
+        });
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    await expect(deleteDatabase("victim", { indexedDB: failingDeleteIdb })).rejects.toThrow(
+      "UnknownError",
+    );
   });
 
   it("encodes legacy names exactly as the pre-reset engine did", () => {

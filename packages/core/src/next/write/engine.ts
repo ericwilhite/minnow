@@ -6748,9 +6748,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       issues.push(storageError);
     } else {
       try {
-        if (signal !== undefined) await this.#session.audit?.(signal);
-        signal?.throwIfAborted();
-        await this.#space.audit();
+        await this.#space.audit(signal);
       } catch (error) {
         if (signal?.aborted || isIntegrityResourceError(error)) throw error;
         storageOk = false;

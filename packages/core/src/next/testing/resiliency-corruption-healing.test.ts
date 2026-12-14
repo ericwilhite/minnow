@@ -1676,4 +1676,54 @@ describe("checkIntegrity() detects corrupted non-indexed table data blobs (OPFS 
       await h2.close();
     }
   });
+
+  it("checkIntegrity({ signal }) runs session.audit once and threads AbortSignal through space.audit", async () => {
+    const factory = new IDBFactory();
+    const dbName = "audit-once-idb";
+    let auditCalls = 0;
+    let seenSignal: AbortSignal | undefined;
+    const rawBackend = createIndexedDbBackend({
+      name: dbName,
+      locks: new SimLocks(),
+      database: () => openIndexedDb(factory, dbName),
+    });
+    const spyingBackend: typeof rawBackend = {
+      fence: rawBackend.fence,
+      acquire: (opts) => rawBackend.acquire(opts),
+      scratch: (lease) => rawBackend.scratch(lease),
+      async open(lease) {
+        const session = await rawBackend.open(lease);
+        const origAudit = session.audit?.bind(session);
+        (session as { audit?: (signal?: AbortSignal) => Promise<void> }).audit = async (
+          signal?: AbortSignal,
+        ) => {
+          auditCalls++;
+          seenSignal = signal;
+          await origAudit?.(signal);
+        };
+        return session;
+      },
+    };
+    const h = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
+    Object.assign(h, { backend: spyingBackend });
+    const p = await h.open();
+    try {
+      auditCalls = 0;
+      seenSignal = undefined;
+      const controller = new AbortController();
+      const report = await p.checkIntegrity({ signal: controller.signal, verifyIndexes: false });
+      expect(report.ok).toBe(true);
+      expect(auditCalls).toBe(1);
+      expect(seenSignal).toBe(controller.signal);
+
+      auditCalls = 0;
+      controller.abort(new Error("stop integrity check"));
+      await expect(
+        p.checkIntegrity({ signal: controller.signal, verifyIndexes: false }),
+      ).rejects.toThrow("stop integrity check");
+      expect(auditCalls).toBe(0);
+    } finally {
+      await h.close();
+    }
+  });
 });
