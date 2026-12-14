@@ -500,8 +500,10 @@ describe("typed correlated subqueries", () => {
       Array<{ widgetKey: number }>
     >();
     expect(notExists.compile().sql).toContain("not exists");
-    // Correlated EXISTS inside DELETE uses the apply operator, which 1.0 refuses with 0A000.
-    await expect(notExists.execute()).rejects.toMatchObject({ sqlState: "0A000" });
+    expect(await notExists.execute()).toEqual([{ widgetKey: 2 }]);
+    expect(await db.selectFrom("widgets").select("widgetKey").execute()).toEqual([
+      { widgetKey: 1 },
+    ]);
 
     await db.destroy();
     await database.close();

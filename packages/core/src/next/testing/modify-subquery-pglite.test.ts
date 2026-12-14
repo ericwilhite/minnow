@@ -407,7 +407,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("refuses LIMIT/OFFSET in top-level correlated ANY/ALL and parameterized LIMIT/OFFSET in correlated scalar subqueries", async () => {
+  it("refuses LIMIT/OFFSET in top-level correlated ANY/ALL and correlated aggregate EXISTS", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -432,14 +432,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [0],
         ],
         [
-          "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
-          [-1],
-        ],
-        [
-          "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id OFFSET $1) IS NULL RETURNING id",
-          [-1],
-        ],
-        [
           "DELETE FROM t WHERE EXISTS (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1) RETURNING id",
           [-1],
         ],
@@ -457,6 +449,157 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       ]);
     } finally {
       await db.close();
+    }
+  });
+
+  it("matches PostgreSQL for parameterized LIMIT/OFFSET in correlated scalar subqueries (negative, zero, NULL, INT8_MAX, derived aggregates)", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 100), (2, 1, 200), (3, 1, 300), (4, 2, 400)",
+    ];
+
+    const runParameterizedDiff = async (
+      sql: string,
+      params: ReadonlyArray<number | bigint | null>,
+      emptyOuter = false,
+    ): Promise<void> => {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+      try {
+        for (const stmt of schema) {
+          await db.execute(stmt);
+          await pg.exec(stmt);
+        }
+        if (emptyOuter) {
+          await db.execute("DELETE FROM t");
+          await pg.exec("DELETE FROM t");
+        }
+        const pgParams = params.map((v) => (typeof v === "bigint" ? v.toString() : v));
+        let pgErr: { code?: string } | undefined;
+        let pgRows: Array<Record<string, unknown>> | undefined;
+        try {
+          pgRows = (await pg.query(sql, pgParams)).rows as Array<Record<string, unknown>>;
+        } catch (error) {
+          pgErr = error as { code?: string };
+        }
+        let minnowErr: { sqlState?: string } | undefined;
+        let minnowRows: Array<Record<string, unknown>> | undefined;
+        try {
+          const res = await db.execute(sql, [...params]);
+          minnowRows = [];
+          for (let r = 0; r < res.rowCount; r++) {
+            const obj: Record<string, unknown> = {};
+            for (let c = 0; c < res.columns.length; c++) {
+              const col = res.columns[c];
+              if (col !== undefined) obj[col.name] = resultCell(res, r, c);
+            }
+            minnowRows.push(obj);
+          }
+        } catch (error) {
+          minnowErr = error as { sqlState?: string };
+        }
+        const label = `${sql} params=${JSON.stringify(pgParams)} emptyOuter=${String(emptyOuter)}`;
+        if (pgErr !== undefined) {
+          expect(minnowErr?.sqlState, label).toBe(pgErr.code);
+        } else {
+          expect(minnowErr, label).toBeUndefined();
+          const sortRows = (rows: Array<Record<string, unknown>>) =>
+            [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+          expect(sortRows(minnowRows ?? []), label).toEqual(sortRows(pgRows ?? []));
+        }
+        expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id"), label).toEqual(
+          (await pg.query("SELECT id, v FROM t ORDER BY id")).rows,
+        );
+      } finally {
+        await db.close();
+      }
+    };
+
+    const maxInt8 = 9223372036854775807n;
+    const minInt8 = -9223372036854775808n;
+
+    // 1. Correlated aggregate scalar subquery with parameterized LIMIT / OFFSET
+    for (const limit of [-1, 0, 1, null, maxInt8, minInt8] as const) {
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
+        [limit],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id OFFSET $1) IS NULL RETURNING id",
+        [limit],
+      );
+    }
+    // LIMIT 0 OFFSET -1 still raises 2201X when an outer row reaches the subquery.
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT 0 OFFSET $1) IS NULL RETURNING id",
+      [-1],
+    );
+    // When no outer row reaches the subquery (empty table or false conjunct), PG skips SubPlan.
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1 OFFSET $2) IS NULL RETURNING id",
+      [-1, -1],
+      true,
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
+      [-1],
+      true,
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE t.id = 999 AND (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
+      [-1],
+    );
+
+    // 2. Non-aggregate correlated scalar subquery with parameterized LIMIT & OFFSET (and OFFSET-only)
+    for (const offset of [-1, minInt8, 0, 2, null] as const) {
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) IS NULL RETURNING id",
+        [offset],
+      );
+    }
+    for (const [limit, offset] of [
+      [-1, 0],
+      [1, -1],
+      [-1, -1],
+      [minInt8, 0],
+      [1, minInt8],
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [1, 2],
+      [1, null],
+      [null, 0], // raises 21000 (cardinality violation) because k=1 has 3 rows
+      [null, 2], // keeps only row 3 for k=1 (1 row -> valid!)
+      [maxInt8, 2], // no INT8 overflow
+      [1, maxInt8], // no INT8 overflow -> all NULL
+    ] as const) {
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) IS NULL RETURNING id",
+        [limit, offset],
+      );
+      await runParameterizedDiff(
+        "SELECT id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) AS top_x FROM t ORDER BY id",
+        [limit, offset],
+      );
+    }
+
+    // 3. Outer aggregate wrapping a limited correlated derived table (Kysely jsonArrayFrom(...).limit(n) shape)
+    for (const [limit, offset] of [
+      [-1, 0],
+      [2, -1],
+      [0, 0],
+      [2, 0],
+      [2, 1],
+      [null, 0],
+      [2, null],
+      [maxInt8, 1],
+    ] as const) {
+      await runParameterizedDiff(
+        "SELECT id, (SELECT SUM(s.x)::INT FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s) AS sum_x FROM t ORDER BY id",
+        [limit, offset],
+      );
     }
   });
 

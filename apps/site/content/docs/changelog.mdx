@@ -40,18 +40,28 @@ Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/r
   `BIGINT` returns `bigint` (`COUNT(*)` returns `number`), `TIMESTAMP`/`TIMESTAMPTZ` returns
   microsecond ISO 8601 `string`, `BYTEA` (declared via `column.bytea()` in the schema DSL) returns
   `Uint8Array`, and SQL arrays return JS arrays.
-- **Direct batch CRUD, triggers, integrity, deletion & snapshots:** Added `insert`/`upsert`/`update`/`delete`
-  batch methods with `ColumnarInput` and guarded `upsert(..., { conflictWhere })`, single-pass
-  circular foreign-key creation in `migrate()`, inline `BEGIN ... END` row triggers with PostgreSQL
-  `AFTER` - FK ordering, live `checkIntegrity()` (storage + streaming logical index verification),
-  online atomic `reindex()`, `memoryStats()`, `storageStats()`, wire-serialized `migrate()`,
-  `onStatusChange()` client status subscriptions, `classifyError()`, `StoreLockedError`, optional
-  IndexedDB `durability: "relaxed"`, `ensureOriginPersistence` (`@minnowdb/core/storage/persistence`),
-  streaming portable snapshots (`exportSnapshot`/`importSnapshot` + O(1) `readSnapshotSummary()`),
-  and lock-coordinated 1.0 storage helpers (`listDatabases`, `deleteDatabase`,
-  `deleteLegacyDatabase`, `deleteOpfsDatabase`, `deleteIndexedDbDatabase`) plus `StoreConflictError`
-  protection. `@minnowdb/kysely` adds `jsonBuildNullableObject`, optional deduplicated/idle-TTL
-  live queries (`dedupe`, `idleTimeoutMs`), and exported SQL function-name unions.
+- **Direct batch CRUD, triggers, integrity, deletion & snapshots:** Added vectorized `insert` /
+  `upsert` / `update` / `delete` batch methods with `ColumnarInput` and guarded
+  `upsert(..., { conflictWhere })`, single-pass circular foreign-key creation and multi-table
+  co-flushing in `migrate()`, correlated `WHERE` subquery decorrelation in `UPDATE` and `DELETE`,
+  constant-prefix `LIKE` index range pushdown, synchronous fast-path `JSONB` field extraction,
+  inline `BEGIN ... END` row triggers with PostgreSQL `AFTER` - FK ordering, live `checkIntegrity()`
+  (storage audit + streaming checksum verification of all live table data blobs + logical index
+  verification), single-root corruption refusal without WAL wipe, online atomic `reindex()`,
+  `memoryStats()`, `storageStats()`, wire-serialized `migrate()`, `onStatusChange()` client status
+  subscriptions, `classifyError()`, `SupersededError` delivery (including active live queries),
+  `StoreLockedError` (including `deleteDatabase()` while open), optional IndexedDB
+  `durability: "relaxed"`, `ensureOriginPersistence` (`@minnowdb/core/storage/persistence`),
+  streaming portable snapshots (`exportSnapshot`/`importSnapshot` with Safari `ReadableStream`
+  `getReader()` support + O(1) `readSnapshotSummary()`), and lock-coordinated 1.0 storage helpers
+  (`listDatabases`, `deleteDatabase`, `deleteLegacyDatabase`, `deleteOpfsDatabase`,
+  `deleteIndexedDbDatabase`) plus bidirectional OPFS↔IndexedDB `StoreConflictError` protection and
+  bfcache-safe `pagehide`/`freeze` lifecycle handoff. `@minnowdb/kysely` adds
+  `jsonBuildNullableObject`, optional deduplicated/idle-TTL live queries (`dedupe`, `idleTimeoutMs`
+  with a 1 s mount-handoff grace window), draining `destroy()`, accurate `SUM(BIGINT)` decoding, and
+  exported SQL function-name unions. `@minnowdb/react` breaks Suspense close loops cleanly into
+  `ErrorBoundary`, and `@minnowdb/devtools` adds runnable `BYTEA`/non-finite float paging, quoting,
+  and statement splitting.
 - **Clean 1.0 exports & removed 0.x features:** Retired 0.x-only subpaths and `keyForwardRetentionMs`
   / `mergeKey` / `resolveKey` — `UPDATE` on primary keys still cascades declared foreign keys
   atomically — and removed manual 0.x compaction/GC configuration knobs. Added parser-only

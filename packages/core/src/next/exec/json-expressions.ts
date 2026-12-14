@@ -3,7 +3,12 @@ import { inheritFtsWorkspace, installFtsHost, type FtsMatchNode } from "./kernel
 import type { ScalarExpr } from "../ir/ir.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import { FilterOperator } from "./filter.js";
-import { compileExpr, type CompileContext } from "./kernels/compile.js";
+import {
+  compileExpr,
+  DeferredInitPlanError,
+  PendingSequenceError,
+  type CompileContext,
+} from "./kernels/compile.js";
 import { installJsonHost, type JsonHost, type JsonMemory, type JsonNode } from "./kernels/json.js";
 import { OutputArena, type Compiled } from "./kernels/vectors.js";
 import {
@@ -243,6 +248,17 @@ export class JsonExpressions implements Operator, JsonHost {
           this.#values.set(request.node, value);
           return;
         } catch (error) {
+          if (
+            error instanceof DeferredInitPlanError &&
+            this.context.resolveInitPlan !== undefined
+          ) {
+            await this.context.resolveInitPlan(error.slot);
+            continue;
+          }
+          if (error instanceof PendingSequenceError) {
+            await error.wait;
+            continue;
+          }
           if (!(error instanceof JsonRequest)) throw error;
           const dependencies = this.#dependencies.get(request.node);
           if (!dependencies) throw new Error("Missing JSON dependency owner", { cause: error });
@@ -294,6 +310,17 @@ export class JsonExpressions implements Operator, JsonHost {
           if (this.#inner.push(this.#batch) === "blocked") await this.#inner.ready();
           break;
         } catch (error) {
+          if (
+            error instanceof DeferredInitPlanError &&
+            this.context.resolveInitPlan !== undefined
+          ) {
+            await this.context.resolveInitPlan(error.slot);
+            continue;
+          }
+          if (error instanceof PendingSequenceError) {
+            await error.wait;
+            continue;
+          }
           if (!(error instanceof JsonRequest)) throw error;
           await this.#compute(error);
         }

@@ -32,7 +32,7 @@ npm install @minnowdb/export
 
 Minnow runs in modern browsers (Chrome, Edge, Firefox, and Safari). It needs:
 
-- **Web Workers** and **Web Locks** (`navigator.locks`) for durable multi-tab storage.
+- **Web Workers** and **Web Locks** (`navigator.locks`, available in secure contexts) for persistent OPFS and IndexedDB storage (`chooseBackend` refuses persistent storage when `navigator.locks` is unavailable so tabs cannot fence each other silently; `MemoryBackend` requires neither).
 - **OPFS** (default when available) or **IndexedDB** (automatic fallback, including Safari and Firefox private browsing).
 - **CompressionStream** / **DecompressionStream** for optional columnar page gzip compression.
 

@@ -17,7 +17,7 @@ import {
   daysFromCivil,
   epochDays,
 } from "../date-value.js";
-import { crossJoinPlan } from "../plan/model.js";
+import { crossJoinPlan, DUAL_TABLE } from "../plan/model.js";
 import {
   blockHasRowWindow,
   blockHasSubqueries,
@@ -1332,6 +1332,146 @@ function decorrelateLateralSources(block: CompiledQuery): void {
  * correlation keys ranks them, and a filtering block keeps the requested window. The result
  * exposes the inner block's own aliases, so the outer query's references still resolve.
  */
+function guardNonNegativeParameter(
+  parameter: number | undefined,
+  condition: Expression,
+): Expression {
+  if (parameter === undefined) return condition;
+  return {
+    kind: "case",
+    branches: [
+      {
+        when: {
+          kind: "condition",
+          operator: "<",
+          left: { kind: "parameter", index: parameter },
+          right: { kind: "literal", value: 0 },
+        },
+        then: { kind: "literal", value: false },
+      },
+    ],
+    otherwise: condition,
+  };
+}
+
+function rowWindowBoundPredicates(
+  rowNumber: Expression,
+  limit: number | undefined,
+  limitParameter: number | undefined,
+  offset: number | undefined,
+  offsetParameter: number | undefined,
+): Predicate[] {
+  const offsetExpression: Expression =
+    offsetParameter === undefined
+      ? { kind: "literal", value: offset ?? 0 }
+      : {
+          kind: "call",
+          name: "COALESCE",
+          arguments: [
+            { kind: "parameter", index: offsetParameter },
+            { kind: "literal", value: 0 },
+          ],
+        };
+  const predicates: Predicate[] = [];
+  if ((offset ?? 0) > 0 || offsetParameter !== undefined) {
+    const gtOffset: Expression = {
+      kind: "condition",
+      operator: ">",
+      left: clonePlanTree(rowNumber),
+      right: clonePlanTree(offsetExpression),
+    };
+    if (offsetParameter === undefined) {
+      predicates.push({
+        left: clonePlanTree(rowNumber),
+        operator: ">",
+        right: clonePlanTree(offsetExpression),
+      });
+    } else {
+      // Drop all rows when $offset < 0 so MINNOW_SINGLE_VALUE never raises a spurious 21000
+      // before the lazy bound-validation initPlan raises 2201X.
+      predicates.push({
+        left: guardNonNegativeParameter(offsetParameter, gtOffset),
+        operator: "IS TRUE",
+        right: { kind: "literal", value: true },
+      });
+    }
+  }
+  if (limit !== undefined || limitParameter !== undefined) {
+    if (
+      limitParameter === undefined &&
+      offsetParameter === undefined &&
+      (offset === undefined || (limit ?? 0) + offset <= Number.MAX_SAFE_INTEGER)
+    ) {
+      // Keep constant `rowNumber <= offset + limit` as a direct literal comparison so the
+      // executor's window top-K optimization (`rankingBounds`) continues to match it.
+      predicates.push({
+        left: clonePlanTree(rowNumber),
+        operator: "<=",
+        right: { kind: "literal", value: (offset ?? 0) + (limit ?? 0) },
+      });
+    } else {
+      const limitExpression: Expression =
+        limitParameter === undefined
+          ? { kind: "literal", value: limit ?? 0 }
+          : { kind: "parameter", index: limitParameter };
+      // `rowNumber >= 1` and guarded `offset >= 0`, so `rowNumber - offset` stays inside
+      // INT8 even when `offset` or `limit` is INT8_MAX, and `INT8_MIN` never overflows.
+      const relativeRow: Expression =
+        offset === undefined && offsetParameter === undefined
+          ? clonePlanTree(rowNumber)
+          : {
+              kind: "binary",
+              operator: "-",
+              left: clonePlanTree(rowNumber),
+              right: clonePlanTree(offsetExpression),
+            };
+      const withinLimit: Expression =
+        limitParameter === undefined
+          ? {
+              kind: "condition",
+              operator: "<=",
+              left: relativeRow,
+              right: limitExpression,
+            }
+          : {
+              // PostgreSQL treats LIMIT NULL as no upper bound.
+              kind: "logical",
+              operator: "or",
+              left: {
+                kind: "condition",
+                operator: "IS NULL",
+                left: clonePlanTree(limitExpression),
+                right: { kind: "literal", value: null },
+              },
+              right: {
+                kind: "condition",
+                operator: "<=",
+                left: relativeRow,
+                right: clonePlanTree(limitExpression),
+              },
+            };
+      const guarded = guardNonNegativeParameter(
+        limitParameter,
+        guardNonNegativeParameter(offsetParameter, withinLimit),
+      );
+      if (limitParameter === undefined && offsetParameter === undefined) {
+        predicates.push({
+          left: relativeRow,
+          operator: "<=",
+          right: limitExpression,
+        });
+      } else {
+        predicates.push({
+          left: guarded,
+          operator: "IS TRUE",
+          right: { kind: "literal", value: true },
+        });
+      }
+    }
+  }
+  return predicates;
+}
+
 function rankLateralRows(
   inner: CompiledQuery,
   keyAliases: readonly string[],
@@ -1373,33 +1513,13 @@ function rankLateralRows(
     kind: "column",
     reference: `${rankedAlias}.${windows[0]?.alias ?? ""}`,
   };
-  const offsetExpression: Expression =
-    offsetParameter === undefined
-      ? { kind: "literal", value: offset ?? 0 }
-      : { kind: "parameter", index: offsetParameter };
-  const predicates: Predicate[] = [];
-  if ((offset ?? 0) > 0 || offsetParameter !== undefined) {
-    predicates.push({ left: rowNumber, operator: ">", right: offsetExpression });
-  }
-  if (limit !== undefined || limitParameter !== undefined) {
-    const limitExpression: Expression =
-      limitParameter === undefined
-        ? { kind: "literal", value: limit ?? 0 }
-        : { kind: "parameter", index: limitParameter };
-    predicates.push({
-      left: clonePlanTree(rowNumber),
-      operator: "<=",
-      right:
-        offset === undefined && offsetParameter === undefined
-          ? limitExpression
-          : {
-              kind: "binary",
-              operator: "+",
-              left: clonePlanTree(offsetExpression),
-              right: limitExpression,
-            },
-    });
-  }
+  const predicates = rowWindowBoundPredicates(
+    rowNumber,
+    limit,
+    limitParameter,
+    offset,
+    offsetParameter,
+  );
   return {
     sql: "(lateral ranked rows)",
     base: { table: rankedAlias, alias: rankedAlias, windowed: { block: rows, windows } },
@@ -3094,6 +3214,8 @@ function scalarPassthrough(inner: CompiledQuery): Expression | undefined {
 interface ScalarShape {
   rows: CompiledQuery;
   expression: Expression;
+  /** True when an outer aggregate wraps an inner derived table whose own LIMIT/OFFSET applies before aggregation. */
+  aggregateAboveDerived: boolean;
 }
 
 /**
@@ -3109,6 +3231,7 @@ function scalarShape(inner: CompiledQuery): ScalarShape {
   }
   let rows = inner;
   let expression: Expression = clonePlanTree(item.expression);
+  let aggregateAboveDerived = false;
   for (;;) {
     const derived = rows.base.derived;
     if (
@@ -3123,10 +3246,11 @@ function scalarShape(inner: CompiledQuery): ScalarShape {
     ) {
       break;
     }
+    if (hasAggregate(expression)) aggregateAboveDerived = true;
     expression = inlineDerivedProjection(expression, rows.base.alias, derived);
     rows = derived;
   }
-  return { rows, expression };
+  return { rows, expression, aggregateAboveDerived };
 }
 
 /** Replaces references to a derived row with the expressions that produced its named columns. */
@@ -3201,12 +3325,6 @@ function decorrelateGeneralScalar(
   }
   if (rows.groupBy.length > 0 || rows.having.length > 0) {
     throw new TypeError("A correlated scalar subquery cannot use GROUP BY or HAVING");
-  }
-  if (
-    declaredTypesActive() &&
-    (rows.limitParameter !== undefined || rows.offsetParameter !== undefined)
-  ) {
-    throw new TypeError("Correlated scalar subqueries cannot use parameterized LIMIT or OFFSET");
   }
   if (rows.limitWithTies === true && rows.orderBy.length === 0) {
     throw new TypeError("A correlated scalar WITH TIES query requires ORDER BY");
@@ -3427,11 +3545,14 @@ function decorrelateGeneralScalar(
         orderBy: [],
       };
 
-  // An aggregate without GROUP BY yields one row; ORDER BY, LIMIT and OFFSET apply to that row,
-  // after aggregation (PostgreSQL), never to the rows it aggregates.
-  const kept = grouped ? aggregateRowKept(rows) : true;
+  // An aggregate without GROUP BY yields one row; ORDER BY, LIMIT and OFFSET on that block apply
+  // to that row, after aggregation (PostgreSQL), never to the rows it aggregates. When an outer
+  // aggregate wraps a derived table with LIMIT/OFFSET (e.g. JSON_ARRAYAGG over a limited subquery),
+  // those row bounds apply to the derived rows BEFORE aggregation.
+  const windowBeforeAggregate = shape.aggregateAboveDerived && blockHasRowWindow(rows);
+  const kept = grouped && !windowBeforeAggregate ? aggregateRowKept(rows) : true;
   let finalRows = matched;
-  if (!grouped && blockHasRowWindow(rows)) {
+  if ((!grouped || windowBeforeAggregate) && blockHasRowWindow(rows)) {
     const rankedAlias = nextAlias();
     const rankedTable = nextAlias();
     const ranked = {
@@ -3444,7 +3565,7 @@ function decorrelateGeneralScalar(
             alias: correlationRowNumberAlias(),
             name: rows.limitWithTies === true ? ("RANK" as const) : ("ROW_NUMBER" as const),
             partitionAliases: outerExpressions.map((_, index) => correlationKeyAlias(index)),
-            orderAliases: rows.orderBy.map((order, index) => ({
+            orderAliases: ordering.map((order, index) => ({
               alias: correlationOrderAlias(index),
               direction: order.direction,
               ...(order.nulls === undefined ? {} : { nulls: order.nulls }),
@@ -3457,32 +3578,13 @@ function decorrelateGeneralScalar(
       kind: "column",
       reference: `${rankedAlias}.${correlationRowNumberAlias()}`,
     };
-    const offset: Expression =
-      rows.offsetParameter === undefined
-        ? { kind: "literal", value: rows.offset ?? 0 }
-        : { kind: "parameter", index: rows.offsetParameter };
-    const predicates: Predicate[] = [];
-    if ((rows.offset ?? 0) > 0 || rows.offsetParameter !== undefined) {
-      predicates.push({
-        left: rowNumber,
-        operator: ">",
-        right: offset,
-      });
-    }
-    if (rows.limit !== undefined || rows.limitParameter !== undefined) {
-      const limit: Expression =
-        rows.limitParameter === undefined
-          ? { kind: "literal", value: rows.limit ?? 0 }
-          : { kind: "parameter", index: rows.limitParameter };
-      predicates.push({
-        left: clonePlanTree(rowNumber),
-        operator: "<=",
-        right:
-          rows.offset === undefined && rows.offsetParameter === undefined
-            ? limit
-            : { kind: "binary", operator: "+", left: clonePlanTree(offset), right: limit },
-      });
-    }
+    const predicates = rowWindowBoundPredicates(
+      rowNumber,
+      rows.limit,
+      rows.limitParameter,
+      rows.offset,
+      rows.offsetParameter,
+    );
     finalRows = {
       sql: "(correlated scalar limited rows)",
       base: ranked,
@@ -3530,10 +3632,10 @@ function decorrelateGeneralScalar(
     groupBy: finalProbeReferences,
     having: [],
     orderBy: [],
-    ...(grouped && rows.limitParameter !== undefined
+    ...(grouped && !windowBeforeAggregate && rows.limitParameter !== undefined
       ? { limitValidationParameters: [rows.limitParameter] }
       : {}),
-    ...(grouped && rows.offsetParameter !== undefined
+    ...(grouped && !windowBeforeAggregate && rows.offsetParameter !== undefined
       ? { offsetValidationParameters: [rows.offsetParameter] }
       : {}),
   };
@@ -3565,12 +3667,59 @@ function decorrelateGeneralScalar(
   };
   // A LIMIT 0 or a positive OFFSET leaves the aggregate's one row out: the subquery is empty,
   // so its value is NULL (even for COUNT, whose value over no input rows is 0).
-  if (kept === true) return result;
-  if (kept === false) return { kind: "literal", value: null };
+  const finalExpression: Expression =
+    kept === true
+      ? result
+      : kept === false
+        ? { kind: "literal", value: null }
+        : {
+            kind: "case",
+            branches: [{ when: kept, then: result }],
+            otherwise: { kind: "literal", value: null },
+          };
+  return guardParameterizedScalarBounds(finalExpression, rows.limitParameter, rows.offsetParameter);
+}
+
+/**
+ * Attaches a lazy uncorrelated `(SELECT 1 LIMIT $l OFFSET $o)` initPlan check to a decorrelated
+ * scalar expression in native lowering. The subquery can only yield `1` or `NULL` (never `0`), so
+ * the `ELSE` branch always preserves the value and type while raising `2201X`/`2201W` on negative
+ * bounds if and only if at least one outer row reaches the expression — matching PostgreSQL.
+ */
+function guardParameterizedScalarBounds(
+  expression: Expression,
+  limitParameter: number | undefined,
+  offsetParameter: number | undefined,
+): Expression {
+  if (!declaredTypesActive() || (limitParameter === undefined && offsetParameter === undefined)) {
+    return expression;
+  }
+  const check: CompiledQuery = {
+    sql: "(validate scalar bounds)",
+    base: { table: DUAL_TABLE, alias: DUAL_TABLE, noFrom: true },
+    joins: [],
+    select: [{ expression: { kind: "literal", value: 1 }, alias: "1" }],
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+    ...(limitParameter === undefined ? {} : { limitParameter }),
+    ...(offsetParameter === undefined ? {} : { offsetParameter }),
+  };
   return {
     kind: "case",
-    branches: [{ when: kept, then: result }],
-    otherwise: { kind: "literal", value: null },
+    branches: [
+      {
+        when: {
+          kind: "condition",
+          operator: "=",
+          left: { kind: "subquery", block: check },
+          right: { kind: "literal", value: 0 },
+        },
+        then: { kind: "literal", value: null },
+      },
+    ],
+    otherwise: expression,
   };
 }
 
