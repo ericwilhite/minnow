@@ -1433,6 +1433,41 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (CASE WHEN true THEN 1 ELSE 1 / 0 END, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
       [],
     );
+    // R18 regressions: CASE/COALESCE resolved result type across all branches, REAL binary32
+    // rounding via Math.fround, exact NUMERIC literal rounding via exactText, and O(N) memoized
+    // nested CASE evaluation
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE 0::bigint END)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN true THEN 1 ELSE 0.0 END) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, 0::bigint))) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 32767.49999::real::smallint) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.50001::real::int)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999999::int)) WHERE id = 1 RETURNING id, v",
+      [],
+    );
+    let deepCase = "0";
+    for (let depth = 0; depth < 25; depth++) {
+      deepCase = `CASE WHEN (${deepCase}) = 0 THEN 0 ELSE 1 END`;
+    }
+    await runParameterizedDiff(
+      `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = ${deepCase}) WHERE id = 1 RETURNING id, v`,
+      [],
+    );
     for (const sql of [
       "UPDATE t SET v = CASE WHEN 10 / t.id > 1 THEN (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) WHERE 10 / t.id > 1 RETURNING id, v",

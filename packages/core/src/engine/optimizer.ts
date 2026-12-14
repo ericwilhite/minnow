@@ -5937,8 +5937,31 @@ type ConstantEval =
       readonly ok: true;
       readonly value: Extract<Expression, { kind: "literal" }>["value"];
       readonly sqlType?: ConstantSqlType;
+      readonly exactText?: string;
     }
   | { readonly ok: false; readonly mayError: boolean };
+
+interface ConstEvalMemo {
+  readonly evals: Map<Expression, ConstantEval>;
+  readonly bools: Map<Expression, boolean | null | undefined>;
+  readonly errors: Map<Expression, boolean>;
+  readonly types: Map<Expression, ConstantSqlType | undefined>;
+  readonly foldable: Map<Expression, boolean>;
+  readonly costs: Map<Expression, number>;
+  readonly safe: Map<Expression, boolean>;
+}
+
+function createConstEvalMemo(): ConstEvalMemo {
+  return {
+    evals: new Map(),
+    bools: new Map(),
+    errors: new Map(),
+    types: new Map(),
+    foldable: new Map(),
+    costs: new Map(),
+    safe: new Map(),
+  };
+}
 
 function unwrapGuardedExpression(expression: Expression): Expression {
   let current = expression;
@@ -5966,10 +5989,164 @@ function combinedNumericSqlType(
   return undefined;
 }
 
-function tryEvalSafeConstant(expression: Expression): ConstantEval {
+function castTargetSqlType(target: Expression | undefined): ConstantSqlType | undefined {
+  const targetName =
+    target?.kind === "literal" ? (target.declaredTypeName ?? String(target.value)) : "";
+  if (targetName === "smallint") return "int2";
+  if (targetName === "integer" || targetName === "number-integer") return "int4";
+  if (targetName === "bigint" || targetName === "number-bigint") return "int8";
+  if (targetName === "real") return "float4";
+  if (targetName === "double precision" || targetName === "number") return "float8";
+  if (targetName === "numeric" || targetName === "decimal") return "numeric";
+  return undefined;
+}
+
+/** Exact half-away-from-zero integer rounding over decimal/scientific strings (no float64 loss). */
+function roundDecimalStringToInt(raw: string): number {
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw.trim());
+  if (match === null) return Number.NaN;
+  const sign = match[1] ?? "";
+  const whole = match[2] ?? "0";
+  const frac = match[3] ?? "";
+  const exp = match[4] !== undefined ? Number(match[4]) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) return Number.NaN;
+  const digits = whole + frac;
+  const point = whole.length + exp;
+  let intDigits: string;
+  let fracDigits: string;
+  if (point <= 0) {
+    intDigits = "0";
+    fracDigits = "0".repeat(-point) + digits;
+  } else if (point >= digits.length) {
+    intDigits = digits + "0".repeat(point - digits.length);
+    fracDigits = "";
+  } else {
+    intDigits = digits.slice(0, point);
+    fracDigits = digits.slice(point);
+  }
+  let intVal = BigInt(intDigits || "0");
+  if (fracDigits.length > 0 && fracDigits.charCodeAt(0) >= 53) {
+    intVal += 1n;
+  }
+  const signed = sign === "-" ? -intVal : intVal;
+  if (signed < -9223372036854775808n || signed > 9223372036854775807n) return Number.NaN;
+  return Number(signed);
+}
+
+function inferConstantSqlType(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): ConstantSqlType | undefined {
+  if (memo.types.has(expression)) return memo.types.get(expression);
+  memo.types.set(expression, undefined);
+  let result: ConstantSqlType | undefined;
+  const expr = unwrapGuardedExpression(expression);
+  switch (expr.kind) {
+    case "literal": {
+      if (expr.sqlDomain?.kind === "numeric") {
+        result = "numeric";
+      } else if (typeof expr.value === "boolean") {
+        result = "bool";
+      } else if (typeof expr.value === "string") {
+        result = expr.internalSqlValue === true ? undefined : "text";
+      } else if (typeof expr.value === "number") {
+        result =
+          expr.decimal === true || !Number.isInteger(expr.value)
+            ? "numeric"
+            : expr.value >= INT32_MIN && expr.value <= INT32_MAX
+              ? "int4"
+              : "int8";
+      }
+      break;
+    }
+    case "binary": {
+      if (expr.operator === "||") {
+        result = "text";
+      } else {
+        const l = inferConstantSqlType(expr.left, memo);
+        const r = inferConstantSqlType(expr.right, memo);
+        result = combinedNumericSqlType(l, r, expr.integer === true);
+      }
+      break;
+    }
+    case "call": {
+      if (expr.name === "CAST") {
+        result = castTargetSqlType(expr.arguments[1]);
+      } else if (expr.name === "DIV") {
+        result = "numeric";
+      } else if (expr.name === "MOD") {
+        const l =
+          expr.arguments[0] !== undefined
+            ? inferConstantSqlType(expr.arguments[0], memo)
+            : undefined;
+        const r =
+          expr.arguments[1] !== undefined
+            ? inferConstantSqlType(expr.arguments[1], memo)
+            : undefined;
+        result = combinedNumericSqlType(l, r, false);
+      } else if (expr.name === "ABS" && expr.arguments[0] !== undefined) {
+        result = inferConstantSqlType(expr.arguments[0], memo);
+      } else if (expr.name === "COALESCE") {
+        let common: ConstantSqlType | undefined;
+        for (const arg of expr.arguments) {
+          const t = inferConstantSqlType(arg, memo);
+          if (t === undefined) continue;
+          if (common === undefined) common = t;
+          else if (common !== t) {
+            common = combinedNumericSqlType(common, t, false);
+            if (common === undefined) break;
+          }
+        }
+        result = common;
+      }
+      break;
+    }
+    case "case": {
+      let common: ConstantSqlType | undefined;
+      for (const branch of expr.branches) {
+        const t = inferConstantSqlType(branch.then, memo);
+        if (t === undefined) continue;
+        if (common === undefined) common = t;
+        else if (common !== t) {
+          common = combinedNumericSqlType(common, t, false);
+          if (common === undefined) break;
+        }
+      }
+      if (expr.otherwise !== undefined) {
+        const t = inferConstantSqlType(expr.otherwise, memo);
+        if (t !== undefined) {
+          if (common === undefined) common = t;
+          else if (common !== t) common = combinedNumericSqlType(common, t, false);
+        }
+      }
+      result = common;
+      break;
+    }
+    default:
+      result = undefined;
+  }
+  memo.types.set(expression, result);
+  return result;
+}
+
+function tryEvalSafeConstant(expression: Expression, memo: ConstEvalMemo): ConstantEval {
+  const cached = memo.evals.get(expression);
+  if (cached !== undefined) return cached;
+  const computed = tryEvalSafeConstantUncached(expression, memo);
+  memo.evals.set(expression, computed);
+  return computed;
+}
+
+function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo): ConstantEval {
   switch (expression.kind) {
     case "literal": {
       if (expression.value === null) return { ok: true, value: null };
+      if (expression.sqlDomain?.kind === "numeric" && expression.exactText !== undefined) {
+        const num = Number(expression.exactText);
+        if (!Number.isFinite(num)) return { ok: false, mayError: false };
+        return { ok: true, value: num, sqlType: "numeric", exactText: expression.exactText };
+      }
+      if (expression.internalSqlValue === true) return { ok: false, mayError: false };
       if (typeof expression.value === "boolean") {
         return { ok: true, value: expression.value, sqlType: "bool" };
       }
@@ -5978,7 +6155,12 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
       }
       if (typeof expression.value === "number") {
         if (expression.decimal === true || !Number.isInteger(expression.value)) {
-          return { ok: true, value: expression.value, sqlType: "numeric" };
+          return {
+            ok: true,
+            value: expression.value,
+            sqlType: "numeric",
+            ...(expression.exactText === undefined ? {} : { exactText: expression.exactText }),
+          };
         }
         const sqlType: ConstantSqlType =
           expression.value >= INT32_MIN && expression.value <= INT32_MAX ? "int4" : "int8";
@@ -5989,20 +6171,41 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
     case "parameter":
       return { ok: false, mayError: false };
     case "case": {
+      let selected: ConstantEval | undefined;
       for (const branch of expression.branches) {
-        if (hasConstantErrorCandidate(branch.when)) return { ok: false, mayError: true };
-        const cond = tryEvalConstantBool(branch.when);
+        if (hasConstantErrorCandidate(branch.when, memo)) return { ok: false, mayError: true };
+        const cond = tryEvalConstantBool(branch.when, memo);
         if (cond === undefined) return { ok: false, mayError: false };
         if (cond === false || cond === null) continue;
-        return tryEvalSafeConstant(branch.then);
+        selected = tryEvalSafeConstant(branch.then, memo);
+        break;
       }
-      return expression.otherwise === undefined
-        ? { ok: true, value: null }
-        : tryEvalSafeConstant(expression.otherwise);
+      selected ??=
+        expression.otherwise === undefined
+          ? { ok: true, value: null }
+          : tryEvalSafeConstant(expression.otherwise, memo);
+      if (!selected.ok) return selected;
+      const caseType = inferConstantSqlType(expression, memo);
+      if (caseType === undefined || caseType === selected.sqlType) return selected;
+      const value =
+        caseType === "float4" && typeof selected.value === "number"
+          ? Math.fround(selected.value)
+          : selected.value;
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        return { ok: false, mayError: true };
+      }
+      return {
+        ok: true,
+        value,
+        sqlType: caseType,
+        ...(caseType === "numeric" && selected.exactText !== undefined
+          ? { exactText: selected.exactText }
+          : {}),
+      };
     }
     case "binary": {
-      const l = tryEvalSafeConstant(expression.left);
-      const r = tryEvalSafeConstant(expression.right);
+      const l = tryEvalSafeConstant(expression.left, memo);
+      const r = tryEvalSafeConstant(expression.right, memo);
       if (!l.ok || !r.ok) {
         return {
           ok: false,
@@ -6040,38 +6243,36 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
       } else {
         result = l.value % r.value;
       }
+      if (sqlType === "float4") result = Math.fround(result);
       if (!Number.isFinite(result)) return { ok: false, mayError: true };
       if (isInt2 && (result < -32768 || result > 32767)) return { ok: false, mayError: true };
       if (isInt4 && (result < INT32_MIN || result > INT32_MAX)) {
         return { ok: false, mayError: true };
       }
-      return sqlType === undefined
-        ? { ok: true, value: result }
-        : { ok: true, value: result, sqlType };
+      let exactText: string | undefined;
+      if (
+        expression.operator === "*" &&
+        l.value === -1 &&
+        r.exactText !== undefined &&
+        sqlType === "numeric"
+      ) {
+        exactText = r.exactText.startsWith("-") ? r.exactText.slice(1) : `-${r.exactText}`;
+      }
+      return {
+        ok: true,
+        value: result,
+        ...(sqlType === undefined ? {} : { sqlType }),
+        ...(exactText === undefined ? {} : { exactText }),
+      };
     }
     case "call": {
       if (expression.name === "CAST") {
         const arg = expression.arguments[0];
         const target = expression.arguments[1];
         if (arg === undefined) return { ok: false, mayError: true };
-        const ev = tryEvalSafeConstant(arg);
+        const ev = tryEvalSafeConstant(arg, memo);
         if (!ev.ok) return ev;
-        const targetName =
-          target?.kind === "literal" ? (target.declaredTypeName ?? String(target.value)) : "";
-        const targetSqlType: ConstantSqlType | undefined =
-          targetName === "smallint"
-            ? "int2"
-            : targetName === "integer" || targetName === "number-integer"
-              ? "int4"
-              : targetName === "bigint" || targetName === "number-bigint"
-                ? "int8"
-                : targetName === "real"
-                  ? "float4"
-                  : targetName === "double precision" || targetName === "number"
-                    ? "float8"
-                    : targetName === "numeric" || targetName === "decimal"
-                      ? "numeric"
-                      : undefined;
+        const targetSqlType = castTargetSqlType(target);
         if (ev.value === null) {
           return targetSqlType === undefined
             ? { ok: true, value: null }
@@ -6081,9 +6282,15 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
           const isIntTarget =
             targetSqlType === "int2" || targetSqlType === "int4" || targetSqlType === "int8";
           let num: number;
+          let exactText: string | undefined;
           if (typeof ev.value === "number") {
             if (!isIntTarget) {
-              num = ev.value;
+              num = targetSqlType === "float4" ? Math.fround(ev.value) : ev.value;
+              if (targetSqlType === "numeric" && ev.exactText !== undefined) {
+                exactText = ev.exactText;
+              }
+            } else if (ev.sqlType === "numeric" && ev.exactText !== undefined) {
+              num = roundDecimalStringToInt(ev.exactText);
             } else if (ev.sqlType === "float4" || ev.sqlType === "float8") {
               const floored = Math.floor(ev.value);
               num =
@@ -6097,8 +6304,15 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
             }
           } else if (typeof ev.value === "string") {
             const trimmed = ev.value.trim();
-            const pattern = isIntTarget ? /^[+-]?\d+$/ : /^[+-]?\d+(\.\d+)?$/;
-            num = pattern.test(trimmed) ? Number(trimmed) : Number.NaN;
+            const pattern = isIntTarget ? /^[+-]?\d+$/ : /^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/;
+            if (!pattern.test(trimmed)) {
+              num = Number.NaN;
+            } else if (targetSqlType === "float4") {
+              num = Math.fround(Number(trimmed));
+            } else {
+              num = Number(trimmed);
+              if (targetSqlType === "numeric") exactText = trimmed;
+            }
           } else {
             num = Number.NaN;
           }
@@ -6109,34 +6323,68 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
           if (targetSqlType === "int4" && (num < INT32_MIN || num > INT32_MAX)) {
             return { ok: false, mayError: true };
           }
-          return { ok: true, value: num, sqlType: targetSqlType };
+          return {
+            ok: true,
+            value: num,
+            sqlType: targetSqlType,
+            ...(exactText === undefined ? {} : { exactText }),
+          };
         }
         return { ok: false, mayError: false };
       }
       if (expression.name === "ABS" && expression.arguments[0] !== undefined) {
-        const ev = tryEvalSafeConstant(expression.arguments[0]);
+        const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
         if (ev.value === null) return { ok: true, value: null };
         if (typeof ev.value === "number") {
           if (ev.sqlType === "int2" && ev.value === -32768) return { ok: false, mayError: true };
           if (ev.sqlType === "int4" && ev.value === INT32_MIN) return { ok: false, mayError: true };
           const absVal = Math.abs(ev.value);
-          return ev.sqlType === undefined
-            ? { ok: true, value: absVal }
-            : { ok: true, value: absVal, sqlType: ev.sqlType };
+          const exactText =
+            ev.exactText !== undefined
+              ? ev.exactText.startsWith("-") || ev.exactText.startsWith("+")
+                ? ev.exactText.slice(1)
+                : ev.exactText
+              : undefined;
+          return {
+            ok: true,
+            value: absVal,
+            ...(ev.sqlType === undefined ? {} : { sqlType: ev.sqlType }),
+            ...(exactText === undefined ? {} : { exactText }),
+          };
         }
         return { ok: false, mayError: false };
       }
       if (expression.name === "COALESCE") {
+        let selected: ConstantEval = { ok: true, value: null };
         for (const arg of expression.arguments) {
-          const ev = tryEvalSafeConstant(arg);
+          const ev = tryEvalSafeConstant(arg, memo);
           if (!ev.ok) return ev;
-          if (ev.value !== null) return ev;
+          if (ev.value !== null) {
+            selected = ev;
+            break;
+          }
         }
-        return { ok: true, value: null };
+        const coalesceType = inferConstantSqlType(expression, memo);
+        if (coalesceType === undefined || coalesceType === selected.sqlType) return selected;
+        const value =
+          coalesceType === "float4" && typeof selected.value === "number"
+            ? Math.fround(selected.value)
+            : selected.value;
+        if (typeof value === "number" && !Number.isFinite(value)) {
+          return { ok: false, mayError: true };
+        }
+        return {
+          ok: true,
+          value,
+          sqlType: coalesceType,
+          ...(coalesceType === "numeric" && selected.exactText !== undefined
+            ? { exactText: selected.exactText }
+            : {}),
+        };
       }
       if (expression.name === "SQRT" && expression.arguments[0] !== undefined) {
-        const ev = tryEvalSafeConstant(expression.arguments[0]);
+        const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
         if (ev.value === null) return { ok: true, value: null };
         if (typeof ev.value === "number" && ev.value < 0) return { ok: false, mayError: true };
@@ -6146,7 +6394,7 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
         (expression.name === "LN" || expression.name === "LOG" || expression.name === "LOG10") &&
         expression.arguments[0] !== undefined
       ) {
-        const ev = tryEvalSafeConstant(expression.arguments[0]);
+        const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
         if (ev.value === null) return { ok: true, value: null };
         if (typeof ev.value === "number" && ev.value <= 0) return { ok: false, mayError: true };
@@ -6157,8 +6405,8 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
         expression.arguments[0] !== undefined &&
         expression.arguments[1] !== undefined
       ) {
-        const l = tryEvalSafeConstant(expression.arguments[0]);
-        const r = tryEvalSafeConstant(expression.arguments[1]);
+        const l = tryEvalSafeConstant(expression.arguments[0], memo);
+        const r = tryEvalSafeConstant(expression.arguments[1], memo);
         if (!l.ok || !r.ok) {
           return { ok: false, mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError) };
         }
@@ -6185,121 +6433,149 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
   }
 }
 
-function tryEvalConstantBool(expression: Expression): boolean | null | undefined {
+function tryEvalConstantBool(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): boolean | null | undefined {
+  if (memo.bools.has(expression)) return memo.bools.get(expression);
   const expr = unwrapGuardedExpression(expression);
+  let result: boolean | null | undefined;
   if (expr.kind === "literal") {
-    if (typeof expr.value === "boolean" || expr.value === null) return expr.value;
-    return undefined;
-  }
-  if (expr.kind === "not") {
-    const inner = tryEvalConstantBool(expr.operand);
-    return inner === undefined ? undefined : inner === null ? null : !inner;
-  }
-  if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
-    const l = tryEvalSafeConstant(expr.left);
-    const r = tryEvalSafeConstant(expr.right);
-    if (!l.ok || !r.ok) return undefined;
-    if (l.value === null || r.value === null) return null;
-    if (typeof l.value === "number" && typeof r.value === "number") {
-      if (expr.operator === "=") return l.value === r.value;
-      if (expr.operator === "<>" || expr.operator === "!=") return l.value !== r.value;
-      if (expr.operator === "<") return l.value < r.value;
-      if (expr.operator === "<=") return l.value <= r.value;
-      if (expr.operator === ">") return l.value > r.value;
-      if (expr.operator === ">=") return l.value >= r.value;
+    result = typeof expr.value === "boolean" || expr.value === null ? expr.value : undefined;
+  } else if (expr.kind === "not") {
+    const inner = tryEvalConstantBool(expr.operand, memo);
+    result = inner === undefined ? undefined : inner === null ? null : !inner;
+  } else if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
+    const l = tryEvalSafeConstant(expr.left, memo);
+    const r = tryEvalSafeConstant(expr.right, memo);
+    if (l.ok && r.ok) {
+      if (l.value === null || r.value === null) {
+        result = null;
+      } else if (typeof l.value === "number" && typeof r.value === "number") {
+        if (expr.operator === "=") result = l.value === r.value;
+        else if (expr.operator === "<>" || expr.operator === "!=") result = l.value !== r.value;
+        else if (expr.operator === "<") result = l.value < r.value;
+        else if (expr.operator === "<=") result = l.value <= r.value;
+        else if (expr.operator === ">") result = l.value > r.value;
+        else if (expr.operator === ">=") result = l.value >= r.value;
+      }
     }
-    return undefined;
-  }
-  if (expr.kind === "logical") {
-    const l = tryEvalConstantBool(expr.left);
-    const r = tryEvalConstantBool(expr.right);
+  } else if (expr.kind === "logical") {
+    const l = tryEvalConstantBool(expr.left, memo);
+    const r = tryEvalConstantBool(expr.right, memo);
     if (expr.operator === "and") {
-      if (l === false || r === false) return false;
-      if (l === true && r === true) return true;
-      if (l === null && r === null) return null;
-      return undefined;
+      if (l === false || r === false) result = false;
+      else if (l === true && r === true) result = true;
+      else if (l === null && r === null) result = null;
+    } else if (l === true || r === true) {
+      result = true;
+    } else if (l === false && r === false) {
+      result = false;
     }
-    if (l === true || r === true) return true;
-    if (l === false && r === false) return false;
-    return undefined;
+  } else if (expr.kind === "case") {
+    const ev = tryEvalSafeConstant(expr, memo);
+    if (ev.ok && (typeof ev.value === "boolean" || ev.value === null)) {
+      result = ev.value;
+    }
   }
-  return undefined;
+  memo.bools.set(expression, result);
+  return result;
 }
 
-function hasConstantErrorCandidate(expression: Expression): boolean {
+function hasConstantErrorCandidate(expression: Expression, memo: ConstEvalMemo): boolean {
+  const cached = memo.errors.get(expression);
+  if (cached !== undefined) return cached;
+  const computed = hasConstantErrorCandidateUncached(expression, memo);
+  memo.errors.set(expression, computed);
+  return computed;
+}
+
+function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEvalMemo): boolean {
   const expr = unwrapGuardedExpression(expression);
   if (expr.kind === "call" && expr.name === "COALESCE") {
     for (const arg of expr.arguments) {
-      if (hasConstantErrorCandidate(arg)) return true;
-      const ev = tryEvalSafeConstant(arg);
+      if (hasConstantErrorCandidate(arg, memo)) return true;
+      const ev = tryEvalSafeConstant(arg, memo);
       if (ev.ok && ev.value !== null) return false;
     }
     return false;
   }
   if (expr.kind === "case") {
     for (const branch of expr.branches) {
-      if (hasConstantErrorCandidate(branch.when)) return true;
-      const cond = tryEvalConstantBool(branch.when);
+      if (hasConstantErrorCandidate(branch.when, memo)) return true;
+      const cond = tryEvalConstantBool(branch.when, memo);
       if (cond === false || cond === null) continue;
-      if (cond === true) return hasConstantErrorCandidate(branch.then);
-      if (hasConstantErrorCandidate(branch.then)) return true;
+      if (cond === true) return hasConstantErrorCandidate(branch.then, memo);
+      if (hasConstantErrorCandidate(branch.then, memo)) return true;
     }
-    return expr.otherwise !== undefined && hasConstantErrorCandidate(expr.otherwise);
+    return expr.otherwise !== undefined && hasConstantErrorCandidate(expr.otherwise, memo);
   }
   if (expr.kind === "binary" || expr.kind === "call") {
-    const ev = tryEvalSafeConstant(expr);
+    const ev = tryEvalSafeConstant(expr, memo);
     if (ev.ok) return false;
     if (ev.mayError) return true;
   }
   if (expr.kind === "subquery" || expr.kind === "exists") return false;
-  return childExpressions(expr).some(hasConstantErrorCandidate);
+  return childExpressions(expr).some((child) => hasConstantErrorCandidate(child, memo));
 }
 
-function isFoldableConstant(expression: Expression): boolean {
+function isFoldableConstant(expression: Expression, memo: ConstEvalMemo): boolean {
+  const cached = memo.foldable.get(expression);
+  if (cached !== undefined) return cached;
+  const computed = isFoldableConstantUncached(expression, memo);
+  memo.foldable.set(expression, computed);
+  return computed;
+}
+
+function isFoldableConstantUncached(expression: Expression, memo: ConstEvalMemo): boolean {
   switch (expression.kind) {
     case "literal":
     case "parameter":
       return true;
     case "binary": {
-      const ev = tryEvalSafeConstant(expression);
+      const ev = tryEvalSafeConstant(expression, memo);
       if (ev.ok) return true;
       if (ev.mayError) return false;
       if (expression.operator === "/" || expression.operator === "%") {
-        const r = tryEvalSafeConstant(expression.right);
+        const r = tryEvalSafeConstant(expression.right, memo);
         if (!r.ok || typeof r.value !== "number" || r.value === 0) return false;
       }
-      return isFoldableConstant(expression.left) && isFoldableConstant(expression.right);
+      return (
+        isFoldableConstant(expression.left, memo) && isFoldableConstant(expression.right, memo)
+      );
     }
     case "call": {
-      const ev = tryEvalSafeConstant(expression);
+      const ev = tryEvalSafeConstant(expression, memo);
       if (ev.ok) return true;
       if (ev.mayError) return false;
       return (
         expression.name === "CAST" &&
         expression.arguments[0] !== undefined &&
-        isFoldableConstant(expression.arguments[0])
+        isFoldableConstant(expression.arguments[0], memo)
       );
     }
     case "case":
-      return tryEvalSafeConstant(expression).ok;
+      return tryEvalSafeConstant(expression, memo).ok;
     default:
       return false;
   }
 }
 
-function isConstantNull(expression: Expression): boolean {
-  const ev = tryEvalSafeConstant(expression);
+function isConstantNull(expression: Expression, memo?: ConstEvalMemo): boolean {
+  const ev = tryEvalSafeConstant(expression, memo ?? createConstEvalMemo());
   return ev.ok && ev.value === null;
 }
 
-function isAlwaysFalseOrNullOrBranch(expression: Expression): boolean {
+function isAlwaysFalseOrNullOrBranch(expression: Expression, memo: ConstEvalMemo): boolean {
   if (expression.kind === "literal") {
     return expression.value === false || expression.value === null;
   }
   if (expression.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expression.operator)) {
-    if (isConstantNull(expression.left) || isConstantNull(expression.right)) return true;
-    const l = tryEvalSafeConstant(expression.left);
-    const r = tryEvalSafeConstant(expression.right);
+    if (isConstantNull(expression.left, memo) || isConstantNull(expression.right, memo)) {
+      return true;
+    }
+    const l = tryEvalSafeConstant(expression.left, memo);
+    const r = tryEvalSafeConstant(expression.right, memo);
     if (l.ok && r.ok && typeof l.value === "number" && typeof r.value === "number") {
       if (expression.operator === "=" && l.value !== r.value) return true;
       if ((expression.operator === "<>" || expression.operator === "!=") && l.value === r.value) {
@@ -6323,83 +6599,101 @@ function collectOrBranches(expression: Expression, out: Expression[]): void {
   out.push(expression);
 }
 
-function foldedOrBranchKey(expression: Expression): string {
-  const ev = tryEvalSafeConstant(expression);
+function foldedOrBranchKey(expression: Expression, memo: ConstEvalMemo): string {
+  const ev = tryEvalSafeConstant(expression, memo);
   if (ev.ok) return `const:${ev.sqlType ?? typeof ev.value}:${String(ev.value)}`;
   if (expression.kind === "condition") {
-    return `cond:${expression.operator}:${foldedOrBranchKey(expression.left)}:${foldedOrBranchKey(expression.right)}`;
+    return `cond:${expression.operator}:${foldedOrBranchKey(expression.left, memo)}:${foldedOrBranchKey(expression.right, memo)}`;
   }
   return encodeQueryIdentity(expression);
 }
 
-function inListEvalCost(left: Expression, right: Extract<Expression, { kind: "list" }>): number {
+function inListEvalCost(
+  left: Expression,
+  right: Extract<Expression, { kind: "list" }>,
+  memo: ConstEvalMemo,
+): number {
   const rw = rewriteSource(right);
   if (rw === 6 || rw === 8) {
-    const nonNull = right.items.filter((item) => !isConstantNull(item));
+    const nonNull = right.items.filter((item) => !isConstantNull(item, memo));
     if (nonNull.length === 0) return 0;
-    const leftCost = expressionEvalCost(left);
+    const leftCost = expressionEvalCost(left, memo);
     if (rw === 6) {
-      const unique = new Set(nonNull.map((item) => foldedOrBranchKey(item)));
+      const unique = new Set(nonNull.map((item) => foldedOrBranchKey(item, memo)));
       if (unique.size === 1) {
         const only = nonNull[0];
-        return only === undefined ? 0 : 1 + leftCost + expressionEvalCost(only);
+        return only === undefined ? 0 : 1 + leftCost + expressionEvalCost(only, memo);
       }
     }
-    return nonNull.reduce((sum, item) => sum + 1 + leftCost + expressionEvalCost(item), 0);
+    return nonNull.reduce((sum, item) => sum + 1 + leftCost + expressionEvalCost(item, memo), 0);
   }
-  if (right.items.length >= HASHED_IN_LIST_MIN_ITEMS && right.items.every(isFoldableConstant)) {
-    return 2 + expressionEvalCost(left);
+  if (
+    right.items.length >= HASHED_IN_LIST_MIN_ITEMS &&
+    right.items.every((item) => isFoldableConstant(item, memo))
+  ) {
+    return 2 + expressionEvalCost(left, memo);
   }
   return (
     0.5 * right.items.length +
-    expressionEvalCost(left) +
-    right.items.reduce((sum, item) => sum + expressionEvalCost(item), 0)
+    expressionEvalCost(left, memo) +
+    right.items.reduce((sum, item) => sum + expressionEvalCost(item, memo), 0)
   );
 }
 
-function expressionEvalCost(expression: Expression): number {
+function expressionEvalCost(expression: Expression, memo: ConstEvalMemo): number {
+  const cached = memo.costs.get(expression);
+  if (cached !== undefined) return cached;
+  const computed = expressionEvalCostUncached(expression, memo);
+  memo.costs.set(expression, computed);
+  return computed;
+}
+
+function expressionEvalCostUncached(expression: Expression, memo: ConstEvalMemo): number {
   const expr = unwrapGuardedExpression(expression);
-  if (isFoldableConstant(expr)) return 0;
+  if (isFoldableConstant(expr, memo)) return 0;
   switch (expr.kind) {
     case "column":
       return 0;
     case "list":
-      return expr.items.reduce((sum, item) => sum + expressionEvalCost(item), 0);
+      return expr.items.reduce((sum, item) => sum + expressionEvalCost(item, memo), 0);
     case "binary":
-      return 1 + expressionEvalCost(expr.left) + expressionEvalCost(expr.right);
+      return 1 + expressionEvalCost(expr.left, memo) + expressionEvalCost(expr.right, memo);
     case "not":
-      return 1 + expressionEvalCost(expr.operand);
+      return 1 + expressionEvalCost(expr.operand, memo);
     case "call":
-      return 1 + expr.arguments.reduce((sum, argument) => sum + expressionEvalCost(argument), 0);
+      return (
+        1 + expr.arguments.reduce((sum, argument) => sum + expressionEvalCost(argument, memo), 0)
+      );
     case "condition":
       if ((expr.operator === "IN" || expr.operator === "NOT IN") && expr.right.kind === "list") {
-        return inListEvalCost(expr.left, expr.right);
+        return inListEvalCost(expr.left, expr.right, memo);
       }
       if (expr.operator === "IS NULL" || expr.operator === "IS NOT NULL") {
-        return 0.5 + expressionEvalCost(expr.left);
+        return 0.5 + expressionEvalCost(expr.left, memo);
       }
-      return 1 + expressionEvalCost(expr.left) + expressionEvalCost(expr.right);
+      return 1 + expressionEvalCost(expr.left, memo) + expressionEvalCost(expr.right, memo);
     case "logical": {
       if (expr.operator === "or") {
         const branches: Expression[] = [];
         collectOrBranches(expr, branches);
-        const kept = branches.filter((branch) => !isAlwaysFalseOrNullOrBranch(branch));
+        const kept = branches.filter((branch) => !isAlwaysFalseOrNullOrBranch(branch, memo));
         if (kept.length === 0) return 0;
-        const unique = new Set(kept.map((branch) => foldedOrBranchKey(branch)));
+        const unique = new Set(kept.map((branch) => foldedOrBranchKey(branch, memo)));
         if (unique.size === 1) {
           const only = kept[0];
-          return only === undefined ? 0 : expressionEvalCost(only);
+          return only === undefined ? 0 : expressionEvalCost(only, memo);
         }
-        return kept.reduce((sum, branch) => sum + expressionEvalCost(branch), 0);
+        return kept.reduce((sum, branch) => sum + expressionEvalCost(branch, memo), 0);
       }
-      return expressionEvalCost(expr.left) + expressionEvalCost(expr.right);
+      return expressionEvalCost(expr.left, memo) + expressionEvalCost(expr.right, memo);
     }
     case "case":
       return (
         expr.branches.reduce(
-          (sum, branch) => sum + expressionEvalCost(branch.when) + expressionEvalCost(branch.then),
+          (sum, branch) =>
+            sum + expressionEvalCost(branch.when, memo) + expressionEvalCost(branch.then, memo),
           0,
-        ) + (expr.otherwise === undefined ? 0 : expressionEvalCost(expr.otherwise))
+        ) + (expr.otherwise === undefined ? 0 : expressionEvalCost(expr.otherwise, memo))
       );
     case "subquery":
     case "exists":
@@ -6409,42 +6703,54 @@ function expressionEvalCost(expression: Expression): number {
   }
 }
 
-function predicateEvalCost(predicate: Predicate): number {
-  if (hasConstantErrorCandidate(predicate.left) || hasConstantErrorCandidate(predicate.right)) {
+function predicateEvalCost(predicate: Predicate, memo: ConstEvalMemo): number {
+  if (
+    hasConstantErrorCandidate(predicate.left, memo) ||
+    hasConstantErrorCandidate(predicate.right, memo)
+  ) {
     return -1;
   }
-  if (predicate.operator === "IS TRUE") return expressionEvalCost(predicate.left);
+  if (predicate.operator === "IS TRUE") return expressionEvalCost(predicate.left, memo);
   if (
     (predicate.operator === "IN" || predicate.operator === "NOT IN") &&
     predicate.right.kind === "list"
   ) {
-    return inListEvalCost(predicate.left, predicate.right);
+    return inListEvalCost(predicate.left, predicate.right, memo);
   }
   if (predicate.operator === "IS NULL" || predicate.operator === "IS NOT NULL") {
-    return 0.5 + expressionEvalCost(predicate.left);
+    return 0.5 + expressionEvalCost(predicate.left, memo);
   }
-  return 1 + expressionEvalCost(predicate.left) + expressionEvalCost(predicate.right);
+  return 1 + expressionEvalCost(predicate.left, memo) + expressionEvalCost(predicate.right, memo);
 }
 
-function isPredicateSortSafe(expression: Expression): boolean {
+function isPredicateSortSafe(expression: Expression, memo: ConstEvalMemo): boolean {
+  const cached = memo.safe.get(expression);
+  if (cached !== undefined) return cached;
+  const computed = isPredicateSortSafeUncached(expression, memo);
+  memo.safe.set(expression, computed);
+  return computed;
+}
+
+function isPredicateSortSafeUncached(expression: Expression, memo: ConstEvalMemo): boolean {
   const expr = unwrapGuardedExpression(expression);
-  if (isFoldableConstant(expr)) return true;
+  if (isFoldableConstant(expr, memo)) return true;
   switch (expr.kind) {
     case "column":
       return true;
     case "list":
-      return expr.items.every(isPredicateSortSafe);
+      return expr.items.every((item) => isPredicateSortSafe(item, memo));
     case "not":
-      return isPredicateSortSafe(expr.operand);
+      return isPredicateSortSafe(expr.operand, memo);
     case "condition":
     case "logical":
-      return isPredicateSortSafe(expr.left) && isPredicateSortSafe(expr.right);
+      return isPredicateSortSafe(expr.left, memo) && isPredicateSortSafe(expr.right, memo);
     case "case":
       return (
         expr.branches.every(
-          (branch) => isPredicateSortSafe(branch.when) && isPredicateSortSafe(branch.then),
+          (branch) =>
+            isPredicateSortSafe(branch.when, memo) && isPredicateSortSafe(branch.then, memo),
         ) &&
-        (expr.otherwise === undefined || isPredicateSortSafe(expr.otherwise))
+        (expr.otherwise === undefined || isPredicateSortSafe(expr.otherwise, memo))
       );
     default:
       return false;
@@ -6453,12 +6759,14 @@ function isPredicateSortSafe(expression: Expression): boolean {
 
 function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[] {
   if (predicates.length <= 1) return [...predicates];
+  const memo = createConstEvalMemo();
   return predicates
     .map((pred, index) => ({
       pred,
       index,
-      cost: predicateEvalCost(pred),
-      fallible: isPredicateSortSafe(pred.left) && isPredicateSortSafe(pred.right) ? 0 : 1,
+      cost: predicateEvalCost(pred, memo),
+      fallible:
+        isPredicateSortSafe(pred.left, memo) && isPredicateSortSafe(pred.right, memo) ? 0 : 1,
     }))
     .sort((a, b) => a.cost - b.cost || a.fallible - b.fallible || a.index - b.index)
     .map((entry) => entry.pred);
