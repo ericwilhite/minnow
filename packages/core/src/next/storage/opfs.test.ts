@@ -406,4 +406,47 @@ describe("OPFS StoreLockedError vs OwnerUnresponsiveError", () => {
       await live.release();
     }
   });
+
+  it("pre-allocates epoch to 2 * EPOCH_SLOT_BYTES at initial creation so reopens near quota never grow it", async () => {
+    const disk = new SimDisk();
+    const locks = new SimLocks();
+    let forbidGrowth = false;
+    const backend = createOpfsBackend({
+      name: "prealloc-epoch",
+      locks,
+      directory: simDirectory(disk, (name, file) =>
+        name === "epoch"
+          ? {
+              read: (buffer, options) => file.read(buffer, options),
+              write: (buffer, options) => {
+                if (forbidGrowth && options.at + buffer.length > file.getSize())
+                  throw Object.assign(new Error("QuotaExceededError"), {
+                    name: "QuotaExceededError",
+                  });
+                return file.write(buffer, options);
+              },
+              truncate: (size) => {
+                if (forbidGrowth && size > file.getSize())
+                  throw Object.assign(new Error("QuotaExceededError"), {
+                    name: "QuotaExceededError",
+                  });
+                file.truncate(size);
+              },
+              getSize: () => file.getSize(),
+              flush: () => file.flush(),
+              close: () => file.close(),
+            }
+          : file,
+      ),
+    });
+    const first = await backend.acquire();
+    await first.release();
+    expect(disk.files.get("epoch")?.durable.length).toBe(2 * EPOCH_SLOT_BYTES);
+
+    // Near-quota reopen: any attempt to grow `epoch` throws QuotaExceededError; overwrite succeeds.
+    forbidGrowth = true;
+    const second = await backend.acquire();
+    expect(second.epoch).toBe(first.epoch + 1);
+    await second.release();
+  });
 });

@@ -51,6 +51,7 @@ import {
 import { decodeRootSlot } from "./root-slot.js";
 import { checkLogHeaderSlots } from "./durable-header.js";
 import {
+  LOG_HEADER_SLOT_BYTES,
   OwnershipLostError,
   OwnerUnresponsiveError,
   isBusyError,
@@ -453,6 +454,7 @@ async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void>
   let oversizedRoot = false;
   let validRoots = 0;
   let nonEmptyInvalidRoots = 0;
+  let logHasData = false;
   for (const name of ["root-0", "root-1", "log", "epoch"]) {
     let handle: OpfsFileHandleLike;
     try {
@@ -483,15 +485,24 @@ async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void>
     } else {
       const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
       for (const slot of [0, 1] as const) {
-        const start = slot * EPOCH_SLOT_BYTES;
-        logSlots[slot] = new Uint8Array(await file.slice(start, start + 512).arrayBuffer());
+        const start = slot * LOG_HEADER_SLOT_BYTES;
+        logSlots[slot] = new Uint8Array(
+          await file.slice(start, start + LOG_HEADER_SLOT_BYTES).arrayBuffer(),
+        );
       }
       checkLogHeaderSlots(logSlots);
+      if (
+        file.size > 2 * LOG_HEADER_SLOT_BYTES ||
+        logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)
+      )
+        logHasData = true;
     }
   }
   if (validRoots === 0) {
     if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
     if (nonEmptyInvalidRoots === 2) throw new StoreCorruptionError("Both root slots are corrupt");
+    if (nonEmptyInvalidRoots > 0 && logHasData)
+      throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
   }
 }
 
@@ -513,6 +524,7 @@ async function openFiles(
     let oversizedRoot = false;
     let validRoots = 0;
     let nonEmptyInvalidRoots = 0;
+    let logHasData = false;
     // Own and validate existing files BEFORE creating missing files. A departing owner may
     // have replaced a root since the Blob snapshot; a partial future tree must stay partial.
     for (const name of OPFS_FILE_NAMES) {
@@ -547,21 +559,29 @@ async function openFiles(
           decodeOwnerIdentity(bytes);
         }
       } else if (name === "log") {
+        const logSize = handle.getSize();
         const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
         for (const slot of [0, 1] as const) {
-          const start = slot * EPOCH_SLOT_BYTES;
+          const start = slot * LOG_HEADER_SLOT_BYTES;
           logSlots[slot] = readAll(
             handle,
             start,
-            Math.min(512, Math.max(0, handle.getSize() - start)),
+            Math.min(LOG_HEADER_SLOT_BYTES, Math.max(0, logSize - start)),
           );
         }
         checkLogHeaderSlots(logSlots);
+        if (
+          logSize > 2 * LOG_HEADER_SLOT_BYTES ||
+          logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)
+        )
+          logHasData = true;
       }
     }
     if (validRoots === 0) {
       if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
       if (nonEmptyInvalidRoots === 2) throw new StoreCorruptionError("Both root slots are corrupt");
+      if (nonEmptyInvalidRoots > 0 && logHasData)
+        throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
     }
     const unused = ["log", "data", "root-0", "root-1"].every(
       (name) => (existing.get(name)?.getSize() ?? 0) === 0,
@@ -577,8 +597,12 @@ async function openFiles(
       existing.set("epoch", epochFile);
     }
     // The durable identity is recorded before any other file is created or changed.
+    // Pre-allocate both 512-byte epoch slots at initial creation so reopens near quota never fail
+    // trying to grow `epoch` from 40 B to 552 B.
     beforeMutation();
-    writeIdentity(new QuotaMappedFile(epochFile, () => false), expected, next, unused);
+    const mappedEpoch = new QuotaMappedFile(epochFile, () => false);
+    if (epochFile.getSize() === 0) mappedEpoch.truncate(2 * EPOCH_SLOT_BYTES);
+    writeIdentity(mappedEpoch, expected, next, unused);
     const ordered: SyncFile[] = [];
     for (const name of OPFS_FILE_NAMES) {
       let handle = existing.get(name);

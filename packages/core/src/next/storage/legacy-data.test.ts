@@ -521,3 +521,25 @@ for (const seed of seedsFor("next-legacy-refusal-partial", [0xb211, 0xb212])) {
     reach.assertReached();
   });
 }
+
+it("direct openIndexedDb with minnow-core: prefix refuses an unprefixed 0.x store without mutation", async () => {
+  const inner = new IDBFactory();
+  await new Promise<void>((resolve, reject) => {
+    const req = inner.open("legacy-direct", 1);
+    req.onupgradeneeded = () => {
+      for (const store of ["catalog", "manifests", "blocks"])
+        req.result.createObjectStore(store).put(new Uint8Array([1, 2, 3]), "k");
+    };
+    req.onsuccess = () => {
+      req.result.close();
+      resolve();
+    };
+    req.onerror = () => reject(req.error ?? new Error("seed failed"));
+  });
+
+  await refused(async () => {
+    const db = await openIndexedDb(inner, "minnow-core:legacy-direct");
+    db.close();
+  }, "indexeddb");
+  expect(await inner.databases()).toEqual([{ name: "legacy-direct", version: 1 }]);
+});

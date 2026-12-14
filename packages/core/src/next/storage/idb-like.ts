@@ -102,9 +102,13 @@ function keyRange(range: IdbRange | null): IDBKeyRange | null {
   return null;
 }
 
+const NATIVE_IDB_PREFIX = "minnow-core:";
+
 /** Opens (creating if needed) the database `name` on the platform's IndexedDB. */
 export async function openIndexedDb(factory: IDBFactory, name: string): Promise<IdbDatabaseLike> {
   // Unversioned inspection precedes the native schema upgrade, including direct callers.
+  if (name.startsWith(NATIVE_IDB_PREFIX) && name.length > NATIVE_IDB_PREFIX.length)
+    await refuseLegacyIndexedDb(factory, name.slice(NATIVE_IDB_PREFIX.length));
   await refuseLegacyIndexedDb(factory, name);
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
     let failure: LegacyDataError | null = null;

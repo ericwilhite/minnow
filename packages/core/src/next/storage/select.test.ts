@@ -193,6 +193,109 @@ describe("backend choice", () => {
     ).rejects.toThrow(StoreConflictError);
   });
 
+  it("never opens IndexedDB or Memory over a visible OPFS store (3-step split-brain regression)", async () => {
+    const root = directory();
+    const databases = new Map<string, string[]>();
+    const idb = factory(databases);
+
+    // Step 1: Dedicated worker (sync handles available) creates the database in OPFS.
+    const step1 = await chooseBackend("app", withOpfs(root, databases), new SimLocks());
+    expect(step1.kind).toBe("opfs");
+    expect(root.children.get("minnow-core")?.children.has(encodeStoreName("app"))).toBe(true);
+
+    // Step 2: Main thread / SharedWorker (OPFS root visible, no createSyncAccessHandle) MUST refuse
+    // with StoreConflictError instead of silently creating a split-brain IndexedDB store.
+    await expect(
+      chooseBackend(
+        "app",
+        {
+          navigator: { storage: { getDirectory: async () => root } },
+          FileSystemFileHandle: { prototype: {} },
+          indexedDB: idb,
+        },
+        new SimLocks(),
+      ),
+    ).rejects.toThrow(StoreConflictError);
+    expect([...databases.keys()]).toEqual([]);
+
+    // Falling back to Memory when indexedDB is absent must also refuse while OPFS store is visible.
+    await expect(
+      chooseBackend(
+        "app",
+        {
+          navigator: { storage: { getDirectory: async () => root } },
+          FileSystemFileHandle: { prototype: {} },
+        },
+        new SimLocks(),
+      ),
+    ).rejects.toThrow(StoreConflictError);
+
+    // Step 3: Dedicated worker still opens OPFS cleanly (no permanent worker lockout).
+    const step3 = await chooseBackend("app", withOpfs(root, databases), new SimLocks());
+    expect(step3.kind).toBe("opfs");
+  });
+
+  it("falls back cleanly when navigator.locks is missing or indexedDB throws/rejects refusals", async () => {
+    // Missing navigator.locks (Safari Lockdown Mode / insecure HTTP) must not throw TypeError.
+    const memoryNoLocks = await chooseBackend("db", {});
+    expect(memoryNoLocks.kind).toBe("memory");
+    const memLease = await memoryNoLocks.backend.acquire();
+    await memLease.release();
+
+    const idbNoLocks = await chooseBackend("db-idb", { indexedDB: new IDBFactory() });
+    expect(idbNoLocks.kind).toBe("indexeddb");
+    const idbLease = await idbNoLocks.backend.acquire();
+    await idbLease.release();
+
+    // Throwing indexedDB getter (sandboxed iframe / cookies disabled) falls back to OPFS or Memory.
+    const throwingGetterPlatform = (withSyncOpfs: boolean): StoragePlatform => {
+      const base: Record<string, unknown> = withSyncOpfs
+        ? {
+            navigator: { storage: { getDirectory: async () => directory() } },
+            FileSystemFileHandle: SyncCapableHandle,
+          }
+        : {};
+      Object.defineProperty(base, "indexedDB", {
+        get() {
+          throw named("SecurityError");
+        },
+      });
+      return base;
+    };
+    expect((await chooseBackend("db", throwingGetterPlatform(true))).kind).toBe("opfs");
+    expect((await chooseBackend("db", throwingGetterPlatform(false))).kind).toBe("memory");
+    expect(await listDatabases(throwingGetterPlatform(false))).toEqual([]);
+
+    // indexedDB.open() rejecting SecurityError / InvalidStateError / UnknownError falls back cleanly.
+    for (const errName of ["SecurityError", "InvalidStateError", "UnknownError"]) {
+      const rejectingIdb = {
+        open() {
+          const req: Record<string, unknown> = {};
+          queueMicrotask(() => {
+            req.error = named(errName);
+            (req.onerror as (e: { preventDefault(): void }) => void)({
+              preventDefault: () => undefined,
+            });
+          });
+          return req;
+        },
+        databases: () => Promise.reject(named(errName)),
+      } as unknown as IDBFactory;
+
+      const toOpfs = await chooseBackend("db", {
+        navigator: { storage: { getDirectory: async () => directory() } },
+        FileSystemFileHandle: SyncCapableHandle,
+        indexedDB: rejectingIdb,
+      });
+      expect(toOpfs.kind, errName).toBe("opfs");
+
+      const toMemory = await chooseBackend("db", { indexedDB: rejectingIdb });
+      expect(toMemory.kind, errName).toBe("memory");
+
+      expect(await listDatabases({ indexedDB: rejectingIdb }), errName).toEqual([]);
+    }
+  });
+
   it("encodes legacy names exactly as the pre-reset engine did", () => {
     for (const name of ["db", ".hidden", "a.b", "spaces and/slashes", "é", "日本", "x%y", "-_."])
       expect(encodeLegacySegment(name), name).toBe(encodeSegment(name));

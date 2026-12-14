@@ -50,7 +50,12 @@ function pipe(
 
 /** The stored gzip form of `page`, or null when gzip does not pay (size or ratio). */
 export async function gzipPage(page: Uint8Array): Promise<Uint8Array | null> {
-  if (page.length < GZIP_MIN_PAGE_BYTES || page.length > GZIP_MAX_PAGE_BYTES) return null;
+  if (
+    typeof CompressionStream === "undefined" ||
+    page.length < GZIP_MIN_PAGE_BYTES ||
+    page.length > GZIP_MAX_PAGE_BYTES
+  )
+    return null;
   const limit = Math.floor(page.length / GZIP_MIN_RATIO) - 4;
   let compressed: Uint8Array;
   try {

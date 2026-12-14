@@ -85,11 +85,16 @@ export function decodeRootSlot(bytes: Uint8Array | null, borrow = false): RootSl
 /**
  * The current root of two slots, the previous one (the other slot, when valid and older), and which
  * slot the next publish must overwrite (the previous root's).
+ *
+ * When `rejectSingleCorrupt` is true (defaulting to `borrow`, as used by IndexedDB's atomic
+ * pre-fence header check where single slot writes cannot tear), any present-but-corrupt slot with
+ * no valid sibling throws `StoreCorruptionError` instead of appearing empty.
  */
 export function chooseRoot(
   first: Uint8Array | null,
   second: Uint8Array | null,
   borrow = false,
+  rejectSingleCorrupt = borrow,
 ): {
   readonly current: RootSlot | null;
   readonly previous: RootSlot | null;
@@ -114,5 +119,10 @@ export function chooseRoot(
     throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
   if (first !== null && first.length > 0 && second !== null && second.length > 0)
     throw new StoreCorruptionError("Both root slots are corrupt");
+  if (
+    rejectSingleCorrupt &&
+    ((first !== null && first.length > 0) || (second !== null && second.length > 0))
+  )
+    throw new StoreCorruptionError("Root slot is corrupt");
   return { current: null, previous: null, nextSlot: 0, nextSequence: 1 };
 }

@@ -17,7 +17,7 @@ Minnow 1.0 stores every database in the same crash-safe extent space and write-a
 
 In your owner worker, use `chooseBackend(database, globalThis)` from `@minnowdb/core/worker/auto`. It picks **OPFS** whenever the browser supports worker sync access handles, falls back to **IndexedDB** when OPFS is unavailable (such as Firefox or Safari private-browsing windows), and falls back to **Memory** when neither persistent store is available (such as Safari Lockdown Mode).
 
-If the browser supports OPFS but a 1.0 database with the same name already exists in IndexedDB (for example, created in a context where OPFS was unavailable), `chooseBackend` refuses with `StoreConflictError` (`MINNOW_STORE_CONFLICT`) rather than silently opening an empty OPFS store over your existing data.
+If a 1.0 database with the same name already exists in IndexedDB while opening OPFS, or already exists in OPFS while falling back to IndexedDB or Memory (for example, opening from a context without worker sync access handles), `chooseBackend` refuses with `StoreConflictError` (`MINNOW_STORE_CONFLICT`) rather than silently opening an empty store over your existing data.
 
 If IndexedDB fallback is used for a re-syncable cache where relaxed commit durability is preferred over strict per-commit fsyncs, pass the 4th options argument — `chooseBackend(database, globalThis, undefined, { indexeddb: { durability: "relaxed" } })` — or set `indexeddb: { durability: "relaxed" }` in `NativeBootOptions` / `installNativeOwnerWorker`. Strict durability remains the default.
 
@@ -47,9 +47,9 @@ You don't need to configure manual compaction jobs, garbage collection timers, o
 
 - **Automatic background maintenance:** Memtable flushes, index run merges, log recycling, and freed-space reclamation all happen automatically in bounded background steps.
 - **Dual redundant root & log-header slots:** Every durable publication alternates between two checksummed root slots and two log-header slots. If a sudden power loss or crash leaves one slot torn or oversized, Minnow automatically falls back to the intact sibling on the next open.
-- **Non-destructive refusal on unrecoverable damage:** If _both_ slots are corrupt, Minnow refuses immediately with `StoreCorruptionError` (`MINNOW_STORE_CORRUPT`) without mutating a single byte.
+- **Non-destructive refusal on unrecoverable damage:** If no valid root slot survives (both slots are corrupt, or the only written slot is corrupt while durable WAL/data exists or on atomic IndexedDB storage), Minnow refuses immediately with `StoreCorruptionError` (`MINNOW_STORE_CORRUPT`) without mutating a single byte.
 - **0.x legacy store protection:** Opening a 0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching the old store.
-- **Quota self-healing:** If the browser's origin quota fills up (`StoreQuotaError`), the owner steps down cleanly instead of wedging, and recovers automatically once space is freed (including letting you `DELETE` rows).
+- **Quota self-healing:** If the browser's origin quota fills up (`StoreQuotaError`), the owner steps down cleanly instead of wedging, and recovers automatically once space is freed. Note that `DELETE` writes WAL records and Chromium/WebKit do not immediately return OPFS quota on file truncation (unlike IndexedDB, which reclaims interior space directly), so recovering from a completely full OPFS origin quota may require freeing space elsewhere in the origin (or deleting unused stores with `deleteDatabase`) before writing again.
 
 ## Requesting persistent storage
 
@@ -79,20 +79,22 @@ if (!report.ok) {
 }
 ```
 
-`checkIntegrity()` verifies storage health and streams every valid index against live table rows within your memory cap (pass `{ verifyIndexes: false }` for a fast storage-only check).
+`checkIntegrity()` verifies storage health — including streaming checksum verification of live table data blobs — and streams every valid index against live table rows within your memory cap (pass `{ verifyIndexes: false }` for a fast storage-only check).
 
 ## Rebuilding secondary indexes online (`reindex()`)
 
-If a non-unique secondary index was invalidated (for example, by a single oversized key > 2 KiB) or you want to rebuild a standalone secondary index after fixing data, call `db.reindex()`:
+If a non-unique secondary index was invalidated (for example, by a single oversized key > 2 KiB) or you want to rebuild standalone secondary indexes after fixing data, call `db.reindex()`:
 
 ```ts
-// Rebuild all invalid secondary indexes across the database:
+// Rebuild all standalone secondary indexes across the database:
 const report = await db.reindex();
 
 // Or rebuild one specific secondary index:
 const single = await db.reindex("docs", "idx_docs_body");
 console.log(single.rebuilt, single.stillInvalid);
 ```
+
+- Calling `db.reindex()` with no arguments rebuilds every standalone secondary index in the database (both valid and invalid). Pass a table name (or table and index name) to scope the rebuild.
 
 - `reindex()` runs inside an atomic DDL transaction — concurrent readers stay online and the rebuilt index survives close and reopen.
 - Primary-key, unique-constraint, and foreign-key support indexes cannot be dropped/rebuilt via `reindex()` (calling it explicitly on one refuses cleanly with SQLSTATE `2BP01`).
