@@ -2033,6 +2033,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // comparePositiveScaledRatios so mixed-offset products retain sound compactBounds.
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 1000000000000.25 / (CEIL((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R66: preserve a 110-decimal-digit sound directional compactBound when a normalized exact
+      // rational exceeds MAX_EXACT_RATIONAL_HEX and retain the tighter compactBound across
+      // multiplication/addition so CEIL/FLOOR/TRUNC/ROUND near integer boundaries match PG 18.3.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 999999999999.99 / (CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
