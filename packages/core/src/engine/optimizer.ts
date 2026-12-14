@@ -5932,24 +5932,57 @@ const STRICT_NULL_COMPARE_OPS = new Set<PredicateOperator>([
 
 type ConstantSqlType = "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "text" | "bool";
 
+type NumericSqlType = "int2" | "int4" | "int8" | "numeric" | "float4" | "float8";
+
+interface ExactDecimal {
+  /** Exact decimal value = coeff * 10^(-scale), preserving display scale (>= 0). */
+  readonly coeff: bigint;
+  readonly scale: number;
+}
+
+type ConstantValue =
+  | { readonly kind: "null"; readonly sqlType?: ConstantSqlType }
+  | { readonly kind: "bool"; readonly value: boolean; readonly sqlType: "bool" }
+  | { readonly kind: "text"; readonly value: string; readonly sqlType: "text" }
+  | { readonly kind: "int"; readonly value: bigint; readonly sqlType: "int2" | "int4" | "int8" }
+  | { readonly kind: "numeric"; readonly value: ExactDecimal; readonly sqlType: "numeric" }
+  | { readonly kind: "float"; readonly value: number; readonly sqlType: "float4" | "float8" };
+
 type ConstantEval =
-  | {
-      readonly ok: true;
-      readonly value: Extract<Expression, { kind: "literal" }>["value"];
-      readonly sqlType?: ConstantSqlType;
-      readonly exactText?: string;
-    }
+  | { readonly ok: true; readonly val: ConstantValue }
   | { readonly ok: false; readonly mayError: boolean };
+
+interface CastTargetInfo {
+  readonly sqlType: ConstantSqlType;
+  readonly precision?: number;
+  readonly scale?: number;
+  readonly invalid?: true;
+}
 
 interface ConstEvalMemo {
   readonly evals: Map<Expression, ConstantEval>;
   readonly bools: Map<Expression, boolean | null | undefined>;
   readonly errors: Map<Expression, boolean>;
-  readonly types: Map<Expression, ConstantSqlType | undefined>;
+  /** `null` = untyped bare NULL literal; `undefined` = unrecognized/non-constant type. */
+  readonly types: Map<Expression, ConstantSqlType | null | undefined>;
   readonly foldable: Map<Expression, boolean>;
   readonly costs: Map<Expression, number>;
   readonly safe: Map<Expression, boolean>;
 }
+
+const INT2_MIN_BIG = -32768n;
+const INT2_MAX_BIG = 32767n;
+const INT4_MIN_BIG = -2147483648n;
+const INT4_MAX_BIG = 2147483647n;
+const INT8_MIN_BIG = -9223372036854775808n;
+const INT8_MAX_BIG = 9223372036854775807n;
+const EXACT_DEC_MAX_DIGITS = 2000;
+const NUMERIC_MIN_SIG_DIGITS = 16;
+const NUMERIC_MAX_DIV_SCALE = 1000;
+
+const CONST_F32 = new Float32Array(1);
+const CONST_F32_BITS = new Uint32Array(CONST_F32.buffer);
+const CONST_F64_VIEW = new DataView(new ArrayBuffer(8));
 
 function createConstEvalMemo(): ConstEvalMemo {
   return {
@@ -5975,103 +6008,579 @@ function unwrapGuardedExpression(expression: Expression): Expression {
   return current;
 }
 
-function combinedNumericSqlType(
-  left: ConstantSqlType | undefined,
-  right: ConstantSqlType | undefined,
-  integerFlag: boolean,
-): ConstantSqlType | undefined {
+function isUnaryMinusExpression(expression: Extract<Expression, { kind: "binary" }>): boolean {
+  return (
+    expression.operator === "*" &&
+    expression.left.kind === "literal" &&
+    expression.left.value === -1
+  );
+}
+
+function isNumericSqlType(t: ConstantSqlType | null | undefined): t is NumericSqlType {
+  return (
+    t === "int2" ||
+    t === "int4" ||
+    t === "int8" ||
+    t === "numeric" ||
+    t === "float4" ||
+    t === "float8"
+  );
+}
+
+/**
+ * PostgreSQL binary operator numeric type resolution (`+ - * /` vs `%`/`MOD`).
+ * Cross-width float operators (`float48` / `float84`) promote any mixed `real` arithmetic
+ * to `float8`; only `float4 op float4` remains `float4`.
+ */
+function binaryNumericSqlType(
+  left: ConstantSqlType | null | undefined,
+  right: ConstantSqlType | null | undefined,
+  operator: "+" | "-" | "*" | "/" | "%",
+): NumericSqlType | undefined {
+  if (!isNumericSqlType(left) || !isNumericSqlType(right)) return undefined;
+  if (operator === "%") {
+    if (left === "float4" || right === "float4" || left === "float8" || right === "float8") {
+      return undefined;
+    }
+    if (left === "numeric" || right === "numeric") return "numeric";
+    if (left === "int8" || right === "int8") return "int8";
+    if (left === "int4" || right === "int4") return "int4";
+    return "int2";
+  }
   if (left === "float8" || right === "float8") return "float8";
-  if (left === "float4" || right === "float4") return "float4";
+  if (left === "float4" && right === "float4") return "float4";
+  if (left === "float4" || right === "float4") return "float8";
   if (left === "numeric" || right === "numeric") return "numeric";
   if (left === "int8" || right === "int8") return "int8";
-  if (integerFlag || left === "int4" || right === "int4") return "int4";
-  if (left === "int2" && right === "int2") return "int2";
+  if (left === "int4" || right === "int4") return "int4";
+  return "int2";
+}
+
+/** PostgreSQL `select_common_type` for `CASE` and `COALESCE` (follows `IMPLICIT_CASTS`). */
+function commonSqlType(left: ConstantSqlType, right: ConstantSqlType): ConstantSqlType | undefined {
+  if (left === right) return left;
+  if (isNumericSqlType(left) && isNumericSqlType(right)) {
+    const rank: Record<NumericSqlType, number> = {
+      int2: 1,
+      int4: 2,
+      int8: 3,
+      numeric: 4,
+      float4: 5,
+      float8: 6,
+    };
+    return rank[left] >= rank[right] ? left : right;
+  }
   return undefined;
 }
 
-function castTargetSqlType(target: Expression | undefined): ConstantSqlType | undefined {
-  const targetName =
-    target?.kind === "literal" ? (target.declaredTypeName ?? String(target.value)) : "";
-  if (targetName === "smallint") return "int2";
-  if (targetName === "integer" || targetName === "number-integer") return "int4";
-  if (targetName === "bigint" || targetName === "number-bigint") return "int8";
-  if (targetName === "real") return "float4";
-  if (targetName === "double precision" || targetName === "number") return "float8";
-  if (targetName === "numeric" || targetName === "decimal") return "numeric";
+function parseCastTarget(target: Expression | undefined): CastTargetInfo | undefined {
+  if (target?.kind !== "literal") return undefined;
+  const declared = target.declaredTypeName;
+  const raw = typeof target.value === "string" ? target.value : "";
+  const targetName = declared ?? raw;
+  if (targetName === "smallint") return { sqlType: "int2" };
+  if (targetName === "integer" || targetName === "number-integer") return { sqlType: "int4" };
+  if (targetName === "bigint" || targetName === "number-bigint") return { sqlType: "int8" };
+  if (targetName === "real") return { sqlType: "float4" };
+  if (targetName === "double precision" || targetName === "number") return { sqlType: "float8" };
+  if (targetName === "numeric" || targetName === "decimal" || raw === "numeric::") {
+    return { sqlType: "numeric" };
+  }
+  if (raw.startsWith("numeric:!")) {
+    return { sqlType: "numeric", invalid: true };
+  }
+  if (raw.startsWith("numeric:")) {
+    const [, pText = "", sText = ""] = raw.split(":");
+    const precision = pText === "" ? undefined : Number(pText);
+    const scale = sText === "" ? undefined : Number(sText);
+    if (
+      (precision !== undefined && !Number.isSafeInteger(precision)) ||
+      (scale !== undefined && !Number.isSafeInteger(scale))
+    ) {
+      return { sqlType: "numeric", invalid: true };
+    }
+    return {
+      sqlType: "numeric",
+      ...(precision === undefined ? {} : { precision }),
+      ...(scale === undefined ? {} : { scale }),
+    };
+  }
+  if (targetName === "boolean") return { sqlType: "bool" };
+  if (targetName === "string" || targetName === "text") return { sqlType: "text" };
   return undefined;
 }
 
-/** Exact half-away-from-zero integer rounding over decimal/scientific strings (no float64 loss). */
-function roundDecimalStringToInt(raw: string): number {
-  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw.trim());
-  if (match === null) return Number.NaN;
-  const sign = match[1] ?? "";
-  const whole = match[2] ?? "0";
-  const frac = match[3] ?? "";
-  const exp = match[4] !== undefined ? Number(match[4]) : 0;
-  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) return Number.NaN;
+function intFitsType(value: bigint, sqlType: "int2" | "int4" | "int8"): boolean {
+  if (sqlType === "int2") return value >= INT2_MIN_BIG && value <= INT2_MAX_BIG;
+  if (sqlType === "int4") return value >= INT4_MIN_BIG && value <= INT4_MAX_BIG;
+  return value >= INT8_MIN_BIG && value <= INT8_MAX_BIG;
+}
+
+function parseExactDecimal(raw: string): ExactDecimal | undefined {
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(raw.trim());
+  if (match === null) return undefined;
+  const sign = match[1] === "-" ? -1n : 1n;
+  const whole = match[2] ?? "";
+  const frac = match[3] ?? match[4] ?? "";
+  const exp = match[5] !== undefined ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > EXACT_DEC_MAX_DIGITS) return undefined;
   const digits = whole + frac;
-  const point = whole.length + exp;
-  let intDigits: string;
-  let fracDigits: string;
-  if (point <= 0) {
-    intDigits = "0";
-    fracDigits = "0".repeat(-point) + digits;
-  } else if (point >= digits.length) {
-    intDigits = digits + "0".repeat(point - digits.length);
-    fracDigits = "";
-  } else {
-    intDigits = digits.slice(0, point);
-    fracDigits = digits.slice(point);
+  if (digits.length === 0 || digits.length > EXACT_DEC_MAX_DIGITS) return undefined;
+  const rawScale = frac.length - exp;
+  if (Math.abs(rawScale) > EXACT_DEC_MAX_DIGITS) return undefined;
+  if (rawScale >= 0) {
+    if (digits.length + rawScale > EXACT_DEC_MAX_DIGITS) return undefined;
+    return { coeff: sign * BigInt(digits), scale: rawScale };
   }
-  let intVal = BigInt(intDigits || "0");
-  if (fracDigits.length > 0 && fracDigits.charCodeAt(0) >= 53) {
-    intVal += 1n;
+  const zeros = -rawScale;
+  if (digits.length + zeros > EXACT_DEC_MAX_DIGITS) return undefined;
+  return { coeff: sign * BigInt(digits) * 10n ** BigInt(zeros), scale: 0 };
+}
+
+function exactDecimalToString(dec: ExactDecimal): string {
+  const negative = dec.coeff < 0n;
+  const digits = (negative ? -dec.coeff : dec.coeff).toString();
+  const sign = negative ? "-" : "";
+  if (dec.scale === 0) return `${sign}${digits}`;
+  if (digits.length <= dec.scale) {
+    return `${sign}0.${"0".repeat(dec.scale - digits.length)}${digits}`;
   }
-  const signed = sign === "-" ? -intVal : intVal;
-  if (signed < -9223372036854775808n || signed > 9223372036854775807n) return Number.NaN;
-  return Number(signed);
+  const split = digits.length - dec.scale;
+  return `${sign}${digits.slice(0, split)}.${digits.slice(split)}`;
+}
+
+function roundExactDecimalToBigInt(dec: ExactDecimal): bigint {
+  if (dec.scale === 0) return dec.coeff;
+  const factor = 10n ** BigInt(dec.scale);
+  const negative = dec.coeff < 0n;
+  const abs = negative ? -dec.coeff : dec.coeff;
+  const q = abs / factor;
+  const r = abs % factor;
+  const rounded = r * 2n >= factor ? q + 1n : q;
+  return negative ? -rounded : rounded;
+}
+
+function applyNumericTypmod(
+  dec: ExactDecimal,
+  precision: number | undefined,
+  scale: number | undefined,
+): ExactDecimal | undefined {
+  if (scale !== undefined && Math.abs(scale) > EXACT_DEC_MAX_DIGITS) return undefined;
+  let coeff = dec.coeff;
+  let curScale = dec.scale;
+  if (scale !== undefined) {
+    if (scale > curScale) {
+      if (scale - curScale > EXACT_DEC_MAX_DIGITS) return undefined;
+      coeff *= 10n ** BigInt(scale - curScale);
+      curScale = scale;
+    } else if (scale < curScale) {
+      const shift = curScale - scale;
+      if (shift > EXACT_DEC_MAX_DIGITS) return undefined;
+      const factor = 10n ** BigInt(shift);
+      const negative = coeff < 0n;
+      const abs = negative ? -coeff : coeff;
+      const q = abs / factor;
+      const r = abs % factor;
+      const rounded = r * 2n >= factor ? q + 1n : q;
+      const signed = negative ? -rounded : rounded;
+      if (scale < 0) {
+        coeff = signed * 10n ** BigInt(-scale);
+        curScale = 0;
+      } else {
+        coeff = signed;
+        curScale = scale;
+      }
+    }
+  }
+  if (precision !== undefined) {
+    const totalDigits = precision - (scale ?? 0) + curScale;
+    const abs = coeff < 0n ? -coeff : coeff;
+    if (totalDigits <= 0) {
+      if (abs !== 0n) return undefined;
+    } else {
+      if (totalDigits > EXACT_DEC_MAX_DIGITS) return undefined;
+      if (abs >= 10n ** BigInt(totalDigits)) return undefined;
+    }
+  }
+  return { coeff, scale: curScale };
+}
+
+function leadingBase10000Digit(c: bigint, s: number): readonly [number, number] {
+  if (c === 0n) return [0, 0];
+  const a = c < 0n ? -c : c;
+  const exponent = a.toString().length - 1 - s;
+  const weight = Math.floor(exponent / 4);
+  const shift = s + 4 * weight;
+  const first = shift >= 0 ? a / 10n ** BigInt(shift) : a * 10n ** BigInt(-shift);
+  return [weight, Number(first)];
+}
+
+/** PostgreSQL `select_div_scale` + half-away-from-zero division over `ExactDecimal`. */
+function divideExactDecimal(a: ExactDecimal, b: ExactDecimal): ExactDecimal | undefined {
+  if (b.coeff === 0n) return undefined;
+  const [w1, d1] = leadingBase10000Digit(a.coeff, a.scale);
+  const [w2, d2] = leadingBase10000Digit(b.coeff, b.scale);
+  let qweight = w1 - w2;
+  if (d1 <= d2) qweight -= 1;
+  const rscale = Math.min(
+    Math.max(NUMERIC_MIN_SIG_DIGITS - qweight * 4, a.scale, b.scale, 0),
+    NUMERIC_MAX_DIV_SCALE,
+  );
+  const e = rscale - a.scale + b.scale;
+  if (Math.abs(e) > EXACT_DEC_MAX_DIGITS) return undefined;
+  const numerator = e >= 0 ? a.coeff * 10n ** BigInt(e) : a.coeff;
+  const denominator = e < 0 ? b.coeff * 10n ** BigInt(-e) : b.coeff;
+  const q = numerator / denominator;
+  const r = numerator - q * denominator;
+  const absR = r < 0n ? -r : r;
+  const absD = denominator < 0n ? -denominator : denominator;
+  const rounded = 2n * absR >= absD ? (numerator < 0n === denominator < 0n ? q + 1n : q - 1n) : q;
+  return { coeff: rounded, scale: rscale };
+}
+
+/** Binary32 float adjacent to `f` in the direction of `toward`. */
+function nextFloat32Value(f: number, toward: number): number {
+  if (f === 0) return toward > 0 ? 2 ** -149 : -(2 ** -149);
+  CONST_F32[0] = f;
+  CONST_F32_BITS[0] = (CONST_F32_BITS[0] ?? 0) + (toward > f === f > 0 ? 1 : -1);
+  return CONST_F32[0];
+}
+
+/** Exact sign of (`decimal text` - `finite binary64 d`). Returns `undefined` if out of cap. */
+function compareDecimalTextToFloat64(text: string, d: number): number | undefined {
+  if (Number.isNaN(d)) return -1;
+  if (d === Infinity) return -1;
+  if (d === -Infinity) return 1;
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text.trim());
+  if (match === null) return undefined;
+  const sign = match[1] === "-" ? -1n : 1n;
+  const whole = match[2] ?? "";
+  const frac = match[3] ?? match[4] ?? "";
+  const exp = match[5] !== undefined ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(exp)) return undefined;
+  const written = `${whole}${frac}`;
+  let start = 0;
+  while (start < written.length && written.charCodeAt(start) === 48) start++;
+  let end = written.length;
+  while (end > start && written.charCodeAt(end - 1) === 48) end--;
+  const digits = written.slice(start, end);
+  if (digits.length === 0) return d === 0 ? 0 : d > 0 ? -1 : 1;
+  if (d === 0) return sign > 0n ? 1 : -1;
+  const power = exp - frac.length + (written.length - end);
+  if (Math.abs(power) > EXACT_DEC_MAX_DIGITS || digits.length > EXACT_DEC_MAX_DIGITS) {
+    // Compare by order of magnitude when exponent is huge.
+    if (sign < 0n && d > 0) return -1;
+    if (sign > 0n && d < 0) return 1;
+    const decOrder = power + digits.length - 1;
+    const fltOrder = Math.floor(Math.log10(Math.abs(d)));
+    if (decOrder !== fltOrder) {
+      const magCmp = decOrder > fltOrder ? 1 : -1;
+      return sign > 0n ? magCmp : -magCmp;
+    }
+    return undefined;
+  }
+  let left = BigInt(digits) * sign;
+  CONST_F64_VIEW.setFloat64(0, d);
+  const high = CONST_F64_VIEW.getUint32(0);
+  const biased = (high >>> 20) & 0x7ff;
+  let n = (BigInt(high & 0xfffff) << 32n) | BigInt(CONST_F64_VIEW.getUint32(4));
+  if (biased !== 0) n |= 1n << 52n;
+  let right = d < 0 ? -n : n;
+  const k = (biased === 0 ? 1 : biased) - 1075;
+  if (power >= 0) left *= 10n ** BigInt(power);
+  else right *= 10n ** BigInt(-power);
+  if (k >= 0) right <<= BigInt(k);
+  else left <<= BigInt(-k);
+  return left > right ? 1 : left < right ? -1 : 0;
+}
+
+/** Single-rounding decimal string -> IEEE 754 binary32 (`strtof` semantics, no double rounding). */
+function singleRoundFloat32(text: string, parsed: number): number | undefined {
+  const rounded = Math.fround(parsed);
+  if (rounded === parsed || !Number.isFinite(parsed)) return rounded;
+  const other = nextFloat32Value(rounded, parsed);
+  const extent = (f: number) => (f === Infinity ? 2 ** 128 : f === -Infinity ? -(2 ** 128) : f);
+  if ((extent(rounded) + extent(other)) / 2 !== parsed) return rounded;
+  const side = compareDecimalTextToFloat64(text, parsed);
+  if (side === undefined) return undefined;
+  return side === 0 || side > 0 !== extent(other) > extent(rounded) ? rounded : other;
+}
+
+/** Parse PostgreSQL float text into `float4` or `float8`, catching overflow and underflow (`22003`). */
+function parseFloatConstantText(raw: string, target: "float4" | "float8"): ConstantEval {
+  const trimmed = raw.trim();
+  if (/^[+-]?nan$/i.test(trimmed)) {
+    return { ok: true, val: { kind: "float", value: Number.NaN, sqlType: target } };
+  }
+  const infMatch = /^([+-]?)inf(?:inity)?$/i.exec(trimmed);
+  if (infMatch !== null) {
+    return {
+      ok: true,
+      val: {
+        kind: "float",
+        value: infMatch[1] === "-" ? -Infinity : Infinity,
+        sqlType: target,
+      },
+    };
+  }
+  if (/^[+-]?0[xX]/.test(trimmed)) {
+    return { ok: false, mayError: false };
+  }
+  const decMatch = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(trimmed);
+  if (decMatch === null) return { ok: false, mayError: true };
+  const whole = decMatch[2] ?? "";
+  const frac = decMatch[3] ?? decMatch[4] ?? "";
+  const nonzero = /[1-9]/.test(whole) || /[1-9]/.test(frac);
+  const parsed = Number(trimmed);
+  const out = target === "float4" ? singleRoundFloat32(trimmed, parsed) : parsed;
+  if (out === undefined) return { ok: false, mayError: false };
+  if (!Number.isFinite(out) || (nonzero && out === 0)) {
+    return { ok: false, mayError: true };
+  }
+  return { ok: true, val: { kind: "float", value: out, sqlType: target } };
+}
+
+function roundFloatToBigInt(v: number): bigint | undefined {
+  if (!Number.isFinite(v)) return undefined;
+  if (Math.abs(v) < 2 ** 52) {
+    const floored = Math.floor(v);
+    const rounded =
+      v - floored === 0.5 ? (floored % 2 === 0 ? floored : floored + 1) : Math.round(v);
+    return BigInt(rounded);
+  }
+  if (v < -9223372036854775808 || v >= 9223372036854775808) return undefined;
+  return BigInt(v);
+}
+
+function toExactDecimal(val: ConstantValue): ExactDecimal | undefined {
+  if (val.kind === "numeric") return val.value;
+  if (val.kind === "int") return { coeff: val.value, scale: 0 };
+  if (val.kind === "float") {
+    if (!Number.isFinite(val.value)) return undefined;
+    return parseExactDecimal(String(val.value));
+  }
+  return undefined;
+}
+
+function convertConstantToSqlType(
+  val: ConstantValue,
+  target: ConstantSqlType,
+  precision?: number,
+  scale?: number,
+): ConstantEval {
+  if (val.kind === "null") return { ok: true, val: { kind: "null", sqlType: target } };
+  if (target === "int2" || target === "int4" || target === "int8") {
+    let big: bigint | undefined;
+    if (val.kind === "int") {
+      big = val.value;
+    } else if (val.kind === "numeric") {
+      big = roundExactDecimalToBigInt(val.value);
+    } else if (val.kind === "float") {
+      big = roundFloatToBigInt(val.value);
+    } else if (val.kind === "text") {
+      const trimmed = val.value.trim();
+      if (!/^[+-]?\d+$/.test(trimmed)) return { ok: false, mayError: true };
+      if (trimmed.length > 32) return { ok: false, mayError: true };
+      big = BigInt(trimmed);
+    } else if (target === "int4") {
+      big = val.value ? 1n : 0n;
+    } else {
+      return { ok: false, mayError: true };
+    }
+    if (big === undefined || !intFitsType(big, target)) return { ok: false, mayError: true };
+    return { ok: true, val: { kind: "int", value: big, sqlType: target } };
+  }
+  if (target === "numeric") {
+    let dec: ExactDecimal | undefined;
+    if (val.kind === "numeric") {
+      dec = val.value;
+    } else if (val.kind === "int") {
+      dec = { coeff: val.value, scale: 0 };
+    } else if (val.kind === "float") {
+      if (!Number.isFinite(val.value)) return { ok: false, mayError: false };
+      dec = parseExactDecimal(String(val.value));
+      if (dec === undefined) return { ok: false, mayError: false };
+    } else if (val.kind === "text") {
+      const trimmed = val.value.trim();
+      if (/^[+-]?(?:nan|inf(?:inity)?)$/i.test(trimmed)) return { ok: false, mayError: false };
+      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+        return { ok: false, mayError: true };
+      }
+      dec = parseExactDecimal(trimmed);
+      if (dec === undefined) return { ok: false, mayError: false };
+    } else {
+      return { ok: false, mayError: true };
+    }
+    const checked = applyNumericTypmod(dec, precision, scale);
+    if (checked === undefined) return { ok: false, mayError: true };
+    return { ok: true, val: { kind: "numeric", value: checked, sqlType: "numeric" } };
+  }
+  if (target === "float4" || target === "float8") {
+    if (val.kind === "float") {
+      if (target === "float8" || val.sqlType === "float4") {
+        return { ok: true, val: { kind: "float", value: val.value, sqlType: target } };
+      }
+      if (!Number.isFinite(val.value)) {
+        return { ok: true, val: { kind: "float", value: val.value, sqlType: "float4" } };
+      }
+      const f32 = Math.fround(val.value);
+      if (val.value !== 0 && (!Number.isFinite(f32) || f32 === 0)) {
+        return { ok: false, mayError: true };
+      }
+      return { ok: true, val: { kind: "float", value: f32, sqlType: "float4" } };
+    }
+    if (val.kind === "int") {
+      const str = val.value.toString();
+      const parsed = Number(str);
+      const out = target === "float4" ? singleRoundFloat32(str, parsed) : parsed;
+      if (out === undefined) return { ok: false, mayError: false };
+      return { ok: true, val: { kind: "float", value: out, sqlType: target } };
+    }
+    if (val.kind === "numeric") {
+      if (val.value.coeff === 0n) {
+        return { ok: true, val: { kind: "float", value: 0, sqlType: target } };
+      }
+      const str = exactDecimalToString(val.value);
+      const parsed = Number(str);
+      const out = target === "float4" ? singleRoundFloat32(str, parsed) : parsed;
+      if (out === undefined) return { ok: false, mayError: false };
+      if (!Number.isFinite(out) || out === 0) return { ok: false, mayError: true };
+      return { ok: true, val: { kind: "float", value: out, sqlType: target } };
+    }
+    if (val.kind === "text") {
+      return parseFloatConstantText(val.value, target);
+    }
+    return { ok: false, mayError: true };
+  }
+  if (target === "bool") {
+    if (val.kind === "bool") return { ok: true, val };
+    if (val.kind === "int" && val.sqlType === "int4") {
+      return { ok: true, val: { kind: "bool", value: val.value !== 0n, sqlType: "bool" } };
+    }
+    if (val.kind === "text") {
+      const w = val.value.trim().toLowerCase();
+      if (["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"].includes(w)) {
+        return { ok: true, val: { kind: "bool", value: true, sqlType: "bool" } };
+      }
+      if (["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"].includes(w)) {
+        return { ok: true, val: { kind: "bool", value: false, sqlType: "bool" } };
+      }
+      return { ok: false, mayError: true };
+    }
+    return { ok: false, mayError: true };
+  }
+  return { ok: false, mayError: false };
+}
+
+function compareConstantValues(l: ConstantValue, r: ConstantValue): number | undefined {
+  if (l.kind === "bool" && r.kind === "bool") {
+    return l.value === r.value ? 0 : l.value ? 1 : -1;
+  }
+  if (l.kind === "text" && r.kind === "text") {
+    return l.value === r.value ? 0 : l.value < r.value ? -1 : 1;
+  }
+  if (l.kind === "int" && r.kind === "int") {
+    return l.value < r.value ? -1 : l.value > r.value ? 1 : 0;
+  }
+  if ((l.kind === "int" || l.kind === "numeric") && (r.kind === "int" || r.kind === "numeric")) {
+    const ld = toExactDecimal(l);
+    const rd = toExactDecimal(r);
+    if (ld === undefined || rd === undefined) return undefined;
+    const maxScale = Math.max(ld.scale, rd.scale);
+    if (maxScale - Math.min(ld.scale, rd.scale) > EXACT_DEC_MAX_DIGITS) return undefined;
+    const lc = ld.coeff * 10n ** BigInt(maxScale - ld.scale);
+    const rc = rd.coeff * 10n ** BigInt(maxScale - rd.scale);
+    return lc < rc ? -1 : lc > rc ? 1 : 0;
+  }
+  if (l.kind === "float" && r.kind === "float") {
+    const lNaN = Number.isNaN(l.value);
+    const rNaN = Number.isNaN(r.value);
+    if (lNaN || rNaN) return lNaN && rNaN ? 0 : lNaN ? 1 : -1;
+    return l.value < r.value ? -1 : l.value > r.value ? 1 : 0;
+  }
+  if ((l.kind === "int" || l.kind === "numeric") && r.kind === "float") {
+    const text = l.kind === "int" ? l.value.toString() : exactDecimalToString(l.value);
+    return compareDecimalTextToFloat64(text, r.value);
+  }
+  if (l.kind === "float" && (r.kind === "int" || r.kind === "numeric")) {
+    const text = r.kind === "int" ? r.value.toString() : exactDecimalToString(r.value);
+    const cmp = compareDecimalTextToFloat64(text, l.value);
+    return cmp === undefined ? undefined : -cmp;
+  }
+  return undefined;
+}
+
+function isZeroConstantValue(val: ConstantValue): boolean {
+  if (val.kind === "int") return val.value === 0n;
+  if (val.kind === "numeric") return val.value.coeff === 0n;
+  if (val.kind === "float") return val.value === 0;
+  return false;
+}
+
+function literalSqlType(
+  expr: Extract<Expression, { kind: "literal" }>,
+): ConstantSqlType | null | undefined {
+  if (expr.value === null) return null;
+  if (expr.sqlDomain?.kind === "numeric" && expr.exactText !== undefined) {
+    if (/^\d+$/.test(expr.exactText)) {
+      const b = BigInt(expr.exactText);
+      if (b <= INT4_MAX_BIG) return "int4";
+      if (b <= INT8_MAX_BIG) return "int8";
+    }
+    return "numeric";
+  }
+  if (expr.internalSqlValue === true) return undefined;
+  if (typeof expr.value === "boolean") return "bool";
+  if (typeof expr.value === "string") return "text";
+  if (typeof expr.value === "number") {
+    if (expr.decimal === true || !Number.isInteger(expr.value)) return "numeric";
+    return expr.value >= INT32_MIN && expr.value <= INT32_MAX ? "int4" : "int8";
+  }
+  return undefined;
 }
 
 function inferConstantSqlType(
   expression: Expression,
   memo: ConstEvalMemo,
-): ConstantSqlType | undefined {
+): ConstantSqlType | null | undefined {
   if (memo.types.has(expression)) return memo.types.get(expression);
   memo.types.set(expression, undefined);
-  let result: ConstantSqlType | undefined;
+  let result: ConstantSqlType | null | undefined;
   const expr = unwrapGuardedExpression(expression);
   switch (expr.kind) {
     case "literal": {
-      if (expr.sqlDomain?.kind === "numeric") {
-        result = "numeric";
-      } else if (typeof expr.value === "boolean") {
-        result = "bool";
-      } else if (typeof expr.value === "string") {
-        result = expr.internalSqlValue === true ? undefined : "text";
-      } else if (typeof expr.value === "number") {
-        result =
-          expr.decimal === true || !Number.isInteger(expr.value)
-            ? "numeric"
-            : expr.value >= INT32_MIN && expr.value <= INT32_MAX
-              ? "int4"
-              : "int8";
-      }
+      result = literalSqlType(expr);
       break;
     }
     case "binary": {
       if (expr.operator === "||") {
         result = "text";
+      } else if (isUnaryMinusExpression(expr)) {
+        if (expr.right.kind === "literal") {
+          const raw =
+            expr.right.exactText ??
+            (typeof expr.right.value === "number" ? String(expr.right.value) : undefined);
+          if (raw === "2147483648") {
+            result = "int4";
+            break;
+          }
+          if (raw === "9223372036854775808") {
+            result = "int8";
+            break;
+          }
+        }
+        result = inferConstantSqlType(expr.right, memo);
       } else {
         const l = inferConstantSqlType(expr.left, memo);
         const r = inferConstantSqlType(expr.right, memo);
-        result = combinedNumericSqlType(l, r, expr.integer === true);
+        result = binaryNumericSqlType(l, r, expr.operator);
       }
       break;
     }
     case "call": {
       if (expr.name === "CAST") {
-        result = castTargetSqlType(expr.arguments[1]);
+        const info = parseCastTarget(expr.arguments[1]);
+        result = info === undefined || info.invalid === true ? undefined : info.sqlType;
       } else if (expr.name === "DIV") {
         result = "numeric";
       } else if (expr.name === "MOD") {
@@ -6083,43 +6592,58 @@ function inferConstantSqlType(
           expr.arguments[1] !== undefined
             ? inferConstantSqlType(expr.arguments[1], memo)
             : undefined;
-        result = combinedNumericSqlType(l, r, false);
+        result = binaryNumericSqlType(l, r, "%");
       } else if (expr.name === "ABS" && expr.arguments[0] !== undefined) {
         result = inferConstantSqlType(expr.arguments[0], memo);
       } else if (expr.name === "COALESCE") {
-        let common: ConstantSqlType | undefined;
+        let common: ConstantSqlType | null = null;
+        let known = true;
         for (const arg of expr.arguments) {
           const t = inferConstantSqlType(arg, memo);
-          if (t === undefined) continue;
-          if (common === undefined) common = t;
-          else if (common !== t) {
-            common = combinedNumericSqlType(common, t, false);
-            if (common === undefined) break;
+          if (t === null) continue;
+          if (t === undefined) {
+            known = false;
+            break;
+          }
+          if (common === null) {
+            common = t;
+          } else {
+            const next = commonSqlType(common, t);
+            if (next === undefined) {
+              known = false;
+              break;
+            }
+            common = next;
           }
         }
-        result = common;
+        result = known ? common : undefined;
       }
       break;
     }
     case "case": {
-      let common: ConstantSqlType | undefined;
-      for (const branch of expr.branches) {
-        const t = inferConstantSqlType(branch.then, memo);
-        if (t === undefined) continue;
-        if (common === undefined) common = t;
-        else if (common !== t) {
-          common = combinedNumericSqlType(common, t, false);
-          if (common === undefined) break;
+      let common: ConstantSqlType | null = null;
+      let known = true;
+      const outputs: Expression[] = expr.branches.map((branch) => branch.then);
+      if (expr.otherwise !== undefined) outputs.push(expr.otherwise);
+      for (const out of outputs) {
+        const t = inferConstantSqlType(out, memo);
+        if (t === null) continue;
+        if (t === undefined) {
+          known = false;
+          break;
+        }
+        if (common === null) {
+          common = t;
+        } else {
+          const next = commonSqlType(common, t);
+          if (next === undefined) {
+            known = false;
+            break;
+          }
+          common = next;
         }
       }
-      if (expr.otherwise !== undefined) {
-        const t = inferConstantSqlType(expr.otherwise, memo);
-        if (t !== undefined) {
-          if (common === undefined) common = t;
-          else if (common !== t) common = combinedNumericSqlType(common, t, false);
-        }
-      }
-      result = common;
+      result = known ? common : undefined;
       break;
     }
     default:
@@ -6140,33 +6664,43 @@ function tryEvalSafeConstant(expression: Expression, memo: ConstEvalMemo): Const
 function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo): ConstantEval {
   switch (expression.kind) {
     case "literal": {
-      if (expression.value === null) return { ok: true, value: null };
+      if (expression.value === null) return { ok: true, val: { kind: "null" } };
       if (expression.sqlDomain?.kind === "numeric" && expression.exactText !== undefined) {
-        const num = Number(expression.exactText);
-        if (!Number.isFinite(num)) return { ok: false, mayError: false };
-        return { ok: true, value: num, sqlType: "numeric", exactText: expression.exactText };
+        if (/^\d+$/.test(expression.exactText)) {
+          const b = BigInt(expression.exactText);
+          if (b <= INT4_MAX_BIG) {
+            return { ok: true, val: { kind: "int", value: b, sqlType: "int4" } };
+          }
+          if (b <= INT8_MAX_BIG) {
+            return { ok: true, val: { kind: "int", value: b, sqlType: "int8" } };
+          }
+          return {
+            ok: true,
+            val: { kind: "numeric", value: { coeff: b, scale: 0 }, sqlType: "numeric" },
+          };
+        }
+        const dec = parseExactDecimal(expression.exactText);
+        if (dec === undefined) return { ok: false, mayError: false };
+        return { ok: true, val: { kind: "numeric", value: dec, sqlType: "numeric" } };
       }
       if (expression.internalSqlValue === true) return { ok: false, mayError: false };
       if (typeof expression.value === "boolean") {
-        return { ok: true, value: expression.value, sqlType: "bool" };
+        return { ok: true, val: { kind: "bool", value: expression.value, sqlType: "bool" } };
       }
       if (typeof expression.value === "string") {
-        return { ok: true, value: expression.value, sqlType: "text" };
+        return { ok: true, val: { kind: "text", value: expression.value, sqlType: "text" } };
       }
       if (typeof expression.value === "number") {
         if (expression.decimal === true || !Number.isInteger(expression.value)) {
-          return {
-            ok: true,
-            value: expression.value,
-            sqlType: "numeric",
-            ...(expression.exactText === undefined ? {} : { exactText: expression.exactText }),
-          };
+          const dec = parseExactDecimal(expression.exactText ?? String(expression.value));
+          if (dec === undefined) return { ok: false, mayError: false };
+          return { ok: true, val: { kind: "numeric", value: dec, sqlType: "numeric" } };
         }
-        const sqlType: ConstantSqlType =
-          expression.value >= INT32_MIN && expression.value <= INT32_MAX ? "int4" : "int8";
-        return { ok: true, value: expression.value, sqlType };
+        const b = BigInt(expression.value);
+        const sqlType = intFitsType(b, "int4") ? "int4" : "int8";
+        return { ok: true, val: { kind: "int", value: b, sqlType } };
       }
-      return { ok: true, value: expression.value };
+      return { ok: false, mayError: false };
     }
     case "parameter":
       return { ok: false, mayError: false };
@@ -6182,28 +6716,56 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
       }
       selected ??=
         expression.otherwise === undefined
-          ? { ok: true, value: null }
+          ? { ok: true, val: { kind: "null" } }
           : tryEvalSafeConstant(expression.otherwise, memo);
       if (!selected.ok) return selected;
       const caseType = inferConstantSqlType(expression, memo);
-      if (caseType === undefined || caseType === selected.sqlType) return selected;
-      const value =
-        caseType === "float4" && typeof selected.value === "number"
-          ? Math.fround(selected.value)
-          : selected.value;
-      if (typeof value === "number" && !Number.isFinite(value)) {
-        return { ok: false, mayError: true };
-      }
-      return {
-        ok: true,
-        value,
-        sqlType: caseType,
-        ...(caseType === "numeric" && selected.exactText !== undefined
-          ? { exactText: selected.exactText }
-          : {}),
-      };
+      if (caseType === undefined) return { ok: false, mayError: false };
+      if (caseType === null || selected.val.sqlType === caseType) return selected;
+      return convertConstantToSqlType(selected.val, caseType);
     }
     case "binary": {
+      if (isUnaryMinusExpression(expression)) {
+        // Signed minimum literals `-2147483648` (int4) and `-9223372036854775808` (int8).
+        if (expression.right.kind === "literal") {
+          const raw =
+            expression.right.exactText ??
+            (typeof expression.right.value === "number"
+              ? String(expression.right.value)
+              : undefined);
+          if (raw === "2147483648") {
+            return { ok: true, val: { kind: "int", value: INT4_MIN_BIG, sqlType: "int4" } };
+          }
+          if (raw === "9223372036854775808") {
+            return { ok: true, val: { kind: "int", value: INT8_MIN_BIG, sqlType: "int8" } };
+          }
+        }
+        const ev = tryEvalSafeConstant(expression.right, memo);
+        if (!ev.ok) return ev;
+        if (ev.val.kind === "null") return ev;
+        if (ev.val.kind === "int") {
+          const neg = -ev.val.value;
+          if (!intFitsType(neg, ev.val.sqlType)) return { ok: false, mayError: true };
+          return { ok: true, val: { kind: "int", value: neg, sqlType: ev.val.sqlType } };
+        }
+        if (ev.val.kind === "numeric") {
+          return {
+            ok: true,
+            val: {
+              kind: "numeric",
+              value: { coeff: -ev.val.value.coeff, scale: ev.val.value.scale },
+              sqlType: "numeric",
+            },
+          };
+        }
+        if (ev.val.kind === "float") {
+          return {
+            ok: true,
+            val: { kind: "float", value: -ev.val.value, sqlType: ev.val.sqlType },
+          };
+        }
+        return { ok: false, mayError: true };
+      }
       const l = tryEvalSafeConstant(expression.left, memo);
       const r = tryEvalSafeConstant(expression.right, memo);
       if (!l.ok || !r.ok) {
@@ -6212,182 +6774,209 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError),
         };
       }
-      if (l.value === null || r.value === null) return { ok: true, value: null };
+      if (l.val.kind === "null" || r.val.kind === "null") {
+        return { ok: true, val: { kind: "null" } };
+      }
       if (expression.operator === "||") {
-        return { ok: true, value: `${String(l.value)}${String(r.value)}`, sqlType: "text" };
-      }
-      if (typeof l.value !== "number" || typeof r.value !== "number") {
-        return { ok: false, mayError: true };
-      }
-      if ((expression.operator === "/" || expression.operator === "%") && r.value === 0) {
-        return { ok: false, mayError: true };
-      }
-      const sqlType = combinedNumericSqlType(l.sqlType, r.sqlType, expression.integer === true);
-      const isInt2 = sqlType === "int2";
-      const isInt4 = sqlType === "int4";
-      const isInt = isInt2 || isInt4 || sqlType === "int8";
-      let result: number;
-      if (expression.operator === "+") result = l.value + r.value;
-      else if (expression.operator === "-") result = l.value - r.value;
-      else if (expression.operator === "*") result = l.value * r.value;
-      else if (expression.operator === "/") {
-        if (isInt) {
-          if (isInt2 && l.value === -32768 && r.value === -1) return { ok: false, mayError: true };
-          if (isInt4 && l.value === INT32_MIN && r.value === -1) {
-            return { ok: false, mayError: true };
-          }
-          result = Math.trunc(l.value / r.value);
-        } else {
-          result = l.value / r.value;
+        if (l.val.kind === "text" && r.val.kind === "text") {
+          return {
+            ok: true,
+            val: { kind: "text", value: `${l.val.value}${r.val.value}`, sqlType: "text" },
+          };
         }
-      } else {
-        result = l.value % r.value;
+        return { ok: false, mayError: false };
       }
-      if (sqlType === "float4") result = Math.fround(result);
-      if (!Number.isFinite(result)) return { ok: false, mayError: true };
-      if (isInt2 && (result < -32768 || result > 32767)) return { ok: false, mayError: true };
-      if (isInt4 && (result < INT32_MIN || result > INT32_MAX)) {
+      const sqlType = binaryNumericSqlType(l.val.sqlType, r.val.sqlType, expression.operator);
+      if (sqlType === undefined) {
+        // `%` on float4/float8 is a PostgreSQL operator error (`42883`).
+        if (expression.operator === "%" && (l.val.kind === "float" || r.val.kind === "float")) {
+          return { ok: false, mayError: true };
+        }
+        return { ok: false, mayError: false };
+      }
+      if (sqlType === "int2" || sqlType === "int4" || sqlType === "int8") {
+        if (l.val.kind !== "int" || r.val.kind !== "int") return { ok: false, mayError: false };
+        const a = l.val.value;
+        const b = r.val.value;
+        if ((expression.operator === "/" || expression.operator === "%") && b === 0n) {
+          return { ok: false, mayError: true };
+        }
+        let out: bigint;
+        if (expression.operator === "+") out = a + b;
+        else if (expression.operator === "-") out = a - b;
+        else if (expression.operator === "*") out = a * b;
+        else if (expression.operator === "/") out = a / b;
+        else out = a % b;
+        if (!intFitsType(out, sqlType)) return { ok: false, mayError: true };
+        return { ok: true, val: { kind: "int", value: out, sqlType } };
+      }
+      if (sqlType === "numeric") {
+        const a = toExactDecimal(l.val);
+        const b = toExactDecimal(r.val);
+        if (a === undefined || b === undefined) return { ok: false, mayError: false };
+        if (expression.operator === "+" || expression.operator === "-") {
+          const scale = Math.max(a.scale, b.scale);
+          if (scale - Math.min(a.scale, b.scale) > EXACT_DEC_MAX_DIGITS) {
+            return { ok: false, mayError: false };
+          }
+          const ac = a.coeff * 10n ** BigInt(scale - a.scale);
+          const bc = b.coeff * 10n ** BigInt(scale - b.scale);
+          return {
+            ok: true,
+            val: {
+              kind: "numeric",
+              value: { coeff: expression.operator === "+" ? ac + bc : ac - bc, scale },
+              sqlType: "numeric",
+            },
+          };
+        }
+        if (expression.operator === "*") {
+          const scale = a.scale + b.scale;
+          if (scale > EXACT_DEC_MAX_DIGITS) return { ok: false, mayError: false };
+          return {
+            ok: true,
+            val: {
+              kind: "numeric",
+              value: { coeff: a.coeff * b.coeff, scale },
+              sqlType: "numeric",
+            },
+          };
+        }
+        if (b.coeff === 0n) return { ok: false, mayError: true };
+        if (expression.operator === "/") {
+          const q = divideExactDecimal(a, b);
+          if (q === undefined) return { ok: false, mayError: false };
+          return { ok: true, val: { kind: "numeric", value: q, sqlType: "numeric" } };
+        }
+        const scale = Math.max(a.scale, b.scale);
+        if (scale - Math.min(a.scale, b.scale) > EXACT_DEC_MAX_DIGITS) {
+          return { ok: false, mayError: false };
+        }
+        const ac = a.coeff * 10n ** BigInt(scale - a.scale);
+        const bc = b.coeff * 10n ** BigInt(scale - b.scale);
+        return {
+          ok: true,
+          val: {
+            kind: "numeric",
+            value: { coeff: ac - (ac / bc) * bc, scale },
+            sqlType: "numeric",
+          },
+        };
+      }
+      // float4 or float8
+      const lf = convertConstantToSqlType(l.val, sqlType);
+      const rf = convertConstantToSqlType(r.val, sqlType);
+      if (!lf.ok || !rf.ok) {
+        return {
+          ok: false,
+          mayError: (!lf.ok && lf.mayError) || (!rf.ok && rf.mayError),
+        };
+      }
+      if (lf.val.kind !== "float" || rf.val.kind !== "float") {
+        return { ok: false, mayError: false };
+      }
+      const a = lf.val.value;
+      const b = rf.val.value;
+      if (expression.operator === "/" && b === 0) {
+        if (Number.isNaN(a)) {
+          return { ok: true, val: { kind: "float", value: Number.NaN, sqlType } };
+        }
         return { ok: false, mayError: true };
       }
-      let exactText: string | undefined;
-      if (
-        expression.operator === "*" &&
-        l.value === -1 &&
-        r.exactText !== undefined &&
-        sqlType === "numeric"
-      ) {
-        exactText = r.exactText.startsWith("-") ? r.exactText.slice(1) : `-${r.exactText}`;
+      const finiteInputs = Number.isFinite(a) && Number.isFinite(b);
+      let res: number;
+      if (expression.operator === "+") res = a + b;
+      else if (expression.operator === "-") res = a - b;
+      else if (expression.operator === "*") res = a * b;
+      else res = a / b;
+      if (sqlType === "float4") res = Math.fround(res);
+      if (finiteInputs) {
+        if (!Number.isFinite(res)) return { ok: false, mayError: true };
+        if (expression.operator === "*" && a !== 0 && b !== 0 && res === 0) {
+          return { ok: false, mayError: true };
+        }
+        if (expression.operator === "/" && a !== 0 && res === 0) {
+          return { ok: false, mayError: true };
+        }
       }
-      return {
-        ok: true,
-        value: result,
-        ...(sqlType === undefined ? {} : { sqlType }),
-        ...(exactText === undefined ? {} : { exactText }),
-      };
+      return { ok: true, val: { kind: "float", value: res, sqlType } };
     }
     case "call": {
       if (expression.name === "CAST") {
         const arg = expression.arguments[0];
         const target = expression.arguments[1];
         if (arg === undefined) return { ok: false, mayError: true };
+        const info = parseCastTarget(target);
+        if (info?.invalid === true) return { ok: false, mayError: true };
+        // Handle out-of-cap raw numeric literals (e.g. `1e-400::double precision` or `1e400::real`)
+        // directly so float overflow/underflow is still detected at plan time.
+        if (
+          info !== undefined &&
+          (info.sqlType === "float4" || info.sqlType === "float8") &&
+          arg.kind === "literal" &&
+          arg.exactText !== undefined
+        ) {
+          return parseFloatConstantText(arg.exactText, info.sqlType);
+        }
         const ev = tryEvalSafeConstant(arg, memo);
         if (!ev.ok) return ev;
-        const targetSqlType = castTargetSqlType(target);
-        if (ev.value === null) {
-          return targetSqlType === undefined
-            ? { ok: true, value: null }
-            : { ok: true, value: null, sqlType: targetSqlType };
-        }
-        if (targetSqlType !== undefined) {
-          const isIntTarget =
-            targetSqlType === "int2" || targetSqlType === "int4" || targetSqlType === "int8";
-          let num: number;
-          let exactText: string | undefined;
-          if (typeof ev.value === "number") {
-            if (!isIntTarget) {
-              num = targetSqlType === "float4" ? Math.fround(ev.value) : ev.value;
-              if (targetSqlType === "numeric" && ev.exactText !== undefined) {
-                exactText = ev.exactText;
-              }
-            } else if (ev.sqlType === "numeric" && ev.exactText !== undefined) {
-              num = roundDecimalStringToInt(ev.exactText);
-            } else if (ev.sqlType === "float4" || ev.sqlType === "float8") {
-              const floored = Math.floor(ev.value);
-              num =
-                ev.value - floored === 0.5
-                  ? floored % 2 === 0
-                    ? floored
-                    : floored + 1
-                  : Math.round(ev.value);
-            } else {
-              num = Math.sign(ev.value) * Math.floor(Math.abs(ev.value) + 0.5);
-            }
-          } else if (typeof ev.value === "string") {
-            const trimmed = ev.value.trim();
-            const pattern = isIntTarget ? /^[+-]?\d+$/ : /^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/;
-            if (!pattern.test(trimmed)) {
-              num = Number.NaN;
-            } else if (targetSqlType === "float4") {
-              num = Math.fround(Number(trimmed));
-            } else {
-              num = Number(trimmed);
-              if (targetSqlType === "numeric") exactText = trimmed;
-            }
-          } else {
-            num = Number.NaN;
-          }
-          if (!Number.isFinite(num)) return { ok: false, mayError: true };
-          if (targetSqlType === "int2" && (num < -32768 || num > 32767)) {
-            return { ok: false, mayError: true };
-          }
-          if (targetSqlType === "int4" && (num < INT32_MIN || num > INT32_MAX)) {
-            return { ok: false, mayError: true };
-          }
-          return {
-            ok: true,
-            value: num,
-            sqlType: targetSqlType,
-            ...(exactText === undefined ? {} : { exactText }),
-          };
-        }
-        return { ok: false, mayError: false };
+        if (info === undefined) return { ok: false, mayError: false };
+        return convertConstantToSqlType(ev.val, info.sqlType, info.precision, info.scale);
       }
       if (expression.name === "ABS" && expression.arguments[0] !== undefined) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
-        if (ev.value === null) return { ok: true, value: null };
-        if (typeof ev.value === "number") {
-          if (ev.sqlType === "int2" && ev.value === -32768) return { ok: false, mayError: true };
-          if (ev.sqlType === "int4" && ev.value === INT32_MIN) return { ok: false, mayError: true };
-          const absVal = Math.abs(ev.value);
-          const exactText =
-            ev.exactText !== undefined
-              ? ev.exactText.startsWith("-") || ev.exactText.startsWith("+")
-                ? ev.exactText.slice(1)
-                : ev.exactText
-              : undefined;
+        if (ev.val.kind === "null") return ev;
+        if (ev.val.kind === "int") {
+          const absVal = ev.val.value < 0n ? -ev.val.value : ev.val.value;
+          if (!intFitsType(absVal, ev.val.sqlType)) return { ok: false, mayError: true };
+          return { ok: true, val: { kind: "int", value: absVal, sqlType: ev.val.sqlType } };
+        }
+        if (ev.val.kind === "numeric") {
+          const absCoeff = ev.val.value.coeff < 0n ? -ev.val.value.coeff : ev.val.value.coeff;
           return {
             ok: true,
-            value: absVal,
-            ...(ev.sqlType === undefined ? {} : { sqlType: ev.sqlType }),
-            ...(exactText === undefined ? {} : { exactText }),
+            val: {
+              kind: "numeric",
+              value: { coeff: absCoeff, scale: ev.val.value.scale },
+              sqlType: "numeric",
+            },
+          };
+        }
+        if (ev.val.kind === "float") {
+          return {
+            ok: true,
+            val: { kind: "float", value: Math.abs(ev.val.value), sqlType: ev.val.sqlType },
           };
         }
         return { ok: false, mayError: false };
       }
       if (expression.name === "COALESCE") {
-        let selected: ConstantEval = { ok: true, value: null };
+        let selected: ConstantEval = { ok: true, val: { kind: "null" } };
         for (const arg of expression.arguments) {
           const ev = tryEvalSafeConstant(arg, memo);
           if (!ev.ok) return ev;
-          if (ev.value !== null) {
+          if (ev.val.kind !== "null") {
             selected = ev;
             break;
           }
         }
         const coalesceType = inferConstantSqlType(expression, memo);
-        if (coalesceType === undefined || coalesceType === selected.sqlType) return selected;
-        const value =
-          coalesceType === "float4" && typeof selected.value === "number"
-            ? Math.fround(selected.value)
-            : selected.value;
-        if (typeof value === "number" && !Number.isFinite(value)) {
-          return { ok: false, mayError: true };
-        }
-        return {
-          ok: true,
-          value,
-          sqlType: coalesceType,
-          ...(coalesceType === "numeric" && selected.exactText !== undefined
-            ? { exactText: selected.exactText }
-            : {}),
-        };
+        if (coalesceType === undefined) return { ok: false, mayError: false };
+        if (coalesceType === null || selected.val.sqlType === coalesceType) return selected;
+        return convertConstantToSqlType(selected.val, coalesceType);
       }
       if (expression.name === "SQRT" && expression.arguments[0] !== undefined) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
-        if (ev.value === null) return { ok: true, value: null };
-        if (typeof ev.value === "number" && ev.value < 0) return { ok: false, mayError: true };
+        if (ev.val.kind === "null") return ev;
+        if (
+          (ev.val.kind === "int" && ev.val.value < 0n) ||
+          (ev.val.kind === "numeric" && ev.val.value.coeff < 0n) ||
+          (ev.val.kind === "float" && ev.val.value < 0)
+        ) {
+          return { ok: false, mayError: true };
+        }
         return { ok: false, mayError: false };
       }
       if (
@@ -6396,8 +6985,14 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
       ) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
-        if (ev.value === null) return { ok: true, value: null };
-        if (typeof ev.value === "number" && ev.value <= 0) return { ok: false, mayError: true };
+        if (ev.val.kind === "null") return ev;
+        if (
+          (ev.val.kind === "int" && ev.val.value <= 0n) ||
+          (ev.val.kind === "numeric" && ev.val.value.coeff <= 0n) ||
+          (ev.val.kind === "float" && ev.val.value <= 0)
+        ) {
+          return { ok: false, mayError: true };
+        }
         return { ok: false, mayError: false };
       }
       if (
@@ -6410,21 +7005,54 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         if (!l.ok || !r.ok) {
           return { ok: false, mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError) };
         }
-        if (l.value === null || r.value === null) return { ok: true, value: null };
-        if (r.value === 0) return { ok: false, mayError: true };
-        if (typeof l.value === "number" && typeof r.value === "number") {
-          const out = expression.name === "DIV" ? Math.trunc(l.value / r.value) : l.value % r.value;
-          if (!Number.isFinite(out)) return { ok: false, mayError: true };
-          // PostgreSQL DIV(numeric, numeric) always returns NUMERIC; MOD inherits operand type.
-          const outType: ConstantSqlType | undefined =
-            expression.name === "DIV"
-              ? "numeric"
-              : combinedNumericSqlType(l.sqlType, r.sqlType, false);
-          return outType === undefined
-            ? { ok: true, value: out }
-            : { ok: true, value: out, sqlType: outType };
+        if (l.val.kind === "null" || r.val.kind === "null") {
+          return { ok: true, val: { kind: "null" } };
         }
-        return { ok: false, mayError: false };
+        if (l.val.kind === "float" || r.val.kind === "float") {
+          return { ok: false, mayError: true };
+        }
+        if (isZeroConstantValue(r.val)) return { ok: false, mayError: true };
+        if (expression.name === "DIV") {
+          const a = toExactDecimal(l.val);
+          const b = toExactDecimal(r.val);
+          if (a === undefined || b === undefined) return { ok: false, mayError: false };
+          const scale = Math.max(a.scale, b.scale);
+          if (scale - Math.min(a.scale, b.scale) > EXACT_DEC_MAX_DIGITS) {
+            return { ok: false, mayError: false };
+          }
+          const ac = a.coeff * 10n ** BigInt(scale - a.scale);
+          const bc = b.coeff * 10n ** BigInt(scale - b.scale);
+          return {
+            ok: true,
+            val: { kind: "numeric", value: { coeff: ac / bc, scale: 0 }, sqlType: "numeric" },
+          };
+        }
+        const outType = binaryNumericSqlType(l.val.sqlType, r.val.sqlType, "%");
+        if (outType === undefined) return { ok: false, mayError: false };
+        if (outType === "int2" || outType === "int4" || outType === "int8") {
+          if (l.val.kind !== "int" || r.val.kind !== "int") return { ok: false, mayError: false };
+          return {
+            ok: true,
+            val: { kind: "int", value: l.val.value % r.val.value, sqlType: outType },
+          };
+        }
+        const a = toExactDecimal(l.val);
+        const b = toExactDecimal(r.val);
+        if (a === undefined || b === undefined) return { ok: false, mayError: false };
+        const scale = Math.max(a.scale, b.scale);
+        if (scale - Math.min(a.scale, b.scale) > EXACT_DEC_MAX_DIGITS) {
+          return { ok: false, mayError: false };
+        }
+        const ac = a.coeff * 10n ** BigInt(scale - a.scale);
+        const bc = b.coeff * 10n ** BigInt(scale - b.scale);
+        return {
+          ok: true,
+          val: {
+            kind: "numeric",
+            value: { coeff: ac - (ac / bc) * bc, scale },
+            sqlType: "numeric",
+          },
+        };
       }
       return { ok: false, mayError: false };
     }
@@ -6445,19 +7073,29 @@ function tryEvalConstantBool(
   } else if (expr.kind === "not") {
     const inner = tryEvalConstantBool(expr.operand, memo);
     result = inner === undefined ? undefined : inner === null ? null : !inner;
-  } else if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
-    const l = tryEvalSafeConstant(expr.left, memo);
-    const r = tryEvalSafeConstant(expr.right, memo);
-    if (l.ok && r.ok) {
-      if (l.value === null || r.value === null) {
-        result = null;
-      } else if (typeof l.value === "number" && typeof r.value === "number") {
-        if (expr.operator === "=") result = l.value === r.value;
-        else if (expr.operator === "<>" || expr.operator === "!=") result = l.value !== r.value;
-        else if (expr.operator === "<") result = l.value < r.value;
-        else if (expr.operator === "<=") result = l.value <= r.value;
-        else if (expr.operator === ">") result = l.value > r.value;
-        else if (expr.operator === ">=") result = l.value >= r.value;
+  } else if (expr.kind === "condition") {
+    if (expr.operator === "IS NULL" || expr.operator === "IS NOT NULL") {
+      const ev = tryEvalSafeConstant(expr.left, memo);
+      if (ev.ok) {
+        result = expr.operator === "IS NULL" ? ev.val.kind === "null" : ev.val.kind !== "null";
+      }
+    } else if (STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
+      const l = tryEvalSafeConstant(expr.left, memo);
+      const r = tryEvalSafeConstant(expr.right, memo);
+      if (l.ok && r.ok) {
+        if (l.val.kind === "null" || r.val.kind === "null") {
+          result = null;
+        } else {
+          const cmp = compareConstantValues(l.val, r.val);
+          if (cmp !== undefined) {
+            if (expr.operator === "=") result = cmp === 0;
+            else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
+            else if (expr.operator === "<") result = cmp < 0;
+            else if (expr.operator === "<=") result = cmp <= 0;
+            else if (expr.operator === ">") result = cmp > 0;
+            else if (expr.operator === ">=") result = cmp >= 0;
+          }
+        }
       }
     }
   } else if (expr.kind === "logical") {
@@ -6474,8 +7112,9 @@ function tryEvalConstantBool(
     }
   } else if (expr.kind === "case") {
     const ev = tryEvalSafeConstant(expr, memo);
-    if (ev.ok && (typeof ev.value === "boolean" || ev.value === null)) {
-      result = ev.value;
+    if (ev.ok) {
+      if (ev.val.kind === "null") result = null;
+      else if (ev.val.kind === "bool") result = ev.val.value;
     }
   }
   memo.bools.set(expression, result);
@@ -6496,7 +7135,7 @@ function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEv
     for (const arg of expr.arguments) {
       if (hasConstantErrorCandidate(arg, memo)) return true;
       const ev = tryEvalSafeConstant(arg, memo);
-      if (ev.ok && ev.value !== null) return false;
+      if (ev.ok && ev.val.kind !== "null") return false;
     }
     return false;
   }
@@ -6538,7 +7177,7 @@ function isFoldableConstantUncached(expression: Expression, memo: ConstEvalMemo)
       if (ev.mayError) return false;
       if (expression.operator === "/" || expression.operator === "%") {
         const r = tryEvalSafeConstant(expression.right, memo);
-        if (!r.ok || typeof r.value !== "number" || r.value === 0) return false;
+        if (!r.ok || r.val.kind === "null" || isZeroConstantValue(r.val)) return false;
       }
       return (
         isFoldableConstant(expression.left, memo) && isFoldableConstant(expression.right, memo)
@@ -6563,7 +7202,7 @@ function isFoldableConstantUncached(expression: Expression, memo: ConstEvalMemo)
 
 function isConstantNull(expression: Expression, memo?: ConstEvalMemo): boolean {
   const ev = tryEvalSafeConstant(expression, memo ?? createConstEvalMemo());
-  return ev.ok && ev.value === null;
+  return ev.ok && ev.val.kind === "null";
 }
 
 function isAlwaysFalseOrNullOrBranch(expression: Expression, memo: ConstEvalMemo): boolean {
@@ -6576,15 +7215,17 @@ function isAlwaysFalseOrNullOrBranch(expression: Expression, memo: ConstEvalMemo
     }
     const l = tryEvalSafeConstant(expression.left, memo);
     const r = tryEvalSafeConstant(expression.right, memo);
-    if (l.ok && r.ok && typeof l.value === "number" && typeof r.value === "number") {
-      if (expression.operator === "=" && l.value !== r.value) return true;
-      if ((expression.operator === "<>" || expression.operator === "!=") && l.value === r.value) {
-        return true;
+    if (l.ok && r.ok) {
+      const cmp = compareConstantValues(l.val, r.val);
+      if (cmp !== undefined) {
+        if (expression.operator === "=" && cmp !== 0) return true;
+        if ((expression.operator === "<>" || expression.operator === "!=") && cmp === 0)
+          return true;
+        if (expression.operator === "<" && !(cmp < 0)) return true;
+        if (expression.operator === "<=" && !(cmp <= 0)) return true;
+        if (expression.operator === ">" && !(cmp > 0)) return true;
+        if (expression.operator === ">=" && !(cmp >= 0)) return true;
       }
-      if (expression.operator === "<" && !(l.value < r.value)) return true;
-      if (expression.operator === "<=" && !(l.value <= r.value)) return true;
-      if (expression.operator === ">" && !(l.value > r.value)) return true;
-      if (expression.operator === ">=" && !(l.value >= r.value)) return true;
     }
   }
   return false;
@@ -6599,9 +7240,26 @@ function collectOrBranches(expression: Expression, out: Expression[]): void {
   out.push(expression);
 }
 
+function foldedConstantKey(val: ConstantValue): string {
+  switch (val.kind) {
+    case "null":
+      return `const:null:${val.sqlType ?? ""}`;
+    case "bool":
+      return `const:bool:${String(val.value)}`;
+    case "text":
+      return `const:text:${JSON.stringify(val.value)}`;
+    case "int":
+      return `const:${val.sqlType}:${val.value.toString()}`;
+    case "numeric":
+      return `const:numeric:${val.value.coeff.toString()}:${String(val.value.scale)}`;
+    case "float":
+      return `const:${val.sqlType}:${Object.is(val.value, -0) ? "0" : String(val.value)}`;
+  }
+}
+
 function foldedOrBranchKey(expression: Expression, memo: ConstEvalMemo): string {
   const ev = tryEvalSafeConstant(expression, memo);
-  if (ev.ok) return `const:${ev.sqlType ?? typeof ev.value}:${String(ev.value)}`;
+  if (ev.ok) return foldedConstantKey(ev.val);
   if (expression.kind === "condition") {
     return `cond:${expression.operator}:${foldedOrBranchKey(expression.left, memo)}:${foldedOrBranchKey(expression.right, memo)}`;
   }
