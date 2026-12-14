@@ -1491,6 +1491,28 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 405::numeric(5, -1)::int)) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 404::numeric(5, -1)::int)) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 100000000000000000000 OR a.x = 100000000000000000000 OR a.x = 100000000000000000000 OR a.x = 100000000000000000001)) WHERE id = 1 RETURNING id, v",
+      // R20: mixed float comparisons convert exact operands to float8; float4/float8 -> numeric
+      // uses PG 6/15 significant digits; OR dedup preserves numeric typmods and signed zero;
+      // CASE/COALESCE handle `1 + NULL`, untyped string literals, and implicit float overflow/underflow.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 0.1::double precision = 0.1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 9007199254740993::bigint = 9007199254740992::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 0.1::real::numeric = 0.1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1.0000000000000002::double precision::numeric = 1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49997::real::numeric::int)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999994::double precision::numeric::int)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400.00 OR a.x = 400.00 OR a.x = 400.00 OR a.x = 400::numeric(5, 2))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(6, 2))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric OR a.x = 400::numeric OR a.x = 400::numeric OR a.x = 400::numeric(5, -1))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = COALESCE(400::numeric(5, 2), 1::numeric(6, 2)))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, 1 + NULL))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, '0'))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE 1 + NULL END)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE '0' END)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(1e-60, 0::real)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN true THEN 1e40 ELSE 0::real END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(1e-400, 0::double precision)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = 0::real)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = 0::double precision)) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
