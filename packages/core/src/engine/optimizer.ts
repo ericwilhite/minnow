@@ -7817,32 +7817,84 @@ function combineRoundDirs(
   return ra === rb ? ra : undefined;
 }
 
-/** Leading base-10000 digit of a magnitude (`1..9999`), matching PG `select_div_scale`. */
-function leadingNbaseDigit(mag: UnfoldedNumericMagnitude): number {
-  const mod = ((mag.exp10 % 4) + 4) % 4;
+/**
+ * Exact PostgreSQL base-10000 `(weight, firstDigit)` (`1 <= firstDigit <= 9999`), accounting for
+ * exact offsets at arbitrary exponent distances (including borrows across `10000^k` and carries
+ * across `10000^(k+1)`) and bounded negative rounding errors at exact digit boundaries.
+ */
+function nbaseWeightAndFirstDigit(mag: UnfoldedNumericMagnitude): {
+  readonly weight: number;
+  readonly firstDigit: number;
+} {
+  const w0 = Math.floor(mag.exp10 / 4);
+  const mod = mag.exp10 - 4 * w0;
   if (mag.exact !== undefined) {
+    const pMod = 10n ** BigInt(mod);
+    const scaledNum = mag.exact.num * pMod;
+    const den = mag.exact.den;
+    const q = Number(scaledNum / den);
+    const r = scaledNum - BigInt(q) * den;
     if (mag.offset !== undefined && mag.offset.num !== 0n) {
-      const diff = mag.exp10 - mag.offset.exp10;
-      if (diff >= 0 && diff <= 16) {
-        const pDiff = 10n ** BigInt(diff);
-        const pMod = 10n ** BigInt(mod);
-        const totalNum =
-          (mag.exact.num * mag.offset.den * pDiff + mag.offset.num * mag.exact.den) * pMod;
-        const totalDen = mag.exact.den * mag.offset.den * pDiff;
-        return Math.min(9999, Math.max(1, Number(totalNum / totalDen)));
+      const deltaExp = mag.offset.exp10 - 4 * w0;
+      if (deltaExp < 0) {
+        if (mag.offset.num < 0n) {
+          const borrows =
+            r === 0n ||
+            comparePositiveScaledRatios(-mag.offset.num, mag.offset.den, deltaExp, r, den, 0) > 0;
+          if (borrows) {
+            return q > 1 ? { weight: w0, firstDigit: q - 1 } : { weight: w0 - 1, firstDigit: 9999 };
+          }
+          return { weight: w0, firstDigit: q };
+        }
+        const carries =
+          comparePositiveScaledRatios(mag.offset.num, mag.offset.den, deltaExp, den - r, den, 0) >=
+          0;
+        if (carries) {
+          return q < 9999 ? { weight: w0, firstDigit: q + 1 } : { weight: w0 + 1, firstDigit: 1 };
+        }
+        return { weight: w0, firstDigit: q };
       }
+      if (deltaExp <= 16) {
+        const pDelta = 10n ** BigInt(deltaExp);
+        const totalNum = scaledNum * mag.offset.den + mag.offset.num * pDelta * den;
+        const totalDen = den * mag.offset.den;
+        if (totalNum > 0n) {
+          const lead = totalNum / totalDen;
+          if (lead >= 1n && lead < 10000n) {
+            return { weight: w0, firstDigit: Number(lead) };
+          }
+          const norm = normalizeExactRational(4 * w0, totalNum, totalDen);
+          if (norm !== undefined) {
+            const w = Math.floor(norm.exp10 / 4);
+            const m = norm.exp10 - 4 * w;
+            const d = Number((norm.rawNum * 10n ** BigInt(m)) / norm.rawDen);
+            return { weight: w, firstDigit: Math.min(9999, Math.max(1, d)) };
+          }
+        }
+      }
+    } else if (
+      mag.roundDir !== undefined &&
+      mag.roundDir < 0 &&
+      r === 0n &&
+      mag.roundErr !== undefined &&
+      errBoundStrictlyLessThanRatio(mag.roundErr, -4 * w0, 1n, 1n)
+    ) {
+      return q > 1 ? { weight: w0, firstDigit: q - 1 } : { weight: w0 - 1, firstDigit: 9999 };
     }
-    return Number((mag.exact.num * 10n ** BigInt(mod)) / mag.exact.den);
+    return { weight: w0, firstDigit: q };
   }
-  return Math.min(9999, Math.max(1, Math.floor(mag.mantissa * Math.pow(10, mod) + 1e-12)));
+  return {
+    weight: w0,
+    firstDigit: Math.min(9999, Math.max(1, Math.floor(mag.mantissa * Math.pow(10, mod) + 1e-12))),
+  };
 }
 
 /** Verbatim PostgreSQL 18 `select_div_scale` (`numeric.c:10189-10248`), always capped at 1000. */
 function pgSelectDivScale(lMag: UnfoldedNumericMagnitude, rMag: UnfoldedNumericMagnitude): number {
-  const weight1 = Math.floor(lMag.exp10 / 4);
-  const weight2 = Math.floor(rMag.exp10 / 4);
-  let qweight = weight1 - weight2;
-  if (leadingNbaseDigit(lMag) <= leadingNbaseDigit(rMag)) {
+  const lhs = nbaseWeightAndFirstDigit(lMag);
+  const rhs = nbaseWeightAndFirstDigit(rMag);
+  let qweight = lhs.weight - rhs.weight;
+  if (lhs.firstDigit <= rhs.firstDigit) {
     qweight -= 1;
   }
   const rscale = Math.max(16 - qweight * 4, lMag.rscale, rMag.rscale, 0);
@@ -9793,7 +9845,7 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
   if (expr.name === "SQRT" && expr.arguments.length === 1 && expr.arguments[0] !== undefined) {
     const inner = unfoldedNumericExpOrPowerMagnitude(expr.arguments[0], memo);
     if (inner === undefined || inner.negative) return undefined;
-    const innerWeight = Math.floor(inner.exp10 / 4);
+    const innerWeight = nbaseWeightAndFirstDigit(inner).weight;
     const sqrtScale = Math.min(
       NUMERIC_MAX_DIV_SCALE,
       Math.max(0, inner.rscale, 15 - 2 * innerWeight),
