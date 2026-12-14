@@ -639,6 +639,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "SELECT t.id, (SELECT MAX(x) FROM u WHERE u.k = t.id) AS a, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE id = 2",
       [2],
     );
+    await runParameterizedDiff(
+      "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE other = 2",
+      [2],
+    );
+    await runParameterizedDiff(
+      "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE j.other = 2",
+      [2],
+    );
 
     // 6. Post-LIMIT vs pre-LIMIT expression evaluation boundary, inner predicates, unmatched inner rows, and alias shadowing
     for (const limit of [2, -1] as const) {
@@ -675,6 +683,16 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.id = u.id AND 1 / (u.x - 100) = 0 WHERE u.k = t.id ORDER BY u.x OFFSET $1) RETURNING id, v",
       [-1],
     );
+    for (const limit of [0, -1] as const) {
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
+        [limit],
+      );
+    }
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x OFFSET $1) RETURNING id, v",
+      [-1],
+    );
     await runParameterizedDiff(
       "UPDATE t SET v = (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) WHERE id = 2 RETURNING id, v",
       [1],
@@ -703,8 +721,24 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT t.y + t.id FROM (SELECT x AS y FROM u t WHERE t.k = j.id ORDER BY x DESC LIMIT $1) t) = 303 RETURNING t.id",
       [1],
     );
-    // Unmatched inner row (99, 99, 900) must not trigger 22012 in inner WHERE predicate
-    {
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT s.y + k FROM (SELECT x AS y FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 301 RETURNING id",
+      [1],
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT s.y + s.id FROM (SELECT x AS y, id, k AS id FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 303 RETURNING id",
+      [1],
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT s.y + k FROM (SELECT x AS y FROM u a WHERE a.k = t.id AND a.id = 3) s) = 301 RETURNING id",
+      [],
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t WHERE (SELECT s.y + s.id FROM (SELECT x AS y, id, k AS id FROM u a WHERE a.k = t.id AND a.id = 3) s) = 303 RETURNING id",
+      [],
+    );
+    // Unmatched inner row (99, 99, 900) must not trigger 22012 in inner WHERE predicate (both plain and probeLifted)
+    for (const proj of ["x", "x + t.id"] as const) {
       const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
       await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
       try {
@@ -712,8 +746,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           await db.execute(stmt);
           await pg.exec(stmt);
         }
-        const sql =
-          "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 900) = 0 ORDER BY x LIMIT $1) RETURNING id, v";
+        const sql = `UPDATE t SET v = (SELECT ${proj} FROM u WHERE u.k = t.id AND 1 / (x - 900) = 0 ORDER BY x LIMIT $1) RETURNING id, v`;
         const minnowRes = await db.execute(sql, [1]);
         const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
           id: resultCell(minnowRes, r, 0),
@@ -722,7 +755,28 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         const pgRows = (
           (await pg.query(sql, [1])).rows as Array<{ id: number; v: number | null }>
         ).sort((a, b) => a.id - b.id);
-        expect(minnowRows).toEqual(pgRows);
+        expect(minnowRows, sql).toEqual(pgRows);
+      } finally {
+        await db.close();
+      }
+    }
+    // Joined sequence source must execute once (never cloned into correlation probes)
+    for (const limitClause of ["LIMIT 1", "LIMIT $1"] as const) {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+      try {
+        for (const stmt of ["CREATE SEQUENCE seq", ...schema]) {
+          await db.execute(stmt);
+          await pg.exec(stmt);
+        }
+        const sql = `DELETE FROM t USING (SELECT nextval('seq')::int AS other) j WHERE t.id = j.other AND (SELECT x FROM u WHERE u.k = t.id ORDER BY x ${limitClause}) IS NULL RETURNING t.id`;
+        const params = limitClause === "LIMIT $1" ? [1] : [];
+        const minnowRet = await db.execute(sql, params);
+        const pgRet = await pg.query(sql, params);
+        expect(minnowRet.rowCount, limitClause).toBe(pgRet.rows.length);
+        const minnowNext = await executeObjects(db, "SELECT nextval('seq')::int AS n");
+        const pgNext = (await pg.query("SELECT nextval('seq')::int AS n")).rows;
+        expect(minnowNext, limitClause).toEqual(pgNext);
       } finally {
         await db.close();
       }

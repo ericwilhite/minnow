@@ -53,7 +53,7 @@ import {
   type TableSource,
   transparentProjectionSource,
 } from "./query.js";
-import { isMinted, mint } from "./minted-names.js";
+import { isMinted, mint, NUL } from "./minted-names.js";
 import { foldBlockConstants } from "./optimizer-fold.js";
 
 /**
@@ -503,6 +503,9 @@ function runJoinScopeAndCorrelation(
     enclosingScopes: readonly ScopeInfo[],
     recordExprs: WeakSet<object>,
   ): void => {
+    // Synthetic correlation probes copy `block.base` while potentially retaining only a prefix
+    // of `block.joins`; the original outer block already validates its full recorded scopes.
+    if (block.sql === "(correlation probes)") return;
     const recorded = [...recordedJoinScopesOf(block), ...recordedJoinScopesOf(block.base)];
     if (recorded.length === 0) return;
     const allSources = [block.base, ...block.joins];
@@ -2242,10 +2245,53 @@ function collectOutsideQualifiers(
   }
 }
 
+function derivedOutputLabel(alias: string): string {
+  if (isMinted(alias)) return alias;
+  const nul = alias.indexOf(NUL);
+  return nul === -1 ? alias : alias.slice(0, nul);
+}
+
 function expressionHasUnqualifiedColumn(expression: Expression): boolean {
   if (expression.kind === "column") return !expression.reference.includes(".");
   if (expression.kind === "subquery" || expression.kind === "exists") return false;
   return childExpressions(expression).some(expressionHasUnqualifiedColumn);
+}
+
+function expressionHasUnresolvedDerivedColumn(
+  expression: Expression,
+  derivedLabels: ReadonlySet<string>,
+): boolean {
+  if (expression.kind === "column") {
+    return !expression.reference.includes(".") && !derivedLabels.has(expression.reference);
+  }
+  if (expression.kind === "subquery" || expression.kind === "exists") return false;
+  return childExpressions(expression).some((child) =>
+    expressionHasUnresolvedDerivedColumn(child, derivedLabels),
+  );
+}
+
+function blockHasUnresolvedDerivedScalar(block: CompiledQuery): boolean {
+  let found = false;
+  const visit = (expression: Expression): void => {
+    if (found) return;
+    if (expression.kind === "subquery") {
+      const inner = expression.block;
+      const derived = inner.base.derived;
+      const item = inner.select[0];
+      if (derived !== undefined && inner.select.length === 1 && item !== undefined) {
+        const labels = new Set(derived.select.map((s) => derivedOutputLabel(s.alias)));
+        if (expressionHasUnresolvedDerivedColumn(item.expression, labels)) {
+          found = true;
+          return;
+        }
+      }
+      return;
+    }
+    if (expression.kind === "exists") return;
+    for (const child of childExpressions(expression)) visit(child);
+  };
+  forEachBlockExpression(block, visit);
+  return found;
 }
 
 function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
@@ -2253,16 +2299,17 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
   nextAlias.probeJoinFloor = undefined;
   try {
     // In native lowering before `qualifyCorrelatedReferences`, defer decorrelation when outer
-    // WHERE predicates still hold unqualified names so correlation probes receive the qualified
-    // filters across top-level queries, self-joins, nested derived blocks, and UPDATE ... FROM.
+    // WHERE predicates still hold unqualified names or a scalar derived wrapper has an unresolved
+    // bare column, so correlation probes and derived-column checks see complete catalog scopes.
     if (
       declaredTypesActive() &&
       !nextAlias.resolvedNames &&
-      block.predicates.some(
+      (block.predicates.some(
         (predicate) =>
           expressionHasUnqualifiedColumn(predicate.left) ||
           expressionHasUnqualifiedColumn(predicate.right),
-      )
+      ) ||
+        blockHasUnresolvedDerivedScalar(block))
     ) {
       return;
     }
@@ -3286,7 +3333,7 @@ interface ScalarShape {
  * explicitly selected row into JSON. Row-affecting clauses remain on the deepest block, where
  * the probe rewrite can apply them once per outer key.
  */
-function scalarShape(inner: CompiledQuery): ScalarShape {
+function scalarShape(inner: CompiledQuery, resolvedNames = false): ScalarShape {
   const item = inner.select[0];
   if (inner.select.length !== 1 || item === undefined || item.expression.kind === "wildcard") {
     throw new TypeError("A scalar subquery must select exactly one column");
@@ -3324,7 +3371,7 @@ function scalarShape(inner: CompiledQuery): ScalarShape {
       ) {
         break;
       }
-      const inlined = inlineDerivedProjection(expression, rows.base.alias, derived);
+      const inlined = inlineDerivedProjection(expression, rows.base.alias, derived, resolvedNames);
       // Do not unwrap an aggregate derived block if the outer expression drops its aggregate
       // (e.g. `SELECT 42 FROM (SELECT MAX(x) ...) s`), which would lose the empty-input row.
       if (!hasAggregate(inlined)) {
@@ -3356,7 +3403,7 @@ function scalarShape(inner: CompiledQuery): ScalarShape {
     ) {
       break;
     }
-    expression = inlineDerivedProjection(expression, rows.base.alias, derived);
+    expression = inlineDerivedProjection(expression, rows.base.alias, derived, resolvedNames);
     rows = derived;
   }
   return {
@@ -3372,16 +3419,27 @@ function inlineDerivedProjection(
   expression: Expression,
   alias: string,
   derived: CompiledQuery,
+  resolvedNames = false,
 ): Expression {
   const rewrite = (node: Expression): Expression => {
     if (node.kind === "column") {
       const parts = node.reference.split(".");
       if (parts.length === 2 && parts[0] !== alias) return node;
       const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
-      const matches = derived.select.filter((item) => item.alias === name);
+      const matches = derived.select.filter((item) => derivedOutputLabel(item.alias) === name);
       if (matches.length === 1) return clonePlanTree(matches[0]?.expression ?? node);
-      if (parts.length === 2 && parts[0] === alias && matches.length === 0) {
-        throw new TypeError(`column ${alias}.${name} does not exist`);
+      if (matches.length > 1) {
+        throw new TypeError(`column reference "${name}" is ambiguous`);
+      }
+      if (
+        (parts.length === 2 && parts[0] === alias) ||
+        (parts.length === 1 && declaredTypesActive() && resolvedNames)
+      ) {
+        throw new TypeError(
+          parts.length === 2
+            ? `column ${alias}.${name} does not exist`
+            : `column ${name} does not exist`,
+        );
       }
       return node;
     }
@@ -3433,7 +3491,7 @@ function decorrelateGeneralScalar(
   nextAlias: NextAlias,
   forceProbeLifted = false,
 ): Expression {
-  const shape = scalarShape(inner);
+  const shape = scalarShape(inner, nextAlias.resolvedNames);
   const rows = shape.rows;
   if (rows.joins.some((join) => join.full === true)) {
     throw new TypeError(
@@ -3464,7 +3522,12 @@ function decorrelateGeneralScalar(
   const inlinedShapeExpression =
     shape.windowDerived === undefined
       ? shape.expression
-      : inlineDerivedProjection(shape.expression, shape.windowDerived.alias, rows);
+      : inlineDerivedProjection(
+          shape.expression,
+          shape.windowDerived.alias,
+          rows,
+          nextAlias.resolvedNames,
+        );
   const expressionOutside: string[] = [];
   const innerSourceAliases = new Set([rows.base.alias, ...rows.joins.map((join) => join.alias)]);
   if (shape.windowDerived === undefined) {
@@ -3587,10 +3650,20 @@ function decorrelateGeneralScalar(
     const parts = reference.split(".");
     if (parts.length === 2 && parts[0] !== wd.alias) return undefined;
     const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
-    const matches = rows.select.filter((item) => item.alias === name);
+    const matches = rows.select.filter((item) => derivedOutputLabel(item.alias) === name);
     if (matches.length === 1) return matches[0]?.expression;
-    if (parts.length === 2 && parts[0] === wd.alias && matches.length === 0) {
-      throw new TypeError(`column ${wd.alias}.${name} does not exist`);
+    if (matches.length > 1) {
+      throw new TypeError(`column reference "${name}" is ambiguous`);
+    }
+    if (
+      (parts.length === 2 && parts[0] === wd.alias) ||
+      (parts.length === 1 && declaredTypesActive() && nextAlias.resolvedNames)
+    ) {
+      throw new TypeError(
+        parts.length === 2
+          ? `column ${wd.alias}.${name} does not exist`
+          : `column ${name} does not exist`,
+      );
     }
     return undefined;
   };
@@ -3785,6 +3858,49 @@ function decorrelateGeneralScalar(
     }));
   };
 
+  const boundValidationFields = {
+    ...(boundCondition !== undefined && rows.limitParameter !== undefined
+      ? { limitValidationParameters: [rows.limitParameter] }
+      : {}),
+    ...(boundCondition !== undefined && rows.offsetParameter !== undefined
+      ? { offsetValidationParameters: [rows.offsetParameter] }
+      : {}),
+  };
+  const guardNestedBlockWithBound = (nested: CompiledQuery): CompiledQuery => {
+    if (boundCondition === undefined || nested.sql === "(correlation probes)") return nested;
+    return {
+      ...nested,
+      base: guardSourceWithBound(nested.base),
+      joins: guardInnerJoins(nested.joins),
+      predicates: guardInnerPredicates(nested.predicates, false),
+      ...boundValidationFields,
+    };
+  };
+  const guardSourceWithBound = <T extends TableSource>(source: T): T => {
+    if (boundCondition === undefined) return source;
+    if (source.derived !== undefined) {
+      return { ...source, derived: guardNestedBlockWithBound(source.derived) };
+    }
+    if (source.union !== undefined) {
+      return {
+        ...source,
+        union: {
+          ...source.union,
+          blocks: source.union.blocks.map(guardNestedBlockWithBound),
+        },
+      };
+    }
+    if (source.windowed !== undefined) {
+      return {
+        ...source,
+        windowed: {
+          ...source.windowed,
+          block: guardNestedBlockWithBound(source.windowed.block),
+        },
+      };
+    }
+    return source;
+  };
   const guardInnerJoins = (joins: readonly JoinPlan[]): JoinPlan[] => {
     if (boundCondition === undefined || joins.length === 0) return [...joins];
     const guardKey = (expr: Expression): Expression =>
@@ -3795,20 +3911,26 @@ function decorrelateGeneralScalar(
             branches: [{ when: clonePlanTree(boundCondition), then: expr }],
             otherwise: { kind: "literal", value: null },
           };
-    return joins.map((join) => ({
-      ...join,
-      left: guardKey(join.left),
-      right: guardKey(join.right),
-      ...(join.on === undefined
-        ? {}
-        : {
-            on: {
-              kind: "case" as const,
-              branches: [{ when: clonePlanTree(boundCondition), then: join.on }],
-              otherwise: { kind: "literal" as const, value: false },
-            },
-          }),
-    }));
+    return joins.map((join) => {
+      // Never wrap the synthetic correlation-probe join: its `on` must stay an extractable hash
+      // equi-join key so unmatched inner rows are dropped before inner predicates run.
+      if (join.alias === probesAlias) return join;
+      const guardedSource = guardSourceWithBound(join);
+      return {
+        ...guardedSource,
+        left: guardKey(guardedSource.left),
+        right: guardKey(guardedSource.right),
+        ...(guardedSource.on === undefined
+          ? {}
+          : {
+              on: {
+                kind: "case" as const,
+                branches: [{ when: clonePlanTree(boundCondition), then: guardedSource.on }],
+                otherwise: { kind: "literal" as const, value: false },
+              },
+            }),
+      };
+    });
   };
 
   const innerRowsAlias = nextAlias();
@@ -3852,17 +3974,9 @@ function decorrelateGeneralScalar(
       })),
       true,
     );
-    const boundValidationFields = {
-      ...(boundCondition !== undefined && rows.limitParameter !== undefined
-        ? { limitValidationParameters: [rows.limitParameter] }
-        : {}),
-      ...(boundCondition !== undefined && rows.offsetParameter !== undefined
-        ? { offsetValidationParameters: [rows.offsetParameter] }
-        : {}),
-    };
     rawRows = {
       sql: "(correlated scalar input rows)",
-      base: rows.base,
+      base: guardSourceWithBound(rows.base),
       joins: guardInnerJoins(rows.joins),
       select: [
         ...keys.map((key, index) => ({
@@ -3918,7 +4032,7 @@ function decorrelateGeneralScalar(
   } else {
     rawRows = {
       sql: "(correlated scalar input rows)",
-      base: rows.base,
+      base: guardSourceWithBound(rows.base),
       joins: guardInnerJoins(rows.joins),
       select: [
         ...(probeLifted ? probeReferences : keys.map((key) => key.inner)).map(
@@ -4715,20 +4829,63 @@ function outerProbePrefix(
       return index;
     });
   });
+  const expressionHasStatementScoped = (expression: Expression): boolean => {
+    if (expression.kind === "call" && isStatementScopedCall(expression.name)) return true;
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      return blockHasStatementScopedCall(expression.block);
+    }
+    return childExpressions(expression).some(expressionHasStatementScoped);
+  };
+  const joinHasStatementScoped = (join: JoinPlan): boolean => {
+    if (join.derived !== undefined && blockHasStatementScopedCall(join.derived)) return true;
+    if (join.union?.blocks.some(blockHasStatementScopedCall)) return true;
+    if (join.windowed !== undefined && blockHasStatementScopedCall(join.windowed.block))
+      return true;
+    if (
+      join.recursive !== undefined &&
+      (blockHasStatementScopedCall(join.recursive.base) ||
+        blockHasStatementScopedCall(join.recursive.step))
+    ) {
+      return true;
+    }
+    if (expressionHasStatementScoped(join.left) || expressionHasStatementScoped(join.right))
+      return true;
+    return join.on !== undefined && expressionHasStatementScoped(join.on);
+  };
+  const predicateAliases = new Set<string>();
+  for (const predicate of block.predicates) {
+    for (const alias of expressionAliases(predicate.left)) predicateAliases.add(alias);
+    for (const alias of expressionAliases(predicate.right)) predicateAliases.add(alias);
+  }
+  let lastFullJoin = -1;
   let lastFilteringJoin = -1;
+  let seenStatementScopedJoin = false;
   for (let k = 0; k < block.joins.length; k++) {
     const join = block.joins[k];
+    if (join === undefined) continue;
+    if (join.full === true) lastFullJoin = k + 1;
+    if (joinHasStatementScoped(join)) {
+      seenStatementScopedJoin = true;
+      continue;
+    }
+    // Never clone a volatile/sequence join (or anything past it) into `probes`, which would
+    // duplicate side effects like `nextval()`. Otherwise retain filtering user joins (INNER/SEMI/
+    // ANTI or a LEFT JOIN referenced by outer WHERE) so eliminated rows do not trigger 21000.
     if (
-      join?.full === true ||
-      (declaredTypesActive() &&
-        k < userSourceCount - 1 &&
-        (join?.kind === "inner" || join?.kind === "semi" || join?.kind === "anti"))
+      declaredTypesActive() &&
+      !seenStatementScopedJoin &&
+      k < userSourceCount - 1 &&
+      (join.kind === "inner" ||
+        join.kind === "semi" ||
+        join.kind === "anti" ||
+        predicateAliases.has(join.alias))
     ) {
       lastFilteringJoin = k + 1;
     }
   }
   const lastSource = Math.max(
     ...sourceIndexes,
+    lastFullJoin,
     lastFilteringJoin,
     Math.min(minLastSource, sources.length - 1),
   );
@@ -5686,6 +5843,7 @@ function pruneDerivedProjections(block: CompiledQuery): void {
     const kept = derived.select.filter(
       (item) =>
         referenced.has(item.alias) ||
+        referenced.has(derivedOutputLabel(item.alias)) ||
         orderReferences.has(item.alias) ||
         (item.expression.kind === "column" && orderReferences.has(item.expression.reference)),
     );
