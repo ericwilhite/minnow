@@ -1996,6 +1996,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * 180 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * 0.9) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * 9 * POWER(10.0, 4000) / (POWER(10.0, 5000) * 2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R59: retain a compact positive lowerBound alongside absorbed dual-offset products so later
+      // high-precision multiplications that exceed 100 hex digits still prove 22003 overflow.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.00000000000000000000000000000000000000000000000000000)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.0000000000000000000000000000000000000000000000000000000000000000000000000000000)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
