@@ -3716,6 +3716,34 @@ function copyCommaJoinBoundary(source: object, target: object): void {
   if (commaJoinBoundaries.has(source)) commaJoinBoundaries.add(target);
 }
 
+export interface RecordedJoinScope {
+  readonly expr: Expression;
+  readonly visibleAliases: readonly string[];
+}
+
+const recordedJoinScopesByOwner = new WeakMap<object, readonly RecordedJoinScope[]>();
+
+/** Records parse-time JOIN ON expressions with the exact FROM aliases visible before flattening. */
+export function recordJoinScopes(owner: object, scopes: readonly RecordedJoinScope[]): void {
+  if (scopes.length > 0) recordedJoinScopesByOwner.set(owner, scopes);
+}
+
+export function recordedJoinScopesOf(owner: object): readonly RecordedJoinScope[] {
+  return recordedJoinScopesByOwner.get(owner) ?? [];
+}
+
+function copyRecordedJoinScopes(source: object, target: object): void {
+  const scopes = recordedJoinScopesByOwner.get(source);
+  if (scopes === undefined) return;
+  recordedJoinScopesByOwner.set(
+    target,
+    scopes.map((scope) => ({
+      expr: cloneTreeValue(scope.expr) as Expression,
+      visibleAliases: [...scope.visibleAliases],
+    })),
+  );
+}
+
 export function clonePlanRoot<T>(value: T): T {
   return asTransientCopy(() => clonePlanTree(value));
 }
@@ -3776,6 +3804,7 @@ function cloneTreeValue(value: unknown): unknown {
   }
   copyMutationBaseExcludedJoins(value, copy);
   copyCommaJoinBoundary(value, copy);
+  copyRecordedJoinScopes(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);
@@ -6459,6 +6488,7 @@ export function foldIdentifierCase(
     if (pass.probing && pass.needed) return;
     forEachNestedBlock(block, rewriteBlock);
     const sources = [block.base, ...block.joins];
+    const aliasRenames = new Map<string, string>();
     for (const source of sources) {
       const plain =
         source.derived === undefined &&
@@ -6474,7 +6504,10 @@ export function foldIdentifierCase(
       }
       const aliasWasTable = source.alias === source.table;
       source.table = folded;
-      if (aliasWasTable) source.alias = folded;
+      if (aliasWasTable) {
+        aliasRenames.set(source.alias, folded);
+        source.alias = folded;
+      }
     }
     const foldReference = (reference: string): string | undefined => {
       const separator = reference.indexOf(".");
@@ -6549,6 +6582,20 @@ export function foldIdentifierCase(
       childExpressions(expression).forEach(rewrite);
     };
     forEachBlockExpression(block, rewrite);
+    for (const owner of [block, block.base]) {
+      const scopes = recordedJoinScopesOf(owner);
+      if (scopes.length === 0) continue;
+      for (const entry of scopes) rewrite(entry.expr);
+      if (!pass.probing && aliasRenames.size > 0) {
+        recordJoinScopes(
+          owner,
+          scopes.map((entry) => ({
+            expr: entry.expr,
+            visibleAliases: entry.visibleAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+          })),
+        );
+      }
+    }
     // A bare column's implicit output name is the folded name, as PostgreSQL's would be:
     // `SELECT ID` over `users` returns a column called `id`. A written alias (`a AS "A"`) is
     // the user's spelling and stays.
@@ -11224,7 +11271,9 @@ class Parser {
     if (!this.#isKeyword(keyword)) return undefined;
     this.#keyword(keyword);
     const groupConditions: Expression[] = [];
-    const { base, joins } = this.#joinedSources([], groupConditions);
+    const recordedScopes: RecordedJoinScope[] = [];
+    const { base, joins } = this.#joinedSources([], groupConditions, recordedScopes);
+    recordJoinScopes(base, recordedScopes);
     return { base, joins, predicates: groupConditions.flatMap(splitCondition) };
   }
 
@@ -11605,9 +11654,11 @@ class Parser {
     // ON conditions that join a parenthesized join group to the sources before it. An inner
     // join's condition filters the product, so they become WHERE predicates.
     const groupConditions: Expression[] = [];
+    const recordedScopes: RecordedJoinScope[] = [];
     if (this.#isKeyword("FROM")) {
       this.#keyword("FROM");
-      ({ base, joins } = this.#joinedSources(select, groupConditions));
+      ({ base, joins } = this.#joinedSources(select, groupConditions, recordedScopes));
+      recordJoinScopes(base, recordedScopes);
     } else {
       // A FROM-less SELECT evaluates its expressions over the one-row dual source.
       if (select.some((item) => item.expression.kind === "wildcard")) {
@@ -11890,11 +11941,14 @@ class Parser {
   #joinedSources(
     select: readonly SelectItem[],
     groupConditions: Expression[],
+    recordedScopes: RecordedJoinScope[],
   ): { base: TableSource; joins: JoinPlan[]; rightJoins: number } {
-    const first = this.#joinOperand(select, groupConditions);
+    const first = this.#joinOperand(select, groupConditions, recordedScopes);
     let base = first.base;
     const joins: JoinPlan[] = [...first.joins];
     let rightJoins = first.rightJoins;
+    let windowBase = first.base;
+    let windowAliases = [base.alias, ...first.joins.map((join) => join.alias)];
     while (
       this.#peek().text === "," ||
       this.#isKeyword("NATURAL") ||
@@ -11908,19 +11962,22 @@ class Parser {
       if (this.#punctuation(",")) {
         // F041-07: a comma between table references is a cross join, and in PostgreSQL starts a
         // fresh FROM-item scope (subsequent JOIN ... ON cannot see items before the comma).
-        const operand = this.#joinOperand(select, groupConditions);
+        const operand = this.#joinOperand(select, groupConditions, recordedScopes);
         const entry = crossJoinPlan(operand.base);
         markCommaJoinBoundary(entry);
         joins.push(entry, ...operand.joins);
         rightJoins += operand.rightJoins;
+        windowBase = operand.base;
+        windowAliases = [operand.base.alias, ...operand.joins.map((join) => join.alias)];
         continue;
       }
       if (this.#isKeyword("CROSS")) {
         this.#keyword("CROSS");
         this.#keyword("JOIN");
-        const operand = this.#joinOperand(select, groupConditions);
+        const operand = this.#joinOperand(select, groupConditions, recordedScopes);
         joins.push(crossJoinPlan(operand.base), ...operand.joins);
         rightJoins += operand.rightJoins;
+        windowAliases.push(operand.base.alias, ...operand.joins.map((join) => join.alias));
         continue;
       }
       let kind: JoinPlan["kind"] = "inner";
@@ -11948,7 +12005,7 @@ class Parser {
       }
       if (this.#isKeyword("OUTER")) this.#keyword("OUTER");
       this.#keyword("JOIN");
-      const operand = this.#joinOperand(select, groupConditions);
+      const operand = this.#joinOperand(select, groupConditions, recordedScopes);
       if (operand.group) {
         // Flattening keeps an inner join's answer: its ON filters the product. An outer,
         // NATURAL, or USING join reads the group as one side, which a flat chain cannot say.
@@ -11962,51 +12019,18 @@ class Parser {
         }
         this.#keyword("ON");
         const onCondition = this.#expression();
-        const flattened = [crossJoinPlan(operand.base), ...operand.joins];
-        const lastJoin = flattened.at(-1);
-        if (lastJoin?.kind === "inner") {
-          if (lastJoin.on !== undefined) {
-            lastJoin.on = {
-              kind: "logical",
-              operator: "and",
-              left: lastJoin.on,
-              right: onCondition,
-            };
-          } else if (
-            lastJoin.left.kind === "literal" &&
-            lastJoin.left.value === null &&
-            lastJoin.right.kind === "literal" &&
-            lastJoin.right.value === null
-          ) {
-            if (onCondition.kind === "condition" && onCondition.operator === "=") {
-              lastJoin.left = onCondition.left;
-              lastJoin.right = onCondition.right;
-            } else {
-              lastJoin.on = onCondition;
-            }
-          } else {
-            lastJoin.on = {
-              kind: "logical",
-              operator: "and",
-              left: {
-                kind: "condition",
-                operator: "=",
-                left: lastJoin.left,
-                right: lastJoin.right,
-              },
-              right: onCondition,
-            };
-            lastJoin.left = { kind: "literal", value: null };
-            lastJoin.right = { kind: "literal", value: null };
-          }
-        } else {
-          groupConditions.push(onCondition);
-        }
-        joins.push(...flattened);
+        windowAliases.push(operand.base.alias, ...operand.joins.map((join) => join.alias));
+        recordedScopes.push({
+          expr: clonePlanTree(onCondition),
+          visibleAliases: [...windowAliases],
+        });
+        groupConditions.push(onCondition);
+        joins.push(crossJoinPlan(operand.base), ...operand.joins);
         rightJoins += operand.rightJoins;
         continue;
       }
       const source = operand.base;
+      windowAliases.push(source.alias);
       if (natural) {
         if (this.#isKeyword("ON") || this.#isKeyword("USING")) {
           throw new TypeError("A NATURAL join takes no ON or USING clause");
@@ -12030,7 +12054,13 @@ class Parser {
       const condition =
         using === undefined
           ? (this.#keyword("ON"), this.#expression())
-          : usingCondition(base.alias, source.alias, using);
+          : usingCondition(windowBase.alias, source.alias, using);
+      if (using === undefined) {
+        recordedScopes.push({
+          expr: clonePlanTree(condition),
+          visibleAliases: [...windowAliases],
+        });
+      }
       const merged = using === undefined ? {} : { using };
       if (condition.kind === "condition" && condition.operator === "=") {
         joins.push({
@@ -12092,11 +12122,12 @@ class Parser {
   #joinOperand(
     select: readonly SelectItem[],
     groupConditions: Expression[],
+    recordedScopes: RecordedJoinScope[],
   ): { base: TableSource; joins: JoinPlan[]; rightJoins: number; group: boolean } {
     const next = this.#peek();
     if (next.kind === "punctuation" && next.text === "(" && this.#parenthesizedJoinAhead()) {
       this.#expectPunctuation("(");
-      const inner = this.#joinedSources(select, groupConditions);
+      const inner = this.#joinedSources(select, groupConditions, recordedScopes);
       this.#expectPunctuation(")");
       // PostgreSQL lets an alias rename a whole group; the flat chain has no name for one.
       if (this.#sourceAlias() !== undefined) {

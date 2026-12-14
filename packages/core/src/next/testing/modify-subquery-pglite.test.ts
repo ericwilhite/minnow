@@ -998,4 +998,111 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R7 gaps: NATURAL outer ON, parse-time parenthesized/comma join scopes, USING across comma, and USING wildcard output columns", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+    // P0-1: NATURAL JOIN inside parenthesized join keeps outer `ON 1 = 0` intact (deletes 0 rows).
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT u.id FROM u JOIN (t b NATURAL JOIN u2 c) ON 1 = 0) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    // P1 #3: `u, u2 c JOIN t b USING(id)` resolves USING against `c` (current comma window), not `u`.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING u, u2 c JOIN t b USING (id) RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    // P1 #4: `(SELECT * FROM u JOIN u2 USING(id)) s JOIN t b ON v = 10` computes exact USING output columns.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT * FROM u JOIN u2 USING (id)) s JOIN t b ON v = 10 WHERE t.id = s.k RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT * FROM u JOIN u2 USING (id)) s JOIN t b ON v = 10 WHERE t.id = s.k RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      for (const [sql, expectedState] of [
+        // P0-2: parenthesized LEFT JOIN outer ON referencing mutation target `t` -> 42P01.
+        [
+          "DELETE FROM t USING u JOIN (t b LEFT JOIN u2 c ON c.key2 = b.id) ON t.id = b.id RETURNING t.id",
+          "42P01",
+        ],
+        [
+          "UPDATE t SET v = 99 FROM u JOIN (t b LEFT JOIN u2 c ON c.key2 = b.id) ON t.id = b.id RETURNING t.id",
+          "42P01",
+        ],
+        // P0-3: inner parenthesized JOIN ON referencing outer `u` / bare `k` -> 42P01 / 42703.
+        [
+          "DELETE FROM t USING u JOIN (t b JOIN u2 c ON u.k = b.id) ON u.id = b.id RETURNING t.id",
+          "42P01",
+        ],
+        [
+          "DELETE FROM t USING u JOIN (t b JOIN u2 c ON k = b.id) ON u.id = b.id RETURNING t.id",
+          "42703",
+        ],
+        [
+          "UPDATE t SET v = 99 FROM u JOIN (t b JOIN u2 c ON u.k = b.id) ON u.id = b.id RETURNING t.id",
+          "42P01",
+        ],
+        // P0-4: derived SELECT inside USING / UPDATE FROM with comma boundary violation -> 42P01 / 42703.
+        [
+          "DELETE FROM t USING (SELECT u.id FROM u, u2 c JOIN t b ON u.k = b.id) s WHERE t.id = s.id RETURNING t.id",
+          "42P01",
+        ],
+        [
+          "DELETE FROM t USING (SELECT u.id FROM u, u2 c JOIN t b ON k = b.id) s WHERE t.id = s.id RETURNING t.id",
+          "42703",
+        ],
+        [
+          "UPDATE t SET v = 99 FROM (SELECT u.id FROM u, u2 c JOIN t b ON u.k = b.id) s WHERE t.id = s.id RETURNING t.id",
+          "42P01",
+        ],
+        // Top-level SELECT comma boundary violation -> 42P01.
+        ["SELECT u.id FROM u, u2 c JOIN t b ON u.k = b.id", "42P01"],
+      ] as const) {
+        await expect(
+          pg.query(sql),
+          `pg should reject ${expectedState}: ${sql}`,
+        ).rejects.toMatchObject({
+          code: expectedState,
+        });
+        await expect(
+          db.execute(sql),
+          `minnow should reject ${expectedState}: ${sql}`,
+        ).rejects.toMatchObject({ sqlState: expectedState });
+      }
+
+      // Verify post-error table contents remain completely unchanged.
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

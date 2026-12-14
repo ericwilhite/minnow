@@ -37,7 +37,11 @@ import {
   blockHasSubqueries,
   prepareColumnarShape,
 } from "../../engine/query.js";
-import { optimizeNativePlan, qualifyCorrelatedReferences } from "../../engine/optimizer.js";
+import {
+  optimizeNativePlan,
+  qualifyCorrelatedReferences,
+  validateRecordedJoinScopes,
+} from "../../engine/optimizer.js";
 import type { CompiledQuery } from "../../plan/model.js";
 
 /** The catalog facts the passes read, derived once per (catalog version) and cached. */
@@ -233,6 +237,7 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
   };
   if (front.views.size > 0) plan = expandViewSources(plan, viewBody);
   bindQuotedIdentifiers(plan, columnsOf);
+  validateRecordedJoinScopes(plan, front.columns);
   const rowLocking = expandedRowLock(
     parsed,
     bodies.values(),

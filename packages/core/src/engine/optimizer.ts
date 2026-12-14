@@ -37,6 +37,7 @@ import {
   mutationBaseExcludedJoinCount,
   parseQuantified,
   recordDiscardedExists,
+  recordedJoinScopesOf,
   scalarFunctionNames,
   splitCondition,
   statementDatetimeNames,
@@ -139,8 +140,30 @@ export function qualifyCorrelatedReferences(
   plan: CompiledQuery,
   tableColumns: ReadonlyMap<string, readonly string[]>,
 ): CompiledQuery {
-  if (!blockHasSubqueries(plan) && mutationBaseExcludedJoinCount(plan) === 0) return plan;
-  const qualified = clonePlanRoot(plan);
+  return runJoinScopeAndCorrelation(plan, tableColumns, false);
+}
+
+/**
+ * Validates parse-time lexical JOIN ON scopes across every block in the query (top-level,
+ * derived tables, CTEs, subqueries, unions, windowed, recursive) regardless of whether the
+ * query contains subqueries.
+ */
+export function validateRecordedJoinScopes(
+  plan: CompiledQuery,
+  tableColumns: ReadonlyMap<string, readonly string[]>,
+): void {
+  runJoinScopeAndCorrelation(plan, tableColumns, true);
+}
+
+function runJoinScopeAndCorrelation(
+  plan: CompiledQuery,
+  tableColumns: ReadonlyMap<string, readonly string[]>,
+  scopesOnly: boolean,
+): CompiledQuery {
+  if (!scopesOnly && !blockHasSubqueries(plan) && mutationBaseExcludedJoinCount(plan) === 0) {
+    return plan;
+  }
+  const qualified = scopesOnly ? plan : clonePlanRoot(plan);
   const changedReferences: string[] = [];
   interface ScopeInfo {
     readonly byColumn: ReadonlyMap<string, readonly string[]>;
@@ -149,9 +172,6 @@ export function qualifyCorrelatedReferences(
     readonly merged: ReadonlySet<string>;
   }
   const blockOutputColumns = (block: CompiledQuery): readonly string[] | undefined => {
-    if (block.joins.some((join) => join.natural === true || join.using !== undefined)) {
-      if (block.select.some((item) => item.expression.kind === "wildcard")) return undefined;
-    }
     const out: string[] = [];
     for (const item of block.select) {
       if (item.expression.kind !== "wildcard") {
@@ -159,15 +179,41 @@ export function qualifyCorrelatedReferences(
         continue;
       }
       const qualifier = item.expression.table;
-      const sources = [block.base, ...block.joins];
-      const targets =
-        qualifier === undefined ? sources : sources.filter((source) => source.alias === qualifier);
-      if (targets.length === 0) return undefined;
-      for (const target of targets) {
+      if (qualifier !== undefined) {
+        const target = [block.base, ...block.joins].find((source) => source.alias === qualifier);
+        if (target === undefined) return undefined;
         const cols = outputColumns(target);
         if (cols === undefined) return undefined;
         out.push(...cols);
+        continue;
       }
+      // Unqualified `*`: compute PostgreSQL's exact output column list across USING/NATURAL joins.
+      let cols: readonly string[] | undefined = outputColumns(block.base);
+      if (cols === undefined) return undefined;
+      for (const join of block.joins) {
+        const rightCols: readonly string[] | undefined = outputColumns(join);
+        if (rightCols === undefined) return undefined;
+        if (join.using !== undefined) {
+          const merged = new Set(join.using);
+          cols = [
+            ...join.using,
+            ...cols.filter((col) => !merged.has(col)),
+            ...rightCols.filter((col) => !merged.has(col)),
+          ];
+        } else if (join.natural === true) {
+          const rightSet = new Set(rightCols);
+          const shared: string[] = cols.filter((col) => rightSet.has(col));
+          const merged = new Set(shared);
+          cols = [
+            ...shared,
+            ...cols.filter((col) => !merged.has(col)),
+            ...rightCols.filter((col) => !merged.has(col)),
+          ];
+        } else {
+          cols = [...cols, ...rightCols];
+        }
+      }
+      out.push(...cols);
     }
     return out;
   };
@@ -270,11 +316,31 @@ export function qualifyCorrelatedReferences(
    * sources visible at that join step, rejecting forward references to later joins and illegal
    * references to a mutation target in FROM/USING joins.
    */
+  const validateBlockRecordedScopes = (
+    block: CompiledQuery,
+    enclosingScopes: readonly ScopeInfo[],
+  ): void => {
+    const recorded = [...recordedJoinScopesOf(block), ...recordedJoinScopesOf(block.base)];
+    if (recorded.length === 0) return;
+    const allSources = [block.base, ...block.joins];
+    for (const entry of recorded) {
+      const visibleSet = new Set(entry.visibleAliases);
+      const visibleSources = allSources.filter((source) => visibleSet.has(source.alias));
+      const visibleJoins = block.joins.filter((join) => visibleSet.has(join.alias));
+      const joinScope = sourcesScope(visibleSources, visibleJoins);
+      const forbiddenAliases = new Set<string>();
+      for (const source of allSources) {
+        if (!visibleSet.has(source.alias)) forbiddenAliases.add(source.alias);
+      }
+      validateJoinOnScope(entry.expr, joinScope, enclosingScopes, forbiddenAliases);
+    }
+  };
   const validateBlockScope = (
     sub: CompiledQuery,
     subEnclosing: readonly ScopeInfo[],
     forbiddenAliases: ReadonlySet<string>,
   ): void => {
+    validateBlockRecordedScopes(sub, subEnclosing);
     const subScope = blockScope(sub);
     const subForbidden = new Set(forbiddenAliases);
     subForbidden.delete(sub.base.alias);
@@ -384,6 +450,34 @@ export function qualifyCorrelatedReferences(
   };
   const resolveBlock = (block: CompiledQuery, outerScopes: readonly ScopeInfo[]): ScopeInfo => {
     const local = blockScope(block);
+    validateBlockRecordedScopes(block, outerScopes);
+    if (scopesOnly) {
+      const visitExpr = (expression: Expression): void => {
+        if (expression.kind === "subquery" || expression.kind === "exists") {
+          resolveBlock(expression.block, [local, ...outerScopes]);
+          return;
+        }
+        if (expression.kind === "window") {
+          expression.partitionBy.forEach(visitExpr);
+          expression.orderBy.forEach((order) => visitExpr(order.expression));
+          if (expression.argument !== undefined) visitExpr(expression.argument);
+          return;
+        }
+        for (const child of childExpressions(expression)) visitExpr(child);
+      };
+      forEachBlockExpression(block, visitExpr);
+      for (const source of [block.base, ...block.joins]) {
+        const sourceOuter = source.lateral === true ? [local, ...outerScopes] : outerScopes;
+        if (source.derived !== undefined) resolveBlock(source.derived, sourceOuter);
+        source.union?.blocks.forEach((member) => resolveBlock(member, sourceOuter));
+        if (source.windowed !== undefined) resolveBlock(source.windowed.block, sourceOuter);
+        if (source.recursive !== undefined) {
+          resolveBlock(source.recursive.base, sourceOuter);
+          resolveBlock(source.recursive.step, sourceOuter);
+        }
+      }
+      return local;
+    }
     const makeRewrite = (currentScope: ScopeInfo, qualifySingleOwner: boolean) => {
       const rewrite = (expression: Expression): Expression => {
         if (expression.kind === "column" && !expression.reference.includes(".")) {

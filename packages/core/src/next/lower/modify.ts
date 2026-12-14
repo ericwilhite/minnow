@@ -20,12 +20,14 @@ import {
   isDeferredInsertExpression,
   isUpdateDefaultAssignment,
   markMutationBaseExcludedFromJoins,
+  recordedJoinScopesOf,
+  recordJoinScopes,
   type CompiledStatement,
   type InsertValue,
   type MutationSources,
   type ReturningItem,
 } from "../../engine/query.js";
-import { qualifyCorrelatedReferences } from "../../engine/optimizer.js";
+import { qualifyCorrelatedReferences, validateRecordedJoinScopes } from "../../engine/optimizer.js";
 import { isMergeNothingAction } from "../../engine/catalog-ddl-sources.js";
 import type {
   CompiledQuery,
@@ -675,10 +677,13 @@ function prepareMutationSubqueries(
         source.recursive !== undefined,
     );
   const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedSource;
+  if (sources !== undefined) {
+    recordJoinScopes(synthetic, recordedJoinScopesOf(sources.base));
+  }
   if (sources !== undefined && sources.joins.length > 0) {
     markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
-    // Validate FROM/USING JOIN ON lexical scope (excluding the mutation target) and qualify
-    // unambiguous bare column names before wildcard binding or optimization runs.
+    // Validate parse-time FROM/USING JOIN ON lexical scopes (excluding the mutation target)
+    // and qualify unambiguous bare column names before wildcard binding or optimization runs.
     const scoped = qualifyCorrelatedReferences(synthetic, frontEndCatalog(builder.catalog).columns);
     if (!needsPrepare) {
       return {
@@ -706,6 +711,7 @@ function prepareMutationSubqueries(
     };
   }
   if (!needsPrepare) {
+    validateRecordedJoinScopes(synthetic, frontEndCatalog(builder.catalog).columns);
     return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
   }
   markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
