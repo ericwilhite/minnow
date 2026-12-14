@@ -601,6 +601,93 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [limit, offset],
       );
     }
+
+    // 4. Typed NULL preservation when aggregate LIMIT 0 / positive OFFSET discards the row
+    for (const offset of [0, -1] as const) {
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT 0 OFFSET $1) RETURNING id, v",
+        [offset],
+      );
+    }
+
+    // 5. Top-level unqualified WHERE predicate filters correlation probes before MINNOW_SINGLE_VALUE
+    await runParameterizedDiff(
+      "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t WHERE id = 2",
+      [2],
+    );
+
+    // 6. Post-LIMIT expression evaluation (outer derived wrappers evaluate after LIMIT; same-block expressions evaluate before Sort/LIMIT)
+    for (const limit of [2, -1] as const) {
+      await runParameterizedDiff(
+        "SELECT id, (SELECT SUM(1 / (s.x - 100))::INT FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS sum_inv FROM t ORDER BY id",
+        [limit],
+      );
+    }
+    await runParameterizedDiff(
+      "SELECT id, (SELECT 1 / (s.x - 100) FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS inv FROM t ORDER BY id",
+      [1],
+    );
+    await runParameterizedDiff(
+      "SELECT id, (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) AS inv FROM t ORDER BY id",
+      [1],
+    );
+
+    // 7. JSON projection under LIMIT defers row-demanded CardinalityError (21000) on rows beyond LIMIT
+    await runParameterizedDiff(
+      "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 1",
+      [],
+    );
+    await runParameterizedDiff(
+      "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 2",
+      [],
+    );
+  });
+
+  it("refuses WITH TIES + OFFSET, nested correlated aggregate derived tables, and parameterized LATERAL bounds (0A000)", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 100), (2, 1, 100), (3, 1, 300), (4, 2, 400)",
+    ];
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      for (const stmt of schema) await db.execute(stmt);
+      for (const [sql, params] of [
+        [
+          "DELETE FROM t WHERE (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1 ROWS FETCH FIRST $2 ROWS WITH TIES) IS NULL RETURNING id",
+          [1, 2],
+        ],
+        [
+          "DELETE FROM t WHERE (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET 1 ROWS FETCH FIRST 2 ROWS WITH TIES) IS NULL RETURNING id",
+          [],
+        ],
+        [
+          "SELECT t.id, (SELECT COUNT(*) FROM (SELECT MAX(x) AS y FROM u WHERE u.k = t.id LIMIT $1) s) FROM t ORDER BY t.id",
+          [2],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
+          [-1],
+        ],
+      ] as const) {
+        await expect(
+          db.execute(sql, [...params] as never),
+          `should refuse with 0A000: ${sql}`,
+        ).rejects.toMatchObject({ sqlState: "0A000" });
+      }
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
   });
 
   it("validates nested subqueries, derived tables, aggregate shortcuts, and operator types inside EXISTS", async () => {

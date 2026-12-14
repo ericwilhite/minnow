@@ -14,7 +14,7 @@ import type { CompileContext } from "./kernels/compile.js";
 import type { ResultAllocator } from "./result-buffer.js";
 import { JsonExpressions } from "./json-expressions.js";
 import { JsonWorkspaceGrowth } from "./json-workspace.js";
-import { ExecutionError, rowValueError } from "./errors.js";
+import { CardinalityError, ExecutionError, rowValueError } from "./errors.js";
 import { JsonRecords } from "./json-records.js";
 import { ParameterCheckpoint } from "./parameter-checkpoint.js";
 import { TapeDirectory } from "./agg/hash-tape.js";
@@ -221,9 +221,12 @@ export class JsonPhaseOperator implements Operator {
   /** Only row data/value-size exceptions are delayed to their stream position. Cancellation, storage
    * faults, unsupported plans and admission failures always unwind immediately. */
   deferRowError(error: unknown): boolean {
-    if (!rowValueError(error)) return false;
+    if (!rowValueError(error) && !(error instanceof CardinalityError)) return false;
     if (this.#failedRow) return true;
-    this.#rowError = new ExecutionError(error.message, error.code, error.sqlState);
+    this.#rowError =
+      error instanceof CardinalityError
+        ? new CardinalityError()
+        : new ExecutionError(error.message, error.code, error.sqlState);
     this.#failedRow = true;
     this.#evaluator?.abort(error);
     return true;

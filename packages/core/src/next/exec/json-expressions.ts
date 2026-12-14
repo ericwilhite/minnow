@@ -253,10 +253,12 @@ export class JsonExpressions implements Operator, JsonHost {
             this.context.resolveInitPlan !== undefined
           ) {
             await this.context.resolveInitPlan(error.slot);
+            this.#check();
             continue;
           }
           if (error instanceof PendingSequenceError) {
             await error.wait;
+            this.#check();
             continue;
           }
           if (!(error instanceof JsonRequest)) throw error;
@@ -306,6 +308,7 @@ export class JsonExpressions implements Operator, JsonHost {
           }
         }
       for (;;) {
+        this.#check();
         try {
           if (this.#inner.push(this.#batch) === "blocked") await this.#inner.ready();
           break;
@@ -315,10 +318,12 @@ export class JsonExpressions implements Operator, JsonHost {
             this.context.resolveInitPlan !== undefined
           ) {
             await this.context.resolveInitPlan(error.slot);
+            this.#check();
             continue;
           }
           if (error instanceof PendingSequenceError) {
             await error.wait;
+            this.#check();
             continue;
           }
           if (!(error instanceof JsonRequest)) throw error;
