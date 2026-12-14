@@ -406,4 +406,164 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
   });
+
+  it("refuses LIMIT/OFFSET in top-level correlated ANY/ALL and parameterized LIMIT/OFFSET in correlated scalar subqueries", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+      "INSERT INTO u VALUES (1, 1, 10), (2, 2, 99), (3, 3, 30)",
+    ];
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      for (const stmt of schema) await db.execute(stmt);
+      for (const [sql, params] of [
+        ["DELETE FROM t WHERE v = ANY (SELECT x FROM u WHERE u.k = t.id LIMIT 0) RETURNING id", []],
+        [
+          "DELETE FROM t WHERE v = ALL (SELECT x FROM u WHERE u.k = t.id OFFSET 1) RETURNING id",
+          [],
+        ],
+        [
+          "DELETE FROM t WHERE v = ANY (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1) RETURNING id",
+          [],
+        ],
+        [
+          "DELETE FROM t WHERE v = ANY (SELECT x FROM u WHERE u.k = t.id LIMIT $1) RETURNING id",
+          [0],
+        ],
+        [
+          "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
+          [-1],
+        ],
+        [
+          "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id OFFSET $1) IS NULL RETURNING id",
+          [-1],
+        ],
+        [
+          "DELETE FROM t WHERE EXISTS (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1) RETURNING id",
+          [-1],
+        ],
+      ] as const) {
+        await expect(
+          db.execute(sql, [...params] as never),
+          `should refuse with 0A000: ${sql}`,
+        ).rejects.toMatchObject({ sqlState: "0A000" });
+      }
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+        { id: 4, v: 40 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("validates nested subqueries, derived tables, aggregate shortcuts, and operator types inside EXISTS", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20)",
+      "INSERT INTO u VALUES (1, 1, 10)",
+    ];
+    // Valid aggregate EXISTS, derived-table wildcard EXISTS, and 1/0 projection still match PGlite.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT COUNT(*) FROM u WHERE u.k = t.id) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT q.id FROM (SELECT * FROM u) q WHERE q.k = t.id) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      for (const [sql, expectedState] of [
+        [
+          "DELETE FROM t WHERE EXISTS (SELECT (SELECT missing) FROM u WHERE u.k = t.id) RETURNING id",
+          "42703",
+        ],
+        [
+          "DELETE FROM t WHERE EXISTS (SELECT (SELECT 1 FROM z) FROM u WHERE u.k = t.id) RETURNING id",
+          "42P01",
+        ],
+        [
+          "DELETE FROM t WHERE EXISTS (SELECT missing FROM (SELECT * FROM u) q WHERE q.k = t.id) RETURNING id",
+          "42703",
+        ],
+        [
+          "DELETE FROM t WHERE EXISTS (SELECT COUNT(*) FROM u WHERE missing = t.id) RETURNING id",
+          "42703",
+        ],
+        [
+          "DELETE FROM t WHERE EXISTS (SELECT COUNT(*) FROM z WHERE k = t.id) RETURNING id",
+          "42P01",
+        ],
+        [
+          "DELETE FROM t WHERE EXISTS (SELECT u.x + true FROM u WHERE u.k = t.id) RETURNING id",
+          "42883",
+        ],
+      ] as const) {
+        await expect(pg.query(sql), `pg should reject: ${sql}`).rejects.toThrow();
+        await expect(
+          db.execute(sql),
+          `minnow should reject (${expectedState}): ${sql}`,
+        ).rejects.toMatchObject({ sqlState: expectedState });
+      }
+      // Verify no rows were deleted by any invalid statement.
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("rejects forward join references in JOIN ON subqueries and preserves NULL-extended rows before FULL JOIN", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+      "INSERT INTO u VALUES (1, 1, 10), (2, 3, 30)",
+    ];
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      // Forward reference to later join alias `c` inside earlier JOIN ON EXISTS must fail with 42P01.
+      const fwdSql =
+        "DELETE FROM t USING u JOIN t b ON u.k = b.id AND EXISTS (SELECT 1 FROM t a WHERE a.id = c.id) JOIN t c ON c.id = b.id WHERE t.id = u.k RETURNING t.id";
+      await expect(pg.query(fwdSql)).rejects.toThrow();
+      await expect(db.execute(fwdSql)).rejects.toMatchObject({ sqlState: "42P01" });
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+        { id: 4, v: 40 },
+      ]);
+
+      // INNER JOIN ON (... AND EXISTS (...)) followed by FULL JOIN must preserve NULL-extended rows!
+      const fullJoinSql =
+        "SELECT u.id AS uid, b.id AS bid, c.id AS cid FROM u JOIN t b ON u.k = b.id AND EXISTS (SELECT 1 FROM t) FULL JOIN t c ON c.id = b.id ORDER BY c.id NULLS LAST, u.id NULLS LAST";
+      const minnowRows = await executeObjects(db, fullJoinSql);
+      const pgRows = (await pg.query(fullJoinSql)).rows;
+      expect(minnowRows).toEqual(pgRows);
+    } finally {
+      await db.close();
+    }
+  });
 });

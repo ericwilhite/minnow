@@ -15,6 +15,7 @@ import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import {
   blockHasSubqueries,
+  discardedExistsOf,
   isDefaultInsertValue,
   isDeferredInsertExpression,
   isUpdateDefaultAssignment,
@@ -50,7 +51,7 @@ import {
   type RelColumn,
   type TableRead,
 } from "./plan.js";
-import { lowerBlock } from "./query.js";
+import { lowerBlock, validateDiscardedExists } from "./query.js";
 import { defaultValue, generatedValue, rowScope, ruleColumns, tableRowScope } from "./rules.js";
 import { nullLiteral } from "./literals.js";
 import { snapshotReturningParameters } from "./returning-input.js";
@@ -640,6 +641,7 @@ function prepareMutationSubqueries(
   readonly sources: MutationSources | undefined;
   readonly extraJoins: readonly JoinPlan[];
   readonly assignments: ReadonlyArray<Update["assignments"][number]>;
+  readonly discardedExists: readonly CompiledQuery[];
 } {
   const baseJoins: JoinPlan[] =
     sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
@@ -662,7 +664,7 @@ function prepareMutationSubqueries(
     orderBy: [],
   };
   if (!blockHasSubqueries(synthetic)) {
-    return { predicates, sources, extraJoins: [], assignments };
+    return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
   }
   const prepared = prepareQuery(synthetic, builder.catalog);
   return {
@@ -677,6 +679,7 @@ function prepareMutationSubqueries(
             expression: prepared.select[index]?.expression ?? assignment.expression,
           },
     ),
+    discardedExists: discardedExistsOf(prepared),
   };
 }
 
@@ -700,6 +703,7 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
     builder,
     prepared.extraJoins,
   );
+  validateDiscardedExists(prepared.discardedExists, target.scope, builder);
   const scope = target.scope;
   const assigned: Array<{ def: ColumnDef; value: Typed }> = [];
   for (const assignment of updateAssignments) {
@@ -843,6 +847,7 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
     builder,
     prepared.extraJoins,
   );
+  validateDiscardedExists(prepared.discardedExists, target.scope, builder);
   const { returning, passthrough } = returningWithSources(statement, table, target, builder);
   const oldRow =
     returning === null

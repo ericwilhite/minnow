@@ -12,7 +12,7 @@ import { needsTypeAnalysis } from "../../engine/catalog-ddl-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
-import { isAggregateCall } from "../../engine/query.js";
+import { discardedExistsOf, isAggregateCall } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import { canImplicitlyCast, coerce, settle, type Typed } from "./coerce.js";
@@ -32,8 +32,8 @@ import {
   column,
   mapColumns,
   outputColumns,
+  PlanBuilder,
   type LoweredRel,
-  type PlanBuilder,
   type RelColumn,
 } from "./plan.js";
 
@@ -690,6 +690,57 @@ function expandWildcards(
   });
 }
 
+/**
+ * Binds and typechecks correlated EXISTS blocks whose projections or bodies were rewritten or
+ * shortcut by decorrelation, without emitting them into the runtime plan (so runtime errors
+ * such as `1/0` stay unevaluated while catalog/type errors like 42703, 42P01, 42883 fire).
+ */
+export function validateDiscardedExists(
+  blocks: readonly CompiledQuery[],
+  outerScope: Scope,
+  builder: PlanBuilder,
+  parentOuter?: OuterResolver,
+): void {
+  if (blocks.length === 0) return;
+  for (const existsBlock of blocks) {
+    const childState = {
+      ...builder.state,
+      volatile: false,
+      sequences: false,
+      window: undefined,
+    };
+    const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
+    if (builder.catalogDeclarations !== undefined) {
+      child.catalogDeclarations = builder.catalogDeclarations;
+    }
+    for (const [name, wt] of builder.workTables) child.workTables.set(name, wt);
+    // Bind outer correlated columns as typed parameter slots on `child` so `lowerBlock` can build
+    // the full relation and typecheck every expression without referencing foreign virtual indices.
+    const boundOuter = new Map<string, Typed>();
+    const resolver: OuterResolver = Object.assign(
+      (reference: string) => {
+        const cached = boundOuter.get(reference);
+        if (cached !== undefined) return cached;
+        const outerTyped = outerScope.column(reference) ?? parentOuter?.(reference);
+        if (outerTyped === undefined) return undefined;
+        const slot = child.slot(outerTyped.expr.type);
+        const bound: Typed = {
+          ...outerTyped,
+          expr: { op: "param", slot, type: outerTyped.expr.type },
+        };
+        boundOuter.set(reference, bound);
+        return bound;
+      },
+      {
+        knowsQualifier: (qualifier: string) =>
+          outerScope.knowsQualifier?.(qualifier) === true ||
+          parentOuter?.knowsQualifier?.(qualifier) === true,
+      },
+    );
+    lowerBlock(existsBlock, child, resolver);
+  }
+}
+
 /** One query block as a relation with named output columns. */
 export function lowerBlock(
   block: CompiledQuery,
@@ -713,6 +764,7 @@ export function lowerBlock(
     ...(outer === undefined ? {} : { outer }),
     lowerBlock,
   });
+  validateDiscardedExists(discardedExistsOf(block), from.scope, builder, outer);
   const source = from.scope;
   const select = expandWildcards(block.select, from);
   const lowerWhere = () =>

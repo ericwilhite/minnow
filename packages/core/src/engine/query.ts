@@ -3663,6 +3663,26 @@ function bitCount(mask: number): number {
   return count;
 }
 
+const discardedExistsByBlock = new WeakMap<object, CompiledQuery[]>();
+
+/** Records an EXISTS subquery whose projection or body was rewritten/shortcut by decorrelation
+ * so native lowering still binds and typechecks it without executing it. */
+export function recordDiscardedExists(owner: CompiledQuery, existsBlock: CompiledQuery): void {
+  if (!recordDeclaredTypes) return;
+  const list = discardedExistsByBlock.get(owner);
+  if (list === undefined) discardedExistsByBlock.set(owner, [existsBlock]);
+  else list.push(existsBlock);
+}
+
+export function discardedExistsOf(owner: CompiledQuery): readonly CompiledQuery[] {
+  return discardedExistsByBlock.get(owner) ?? [];
+}
+
+function copyDiscardedExists(source: object, target: object): void {
+  const list = discardedExistsByBlock.get(source);
+  if (list !== undefined) discardedExistsByBlock.set(target, [...list]);
+}
+
 export function clonePlanRoot<T>(value: T): T {
   return asTransientCopy(() => clonePlanTree(value));
 }
@@ -3717,7 +3737,10 @@ function cloneTreeValue(value: unknown): unknown {
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
-  if (recordDeclaredTypes) copyCatalogDeclarations(value, copy);
+  if (recordDeclaredTypes) {
+    copyCatalogDeclarations(value, copy);
+    copyDiscardedExists(value, copy);
+  }
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);

@@ -34,6 +34,7 @@ import {
   mapBlockExpressions,
   mapChildExpressions,
   parseQuantified,
+  recordDiscardedExists,
   scalarFunctionNames,
   splitCondition,
   statementDatetimeNames,
@@ -148,17 +149,32 @@ export function qualifyCorrelatedReferences(
   const outputColumns = (source: TableSource): readonly string[] | undefined => {
     if (isNoFromSource(source)) return [];
     if (source.columnAliases !== undefined) return source.columnAliases;
-    if (source.derived !== undefined) return source.derived.select.map(({ alias }) => alias);
+    if (source.derived !== undefined) {
+      if (source.derived.select.some((item) => item.expression.kind === "wildcard")) {
+        return undefined;
+      }
+      return source.derived.select.map(({ alias }) => alias);
+    }
     if (source.union !== undefined) {
-      return source.union.blocks[0]?.select.map(({ alias }) => alias) ?? [];
+      const first = source.union.blocks[0];
+      if (first === undefined || first.select.some((item) => item.expression.kind === "wildcard")) {
+        return undefined;
+      }
+      return first.select.map(({ alias }) => alias);
     }
     if (source.windowed !== undefined) {
+      if (source.windowed.block.select.some((item) => item.expression.kind === "wildcard")) {
+        return undefined;
+      }
       return [
         ...source.windowed.block.select.map(({ alias }) => alias),
         ...source.windowed.windows.map(({ alias }) => alias),
       ];
     }
     if (source.recursive !== undefined) {
+      if (source.recursive.base.select.some((item) => item.expression.kind === "wildcard")) {
+        return undefined;
+      }
       return source.recursive.base.select.map(({ alias }) => alias);
     }
     return tableColumns.get(source.table);
@@ -1250,20 +1266,63 @@ function blockHasStatementScopedCall(block: CompiledQuery): boolean {
   return found;
 }
 
+function collectOutsideQualifiers(
+  expression: Expression,
+  shadowed: ReadonlySet<string>,
+  out: Set<string>,
+): void {
+  if (expression.kind === "column") {
+    const dot = expression.reference.indexOf(".");
+    if (dot !== -1) {
+      const alias = expression.reference.slice(0, dot);
+      if (!shadowed.has(alias)) out.add(alias);
+    }
+    return;
+  }
+  if (expression.kind === "subquery" || expression.kind === "exists") {
+    const innerShadowed = new Set(shadowed);
+    innerShadowed.add(expression.block.base.alias);
+    for (const join of expression.block.joins) innerShadowed.add(join.alias);
+    forEachBlockExpression(expression.block, (child) =>
+      collectOutsideQualifiers(child, innerShadowed, out),
+    );
+    return;
+  }
+  for (const child of childExpressions(expression)) {
+    collectOutsideQualifiers(child, shadowed, out);
+  }
+}
+
 function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
   const outerFloor = nextAlias.probeJoinFloor;
   nextAlias.probeJoinFloor = undefined;
   try {
     const originalJoinCount = block.joins.length;
     const scope = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
-    // An INNER JOIN ON condition containing a subquery is equivalent to a WHERE conjunct; hoisting
-    // it before predicate decorrelation lets EXISTS/IN/scalar subqueries decorrelate cleanly and
-    // keeps decorrelated joins visible in scope.
-    for (const join of block.joins) {
-      if (join.kind === "inner" && join.on !== undefined && expressionHasAnySubquery(join.on)) {
-        block.predicates.push(...splitAndConditionToPredicates(join.on));
-        delete join.on;
+    // An INNER JOIN ON condition containing a subquery can be hoisted into WHERE only when:
+    // 1. No subsequent RIGHT or FULL join follows (which would lose NULL-extended outer rows), and
+    // 2. It contains no forward reference to a later join alias (which PostgreSQL rejects as 42P01).
+    for (let i = 0; i < block.joins.length; i++) {
+      const join = block.joins[i];
+      if (join?.kind !== "inner" || join.on === undefined || !expressionHasAnySubquery(join.on)) {
+        continue;
       }
+      const laterJoins = block.joins.slice(i + 1);
+      if (laterJoins.some((later) => later.full === true)) {
+        continue;
+      }
+      const laterAliases = new Set(laterJoins.map((later) => later.alias));
+      if (laterAliases.size > 0) {
+        const referenced = new Set<string>();
+        collectOutsideQualifiers(join.on, new Set(), referenced);
+        for (const alias of referenced) {
+          if (laterAliases.has(alias)) {
+            throw new TypeError(`missing FROM-clause entry for table "${alias}"`);
+          }
+        }
+      }
+      block.predicates.push(...splitAndConditionToPredicates(join.on));
+      delete join.on;
     }
     const rewritten: Predicate[] = [];
     for (const predicate of block.predicates) {
@@ -1471,6 +1530,9 @@ function decorrelatePredicate(
     if (node.negated) negated = !negated;
     const inner = node.block;
     if (!blockReferencesOutside(inner)) return undefined;
+    // Preserve the original EXISTS block so native lowering validates its FROM, WHERE, nested
+    // subqueries, and projection types even after decorrelation/shortcutting drops them.
+    recordDiscardedExists(block, clonePlanTree(inner));
     const answered = existsOverAggregateRow(inner);
     if (answered !== undefined)
       return {
@@ -1601,6 +1663,7 @@ function decorrelatePredicate(
     const inner = predicate.right.block;
     if (!blockReferencesOutside(inner)) return undefined;
     rejectGroupedInner(inner, "ANY/ALL");
+    rejectCorrelatedLimitOffset(inner, "ANY/ALL");
     const item = inner.select[0];
     if (inner.select.length !== 1 || item === undefined || item.expression.kind === "wildcard") {
       throw new TypeError("An ANY/ALL subquery must select exactly one column");
@@ -2314,6 +2377,12 @@ function decorrelateGeneralScalar(
   if (rows.groupBy.length > 0 || rows.having.length > 0) {
     throw new TypeError("A correlated scalar subquery cannot use GROUP BY or HAVING");
   }
+  if (
+    declaredTypesActive() &&
+    (rows.limitParameter !== undefined || rows.offsetParameter !== undefined)
+  ) {
+    throw new TypeError("Correlated scalar subqueries cannot use parameterized LIMIT or OFFSET");
+  }
   if (rows.limitWithTies === true && rows.orderBy.length === 0) {
     throw new TypeError("A correlated scalar WITH TIES query requires ORDER BY");
   }
@@ -2803,6 +2872,7 @@ function decorrelateExistsExpression(
   nextAlias: NextAlias,
 ): Expression {
   const inner = exists.block;
+  recordDiscardedExists(block, clonePlanTree(inner));
   const answered = existsOverAggregateRow(inner);
   if (answered !== undefined) return exists.negated ? { kind: "not", operand: answered } : answered;
   rejectGroupedInner(inner, "EXISTS");
@@ -3563,6 +3633,14 @@ function rewriteUncorrelatedIn(
 function existsOverAggregateRow(inner: CompiledQuery): Expression | undefined {
   if (inner.groupBy.length > 0 || inner.having.length > 0) return undefined;
   if (!inner.select.some((item) => hasAggregate(item.expression))) return undefined;
+  if (
+    declaredTypesActive() &&
+    (inner.limitParameter !== undefined || inner.offsetParameter !== undefined)
+  ) {
+    throw new TypeError(
+      "Correlated EXISTS subqueries cannot use OFFSET or parameterized LIMIT/OFFSET",
+    );
+  }
   const kept = aggregateRowKept(inner);
   return typeof kept === "boolean" ? { kind: "literal", value: kept } : kept;
 }
