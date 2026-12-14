@@ -1794,4 +1794,68 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R17 P1: qualifyCorrelatedReferences honors scopedAliasesOf(join) when preceding alias shares outer table name", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // Inner parenthesized `ON t.v = 10` sees only `{u, c}`, so `t.v` resolves to outer `t`
+    // (not preceding `u2 t`, which lacks `v`), even with trailing `CROSS JOIN u2 b` or nested EXISTS.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON t.v = 10) CROSS JOIN u2 b) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON t.v = 10) CROSS JOIN u2 b) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON t.v = 10 AND EXISTS (SELECT 1)) CROSS JOIN u2 b) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u JOIN u2 c ON t.v = 10 AND EXISTS (SELECT 1)) CROSS JOIN u2 b) RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      for (const sql of [
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON t.v = 10) CROSS JOIN u2 b) RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON t.v = 10) CROSS JOIN u2 b) RETURNING t.id, t.v",
+      ]) {
+        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      }
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

@@ -788,9 +788,22 @@ function runJoinScopeAndCorrelation(
       };
       return rewrite;
     };
+    const allBlockSources = [block.base, ...block.joins];
     const rewriteLocal = makeRewrite(local, false);
     for (const item of block.select) item.expression = rewriteLocal(item.expression);
-    for (const predicate of [...block.predicates, ...block.having]) {
+    for (const predicate of block.predicates) {
+      const predAliases = scopedAliasesSet(predicate);
+      const rewritePred =
+        predAliases === undefined
+          ? rewriteLocal
+          : makeRewrite(
+              sourcesScope(allBlockSources.filter((source) => predAliases.has(source.alias))),
+              false,
+            );
+      predicate.left = rewritePred(predicate.left);
+      predicate.right = rewritePred(predicate.right);
+    }
+    for (const predicate of block.having) {
       predicate.left = rewriteLocal(predicate.left);
       predicate.right = rewriteLocal(predicate.right);
     }
@@ -805,12 +818,18 @@ function runJoinScopeAndCorrelation(
         commaWindowStart = i;
       }
       const excludeBase = i < excludedBaseJoins;
-      const visibleSources =
+      const recordedJoinAliases =
+        scopedAliasesSet(join) ?? (join.on === undefined ? undefined : scopedAliasesSet(join.on));
+      const defaultSources =
         commaWindowStart >= 0
           ? block.joins.slice(commaWindowStart, i + 1)
           : excludeBase
             ? block.joins.slice(0, i + 1)
             : [block.base, ...block.joins.slice(0, i + 1)];
+      const visibleSources =
+        recordedJoinAliases === undefined
+          ? defaultSources
+          : defaultSources.filter((source) => recordedJoinAliases.has(source.alias));
       const joinScope = sourcesScope(visibleSources);
       const hasSubqueryInOn =
         (join.on !== undefined && expressionHasAnySubquery(join.on)) ||
