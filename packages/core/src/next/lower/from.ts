@@ -1267,23 +1267,178 @@ function positionIn(layout: readonly number[]): (index: number) => number {
   };
 }
 
-function isStrictlyFalseExpr(expr: ScalarExpr): boolean {
-  if (
-    expr.op === "distinctFrom" &&
-    expr.negated &&
-    expr.right.op === "literal" &&
-    expr.right.value.validity === null &&
-    expr.right.value.data.layout === "bool" &&
-    expr.right.value.data.values[0] === 1
-  ) {
-    return isStrictlyFalseExpr(expr.left);
+function readScalarLiteral(
+  expr: ScalarExpr,
+):
+  | { readonly kind: "null" }
+  | { readonly kind: "bool"; readonly value: boolean }
+  | { readonly kind: "int"; readonly value: bigint }
+  | { readonly kind: "float"; readonly value: number }
+  | { readonly kind: "text"; readonly value: string }
+  | undefined {
+  if (expr.op !== "literal") return undefined;
+  const { validity, data } = expr.value;
+  if (validity !== null) return { kind: "null" };
+  switch (data.layout) {
+    case "bool":
+      return { kind: "bool", value: data.values[0] !== 0 };
+    case "i32":
+      return { kind: "int", value: BigInt(data.values[0] ?? 0) };
+    case "int64":
+      return {
+        kind: "int",
+        value:
+          data.values.repr === "safe"
+            ? BigInt(Math.trunc(data.values.values[0] ?? 0))
+            : (data.values.values[0] ?? 0n),
+      };
+    case "f64":
+    case "f32":
+      return { kind: "float", value: data.values[0] ?? 0 };
+    case "varlen": {
+      const start = data.offsets[0] ?? 0;
+      const end = data.offsets[1] ?? start;
+      return { kind: "text", value: new TextDecoder().decode(data.bytes.subarray(start, end)) };
+    }
+    default:
+      return undefined;
   }
-  return (
-    expr.op === "literal" &&
-    expr.value.validity === null &&
-    expr.value.data.layout === "bool" &&
-    expr.value.data.values[0] === 0
-  );
+}
+
+function compareConstantLiterals(
+  l: NonNullable<ReturnType<typeof readScalarLiteral>>,
+  r: NonNullable<ReturnType<typeof readScalarLiteral>>,
+): number | undefined {
+  if (l.kind === "null" || r.kind === "null") return undefined;
+  if (l.kind === "bool" && r.kind === "bool") return Number(l.value) - Number(r.value);
+  if (l.kind === "int" && r.kind === "int") {
+    return l.value === r.value ? 0 : l.value < r.value ? -1 : 1;
+  }
+  if (l.kind === "float" && r.kind === "float") {
+    if (Number.isNaN(l.value) || Number.isNaN(r.value)) return undefined;
+    return l.value === r.value ? 0 : l.value < r.value ? -1 : 1;
+  }
+  if (l.kind === "text" && r.kind === "text") {
+    return l.value === r.value ? 0 : l.value < r.value ? -1 : 1;
+  }
+  return undefined;
+}
+
+function evalConstantBoolExpr(expr: ScalarExpr): boolean | null | undefined {
+  switch (expr.op) {
+    case "literal": {
+      if (expr.value.validity !== null) return null;
+      if (expr.value.data.layout === "bool") return expr.value.data.values[0] !== 0;
+      return undefined;
+    }
+    case "not": {
+      const inner = evalConstantBoolExpr(expr.arg);
+      return inner === undefined ? undefined : inner === null ? null : !inner;
+    }
+    case "and": {
+      let sawNull = false;
+      for (const arg of expr.args) {
+        const v = evalConstantBoolExpr(arg);
+        if (v === false) return false;
+        if (v === undefined) return undefined;
+        if (v === null) sawNull = true;
+      }
+      return sawNull ? null : true;
+    }
+    case "or": {
+      let sawNull = false;
+      for (const arg of expr.args) {
+        const v = evalConstantBoolExpr(arg);
+        if (v === true) return true;
+        if (v === undefined) return undefined;
+        if (v === null) sawNull = true;
+      }
+      return sawNull ? null : false;
+    }
+    case "cast": {
+      if (expr.type.kind !== "bool") return undefined;
+      const b = evalConstantBoolExpr(expr.input);
+      if (b !== undefined) return b;
+      const lit = readScalarLiteral(expr.input);
+      if (lit === undefined) return undefined;
+      if (lit.kind === "null") return null;
+      if (lit.kind === "text") {
+        const s = lit.value.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, "").toLowerCase();
+        if (s === "true" || s === "t" || s === "yes" || s === "y" || s === "on" || s === "1") {
+          return true;
+        }
+        if (s === "false" || s === "f" || s === "no" || s === "n" || s === "off" || s === "0") {
+          return false;
+        }
+      }
+      return undefined;
+    }
+    case "isNull": {
+      const b = evalConstantBoolExpr(expr.arg);
+      if (b !== undefined) return expr.negated ? b !== null : b === null;
+      const lit = readScalarLiteral(expr.arg);
+      if (lit === undefined) return undefined;
+      return expr.negated ? lit.kind !== "null" : lit.kind === "null";
+    }
+    case "distinctFrom": {
+      const lb = evalConstantBoolExpr(expr.left);
+      const rb = evalConstantBoolExpr(expr.right);
+      if (lb !== undefined && rb !== undefined) {
+        const eq = lb === rb;
+        return expr.negated ? eq : !eq;
+      }
+      const l = readScalarLiteral(expr.left);
+      const r = readScalarLiteral(expr.right);
+      if (l === undefined || r === undefined) return undefined;
+      let eq: boolean | undefined;
+      if (l.kind === "null" && r.kind === "null") eq = true;
+      else if (l.kind === "null" || r.kind === "null") eq = false;
+      else {
+        const cmp = compareConstantLiterals(l, r);
+        if (cmp !== undefined) eq = cmp === 0;
+      }
+      if (eq === undefined) return undefined;
+      return expr.negated ? eq : !eq;
+    }
+    case "compare": {
+      const l = readScalarLiteral(expr.left);
+      const r = readScalarLiteral(expr.right);
+      if (l === undefined || r === undefined) return undefined;
+      if (l.kind === "null" || r.kind === "null") return null;
+      if (
+        l.kind === "text" &&
+        expr.collation !== null &&
+        expr.collation !== "C" &&
+        expr.collation !== "default"
+      ) {
+        return undefined;
+      }
+      const cmp = compareConstantLiterals(l, r);
+      if (cmp === undefined) return undefined;
+      switch (expr.cmp) {
+        case "=":
+          return cmp === 0;
+        case "<>":
+          return cmp !== 0;
+        case "<":
+          return cmp < 0;
+        case "<=":
+          return cmp <= 0;
+        case ">":
+          return cmp > 0;
+        case ">=":
+          return cmp >= 0;
+        default:
+          return undefined;
+      }
+    }
+    default:
+      return undefined;
+  }
+}
+
+function isStrictlyFalseExpr(expr: ScalarExpr): boolean {
+  return evalConstantBoolExpr(expr) === false;
 }
 
 function isConstantFalseExpr(expr: ScalarExpr): boolean {

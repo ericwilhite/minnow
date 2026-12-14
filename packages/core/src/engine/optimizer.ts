@@ -4865,35 +4865,73 @@ function decorrelateGeneralScalar(
     };
     const keepBasePredsInRaw =
       baseProbeMatchedCount === keys.length && rows.joins.length > 0 && keys.length > 0;
-    const rawBasePreds = keepBasePredsInRaw ? orderedRowsPreds.filter(predOnlyReadsBase) : [];
-    const deferredPreds = keepBasePredsInRaw
-      ? orderedRowsPreds.filter((pred) => !predOnlyReadsBase(pred))
-      : orderedRowsPreds;
-    const deferredMemo = createConstEvalMemo();
-    const hasDeferredConstError =
-      keys.length > 0 &&
-      deferredPreds.some(
-        (pred) =>
-          hasConstantErrorCandidate(pred.left, deferredMemo) ||
-          hasConstantErrorCandidate(pred.right, deferredMemo),
-      );
-    const matchedGuard = hasDeferredConstError
-      ? combineAnd(matchedKeyGuard, {
-          kind: "condition",
-          operator: "IS NOT DISTINCT FROM",
-          left: { kind: "column", reference: `${innerRowsAlias}.${correlationKeyAlias(0)}` },
-          right: { kind: "column", reference: `${innerRowsAlias}.${correlationKeyAlias(0)}` },
-        })
-      : matchedKeyGuard;
-    const matchedPredicates = guardInnerPredicates(
-      deferredPreds.map((predicate) => ({
-        ...predicate,
-        left: remapInnerExpr(predicate.left),
-        right: remapInnerExpr(predicate.right),
-      })),
-      true,
-      matchedGuard,
-    );
+    const deferMemo = createConstEvalMemo();
+    let firstFalseIdx = -1;
+    let firstDeferredConstErrorIdx = -1;
+    for (let i = 0; i < orderedRowsPreds.length; i++) {
+      const pred = orderedRowsPreds[i];
+      if (pred === undefined) continue;
+      if (firstFalseIdx === -1 && isConstantFalsePredicate(pred, deferMemo)) {
+        firstFalseIdx = i;
+      }
+      if (
+        firstDeferredConstErrorIdx === -1 &&
+        !predOnlyReadsBase(pred) &&
+        (hasConstantErrorCandidate(pred.left, deferMemo) ||
+          hasConstantErrorCandidate(pred.right, deferMemo))
+      ) {
+        firstDeferredConstErrorIdx = i;
+      }
+    }
+    const rawBasePreds: Predicate[] = [];
+    const deferredPreds: Predicate[] = [];
+    for (let i = 0; i < orderedRowsPreds.length; i++) {
+      const pred = orderedRowsPreds[i];
+      if (pred === undefined) continue;
+      const blockedByEarlier =
+        (firstFalseIdx !== -1 && i > firstFalseIdx) ||
+        (firstDeferredConstErrorIdx !== -1 && i > firstDeferredConstErrorIdx);
+      if (keepBasePredsInRaw && !blockedByEarlier && predOnlyReadsBase(pred)) {
+        rawBasePreds.push(pred);
+      } else {
+        deferredPreds.push(pred);
+      }
+    }
+    const remappedDeferred = deferredPreds.map((predicate) => ({
+      ...predicate,
+      left: remapInnerExpr(predicate.left),
+      right: remapInnerExpr(predicate.right),
+    }));
+    const innerAnchorCond: Expression | undefined =
+      keys.length > 0
+        ? {
+            kind: "condition",
+            operator: "IS NOT DISTINCT FROM",
+            left: { kind: "column", reference: `${innerRowsAlias}.${correlationKeyAlias(0)}` },
+            right: { kind: "column", reference: `${innerRowsAlias}.${correlationKeyAlias(0)}` },
+          }
+        : undefined;
+    let seenInnerConstError = false;
+    const matchedPredicates: Predicate[] = [];
+    for (let i = 0; i < remappedDeferred.length; i++) {
+      const origPred = deferredPreds[i];
+      const remapped = remappedDeferred[i];
+      if (origPred === undefined || remapped === undefined) continue;
+      const readsInner =
+        expressionAliases(remapped.left).has(innerRowsAlias) ||
+        expressionAliases(remapped.right).has(innerRowsAlias);
+      const isConstError =
+        hasConstantErrorCandidate(origPred.left, deferMemo) ||
+        hasConstantErrorCandidate(origPred.right, deferMemo);
+      const guard =
+        seenInnerConstError && !readsInner && innerAnchorCond !== undefined
+          ? combineAnd(matchedKeyGuard, innerAnchorCond)
+          : matchedKeyGuard;
+      matchedPredicates.push(...guardInnerPredicates([remapped], true, guard));
+      if (isConstError && readsInner) {
+        seenInnerConstError = true;
+      }
+    }
     const rawBoundPreds =
       rawBasePreds.length > 0
         ? guardPredicatesWith(rawBasePreds, boundCondition, boundCondition)
@@ -12668,11 +12706,80 @@ function tryEvalConstantBool(
   } else if (expr.kind === "not") {
     const inner = tryEvalConstantBool(expr.operand, memo);
     result = inner === undefined ? undefined : inner === null ? null : !inner;
+  } else if (
+    expr.kind === "call" &&
+    expr.name === "CAST" &&
+    expr.arguments.length === 2 &&
+    expr.arguments[0] !== undefined &&
+    expr.arguments[1]?.kind === "literal" &&
+    typeof expr.arguments[1].value === "string"
+  ) {
+    const target = expr.arguments[1].value.trim().toLowerCase();
+    if (target === "boolean" || target === "bool") {
+      const arg = expr.arguments[0];
+      const boolInner = tryEvalConstantBool(arg, memo);
+      if (boolInner !== undefined) {
+        result = boolInner;
+      } else {
+        const ev = tryEvalSafeConstant(arg, memo);
+        if (ev.ok) {
+          if (ev.val.kind === "null") {
+            result = null;
+          } else if (ev.val.kind === "text") {
+            const s = trimAsciiSpace(ev.val.value).toLowerCase();
+            if (s === "true" || s === "t" || s === "yes" || s === "y" || s === "on" || s === "1") {
+              result = true;
+            } else if (
+              s === "false" ||
+              s === "f" ||
+              s === "no" ||
+              s === "n" ||
+              s === "off" ||
+              s === "0"
+            ) {
+              result = false;
+            }
+          }
+        }
+      }
+    }
   } else if (expr.kind === "condition") {
-    if (expr.operator === "IS NULL" || expr.operator === "IS NOT NULL") {
+    if (expr.operator === "IS TRUE") {
+      const inner = tryEvalConstantBool(expr.left, memo);
+      if (inner !== undefined) result = inner === true;
+    } else if (expr.operator === "IS NULL" || expr.operator === "IS NOT NULL") {
       const ev = tryEvalSafeConstant(expr.left, memo);
       if (ev.ok) {
         result = expr.operator === "IS NULL" ? ev.val.kind === "null" : ev.val.kind !== "null";
+      } else {
+        const b = tryEvalConstantBool(expr.left, memo);
+        if (b !== undefined) {
+          result = expr.operator === "IS NULL" ? b === null : b !== null;
+        }
+      }
+    } else if (expr.operator === "IS DISTINCT FROM" || expr.operator === "IS NOT DISTINCT FROM") {
+      const lb = tryEvalConstantBool(expr.left, memo);
+      const rb = tryEvalConstantBool(expr.right, memo);
+      if (lb !== undefined && rb !== undefined) {
+        const eq = lb === rb;
+        result = expr.operator === "IS NOT DISTINCT FROM" ? eq : !eq;
+      } else {
+        const l = tryEvalSafeConstant(expr.left, memo);
+        const r = tryEvalSafeConstant(expr.right, memo);
+        if (l.ok && r.ok) {
+          let eq: boolean | undefined;
+          if (l.val.kind === "null" && r.val.kind === "null") {
+            eq = true;
+          } else if (l.val.kind === "null" || r.val.kind === "null") {
+            eq = false;
+          } else {
+            const cmp = compareConstantValues(l.val, r.val);
+            if (cmp !== undefined) eq = cmp === 0;
+          }
+          if (eq !== undefined) {
+            result = expr.operator === "IS NOT DISTINCT FROM" ? eq : !eq;
+          }
+        }
       }
     } else if (STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
       const l = tryEvalSafeConstant(expr.left, memo);
@@ -13065,6 +13172,8 @@ function isConstantFalsePredicate(predicate: Predicate, memo: ConstEvalMemo): bo
   if (
     predicate.operator === "IS NULL" ||
     predicate.operator === "IS NOT NULL" ||
+    predicate.operator === "IS DISTINCT FROM" ||
+    predicate.operator === "IS NOT DISTINCT FROM" ||
     STRICT_NULL_COMPARE_OPS.has(predicate.operator)
   ) {
     return (
@@ -14292,18 +14401,23 @@ function pushPredicatesIntoDerived(block: CompiledQuery): void {
   const remaining: Predicate[] = [];
   const pushMemo = declaredTypesActive() ? createConstEvalMemo() : undefined;
   let priorConstantError = false;
+  let priorConstantFalse = false;
   for (const predicate of block.predicates) {
     const isConstError =
       pushMemo !== undefined &&
       (hasConstantErrorCandidate(predicate.left, pushMemo) ||
         hasConstantErrorCandidate(predicate.right, pushMemo));
+    const isConstFalse = pushMemo !== undefined && isConstantFalsePredicate(predicate, pushMemo);
     const target = pushdownTarget(predicate, sources, singleSource);
     if (
       target === undefined ||
+      priorConstantFalse ||
+      (isConstFalse && block.joins.length > 0) ||
       (priorConstantError && target.derived.sql === "(correlation probes)")
     ) {
       remaining.push(predicate);
       if (isConstError) priorConstantError = true;
+      if (isConstFalse) priorConstantFalse = true;
       continue;
     }
     target.derived.predicates.push(target.rewritten);

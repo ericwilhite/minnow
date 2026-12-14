@@ -2101,6 +2101,19 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE FALSE AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) AND FALSE) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899)) AND FALSE) WHERE id = 1 RETURNING id, v",
+      // R76: correlated joins with base filters + constant errors / FALSE, casted FALSE,
+      // IS FALSE, 1=2, 0::boolean, 'false'::boolean, and NULL::boolean controls.
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b LEFT JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND NULL::boolean AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND FALSE AND b.v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE FALSE::boolean AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE TRUE IS FALSE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE 1 = 2 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE NOT TRUE AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE 1 IS DISTINCT FROM 1 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE 'false'::boolean AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.x FROM (SELECT k, x FROM u) b JOIN t c ON c.id = b.k WHERE FALSE AND c.v = 1 / 0) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
