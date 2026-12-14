@@ -8464,7 +8464,14 @@ function attachLowerBound(
   mag: UnfoldedNumericMagnitude | undefined,
   lb: UnfoldedNumericMagnitude | undefined,
 ): UnfoldedNumericMagnitude | undefined {
-  if (mag === undefined || lb?.exact === undefined || mag.lowerBound !== undefined) return mag;
+  if (
+    mag === undefined ||
+    lb === undefined ||
+    (lb.exact === undefined && !isPrimaryMagnitudeOverflow(lb)) ||
+    mag.lowerBound !== undefined
+  ) {
+    return mag;
+  }
   return { ...mag, lowerBound: stripLowerBound(lb) };
 }
 
@@ -8480,14 +8487,8 @@ function multiplyUnfoldedMagnitudes(
     lMag.lowerBound ?? stripLowerBound(lMag),
     rMag.lowerBound ?? stripLowerBound(rMag),
   );
-  if (
-    primary === undefined ||
-    (primary.exact === undefined && !isUnfoldedMagnitudeOverflow(primary))
-  ) {
-    if (lb !== undefined && (lb.exact !== undefined || isUnfoldedMagnitudeOverflow(lb))) {
-      return lb;
-    }
-    return primary;
+  if (primary === undefined) {
+    return lb !== undefined && isPrimaryMagnitudeOverflow(lb) ? lb : undefined;
   }
   return attachLowerBound(primary, lb);
 }
@@ -8931,7 +8932,7 @@ function decideOverflowFromExactRational(
   return roundDir >= 0;
 }
 
-function isUnfoldedMagnitudeOverflow(mag: UnfoldedNumericMagnitude): boolean {
+function isPrimaryMagnitudeOverflow(mag: UnfoldedNumericMagnitude): boolean {
   if (mag.exact !== undefined) {
     return decideOverflowFromExactRational(
       mag.exp10,
@@ -8970,6 +8971,11 @@ function isUnfoldedMagnitudeOverflow(mag: UnfoldedNumericMagnitude): boolean {
   return false;
 }
 
+function isUnfoldedMagnitudeOverflow(mag: UnfoldedNumericMagnitude): boolean {
+  if (isPrimaryMagnitudeOverflow(mag)) return true;
+  return mag.lowerBound !== undefined && isPrimaryMagnitudeOverflow(mag.lowerBound);
+}
+
 function addSameSignMagnitudes(
   lMag: UnfoldedNumericMagnitude,
   rMag: UnfoldedNumericMagnitude,
@@ -8984,14 +8990,8 @@ function addSameSignMagnitudes(
     rMag.lowerBound ?? stripLowerBound(rMag),
     negative,
   );
-  if (
-    primary === undefined ||
-    (primary.exact === undefined && !isUnfoldedMagnitudeOverflow(primary))
-  ) {
-    if (lb !== undefined && (lb.exact !== undefined || isUnfoldedMagnitudeOverflow(lb))) {
-      return lb;
-    }
-    return primary;
+  if (primary === undefined) {
+    return lb !== undefined && isPrimaryMagnitudeOverflow(lb) ? lb : undefined;
   }
   return attachLowerBound(primary, lb);
 }
