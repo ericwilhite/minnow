@@ -1,7 +1,7 @@
 import type { QueryRow, QueryValue } from "../types.js";
 import type { ConfirmRequest } from "../confirm.js";
 import type { EditableTarget } from "../target.js";
-import { describeValue } from "../values.js";
+import { byteaHex, describeValue } from "../values.js";
 import type { ColumnInfo, TableInfo } from "./catalog.js";
 
 /**
@@ -40,6 +40,7 @@ export function rowIdentity(table: TableInfo, row: QueryRow): string | undefined
   const key = rowKey(table, row);
   if (key === undefined) return undefined;
   if (key instanceof Date) return `date:${String(key.getTime())}`;
+  if (key instanceof Uint8Array) return `bytes:${byteaHex(key)}`;
   return `${typeof key}:${String(key)}`;
 }
 

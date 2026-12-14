@@ -19,7 +19,7 @@ import {
 } from "../sql/select.js";
 import { readFlag, writeFlag } from "../storage.js";
 import { isEditableTarget, type DevtoolsTarget, type EditableTarget } from "../target.js";
-import { formatForInput, inputHint, parseInput } from "../values.js";
+import { byteaHex, formatForInput, inputHint, parseInput } from "../values.js";
 import {
   findTable,
   foreignKeyFor,
@@ -517,11 +517,17 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
     const from = row[columnName] ?? null;
     grid.editCell(at, columnName, {
       initial: formatForInput(from),
-      placeholder: inputHint(column.type, column.nullable),
+      placeholder: inputHint(column.type, column.nullable, column.typeLabel),
       ...(column.enumValues === undefined ? {} : { choices: column.enumValues }),
       onCancel: flushLive,
       onCommit: (text) => {
-        const parsed = parseInput(text, column.type, column.nullable, column.enumValues);
+        const parsed = parseInput(
+          text,
+          column.type,
+          column.nullable,
+          column.enumValues,
+          column.typeLabel,
+        );
         if (!parsed.ok) {
           setStatus(parsed.message);
           flushLive();
@@ -534,7 +540,10 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
             parsed.value === String(from)) ||
           (parsed.value instanceof Date &&
             from instanceof Date &&
-            parsed.value.getTime() === from.getTime())
+            parsed.value.getTime() === from.getTime()) ||
+          (parsed.value instanceof Uint8Array &&
+            from instanceof Uint8Array &&
+            byteaHex(parsed.value) === byteaHex(from))
         ) {
           flushLive();
           return;

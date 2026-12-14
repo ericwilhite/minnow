@@ -1,5 +1,6 @@
 import type { QueryValue } from "../types.js";
 import { dateIsoString, dateMilliseconds } from "../date-value.js";
+import { byteaHex } from "../values.js";
 
 /** The four logical column types, mirrored from the catalog. */
 export type ColumnType = "boolean" | "number" | "string" | "datetime";
@@ -69,10 +70,19 @@ export function sqlLiteral(value: QueryValue, type: ColumnType, typeLabel?: stri
         const text = String(value).trim();
         if (NUMERIC_TEXT.test(text)) return text;
       }
+      if (value instanceof Uint8Array) {
+        return quoteString(byteaHex(value));
+      }
       return quoteString(String(value));
     }
     case "number": {
-      const numeric = typeof value === "number" ? value : Number(value);
+      if (typeof value === "number") {
+        if (Number.isNaN(value)) return "'NaN'::double precision";
+        if (value === Number.POSITIVE_INFINITY) return "'Infinity'::double precision";
+        if (value === Number.NEGATIVE_INFINITY) return "'-Infinity'::double precision";
+        return String(value);
+      }
+      const numeric = Number(value);
       if (!Number.isFinite(numeric)) {
         throw new TypeError(`Not a finite number: ${String(value)}`);
       }
@@ -104,17 +114,160 @@ function toTimestampText(value: QueryValue): string {
   return dateIsoString(date);
 }
 
-const bareIdentifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const bareIdentifier = /^[a-z_][a-z0-9_]*$/;
+
+const SQL_KEYWORDS = new Set([
+  "add",
+  "all",
+  "alter",
+  "analyse",
+  "analyze",
+  "and",
+  "any",
+  "array",
+  "as",
+  "asc",
+  "asymmetric",
+  "authorization",
+  "begin",
+  "between",
+  "binary",
+  "both",
+  "by",
+  "case",
+  "cast",
+  "check",
+  "collate",
+  "column",
+  "commit",
+  "concurrently",
+  "conflict",
+  "constraint",
+  "create",
+  "cross",
+  "current",
+  "current_catalog",
+  "current_date",
+  "current_role",
+  "current_schema",
+  "current_time",
+  "current_timestamp",
+  "current_user",
+  "database",
+  "default",
+  "deferrable",
+  "delete",
+  "desc",
+  "distinct",
+  "do",
+  "drop",
+  "else",
+  "end",
+  "except",
+  "exists",
+  "explain",
+  "false",
+  "fetch",
+  "following",
+  "for",
+  "foreign",
+  "freeze",
+  "from",
+  "full",
+  "grant",
+  "group",
+  "groups",
+  "having",
+  "ilike",
+  "in",
+  "index",
+  "initially",
+  "inner",
+  "insert",
+  "intersect",
+  "into",
+  "is",
+  "isnull",
+  "join",
+  "key",
+  "lateral",
+  "leading",
+  "left",
+  "like",
+  "limit",
+  "localtime",
+  "localtimestamp",
+  "merge",
+  "natural",
+  "not",
+  "nothing",
+  "notnull",
+  "null",
+  "nulls",
+  "offset",
+  "on",
+  "only",
+  "or",
+  "order",
+  "outer",
+  "over",
+  "overlaps",
+  "partition",
+  "placing",
+  "preceding",
+  "primary",
+  "range",
+  "references",
+  "release",
+  "returning",
+  "revoke",
+  "right",
+  "rollback",
+  "row",
+  "rows",
+  "savepoint",
+  "schema",
+  "select",
+  "session_user",
+  "set",
+  "similar",
+  "some",
+  "symmetric",
+  "table",
+  "tablesample",
+  "then",
+  "to",
+  "trailing",
+  "trigger",
+  "true",
+  "truncate",
+  "unbounded",
+  "union",
+  "unique",
+  "update",
+  "user",
+  "using",
+  "vacuum",
+  "values",
+  "variadic",
+  "verbose",
+  "view",
+  "when",
+  "where",
+  "window",
+  "with",
+]);
 
 /**
- * A name as the engine will read it back. A bare identifier goes through as-is; anything else —
- * a space, a hyphen, a quote — is written as a quoted identifier, which the engine reads as a plain
- * reference whatever it contains. The table's own name goes through here too, since the catalog
- * accepts any non-empty name for either.
+ * A name as the engine will read it back. A bare lowercase non-keyword identifier goes through
+ * as-is; anything else — uppercase letters (which SQL folds to lowercase when unquoted), SQL
+ * keywords, spaces, hyphens, quotes — is written as a double-quoted identifier.
  */
 export function sqlIdentifier(name: string): string {
   if (name.length === 0) throw new TypeError("Empty identifier");
-  return bareIdentifier.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
+  return bareIdentifier.test(name) && !SQL_KEYWORDS.has(name)
+    ? name
+    : `"${name.replaceAll('"', '""')}"`;
 }
 
 /**

@@ -71,7 +71,7 @@ describe("buildPageQuery", () => {
         sort: { column: "case", direction: "asc" },
         limit: 5,
       }),
-    ).toBe("SELECT * FROM logs ORDER BY logs.case, logs.id LIMIT 5");
+    ).toBe('SELECT * FROM logs ORDER BY logs."case", logs.id LIMIT 5');
   });
 
   it("appends the key so a sort on another column is still a total order", () => {

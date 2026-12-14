@@ -46,7 +46,15 @@ export function parseFilterValues(
       if (arity === "many") continue;
       return { ok: false, message: arity === 2 ? "Both values are needed." : "Enter a value." };
     }
-    const parsed = parseInput(part, column.type, false, column.enumValues);
+    const isPatternOp =
+      operator === "like" || operator === "contains" || operator === "starts with";
+    const parsed = parseInput(
+      part,
+      column.type,
+      false,
+      column.enumValues,
+      isPatternOp ? undefined : column.typeLabel,
+    );
     if (!parsed.ok) return { ok: false, message: parsed.message };
     values.push(parsed.value);
   }

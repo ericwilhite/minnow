@@ -26,6 +26,7 @@ export function splitStatements(script: string): ScriptStatement[] {
   let start = 0;
   let index = 0;
   let statementHasWord = false;
+  let prevToken = "";
 
   const push = (end: number): void => {
     const raw = script.slice(start, end);
@@ -35,6 +36,7 @@ export function splitStatements(script: string): ScriptStatement[] {
       statements.push({ sql, from: start + leading, to: start + leading + sql.length });
     start = end + 1;
     statementHasWord = false;
+    prevToken = "";
   };
 
   while (index < script.length) {
@@ -47,23 +49,39 @@ export function splitStatements(script: string): ScriptStatement[] {
       continue;
     }
     if (char === "/" && next === "*") {
-      const close = script.indexOf("*/", index + 2);
-      index = close < 0 ? script.length : close + 2;
+      let depth = 1;
+      index += 2;
+      while (index < script.length && depth > 0) {
+        if (script[index] === "/" && script[index + 1] === "*") {
+          depth += 1;
+          index += 2;
+        } else if (script[index] === "*" && script[index + 1] === "/") {
+          depth -= 1;
+          index += 2;
+        } else {
+          index += 1;
+        }
+      }
       continue;
     }
     if (char === "'" || char === '"') {
       index = skipQuoted(script, index, char);
       statementHasWord = true;
+      prevToken = "";
       continue;
     }
     if (/[A-Za-z_]/.test(char)) {
       let end = index + 1;
       while (end < script.length && /[A-Za-z0-9_$]/.test(script[end] ?? "")) end += 1;
       const word = script.slice(index, end).toUpperCase();
-      if (word === "CASE") blocks.push("case");
-      else if (word === "BEGIN" && statementHasWord) blocks.push("begin");
-      else if (word === "END") blocks.pop();
+      const isMemberOrAlias = prevToken === "." || prevToken === "AS";
+      if (!isMemberOrAlias) {
+        if (word === "CASE") blocks.push("case");
+        else if (word === "BEGIN" && statementHasWord) blocks.push("begin");
+        else if (word === "END") blocks.pop();
+      }
       statementHasWord = true;
+      prevToken = word;
       index = end;
       continue;
     }
@@ -72,7 +90,10 @@ export function splitStatements(script: string): ScriptStatement[] {
       index += 1;
       continue;
     }
-    if (!/\s/.test(char)) statementHasWord = true;
+    if (!/\s/.test(char)) {
+      statementHasWord = true;
+      prevToken = char;
+    }
     index += 1;
   }
   push(script.length);
