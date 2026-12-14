@@ -6018,10 +6018,15 @@ interface UnfoldedNumericMagnitude {
   /** True when `exp10 = floor(log10(|value|))` was computed exactly even if `exact` exceeded the bit cap. */
   readonly exactExp10?: true;
   /**
-   * Rounding direction of an intermediate non-terminating numeric division when exact offset
-   * exceeded the compact bound: `0`/omitted = exact, `+1` = rounded up, `-1` = rounded down.
+   * Rounding direction of an intermediate non-terminating numeric division/rounding when exact
+   * offset exceeded the compact bound: `0`/omitted = exact, `+1` = rounded up, `-1` = rounded down.
    */
   readonly roundDir?: -1 | 0 | 1;
+  /**
+   * Upper-bound decimal exponent `e` such that `|actual - exact| < 10^e` whenever `roundDir !== 0`
+   * (e.g. `-divScale` for division rounding, `-targetScale` for ROUND/TRUNC/FLOOR/CEIL).
+   */
+  readonly roundErrExp10?: number;
   readonly estLog10: number;
   readonly rscale: number;
   readonly negative: boolean;
@@ -7922,6 +7927,7 @@ function makeExactUnfoldedMagnitude(
   negative: boolean,
   roundDir: -1 | 0 | 1 = 0,
   offset?: ExactRationalOffset,
+  roundErrExp10?: number,
 ): UnfoldedNumericMagnitude | undefined {
   const norm = normalizeExactRational(exp10, num, den);
   if (norm === undefined) return undefined;
@@ -7933,6 +7939,7 @@ function makeExactUnfoldedMagnitude(
     ...(cleanOffset !== undefined ? { offset: cleanOffset } : {}),
     exactExp10: true,
     ...(roundDir !== 0 ? { roundDir } : {}),
+    ...(roundDir !== 0 && roundErrExp10 !== undefined ? { roundErrExp10 } : {}),
     estLog10: norm.exp10 + Math.log10(norm.mantissa),
     rscale,
     negative,
@@ -8053,6 +8060,17 @@ function multiplyUnfoldedMagnitudes(
     if (!lHasOff && !rHasOff) {
       const roundDir = combineRoundDirs(lDir, rDir);
       if (roundDir !== undefined) {
+        let mulErrExp10: number | undefined;
+        if (roundDir !== 0) {
+          if (lDir !== 0 && rDir === 0 && lMag.roundErrExp10 !== undefined) {
+            mulErrExp10 = lMag.roundErrExp10 + rMag.exp10 + 1;
+          } else if (rDir !== 0 && lDir === 0 && rMag.roundErrExp10 !== undefined) {
+            mulErrExp10 = rMag.roundErrExp10 + lMag.exp10 + 1;
+          } else if (lMag.roundErrExp10 !== undefined && rMag.roundErrExp10 !== undefined) {
+            mulErrExp10 =
+              Math.max(lMag.roundErrExp10 + rMag.exp10, rMag.roundErrExp10 + lMag.exp10) + 2;
+          }
+        }
         const exact = makeExactUnfoldedMagnitude(
           lMag.exp10 + rMag.exp10,
           lMag.exact.num * rMag.exact.num,
@@ -8060,6 +8078,8 @@ function multiplyUnfoldedMagnitudes(
           rscale,
           negative,
           roundDir,
+          undefined,
+          mulErrExp10,
         );
         if (exact !== undefined) return exact;
       }
@@ -8189,7 +8209,7 @@ function divideUnfoldedMagnitudes(
               }
               if (!lHasOff) {
                 const roundDir: -1 | 1 = roundUp ? 1 : -1;
-                return { ...exact, roundDir };
+                return { ...exact, roundDir, roundErrExp10: -divScale };
               }
             }
           }
@@ -8353,32 +8373,37 @@ function roundUnfoldedMagnitude(
   if (inner.exact !== undefined) {
     const shift = inner.exp10 + targetScale;
     const innerDir = effectiveRoundDir(inner);
-    if ((inner.roundDir ?? 0) === 0 && shift >= 0) {
-      // Exact small-digit rounding (`0 <= shift <= 118`, result has `<= 119` significant digits,
-      // fitting inside `MAX_EXACT_RATIONAL_HEX = 100`): materialize the exact rounded integer
-      // multiple of `10^(-targetScale)` directly so large negative scales keep the true rounded value.
-      if (shift <= 118) {
-        const hasOffset = inner.offset !== undefined && inner.offset.num !== 0n;
-        const offsetSign: -1 | 0 | 1 = !hasOffset ? 0 : inner.offset.num > 0n ? 1 : -1;
-        let offsetTiny = !hasOffset;
-        if (hasOffset && targetScale < 0) {
+    // Exact small-digit rounding (`0 <= shift <= 118`, result has `<= 119` significant digits,
+    // fitting inside `MAX_EXACT_RATIONAL_HEX = 100`): materialize the exact rounded integer
+    // multiple of `10^(-targetScale)` directly for both exact-offset inputs and inputs with a
+    // bounded prior rounding error `|actual - exact| < 10^roundErrExp10`.
+    if (shift >= 0 && shift <= 118) {
+      let errSign: -1 | 0 | 1 = 0;
+      let errBoundExp10: number | undefined;
+      if ((inner.roundDir ?? 0) === 0) {
+        if (inner.offset !== undefined && inner.offset.num !== 0n) {
+          errSign = inner.offset.num > 0n ? 1 : -1;
           const absOffNum = inner.offset.num < 0n ? -inner.offset.num : inner.offset.num;
-          const offIntDigits = Math.max(
+          errBoundExp10 = Math.max(
             0,
             absOffNum.toString().length - inner.offset.den.toString().length + 1,
           );
-          const denDigits = inner.exact.den.toString().length;
-          offsetTiny = -targetScale > offIntDigits + denDigits + 2;
         }
-        if (offsetTiny) {
+      } else if (inner.roundErrExp10 !== undefined) {
+        errSign = inner.roundDir ?? 0;
+        errBoundExp10 = inner.roundErrExp10;
+      }
+      if (errSign === 0 || errBoundExp10 !== undefined) {
+        const gap = errBoundExp10 !== undefined ? -targetScale - errBoundExp10 : Infinity;
+        if (errSign === 0 || gap >= 1) {
           const scaledNum = inner.exact.num * 10n ** BigInt(shift);
           const q0 = scaledNum / inner.exact.den;
           const r0 = scaledNum - q0 * inner.exact.den;
-          let roundedInt: bigint;
+          let roundedInt: bigint | undefined;
           if (r0 === 0n) {
-            if (offsetSign === 0) {
+            if (errSign === 0) {
               roundedInt = q0;
-            } else if (offsetSign > 0) {
+            } else if (errSign > 0) {
               const up =
                 (fnName === "CEIL" && !inner.negative) || (fnName === "FLOOR" && inner.negative);
               roundedInt = up ? q0 + 1n : q0;
@@ -8390,20 +8415,43 @@ function roundUnfoldedMagnitude(
               roundedInt = down ? q0 - 1n : q0;
             }
           } else {
-            let roundUp: boolean;
-            if (fnName === "TRUNC") {
-              roundUp = false;
-            } else if (fnName === "FLOOR") {
-              roundUp = inner.negative;
-            } else if (fnName === "CEIL") {
-              roundUp = !inner.negative;
-            } else {
-              const twice = 2n * r0;
-              roundUp = twice > inner.exact.den || (twice === inner.exact.den && offsetSign >= 0);
+            const powG = errSign === 0 || gap > 130 ? undefined : 10n ** BigInt(Math.floor(gap));
+            const staysInOpenUnit =
+              errSign === 0 ||
+              powG === undefined ||
+              (errSign < 0
+                ? r0 * powG > inner.exact.den
+                : (inner.exact.den - r0) * powG > inner.exact.den);
+            if (staysInOpenUnit) {
+              if (fnName === "TRUNC") {
+                roundedInt = q0;
+              } else if (fnName === "FLOOR") {
+                roundedInt = inner.negative ? q0 + 1n : q0;
+              } else if (fnName === "CEIL") {
+                roundedInt = inner.negative ? q0 : q0 + 1n;
+              } else {
+                const twice = 2n * r0;
+                if (
+                  twice > inner.exact.den &&
+                  (errSign >= 0 ||
+                    powG === undefined ||
+                    (twice - inner.exact.den) * powG > 2n * inner.exact.den)
+                ) {
+                  roundedInt = q0 + 1n;
+                } else if (
+                  twice < inner.exact.den &&
+                  (errSign <= 0 ||
+                    powG === undefined ||
+                    (inner.exact.den - twice) * powG > 2n * inner.exact.den)
+                ) {
+                  roundedInt = q0;
+                } else if (twice === inner.exact.den) {
+                  roundedInt = errSign >= 0 ? q0 + 1n : q0;
+                }
+              }
             }
-            roundedInt = roundUp ? q0 + 1n : q0;
           }
-          if (roundedInt > 0n) {
+          if (roundedInt !== undefined && roundedInt > 0n) {
             const exactRounded = makeExactUnfoldedMagnitude(
               -targetScale,
               roundedInt,
@@ -8416,100 +8464,103 @@ function roundUnfoldedMagnitude(
           }
         }
       }
-      if (shift > 118) {
-        const frac = fractionalPartMod1(inner.exact, inner.exp10, inner.offset, targetScale);
-        if (frac !== undefined) {
-          if (frac.num === 0n) {
-            return { ...inner, rscale: outScale };
-          }
-          let roundUpMagnitude: boolean;
-          if (fnName === "TRUNC") {
-            roundUpMagnitude = false;
-          } else if (fnName === "FLOOR") {
-            roundUpMagnitude = inner.negative;
-          } else if (fnName === "CEIL") {
-            roundUpMagnitude = !inner.negative;
-          } else {
-            roundUpMagnitude = 2n * frac.num >= frac.den;
-          }
-          if (Math.abs(targetScale) <= 100) {
-            const delta =
-              targetScale >= 0
-                ? makeCompactOffset(
-                    roundUpMagnitude ? frac.den - frac.num : -frac.num,
-                    frac.den * 10n ** BigInt(targetScale),
-                  )
-                : makeCompactOffset(
-                    (roundUpMagnitude ? frac.den - frac.num : -frac.num) *
-                      10n ** BigInt(-targetScale),
-                    frac.den,
-                  );
-            const newOffset =
-              delta !== undefined ? addCompactOffsets(inner.offset, delta) : undefined;
-            if (newOffset !== undefined) {
-              const updated = makeExactUnfoldedMagnitude(
-                inner.exp10,
-                inner.exact.num,
-                inner.exact.den,
-                outScale,
-                inner.negative,
-                0,
-                newOffset,
-              );
-              if (updated !== undefined) return updated;
-            }
-          }
-          const dir: -1 | 0 | 1 | undefined =
-            roundUpMagnitude && innerDir >= 0
-              ? 1
-              : !roundUpMagnitude && innerDir <= 0
-                ? -1
-                : undefined;
-          if (dir !== undefined) {
+    }
+    if ((inner.roundDir ?? 0) === 0 && shift > 118) {
+      const frac = fractionalPartMod1(inner.exact, inner.exp10, inner.offset, targetScale);
+      if (frac !== undefined) {
+        if (frac.num === 0n) {
+          return { ...inner, rscale: outScale };
+        }
+        let roundUpMagnitude: boolean;
+        if (fnName === "TRUNC") {
+          roundUpMagnitude = false;
+        } else if (fnName === "FLOOR") {
+          roundUpMagnitude = inner.negative;
+        } else if (fnName === "CEIL") {
+          roundUpMagnitude = !inner.negative;
+        } else {
+          roundUpMagnitude = 2n * frac.num >= frac.den;
+        }
+        if (Math.abs(targetScale) <= 100) {
+          const delta =
+            targetScale >= 0
+              ? makeCompactOffset(
+                  roundUpMagnitude ? frac.den - frac.num : -frac.num,
+                  frac.den * 10n ** BigInt(targetScale),
+                )
+              : makeCompactOffset(
+                  (roundUpMagnitude ? frac.den - frac.num : -frac.num) *
+                    10n ** BigInt(-targetScale),
+                  frac.den,
+                );
+          const newOffset =
+            delta !== undefined ? addCompactOffsets(inner.offset, delta) : undefined;
+          if (newOffset !== undefined) {
             const updated = makeExactUnfoldedMagnitude(
               inner.exp10,
               inner.exact.num,
               inner.exact.den,
               outScale,
               inner.negative,
-              dir,
+              0,
+              newOffset,
             );
             if (updated !== undefined) return updated;
           }
-        } else if (targetScale < -100 && inner.offset !== undefined && inner.offset.num !== 0n) {
-          const absOffNum = inner.offset.num < 0n ? -inner.offset.num : inner.offset.num;
-          const offIntDigits = Math.max(
-            0,
-            absOffNum.toString().length - inner.offset.den.toString().length + 1,
+        }
+        const dir: -1 | 0 | 1 | undefined =
+          roundUpMagnitude && innerDir >= 0
+            ? 1
+            : !roundUpMagnitude && innerDir <= 0
+              ? -1
+              : undefined;
+        if (dir !== undefined) {
+          const updated = makeExactUnfoldedMagnitude(
+            inner.exp10,
+            inner.exact.num,
+            inner.exact.den,
+            outScale,
+            inner.negative,
+            dir,
+            undefined,
+            -targetScale,
           );
-          const denDigits = inner.exact.den.toString().length;
-          if (-targetScale > offIntDigits + denDigits + 2) {
-            const r1 =
-              (inner.exact.num * powModBigInt(10n, BigInt(shift), inner.exact.den)) %
-              inner.exact.den;
-            let roundUpMagnitude: boolean | undefined;
-            if (fnName === "TRUNC") {
-              roundUpMagnitude = r1 > 0n ? false : undefined;
-            } else if (fnName === "FLOOR") {
-              roundUpMagnitude = r1 > 0n ? inner.negative : undefined;
-            } else if (fnName === "CEIL") {
-              roundUpMagnitude = r1 > 0n ? !inner.negative : undefined;
-            } else if (2n * r1 > inner.exact.den) {
-              roundUpMagnitude = true;
-            } else if (2n * r1 < inner.exact.den && r1 > 0n) {
-              roundUpMagnitude = false;
-            }
-            if (roundUpMagnitude !== undefined) {
-              const updated = makeExactUnfoldedMagnitude(
-                inner.exp10,
-                inner.exact.num,
-                inner.exact.den,
-                outScale,
-                inner.negative,
-                roundUpMagnitude ? 1 : -1,
-              );
-              if (updated !== undefined) return updated;
-            }
+          if (updated !== undefined) return updated;
+        }
+      } else if (targetScale < -100 && inner.offset !== undefined && inner.offset.num !== 0n) {
+        const absOffNum = inner.offset.num < 0n ? -inner.offset.num : inner.offset.num;
+        const offIntDigits = Math.max(
+          0,
+          absOffNum.toString().length - inner.offset.den.toString().length + 1,
+        );
+        const denDigits = inner.exact.den.toString().length;
+        if (-targetScale > offIntDigits + denDigits + 2) {
+          const r1 =
+            (inner.exact.num * powModBigInt(10n, BigInt(shift), inner.exact.den)) % inner.exact.den;
+          let roundUpMagnitude: boolean | undefined;
+          if (fnName === "TRUNC") {
+            roundUpMagnitude = r1 > 0n ? false : undefined;
+          } else if (fnName === "FLOOR") {
+            roundUpMagnitude = r1 > 0n ? inner.negative : undefined;
+          } else if (fnName === "CEIL") {
+            roundUpMagnitude = r1 > 0n ? !inner.negative : undefined;
+          } else if (2n * r1 > inner.exact.den) {
+            roundUpMagnitude = true;
+          } else if (2n * r1 < inner.exact.den && r1 > 0n) {
+            roundUpMagnitude = false;
+          }
+          if (roundUpMagnitude !== undefined) {
+            const updated = makeExactUnfoldedMagnitude(
+              inner.exp10,
+              inner.exact.num,
+              inner.exact.den,
+              outScale,
+              inner.negative,
+              roundUpMagnitude ? 1 : -1,
+              undefined,
+              -targetScale,
+            );
+            if (updated !== undefined) return updated;
           }
         }
       }
@@ -8523,6 +8574,10 @@ function roundUnfoldedMagnitude(
         fnName === "TRUNC" ||
         (fnName === "FLOOR" && !inner.negative) ||
         (fnName === "CEIL" && inner.negative);
+      const nextErrExp10 =
+        inner.roundErrExp10 !== undefined
+          ? Math.max(inner.roundErrExp10, -targetScale) + 1
+          : -targetScale;
       if (monotonicUp && innerDir >= 0) {
         const updated = makeExactUnfoldedMagnitude(
           inner.exp10,
@@ -8531,6 +8586,8 @@ function roundUnfoldedMagnitude(
           outScale,
           inner.negative,
           innerDir > 0 ? 1 : 0,
+          undefined,
+          nextErrExp10,
         );
         if (updated !== undefined) return updated;
       }
@@ -8542,6 +8599,8 @@ function roundUnfoldedMagnitude(
           outScale,
           inner.negative,
           innerDir < 0 ? -1 : 0,
+          undefined,
+          nextErrExp10,
         );
         if (updated !== undefined) return updated;
       }
