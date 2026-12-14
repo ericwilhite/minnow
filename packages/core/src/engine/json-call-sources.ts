@@ -20,11 +20,12 @@ interface Provenance {
  * - 4, groupingMin: synthetic `MIN(...)` wrapper emitted by `expandGroupingSets`;
  * - 5, groupingNullif: synthetic `NULLIF(e, e)` placeholder emitted by `expandGroupingSets`;
  * - 6, coalescedOr: IN list coalesced from same-column OR equalities (`coalesceOrEqualityLists`);
- * - 7, guardedPredicate: synthetic `CASE WHEN guard THEN pred ELSE FALSE END` (`guardPredicatesWith`).
+ * - 7, guardedPredicate: synthetic `CASE WHEN guard THEN pred ELSE FALSE END` (`guardPredicatesWith`);
+ * - 8, coalescedOrMixed: like 6, with mixed `col = val` / `val = col` operand orientation.
  * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
  * unchanged.
  */
-export type RewriteForm = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type RewriteForm = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);

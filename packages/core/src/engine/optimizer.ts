@@ -2069,15 +2069,19 @@ function normalizeBooleanPredicates(block: CompiledQuery): void {
 /** The column reference an `=` leaf tests, with the value it is compared against. */
 function orEqualityLeaf(
   expression: Expression,
-): { reference: string; value: Expression } | undefined {
+): { reference: string; value: Expression; reversed: boolean } | undefined {
   if (expression.kind !== "condition" || expression.operator !== "=") return undefined;
   // Only literals and placeholders become list members: they are side-effect free and stay
   // valid when the list binds later. Anything else keeps its own evaluation order.
   const isValue = (candidate: Expression): boolean =>
     candidate.kind === "literal" || candidate.kind === "parameter";
   const { left, right } = expression;
-  if (left.kind === "column" && isValue(right)) return { reference: left.reference, value: right };
-  if (right.kind === "column" && isValue(left)) return { reference: right.reference, value: left };
+  if (left.kind === "column" && isValue(right)) {
+    return { reference: left.reference, value: right, reversed: false };
+  }
+  if (right.kind === "column" && isValue(left)) {
+    return { reference: right.reference, value: left, reversed: true };
+  }
   return undefined;
 }
 
@@ -2088,9 +2092,10 @@ function orEqualityLeaf(
  */
 function sameColumnOrEqualities(
   expression: Expression,
-): { reference: string; values: Expression[] } | undefined {
+): { reference: string; values: Expression[]; mixedOrientation: boolean } | undefined {
   const values: Expression[] = [];
   let reference: string | undefined;
+  const orientations = new Set<boolean>();
   const visit = (node: Expression): boolean => {
     if (node.kind === "logical" && node.operator === "or") {
       return visit(node.left) && visit(node.right);
@@ -2099,12 +2104,13 @@ function sameColumnOrEqualities(
     if (leaf === undefined) return false;
     reference ??= leaf.reference;
     if (leaf.reference !== reference) return false;
+    orientations.add(leaf.reversed);
     values.push(leaf.value);
     return true;
   };
   if (!visit(expression)) return undefined;
   if (reference === undefined || values.length < 2) return undefined;
-  return { reference, values };
+  return { reference, values, mixedOrientation: orientations.size > 1 };
 }
 
 function coalesceOrEqualityLists(block: CompiledQuery): void {
@@ -2115,7 +2121,7 @@ function coalesceOrEqualityLists(block: CompiledQuery): void {
     const coalesced = sameColumnOrEqualities(predicate.left);
     if (coalesced === undefined) return predicate;
     const list: Expression = { kind: "list", items: coalesced.values };
-    rememberRewrite(6, list);
+    rememberRewrite(coalesced.mixedOrientation ? 8 : 6, list);
     return {
       left: { kind: "column", reference: coalesced.reference },
       operator: "IN",
@@ -6035,7 +6041,13 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
           ) {
             return { ok: false, mayError: true };
           }
-          return { ok: true, value: num };
+          const isInt32Target =
+            targetName === "smallint" ||
+            targetName === "integer" ||
+            targetName === "number-integer";
+          return isInt32Target
+            ? { ok: true, value: Math.trunc(num), int32: true }
+            : { ok: true, value: num };
         }
         return { ok: false, mayError: false };
       }
@@ -6045,7 +6057,10 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
         if (ev.value === null) return { ok: true, value: null };
         if (typeof ev.value === "number") {
           if (ev.value === INT32_MIN) return { ok: false, mayError: true };
-          return { ok: true, value: Math.abs(ev.value) };
+          const absVal = Math.abs(ev.value);
+          return ev.int32 === true
+            ? { ok: true, value: absVal, int32: true }
+            : { ok: true, value: absVal };
         }
         return { ok: false, mayError: false };
       }
@@ -6084,7 +6099,15 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
         if (!l.ok || !r.ok) {
           return { ok: false, mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError) };
         }
+        if (l.value === null || r.value === null) return { ok: true, value: null };
         if (r.value === 0) return { ok: false, mayError: true };
+        if (typeof l.value === "number" && typeof r.value === "number") {
+          const out = expression.name === "DIV" ? Math.trunc(l.value / r.value) : l.value % r.value;
+          if (!Number.isFinite(out)) return { ok: false, mayError: true };
+          return l.int32 === true && r.int32 === true
+            ? { ok: true, value: out, int32: true }
+            : { ok: true, value: out };
+        }
         return { ok: false, mayError: false };
       }
       return { ok: false, mayError: false };
@@ -6094,11 +6117,71 @@ function tryEvalSafeConstant(expression: Expression): ConstantEval {
   }
 }
 
+function tryEvalConstantBool(expression: Expression): boolean | null | undefined {
+  const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "literal") {
+    if (typeof expr.value === "boolean" || expr.value === null) return expr.value;
+    return undefined;
+  }
+  if (expr.kind === "not") {
+    const inner = tryEvalConstantBool(expr.operand);
+    return inner === undefined ? undefined : inner === null ? null : !inner;
+  }
+  if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
+    const l = tryEvalSafeConstant(expr.left);
+    const r = tryEvalSafeConstant(expr.right);
+    if (!l.ok || !r.ok) return undefined;
+    if (l.value === null || r.value === null) return null;
+    if (typeof l.value === "number" && typeof r.value === "number") {
+      if (expr.operator === "=") return l.value === r.value;
+      if (expr.operator === "<>" || expr.operator === "!=") return l.value !== r.value;
+      if (expr.operator === "<") return l.value < r.value;
+      if (expr.operator === "<=") return l.value <= r.value;
+      if (expr.operator === ">") return l.value > r.value;
+      if (expr.operator === ">=") return l.value >= r.value;
+    }
+    return undefined;
+  }
+  if (expr.kind === "logical") {
+    const l = tryEvalConstantBool(expr.left);
+    const r = tryEvalConstantBool(expr.right);
+    if (expr.operator === "and") {
+      if (l === false || r === false) return false;
+      if (l === true && r === true) return true;
+      if (l === null && r === null) return null;
+      return undefined;
+    }
+    if (l === true || r === true) return true;
+    if (l === false && r === false) return false;
+    return undefined;
+  }
+  return undefined;
+}
+
 function hasConstantErrorCandidate(expression: Expression): boolean {
   const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "call" && expr.name === "COALESCE") {
+    for (const arg of expr.arguments) {
+      if (hasConstantErrorCandidate(arg)) return true;
+      const ev = tryEvalSafeConstant(arg);
+      if (ev.ok && ev.value !== null) return false;
+    }
+    return false;
+  }
+  if (expr.kind === "case") {
+    for (const branch of expr.branches) {
+      if (hasConstantErrorCandidate(branch.when)) return true;
+      const cond = tryEvalConstantBool(branch.when);
+      if (cond === false || cond === null) continue;
+      if (cond === true) return hasConstantErrorCandidate(branch.then);
+      if (hasConstantErrorCandidate(branch.then)) return true;
+    }
+    return expr.otherwise !== undefined && hasConstantErrorCandidate(expr.otherwise);
+  }
   if (expr.kind === "binary" || expr.kind === "call") {
     const ev = tryEvalSafeConstant(expr);
-    if (!ev.ok && ev.mayError) return true;
+    if (ev.ok) return false;
+    if (ev.mayError) return true;
   }
   if (expr.kind === "subquery" || expr.kind === "exists") return false;
   return childExpressions(expr).some(hasConstantErrorCandidate);
@@ -6170,15 +6253,27 @@ function collectOrBranches(expression: Expression, out: Expression[]): void {
   out.push(expression);
 }
 
+function foldedOrBranchKey(expression: Expression): string {
+  const ev = tryEvalSafeConstant(expression);
+  if (ev.ok) return `const:${typeof ev.value}:${String(ev.value)}`;
+  if (expression.kind === "condition") {
+    return `cond:${expression.operator}:${foldedOrBranchKey(expression.left)}:${foldedOrBranchKey(expression.right)}`;
+  }
+  return encodeQueryIdentity(expression);
+}
+
 function inListEvalCost(left: Expression, right: Extract<Expression, { kind: "list" }>): number {
-  if (rewriteSource(right) === 6) {
+  const rw = rewriteSource(right);
+  if (rw === 6 || rw === 8) {
     const nonNull = right.items.filter((item) => !isConstantNull(item));
     if (nonNull.length === 0) return 0;
     const leftCost = expressionEvalCost(left);
-    const unique = new Set(nonNull.map((item) => encodeQueryIdentity(item)));
-    if (unique.size === 1) {
-      const only = nonNull[0];
-      return only === undefined ? 0 : 1 + leftCost + expressionEvalCost(only);
+    if (rw === 6) {
+      const unique = new Set(nonNull.map((item) => foldedOrBranchKey(item)));
+      if (unique.size === 1) {
+        const only = nonNull[0];
+        return only === undefined ? 0 : 1 + leftCost + expressionEvalCost(only);
+      }
     }
     return nonNull.reduce((sum, item) => sum + 1 + leftCost + expressionEvalCost(item), 0);
   }
@@ -6220,7 +6315,7 @@ function expressionEvalCost(expression: Expression): number {
         collectOrBranches(expr, branches);
         const kept = branches.filter((branch) => !isAlwaysFalseOrNullOrBranch(branch));
         if (kept.length === 0) return 0;
-        const unique = new Set(kept.map((branch) => encodeQueryIdentity(branch)));
+        const unique = new Set(kept.map((branch) => foldedOrBranchKey(branch)));
         if (unique.size === 1) {
           const only = kept[0];
           return only === undefined ? 0 : expressionEvalCost(only);

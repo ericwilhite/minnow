@@ -420,6 +420,10 @@ export function liftedSlotsAreEquivalent(
   let safe = true;
   // Walks every value of the plan; `allowed` marks expressions already judged as permitted uses.
   const allowed = new Set<object>();
+  const stableScalarKey = (expr: ScalarExpr): string =>
+    JSON.stringify(expr, (_k, value: unknown) =>
+      typeof value === "bigint" ? `${value.toString()}n` : value,
+    );
   const permit = (expr: ScalarExpr) => {
     allowed.add(expr);
     if (expr.op === "cast") permit(expr.input);
@@ -453,7 +457,7 @@ export function liftedSlotsAreEquivalent(
             ? branch.left
             : null;
         if (target === null || liftedOperand(target)) continue;
-        const key = JSON.stringify(target);
+        const key = stableScalarKey(target);
         if (seenTargets.has(key)) {
           safe = false;
           return;
@@ -491,7 +495,7 @@ export function liftedSlotsAreEquivalent(
         if (
           liftedOperand(key) &&
           twin !== undefined &&
-          JSON.stringify(twin) === JSON.stringify(key)
+          stableScalarKey(twin) === stableScalarKey(key)
         ) {
           permit(key);
           permit(twin);
