@@ -112,7 +112,6 @@ type NextAlias = (() => string) & {
   readonly resolvedNames: boolean;
   probeJoinFloor?: number | undefined;
   inConditional?: boolean | undefined;
-  extraProbePredicates?: Predicate[] | undefined;
   activeSubqueries?: Set<CompiledQuery> | undefined;
 };
 
@@ -2565,57 +2564,29 @@ function rewriteCorrelatedExpression(
     return expression;
   }
   if (expression.kind === "case") {
-    const priorWhens: Expression[] = [];
-    const buildGuardedPredicate = (target: Expression): Predicate => ({
-      left:
-        priorWhens.length === 0
-          ? clonePlanTree(target)
-          : {
-              kind: "case",
-              branches: priorWhens.map((prior) => ({
-                when: clonePlanTree(prior),
-                then: { kind: "literal", value: false },
-              })),
-              otherwise: clonePlanTree(target),
-            },
-      operator: "IS TRUE",
-      right: { kind: "literal", value: true },
-    });
-    const withBranchGuard = <T>(
-      guarded: boolean,
-      predicate: Predicate | undefined,
-      run: () => T,
-    ): T => {
+    const withConditional = <T>(conditional: boolean, run: () => T): T => {
       const previousConditional = nextAlias.inConditional;
-      const previousExtras = nextAlias.extraProbePredicates;
-      if (guarded) nextAlias.inConditional = true;
-      if (predicate !== undefined && declaredTypesActive()) {
-        nextAlias.extraProbePredicates = [...(previousExtras ?? []), predicate];
-      }
+      if (conditional) nextAlias.inConditional = true;
       try {
         return run();
       } finally {
         nextAlias.inConditional = previousConditional;
-        nextAlias.extraProbePredicates = previousExtras;
       }
     };
+    let seenBranch = false;
     for (const branch of expression.branches) {
-      branch.when = withBranchGuard(
-        priorWhens.length > 0,
-        priorWhens.length > 0 ? buildGuardedPredicate({ kind: "literal", value: true }) : undefined,
-        () => rewriteCorrelatedExpression(block, branch.when, scope, nextAlias),
+      branch.when = withConditional(seenBranch, () =>
+        rewriteCorrelatedExpression(block, branch.when, scope, nextAlias),
       );
-      branch.then = withBranchGuard(true, buildGuardedPredicate(branch.when), () =>
+      branch.then = withConditional(true, () =>
         rewriteCorrelatedExpression(block, branch.then, scope, nextAlias),
       );
-      priorWhens.push(branch.when);
+      seenBranch = true;
     }
     if (expression.otherwise !== undefined) {
       const otherwise = expression.otherwise;
-      expression.otherwise = withBranchGuard(
-        true,
-        priorWhens.length > 0 ? buildGuardedPredicate({ kind: "literal", value: true }) : undefined,
-        () => rewriteCorrelatedExpression(block, otherwise, scope, nextAlias),
+      expression.otherwise = withConditional(true, () =>
+        rewriteCorrelatedExpression(block, otherwise, scope, nextAlias),
       );
     }
     return expression;
@@ -3144,7 +3115,6 @@ function decorrelateQuantifiedExpression(
     outerExpressions,
     nextAlias.resolvedNames,
     nextAlias.probeJoinFloor,
-    nextAlias.extraProbePredicates,
     nextAlias.activeSubqueries,
   );
   const probesAlias = nextAlias();
@@ -3659,7 +3629,6 @@ function decorrelateGeneralScalar(
     outerExpressions,
     nextAlias.resolvedNames,
     nextAlias.probeJoinFloor,
-    nextAlias.extraProbePredicates,
     nextAlias.activeSubqueries,
   );
   const probesAlias = nextAlias();
@@ -3881,8 +3850,7 @@ function decorrelateGeneralScalar(
         derived.distinctWildcard === true ||
         derived.pendingSelectShape?.distinct === true ||
         derived.select.some(
-          (item) =>
-            item.expression.kind === "wildcard" || containsAggregateOrWindow(item.expression),
+          (item) => item.expression.kind !== "column" && item.expression.kind !== "literal",
         )
       ) {
         return;
@@ -4096,6 +4064,7 @@ function decorrelateGeneralScalar(
     nested: CompiledQuery,
     activeBound: Expression | undefined,
     extraPredicates: readonly Predicate[] = [],
+    nestedDepth = 0,
   ): CompiledQuery => {
     if (nested.sql === "(correlation probes)") return nested;
     const ownBound = buildBoundCondition(
@@ -4104,6 +4073,7 @@ function decorrelateGeneralScalar(
       nested.offsetParameter,
     );
     const innerBound = combineAnd(activeBound, ownBound);
+    const nextDepth = nestedDepth + (blockHasRowWindow(nested) ? 1 : 0);
     const mirroredGuard = extraPredicates.reduce<Expression | undefined>(
       (acc, pred) => combineAnd(acc, predicateAsExpression(pred)),
       undefined,
@@ -4113,6 +4083,7 @@ function decorrelateGeneralScalar(
       (nested.limitParameter !== undefined || nested.offsetParameter !== undefined)
     ) {
       if (
+        nestedDepth > 0 ||
         nested.limitWithTies === true ||
         nested.select.some((item) => item.expression.kind === "wildcard")
       ) {
@@ -4203,8 +4174,8 @@ function decorrelateGeneralScalar(
       void ignoredTies;
       const guardedInner: CompiledQuery = {
         ...nestedBase,
-        base: guardSourceWithBound(nested.base, innerBound),
-        joins: guardInnerJoins(nested.joins, innerBound),
+        base: guardSourceWithBound(nested.base, innerBound, [], nextDepth),
+        joins: guardInnerJoins(nested.joins, innerBound, nextDepth),
         select: innerSelect,
         predicates: [
           ...extraPredicates.map((p) => clonePlanTree(p)),
@@ -4263,8 +4234,8 @@ function decorrelateGeneralScalar(
     if (innerBound === undefined && mirroredGuard === undefined) return nested;
     return {
       ...nested,
-      base: guardSourceWithBound(nested.base, innerBound),
-      joins: guardInnerJoins(nested.joins, innerBound),
+      base: guardSourceWithBound(nested.base, innerBound, [], nextDepth),
+      joins: guardInnerJoins(nested.joins, innerBound, nextDepth),
       predicates: [
         ...extraPredicates.map((p) => clonePlanTree(p)),
         ...guardPredicatesWith(
@@ -4280,6 +4251,7 @@ function decorrelateGeneralScalar(
     source: T,
     activeBound: Expression | undefined = boundCondition,
     mirroredPreds: readonly Predicate[] = [],
+    nestedDepth = 0,
   ): T => {
     if (source.derived !== undefined) {
       const innerMirrored: Predicate[] = [];
@@ -4295,7 +4267,7 @@ function decorrelateGeneralScalar(
       if (activeBound === undefined && innerMirrored.length === 0) return source;
       return {
         ...source,
-        derived: guardNestedBlockWithBound(source.derived, activeBound, innerMirrored),
+        derived: guardNestedBlockWithBound(source.derived, activeBound, innerMirrored, nestedDepth),
       };
     }
     if (activeBound === undefined) return source;
@@ -4305,7 +4277,7 @@ function decorrelateGeneralScalar(
         union: {
           ...source.union,
           blocks: source.union.blocks.map((member) =>
-            guardNestedBlockWithBound(member, activeBound),
+            guardNestedBlockWithBound(member, activeBound, [], nestedDepth),
           ),
         },
       };
@@ -4315,7 +4287,7 @@ function decorrelateGeneralScalar(
         ...source,
         windowed: {
           ...source.windowed,
-          block: guardNestedBlockWithBound(source.windowed.block, activeBound),
+          block: guardNestedBlockWithBound(source.windowed.block, activeBound, [], nestedDepth),
         },
       };
     }
@@ -4324,6 +4296,7 @@ function decorrelateGeneralScalar(
   const guardInnerJoins = (
     joins: readonly JoinPlan[],
     activeBound: Expression | undefined = boundCondition,
+    nestedDepth = 0,
   ): JoinPlan[] => {
     if (activeBound === undefined || joins.length === 0) return [...joins];
     const guardKey = (expr: Expression): Expression =>
@@ -4338,7 +4311,7 @@ function decorrelateGeneralScalar(
       // Never wrap the synthetic correlation-probe join: its `on` must stay an extractable hash
       // equi-join key so unmatched inner rows are dropped before inner predicates run.
       if (join.alias === probesAlias) return join;
-      const guardedSource = guardSourceWithBound(join, activeBound);
+      const guardedSource = guardSourceWithBound(join, activeBound, [], nestedDepth);
       return {
         ...guardedSource,
         left: guardKey(guardedSource.left),
@@ -4538,7 +4511,6 @@ function decorrelateGeneralScalar(
     (postWindowEval ||
       skippedVolatileFilter ||
       nextAlias.inConditional === true ||
-      (nextAlias.extraProbePredicates?.length ?? 0) > 0 ||
       block.predicates.length !== probes.predicates.length ||
       blockHasRowWindow(block));
   const firstRowAlias =
@@ -5197,7 +5169,6 @@ function decorrelateExistsWithProbes(
     outerExpressions,
     nextAlias.resolvedNames,
     nextAlias.probeJoinFloor,
-    nextAlias.extraProbePredicates,
     nextAlias.activeSubqueries,
   );
   const probesAlias = nextAlias();
@@ -5433,7 +5404,6 @@ function outerProbeBlock(
     keys.map((key) => key.outer),
     resolvedNames,
     0,
-    [],
     activeSubqueries,
   );
 }
@@ -5463,16 +5433,9 @@ function outerProbeBlockWithMeta(
   outerExpressions: readonly Expression[],
   resolvedNames: boolean,
   minLastSource = 0,
-  extraPredicates: readonly Predicate[] = [],
   activeSubqueries?: ReadonlySet<CompiledQuery>,
 ): { probes: CompiledQuery; skippedVolatileFilter: boolean } {
-  const prefix = outerProbePrefix(
-    block,
-    outerExpressions,
-    resolvedNames,
-    minLastSource,
-    extraPredicates,
-  );
+  const prefix = outerProbePrefix(block, outerExpressions, resolvedNames, minLastSource);
   const retainedJoins = block.joins.slice(0, prefix.lastSource);
   if (
     declaredTypesActive() &&
@@ -5494,13 +5457,7 @@ function outerProbeBlockWithMeta(
         expression,
         alias: correlationProbeAlias(index),
       })),
-      predicates: probePredicates(
-        block,
-        prefix.retained,
-        prefix.retainsAll,
-        extraPredicates,
-        activeSubqueries,
-      ),
+      predicates: probePredicates(block, prefix.retained, prefix.retainsAll, activeSubqueries),
       groupBy: expressions,
       having: [],
       orderBy: [],
@@ -5514,7 +5471,6 @@ function outerProbeBlockForExpressions(
   outerExpressions: readonly Expression[],
   resolvedNames: boolean,
   minLastSource = 0,
-  extraPredicates: readonly Predicate[] = [],
   activeSubqueries?: ReadonlySet<CompiledQuery>,
 ): CompiledQuery {
   return outerProbeBlockWithMeta(
@@ -5522,7 +5478,6 @@ function outerProbeBlockForExpressions(
     outerExpressions,
     resolvedNames,
     minLastSource,
-    extraPredicates,
     activeSubqueries,
   ).probes;
 }
@@ -5554,7 +5509,6 @@ function outerProbePrefix(
   outerExpressions: readonly Expression[],
   resolvedNames: boolean,
   minLastSource = 0,
-  extraPredicates: readonly Predicate[] = [],
 ): {
   lastSource: number;
   retained: ReadonlySet<string>;
@@ -5603,7 +5557,7 @@ function outerProbePrefix(
     return join.on !== undefined && expressionHasStatementScoped(join.on);
   };
   const predicateAliases = new Set<string>();
-  for (const predicate of [...block.predicates, ...extraPredicates]) {
+  for (const predicate of block.predicates) {
     for (const alias of expressionAliases(predicate.left)) predicateAliases.add(alias);
     for (const alias of expressionAliases(predicate.right)) predicateAliases.add(alias);
   }
@@ -5666,10 +5620,9 @@ function probePredicates(
   block: CompiledQuery,
   retained: ReadonlySet<string>,
   retainsAll: boolean,
-  extraPredicates: readonly Predicate[] = [],
   activeSubqueries?: ReadonlySet<CompiledQuery>,
 ): Predicate[] {
-  return [...block.predicates, ...extraPredicates]
+  return block.predicates
     .filter(
       (predicate) =>
         probeSafeExpression(predicate.left, retained, retainsAll, activeSubqueries) &&
@@ -5738,6 +5691,14 @@ function probeSafeExpression(
  * other column is dropped rather than half-translated. Rows the inner side loses this way are
  * exactly the ones no surviving probe could have matched.
  */
+function isMirrorSafeConstant(expression: Expression): boolean {
+  if (expression.kind === "literal" || expression.kind === "parameter") return true;
+  if (expression.kind === "list") {
+    return expression.items.every((item) => item.kind === "literal" || item.kind === "parameter");
+  }
+  return false;
+}
+
 function mirrorPredicatesThroughKeys(
   predicates: readonly Predicate[],
   keys: readonly CorrelationKey[],
@@ -5751,6 +5712,20 @@ function mirrorPredicatesThroughKeys(
   if (substitutions.size === 0) return [];
   const mirrored: Predicate[] = [];
   for (const predicate of predicates) {
+    if (declaredTypesActive()) {
+      // Only mirror direct key-column comparisons against constants/parameters/lists: mirroring
+      // arbitrary expressions like `1/t.id = 0` or `10/t.id > 1` onto an inner column can change
+      // arithmetic types (int vs float/numeric) or divide by zero on unmatched inner keys.
+      const simpleLeft =
+        predicate.left.kind === "column" &&
+        substitutions.has(predicate.left.reference) &&
+        isMirrorSafeConstant(predicate.right);
+      const simpleRight =
+        predicate.right.kind === "column" &&
+        substitutions.has(predicate.right.reference) &&
+        isMirrorSafeConstant(predicate.left);
+      if (!simpleLeft && !simpleRight) continue;
+    }
     const left = substituteColumns(predicate.left, substitutions);
     if (left === undefined) continue;
     const right = substituteColumns(predicate.right, substitutions);

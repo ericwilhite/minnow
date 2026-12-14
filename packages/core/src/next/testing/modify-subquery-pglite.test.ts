@@ -886,7 +886,99 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
     }
 
-    // 8. JSON projection under LIMIT defers row-demanded CardinalityError (21000) on rows beyond LIMIT
+    // 8. R7 regressions: derived filtering before volatile/fallible projections, typed CASE/WHERE
+    //    arithmetic never mirrored across differing key types or unmatched zero keys, and
+    //    short-circuited COALESCE(v, CASE WHEN ...) guards
+    {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+      try {
+        for (const stmt of ["CREATE SEQUENCE seq", ...schema]) {
+          await db.execute(stmt);
+          await pg.exec(stmt);
+        }
+        const sql =
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, nextval('seq')::int AS x FROM u WHERE k = 2) a WHERE a.k = t.id) RETURNING id, v";
+        const minnowRes = await db.execute(sql);
+        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+          id: resultCell(minnowRes, r, 0),
+          v: resultCell(minnowRes, r, 1),
+        })).sort((a, b) => Number(a.id) - Number(b.id));
+        const pgRows = ((await pg.query(sql)).rows as Array<{ id: number; v: number | null }>).sort(
+          (a, b) => a.id - b.id,
+        );
+        expect(minnowRows).toEqual(pgRows);
+        expect(await executeObjects(db, "SELECT nextval('seq')::int AS n")).toEqual(
+          (await pg.query("SELECT nextval('seq')::int AS n")).rows,
+        );
+      } finally {
+        await db.close();
+      }
+    }
+    for (const colType of ["double precision", "real", "numeric"] as const) {
+      for (const sql of [
+        "UPDATE t SET v = CASE WHEN 1 / t.id = 0 THEN (SELECT x FROM z WHERE k = t.id) ELSE v END RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM z WHERE k = t.id) WHERE 1 / t.id = 0 RETURNING id, v",
+      ]) {
+        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+        try {
+          for (const stmt of [
+            ...schema,
+            `CREATE TABLE z (k ${colType}, x INTEGER)`,
+            "INSERT INTO z VALUES (2, 400), (3, 500)",
+          ]) {
+            await db.execute(stmt);
+            await pg.exec(stmt);
+          }
+          const minnowRes = await db.execute(sql);
+          const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+            id: resultCell(minnowRes, r, 0),
+            v: resultCell(minnowRes, r, 1),
+          })).sort((a, b) => Number(a.id) - Number(b.id));
+          const pgRows = (
+            (await pg.query(sql)).rows as Array<{ id: number; v: number | null }>
+          ).sort((a, b) => a.id - b.id);
+          expect(minnowRows, `${colType}: ${sql}`).toEqual(pgRows);
+        } finally {
+          await db.close();
+        }
+      }
+    }
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, 600 / (x - 100) AS x FROM u WHERE x <> 100) a WHERE a.k = t.id ORDER BY a.x LIMIT 1) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = COALESCE(v, CASE WHEN (SELECT x FROM u) > 1 THEN (SELECT x FROM u WHERE k = t.id LIMIT 1) ELSE 0 END) RETURNING id, v",
+      [],
+    );
+    for (const sql of [
+      "UPDATE t SET v = CASE WHEN 10 / t.id > 1 THEN (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) WHERE 10 / t.id > 1 RETURNING id, v",
+    ]) {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+      try {
+        for (const stmt of [...schema, "INSERT INTO u VALUES (5, 0, 500)"]) {
+          await db.execute(stmt);
+          await pg.exec(stmt);
+        }
+        const minnowRes = await db.execute(sql);
+        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+          id: resultCell(minnowRes, r, 0),
+          v: resultCell(minnowRes, r, 1),
+        })).sort((a, b) => Number(a.id) - Number(b.id));
+        const pgRows = ((await pg.query(sql)).rows as Array<{ id: number; v: number | null }>).sort(
+          (a, b) => a.id - b.id,
+        );
+        expect(minnowRows, sql).toEqual(pgRows);
+      } finally {
+        await db.close();
+      }
+    }
+
+    // 9. JSON projection under LIMIT defers row-demanded CardinalityError (21000) on rows beyond LIMIT
     await runParameterizedDiff(
       "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 1",
       [],
@@ -960,6 +1052,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "SELECT (SELECT x FROM u WHERE u.k = b.other ORDER BY x LIMIT $1) FROM (SELECT nextval('seq')::int AS other) b",
           [1],
+        ],
+        [
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM (SELECT k, x FROM u LIMIT $3) b LIMIT $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
+          [1, 0, -1],
+        ],
+        [
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM (SELECT k, x FROM u OFFSET $3) b LIMIT $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
+          [1, 0, -1],
         ],
       ] as const) {
         await expect(
