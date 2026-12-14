@@ -1487,4 +1487,69 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R13 gaps: refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON, shadowed outer alias, and correlated derived FROM in EXISTS (0A000)", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // Controls: non-shadowed inner alias in parenthesized correlated ON and LEFT JOIN after
+    // parenthesized ON still match PostgreSQL.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) x WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT u.id FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id LEFT JOIN u2 e ON u.id = e.id) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      for (const sql of [
+        // P0 #1: direct FULL JOIN in DELETE USING / UPDATE FROM cannot be flattened after target CROSS JOIN.
+        "DELETE FROM t USING (u FULL JOIN u2 c ON u.id = c.id) JOIN (SELECT 1 AS w) e ON TRUE WHERE t.id = c.id AND EXISTS (SELECT 1 WHERE u.id IS NULL) RETURNING t.id, t.v",
+        "DELETE FROM t USING u FULL JOIN u2 c ON u.id = c.id WHERE t.id = c.id RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 FROM u FULL JOIN u2 c ON u.id = c.id WHERE t.id = c.id RETURNING t.id, t.v",
+        // P0 #2: FULL JOIN after a parenthesized join with ON cannot hoist the ON past the FULL JOIN.
+        "DELETE FROM t USING (SELECT e.id FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 FROM (SELECT e.id FROM u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
+        "DELETE FROM t USING (SELECT e.id FROM (u JOIN (u2 c CROSS JOIN u2 b) ON u.id = c.id) FULL JOIN u2 e ON u.id = e.id WHERE u.id IS NULL) s WHERE t.id = s.id RETURNING t.id, t.v",
+        // P1 Repro A: inner alias shadowing an outer correlated owner alias refuses cleanly (0A000, never 42703).
+        "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) u WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) u WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
+        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS z) t WHERE v = 10) RETURNING id",
+        // P1 Repro B: correlated reference inside a derived FROM source of EXISTS refuses cleanly (0A000, never internal 42P01).
+        "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
+        "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ]) {
+        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      }
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

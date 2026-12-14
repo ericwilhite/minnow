@@ -647,6 +647,12 @@ function prepareMutationSubqueries(
   readonly assignments: ReadonlyArray<Update["assignments"][number]>;
   readonly discardedExists: readonly CompiledQuery[];
 } {
+  if (sources?.joins.some((join) => join.full === true) === true) {
+    throw new PlanningError(
+      "FULL JOIN directly in UPDATE FROM / DELETE USING is not supported; wrap it in a subquery",
+      "0A000",
+    );
+  }
   const baseJoins: JoinPlan[] =
     sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
   const synthetic: CompiledQuery = {

@@ -12071,6 +12071,11 @@ class Parser {
       if (hasComma && (full || right)) {
         throw new TypeError("Right-nested FULL or RIGHT JOIN is not supported");
       }
+      if (groupConditions.length > 0 && (full || right)) {
+        throw new TypeError(
+          "FULL or RIGHT JOIN after a parenthesized join with ON is not supported",
+        );
+      }
       const operand = this.#joinOperand(select, groupConditions, recordedScopes);
       if (operand.group) {
         // Flattening keeps an inner join's answer: its ON filters the product. An outer,

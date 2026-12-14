@@ -445,6 +445,19 @@ function runJoinScopeAndCorrelation(
       );
     }
   };
+  const checkShadowedOuterAliases = (
+    columnName: string,
+    replacement: Expression,
+    innerScopes: readonly ScopeInfo[],
+  ): void => {
+    for (const alias of expressionAliases(replacement)) {
+      if (innerScopes.some((scope) => scope.byAlias.has(alias))) {
+        throw new TypeError(
+          `Correlated outer column "${columnName}" shadowed by inner alias "${alias}" is not supported`,
+        );
+      }
+    }
+  };
   const replaceColumnInPlace = (
     node: Extract<Expression, { kind: "column" }>,
     scope: ScopeInfo,
@@ -638,17 +651,31 @@ function runJoinScopeAndCorrelation(
         }
         if (localOwners.length === 0) {
           let resolvedOuter: ScopeInfo | undefined;
-          for (const entry of enclosingScopes) {
+          let resolvedOuterIndex = -1;
+          for (let index = 0; index < enclosingScopes.length; index++) {
+            const entry = enclosingScopes[index];
+            if (entry === undefined) continue;
             const owners = entry.byColumn.get(node.reference) ?? [];
             if (owners.length === 0) continue;
             if (owners.length > 1) {
               throw new TypeError(`column reference "${node.reference}" is ambiguous`);
             }
             resolvedOuter = entry;
+            resolvedOuterIndex = index;
             break;
           }
           if (resolvedOuter !== undefined) {
             if (qualifyOuterInPlace && resolvedOuter.allKnown) {
+              const replacement: Expression = resolvedOuter.byColumnExpr.get(
+                node.reference,
+              )?.[0] ?? {
+                kind: "column",
+                reference: `${resolvedOuter.byColumn.get(node.reference)?.[0] ?? ""}.${node.reference}`,
+              };
+              checkShadowedOuterAliases(node.reference, replacement, [
+                currentScope,
+                ...enclosingScopes.slice(0, resolvedOuterIndex),
+              ]);
               replaceColumnInPlace(node, resolvedOuter);
             }
             return;
@@ -722,17 +749,25 @@ function runJoinScopeAndCorrelation(
             }
             return expression;
           }
-          for (const outer of outerScopes) {
+          for (let index = 0; index < outerScopes.length; index++) {
+            const outer = outerScopes[index];
+            if (outer === undefined) continue;
             const aliases = outer.byColumn.get(expression.reference) ?? [];
             if (aliases.length === 0) continue;
             if (aliases.length > 1) {
               throw new TypeError(`Ambiguous outer column: ${expression.reference}`);
             }
-            changedReferences.push(expression.reference);
             const expr = outer.byColumnExpr.get(expression.reference)?.[0];
-            return expr !== undefined
-              ? clonePlanTree(expr)
-              : { kind: "column", reference: `${aliases[0] ?? ""}.${expression.reference}` };
+            const replacement: Expression =
+              expr !== undefined
+                ? clonePlanTree(expr)
+                : { kind: "column", reference: `${aliases[0] ?? ""}.${expression.reference}` };
+            checkShadowedOuterAliases(expression.reference, replacement, [
+              currentScope,
+              ...outerScopes.slice(0, index),
+            ]);
+            changedReferences.push(expression.reference);
+            return replacement;
           }
           return expression;
         }
@@ -4035,6 +4070,27 @@ function probeOuterReferences(
   scope: ReadonlySet<string>,
   label: string,
 ): string[] {
+  const nestedFromRefs: string[] = [];
+  for (const source of [block.base, ...block.joins]) {
+    if (source.derived !== undefined) {
+      collectOutsideReferences(source.derived, new Set(), nestedFromRefs);
+    }
+    source.union?.blocks.forEach((member) =>
+      collectOutsideReferences(member, new Set(), nestedFromRefs),
+    );
+    if (source.windowed !== undefined) {
+      collectOutsideReferences(source.windowed.block, new Set(), nestedFromRefs);
+    }
+    if (source.recursive !== undefined) {
+      collectOutsideReferences(source.recursive.base, new Set(), nestedFromRefs);
+      collectOutsideReferences(source.recursive.step, new Set(), nestedFromRefs);
+    }
+  }
+  if (nestedFromRefs.some((reference) => scope.has(reference.split(".")[0] ?? ""))) {
+    throw new TypeError(
+      `Correlated references inside a derived FROM source of ${label} are not supported`,
+    );
+  }
   const outside: string[] = [];
   collectOutsideReferences(block, new Set(), outside);
   const references = [...new Set([...outside, ...additional])];
