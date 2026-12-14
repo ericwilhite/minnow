@@ -30,10 +30,12 @@ function buildDecoders(
     if (column.type.kind === "decimal" && decoding.numeric === "number") {
       return (value: Value | undefined): unknown => {
         if (value === null || value === undefined) return value;
-        if (typeof value !== "string") return value;
+        if (typeof value !== "string" && typeof value !== "bigint") return value;
         const decoded = Number(value);
         if (!Number.isFinite(decoded)) {
-          throw new RangeError(`NUMERIC result cannot be represented as a finite number: ${value}`);
+          throw new RangeError(
+            `NUMERIC result cannot be represented as a finite number: ${String(value)}`,
+          );
         }
         return decoded;
       };
@@ -353,8 +355,12 @@ export class MinnowKyselyDriver implements Driver {
     }
   }
 
-  /** Destroying Kysely never closes the caller-owned Minnow database. */
-  destroy(): Promise<void> {
-    return Promise.resolve();
+  /** Destroying Kysely drains in-flight connections/transactions without closing the caller-owned Minnow database. */
+  async destroy(): Promise<void> {
+    let tail: Promise<void>;
+    do {
+      tail = this.#queueTail;
+      await tail.catch(() => undefined);
+    } while (this.#queueTail !== tail);
   }
 }

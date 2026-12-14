@@ -175,15 +175,35 @@ type NonNullReferenceValue<DB, TB extends keyof DB, RE> = Exclude<
   null
 >;
 
-type MinnowNumericAggregateOutput<DB, TB extends keyof DB, RE, TPortable> =
+type MinnowNumericAggregateOutput<
+  DB,
+  TB extends keyof DB,
+  RE,
+  TPortable,
+  TKind extends "sum" | "avg",
+> =
   HasMinnowColumns<DB> extends true
     ? | ([NonNullReferenceValue<DB, TB, RE>] extends [never]
-          ? number | string
+          ? TKind extends "sum"
+            ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
+              ? number
+              : number | string | bigint
+            : number | string
           : NonNullReferenceValue<DB, TB, RE> extends number
             ? number
-            : NonNullReferenceValue<DB, TB, RE> extends string
-              ? string
-              : number | string)
+            : NonNullReferenceValue<DB, TB, RE> extends bigint
+              ? TKind extends "avg"
+                ? number
+                : DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
+                  ? number
+                  : bigint
+              : NonNullReferenceValue<DB, TB, RE> extends string
+                ? string
+                : TKind extends "sum"
+                  ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
+                    ? number
+                    : number | string | bigint
+                  : number | string)
       | null
     : TPortable;
 
@@ -391,13 +411,15 @@ type MinnowAggregateFunctionOutput<
   HasMinnowColumns<DB> extends true
     ? Uppercase<TName> extends "COUNT"
       ? number
-      : Uppercase<TName> extends "SUM" | "AVG"
-        ? MinnowNumericAggregateOutput<DB, TB, RE, never>
-        : Uppercase<TName> extends "MIN" | "MAX"
-          ? ExtractTypeFromReferenceExpression<DB, TB, RE> | null
-          : Uppercase<TName> extends "JSON_ARRAYAGG"
-            ? (DecodesJson<DB> extends true ? MinnowJsonValue[] : string) | null
-            : string | null
+      : Uppercase<TName> extends "SUM"
+        ? MinnowNumericAggregateOutput<DB, TB, RE, never, "sum">
+        : Uppercase<TName> extends "AVG"
+          ? MinnowNumericAggregateOutput<DB, TB, RE, never, "avg">
+          : Uppercase<TName> extends "MIN" | "MAX"
+            ? ExtractTypeFromReferenceExpression<DB, TB, RE> | null
+            : Uppercase<TName> extends "JSON_ARRAYAGG"
+              ? (DecodesJson<DB> extends true ? MinnowJsonValue[] : string) | null
+              : string | null
     : unknown;
 
 type MinnowCastDataType =
@@ -531,7 +553,11 @@ declare module "kysely" {
     ): AggregateFunctionBuilder<DB, TB, MinnowAggregateFunctionOutput<DB, TB, TName, RE>>;
     avg<RE extends ReferenceExpression<DB, TB>>(
       expr: RE,
-    ): AggregateFunctionBuilder<DB, TB, MinnowNumericAggregateOutput<DB, TB, RE, number | string>>;
+    ): AggregateFunctionBuilder<
+      DB,
+      TB,
+      MinnowNumericAggregateOutput<DB, TB, RE, number | string, "avg">
+    >;
     count(
       expr: ReferenceExpression<DB, TB>,
     ): AggregateFunctionBuilder<DB, TB, MinnowCountOutput<DB>>;
@@ -560,7 +586,7 @@ declare module "kysely" {
     ): AggregateFunctionBuilder<
       DB,
       TB,
-      MinnowNumericAggregateOutput<DB, TB, RE, number | string | bigint>
+      MinnowNumericAggregateOutput<DB, TB, RE, number | string | bigint, "sum">
     >;
   }
 

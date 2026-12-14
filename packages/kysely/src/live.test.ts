@@ -608,24 +608,28 @@ describe("Kysely live queries", () => {
     }
   });
 
-  it("evicts never-subscribed stores after idleTimeoutMs (React Suspense discard)", async () => {
+  it("evicts never-subscribed stores after the initial mount grace window (React Suspense discard)", async () => {
     const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(shopSchema);
     const db = createKysely({ driver: database, schema: shopSchema });
+    vi.useFakeTimers();
     const live = createKyselyLiveQueries({ driver: database, dedupe: true, idleTimeoutMs: 40 });
 
     try {
       const q = db.selectFrom("orders").select("id").orderBy("id");
       const first = live(q);
-      // Never subscribed or closed — simulates a discarded Suspense render.
+      // Never subscribed or closed — survives past idleTimeoutMs so React can commit/subscribe.
+      await vi.advanceTimersByTimeAsync(90);
       expect(live(q)).toBe(first);
 
-      await new Promise((resolve) => setTimeout(resolve, 90));
+      // Once the 1 s handoff grace window elapses with no subscriber, it is evicted & closed.
+      await vi.advanceTimersByTimeAsync(1_050);
       expect(() => first.subscribe(() => undefined)).toThrow(/closed/i);
 
       const second = live(q);
       expect(second).not.toBe(first);
     } finally {
+      vi.useRealTimers();
       await live.close();
       await db.destroy();
       await database.close();
