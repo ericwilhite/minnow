@@ -8,6 +8,7 @@ import { ChangeFeed } from "../access/changes.js";
 import type { EvictableCache } from "../memory/governor.js";
 import { Governor } from "../memory/governor.js";
 import { FTS_WORKSPACE_BYTES, ftsWorkspaceBytes } from "../exec/fts-value.js";
+import { tokenize } from "../full-text.js";
 import { createLowerer } from "../lower/create.js";
 import { chunkReads } from "../exec/scan.js";
 import { composeEngine } from "../owner/compose.js";
@@ -29,6 +30,40 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
     expect(ftsWorkspaceBytes(16384)).toBe(FTS_WORKSPACE_BYTES);
     expect(ftsWorkspaceBytes(1_000_000)).toBe(FTS_WORKSPACE_BYTES);
   });
+
+  it("covers worst-case CJK compatibility expansion (U+3316) for both UTF-8 columns and UTF-16 query params across lengths", async () => {
+    const encoder = new TextEncoder();
+    for (const count of [1, 10, 100, 682, 1000, 4096, 16384]) {
+      for (const ch of ["\u3316", "\uFDFA"]) {
+        const text = ch.repeat(count);
+        const nfkcBytes = text.normalize("NFKC").length * 2;
+        const tokens = tokenize(text);
+        const required = text.length * 2 + nfkcBytes * 3 + tokens.length * 128;
+        // Must cover BOTH UTF-16 query parameter length and UTF-8 column byte length.
+        expect(ftsWorkspaceBytes(text.length)).toBeGreaterThan(required);
+        expect(ftsWorkspaceBytes(encoder.encode(text).length)).toBeGreaterThan(required);
+      }
+    }
+    const active = await setup(64 << 20);
+    const { client, h } = active;
+    try {
+      await client.query("CREATE TABLE cjk_docs (id INTEGER PRIMARY KEY, body TEXT)");
+      const doc = "\u3316".repeat(682);
+      await client.query("INSERT INTO cjk_docs VALUES ($1, $2)", [1, doc]);
+      const result = await client.query("SELECT id FROM cjk_docs WHERE MATCH(body) AGAINST $1", [
+        "\u3316".repeat(5),
+      ]);
+      expect(result.rows().length).toBe(1);
+      await expect(
+        client.query("SELECT id FROM cjk_docs WHERE MATCH(body) AGAINST $1", [
+          "\u3316".repeat(682),
+        ]),
+      ).rejects.toThrow("Full-text queries support at most 32 terms");
+    } finally {
+      await active.close();
+    }
+    expect(h.governor.usedBytes).toBe(0);
+  }, 60_000);
 
   it("executes FTS over worst-case NFKC expansion (16384 x U+FDFA) without memory leak", async () => {
     const active = await setup(64 << 20);

@@ -14,14 +14,16 @@ import type { Vector } from "../vector/vector.js";
 import { coefficientAt, scaleAt } from "./kernels/numeric.js";
 import { flatOf, slotIndex, isValidSlot } from "./kernels/vectors.js";
 
-/** Worst-case Unicode NFKC expansion is 18 UTF-16 code units (36 B) per scalar (e.g. U+FDFA).
+/** Worst-case Unicode NFKC expansion is 18 UTF-16 code units (36 B) per scalar (U+FDFA), and
+ * worst-case token expansion is 6 CJK bigram tokens per scalar (U+3316 -> 6 katakana chars).
  * Account decoded input (2 B/char) + NFKC string (36 B/char) + lowercase string (36 B/char) +
- * regex match slice (36 B/char) = 110 B/char, plus up to 4096 bounded token strings/objects
- * (~128 B each) and 32 KiB base scratch. One arena shares this scratch across synchronous
- * cells/nodes, sized from actual source bytes (capped at 16,384 characters). */
+ * regex match slice (36 B/char) = 110 B/char, plus up to min(4096, chars * 6) bounded token
+ * strings/objects (~128 B each) and 32 KiB base scratch. Because UTF-8 bytes >= UTF-16 code
+ * units for every scalar, this covers both UTF-8 column bounds and UTF-16 query lengths. */
 export function ftsWorkspaceBytes(inputBytes: number): number {
   const chars = Math.min(16384, Math.max(0, inputBytes));
-  return 32 * 1024 + 110 * chars + 128 * Math.min(4096, chars);
+  const tokens = Math.min(4096, chars * 6);
+  return 32 * 1024 + 110 * chars + 128 * tokens;
 }
 export const FTS_WORKSPACE_BYTES = ftsWorkspaceBytes(16384);
 /** Numeric scale can render many zeros from a tiny coefficient; encoded bytes alone do

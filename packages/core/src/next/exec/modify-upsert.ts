@@ -109,6 +109,8 @@ export class UpsertWriter implements Operator {
   readonly #seenLocators = new Set<number>();
   readonly #batchUpdatedLocators = new Set<number>();
   readonly #notNullCols: readonly number[];
+  readonly #arbiterVarlenCols: readonly number[];
+  readonly #arbiterSafeBytes: number;
   readonly #hasOrderSensitiveConstraints: boolean;
   readonly #updatesArbiter: boolean;
   readonly #canBatchUpdate: boolean;
@@ -170,6 +172,23 @@ export class UpsertWriter implements Operator {
     const arbiterColumnIds = new Set<number>();
     for (const index of arbiterIndexes)
       for (const colId of index.columnIds) arbiterColumnIds.add(colId);
+    const varlenKinds = new Set(["text", "bytes", "json", "jsonb", "array", "enum", "decimal"]);
+    this.#arbiterVarlenCols = table.columns.flatMap((column, idx) =>
+      arbiterColumnIds.has(column.id) && varlenKinds.has(column.type.kind) ? [idx] : [],
+    );
+    const allScalarPrimary =
+      arbiterIndexes.length > 0 &&
+      arbiterIndexes.every(
+        (index) =>
+          index.keyLimit === "scalar" ||
+          (index.keyLimit === undefined &&
+            index.role === "primary" &&
+            index.columnIds.length === 1),
+      );
+    // Conservative pre-flight byte threshold below IndexKeyLimitError limits (16,384 scalar units
+    // or floor(16,384 / 5) = 3,276 composite primary tuple units) so oversized keys on later rows
+    // never mask earlier rows' errors during batch conflict probing.
+    this.#arbiterSafeBytes = allScalarPrimary ? 8192 : 2048;
     const assignments = conflict?.assignments ?? [];
     this.#updatesArbiter =
       conflict?.action === "update" &&
@@ -460,15 +479,63 @@ export class UpsertWriter implements Operator {
       }
     }
   }
+  #hasOversizedArbiterKey(
+    tableCols: readonly Vector[],
+    batch: Batch,
+    activeCount: number,
+  ): boolean {
+    const cols = this.#arbiterVarlenCols;
+    if (cols.length === 0) return false;
+    const limit = this.#arbiterSafeBytes;
+    if (cols.length === 1) {
+      const col = tableCols[cols[0] ?? 0];
+      if (col === undefined) return false;
+      const flat = flatOf(col);
+      if (flat.data.layout === "decimal") return flat.data.coefficients.repr === "wide";
+      if (flat.data.layout !== "varlen") return false;
+      const offsets = flat.data.offsets;
+      if (col.form === "flat" && (offsets[batch.length] ?? 0) <= limit) return false;
+      for (let k = 0; k < activeCount; k++) {
+        const row = batch.selection?.rows[k] ?? k;
+        if (!isValidSlot(col, row)) continue;
+        const slot = slotIndex(col, row);
+        if ((offsets[slot + 1] ?? 0) - (offsets[slot] ?? 0) > limit) return true;
+      }
+      return false;
+    }
+    for (const colIdx of cols) {
+      const col = tableCols[colIdx];
+      if (col === undefined) continue;
+      const flat = flatOf(col);
+      if (flat.data.layout === "decimal" && flat.data.coefficients.repr === "wide") return true;
+    }
+    for (let k = 0; k < activeCount; k++) {
+      const row = batch.selection?.rows[k] ?? k;
+      let total = 0;
+      for (const colIdx of cols) {
+        const col = tableCols[colIdx];
+        if (col === undefined || !isValidSlot(col, row)) continue;
+        const flat = flatOf(col);
+        if (flat.data.layout !== "varlen") continue;
+        const slot = slotIndex(col, row);
+        total += (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0);
+        if (total > limit) return true;
+      }
+    }
+    return false;
+  }
   async #write(batch: Batch): Promise<void> {
     const conflict = this.rel.onConflict;
     if (!conflict) throw new TypeError("Missing ON CONFLICT clause");
     const activeCount = batch.selection?.count ?? batch.length;
     if (activeCount === 0) return;
     const n = this.table.columns.length;
+    // Skip batching when RETURNING is present so per-row RETURNING expressions (e.g. 10/v)
+    // evaluate in exact proposal order before later rows' constraint checks.
     const canTryBatch =
       activeCount > 1 &&
       batch.length <= this.#batchConflicts.kinds.length &&
+      this.#project === null &&
       !this.#updatesArbiter &&
       !(this.rel.deferGenerated === true && conflict.action === "update");
     if (!canTryBatch) {
@@ -524,6 +591,11 @@ export class UpsertWriter implements Operator {
           }
         }
       }
+    }
+    if (this.#hasOversizedArbiterKey(preparedTableCols, batch, activeCount)) {
+      this.scope?.retire(this.table.id);
+      await this.#writeRowByRow(batch, conflict);
+      return;
     }
     // Phase 1b: single-pass conflict arbitration inside Statement.guard(). Never catch and retry
     // after a guarded writer call fails — propagate constraint/writer errors unchanged.
