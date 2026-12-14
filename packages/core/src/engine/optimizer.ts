@@ -6140,9 +6140,17 @@ function intFitsType(value: bigint, sqlType: "int2" | "int4" | "int8"): boolean 
   return value >= INT8_MIN_BIG && value <= INT8_MAX_BIG;
 }
 
-/** Strip only PostgreSQL C-locale ASCII whitespace (`[ \t\n\v\f\r]`), never Unicode spaces like NBSP. */
+function isAsciiSpace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13);
+}
+
+/** Strip only PostgreSQL C-locale ASCII whitespace (`[ \t\n\v\f\r]`) in O(N) time. */
 function trimAsciiSpace(raw: string): string {
-  return raw.replace(/^[ \t\n\v\f\r]+|[ \t\n\v\f\r]+$/g, "");
+  let start = 0;
+  let end = raw.length;
+  while (start < end && isAsciiSpace(raw.charCodeAt(start))) start++;
+  while (end > start && isAsciiSpace(raw.charCodeAt(end - 1))) end--;
+  return start === 0 && end === raw.length ? raw : raw.slice(start, end);
 }
 
 function parseExactDecimal(raw: string): ExactDecimal | undefined {
@@ -6750,19 +6758,33 @@ function resolveCommonBranchType(
   return { ok: true, sqlType: common };
 }
 
-function isPureConstantExpression(expression: Expression): boolean {
+/**
+ * True only when `expression` is provably a finite, non-NULL numeric value at plan time
+ * (never NULL, NaN, ±Infinity, or row-dependent). Used before promoting a 2-arg `LOG`
+ * domain error so strict NULL propagation (`NULLIF`, `ROUND(NULL)`) and `NaN`/`Infinity`
+ * siblings never produce false errors.
+ */
+function isProvenFiniteNonNullNumeric(expression: Expression, memo: ConstEvalMemo): boolean {
+  const expr = unwrapGuardedExpression(expression);
+  const ev = tryEvalSafeConstant(expr, memo);
+  if (ev.ok) {
+    if (ev.val.kind === "int" || ev.val.kind === "numeric") return true;
+    if (ev.val.kind === "float") return Number.isFinite(ev.val.value);
+    if (ev.val.kind === "text" && ev.val.unknown === true) {
+      const conv = convertConstantToSqlType(ev.val, "numeric");
+      return conv.ok && conv.val.kind === "numeric";
+    }
+    return false;
+  }
+  if (ev.mayError) return false;
   if (
-    expression.kind === "column" ||
-    expression.kind === "parameter" ||
-    expression.kind === "subquery" ||
-    expression.kind === "exists"
+    expr.kind === "call" &&
+    (expr.name === "SQRT" || expr.name === "LN" || expr.name === "LOG" || expr.name === "LOG10") &&
+    expr.arguments.length >= 1
   ) {
-    return false;
+    return expr.arguments.every((arg) => isProvenFiniteNonNullNumeric(arg, memo));
   }
-  if (expression.kind === "call" && volatileScalarFunctionNames.has(expression.name)) {
-    return false;
-  }
-  return childExpressions(expression).every(isPureConstantExpression);
+  return false;
 }
 
 function rawNumericLiteralText(expression: Expression): string | undefined {
@@ -7331,10 +7353,11 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           ) {
             return { ok: true, val: { kind: "null", sqlType: "numeric" } };
           }
-          if (!isPureConstantExpression(expression)) {
-            return { ok: false, mayError: false };
-          }
-          if (base.ok) {
+          if (
+            base.ok &&
+            expression.arguments[1] !== undefined &&
+            isProvenFiniteNonNullNumeric(expression.arguments[1], memo)
+          ) {
             const bConv =
               base.val.kind === "text" && base.val.unknown === true
                 ? convertConstantToSqlType(base.val, "numeric")
@@ -7351,7 +7374,7 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
               return { ok: false, mayError: true };
             }
           }
-          if (arg?.ok === true) {
+          if (arg?.ok === true && isProvenFiniteNonNullNumeric(expression.arguments[0], memo)) {
             const aConv =
               arg.val.kind === "text" && arg.val.unknown === true
                 ? convertConstantToSqlType(arg.val, "numeric")
