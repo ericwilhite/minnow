@@ -358,7 +358,9 @@ function fdlibmLog10(x: number): number {
   const valHi = hi * ivln10hi;
   const y = k;
   const valLo = y * log10_2lo + (lo + hi) * ivln10lo + lo * ivln10hi;
-  return y * log10_2hi + (valHi + valLo);
+  const a = y * log10_2hi;
+  const sum = a + valHi;
+  return sum + (valLo + (a - sum + valHi));
 }
 
 /**

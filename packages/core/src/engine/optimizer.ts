@@ -7039,6 +7039,10 @@ function isZeroConstantValue(val: ConstantValue): boolean {
   if (val.kind === "int") return val.value === 0n;
   if (val.kind === "numeric") return val.value.coeff === 0n;
   if (val.kind === "float") return val.value === 0;
+  if (val.kind === "text" && val.unknown === true) {
+    const conv = convertConstantToSqlType(val, "numeric");
+    return conv.ok && conv.val.kind === "numeric" && conv.val.value.coeff === 0n;
+  }
   return false;
 }
 
@@ -7878,7 +7882,7 @@ function effectiveRoundDir(mag: UnfoldedNumericMagnitude): -1 | 0 | 1 {
 
 /**
  * Computes the exact fractional part `fNum / fDen` in `[0, 1)` of
- * `((exact.num / exact.den) * 10^exp10 + offset) * 10^scale` modulo `1`, for `exp10 + scale > 16`.
+ * `((exact.num / exact.den) * 10^exp10 + offset) * 10^scale` modulo `1`, for `exp10 + scale >= 0`.
  */
 function fractionalPartMod1(
   exact: ExactNormalizedRational,
@@ -7887,7 +7891,7 @@ function fractionalPartMod1(
   scale: number,
 ): { readonly num: bigint; readonly den: bigint } | undefined {
   const shift = exp10 + scale;
-  if (shift <= 16) return undefined;
+  if (shift < 0) return undefined;
   const r1 = (exact.num * powModBigInt(10n, BigInt(shift), exact.den)) % exact.den;
   if (offset === undefined || offset.num === 0n) {
     return { num: r1, den: exact.den };
@@ -8269,6 +8273,42 @@ function addSameSignMagnitudes(
             newOffset,
           );
         }
+      } else if (hi.offset !== undefined && hi.offset.num < 0n && lo.exp10 > 100 && diff > 125) {
+        const absOffNum = -hi.offset.num;
+        const offIntDigits = Math.max(
+          0,
+          absOffNum.toString().length - hi.offset.den.toString().length + 1,
+        );
+        if (lo.exp10 > offIntDigits + 2) {
+          return makeExactUnfoldedMagnitude(
+            hi.exp10,
+            hi.exact.num,
+            hi.exact.den,
+            rscale,
+            negative,
+            1,
+          );
+        }
+      }
+    }
+    // When `diff <= 125` and both inputs have exact offsets (no crude roundDir), combine offsets
+    // directly even when they have opposite signs (e.g. `(-1/30) + (+1/30) = 0`).
+    if (diff <= 125 && (hi.roundDir ?? 0) === 0 && (lo.roundDir ?? 0) === 0) {
+      const combinedOff = addCompactOffsets(hi.offset, lo.offset);
+      if (combinedOff !== undefined) {
+        const pow10 = 10n ** BigInt(diff);
+        const sumNum = hi.exact.num * lo.exact.den * pow10 + lo.exact.num * hi.exact.den;
+        const sumDen = hi.exact.den * lo.exact.den * pow10;
+        const exact = makeExactUnfoldedMagnitude(
+          hi.exp10,
+          sumNum,
+          sumDen,
+          rscale,
+          negative,
+          0,
+          combinedOff,
+        );
+        if (exact !== undefined) return exact;
       }
     }
     const roundDir = combineRoundDirs(effectiveRoundDir(hi), effectiveRoundDir(lo));
@@ -8277,18 +8317,13 @@ function addSameSignMagnitudes(
         const pow10 = 10n ** BigInt(diff);
         const sumNum = hi.exact.num * lo.exact.den * pow10 + lo.exact.num * hi.exact.den;
         const sumDen = hi.exact.den * lo.exact.den * pow10;
-        const combinedOff =
-          (hi.roundDir ?? 0) === 0 && (lo.roundDir ?? 0) === 0
-            ? addCompactOffsets(hi.offset, lo.offset)
-            : undefined;
         const exact = makeExactUnfoldedMagnitude(
           hi.exp10,
           sumNum,
           sumDen,
           rscale,
           negative,
-          combinedOff !== undefined ? 0 : roundDir,
-          combinedOff,
+          roundDir,
         );
         if (exact !== undefined) return exact;
       }
@@ -8315,47 +8350,137 @@ function roundUnfoldedMagnitude(
   targetScale: number,
 ): UnfoldedNumericMagnitude {
   const outScale = Math.max(0, targetScale);
-  if (inner.exact !== undefined && (inner.roundDir ?? 0) === 0 && inner.exp10 + targetScale > 16) {
-    const frac = fractionalPartMod1(inner.exact, inner.exp10, inner.offset, targetScale);
-    if (frac !== undefined) {
-      if (frac.num === 0n) {
-        return { ...inner, rscale: outScale };
-      }
-      let roundUpMagnitude: boolean;
-      if (fnName === "TRUNC") {
-        roundUpMagnitude = false;
-      } else if (fnName === "FLOOR") {
-        roundUpMagnitude = inner.negative;
-      } else if (fnName === "CEIL") {
-        roundUpMagnitude = !inner.negative;
-      } else {
-        roundUpMagnitude = 2n * frac.num >= frac.den;
-      }
-      if (Math.abs(targetScale) <= 100) {
-        const delta =
-          targetScale >= 0
-            ? makeCompactOffset(
-                roundUpMagnitude ? frac.den - frac.num : -frac.num,
-                frac.den * 10n ** BigInt(targetScale),
-              )
-            : makeCompactOffset(
-                (roundUpMagnitude ? frac.den - frac.num : -frac.num) * 10n ** BigInt(-targetScale),
-                frac.den,
-              );
-        const newOffset = delta !== undefined ? addCompactOffsets(inner.offset, delta) : undefined;
-        if (newOffset !== undefined) {
+  if (inner.exact !== undefined) {
+    const shift = inner.exp10 + targetScale;
+    const innerDir = effectiveRoundDir(inner);
+    if ((inner.roundDir ?? 0) === 0 && shift >= 0) {
+      const frac = fractionalPartMod1(inner.exact, inner.exp10, inner.offset, targetScale);
+      if (frac !== undefined) {
+        if (frac.num === 0n) {
+          return { ...inner, rscale: outScale };
+        }
+        let roundUpMagnitude: boolean;
+        if (fnName === "TRUNC") {
+          roundUpMagnitude = false;
+        } else if (fnName === "FLOOR") {
+          roundUpMagnitude = inner.negative;
+        } else if (fnName === "CEIL") {
+          roundUpMagnitude = !inner.negative;
+        } else {
+          roundUpMagnitude = 2n * frac.num >= frac.den;
+        }
+        if (Math.abs(targetScale) <= 100) {
+          const delta =
+            targetScale >= 0
+              ? makeCompactOffset(
+                  roundUpMagnitude ? frac.den - frac.num : -frac.num,
+                  frac.den * 10n ** BigInt(targetScale),
+                )
+              : makeCompactOffset(
+                  (roundUpMagnitude ? frac.den - frac.num : -frac.num) *
+                    10n ** BigInt(-targetScale),
+                  frac.den,
+                );
+          const newOffset =
+            delta !== undefined ? addCompactOffsets(inner.offset, delta) : undefined;
+          if (newOffset !== undefined) {
+            const updated = makeExactUnfoldedMagnitude(
+              inner.exp10,
+              inner.exact.num,
+              inner.exact.den,
+              outScale,
+              inner.negative,
+              0,
+              newOffset,
+            );
+            if (updated !== undefined) return updated;
+          }
+        }
+        // Large `|targetScale| > 100`: preserve exact sign direction when rounding and prior offset agree.
+        const dir: -1 | 0 | 1 | undefined =
+          roundUpMagnitude && innerDir >= 0
+            ? 1
+            : !roundUpMagnitude && innerDir <= 0
+              ? -1
+              : undefined;
+        if (dir !== undefined) {
           const updated = makeExactUnfoldedMagnitude(
             inner.exp10,
             inner.exact.num,
             inner.exact.den,
             outScale,
             inner.negative,
-            0,
-            newOffset,
+            dir,
           );
           if (updated !== undefined) return updated;
         }
+      } else if (targetScale < -100 && inner.offset !== undefined && inner.offset.num !== 0n) {
+        // `targetScale < -100` with compact small `inner.offset`: `offset * 10^targetScale` is
+        // tiny relative to `1 / (2 * exact.den)` when `|offset| < 10^(-targetScale - denDigits - 2)`.
+        const absOffNum = inner.offset.num < 0n ? -inner.offset.num : inner.offset.num;
+        const offIntDigits = Math.max(
+          0,
+          absOffNum.toString().length - inner.offset.den.toString().length + 1,
+        );
+        const denDigits = inner.exact.den.toString().length;
+        if (-targetScale > offIntDigits + denDigits + 2) {
+          const r1 =
+            (inner.exact.num * powModBigInt(10n, BigInt(shift), inner.exact.den)) % inner.exact.den;
+          let roundUpMagnitude: boolean | undefined;
+          if (fnName === "TRUNC") {
+            roundUpMagnitude = r1 > 0n ? false : undefined;
+          } else if (fnName === "FLOOR") {
+            roundUpMagnitude = r1 > 0n ? inner.negative : undefined;
+          } else if (fnName === "CEIL") {
+            roundUpMagnitude = r1 > 0n ? !inner.negative : undefined;
+          } else if (2n * r1 > inner.exact.den) {
+            roundUpMagnitude = true;
+          } else if (2n * r1 < inner.exact.den && r1 > 0n) {
+            roundUpMagnitude = false;
+          }
+          if (roundUpMagnitude !== undefined) {
+            const updated = makeExactUnfoldedMagnitude(
+              inner.exp10,
+              inner.exact.num,
+              inner.exact.den,
+              outScale,
+              inner.negative,
+              roundUpMagnitude ? 1 : -1,
+            );
+            if (updated !== undefined) return updated;
+          }
+        }
       }
+    }
+    // Monotonic rounding preserves exact direction even when `inner` had a non-zero crude `roundDir`
+    // (e.g. `CEIL(POWER(10.0, 131071) / 6::numeric(102, 101))` or `FLOOR(-...)`).
+    const monotonicUp =
+      (fnName === "CEIL" && !inner.negative) || (fnName === "FLOOR" && inner.negative);
+    const monotonicDown =
+      fnName === "TRUNC" ||
+      (fnName === "FLOOR" && !inner.negative) ||
+      (fnName === "CEIL" && inner.negative);
+    if (monotonicUp && innerDir >= 0) {
+      const updated = makeExactUnfoldedMagnitude(
+        inner.exp10,
+        inner.exact.num,
+        inner.exact.den,
+        outScale,
+        inner.negative,
+        innerDir > 0 ? 1 : 0,
+      );
+      if (updated !== undefined) return updated;
+    }
+    if (monotonicDown && innerDir <= 0) {
+      const updated = makeExactUnfoldedMagnitude(
+        inner.exp10,
+        inner.exact.num,
+        inner.exact.den,
+        outScale,
+        inner.negative,
+        innerDir < 0 ? -1 : 0,
+      );
+      if (updated !== undefined) return updated;
     }
   }
   return {
@@ -8391,10 +8516,19 @@ function isUnfoldedZeroConstant(expression: Expression, memo: ConstEvalMemo): bo
     const rMag = unfoldedNumericExpOrPowerMagnitude(expr.right, memo);
     if (leftZero) {
       const rKind = classifyLogOperand(expr.right, memo);
+      const rightUntypedNonZero =
+        rEv.ok &&
+        rEv.val.kind === "text" &&
+        rEv.val.unknown === true &&
+        (() => {
+          const conv = convertConstantToSqlType(rEv.val, "numeric");
+          return conv.ok && conv.val.kind === "numeric" && conv.val.value.coeff !== 0n;
+        })();
       const rightDividesZeroToZero =
         rKind !== "nan" &&
         rKind !== "null" &&
         (rMag !== undefined ||
+          rightUntypedNonZero ||
           rKind === "gt_one" ||
           rKind === "one" ||
           rKind === "unit_open" ||
@@ -8516,11 +8650,18 @@ function unfoldedNumericExpOrPowerMagnitudeUncached(
     if (
       inner.exact?.num === 1n &&
       inner.exact.den === 1n &&
-      inner.offset === undefined &&
       (inner.exp10 & 1) === 0 &&
       (inner.roundDir ?? 0) === 0
     ) {
-      return makeExactUnfoldedMagnitude(inner.exp10 / 2, 1n, 1n, sqrtScale, false);
+      const halfExp = inner.exp10 / 2;
+      if (inner.offset === undefined) {
+        return makeExactUnfoldedMagnitude(halfExp, 1n, 1n, sqrtScale, false);
+      }
+      // For `SQRT(10^(2k) + off)` with compact positive `off`, `sqrt - 10^k ≈ off / (2 * 10^k)`,
+      // which rounds to exact `10^k` at `sqrtScale` whenever `k > sqrtScale + 125`.
+      if (inner.offset.num > 0n && halfExp > sqrtScale + 125) {
+        return makeExactUnfoldedMagnitude(halfExp, 1n, 1n, sqrtScale, false);
+      }
     }
     return makeUnfoldedMagnitudeFromLog10(inner.estLog10 / 2, sqrtScale, false);
   }
