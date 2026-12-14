@@ -18,6 +18,7 @@ import {
   daysFromCivil,
   epochDays,
 } from "../date-value.js";
+import { integerInput } from "../numeric-input.js";
 import { crossJoinPlan, DUAL_TABLE } from "../plan/model.js";
 import {
   blockHasRowWindow,
@@ -6446,10 +6447,10 @@ function convertConstantToSqlType(
     } else if (val.kind === "float") {
       big = roundFloatToBigInt(val.value);
     } else if (val.kind === "text") {
-      const trimmed = val.value.trim();
-      if (!/^[+-]?\d+$/.test(trimmed)) return { ok: false, mayError: true };
-      if (trimmed.length > 32) return { ok: false, mayError: true };
-      big = BigInt(trimmed);
+      const bits = target === "int2" ? 16 : target === "int4" ? 32 : 64;
+      const parsed = integerInput(val.value, bits);
+      if (typeof parsed !== "bigint") return { ok: false, mayError: true };
+      big = parsed;
     } else if (target === "int4") {
       big = val.value ? 1n : 0n;
     } else {
@@ -6471,10 +6472,14 @@ function convertConstantToSqlType(
     } else if (val.kind === "text") {
       const trimmed = val.value.trim();
       if (/^[+-]?(?:nan|inf(?:inity)?)$/i.test(trimmed)) return { ok: false, mayError: false };
-      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+      if (
+        !/^[+-]?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?$/.test(
+          trimmed,
+        )
+      ) {
         return { ok: false, mayError: true };
       }
-      dec = parseExactDecimal(trimmed);
+      dec = parseExactDecimal(trimmed.replaceAll("_", ""));
       if (dec === undefined) return { ok: false, mayError: false };
     } else {
       return { ok: false, mayError: true };
@@ -7126,14 +7131,26 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         if (arg === undefined) return { ok: false, mayError: true };
         const info = parseCastTarget(target);
         if (info?.invalid === true) return { ok: false, mayError: true };
-        // Handle out-of-cap raw numeric literals (e.g. `1e-400::double precision` or `-1e4000::real`)
-        // directly so float overflow/underflow is still detected at plan time.
-        if (info !== undefined && (info.sqlType === "float4" || info.sqlType === "float8")) {
-          const raw = rawNumericLiteralText(arg);
-          if (raw !== undefined) return parseFloatConstantText(raw, info.sqlType);
-        }
         const ev = tryEvalSafeConstant(arg, memo);
-        if (!ev.ok) return ev;
+        if (!ev.ok) {
+          // Only fall back to raw numeric literal text when the literal exceeded the
+          // ExactDecimal digit cap (e.g. `1e-4000::double precision` or `-1e4000::real`).
+          if (
+            !ev.mayError &&
+            info !== undefined &&
+            (info.sqlType === "float4" || info.sqlType === "float8")
+          ) {
+            const raw = rawNumericLiteralText(arg);
+            if (raw !== undefined) {
+              const fl = parseFloatConstantText(raw, info.sqlType);
+              if (fl.ok && fl.val.kind === "float" && Object.is(fl.val.value, -0)) {
+                return { ok: true, val: { kind: "float", value: 0, sqlType: fl.val.sqlType } };
+              }
+              return fl;
+            }
+          }
+          return ev;
+        }
         if (info === undefined) return { ok: false, mayError: false };
         return convertConstantToSqlType(ev.val, info.sqlType, info.precision, info.scale);
       }
@@ -7141,7 +7158,16 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
         if (ev.val.kind === "null") {
-          return { ok: true, val: { kind: "null", sqlType: ev.val.sqlType ?? "float8" } };
+          const inferred = inferConstantSqlType(expression.arguments[0], memo);
+          const nullType =
+            ev.val.sqlType ??
+            (inferred === null || inferred === "unknown"
+              ? "float8"
+              : isNumericSqlType(inferred)
+                ? inferred
+                : undefined);
+          if (nullType === undefined) return { ok: false, mayError: false };
+          return { ok: true, val: { kind: "null", sqlType: nullType } };
         }
         if (ev.val.kind === "text" && ev.val.unknown === true) {
           const fl = parseFloatConstantText(ev.val.value, "float8");
@@ -7208,7 +7234,12 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
       if (expression.name === "SQRT" && expression.arguments[0] !== undefined) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
-        if (ev.val.kind === "null") return ev;
+        if (ev.val.kind === "null") {
+          return {
+            ok: true,
+            val: { kind: "null", sqlType: ev.val.sqlType === "numeric" ? "numeric" : "float8" },
+          };
+        }
         if (
           (ev.val.kind === "int" && ev.val.value < 0n) ||
           (ev.val.kind === "numeric" && ev.val.value.coeff < 0n) ||
@@ -7224,7 +7255,12 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
       ) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
-        if (ev.val.kind === "null") return ev;
+        if (ev.val.kind === "null") {
+          return {
+            ok: true,
+            val: { kind: "null", sqlType: ev.val.sqlType === "numeric" ? "numeric" : "float8" },
+          };
+        }
         if (
           (ev.val.kind === "int" && ev.val.value <= 0n) ||
           (ev.val.kind === "numeric" && ev.val.value.coeff <= 0n) ||
@@ -7245,7 +7281,26 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           return { ok: false, mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError) };
         }
         if (l.val.kind === "null" || r.val.kind === "null") {
-          return { ok: true, val: { kind: "null" } };
+          if (expression.name === "DIV") {
+            return { ok: true, val: { kind: "null", sqlType: "numeric" } };
+          }
+          const lType: InferredSqlType =
+            l.val.kind === "null"
+              ? (l.val.sqlType ?? null)
+              : l.val.kind === "text" && l.val.unknown === true
+                ? "unknown"
+                : l.val.sqlType;
+          const rType: InferredSqlType =
+            r.val.kind === "null"
+              ? (r.val.sqlType ?? null)
+              : r.val.kind === "text" && r.val.unknown === true
+                ? "unknown"
+                : r.val.sqlType;
+          const modType = binaryNumericSqlType(lType, rType, "%");
+          return {
+            ok: true,
+            val: modType === undefined ? { kind: "null" } : { kind: "null", sqlType: modType },
+          };
         }
         if (l.val.kind === "float" || r.val.kind === "float") {
           return { ok: false, mayError: true };

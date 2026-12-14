@@ -1523,6 +1523,21 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1e400 = NULL::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(-1e4000, 0::real)) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN x = 200 THEN 1e40 ELSE 0::real END) WHERE id = 1 RETURNING id, v",
+      // R22: (-0.0)::real/float8 stays positive zero; PG16+ integer text input ('1_0', '0x1',
+      // '0o17', '0b10', long leading zeros) does not trigger false error ordering; ABS preserves
+      // computed typed NULLs from MOD/DIV/SQRT instead of defaulting them to float8.
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = (-0.0)::real)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 0::real OR a.x = 0::real OR a.x = 0::real OR a.x = (-0.0)::real)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = (-0.0)::double precision)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 0::double precision OR a.x = 0::double precision OR a.x = 0::double precision OR a.x = (-0.0)::double precision)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '1_0' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN '0x1' = NULL::int THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '0o17' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '0b10' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '00000000000000000000000000000000000000001' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(MOD(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(SQRT(NULL::numeric)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
