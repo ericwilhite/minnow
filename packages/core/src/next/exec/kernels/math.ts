@@ -452,7 +452,7 @@ function numericPower(
       checkNumericRange(coeff, rscale);
       return { coefficient: coeff, scale: rscale, special: 0 };
     }
-    if (absExp <= 2_147_483_647n) {
+    if (intExp >= -2_147_483_648n && intExp <= 2_147_483_647n) {
       // Size working fractional precision by result weight so large outputs keep full accuracy
       // across squaring/multiplication (matches PostgreSQL power_var_int).
       const resIntDigits = Math.max(0, Math.ceil(estLog10));
