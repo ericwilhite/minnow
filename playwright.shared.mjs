@@ -8,10 +8,20 @@ import { assignParts, defaultWeight, parsePart } from "./scripts/test-parts.mjs"
 /** Resolved absolutely, so both root configs load the same file whatever directory runs them. */
 const flakyReporter = fileURLToPath(new URL("./playwright-flaky-reporter.mjs", import.meta.url));
 
-/** @type {{ name: string; use: { browserName: "chromium" | "firefox" | "webkit" } }[]} */
+const firefoxExecutablePath = process.env.MINNOW_FIREFOX_EXECUTABLE_PATH?.trim();
+
+/** @type {{ name: string; use: { browserName: "chromium" | "firefox" | "webkit"; launchOptions?: { executablePath: string } } }[]} */
 export const browserProjects = [
   { name: "chromium", use: { browserName: "chromium" } },
-  { name: "firefox", use: { browserName: "firefox" } },
+  {
+    name: "firefox",
+    use: {
+      browserName: "firefox",
+      ...(firefoxExecutablePath
+        ? { launchOptions: { executablePath: firefoxExecutablePath } }
+        : {}),
+    },
+  },
   { name: "webkit", use: { browserName: "webkit" } },
 ];
 
