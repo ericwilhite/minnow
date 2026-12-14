@@ -8553,6 +8553,43 @@ function multiplyUnfoldedMagnitudes(
         return exact;
       }
     } else {
+      if (lHasOff && rHasOff && (lMag.roundDir ?? 0) === 0 && (rMag.roundDir ?? 0) === 0) {
+        const lAbs = absorbCompactOffset(lMag);
+        const rAbs = absorbCompactOffset(rMag);
+        if (lAbs?.exact !== undefined && rAbs?.exact !== undefined) {
+          const exact = makeExactUnfoldedMagnitude(
+            lAbs.exp10 + rAbs.exp10,
+            lAbs.exact.num * rAbs.exact.num,
+            lAbs.exact.den * rAbs.exact.den,
+            rscale,
+            negative,
+            0,
+          );
+          if (
+            exact !== undefined &&
+            (exact.exact !== undefined || isUnfoldedMagnitudeOverflow(exact))
+          ) {
+            return exact;
+          }
+          const lHex = Math.max(
+            lAbs.exact.num.toString(16).length,
+            lAbs.exact.den.toString(16).length,
+          );
+          const rHex = Math.max(
+            rAbs.exact.num.toString(16).length,
+            rAbs.exact.den.toString(16).length,
+          );
+          const partial =
+            lHex <= rHex
+              ? multiplyUnfoldedMagnitudes(lAbs, rMag)
+              : multiplyUnfoldedMagnitudes(lMag, rAbs);
+          if (partial !== undefined) return partial;
+        } else if (lAbs !== undefined) {
+          return multiplyUnfoldedMagnitudes(lAbs, rMag);
+        } else if (rAbs !== undefined) {
+          return multiplyUnfoldedMagnitudes(lMag, rAbs);
+        }
+      }
       const roundDir = combineRoundDirs(lDir, rDir);
       if (roundDir !== undefined) {
         const mulErr = roundDir !== 0 ? combineMulErrBound(lMag, rMag, lDir, rDir) : undefined;
