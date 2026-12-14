@@ -169,6 +169,11 @@ function runJoinScopeAndCorrelation(
   }
   const qualified = scopesOnly ? plan : clonePlanRoot(plan);
   const changedReferences: string[] = [];
+  const validatedRecorded = new WeakSet<CompiledQuery>();
+  const validatedBlocks = new WeakSet<CompiledQuery>();
+  const qualifiedBlocks = new WeakSet<CompiledQuery>();
+  const cachedBlockScopes = new WeakMap<CompiledQuery, ScopeInfo>();
+  const cachedOutputColumns = new WeakMap<TableSource, readonly string[] | undefined>();
   interface ScopeInfo {
     readonly byColumn: ReadonlyMap<string, readonly string[]>;
     readonly byColumnExpr: ReadonlyMap<string, readonly Expression[]>;
@@ -252,24 +257,28 @@ function runJoinScopeAndCorrelation(
     return out;
   };
   const outputColumns = (source: TableSource): readonly string[] | undefined => {
-    if (isNoFromSource(source)) return [];
-    if (source.columnAliases !== undefined) return source.columnAliases;
-    if (source.derived !== undefined) {
-      return blockOutputColumns(source.derived);
-    }
-    if (source.union !== undefined) {
+    if (cachedOutputColumns.has(source)) return cachedOutputColumns.get(source);
+    let cols: readonly string[] | undefined;
+    if (isNoFromSource(source)) cols = [];
+    else if (source.columnAliases !== undefined) cols = source.columnAliases;
+    else if (source.derived !== undefined) {
+      cols = blockOutputColumns(source.derived);
+    } else if (source.union !== undefined) {
       const first = source.union.blocks[0];
-      return first === undefined ? undefined : blockOutputColumns(first);
-    }
-    if (source.windowed !== undefined) {
+      cols = first === undefined ? undefined : blockOutputColumns(first);
+    } else if (source.windowed !== undefined) {
       const baseCols = blockOutputColumns(source.windowed.block);
-      if (baseCols === undefined) return undefined;
-      return [...baseCols, ...source.windowed.windows.map(({ alias }) => alias)];
+      cols =
+        baseCols === undefined
+          ? undefined
+          : [...baseCols, ...source.windowed.windows.map(({ alias }) => alias)];
+    } else if (source.recursive !== undefined) {
+      cols = blockOutputColumns(source.recursive.base);
+    } else {
+      cols = tableColumns.get(source.table);
     }
-    if (source.recursive !== undefined) {
-      return blockOutputColumns(source.recursive.base);
-    }
-    return tableColumns.get(source.table);
+    cachedOutputColumns.set(source, cols);
+    return cols;
   };
   const sourcesScope = (sources: readonly TableSource[]): ScopeInfo => {
     const byColumn = new Map<string, string[]>();
@@ -357,8 +366,13 @@ function runJoinScopeAndCorrelation(
     }
     return { byColumn, byColumnExpr, byAlias, allKnown };
   };
-  const blockScope = (block: CompiledQuery): ScopeInfo =>
-    sourcesScope([block.base, ...block.joins]);
+  const blockScope = (block: CompiledQuery): ScopeInfo => {
+    const cached = cachedBlockScopes.get(block);
+    if (cached !== undefined) return cached;
+    const computed = sourcesScope([block.base, ...block.joins]);
+    cachedBlockScopes.set(block, computed);
+    return computed;
+  };
   const joinStepSources = (
     block: CompiledQuery,
     index: number,
@@ -457,6 +471,8 @@ function runJoinScopeAndCorrelation(
     block: CompiledQuery,
     enclosingScopes: readonly ScopeInfo[],
   ): void => {
+    if (validatedRecorded.has(block)) return;
+    validatedRecorded.add(block);
     const recorded = [...recordedJoinScopesOf(block), ...recordedJoinScopesOf(block.base)];
     if (recorded.length === 0) return;
     const allSources = [block.base, ...block.joins];
@@ -515,6 +531,9 @@ function runJoinScopeAndCorrelation(
     forbiddenAliases: ReadonlySet<string>,
     qualifyOuterInPlace = false,
   ): void => {
+    if (qualifyOuterInPlace ? qualifiedBlocks.has(sub) : validatedBlocks.has(sub)) return;
+    validatedBlocks.add(sub);
+    if (qualifyOuterInPlace) qualifiedBlocks.add(sub);
     validateBlockRecordedScopes(sub, subEnclosing);
     const subSources = [sub.base, ...sub.joins];
     const subScope = blockScope(sub);

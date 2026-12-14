@@ -3733,13 +3733,13 @@ export function recordedJoinScopesOf(owner: object): readonly RecordedJoinScope[
   return recordedJoinScopesByOwner.get(owner) ?? [];
 }
 
-function copyRecordedJoinScopes(source: object, target: object): void {
+function copyRecordedJoinScopes(source: object, target: object, memo: Map<object, unknown>): void {
   const scopes = recordedJoinScopesByOwner.get(source);
   if (scopes === undefined) return;
   recordedJoinScopesByOwner.set(
     target,
     scopes.map((scope) => ({
-      expr: cloneTreeValue(scope.expr) as Expression,
+      expr: cloneTreeValue(scope.expr, memo) as Expression,
       visibleAliases: [...scope.visibleAliases],
       ...(scope.hoisted === true ? { hoisted: true as const } : {}),
     })),
@@ -3822,11 +3822,14 @@ function copyLoweredStructured<T>(value: T): T {
 /** Test-only count of whole-plan copies, which prepared executions are meant never to make. */
 export const planCloneStats = { clones: 0 };
 
-function cloneTreeValue(value: unknown): unknown {
+function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unknown {
   if (typeof value !== "object" || value === null) return value;
+  const existing = memo.get(value);
+  if (existing !== undefined) return existing;
   if (value instanceof Date) {
     chargeNode(value);
     const copy = copyDate(value);
+    memo.set(value, copy);
     if (recordDeclaredTypes) {
       const source = timestampLiteralSources.get(value);
       if (source !== undefined) timestampLiteralSources.set(copy, source);
@@ -3836,19 +3839,23 @@ function cloneTreeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     chargeNode(value);
     const copy = new Array<unknown>(value.length);
+    memo.set(value, copy);
     for (let index = 0; index < value.length; index += 1)
-      copy[index] = cloneTreeValue(value[index]);
+      copy[index] = cloneTreeValue(value[index], memo);
     return copy;
   }
   const prototype = Object.getPrototypeOf(value) as unknown;
   if (prototype !== Object.prototype && prototype !== null) {
     chargeSubtree(value);
-    return structuredClone(value);
+    const copy = structuredClone(value);
+    memo.set(value, copy);
+    return copy;
   }
   chargeNode(value);
   const copy: Record<string, unknown> = {};
+  memo.set(value, copy);
   for (const key of Object.keys(value)) {
-    copy[key] = cloneTreeValue((value as Record<string, unknown>)[key]);
+    copy[key] = cloneTreeValue((value as Record<string, unknown>)[key], memo);
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
@@ -3858,13 +3865,13 @@ function cloneTreeValue(value: unknown): unknown {
   }
   copyMutationBaseExcludedJoins(value, copy);
   copyCommaJoinBoundary(value, copy);
-  copyRecordedJoinScopes(value, copy);
+  copyRecordedJoinScopes(value, copy, memo);
   copyJoinLeftAliases(value, copy);
   copyScopedAliases(value, copy);
   copyMergedJoinColumns(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
-  mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);
+  mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression, memo) as Expression);
   copySeriesArgumentCount(value, copy);
   copyIntervalArithmeticSource(value, copy);
   return copy;

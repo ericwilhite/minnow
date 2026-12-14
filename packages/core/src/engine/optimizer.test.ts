@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest";
 import type { DatabaseRow } from "./database.js";
-import { chooseJoinOrder, optimizePlan, renderPlan } from "./optimizer.js";
+import {
+  chooseJoinOrder,
+  optimizePlan,
+  qualifyCorrelatedReferences,
+  renderPlan,
+  validateRecordedJoinScopes,
+} from "./optimizer.js";
 import {
   bindPendingSelectShapes,
   bindPlanParameters,
+  clonePlanTree,
   compileQuery,
   executeQuery,
   executeRowQuery,
+  recordedJoinScopesOf,
   type CompiledQuery,
 } from "./query.js";
 import { columnarTableFromRows } from "./vector.js";
@@ -988,5 +996,74 @@ describe("bound placeholders and correlation probes", () => {
       "SELECT r.id FROM rows r WHERE r.id >= 3 AND r.id IN (SELECT q.id FROM rows q WHERE q.amount > 5) ORDER BY r.id",
       [{ id: 4 }],
     );
+  });
+
+  it("clones and validates deeply nested JOIN ON EXISTS in linear O(N) time and blocks (R19)", () => {
+    const buildNested = (depth: number): string => {
+      let sql = "SELECT 1 FROM u d JOIN u2 e ON d.id = e.id";
+      for (let i = 0; i < depth; i++) {
+        sql = `SELECT 1 FROM u d JOIN u2 e ON EXISTS (${sql})`;
+      }
+      return sql;
+    };
+    const countReachableBlocks = (root: CompiledQuery): number => {
+      const seen = new Set<CompiledQuery>();
+      const visit = (value: unknown): void => {
+        if (typeof value !== "object" || value === null) return;
+        if (Array.isArray(value)) {
+          for (const item of value) visit(item);
+          return;
+        }
+        const candidate = value as Partial<CompiledQuery>;
+        if (candidate.base !== undefined && Array.isArray(candidate.joins)) {
+          const block = value as CompiledQuery;
+          if (seen.has(block)) return;
+          seen.add(block);
+          for (const scope of [
+            ...recordedJoinScopesOf(block),
+            ...recordedJoinScopesOf(block.base),
+          ]) {
+            visit(scope.expr);
+          }
+        }
+        for (const child of Object.values(value as Record<string, unknown>)) visit(child);
+      };
+      visit(root);
+      return seen.size;
+    };
+    const measureDepth = (depth: number): { blocks: number; reads: number } => {
+      const parsed = compileQuery(buildNested(depth), { optimize: false });
+      const cloned = clonePlanTree(parsed);
+      expect(recordedJoinScopesOf(cloned.base)[0]?.expr).toBe(cloned.joins[0]?.on);
+      const blocks = countReachableBlocks(cloned);
+      const baseColumns = new Map<string, readonly string[]>([
+        ["u", ["id", "k"]],
+        ["u2", ["id", "key2"]],
+      ]);
+      let reads = 0;
+      const countedColumns: ReadonlyMap<string, readonly string[]> = {
+        size: baseColumns.size,
+        get(key: string) {
+          reads += 1;
+          return baseColumns.get(key);
+        },
+        has: (key: string) => baseColumns.has(key),
+        entries: () => baseColumns.entries(),
+        keys: () => baseColumns.keys(),
+        values: () => baseColumns.values(),
+        forEach: (cb) => baseColumns.forEach(cb),
+        [Symbol.iterator]: () => baseColumns[Symbol.iterator](),
+      };
+      validateRecordedJoinScopes(cloned, countedColumns, true);
+      qualifyCorrelatedReferences(cloned, countedColumns);
+      return { blocks, reads };
+    };
+
+    const shallow = measureDepth(6);
+    const deep = measureDepth(12);
+    expect(shallow.blocks).toBe(7);
+    expect(deep.blocks).toBe(13);
+    expect(deep.reads).toBeLessThan(200);
+    expect(deep.reads / shallow.reads).toBeLessThan(2.5);
   });
 });
