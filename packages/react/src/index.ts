@@ -87,9 +87,21 @@ export function useLiveQuery<TSnapshot>(
   }
   if (options.suspense === true) {
     if (refreshErrors.has(query)) {
+      const error = refreshErrors.get(query);
+      const retry = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
+      if (typeof retry === "function") {
+        // Trigger a deduplicated background retry so a transiently failed custom store can clear
+        // `refreshErrors` for a subsequent ErrorBoundary reset, while throwing synchronously keeps
+        // React's immediate retry bounded (preventing infinite loops on permanently closed stores).
+        try {
+          void refreshOnce(query as RefreshableLiveExternalStore<unknown>).catch(() => undefined);
+        } catch {
+          // Synchronous refresh errors stay masked by the cached rejection thrown below.
+        }
+      }
       // Rethrow terminal refresh rejection synchronously so React's ErrorBoundary catches it
       // instead of re-suspending in an infinite render loop (e.g. after db.close()/store.close()).
-      throw refreshErrors.get(query);
+      throw error;
     }
     const refresh = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
     if (typeof refresh !== "function") {

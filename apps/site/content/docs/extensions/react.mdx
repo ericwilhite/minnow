@@ -63,7 +63,7 @@ While the new store is `"loading"`, `snap` keeps showing the previous store's ro
 
 ## `useSuspenseLiveQuery`
 
-Use `useSuspenseLiveQuery` inside a `<Suspense>` boundary when you want React to suspend during the initial `"loading"` state. The returned snapshot is always settled (`"ready"` or `"error"`):
+Use `useSuspenseLiveQuery` inside a `<Suspense>` boundary when you want React to suspend during the initial `"loading"` state. The returned snapshot is always settled (`"ready"` or `"error"`). If the underlying live store or database is closed (or `refresh()` rejects while the store stays `"loading"`), the hook throws the rejection into the nearest React `ErrorBoundary` instead of suspending indefinitely:
 
 ```tsx
 import { useSuspenseLiveQuery } from "@minnowdb/react";

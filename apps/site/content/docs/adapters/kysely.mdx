@@ -94,7 +94,7 @@ const matches = await kysely
 
 ## Transactions, streaming, and cancellation
 
-- **Transactions:** `kysely.transaction().execute(async (trx) => { ... })` runs inside a real Minnow transaction with automatic commit/rollback and savepoint support.
+- **Transactions:** `kysely.transaction().execute(async (trx) => { ... })` runs inside a real Minnow transaction with automatic commit/rollback and savepoint support. `kysely.destroy()` drains in-flight transactions before resolving without closing the caller-owned Minnow database.
 - **Streaming:** `.stream(1000)` maps directly onto Minnow's bounded `cursor()` so large reads stay low-memory.
 - **Parameters:** `bigint`, `Uint8Array`, `Date`, and nested arrays all pass straight through to Minnow cleanly.
 
@@ -127,7 +127,7 @@ const recentOrders = live.changes(
 );
 ```
 
-Call `live(query)` for an unkeyed live store, `live.changes(query, { key })` for keyed row diffs, or `live.window(query, { key, limit, offset })` for a paginated live window. When `dedupe: true` (or `idleTimeoutMs`) is enabled, repeated calls return the same shared store handle — unsubscribe on unmount instead of calling `store.close()` per consumer, and let `idleTimeoutMs` or `live.close()` own teardown. See [Live queries](/docs/extensions/live-queries) and [React hooks](/docs/extensions/react) for subscribing and Suspense support.
+Call `live(query)` for an unkeyed live store, `live.changes(query, { key })` for keyed row diffs, or `live.window(query, { key, limit, offset })` for a paginated live window. When `dedupe: true` (or `idleTimeoutMs`) is enabled, repeated calls return the same shared store handle — unsubscribe on unmount instead of calling `store.close()` per consumer, and let `idleTimeoutMs` or `live.close()` own teardown. Newly acquired and re-acquired unsubscribed stores keep a 1 s mount-handoff grace window before `idleTimeoutMs` eviction so React can commit and subscribe even when `idleTimeoutMs` is `0`. See [Live queries](/docs/extensions/live-queries) and [React hooks](/docs/extensions/react) for subscribing and Suspense support.
 
 ## Good to know
 

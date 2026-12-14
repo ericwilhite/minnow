@@ -80,13 +80,14 @@ export function sqlLiteral(value: QueryValue, type: ColumnType, typeLabel?: stri
         if (Number.isNaN(value)) return "'NaN'::double precision";
         if (value === Number.POSITIVE_INFINITY) return "'Infinity'::double precision";
         if (value === Number.NEGATIVE_INFINITY) return "'-Infinity'::double precision";
+        if (Object.is(value, -0)) return "'-0'::double precision";
         return String(value);
       }
       const numeric = Number(value);
       if (!Number.isFinite(numeric)) {
         throw new TypeError(`Not a finite number: ${String(value)}`);
       }
-      return String(numeric);
+      return Object.is(numeric, -0) ? "'-0'::double precision" : String(numeric);
     }
     case "boolean":
       return value === true || value === "true" || value === 1 ? "TRUE" : "FALSE";

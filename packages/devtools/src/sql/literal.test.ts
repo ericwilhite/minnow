@@ -15,6 +15,7 @@ describe("sqlLiteral", () => {
   it("writes finite and non-finite numbers, and refuses non-numeric strings", () => {
     expect(sqlLiteral(42, "number")).toBe("42");
     expect(sqlLiteral(-0.5, "number")).toBe("-0.5");
+    expect(sqlLiteral(-0, "number")).toBe("'-0'::double precision");
     expect(sqlLiteral(Number.NaN, "number")).toBe("'NaN'::double precision");
     expect(sqlLiteral(Number.POSITIVE_INFINITY, "number")).toBe("'Infinity'::double precision");
     expect(sqlLiteral(Number.NEGATIVE_INFINITY, "number")).toBe("'-Infinity'::double precision");

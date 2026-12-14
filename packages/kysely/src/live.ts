@@ -56,8 +56,8 @@ export interface CreateKyselyLiveQueriesConfig {
    * Milliseconds an idle deduplicated store stays alive without subscribers before being evicted
    * and closed. Defaults to `30_000` when deduplication is enabled. Use `0` to close on the next
    * macrotask after the last subscriber unsubscribes (safe under React StrictMode double-mount;
-   * newly created stores and unsubscribed `refresh()` loads keep a 1 s handoff grace window so
-   * React 19 can commit and subscribe before eviction).
+   * newly acquired/re-acquired unsubscribed stores and unsubscribed `refresh()` loads keep a 1 s
+   * handoff grace window so React 19 can commit and subscribe before eviction).
    */
   readonly idleTimeoutMs?: number;
 }
@@ -128,7 +128,6 @@ interface DedupeEntry {
   readonly store: NativeLiveStore<object>;
   readonly originalClose: () => Promise<void>;
   subscribers: number;
-  hasSubscribed: boolean;
   inFlightRefreshes: number;
   refreshSettled: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -256,7 +255,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     const existing = cache.get(key);
     if (existing !== undefined && !existing.closed) {
       if (existing.subscribers === 0 && existing.inFlightRefreshes === 0) {
-        scheduleIdle(existing, !existing.hasSubscribed || existing.refreshSettled);
+        scheduleIdle(existing, true);
       }
       return existing.store as TStore;
     }
@@ -269,7 +268,6 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       store,
       originalClose,
       subscribers: 0,
-      hasSubscribed: false,
       inFlightRefreshes: 0,
       refreshSettled: false,
       idleTimer: null,
@@ -291,7 +289,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       } catch (error) {
         entry.inFlightRefreshes -= 1;
         if (entry.inFlightRefreshes === 0 && entry.subscribers === 0) {
-          scheduleIdle(entry, !entry.hasSubscribed || entry.refreshSettled);
+          scheduleIdle(entry, true);
         }
         throw error;
       }
@@ -318,7 +316,6 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         entry.idleTimer = null;
       }
       entry.subscribers += 1;
-      entry.hasSubscribed = true;
       entry.refreshSettled = false;
       if (entry.keepAlive === null) {
         try {

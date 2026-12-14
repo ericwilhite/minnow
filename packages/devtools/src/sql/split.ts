@@ -64,6 +64,23 @@ export function splitStatements(script: string): ScriptStatement[] {
       }
       continue;
     }
+    if ((char === "E" || char === "e") && next === "'") {
+      index = skipEscapedString(script, index + 1);
+      statementHasWord = true;
+      prevToken = "";
+      continue;
+    }
+    if (char === "$") {
+      const tagEnd = dollarQuoteTagEnd(script, index);
+      if (tagEnd !== null) {
+        const tag = script.slice(index, tagEnd);
+        const close = script.indexOf(tag, tagEnd);
+        index = close < 0 ? script.length : close + tag.length;
+        statementHasWord = true;
+        prevToken = "";
+        continue;
+      }
+    }
     if (char === "'" || char === '"') {
       index = skipQuoted(script, index, char);
       statementHasWord = true;
@@ -114,6 +131,38 @@ function skipQuoted(text: string, open: number, quote: string): number {
     index += 1;
   }
   return text.length;
+}
+
+/** Past the closing quote of a PostgreSQL `E'...'` string literal, honouring backslash and `''` escapes. */
+function skipEscapedString(text: string, open: number): number {
+  let index = open + 1;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === "\\") {
+      index += 2;
+      continue;
+    }
+    if (ch === "'") {
+      if (text[index + 1] === "'") {
+        index += 2;
+        continue;
+      }
+      return index + 1;
+    }
+    index += 1;
+  }
+  return text.length;
+}
+
+/** End offset (exclusive) of a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`), or null. */
+function dollarQuoteTagEnd(text: string, start: number): number | null {
+  if (text[start] !== "$") return null;
+  const next = text[start + 1] ?? "";
+  if (next === "$") return start + 2;
+  if (!/[A-Za-z_]/.test(next)) return null;
+  let index = start + 2;
+  while (index < text.length && /[A-Za-z0-9_]/.test(text[index] ?? "")) index += 1;
+  return text[index] === "$" ? index + 1 : null;
 }
 
 /**

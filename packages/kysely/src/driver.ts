@@ -355,7 +355,11 @@ export class MinnowKyselyDriver implements Driver {
     }
   }
 
-  /** Destroying Kysely drains in-flight connections/transactions without closing the caller-owned Minnow database. */
+  /**
+   * Drains in-flight connections and transactions before resolving, without closing the
+   * caller-owned Minnow database. Because it awaits active connections (like `pg-pool`),
+   * calling `destroy()` from inside a held transaction callback will wait on that transaction.
+   */
   async destroy(): Promise<void> {
     let tail: Promise<void>;
     do {

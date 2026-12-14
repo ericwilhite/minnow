@@ -80,6 +80,16 @@ describe("kysely P1 audit regressions", () => {
       expect(store.getSnapshot().status).toBe("ready");
       expect(store.getSnapshot().rows).toEqual([{ id: 1 }]);
       unsubscribe();
+
+      // Re-acquiring right after unsubscribe with idleTimeoutMs: 0 also receives the 1 s handoff
+      // grace window so a subsequent consumer can subscribe after async commit delay.
+      const reacquired = live(kysely.selectFrom("items").select("id").orderBy("id"));
+      expect(reacquired).toBe(store);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const unsubscribe2 = reacquired.subscribe(() => undefined);
+      expect(reacquired.getSnapshot().status).toBe("ready");
+      expect(reacquired.getSnapshot().rows).toEqual([{ id: 1 }]);
+      unsubscribe2();
     } finally {
       await live.close();
       await kysely.destroy();

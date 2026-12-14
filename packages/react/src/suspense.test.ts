@@ -382,6 +382,68 @@ it("clears cached refresh rejection when a custom store later recovers to ready"
   }
 });
 
+it("recovers after a single transient refresh() rejection when ErrorBoundary resets", async () => {
+  const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  let attempts = 0;
+  let snapshot: Snapshot = { status: "loading", rows: [] };
+  const store: RefreshableLiveExternalStore<Snapshot> = {
+    getSnapshot: () => snapshot,
+    subscribe: () => () => undefined,
+    refresh: () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return Promise.reject(new Error("transient network error"));
+      }
+      return Promise.resolve().then(() => {
+        snapshot = { status: "ready", rows: [{ id: 123 }] };
+      });
+    },
+  };
+
+  let renders = 0;
+  function View(): ReactNode {
+    renders += 1;
+    if (renders > 25) throw new Error("infinite render loop");
+    const current = useSuspenseLiveQuery(store);
+    return createElement("span", null, `recovered:${String(current.rows[0]?.id)}`);
+  }
+
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          ErrorBoundary,
+          { key: "attempt-1", children: null },
+          createElement(Suspense, { fallback: "loading" }, createElement(View)),
+        ),
+      );
+      await wait(30);
+    });
+    expect(container.textContent).toBe("caught:transient network error");
+    expect(attempts).toBe(2);
+    expect(renders).toBeLessThanOrEqual(10);
+
+    // Resetting the ErrorBoundary after the background retry succeeded renders the recovered rows.
+    await act(async () => {
+      root.render(
+        createElement(
+          ErrorBoundary,
+          { key: "attempt-2", children: null },
+          createElement(Suspense, { fallback: "loading" }, createElement(View)),
+        ),
+      );
+      await wait(30);
+    });
+    expect(container.textContent).toBe("recovered:123");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it("supports class-based LiveExternalStore instances with prototype methods", async () => {
   class PrototypeStore
     implements LiveExternalStore<Snapshot>, RefreshableLiveExternalStore<Snapshot>

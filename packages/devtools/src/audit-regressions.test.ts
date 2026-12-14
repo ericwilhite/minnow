@@ -181,10 +181,20 @@ describe("devtools P2 audit regressions", () => {
         emptyBin: new Uint8Array(0),
         big: 0n,
       },
+      {
+        id: 4,
+        unitPrice: -0,
+        select: "neg-zero",
+        order: "fourth",
+        payload: new Uint8Array(0),
+        emptyBin: new Uint8Array(0),
+        big: 0n,
+      },
     ] as unknown as QueryRow[];
 
     const columns = ["id", "unitPrice", "select", "order", "payload", "emptyBin", "big"];
     const script = toInsertSql("OrderItems", columns, sourceRows);
+    expect(script).toContain("'-0'::double precision");
 
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
@@ -193,7 +203,7 @@ describe("devtools P2 audit regressions", () => {
         await db.execute(stmt.sql);
       }
       const loaded = (await db.query('SELECT * FROM "OrderItems" ORDER BY id')).rows();
-      expect(loaded).toHaveLength(3);
+      expect(loaded).toHaveLength(4);
       expect(Number.isNaN(loaded[0]?.unitPrice)).toBe(true);
       expect(loaded[0]?.select).toBe("a'b");
       expect(loaded[0]?.payload).toEqual(new Uint8Array([0x01, 0x02, 0xab]));
@@ -202,6 +212,7 @@ describe("devtools P2 audit regressions", () => {
       expect(loaded[1]?.unitPrice).toBe(Number.POSITIVE_INFINITY);
       expect(loaded[1]?.big).toBe(-9223372036854775808n);
       expect(loaded[2]?.unitPrice).toBe(Number.NEGATIVE_INFINITY);
+      expect(Object.is(loaded[3]?.unitPrice, -0)).toBe(true);
     } finally {
       await db.close();
     }
