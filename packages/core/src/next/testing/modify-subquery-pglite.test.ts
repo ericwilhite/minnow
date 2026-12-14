@@ -782,7 +782,111 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
     }
 
-    // 7. JSON projection under LIMIT defers row-demanded CardinalityError (21000) on rows beyond LIMIT
+    // 7. Nested parameterized bounds, deferred cardinality (CASE / OR / COALESCE / LEFT JOIN /
+    //    volatile LEFT JOIN / WITH TIES), range-join short-circuiting, derived predicate lifting,
+    //    and ambiguous outer column 42702
+    for (const [l1, l2] of [
+      [0, -1],
+      [1, -1],
+      [-1, -1],
+      [1, 2],
+      [1, 0],
+    ] as const) {
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x LIMIT $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
+        [l1, l2],
+      );
+    }
+    for (const [l1, o2] of [
+      [0, -1],
+      [1, -1],
+      [1, 1],
+      [1, 0],
+    ] as const) {
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x OFFSET $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
+        [l1, o2],
+      );
+    }
+    await runParameterizedDiff(
+      "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS val FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE j.other = (SELECT 2)",
+      [2],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) ELSE v END RETURNING id, v",
+      [2],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id) ELSE v END RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "SELECT t.id, COALESCE(CASE WHEN t.id = 1 THEN 999 ELSE NULL END, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1)) AS val FROM t ORDER BY t.id",
+      [2],
+    );
+    await runParameterizedDiff(
+      "SELECT t.id FROM t WHERE t.id = 1 OR (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) = 400 ORDER BY t.id",
+      [2],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) WHERE id = 2 RETURNING id, v",
+      [1],
+    );
+    await runParameterizedDiff(
+      "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT s.y + v FROM (SELECT x AS y FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 310 RETURNING t.id",
+      [1],
+    );
+    // Non-equality correlation key with outlier 1/(x-900)=0 must short-circuit unmatched inner rows
+    {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+      try {
+        for (const stmt of [...schema, "INSERT INTO u VALUES (99, 99, 900)"]) {
+          await db.execute(stmt);
+          await pg.exec(stmt);
+        }
+        const sql =
+          "UPDATE t SET v = (SELECT x + t.id FROM u WHERE u.k <= t.id AND 1 / (x - 900) = 0 ORDER BY x LIMIT $1) RETURNING id, v";
+        const minnowRes = await db.execute(sql, [1]);
+        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+          id: resultCell(minnowRes, r, 0),
+          v: resultCell(minnowRes, r, 1),
+        })).sort((a, b) => Number(a.id) - Number(b.id));
+        const pgRows = (
+          (await pg.query(sql, [1])).rows as Array<{ id: number; v: number | null }>
+        ).sort((a, b) => a.id - b.id);
+        expect(minnowRows, sql).toEqual(pgRows);
+      } finally {
+        await db.close();
+      }
+    }
+    // Volatile LEFT JOIN filtering outer rows defers 21000 and advances sequence exactly once
+    {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+      try {
+        for (const stmt of ["CREATE SEQUENCE seq", ...schema]) {
+          await db.execute(stmt);
+          await pg.exec(stmt);
+        }
+        const sql =
+          "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS val FROM t LEFT JOIN (SELECT nextval('seq')::int + 1 AS other) j ON t.id = j.other WHERE j.other = 2";
+        const minnowRes = await db.execute(sql, [2]);
+        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+          id: resultCell(minnowRes, r, 0),
+          val: resultCell(minnowRes, r, 1),
+        }));
+        const pgRows = (await pg.query(sql, [2])).rows;
+        expect(minnowRows).toEqual(pgRows);
+        const minnowNext = await executeObjects(db, "SELECT nextval('seq')::int AS n");
+        const pgNext = (await pg.query("SELECT nextval('seq')::int AS n")).rows;
+        expect(minnowNext).toEqual(pgNext);
+      } finally {
+        await db.close();
+      }
+    }
+
+    // 8. JSON projection under LIMIT defers row-demanded CardinalityError (21000) on rows beyond LIMIT
     await runParameterizedDiff(
       "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 1",
       [],
@@ -841,6 +945,22 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
           [-1],
         ],
+        [
+          "DELETE FROM t USING (SELECT nextval('seq')::int AS other) j WHERE t.id = j.other AND (SELECT x FROM u WHERE u.k = j.other ORDER BY x LIMIT $1) IS NULL RETURNING t.id",
+          [1],
+        ],
+        [
+          "DELETE FROM t USING (SELECT nextval('seq')::int AS other) j WHERE t.id = j.other AND (SELECT x FROM u WHERE u.k = j.other ORDER BY x LIMIT 1) IS NULL RETURNING t.id",
+          [],
+        ],
+        [
+          "UPDATE t SET v = (SELECT x FROM u WHERE u.k = j.other ORDER BY x LIMIT $1) FROM (SELECT nextval('seq')::int AS other) j WHERE t.id = j.other RETURNING t.id, t.v",
+          [1],
+        ],
+        [
+          "SELECT (SELECT x FROM u WHERE u.k = b.other ORDER BY x LIMIT $1) FROM (SELECT nextval('seq')::int AS other) b",
+          [1],
+        ],
       ] as const) {
         await expect(
           db.execute(sql, [...params] as never),
@@ -852,6 +972,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         { id: 2, v: 20 },
         { id: 3, v: 30 },
       ]);
+      // Sequence must remain unadvanced after refused volatile-source statements.
+      expect(await executeObjects(db, "SELECT nextval('seq')::int AS n")).toEqual([{ n: 1 }]);
     } finally {
       await db.close();
     }

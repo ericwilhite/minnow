@@ -353,6 +353,9 @@ function aggregateDraft(
       return {
         fn: "single_value",
         args: [arg],
+        ...(expression.arguments[1]
+          ? { filter: asBool(lowerExpression(expression.arguments[1], scope, state), state) }
+          : {}),
         distinct: false,
         orderBy: [],
         type,

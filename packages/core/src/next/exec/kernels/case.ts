@@ -130,7 +130,14 @@ class Assembler {
       this.#safe = new Float64Array(capacity);
       this.#wide = new Array<bigint>(capacity).fill(0n);
       this.#specials = new Uint8Array(capacity);
-    } else this.#fixed = arena.flat(type).vector;
+    } else {
+      this.#fixed = arena.flat(type).vector;
+      if (this.#layout === "int64" || this.#layout === "interval") {
+        // Reserve the promoted BigInt64Array buffer at compile time so admission accounts for it
+        // before evaluation rather than hitting a zero-slack arena mid-batch.
+        this.#int64Target(this.#fixed);
+      }
+    }
   }
 
   /** The output over `parts`; `missing` rows (a CASE without ELSE, an all-null COALESCE) are null. */

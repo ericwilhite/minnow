@@ -6144,6 +6144,7 @@ function datetimeTypeKindOnce(
           return base === "local" || base === "date" ? "local" : undefined;
         }
         case "NULLIF":
+        case "MINNOW_SINGLE_VALUE":
           return first === undefined ? undefined : kind(first);
         case "COALESCE":
         case "GREATEST":
@@ -6152,7 +6153,6 @@ function datetimeTypeKindOnce(
         case "MAX":
         case "MODE":
         case "PERCENTILE_DISC":
-        case "MINNOW_SINGLE_VALUE":
           return unify(args);
         default:
           break;
