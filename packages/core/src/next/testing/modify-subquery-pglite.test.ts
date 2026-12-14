@@ -1513,6 +1513,16 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(1e-400, 0::double precision)) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = 0::real)) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = 0::double precision)) WHERE id = 1 RETURNING id, v",
+      // R21: ABS(unknown|untyped NULL) resolves to float8; typed NULL comparisons coerce
+      // non-null constants; negated out-of-cap literals (-1e4000) and reachable non-constant
+      // CASE branches detect implicit float overflow/underflow.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(1, ABS('1')) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN true THEN 1 ELSE ABS('1') END) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, ABS('1')))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, ABS(NULL)))) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1e400 = NULL::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(-1e4000, 0::real)) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN x = 200 THEN 1e40 ELSE 0::real END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }

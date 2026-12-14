@@ -6696,6 +6696,38 @@ function resolveCommonBranchType(
   return { ok: true, sqlType: common };
 }
 
+function rawNumericLiteralText(expression: Expression): string | undefined {
+  const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "literal" && expr.exactText !== undefined) return expr.exactText;
+  if (expr.kind === "binary" && isUnaryMinusExpression(expr)) {
+    const inner = rawNumericLiteralText(expr.right);
+    if (inner === undefined) return undefined;
+    return inner.startsWith("-") ? inner.slice(1) : `-${inner}`;
+  }
+  return undefined;
+}
+
+function branchConversionMayError(
+  expression: Expression,
+  targetType: ConstantSqlType,
+  memo: ConstEvalMemo,
+): boolean {
+  const ev = tryEvalSafeConstant(expression, memo);
+  if (!ev.ok) {
+    if (!ev.mayError && (targetType === "float4" || targetType === "float8")) {
+      const raw = rawNumericLiteralText(expression);
+      if (raw !== undefined) {
+        const fl = parseFloatConstantText(raw, targetType);
+        return !fl.ok && fl.mayError;
+      }
+    }
+    return ev.mayError;
+  }
+  if (ev.val.kind === "null" || ev.val.sqlType === targetType) return false;
+  const conv = convertConstantToSqlType(ev.val, targetType);
+  return !conv.ok && conv.mayError;
+}
+
 function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): InferredSqlType {
   if (memo.types.has(expression)) return memo.types.get(expression);
   memo.types.set(expression, undefined);
@@ -6723,7 +6755,8 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
             break;
           }
         }
-        result = inferConstantSqlType(expr.right, memo);
+        const innerType = inferConstantSqlType(expr.right, memo);
+        result = isNumericSqlType(innerType) ? innerType : undefined;
       } else {
         const l = inferConstantSqlType(expr.left, memo);
         const r = inferConstantSqlType(expr.right, memo);
@@ -6748,7 +6781,14 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
             : undefined;
         result = binaryNumericSqlType(l, r, "%");
       } else if (expr.name === "ABS" && expr.arguments[0] !== undefined) {
-        result = inferConstantSqlType(expr.arguments[0], memo);
+        const argType = inferConstantSqlType(expr.arguments[0], memo);
+        // PostgreSQL resolves ABS(unknown|untyped NULL) to its preferred numeric type, float8.
+        result =
+          argType === null || argType === "unknown"
+            ? "float8"
+            : isNumericSqlType(argType)
+              ? argType
+              : undefined;
       } else if (expr.name === "COALESCE") {
         const resolved = resolveCommonBranchType(expr.arguments, memo);
         result = resolved.ok ? resolved.sqlType : undefined;
@@ -6847,14 +6887,14 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             : tryEvalSafeConstant(expression.otherwise, memo);
       }
       if (!selected.ok) {
-        // Out-of-cap numeric literal (e.g. 1e-4000) converted to float4/float8 still overflows/underflows.
+        // Out-of-cap numeric literal (e.g. 1e-4000 or -1e4000) converted to float4/float8 still overflows/underflows.
         if (
           !selected.mayError &&
-          selectedExpr?.kind === "literal" &&
-          selectedExpr.exactText !== undefined &&
+          selectedExpr !== undefined &&
           (resolved.sqlType === "float4" || resolved.sqlType === "float8")
         ) {
-          return parseFloatConstantText(selectedExpr.exactText, resolved.sqlType);
+          const raw = rawNumericLiteralText(selectedExpr);
+          if (raw !== undefined) return parseFloatConstantText(raw, resolved.sqlType);
         }
         return selected;
       }
@@ -7086,15 +7126,11 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         if (arg === undefined) return { ok: false, mayError: true };
         const info = parseCastTarget(target);
         if (info?.invalid === true) return { ok: false, mayError: true };
-        // Handle out-of-cap raw numeric literals (e.g. `1e-400::double precision` or `1e400::real`)
+        // Handle out-of-cap raw numeric literals (e.g. `1e-400::double precision` or `-1e4000::real`)
         // directly so float overflow/underflow is still detected at plan time.
-        if (
-          info !== undefined &&
-          (info.sqlType === "float4" || info.sqlType === "float8") &&
-          arg.kind === "literal" &&
-          arg.exactText !== undefined
-        ) {
-          return parseFloatConstantText(arg.exactText, info.sqlType);
+        if (info !== undefined && (info.sqlType === "float4" || info.sqlType === "float8")) {
+          const raw = rawNumericLiteralText(arg);
+          if (raw !== undefined) return parseFloatConstantText(raw, info.sqlType);
         }
         const ev = tryEvalSafeConstant(arg, memo);
         if (!ev.ok) return ev;
@@ -7104,7 +7140,20 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
       if (expression.name === "ABS" && expression.arguments[0] !== undefined) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
-        if (ev.val.kind === "null") return ev;
+        if (ev.val.kind === "null") {
+          return { ok: true, val: { kind: "null", sqlType: ev.val.sqlType ?? "float8" } };
+        }
+        if (ev.val.kind === "text" && ev.val.unknown === true) {
+          const fl = parseFloatConstantText(ev.val.value, "float8");
+          if (!fl.ok) return fl;
+          if (fl.val.kind === "float") {
+            return {
+              ok: true,
+              val: { kind: "float", value: Math.abs(fl.val.value), sqlType: "float8" },
+            };
+          }
+          return { ok: false, mayError: false };
+        }
         if (ev.val.kind === "int") {
           const absVal = ev.val.value < 0n ? -ev.val.value : ev.val.value;
           if (!intFitsType(absVal, ev.val.sqlType)) return { ok: false, mayError: true };
@@ -7136,13 +7185,9 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         for (const arg of expression.arguments) {
           const ev = tryEvalSafeConstant(arg, memo);
           if (!ev.ok) {
-            if (
-              !ev.mayError &&
-              arg.kind === "literal" &&
-              arg.exactText !== undefined &&
-              (resolved.sqlType === "float4" || resolved.sqlType === "float8")
-            ) {
-              return parseFloatConstantText(arg.exactText, resolved.sqlType);
+            if (!ev.mayError && (resolved.sqlType === "float4" || resolved.sqlType === "float8")) {
+              const raw = rawNumericLiteralText(arg);
+              if (raw !== undefined) return parseFloatConstantText(raw, resolved.sqlType);
             }
             return ev;
           }
@@ -7330,8 +7375,10 @@ function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEv
     if (!full.ok && full.mayError) return true;
     const resolved = resolveCommonBranchType(expr.arguments, memo);
     if (!resolved.ok && resolved.mayError) return true;
+    const commonType = resolved.ok ? resolved.sqlType : null;
     for (const arg of expr.arguments) {
       if (hasConstantErrorCandidate(arg, memo)) return true;
+      if (commonType !== null && branchConversionMayError(arg, commonType, memo)) return true;
       const ev = tryEvalSafeConstant(arg, memo);
       if (ev.ok && ev.val.kind !== "null") return false;
     }
@@ -7344,41 +7391,87 @@ function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEv
     if (expr.otherwise !== undefined) outputs.push(expr.otherwise);
     const resolved = resolveCommonBranchType(outputs, memo);
     if (!resolved.ok && resolved.mayError) return true;
+    const commonType = resolved.ok ? resolved.sqlType : null;
     for (const branch of expr.branches) {
       if (hasConstantErrorCandidate(branch.when, memo)) return true;
       const cond = tryEvalConstantBool(branch.when, memo);
       if (cond === false || cond === null) continue;
-      if (cond === true) return hasConstantErrorCandidate(branch.then, memo);
-      if (hasConstantErrorCandidate(branch.then, memo)) return true;
+      if (cond === true) {
+        return (
+          hasConstantErrorCandidate(branch.then, memo) ||
+          (commonType !== null && branchConversionMayError(branch.then, commonType, memo))
+        );
+      }
+      if (
+        hasConstantErrorCandidate(branch.then, memo) ||
+        (commonType !== null && branchConversionMayError(branch.then, commonType, memo))
+      ) {
+        return true;
+      }
     }
-    return expr.otherwise !== undefined && hasConstantErrorCandidate(expr.otherwise, memo);
+    return (
+      expr.otherwise !== undefined &&
+      (hasConstantErrorCandidate(expr.otherwise, memo) ||
+        (commonType !== null && branchConversionMayError(expr.otherwise, commonType, memo)))
+    );
   }
   if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
     const l = tryEvalSafeConstant(expr.left, memo);
     const r = tryEvalSafeConstant(expr.right, memo);
-    if (l.ok && r.ok && l.val.kind !== "null" && r.val.kind !== "null") {
-      const cmp = compareConstantValuesResult(l.val, r.val);
-      if (!cmp.ok && cmp.mayError) return true;
+    if (l.ok && r.ok) {
+      if (l.val.kind !== "null" && r.val.kind !== "null") {
+        const cmp = compareConstantValuesResult(l.val, r.val);
+        if (!cmp.ok && cmp.mayError) return true;
+      } else if (l.val.kind === "null" && l.val.sqlType !== undefined && r.val.kind !== "null") {
+        // Typed NULL still coerces the non-null constant operand (e.g. `NULL::float8 = 1e400`).
+        const target =
+          l.val.sqlType === "float4" && (r.val.kind === "int" || r.val.kind === "numeric")
+            ? "float8"
+            : l.val.sqlType;
+        if (
+          (r.val.kind === "text" && r.val.unknown === true) ||
+          ((target === "float4" || target === "float8") &&
+            (r.val.kind === "int" || r.val.kind === "numeric"))
+        ) {
+          const conv = convertConstantToSqlType(r.val, target);
+          if (!conv.ok && conv.mayError) return true;
+        }
+      } else if (r.val.kind === "null" && r.val.sqlType !== undefined && l.val.kind !== "null") {
+        const target =
+          r.val.sqlType === "float4" && (l.val.kind === "int" || l.val.kind === "numeric")
+            ? "float8"
+            : r.val.sqlType;
+        if (
+          (l.val.kind === "text" && l.val.unknown === true) ||
+          ((target === "float4" || target === "float8") &&
+            (l.val.kind === "int" || l.val.kind === "numeric"))
+        ) {
+          const conv = convertConstantToSqlType(l.val, target);
+          if (!conv.ok && conv.mayError) return true;
+        }
+      }
     } else if (
       !l.ok &&
       !l.mayError &&
-      expr.left.kind === "literal" &&
-      expr.left.exactText !== undefined &&
       r.ok &&
-      r.val.kind === "float"
+      (r.val.sqlType === "float4" || r.val.sqlType === "float8")
     ) {
-      const fl = parseFloatConstantText(expr.left.exactText, "float8");
-      if (!fl.ok && fl.mayError) return true;
+      const raw = rawNumericLiteralText(expr.left);
+      if (raw !== undefined) {
+        const fl = parseFloatConstantText(raw, "float8");
+        if (!fl.ok && fl.mayError) return true;
+      }
     } else if (
       !r.ok &&
       !r.mayError &&
-      expr.right.kind === "literal" &&
-      expr.right.exactText !== undefined &&
       l.ok &&
-      l.val.kind === "float"
+      (l.val.sqlType === "float4" || l.val.sqlType === "float8")
     ) {
-      const fr = parseFloatConstantText(expr.right.exactText, "float8");
-      if (!fr.ok && fr.mayError) return true;
+      const raw = rawNumericLiteralText(expr.right);
+      if (raw !== undefined) {
+        const fr = parseFloatConstantText(raw, "float8");
+        if (!fr.ok && fr.mayError) return true;
+      }
     }
   }
   if (expr.kind === "binary" || expr.kind === "call") {
