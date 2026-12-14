@@ -9289,27 +9289,53 @@ function divideUnfoldedMagnitudes(
     }
   }
   if (forDirectCheck) {
-    const lCandidates =
-      lMag.exact !== undefined
-        ? [lMag]
-        : [lMag.compactBound, lMag.compactBoundHi].filter(
-            (x): x is UnfoldedNumericMagnitude => x?.exact !== undefined,
-          );
-    const rCandidates =
-      effRMag.exact !== undefined
-        ? [effRMag]
-        : [effRMag.compactBound, effRMag.compactBoundHi].filter(
-            (x): x is UnfoldedNumericMagnitude => x?.exact !== undefined,
-          );
+    const collectDirectCandidates = (mag: UnfoldedNumericMagnitude): UnfoldedNumericMagnitude[] => {
+      const out: UnfoldedNumericMagnitude[] = [];
+      if (mag.exact !== undefined) {
+        if (mag.offset === undefined || mag.offset.num === 0n) {
+          out.push(stripCompactBound(mag));
+        } else if ((mag.roundDir ?? 0) === 0) {
+          const abs = absorbCompactOffset(mag);
+          if (abs?.exact !== undefined) {
+            out.push(abs);
+          } else {
+            const exactMant = Math.min(
+              9.999999999999998,
+              Math.max(
+                1,
+                Number((mag.exact.num * 100_000_000_000_000_000n) / mag.exact.den) / 1e17,
+              ),
+            );
+            const offErr = rationalErrBound(mag.offset.num, mag.offset.den, mag.offset.exp10);
+            const offDir: -1 | 1 = mag.offset.num > 0n ? 1 : -1;
+            out.push({
+              exp10: mag.exp10,
+              mantissa: exactMant,
+              exact: mag.exact,
+              exactExp10: true,
+              roundDir: offDir,
+              ...(offErr !== undefined ? { roundErr: offErr } : {}),
+              estLog10: mag.exp10 + Math.log10(exactMant),
+              rscale: mag.rscale,
+              negative: mag.negative,
+            });
+          }
+        }
+      }
+      if (mag.compactBound?.exact !== undefined && mag.compactBound.offset === undefined) {
+        out.push(mag.compactBound);
+      }
+      if (mag.compactBoundHi?.exact !== undefined && mag.compactBoundHi.offset === undefined) {
+        out.push(mag.compactBoundHi);
+      }
+      return out;
+    };
+    const lCandidates = collectDirectCandidates(lMag);
+    const rCandidates = collectDirectCandidates(rMag);
     let combinedQuot: UnfoldedNumericMagnitude | undefined;
     for (const effL of lCandidates) {
       for (const effR of rCandidates) {
-        if (
-          effL.exact === undefined ||
-          effR.exact === undefined ||
-          effL.offset !== undefined ||
-          effR.offset !== undefined
-        ) {
+        if (effL.exact === undefined || effR.exact === undefined) {
           continue;
         }
         const lDir = effectiveRoundDir(effL);
@@ -9373,7 +9399,7 @@ function divideUnfoldedMagnitudes(
           if (boundedQuot !== undefined) {
             combinedQuot =
               combinedQuot === undefined
-                ? boundedQuot
+                ? (attachCompactBound(boundedQuot, boundedQuot) ?? boundedQuot)
                 : (attachCompactBound(combinedQuot, boundedQuot) ?? combinedQuot);
           }
         }
