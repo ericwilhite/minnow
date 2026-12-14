@@ -3315,6 +3315,9 @@ function decorrelateScalarSubquery(
   nextAlias: NextAlias,
 ): Expression {
   const inner = subquery.block;
+  // Tableless `(SELECT expr)` passthroughs inline directly into the outer expression with exact
+  // row-by-row PostgreSQL semantics (including sequences/volatiles); table-backed correlated
+  // subqueries cannot preserve volatile side effects under set-based decorrelation and refuse 0A000.
   const passthrough = scalarPassthrough(inner);
   if (passthrough !== undefined) return passthrough;
   if (declaredTypesActive() && blockHasVolatileOrSequenceCall(inner)) {
@@ -3361,7 +3364,8 @@ function decorrelateScalarSubquery(
     blockHasRowWindow(inner) ||
     (declaredTypesActive() &&
       (inner.base.derived !== undefined ||
-        inner.joins.some((join) => join.derived !== undefined))) ||
+        inner.joins.some((join) => join.derived !== undefined) ||
+        (nextAlias.extraProbePredicates?.length ?? 0) > 0)) ||
     !canExtractCorrelation(inner, scope, "scalar", true)
   ) {
     return decorrelateGeneralScalar(block, inner, scope, nextAlias);
@@ -3720,6 +3724,7 @@ function decorrelateGeneralScalar(
       const derivedAlias = rows.base.alias;
       if (
         blockHasRowWindow(derived) ||
+        derived.orderBy.length > 0 ||
         derived.groupBy.length > 0 ||
         derived.having.length > 0 ||
         derived.distinctWildcard === true ||
@@ -3739,12 +3744,17 @@ function decorrelateGeneralScalar(
       }
       const derivedSources = [derived.base.alias, ...derived.joins.map((join) => join.alias)];
       if (derivedSources.some((alias) => scope.has(alias))) break;
+      const predicateReferencesOuter = (pred: Predicate): boolean =>
+        [...expressionAliases(pred.left), ...expressionAliases(pred.right)].some((alias) =>
+          scope.has(alias),
+        );
       if (
         derived.predicates.length > 0 &&
         rows.predicates.some(
           (pred) =>
-            predicateReferencesComputedDerived(pred.left, derivedAlias, derived) ||
-            predicateReferencesComputedDerived(pred.right, derivedAlias, derived),
+            predicateReferencesOuter(pred) &&
+            (predicateReferencesComputedDerived(pred.left, derivedAlias, derived) ||
+              predicateReferencesComputedDerived(pred.right, derivedAlias, derived)),
         )
       ) {
         break;
@@ -4022,6 +4032,85 @@ function decorrelateGeneralScalar(
     : shape.windowDerived !== undefined && !expressionHasAnySubquery(shape.expression)
       ? projectAfterWindow(shape.expression)
       : project(shape.expression, correlationValueAlias());
+
+  // Fallback for plain derived base tables that bypassed full pull-up (e.g. inner joins or
+  // shadowed outer aliases): lift predicates when every derived projection is a pure column or
+  // literal and there is no ORDER BY, so `deferInnerEval` filters by probes before inner 22012.
+  if (
+    declaredTypesActive() &&
+    rows.base.derived !== undefined &&
+    rows.base.columnAliases === undefined &&
+    rows.joins.every((join) => join.kind === "inner")
+  ) {
+    let liftedSeq = 0;
+    const liftFromDerived = (source: TableSource, targetPredicates: Predicate[]): void => {
+      const derived = source.derived;
+      if (
+        derived === undefined ||
+        source.columnAliases !== undefined ||
+        blockHasRowWindow(derived) ||
+        derived.orderBy.length > 0 ||
+        derived.groupBy.length > 0 ||
+        derived.having.length > 0 ||
+        derived.distinctWildcard === true ||
+        derived.pendingSelectShape?.distinct === true ||
+        derived.select.some(
+          (item) => item.expression.kind !== "column" && item.expression.kind !== "literal",
+        )
+      ) {
+        return;
+      }
+      if (
+        derived.base.derived !== undefined &&
+        derived.joins.every((join) => join.kind === "inner")
+      ) {
+        liftFromDerived(derived.base, derived.predicates);
+      }
+      if (derived.predicates.length === 0) return;
+      const derivedSources = new Set([
+        derived.base.alias,
+        ...derived.joins.map((join) => join.alias),
+      ]);
+      const liftedCols = new Map<string, string>();
+      const remapCol = (expr: Expression): Expression => {
+        if (expr.kind === "column") {
+          const dot = expr.reference.indexOf(".");
+          if (dot >= 0 && !derivedSources.has(expr.reference.slice(0, dot))) {
+            return expr;
+          }
+          let alias = liftedCols.get(expr.reference);
+          if (alias === undefined) {
+            alias = correlationInputAlias(200000 + liftedSeq++);
+            liftedCols.set(expr.reference, alias);
+            derived.select.push({ expression: clonePlanTree(expr), alias });
+          }
+          return { kind: "column", reference: `${source.alias}.${alias}` };
+        }
+        return mapChildExpressions(expr, remapCol);
+      };
+      const remaining: Predicate[] = [];
+      for (const pred of derived.predicates) {
+        if (
+          expressionHasAnySubquery(pred.left) ||
+          expressionHasAnySubquery(pred.right) ||
+          expressionHasVolatileOrSequenceCall(pred.left) ||
+          expressionHasVolatileOrSequenceCall(pred.right) ||
+          containsAggregateOrWindow(pred.left) ||
+          containsAggregateOrWindow(pred.right)
+        ) {
+          remaining.push(pred);
+          continue;
+        }
+        targetPredicates.push({
+          ...pred,
+          left: remapCol(pred.left),
+          right: remapCol(pred.right),
+        });
+      }
+      derived.predicates = remaining;
+    };
+    liftFromDerived(rows.base, rows.predicates);
+  }
 
   // Short-circuit inner predicates and projections when LIMIT is 0 or negative (or OFFSET is
   // negative), wrapping inner predicates in CASE so vectorized AND / scan pushdown cannot evaluate
@@ -5605,8 +5694,29 @@ function outerProbeBlockWithMeta(
     );
   }
   const baseProbes = probePredicates(block, prefix.retained, prefix.retainsAll, activeSubqueries);
-  const allOuterKept =
-    !prefix.skippedVolatileFilter && baseProbes.length === block.predicates.length;
+  const canHoistFallibleExtra =
+    !prefix.skippedVolatileFilter &&
+    baseProbes.length === block.predicates.length &&
+    retainedJoins.length === 0 &&
+    block.joins.length === 0;
+  const baseGuardExpr: Expression | undefined =
+    baseProbes.length === 0
+      ? undefined
+      : baseProbes.reduce<Expression | undefined>((acc, pred) => {
+          const cond: Expression =
+            pred.operator === "IS TRUE"
+              ? clonePlanTree(pred.left)
+              : {
+                  kind: "condition",
+                  operator: pred.operator,
+                  left: clonePlanTree(pred.left),
+                  right: clonePlanTree(pred.right),
+                  ...(pred.escape === undefined ? {} : { escape: pred.escape }),
+                };
+          return acc === undefined
+            ? cond
+            : { kind: "logical", operator: "and", left: acc, right: cond };
+        }, undefined);
   const safeExtras = extraPredicates
     .filter(
       (predicate) =>
@@ -5617,10 +5727,33 @@ function outerProbeBlockWithMeta(
           prefix.retainsAll,
           activeSubqueries,
         ) &&
-        (allOuterKept ||
+        (canHoistFallibleExtra ||
           (isFallibleFreeExpression(predicate.left) && isFallibleFreeExpression(predicate.right))),
     )
-    .map((predicate) => clonePlanTree(predicate));
+    .map((predicate) => {
+      const fallibleFree =
+        isFallibleFreeExpression(predicate.left) && isFallibleFreeExpression(predicate.right);
+      if (fallibleFree || baseGuardExpr === undefined) return clonePlanTree(predicate);
+      const expr: Expression =
+        predicate.operator === "IS TRUE"
+          ? clonePlanTree(predicate.left)
+          : {
+              kind: "condition",
+              operator: predicate.operator,
+              left: clonePlanTree(predicate.left),
+              right: clonePlanTree(predicate.right),
+              ...(predicate.escape === undefined ? {} : { escape: predicate.escape }),
+            };
+      return {
+        left: {
+          kind: "case" as const,
+          branches: [{ when: clonePlanTree(baseGuardExpr), then: expr }],
+          otherwise: { kind: "literal" as const, value: false },
+        },
+        operator: "IS TRUE" as const,
+        right: { kind: "literal" as const, value: true },
+      };
+    });
   const expressions = outerExpressions.map((expression) => clonePlanTree(expression));
   return {
     probes: {

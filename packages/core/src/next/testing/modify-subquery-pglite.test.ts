@@ -951,6 +951,53 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = COALESCE(v, CASE WHEN (SELECT x FROM u) > 1 THEN (SELECT x FROM u WHERE k = t.id LIMIT 1) ELSE 0 END) RETURNING id, v",
       [],
     );
+    // R9 regressions: preserve derived ORDER BY, never hoist fallible CASE guards ahead of joins,
+    // keep pure-projection predicate lifting fallback for joins/alias-shadowing, and support
+    // skipped CASE aggregates & computed derived WHERE predicates
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x DESC) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY u.missing) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE t.id IN (SELECT k FROM u WHERE k = 2) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.k = 2) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE t.id NOT IN (SELECT id FROM t WHERE id = 1) RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END FROM (SELECT 2 AS k) f WHERE t.id = f.k RETURNING t.id, t.v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = CASE WHEN id = 2 THEN (SELECT MAX(1 / (x - 100)) FROM u WHERE u.k = t.id) ELSE v END RETURNING id, v",
+      [],
+    );
+    await runParameterizedDiff(
+      "UPDATE t SET v = (SELECT a.val FROM (SELECT k, 600 / (x - 100) AS val FROM u WHERE x <> 100) a WHERE a.k = t.id AND a.val > 0 ORDER BY a.val LIMIT 1) RETURNING id, v",
+      [],
+    );
     for (const sql of [
       "UPDATE t SET v = CASE WHEN 10 / t.id > 1 THEN (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) WHERE 10 / t.id > 1 RETURNING id, v",
