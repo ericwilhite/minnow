@@ -6758,33 +6758,148 @@ function resolveCommonBranchType(
   return { ok: true, sqlType: common };
 }
 
+type LogOperandKind =
+  "null" | "nan" | "pos_inf" | "neg_inf" | "non_pos" | "one" | "finite" | "unknown";
+
+const STRICT_FINITE_NUMERIC_FNS = new Set([
+  "ROUND",
+  "FLOOR",
+  "CEIL",
+  "CEILING",
+  "TRUNC",
+  "SIGN",
+  "SQRT",
+  "LN",
+  "LOG",
+  "LOG10",
+  "POWER",
+  "POW",
+  "EXP",
+]);
+
+const STRICT_STRING_TO_INT_FNS = new Set([
+  "LENGTH",
+  "CHAR_LENGTH",
+  "CHARACTER_LENGTH",
+  "OCTET_LENGTH",
+  "BIT_LENGTH",
+  "ASCII",
+]);
+
+function classifyNumericSpecialText(raw: string): "nan" | "pos_inf" | "neg_inf" | undefined {
+  const trimmed = trimAsciiSpace(raw);
+  if (/^[+-]?nan$/i.test(trimmed)) return "nan";
+  const infMatch = /^([+-]?)inf(?:inity)?$/i.exec(trimmed);
+  if (infMatch !== null) return infMatch[1] === "-" ? "neg_inf" : "pos_inf";
+  return undefined;
+}
+
+function classifyConstantNumericValue(val: ConstantValue): LogOperandKind {
+  if (val.kind === "null") return "null";
+  if (val.kind === "int") {
+    if (val.value <= 0n) return "non_pos";
+    if (val.value === 1n) return "one";
+    return "finite";
+  }
+  if (val.kind === "numeric") {
+    if (val.value.coeff <= 0n) return "non_pos";
+    if (val.value.coeff === 10n ** BigInt(val.value.scale)) return "one";
+    return "finite";
+  }
+  if (val.kind === "float") {
+    if (Number.isNaN(val.value)) return "nan";
+    if (val.value === Infinity) return "pos_inf";
+    if (val.value === -Infinity) return "neg_inf";
+    if (val.value <= 0) return "non_pos";
+    if (val.value === 1) return "one";
+    return "finite";
+  }
+  if (val.kind === "text" && val.unknown === true) {
+    const special = classifyNumericSpecialText(val.value);
+    if (special !== undefined) return special;
+    const conv = convertConstantToSqlType(val, "numeric");
+    if (conv.ok) return classifyConstantNumericValue(conv.val);
+  }
+  return "unknown";
+}
+
 /**
- * True only when `expression` is provably a finite, non-NULL numeric value at plan time
- * (never NULL, NaN, ±Infinity, or row-dependent). Used before promoting a 2-arg `LOG`
- * domain error so strict NULL propagation (`NULLIF`, `ROUND(NULL)`) and `NaN`/`Infinity`
- * siblings never produce false errors.
+ * Classifies an operand of 2-arg `LOG(base, x)` to match PostgreSQL's `numeric_log`
+ * special-value and strict-NULL rules (`NULL` / `NaN` / `±Infinity` / `<= 0` / `= 1` / finite).
  */
-function isProvenFiniteNonNullNumeric(expression: Expression, memo: ConstEvalMemo): boolean {
+function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOperandKind {
   const expr = unwrapGuardedExpression(expression);
   const ev = tryEvalSafeConstant(expr, memo);
-  if (ev.ok) {
-    if (ev.val.kind === "int" || ev.val.kind === "numeric") return true;
-    if (ev.val.kind === "float") return Number.isFinite(ev.val.value);
-    if (ev.val.kind === "text" && ev.val.unknown === true) {
-      const conv = convertConstantToSqlType(ev.val, "numeric");
-      return conv.ok && conv.val.kind === "numeric";
+  if (ev.ok) return classifyConstantNumericValue(ev.val);
+  if (ev.mayError) return "unknown";
+  if (expr.kind === "call") {
+    if (expr.name === "CAST" && expr.arguments[0] !== undefined) {
+      const info = parseCastTarget(expr.arguments[1]);
+      if (info !== undefined && info.invalid !== true && info.sqlType === "numeric") {
+        const inner = tryEvalSafeConstant(expr.arguments[0], memo);
+        if (inner.ok && inner.val.kind === "text") {
+          const special = classifyNumericSpecialText(inner.val.value);
+          if (special !== undefined) return special;
+        }
+        if (inner.ok && inner.val.kind === "float") {
+          return classifyConstantNumericValue(inner.val);
+        }
+      }
+      return "unknown";
     }
-    return false;
+    if (STRICT_STRING_TO_INT_FNS.has(expr.name) && expr.arguments[0] !== undefined) {
+      const arg = tryEvalSafeConstant(expr.arguments[0], memo);
+      if (!arg.ok) return "unknown";
+      if (arg.val.kind === "null") return "null";
+      if (arg.val.kind === "text") return "finite";
+      return "unknown";
+    }
+    if (STRICT_FINITE_NUMERIC_FNS.has(expr.name) && expr.arguments.length >= 1) {
+      const kinds = expr.arguments.map((arg) => classifyLogOperand(arg, memo));
+      if (kinds.includes("null")) return "null";
+      if (kinds.includes("nan")) return "nan";
+      if (kinds.includes("unknown")) return "unknown";
+      if (kinds.every((k) => k === "non_pos" || k === "one" || k === "finite")) {
+        return "finite";
+      }
+      if (
+        (expr.name === "ROUND" ||
+          expr.name === "FLOOR" ||
+          expr.name === "CEIL" ||
+          expr.name === "TRUNC") &&
+        kinds[0] === "pos_inf"
+      ) {
+        return "pos_inf";
+      }
+      if (
+        (expr.name === "ROUND" ||
+          expr.name === "FLOOR" ||
+          expr.name === "CEIL" ||
+          expr.name === "TRUNC") &&
+        kinds[0] === "neg_inf"
+      ) {
+        return "neg_inf";
+      }
+      return "unknown";
+    }
+    if ((expr.name === "GREATEST" || expr.name === "LEAST") && expr.arguments.length >= 1) {
+      const kinds = expr.arguments.map((arg) => classifyLogOperand(arg, memo));
+      if (kinds.includes("unknown")) return "unknown";
+      const nonNull = kinds.filter((k) => k !== "null");
+      if (nonNull.length === 0) return "null";
+      if (expr.name === "GREATEST") {
+        if (nonNull.includes("nan")) return "nan";
+        if (nonNull.includes("pos_inf")) return "pos_inf";
+        if (nonNull.every((k) => k === "neg_inf")) return "neg_inf";
+        return "finite";
+      }
+      if (nonNull.every((k) => k === "nan")) return "nan";
+      if (nonNull.includes("neg_inf")) return "neg_inf";
+      if (nonNull.every((k) => k === "pos_inf" || k === "nan")) return "pos_inf";
+      return "finite";
+    }
   }
-  if (ev.mayError) return false;
-  if (
-    expr.kind === "call" &&
-    (expr.name === "SQRT" || expr.name === "LN" || expr.name === "LOG" || expr.name === "LOG10") &&
-    expr.arguments.length >= 1
-  ) {
-    return expr.arguments.every((arg) => isProvenFiniteNonNullNumeric(arg, memo));
-  }
-  return false;
+  return "unknown";
 }
 
 function rawNumericLiteralText(expression: Expression): string | undefined {
@@ -6883,6 +6998,9 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
       } else if (expr.name === "COALESCE") {
         const resolved = resolveCommonBranchType(expr.arguments, memo);
         result = resolved.ok ? resolved.sqlType : undefined;
+      } else if (expr.name === "NULLIF" && expr.arguments[0] !== undefined) {
+        const firstType = inferConstantSqlType(expr.arguments[0], memo);
+        result = firstType === "unknown" ? "text" : firstType;
       }
       break;
     }
@@ -7284,6 +7402,31 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         }
         return { ok: false, mayError: false };
       }
+      if (
+        expression.name === "NULLIF" &&
+        expression.arguments[0] !== undefined &&
+        expression.arguments[1] !== undefined
+      ) {
+        const l = tryEvalSafeConstant(expression.arguments[0], memo);
+        const r = tryEvalSafeConstant(expression.arguments[1], memo);
+        if (!l.ok || !r.ok) {
+          return {
+            ok: false,
+            mayError: (!l.ok && l.mayError) || (!r.ok && r.mayError),
+          };
+        }
+        if (l.val.kind === "null") return l;
+        if (l.val.kind === "text" && l.val.unknown === true && r.val.kind !== "text") {
+          return { ok: false, mayError: false };
+        }
+        if (r.val.kind === "null") return l;
+        const cmp = compareConstantValuesResult(l.val, r.val);
+        if (!cmp.ok) return cmp;
+        if (cmp.cmp === 0) {
+          return { ok: true, val: { kind: "null", sqlType: l.val.sqlType } };
+        }
+        return l;
+      }
       if (expression.name === "COALESCE") {
         const resolved = resolveCommonBranchType(expression.arguments, memo);
         if (!resolved.ok) return resolved;
@@ -7347,47 +7490,37 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
           if ((!base.ok && base.mayError) || (arg !== undefined && !arg.ok && arg.mayError)) {
             return { ok: false, mayError: true };
           }
-          if (
-            (base.ok && base.val.kind === "null") ||
-            (arg?.ok === true && arg.val.kind === "null")
-          ) {
+          // Validate unknown string literal syntax (e.g. `LOG('bogus', NULL)` -> 22P02).
+          if (base.ok && base.val.kind === "text" && base.val.unknown === true) {
+            const bConv = convertConstantToSqlType(base.val, "numeric");
+            if (!bConv.ok && bConv.mayError) return { ok: false, mayError: true };
+          }
+          if (arg?.ok === true && arg.val.kind === "text" && arg.val.unknown === true) {
+            const aConv = convertConstantToSqlType(arg.val, "numeric");
+            if (!aConv.ok && aConv.mayError) return { ok: false, mayError: true };
+          }
+          const baseKind = classifyLogOperand(expression.arguments[0], memo);
+          const argKind =
+            expression.arguments[1] !== undefined
+              ? classifyLogOperand(expression.arguments[1], memo)
+              : "unknown";
+          if (baseKind === "null" || argKind === "null") {
             return { ok: true, val: { kind: "null", sqlType: "numeric" } };
           }
-          if (
-            base.ok &&
-            expression.arguments[1] !== undefined &&
-            isProvenFiniteNonNullNumeric(expression.arguments[1], memo)
-          ) {
-            const bConv =
-              base.val.kind === "text" && base.val.unknown === true
-                ? convertConstantToSqlType(base.val, "numeric")
-                : base;
-            if (!bConv.ok && bConv.mayError) return { ok: false, mayError: true };
-            if (
-              bConv.ok &&
-              ((bConv.val.kind === "int" && (bConv.val.value <= 0n || bConv.val.value === 1n)) ||
-                (bConv.val.kind === "numeric" &&
-                  (bConv.val.value.coeff <= 0n ||
-                    bConv.val.value.coeff === 10n ** BigInt(bConv.val.value.scale))) ||
-                (bConv.val.kind === "float" && (bConv.val.value <= 0 || bConv.val.value === 1)))
-            ) {
-              return { ok: false, mayError: true };
-            }
+          if (baseKind === "nan" || argKind === "nan") {
+            return { ok: false, mayError: false };
           }
-          if (arg?.ok === true && isProvenFiniteNonNullNumeric(expression.arguments[0], memo)) {
-            const aConv =
-              arg.val.kind === "text" && arg.val.unknown === true
-                ? convertConstantToSqlType(arg.val, "numeric")
-                : arg;
-            if (!aConv.ok && aConv.mayError) return { ok: false, mayError: true };
-            if (
-              aConv.ok &&
-              ((aConv.val.kind === "int" && aConv.val.value <= 0n) ||
-                (aConv.val.kind === "numeric" && aConv.val.value.coeff <= 0n) ||
-                (aConv.val.kind === "float" && aConv.val.value <= 0))
-            ) {
-              return { ok: false, mayError: true };
-            }
+          // PostgreSQL `numeric_log`: <= 0 (including -Infinity) raises 2201E against any
+          // non-NULL non-NaN sibling (including +Infinity and -Infinity).
+          if ((baseKind === "non_pos" || baseKind === "neg_inf") && argKind !== "unknown") {
+            return { ok: false, mayError: true };
+          }
+          if ((argKind === "non_pos" || argKind === "neg_inf") && baseKind !== "unknown") {
+            return { ok: false, mayError: true };
+          }
+          // Base = 1 raises 22012 against any finite positive sibling (`LOG(1, Infinity)` = Infinity).
+          if (baseKind === "one" && (argKind === "finite" || argKind === "one")) {
+            return { ok: false, mayError: true };
           }
           return { ok: false, mayError: false };
         }
