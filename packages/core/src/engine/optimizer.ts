@@ -8101,6 +8101,40 @@ function fractionalPartMod1(
   return { num: fNum / g, den: cDen / g };
 }
 
+/**
+ * Merges `mag.exact` and `mag.offset` into a single exact rational when they are within 100 orders
+ * of magnitude and the merged rational fits `MAX_EXACT_RATIONAL_HEX`. Used lazily for divisors so
+ * general arithmetic never bloats compact `(exact, offset)` representations eagerly.
+ */
+function absorbCompactOffset(mag: UnfoldedNumericMagnitude): UnfoldedNumericMagnitude | undefined {
+  if (
+    mag.exact === undefined ||
+    (mag.roundDir ?? 0) !== 0 ||
+    mag.offset === undefined ||
+    mag.offset.num === 0n
+  ) {
+    return undefined;
+  }
+  const offDiff = mag.exp10 - mag.offset.exp10;
+  if (offDiff < -10 || offDiff > 100) return undefined;
+  const eNum = offDiff >= 0 ? mag.exact.num * 10n ** BigInt(offDiff) : mag.exact.num;
+  const eDen = offDiff >= 0 ? mag.exact.den : mag.exact.den * 10n ** BigInt(-offDiff);
+  const totNum = eNum * mag.offset.den + mag.offset.num * eDen;
+  const totDen = eDen * mag.offset.den;
+  if (totNum <= 0n) return undefined;
+  const absorbed = normalizeExactRational(mag.offset.exp10, totNum, totDen);
+  if (absorbed?.exact === undefined) return undefined;
+  return {
+    exp10: absorbed.exp10,
+    mantissa: absorbed.mantissa,
+    exact: absorbed.exact,
+    exactExp10: true,
+    estLog10: absorbed.exp10 + Math.log10(absorbed.mantissa),
+    rscale: mag.rscale,
+    negative: mag.negative,
+  };
+}
+
 function makeExactUnfoldedMagnitude(
   exp10: number,
   num: bigint,
@@ -8115,32 +8149,6 @@ function makeExactUnfoldedMagnitude(
   const norm = normalizeExactRational(exp10, num, den);
   if (norm === undefined) return undefined;
   const cleanOffset = offset !== undefined && offset.num !== 0n ? offset : undefined;
-  // When `exact` and `offset` are within 100 orders of magnitude and merge cleanly inside
-  // `MAX_EXACT_RATIONAL_HEX`, absorb `offset` into `exact` so downstream division/multiplication
-  // sees a pure exact rational (e.g. `0.1 + 1e-12 -> 100000000001 / 10^12`).
-  if (norm.exact !== undefined && roundDir === 0 && cleanOffset !== undefined) {
-    const offDiff = norm.exp10 - cleanOffset.exp10;
-    if (offDiff >= -10 && offDiff <= 100) {
-      const eNum = offDiff >= 0 ? norm.exact.num * 10n ** BigInt(offDiff) : norm.exact.num;
-      const eDen = offDiff >= 0 ? norm.exact.den : norm.exact.den * 10n ** BigInt(-offDiff);
-      const totNum = eNum * cleanOffset.den + cleanOffset.num * eDen;
-      const totDen = eDen * cleanOffset.den;
-      if (totNum > 0n) {
-        const absorbed = normalizeExactRational(cleanOffset.exp10, totNum, totDen);
-        if (absorbed?.exact !== undefined) {
-          return {
-            exp10: absorbed.exp10,
-            mantissa: absorbed.mantissa,
-            exact: absorbed.exact,
-            exactExp10: true,
-            estLog10: absorbed.exp10 + Math.log10(absorbed.mantissa),
-            rscale,
-            negative,
-          };
-        }
-      }
-    }
-  }
   // Keep `exp10` and `mantissa` normalized when `cleanOffset` is within 16 digits of `exp10`.
   let effMantissa = norm.mantissa;
   if (cleanOffset !== undefined) {
@@ -8584,12 +8592,16 @@ function divideUnfoldedMagnitudes(
 ): UnfoldedNumericMagnitude | undefined {
   const divScale = pgSelectDivScale(lMag, rMag);
   const negative = lMag.negative !== rMag.negative;
-  if (lMag.exact !== undefined && rMag.exact !== undefined) {
+  const effRMag =
+    rMag.offset !== undefined && rMag.offset.num !== 0n && (rMag.roundDir ?? 0) === 0
+      ? (absorbCompactOffset(rMag) ?? rMag)
+      : rMag;
+  if (lMag.exact !== undefined && effRMag.exact !== undefined) {
     const lHasOff = lMag.offset !== undefined && lMag.offset.num !== 0n;
-    const rExactOnly = rMag.offset === undefined && (rMag.roundDir ?? 0) === 0;
+    const rExactOnly = effRMag.offset === undefined && (effRMag.roundDir ?? 0) === 0;
     const lNoCrudeDir = (lMag.roundDir ?? 0) === 0;
     if (lNoCrudeDir && rExactOnly) {
-      const rRat = lHasOff ? magToCompactRational(rMag) : undefined;
+      const rRat = lHasOff ? magToCompactRational(effRMag) : undefined;
       const unroundedOffset =
         lHasOff && rRat !== undefined && rRat.num > 0n
           ? makeCompactOffset(
@@ -8602,9 +8614,9 @@ function divideUnfoldedMagnitudes(
             : { num: 0n, den: 1n, exp10: 0 };
       if (!lHasOff || unroundedOffset !== undefined) {
         const exact = makeExactUnfoldedMagnitude(
-          lMag.exp10 - rMag.exp10,
-          lMag.exact.num * rMag.exact.den,
-          lMag.exact.den * rMag.exact.num,
+          lMag.exp10 - effRMag.exp10,
+          lMag.exact.num * effRMag.exact.den,
+          lMag.exact.den * effRMag.exact.num,
           divScale,
           negative,
           0,

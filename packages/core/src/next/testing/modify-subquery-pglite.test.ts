@@ -1987,6 +1987,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-115)) * 9.999 * 1.0001 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4985) * (1 + 1e-115)) * 9.999999999999999 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 5000) / 3, -4996) * 3 / 0.9999 * POWER(10.0, 126072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R57: keep division rounding offsets separate (absorb lazily only for divisors) so subsequent
+      // multiplications with high-precision factors do not overflow the 100-hex exact rational cap.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (6 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (3 + 1e-101) + 1e-20) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
