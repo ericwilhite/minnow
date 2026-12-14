@@ -170,6 +170,7 @@ function runJoinScopeAndCorrelation(
   const changedReferences: string[] = [];
   interface ScopeInfo {
     readonly byColumn: ReadonlyMap<string, readonly string[]>;
+    readonly byColumnExpr: ReadonlyMap<string, readonly Expression[]>;
     readonly byAlias: ReadonlyMap<string, readonly string[]>;
     readonly allKnown: boolean;
   }
@@ -271,6 +272,7 @@ function runJoinScopeAndCorrelation(
   };
   const sourcesScope = (sources: readonly TableSource[]): ScopeInfo => {
     const byColumn = new Map<string, string[]>();
+    const byColumnExpr = new Map<string, Expression[]>();
     const byAlias = new Map<string, readonly string[]>();
     let allKnown = true;
     for (const source of sources) {
@@ -296,6 +298,11 @@ function runJoinScopeAndCorrelation(
       const mergedSet = new Set(mergedCols);
       for (const column of cols) {
         const existing = byColumn.get(column) ?? [];
+        const existingExprs = byColumnExpr.get(column) ?? [];
+        const rightExpr: Expression = {
+          kind: "column",
+          reference: `${source.alias}.${column}`,
+        };
         if (mergedSet.has(column)) {
           const leftOwners = existing.filter((owner) => leftSet === null || leftSet.has(owner));
           if (leftOwners.length > 1) {
@@ -304,22 +311,49 @@ function runJoinScopeAndCorrelation(
           const leftIdx = existing.findIndex((owner) => leftSet === null || leftSet.has(owner));
           if (leftIdx >= 0) {
             const surviving = existing[leftIdx] ?? source.alias;
-            const kept = existing.filter(
-              (owner, idx) => idx === leftIdx || (leftSet !== null && !leftSet.has(owner)),
-            );
-            if (kept.length === 0) kept.push(surviving);
+            const leftExpr = existingExprs[leftIdx] ?? {
+              kind: "column",
+              reference: `${surviving}.${column}`,
+            };
+            const mergedExpr: Expression =
+              join.full === true
+                ? { kind: "call", name: "COALESCE", arguments: [leftExpr, rightExpr] }
+                : leftExpr;
+            const kept: string[] = [];
+            const keptExprs: Expression[] = [];
+            for (let idx = 0; idx < existing.length; idx++) {
+              const owner = existing[idx];
+              const expr = existingExprs[idx];
+              if (owner === undefined || expr === undefined) continue;
+              if (idx === leftIdx) {
+                kept.push(surviving);
+                keptExprs.push(mergedExpr);
+              } else if (leftSet !== null && !leftSet.has(owner)) {
+                kept.push(owner);
+                keptExprs.push(expr);
+              }
+            }
+            if (kept.length === 0) {
+              kept.push(surviving);
+              keptExprs.push(mergedExpr);
+            }
             byColumn.set(column, kept);
+            byColumnExpr.set(column, keptExprs);
           } else {
             existing.push(source.alias);
+            existingExprs.push(rightExpr);
             byColumn.set(column, existing);
+            byColumnExpr.set(column, existingExprs);
           }
         } else {
           existing.push(source.alias);
+          existingExprs.push(rightExpr);
           byColumn.set(column, existing);
+          byColumnExpr.set(column, existingExprs);
         }
       }
     }
-    return { byColumn, byAlias, allKnown };
+    return { byColumn, byColumnExpr, byAlias, allKnown };
   };
   const blockScope = (block: CompiledQuery): ScopeInfo =>
     sourcesScope([block.base, ...block.joins]);
@@ -500,7 +534,16 @@ function runJoinScopeAndCorrelation(
           throw new TypeError(`column reference "${node.reference}" is ambiguous`);
         }
         if (localOwners.length === 1 && qualifyBareInPlace && currentScope.allKnown) {
-          node.reference = `${localOwners[0] ?? ""}.${node.reference}`;
+          const replacement = currentScope.byColumnExpr.get(node.reference)?.[0];
+          if (replacement !== undefined && replacement.kind !== "column") {
+            delete (node as { reference?: string }).reference;
+            Object.assign(node, clonePlanTree(replacement));
+          } else {
+            node.reference =
+              replacement?.kind === "column"
+                ? replacement.reference
+                : `${localOwners[0] ?? ""}.${node.reference}`;
+          }
           return;
         }
         if (localOwners.length === 0) {

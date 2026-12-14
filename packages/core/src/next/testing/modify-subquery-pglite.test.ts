@@ -1296,4 +1296,49 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R10 regression: FULL JOIN USING merged column qualifies to COALESCE(u.id, c.id) in subsequent JOIN ON", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+
+    // With `u` missing id=2, FULL JOIN USING(id) yields merged `id = COALESCE(u.id, c.id) = 2` (NOT NULL!).
+    // `ON id IS NULL` must match 0 rows, while `ON id = 2` must match id=2, even with a later CROSS JOIN
+    // (including a later source `e` that also exposes an `id` column).
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c USING (id) JOIN (SELECT k FROM u) b ON id IS NULL CROSS JOIN (SELECT 1 AS z) e) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c USING (id) JOIN (SELECT k FROM u) b ON id = 2 CROSS JOIN (SELECT 1 AS z) e) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT c.id FROM u FULL JOIN u2 c USING (id) JOIN (SELECT k FROM u) b ON id = 2 CROSS JOIN (SELECT 1 AS id) e) s WHERE t.id = s.id RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM u FULL JOIN u2 c USING (id) JOIN (SELECT k FROM u) b ON id IS NULL CROSS JOIN (SELECT 1 AS z) e) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM u FULL JOIN u2 c USING (id) JOIN (SELECT k FROM u) b ON id = 2 CROSS JOIN (SELECT 1 AS id) e) s WHERE t.id = s.id RETURNING t.id, t.v",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+  });
 });
