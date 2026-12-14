@@ -8548,13 +8548,31 @@ function isUnfoldedMagnitudeOverflow(mag: UnfoldedNumericMagnitude): boolean {
     if (mag.offset !== undefined) return mag.offset.num >= 0n;
     return (mag.roundDir ?? 0) >= 0;
   }
-  if (mag.exactExp10 === true && (mag.roundDir ?? 0) === 0) {
+  const nonExactDir = effectiveRoundDir(mag);
+  if (mag.exactExp10 === true && nonExactDir >= 0) {
     return mag.exp10 >= NUMERIC_MAX_INTEGER_DIGITS;
   }
-  return (
-    mag.exp10 > NUMERIC_MAX_INTEGER_DIGITS ||
-    (mag.exp10 === NUMERIC_MAX_INTEGER_DIGITS && mag.mantissa > 1 + 1e-12)
-  );
+  if (mag.exp10 > NUMERIC_MAX_INTEGER_DIGITS) {
+    if (nonExactDir >= 0) return true;
+    const errBound = effectiveErrBound(mag);
+    return errBound !== undefined && errBoundStrictlyLessThanRatio(errBound, -mag.exp10, 9n, 10n);
+  }
+  if (mag.exp10 === NUMERIC_MAX_INTEGER_DIGITS && mag.mantissa > 1 + 1e-12) {
+    if (nonExactDir >= 0) return true;
+    const errBound = effectiveErrBound(mag);
+    if (errBound === undefined) return false;
+    const safeExcess = Math.floor((mag.mantissa - 1 - 1e-12) * 1e12);
+    return (
+      safeExcess > 0 &&
+      errBoundStrictlyLessThanRatio(
+        errBound,
+        -NUMERIC_MAX_INTEGER_DIGITS,
+        BigInt(safeExcess),
+        1_000_000_000_000n,
+      )
+    );
+  }
+  return false;
 }
 
 function addSameSignMagnitudes(
@@ -8567,14 +8585,16 @@ function addSameSignMagnitudes(
   const diff = hi.exp10 - lo.exp10;
   const rscale = Math.max(lMag.rscale, rMag.rscale);
   if (hi.exact !== undefined && lo.exact !== undefined) {
-    // Large `hi` (`exp10 > 200`) plus smaller exact `lo` (`diff > 2`): fold `lo` into `hi.offset`
-    // when `hi` already carries an offset or `diff > 125`, so e.g.
-    // `TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130952)` resolves exact `offset = 0` -> 22003.
+    // Large `hi` (`exp10 > 200`) plus smaller exact `lo`: fold `lo` into `hi.offset` ONLY when
+    // `diff > 125` (too small to fit in `hi.exact`) or `hi` already carries a negative offset at
+    // comparable scale (`lo.exp10 <= hi.offset.exp10 + 2`), so significant main-term addends stay
+    // in `hi.exact` while offset-scale addends cancel cleanly (e.g. `-10^130952 + 10^130952 = 0`).
     if (
       hi.exp10 > 200 &&
       (hi.roundDir ?? 0) === 0 &&
       diff > 2 &&
-      (diff > 125 || (hi.offset !== undefined && hi.offset.num < 0n))
+      (diff > 125 ||
+        (hi.offset !== undefined && hi.offset.num < 0n && lo.exp10 <= hi.offset.exp10 + 2))
     ) {
       const loRat = magToCompactRational(lo);
       if (loRat !== undefined) {
@@ -8656,11 +8676,13 @@ function addSameSignMagnitudes(
       }
       // `hi.exact.den < 10^121`, so `lo < 10^(hi.exp10 - 125)` cannot carry into `10^(hi.exp10 + 1)`.
       const mantissa = Math.min(hi.mantissa, 9.999999999999998);
+      const fallbackErr = roundDir !== 0 ? combineAddErrBound(hi, lo, hiDir, loDir) : undefined;
       return {
         exp10: hi.exp10,
         mantissa,
         exactExp10: true,
         ...(roundDir !== 0 ? { roundDir } : {}),
+        ...(roundDir !== 0 && fallbackErr !== undefined ? { roundErr: fallbackErr } : {}),
         estLog10: hi.estLog10,
         rscale,
         negative,

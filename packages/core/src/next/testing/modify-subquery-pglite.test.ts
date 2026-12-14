@@ -1960,6 +1960,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130952) * 1.1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(TRUNC(POWER(10.0, 131071) / 3, -130951), -130951) * 3 * (10 + 2e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 6, -130951) * 6 * (10 - 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R53: keep significant main-term addends in `hi.exact` (only fold into `hi.offset` when
+      // `lo.exp10 <= hi.offset.exp10 + 2` or `diff > 125`), and check `effectiveRoundDir(mag) >= 0`
+      // on the `exactExp10` overflow fallback so negative offsets are never ignored.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) / 3 * 90 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) * 29.9999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130949) * (1 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
