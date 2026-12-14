@@ -183,6 +183,7 @@ import {
 } from "../format/log-frame.js";
 import {
   MANIFEST_FORMAT_VERSION,
+  PageEncoding,
   type BlobRef,
   type ExtentRef,
   type GroupRef,
@@ -221,7 +222,12 @@ import { MetadataBudget, MetadataPressure, releaseIdle } from "./budget.js";
 import { nativeGroupOptions } from "./group-options.js";
 import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
-import { OwnershipLostError, StoreClosedError, type StoreSession } from "../storage/contract.js";
+import {
+  OwnershipLostError,
+  StoreClosedError,
+  StoreCorruptionError,
+  type StoreSession,
+} from "../storage/contract.js";
 import { SpillQuotaError, StoreQuotaError } from "../storage-errors.js";
 import { StreamingRangeCursor, type KeyCapture } from "./range-cursor.js";
 import { checkLogHeaderSlots } from "../storage/durable-header.js";
@@ -284,6 +290,7 @@ import {
 import { IDLE_FLUSH_MS, LogAppender, type LogPosition } from "./log.js";
 import { BlobCache, fullBlobKey } from "../format/blob-cache.js";
 import {
+  decodeGroupRoot,
   decodeManifestRoot,
   encodeGroupRoot,
   encodeManifestRoot,
@@ -299,7 +306,11 @@ import {
   type GroupPageEntry,
 } from "../format/manifest-codec.js";
 import { manifestReader, MetadataReader, bindMetadataCaches } from "../format/metadata-reader.js";
+import { parsePage } from "../page/decode.js";
+import { parseDirectory } from "../page/directory.js";
 import { createDirectoryCache } from "../page/directory-cache.js";
+import { inflateInto, inflatedLength } from "../page/gzip.js";
+import { decodePointer, partsOf } from "../page/large-value.js";
 import { readIndexedRows, readRowRoots } from "./rows.js";
 import { isBudgetRefusal } from "./memory-read.js";
 import {
@@ -1404,6 +1415,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
       let catalog: Catalog;
       let lists: ExtentListKeeper;
       if (space.root === null) {
+        const logLength = session.logLength();
+        const [header0, header1] = await session.readLogHeaders();
+        const hasLogHeader =
+          header0?.some((byte) => byte !== 0) === true ||
+          header1?.some((byte) => byte !== 0) === true;
+        if (logLength > 0 || hasLogHeader)
+          throw new StoreCorruptionError(
+            "Cannot initialize a fresh store: durable WAL exists with no valid root",
+          );
         lists = new ExtentListKeeper([], { reader: space, budget: metadataBudget });
         catalog = Catalog.empty();
         const { writer, catalogRef } = await metadataBudget.retry(
@@ -2154,10 +2174,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (state !== undefined && state.flushedThroughLsn < lsn) {
         if (!truncatedLater(change.index.tableId))
           await this.#backfill(change.index.tableId, change.index.id, lsn);
-        await this.#metadataRetry(
-          () => this.#rememberIndex(change.index.tableId, change.index.id, lsn),
-          this.#recoverySignal,
-        );
+        const newlyCreatedEmpty =
+          state.createdLsn === lsn && state.root === null && state.view.groups.count === 0;
+        if (!newlyCreatedEmpty)
+          await this.#metadataRetry(
+            () => this.#rememberIndex(change.index.tableId, change.index.id, lsn),
+            this.#recoverySignal,
+          );
       }
     }
     if (change.op === "dropIndex")
@@ -6522,8 +6545,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.#catalog
               .table(change.index.tableId)
               ?.indexes.some((index) => index.id === change.index.id)
-          )
-            this.#rememberIndex(change.index.tableId, change.index.id, lsn);
+          ) {
+            const state = this.#tables.get(change.index.tableId);
+            const newlyCreatedEmpty =
+              state?.createdLsn === lsn && state.root === null && state.view.groups.count === 0;
+            if (!newlyCreatedEmpty) this.#rememberIndex(change.index.tableId, change.index.id, lsn);
+          }
           if (change.op === "dropIndex") this.#dropIndexBuild(change.indexId, lsn);
         }
       }
@@ -6579,23 +6606,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** Whether a flush could run now, ignoring durability waits. */
   #nextFlushReady(): true | null {
+    const held: Array<{
+      readonly state: TableState;
+      readonly set: readonly Memtable[];
+      readonly through: number;
+    }> = [];
     for (const state of this.#tables.values()) {
-      if (this.#catalog.table(state.tableId) === undefined) continue;
-      // A pending TRUNCATE's table flushes once the truncate is durable (`#finalizeTruncate`).
-      if (state.pendingTruncate !== null) continue;
-      const memtables = state.view.memtables;
-      let through = 0;
-      for (let k = 0; k < memtables.length; k++) {
-        const memtable = need(memtables[k]);
-        if (!awaitsFlush(memtable) || memtable.visibleRows(MAX_LSN) < memtable.rowCount) break;
-        through = Math.max(through, maxSeq(memtable, memtable.rowCount));
-        if (through > MAX_LSN) break; // an earlier statement's pending index delta
-        const next = memtables[k + 1];
-        if (next === undefined || minSeq(next) > through) {
-          if (this.#flushable(state, Math.max(through, state.flushedThroughLsn))) return true;
-          break;
-        }
-      }
+      const prefix = this.#frozenFlushPrefix(state);
+      if (prefix === null) continue;
+      const to = Math.max(prefix.through, state.flushedThroughLsn);
+      if (this.#flushable(state, to)) return true;
+      held.push({ state, set: prefix.set, through: to });
+    }
+    for (const candidate of held) {
+      const batch = this.#coFlushBatch(candidate, false);
+      if (batch !== null && "entries" in batch) return true;
     }
     return null;
   }
@@ -6723,6 +6748,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       issues.push(storageError);
     } else {
       try {
+        if (signal !== undefined) await this.#session.audit?.(signal);
+        signal?.throwIfAborted();
         await this.#space.audit();
       } catch (error) {
         if (signal?.aborted || isIntegrityResourceError(error)) throw error;
@@ -6737,7 +6764,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let checkedTables = 0;
     let checkedIndexes = 0;
 
-    if (!verifyIndexes || !storageOk) {
+    if (!storageOk) {
       for (const table of this.#catalog.tables) {
         checkedTables++;
         if (!this.#tables.has(table.id))
@@ -6758,11 +6785,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
       }
       return {
-        ok:
-          storageOk &&
-          invalidIndexes.length === 0 &&
-          corruptIndexes.length === 0 &&
-          issues.length === 0,
+        ok: false,
         storageOk,
         storageError,
         invalidIndexes,
@@ -6782,6 +6805,46 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let snapshot: SnapshotImpl | null = null;
     try {
       snapshot = this.pin({ label: "checkIntegrity", atLeastLsn: this.appliedLsn });
+      const dataError = await this.#verifyTableDataIntegrity(snapshot, checkGrant, issues, signal);
+      if (dataError !== null) {
+        storageOk = false;
+        storageError = dataError;
+      }
+      if (!verifyIndexes || !storageOk) {
+        for (const table of snapshot.catalog.tables) {
+          checkedTables++;
+          if (!this.#tables.has(table.id))
+            issues.push(
+              `Missing table state for catalog table "${table.name}" (id ${String(table.id)})`,
+            );
+          for (const index of table.indexes) {
+            checkedIndexes++;
+            if (index.invalid === true) {
+              invalidIndexes.push({
+                table: table.name,
+                index: index.name,
+                tableId: table.id,
+                indexId: index.id,
+              });
+              issues.push(`Invalid index "${index.name}" on table "${table.name}"`);
+            }
+          }
+        }
+        return {
+          ok:
+            storageOk &&
+            invalidIndexes.length === 0 &&
+            corruptIndexes.length === 0 &&
+            issues.length === 0,
+          storageOk,
+          storageError,
+          invalidIndexes,
+          corruptIndexes,
+          issues,
+          checkedTables,
+          checkedIndexes,
+        };
+      }
       for (const def of snapshot.catalog.tables) {
         signal?.throwIfAborted();
         checkedTables++;
@@ -6844,6 +6907,199 @@ export class WritePathImpl implements WritePath, EngineHooks {
     };
   }
 
+  /**
+   * Stream-verifies blob checksums for all live table groups (group root, deletion bitmap,
+   * row-id column, column directories, sketches, summaries, dictionaries, column pages, and
+   * out-of-line large-value parts) directly against storage so on-disk corruption in non-indexed
+   * columns is never masked by cached reads or index-only checks.
+   */
+  async #verifyTableDataIntegrity(
+    snapshot: SnapshotImpl,
+    checkGrant: Grant,
+    issues: string[],
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    let buffer = new Uint8Array(0);
+    let bufferCharged = 0;
+    let firstError: string | null = null;
+    const ensureBuffer = async (size: number): Promise<void> => {
+      if (size <= buffer.length) return;
+      const needed = size - bufferCharged;
+      await this.#runWithCheckBudget(
+        checkGrant,
+        (budget) => {
+          if (!budget.allocate(needed)) throw new ReadDeniedError(needed);
+        },
+        signal,
+      );
+      bufferCharged += needed;
+      buffer = new Uint8Array(size);
+    };
+    const verifyRawBlob = async (
+      offset: number,
+      length: number,
+      checksum: number,
+      label: string,
+    ): Promise<Uint8Array> => {
+      signal?.throwIfAborted();
+      if (length === 0) {
+        if (xxHash32(NO_BYTES) !== checksum)
+          throw new StoreCorruptionError(
+            `Corrupt table data blob (${label}) at offset ${String(offset)}: checksum mismatch`,
+          );
+        return NO_BYTES;
+      }
+      await ensureBuffer(length);
+      const view = buffer.subarray(0, length);
+      await this.#session.readDataInto(offset, view);
+      if (xxHash32(view) !== checksum)
+        throw new StoreCorruptionError(
+          `Corrupt table data blob (${label}) at offset ${String(offset)}: checksum mismatch`,
+        );
+      return view;
+    };
+    const verifyBlobRef = (ref: BlobRef, label: string): Promise<Uint8Array> =>
+      verifyRawBlob(ref.extent.offset + ref.offset, ref.length, ref.checksum, label);
+
+    try {
+      for (const def of snapshot.catalog.tables) {
+        signal?.throwIfAborted();
+        if (!this.#tables.has(def.id)) continue;
+        const table = snapshot.internalTable(def.id);
+        const groups = table.tableView.groups;
+        for (let g = 0; g < groups.count; g++) {
+          signal?.throwIfAborted();
+          if (taskClock.due()) {
+            await yieldTask();
+            signal?.throwIfAborted();
+          }
+          const group = groups.get(g);
+          const groupLabel = `table "${def.name}" group ${String(group.groupId)}`;
+          let rootCharge = 0;
+          try {
+            const rootBytes = await verifyBlobRef(group.root, `${groupLabel} root`);
+            const parsedRoot = await this.#runWithCheckBudget(
+              checkGrant,
+              (budget) => decodeGroupRoot(rootBytes, budget),
+              signal,
+            );
+            rootCharge = parsedRoot.charge;
+            const groupRoot = parsedRoot.value;
+            if (group.deletions !== null)
+              await verifyBlobRef(group.deletions, `${groupLabel} deletions`);
+            if (groupRoot.rowIds.kind === "column")
+              await verifyBlobRef(groupRoot.rowIds.ref, `${groupLabel} rowIds`);
+            for (const column of groupRoot.columns) {
+              signal?.throwIfAborted();
+              if (taskClock.due()) {
+                await yieldTask();
+                signal?.throwIfAborted();
+              }
+              const colLabel = `${groupLabel} column ${String(column.columnId)}`;
+              const dirBytes = await verifyBlobRef(column.directory, `${colLabel} directory`);
+              const directory = parseDirectory(dirBytes, column.data.length);
+              if (column.distinctSketch !== null)
+                await verifyBlobRef(column.distinctSketch, `${colLabel} distinctSketch`);
+              if (column.aggregateSummary !== null)
+                await verifyBlobRef(column.aggregateSummary, `${colLabel} aggregateSummary`);
+              const chunkBase = column.data.extent.offset + column.data.offset;
+              if (directory.dictionary !== null) {
+                await verifyRawBlob(
+                  chunkBase + directory.dictionary.offset,
+                  directory.dictionary.length,
+                  directory.dictionary.checksum,
+                  `${colLabel} dictionary`,
+                );
+              }
+              for (let p = 0; p < directory.pages.length; p++) {
+                signal?.throwIfAborted();
+                if (taskClock.due()) {
+                  await yieldTask();
+                  signal?.throwIfAborted();
+                }
+                const page = need(directory.pages[p]);
+                const pageBytes = await verifyRawBlob(
+                  chunkBase + page.offset,
+                  page.length,
+                  page.checksum,
+                  `${colLabel} page ${String(p)}`,
+                );
+                if (page.largeRegion !== undefined) {
+                  let rawPage: Uint8Array;
+                  let pageCopyCharge = 0;
+                  try {
+                    if ((page.encoding & PageEncoding.gzip) !== 0) {
+                      const rawLen = inflatedLength(pageBytes);
+                      await this.#runWithCheckBudget(
+                        checkGrant,
+                        (budget) => {
+                          if (!budget.allocate(rawLen)) throw new ReadDeniedError(rawLen);
+                        },
+                        signal,
+                      );
+                      pageCopyCharge = rawLen;
+                      rawPage = new Uint8Array(rawLen);
+                      await inflateInto(pageBytes, rawPage);
+                    } else {
+                      const rawLen = pageBytes.length;
+                      await this.#runWithCheckBudget(
+                        checkGrant,
+                        (budget) => {
+                          if (!budget.allocate(rawLen)) throw new ReadDeniedError(rawLen);
+                        },
+                        signal,
+                      );
+                      pageCopyCharge = rawLen;
+                      rawPage = pageBytes.slice();
+                    }
+                    const view = parsePage(
+                      rawPage,
+                      page,
+                      directory.tag,
+                      directory.scale,
+                      directory.dictionary?.rowCount,
+                    );
+                    if (view.large !== null && view.unsigned !== null && view.data !== null) {
+                      for (let row = 0; row < view.rowCount; row++) {
+                        if (((view.large[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+                        const pointer = decodePointer(
+                          view.data,
+                          view.unsigned[row] ?? 0,
+                          view.unsigned[row + 1] ?? 0,
+                        );
+                        for (const part of partsOf(pointer)) {
+                          await verifyRawBlob(
+                            chunkBase + part.offset,
+                            part.length,
+                            part.checksum,
+                            `${colLabel} page ${String(p)} large value`,
+                          );
+                        }
+                      }
+                    }
+                  } finally {
+                    if (pageCopyCharge > 0) checkGrant.free(pageCopyCharge);
+                  }
+                }
+              }
+            }
+          } catch (error) {
+            if (signal?.aborted || isIntegrityResourceError(error)) throw error;
+            const message = error instanceof Error ? error.message : String(error);
+            firstError ??= message;
+            issues.push(message);
+          } finally {
+            if (rootCharge > 0) checkGrant.free(rootCharge);
+          }
+        }
+      }
+    } finally {
+      if (bufferCharged > 0) checkGrant.free(bufferCharged);
+      checkGrant.release(checkGrant.held - checkGrant.allocated - checkGrant.loaned);
+    }
+    return firstError;
+  }
+
   async #runWithCheckBudget<T>(
     grant: Grant,
     fn: (budget: ByteBudget) => MaybePromise<T>,
@@ -6855,7 +7111,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         const result = fn(grant);
         return result instanceof Promise ? await result : result;
       } catch (error) {
-        if (!(error instanceof ReadDeniedError)) throw error;
+        if (!(error instanceof ReadDeniedError) && !(error instanceof ParseBudgetError))
+          throw error;
         const made = (await grant.makeRoom?.(error.bytes, signal)) ?? false;
         if (!made) throw error;
       }
@@ -7784,8 +8041,126 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return true;
   }
 
+  /** Finds the flushable frozen prefix of `state`, or null when none can flush independently. */
+  #frozenFlushPrefix(state: TableState): {
+    readonly set: readonly Memtable[];
+    readonly through: number;
+    readonly complete: boolean;
+  } | null {
+    if (this.#catalog.table(state.tableId) === undefined) return null;
+    // A pending TRUNCATE's table flushes once the truncate is durable (`#finalizeTruncate`).
+    if (state.pendingTruncate !== null) return null;
+    const memtables = state.view.memtables;
+    const set: Memtable[] = [];
+    let through = 0;
+    for (let k = 0; k < memtables.length; k++) {
+      const memtable = need(memtables[k]);
+      if (!awaitsFlush(memtable)) break;
+      const rows = memtable.rowCount;
+      if (memtable.visibleRows(MAX_LSN) < rows) break; // pending rows
+      through = Math.max(through, maxSeq(memtable, rows));
+      // Committed rows can share a frozen delta with an earlier statement's pending
+      // tombstone. Its marker is not an LSN; wait for commit/rollback, not log durability.
+      if (through > MAX_LSN) break;
+      set.push(memtable);
+      const next = memtables[k + 1];
+      if (next === undefined || minSeq(next) > through) {
+        return { set, through, complete: next === undefined };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Builds a co-flush batch when two or more tables share a circular `#pendingIndexes` dependency
+   * (for example, `createIndex` on multiple tables in one `migrate()` commit) so none can publish
+   * a root alone.
+   */
+  #coFlushBatch(
+    seed: {
+      readonly state: TableState;
+      readonly set: readonly Memtable[];
+      readonly through: number;
+    },
+    requireDurable: boolean,
+  ):
+    | {
+        readonly entries: ReadonlyArray<{
+          readonly state: TableState;
+          readonly set: readonly Memtable[];
+          readonly through: number;
+        }>;
+      }
+    | { readonly wait: Promise<void> }
+    | null {
+    const entries: Array<{
+      readonly state: TableState;
+      readonly set: readonly Memtable[];
+      readonly through: number;
+    }> = [seed];
+    const changed = new Map<number, { readonly flushedThroughLsn: number }>([
+      [seed.state.tableId, { flushedThroughLsn: seed.through }],
+    ]);
+    for (;;) {
+      const globalLsn = this.#rootLsn(changed);
+      if (entries.every((entry) => this.#flushable(entry.state, entry.through, globalLsn)))
+        return entries.length > 1 ? { entries } : null;
+      let added = false;
+      for (const pending of this.#pendingIndexes.values()) {
+        if (changed.has(pending.tableId)) continue;
+        if (pending.droppedAt !== null && globalLsn >= pending.droppedAt) continue;
+        const blocker = this.#committedTable(pending.tableId);
+        if (
+          blocker === undefined ||
+          blocker.flushedThroughLsn >= pending.lsn ||
+          quietTable(blocker)
+        )
+          continue;
+        const prefix = this.#frozenFlushPrefix(blocker);
+        if (prefix === null) {
+          if (
+            blocker.pendingTruncate !== null ||
+            blocker.view.memtables.length > 0 ||
+            this.#holder !== null
+          )
+            return null;
+          const targetThrough = Math.max(blocker.flushedThroughLsn, pending.lsn);
+          if (requireDurable && targetThrough > this.durableLsn) {
+            const wait = this.#appender.durable(targetThrough);
+            if (wait !== null) return { wait };
+            return null;
+          }
+          entries.push({ state: blocker, set: [], through: targetThrough });
+          changed.set(blocker.tableId, { flushedThroughLsn: targetThrough });
+          added = true;
+          break;
+        }
+        let targetThrough = Math.max(prefix.through, blocker.flushedThroughLsn);
+        if (targetThrough < pending.lsn) {
+          if (prefix.complete && this.#holder === null) targetThrough = pending.lsn;
+          else return null;
+        }
+        if (requireDurable && targetThrough > this.durableLsn) {
+          const wait = this.#appender.durable(targetThrough);
+          if (wait !== null) return { wait };
+          return null;
+        }
+        entries.push({ state: blocker, set: prefix.set, through: targetThrough });
+        changed.set(blocker.tableId, { flushedThroughLsn: targetThrough });
+        added = true;
+        break;
+      }
+      if (!added) return null;
+    }
+  }
+
   /** The next table flush that can run now (null when none), or a wait for durability. */
   #nextFlush(): Promise<void> | null {
+    const held: Array<{
+      readonly state: TableState;
+      readonly set: readonly Memtable[];
+      readonly through: number;
+    }> = [];
     for (const state of this.#tables.values()) {
       if (this.#catalog.table(state.tableId) === undefined) continue;
       // A pending TRUNCATE's table flushes once the truncate is durable (`#finalizeTruncate`).
@@ -7815,26 +8190,45 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.maintenance.flushesHeld += 1;
             // Waits for an index build elsewhere; that table's flush settles it.
             if (this.#freezeBuilds()) return this.#nextFlush();
+            held.push({ state, set: set.slice(), through: to });
             break;
           }
           return this.#flushTable(state, set, to);
         }
       }
     }
+    for (const candidate of held) {
+      const plan = this.#coFlushBatch(candidate, true);
+      if (plan === null) continue;
+      if ("wait" in plan) return plan.wait;
+      return this.#flushBatch(plan.entries);
+    }
     return null;
   }
 
   #flushTable(state: TableState, set: readonly Memtable[], through: number): Promise<void> {
+    return this.#flushBatch([{ state, set, through }]);
+  }
+
+  #flushBatch(
+    entries: ReadonlyArray<{
+      readonly state: TableState;
+      readonly set: readonly Memtable[];
+      readonly through: number;
+    }>,
+  ): Promise<void> {
+    const first = need(entries[0]);
     const named = WritePathImpl.nameWork;
     const flush =
       named === null
-        ? this.#metadataAsync(() => this.#writeFlush(state, set, through))
-        : named("flush", state.tableId, () =>
-            this.#metadataAsync(() => this.#writeFlush(state, set, through)),
+        ? this.#metadataAsync(() => this.#writeFlushBatch(entries))
+        : named("flush", first.state.tableId, () =>
+            this.#metadataAsync(() => this.#writeFlushBatch(entries)),
           );
-    this.#flushing.set(state, flush);
+    for (const entry of entries) this.#flushing.set(entry.state, flush);
     const done = () => {
-      if (this.#flushing.get(state) === flush) this.#flushing.delete(state);
+      for (const entry of entries)
+        if (this.#flushing.get(entry.state) === flush) this.#flushing.delete(entry.state);
       this.#nativeProgress();
       this.#credits.notifyReclaimable();
     };
@@ -7842,29 +8236,62 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return flush;
   }
 
-  async #writeFlush(state: TableState, set: readonly Memtable[], through: number): Promise<void> {
+  async #writeFlushBatch(
+    entries: ReadonlyArray<{
+      readonly state: TableState;
+      readonly set: readonly Memtable[];
+      readonly through: number;
+    }>,
+  ): Promise<void> {
+    if (entries.length === 0) return;
     this.#publicationSwitch?.("started", "flush");
     let funding: PinFunding | null = null;
     let switchedRoot = false;
-    const current = this.#catalog.table(state.tableId);
-    const historical = this.#catalogAt(
-      this.#rootLsn(new Map([[state.tableId, { flushedThroughLsn: through }]])),
-    ).table(state.tableId);
-    if (current === undefined || historical === undefined || !this.#flushable(state, through))
-      return;
-    let def: TableDef = current;
+    const changedLsn = new Map(
+      entries.map((entry) => [entry.state.tableId, { flushedThroughLsn: entry.through }]),
+    );
+    const initialGlobalLsn = this.#rootLsn(changedLsn);
+    const initialCatalog = this.#catalogAt(initialGlobalLsn);
+    const plans: Array<{
+      readonly state: TableState;
+      readonly set: readonly Memtable[];
+      readonly through: number;
+      readonly historical: TableDef;
+      def: TableDef;
+    }> = [];
+    for (const entry of entries) {
+      const current = this.#catalog.table(entry.state.tableId);
+      const historical = initialCatalog.table(entry.state.tableId);
+      if (
+        current === undefined ||
+        historical === undefined ||
+        !this.#flushable(entry.state, entry.through, initialGlobalLsn)
+      )
+        return;
+      plans.push({
+        state: entry.state,
+        set: entry.set,
+        through: entry.through,
+        historical,
+        def: current,
+      });
+    }
     let definitionCharge = 0;
     let testCharge = 0;
-    const writer = this.#space.beginWrite(`flush t${String(state.tableId)}`, {
+    const writerLabel =
+      plans.length === 1
+        ? `flush t${String(need(plans[0]).state.tableId)}`
+        : `flush ${plans.map((plan) => `t${String(plan.state.tableId)}`).join(",")}`;
+    const writer = this.#space.beginWrite(writerLabel, {
       ownershipBudget: this.#metadataBudget,
     });
     this.#metadataWriters++;
     const outputs: RunSummary[] = [];
     const retired: ExtentRef[] = [];
     // Directory chunks and the root this publication made: it owns them until a state holds them.
-    let created: GroupDirectory | null = null;
-    // The directory this flush derives its next one from, held until it ends.
-    let pinned: GroupDirectory | null = null;
+    const createdList: GroupDirectory[] = [];
+    // The directory each flush derives its next one from, held until it ends.
+    const pinnedList: GroupDirectory[] = [];
     let madeRoot: ManifestRoot | null = null;
     let unlock: (() => void) | null = null;
     const delta = new DeltaPublication(
@@ -7888,87 +8315,152 @@ export class WritePathImpl implements WritePath, EngineHooks {
           testCharge = bytes;
         }
       }
-      // DROP changes the current schema, not the older catalog selected for this root. The
-      // still-owned backfill deltas must be encoded when that catalog requires their index.
-      if (
-        historical.indexes.some((index) => !def.indexes.some((current) => current.id === index.id))
-      ) {
-        const charge = 512 + 32 * (historical.indexes.length + def.indexes.length);
-        this.#chargeMetadata(charge);
-        definitionCharge = charge;
-        const indexes = [...def.indexes];
-        for (const index of historical.indexes)
-          if (!indexes.some((current) => current.id === index.id)) indexes.push(index);
-        def = { ...def, indexes };
-      }
-      const view = state.view;
-      // The next directory shares this one's chunks (`before.with`, after the awaits below). The
-      // flush holds its own reference on it meanwhile: a DROP TABLE publishes a state without the
-      // table, and the state it replaces may be the directory's last holder.
-      view.groups.retain();
-      pinned = view.groups;
-      const newGroups: GroupRef[] = [];
-      const published = new Map<
-        Memtable,
-        { group: GroupRef; root: GroupRoot; runs: Map<number, RunRef[]> }
-      >();
-      let nextGroupId = state.nextGroupId;
-      /** Runs of memtables without rows (a recycle flushes their tombstones). */
-      const rowless = new Map<Memtable, Map<number, RunRef[]>>();
-      /** Staging ids whose staged memtables this flush folds into the table's groups. */
-      const foldedStagings = new Set<number>();
-      for (const memtable of set) {
-        if (memtable.rowCount === 0) {
-          const runs = new Map<number, RunRef[]>();
-          for (const index of def.indexes) {
-            const delta = memtable.deltas.get(index.id);
-            if (delta === undefined || delta.entryCount === 0) continue;
-            const run = await encodeDelta(
-              delta,
-              through,
-              null,
-              () => this.#check(),
-              this.#metadataBudget,
-              writer,
-              outputs,
-            );
-            if (run.length === 0) continue;
-            runs.set(index.id, run);
-          }
-          if (runs.size > 0) rowless.set(memtable, runs);
-          this.maintenance.rowlessRuns += runs.size;
-          continue;
+      const encodedPlans: Array<{
+        readonly plan: (typeof plans)[number];
+        readonly published: Map<
+          Memtable,
+          { group: GroupRef; root: GroupRoot; runs: Map<number, RunRef[]> }
+        >;
+        readonly rowless: Map<Memtable, Map<number, RunRef[]>>;
+        readonly foldedStagings: Set<number>;
+        readonly newGroups: GroupRef[];
+        readonly groups: GroupDirectory;
+        readonly liveRowCount: number;
+        readonly directory: TableRoot["groups"];
+        readonly pages: TableState["pages"];
+        readonly totals: ReturnType<typeof cloneTotals>;
+        readonly statistics: BlobRef | null;
+        readonly statisticsCharge: number;
+        readonly nextGroupId: number;
+      }> = [];
+
+      for (const plan of plans) {
+        const { state, set, through, historical } = plan;
+        let def: TableDef = plan.def;
+        // DROP changes the current schema, not the older catalog selected for this root. The
+        // still-owned backfill deltas must be encoded when that catalog requires their index.
+        if (
+          historical.indexes.some(
+            (index) => !def.indexes.some((current) => current.id === index.id),
+          )
+        ) {
+          const charge = 512 + 32 * (historical.indexes.length + def.indexes.length);
+          this.#chargeMetadata(charge);
+          definitionCharge += charge;
+          const indexes = [...def.indexes];
+          for (const index of historical.indexes)
+            if (!indexes.some((current) => current.id === index.id)) indexes.push(index);
+          def = { ...def, indexes };
+          plan.def = def;
         }
-        const part = memtable.staged;
-        if (part !== null) {
-          // A committed large transaction's staged rows: the group and its runs are written
-          // already; deletions since staging are folded into its bitmap, and the other entries
-          // the memtable kept (tombstones of older rows) become a run of their own.
-          foldedStagings.add(part.stagingId);
-          const base =
-            part.group.deletions === null
-              ? null
-              : // As below: through the metadata budget, so pressure is retried.
-                await this.#bitmap(
-                  part.group.deletions,
-                  part.group.rowCount,
-                  this.#metadataBudget,
-                  READ_SITES.flushBitmap,
-                );
-          const isSet = (position: number) =>
-            base !== null && ((base[position >>> 5] ?? 0) & (1 << (position & 31))) !== 0;
-          const deleted = memtable
-            .deletedUnder(through, memtable.rowCount)
-            .filter((position) => !isSet(position));
-          let deletions = part.group.deletions;
-          if (deleted.length > 0) {
-            deletions = await this.#writeBitmap(writer, memtable.storedRows, base, deleted);
-            if (part.group.deletions !== null) retired.push(part.group.deletions.extent);
+        const view = state.view;
+        // The next directory shares this one's chunks (`before.with`, after the awaits below). The
+        // flush holds its own reference on it meanwhile: a DROP TABLE publishes a state without the
+        // table, and the state it replaces may be the directory's last holder.
+        view.groups.retain();
+        pinnedList.push(view.groups);
+        const newGroups: GroupRef[] = [];
+        const published = new Map<
+          Memtable,
+          { group: GroupRef; root: GroupRoot; runs: Map<number, RunRef[]> }
+        >();
+        let nextGroupId = state.nextGroupId;
+        /** Runs of memtables without rows (a recycle flushes their tombstones). */
+        const rowless = new Map<Memtable, Map<number, RunRef[]>>();
+        /** Staging ids whose staged memtables this flush folds into the table's groups. */
+        const foldedStagings = new Set<number>();
+        for (const memtable of set) {
+          if (memtable.rowCount === 0) {
+            const runs = new Map<number, RunRef[]>();
+            for (const index of def.indexes) {
+              const delta = memtable.deltas.get(index.id);
+              if (delta === undefined || delta.entryCount === 0) continue;
+              const run = await encodeDelta(
+                delta,
+                through,
+                null,
+                () => this.#check(),
+                this.#metadataBudget,
+                writer,
+                outputs,
+              );
+              if (run.length === 0) continue;
+              runs.set(index.id, run);
+            }
+            if (runs.size > 0) rowless.set(memtable, runs);
+            this.maintenance.rowlessRuns += runs.size;
+            continue;
           }
+          const part = memtable.staged;
+          if (part !== null) {
+            // A committed large transaction's staged rows: the group and its runs are written
+            // already; deletions since staging are folded into its bitmap, and the other entries
+            // the memtable kept (tombstones of older rows) become a run of their own.
+            foldedStagings.add(part.stagingId);
+            const base =
+              part.group.deletions === null
+                ? null
+                : // As below: through the metadata budget, so pressure is retried.
+                  await this.#bitmap(
+                    part.group.deletions,
+                    part.group.rowCount,
+                    this.#metadataBudget,
+                    READ_SITES.flushBitmap,
+                  );
+            const isSet = (position: number) =>
+              base !== null && ((base[position >>> 5] ?? 0) & (1 << (position & 31))) !== 0;
+            const deleted = memtable
+              .deletedUnder(through, memtable.rowCount)
+              .filter((position) => !isSet(position));
+            let deletions = part.group.deletions;
+            if (deleted.length > 0) {
+              deletions = await this.#writeBitmap(writer, memtable.storedRows, base, deleted);
+              if (part.group.deletions !== null) retired.push(part.group.deletions.extent);
+            }
+            const group: GroupRef = {
+              ...part.group,
+              groupId: nextGroupId++,
+              liveRowCount: part.group.liveRowCount - deleted.length,
+              deletions,
+            };
+            const runs = new Map<number, RunRef[]>();
+            for (const index of def.indexes) {
+              const delta = memtable.deltas.get(index.id);
+              if (delta === undefined) continue;
+              const run = await encodeDelta(
+                delta,
+                through,
+                null,
+                () => this.#check(),
+                this.#metadataBudget,
+                writer,
+                outputs,
+              );
+              if (run.length === 0) continue;
+              runs.set(index.id, run);
+            }
+            // Staged runs of an index dropped since staging do not fold: they are retired here.
+            const indexIds = new Set(def.indexes.map((index) => index.id));
+            for (const [indexId, list] of part.runs)
+              if (!indexIds.has(indexId)) for (const run of list) retired.push(runExtent(run));
+            newGroups.push(group);
+            published.set(memtable, { group, root: await groupRootOf(part.groupRoot), runs });
+            this.maintenance.stagedFolds += 1;
+            continue;
+          }
+          const groupRoot = await this.#writeGroup(writer, memtable);
+          const rootBlob = need((await writer.write([encodeGroupRoot(groupRoot)])).blobs[0]);
+          const deleted = memtable.deletedUnder(through, memtable.rowCount);
+          let deletions: BlobRef | null = null;
+          if (deleted.length > 0)
+            deletions = await this.#writeBitmap(writer, memtable.rowCount, null, deleted);
           const group: GroupRef = {
-            ...part.group,
             groupId: nextGroupId++,
-            liveRowCount: part.group.liveRowCount - deleted.length,
+            firstRowId: memtable.firstRowId,
+            lastRowId: memtable.firstRowId + memtable.rowCount - 1,
+            rowCount: memtable.rowCount,
+            liveRowCount: memtable.rowCount - deleted.length,
+            root: rootBlob,
             deletions,
           };
           const runs = new Map<number, RunRef[]>();
@@ -7987,107 +8479,88 @@ export class WritePathImpl implements WritePath, EngineHooks {
             if (run.length === 0) continue;
             runs.set(index.id, run);
           }
-          // Staged runs of an index dropped since staging do not fold: they are retired here.
-          const indexIds = new Set(def.indexes.map((index) => index.id));
-          for (const [indexId, list] of part.runs)
-            if (!indexIds.has(indexId)) for (const run of list) retired.push(runExtent(run));
           newGroups.push(group);
-          published.set(memtable, { group, root: await groupRootOf(part.groupRoot), runs });
-          this.maintenance.stagedFolds += 1;
-          continue;
+          published.set(memtable, { group, root: groupRoot, runs });
         }
-        const groupRoot = await this.#writeGroup(writer, memtable);
-        const rootBlob = need((await writer.write([encodeGroupRoot(groupRoot)])).blobs[0]);
-        const deleted = memtable.deletedUnder(through, memtable.rowCount);
-        let deletions: BlobRef | null = null;
-        if (deleted.length > 0)
-          deletions = await this.#writeBitmap(writer, memtable.rowCount, null, deleted);
-        const group: GroupRef = {
-          groupId: nextGroupId++,
-          firstRowId: memtable.firstRowId,
-          lastRowId: memtable.firstRowId + memtable.rowCount - 1,
-          rowCount: memtable.rowCount,
-          liveRowCount: memtable.rowCount - deleted.length,
-          root: rootBlob,
-          deletions,
-        };
-        const runs = new Map<number, RunRef[]>();
-        for (const index of def.indexes) {
-          const delta = memtable.deltas.get(index.id);
-          if (delta === undefined) continue;
-          const run = await encodeDelta(
-            delta,
-            through,
-            null,
-            () => this.#check(),
-            this.#metadataBudget,
-            writer,
-            outputs,
-          );
-          if (run.length === 0) continue;
-          runs.set(index.id, run);
+        // Fold deletions (≤ through) of older groups into their bitmaps: only groups with pending
+        // deletions are visited (review B3-p2a-2 #5), and the first changed one bounds page reuse.
+        const before = view.groups;
+        const changes = new Map<number, GroupRef>();
+        let firstChanged = before.count + newGroups.length;
+        const candidates = new Set<number>(view.groupDeletes.byGroup.keys());
+        for (const groupId of view.groupSources.keys()) candidates.add(groupId);
+        for (const groupId of [...candidates].sort((x, y) => x - y)) {
+          const at = before.indexOfGroupId(groupId);
+          if (at < 0) continue;
+          const folded = groupDeletions(view, groupId, through);
+          if (folded.length === 0) continue;
+          const group = before.get(at);
+          const old =
+            group.deletions === null
+              ? null
+              : // Charged to the metadata budget before it is read: under pressure the flush
+                // unwinds and retries (#metadataAsync), never failing the write path.
+                await this.#bitmap(
+                  group.deletions,
+                  group.rowCount,
+                  this.#metadataBudget,
+                  READ_SITES.flushBitmap,
+                );
+          const deletions = await this.#writeBitmap(writer, group.rowCount, old, folded);
+          if (group.deletions !== null) retired.push(group.deletions.extent);
+          changes.set(at, {
+            ...group,
+            deletions,
+            liveRowCount: group.liveRowCount - folded.length,
+          });
+          firstChanged = Math.min(firstChanged, at);
         }
-        newGroups.push(group);
-        published.set(memtable, { group, root: groupRoot, runs });
+        firstChanged = Math.min(firstChanged, before.count);
+        // The next generation's directory: unchanged chunks shared, changed ones and the tail
+        // copied, each charged before it is allocated (review B3-p2a-3 #1, #2, #6). This publication
+        // owns the new chunks' creation references until a state holds them (or it fails).
+        const groups = before.with(changes, newGroups, this.#metadataBudget);
+        createdList.push(groups);
+        const liveRowCount = groups.liveRowCount;
+        const { directory, pages } = await this.#writeDirectory(
+          writer,
+          state,
+          groups,
+          firstChanged,
+          retired,
+        );
+        // The table's planning totals with the new groups, stored with the root (`statistics`), so
+        // an open never reads group roots for them. Folded deletions do not change them (they
+        // cover stored rows).
+        const totals = cloneTotals(this.#summaries.get(state.tableId));
+        for (const entry of published.values()) addGroup(totals, entry.root);
+        let statistics: BlobRef | null = state.root?.statistics ?? null;
+        let statisticsCharge = 0;
+        if (newGroups.length > 0 || (statistics === null && groups.count > 0)) {
+          const bytes = encodeTableStatistics(tableStatistics(groups.count, totals));
+          statisticsCharge = parseCharge(bytes.length);
+          const old = statistics;
+          statistics = need((await writer.write([bytes])).blobs[0]);
+          if (old !== null) retired.push(old.extent);
+        } else if (statistics !== null && state.root !== null)
+          statisticsCharge = state.metadataBytes - pageIndexBytes(state.pages.length);
+
+        encodedPlans.push({
+          plan,
+          published,
+          rowless,
+          foldedStagings,
+          newGroups,
+          groups,
+          liveRowCount,
+          directory,
+          pages,
+          totals,
+          statistics,
+          statisticsCharge,
+          nextGroupId,
+        });
       }
-      // Fold deletions (≤ through) of older groups into their bitmaps: only groups with pending
-      // deletions are visited (review B3-p2a-2 #5), and the first changed one bounds page reuse.
-      const before = view.groups;
-      const changes = new Map<number, GroupRef>();
-      let firstChanged = before.count + newGroups.length;
-      const candidates = new Set<number>(view.groupDeletes.byGroup.keys());
-      for (const groupId of view.groupSources.keys()) candidates.add(groupId);
-      for (const groupId of [...candidates].sort((x, y) => x - y)) {
-        const at = before.indexOfGroupId(groupId);
-        if (at < 0) continue;
-        const folded = groupDeletions(view, groupId, through);
-        if (folded.length === 0) continue;
-        const group = before.get(at);
-        const old =
-          group.deletions === null
-            ? null
-            : // Charged to the metadata budget before it is read: under pressure the flush
-              // unwinds and retries (#metadataAsync), never failing the write path.
-              await this.#bitmap(
-                group.deletions,
-                group.rowCount,
-                this.#metadataBudget,
-                READ_SITES.flushBitmap,
-              );
-        const deletions = await this.#writeBitmap(writer, group.rowCount, old, folded);
-        if (group.deletions !== null) retired.push(group.deletions.extent);
-        changes.set(at, { ...group, deletions, liveRowCount: group.liveRowCount - folded.length });
-        firstChanged = Math.min(firstChanged, at);
-      }
-      firstChanged = Math.min(firstChanged, before.count);
-      // The next generation's directory: unchanged chunks shared, changed ones and the tail
-      // copied, each charged before it is allocated (review B3-p2a-3 #1, #2, #6). This publication
-      // owns the new chunks' creation references until a state holds them (or it fails).
-      const groups = before.with(changes, newGroups, this.#metadataBudget);
-      created = groups;
-      const liveRowCount = groups.liveRowCount;
-      const { directory, pages } = await this.#writeDirectory(
-        writer,
-        state,
-        groups,
-        firstChanged,
-        retired,
-      );
-      // The table's planning totals with the new groups, stored with the root (`statistics`), so
-      // an open never reads group roots for them. Folded deletions do not change them (they
-      // cover stored rows).
-      const totals = cloneTotals(this.#summaries.get(state.tableId));
-      for (const entry of published.values()) addGroup(totals, entry.root);
-      let statistics: BlobRef | null = state.root?.statistics ?? null;
-      let statisticsCharge = 0;
-      if (newGroups.length > 0 || (statistics === null && groups.count > 0)) {
-        const bytes = encodeTableStatistics(tableStatistics(groups.count, totals));
-        statisticsCharge = parseCharge(bytes.length);
-        const old = statistics;
-        statistics = need((await writer.write([bytes])).blobs[0]);
-        if (old !== null) retired.push(old.extent);
-      } else if (statistics !== null && state.root !== null)
-        statisticsCharge = state.metadataBytes - pageIndexBytes(state.pages.length);
       // From here to the install, the root is built from the current state: a merge that
       // published while this flush wrote its groups has replaced runs (`state.view.runs`, not the
       // view this flush started from).
@@ -8100,98 +8573,116 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // retires everything the dropped table reached, and these groups would be reachable from
       // no root (found by the R25 delta test: extents retired twice). Its memtables go with the
       // drop.
-      if (this.#tables.get(state.tableId) !== state) {
+      if (
+        encodedPlans.some((item) => this.#tables.get(item.plan.state.tableId) !== item.plan.state)
+      ) {
         await writer.abort();
         this.maintenance.flushesAbandoned += 1;
         return;
       }
-      // Revalidate both definitions under the publication lock. Another build may advance the
+      // Revalidate definitions under the publication lock. Another build may advance the
       // selected catalog past DROP, or DDL may change the current indexes, while encoding yields.
-      const encoded = def;
-      const validated = this.#catalogAt(
-        this.#rootLsn(new Map([[state.tableId, { flushedThroughLsn: through }]])),
-      );
-      if (!this.#flushAdmits(state, encoded, through, validated)) {
+      const validatedLsn = this.#rootLsn(changedLsn);
+      const validated = this.#catalogAt(validatedLsn);
+      if (
+        encodedPlans.some(
+          (item) =>
+            !this.#flushAdmits(
+              item.plan.state,
+              item.plan.def,
+              item.plan.through,
+              validated,
+              validatedLsn,
+            ),
+        )
+      ) {
         await writer.abort();
         this.maintenance.flushesAbandoned += 1;
         this.maintenance.flushesCatalogChanged += 1;
         return;
       }
       if (this.#merging) this.maintenance.flushesDuringMerge += 1;
-      const runs = new Map<number, readonly RunRef[]>();
-      for (const index of def.indexes) {
-        // One run per memtable that had entries, in memtable order (oldest first); a run may be
-        // several pieces (`encodeDelta`), which stay in key order when the list turns newest first.
-        const fresh = set.flatMap((memtable) => {
-          const own =
-            published.get(memtable)?.runs.get(index.id) ??
-            rowless.get(memtable)?.get(index.id) ??
-            [];
-          // A folded memtable's staged puts are older than the entries it kept. Only a memtable
-          // this flush folds (a dropped staged memtable's runs are retired, not the table's).
-          const staged =
-            memtable.staged !== null && published.has(memtable)
-              ? (memtable.staged.runs.get(index.id) ?? [])
-              : [];
-          return [...staged, ...own];
-        });
-        runs.set(index.id, [...newestFirst(fresh), ...(state.view.runs.get(index.id) ?? [])]);
+      const changedRoots = new Map<number, TableRoot>();
+      const builtItems: Array<{
+        readonly item: (typeof encodedPlans)[number];
+        readonly runs: Map<number, readonly RunRef[]>;
+        readonly nextRowId: number;
+      }> = [];
+      for (const item of encodedPlans) {
+        const { state, set, through, def } = item.plan;
+        const runs = new Map<number, readonly RunRef[]>();
+        for (const index of def.indexes) {
+          // One run per memtable that had entries, in memtable order (oldest first); a run may be
+          // several pieces (`encodeDelta`), which stay in key order when the list turns newest first.
+          const fresh = set.flatMap((memtable) => {
+            const own =
+              item.published.get(memtable)?.runs.get(index.id) ??
+              item.rowless.get(memtable)?.get(index.id) ??
+              [];
+            // A folded memtable's staged puts are older than the entries it kept. Only a memtable
+            // this flush folds (a dropped staged memtable's runs are retired, not the table's).
+            const staged =
+              memtable.staged !== null && item.published.has(memtable)
+                ? (memtable.staged.runs.get(index.id) ?? [])
+                : [];
+            return [...staged, ...own];
+          });
+          runs.set(index.id, [...newestFirst(fresh), ...(state.view.runs.get(index.id) ?? [])]);
+        }
+        let nextRowId = Math.max(state.nextRowId, state.root?.nextRowId ?? 0);
+        for (const group of item.newGroups) nextRowId = Math.max(nextRowId, group.lastRowId + 1);
+        // Other transactions' staging stays listed; a folded one leaves with its directory.
+        for (const id of item.foldedStagings) {
+          const staging = state.stagings.get(id);
+          if (
+            staging === undefined ||
+            staging.memtables.some((memtable) => memtable.rowCount > 0 && !set.includes(memtable))
+          )
+            throw new TypeError("A commit's staged rows must fold in one flush");
+          for (const extent of staging.directory) retired.push(extent);
+        }
+        const tableRoot: TableRoot = {
+          tableId: state.tableId,
+          schemaVersion: def.schemaVersion,
+          nextRowId,
+          flushedThroughLsn: through,
+          truncatedThroughLsn: state.truncatedLsn ?? 0,
+          liveRowCount: item.liveRowCount,
+          groups: item.directory,
+          groupCount: item.groups.count,
+          staged: (state.root?.staged ?? []).filter(
+            (staged) => !item.foldedStagings.has(staged.transaction),
+          ),
+          keyIndex: indexRoot(def, def.primaryKey, runs),
+          secondaryIndexes: def.indexes
+            .filter((index) => index.id !== def.primaryKey)
+            .map((index) => indexRoot(def, index.id, runs))
+            .filter((index): index is IndexRoot => index !== null),
+          statistics: item.statistics,
+        };
+        changedRoots.set(state.tableId, this.#madeFrom(state, tableRoot));
+        builtItems.push({ item, runs, nextRowId });
       }
-      let nextRowId = Math.max(state.nextRowId, state.root?.nextRowId ?? 0);
-      for (const group of newGroups) nextRowId = Math.max(nextRowId, group.lastRowId + 1);
-      // Other transactions' staging stays listed; a folded one leaves with its directory.
-      for (const id of foldedStagings) {
-        const staging = state.stagings.get(id);
-        if (
-          staging === undefined ||
-          staging.memtables.some((memtable) => memtable.rowCount > 0 && !set.includes(memtable))
-        )
-          throw new TypeError("A commit's staged rows must fold in one flush");
-        for (const extent of staging.directory) retired.push(extent);
-      }
-      const tableRoot: TableRoot = {
-        tableId: state.tableId,
-        schemaVersion: def.schemaVersion,
-        nextRowId,
-        flushedThroughLsn: through,
-        truncatedThroughLsn: state.truncatedLsn ?? 0,
-        liveRowCount,
-        groups: directory,
-        groupCount: groups.count,
-        staged: (state.root?.staged ?? []).filter(
-          (staged) => !foldedStagings.has(staged.transaction),
-        ),
-        keyIndex: indexRoot(def, def.primaryKey, runs),
-        secondaryIndexes: def.indexes
-          .filter((index) => index.id !== def.primaryKey)
-          .map((index) => indexRoot(def, index.id, runs))
-          .filter((index): index is IndexRoot => index !== null),
-        statistics,
-      };
       // The root takes its cut after its own awaits. Rows may reach a quiet table with an older
-      // index build meanwhile, and hold the cut below this table's catalog entry (found by #70's
-      // refusal-retry test). A cut that selects another catalog than the one validated is
-      // checked again in its own observation, and the flush retries if it no longer fits. For a
-      // table dropped meanwhile the flush's own checks (against the current definition) do not
-      // apply: `#cutAdmits` still holds the encoded root to every index the selected catalog
-      // names (#86 review: a selected catalog that kept the table with an index this flush
-      // never encoded), and a root that leaves the table out is declined after assembly.
+      // index build meanwhile, and hold the cut below a table's catalog entry. A cut that selects
+      // another catalog than the one validated is checked again in its own observation, and the
+      // flush retries if it no longer fits.
       const admits = (globalLsn: number) => {
         const selected = this.#catalogAt(globalLsn);
-        return (
-          selected === validated ||
-          this.#catalog.table(state.tableId) === undefined ||
-          this.#flushAdmits(state, encoded, through, selected, globalLsn)
+        return encodedPlans.every(
+          (item) =>
+            selected === validated ||
+            this.#catalog.table(item.plan.state.tableId) === undefined ||
+            this.#flushAdmits(
+              item.plan.state,
+              item.plan.def,
+              item.plan.through,
+              selected,
+              globalLsn,
+            ),
         );
       };
-      const next = await this.#nextRootIf(
-        writer,
-        retired,
-        new Map([[state.tableId, this.#madeFrom(state, tableRoot)]]),
-        delta,
-        null,
-        admits,
-      );
+      const next = await this.#nextRootIf(writer, retired, changedRoots, delta, null, admits);
       // Catalog commits do not take the publication lock. Root preparation can yield and select
       // a durable cut after DROP, even after the validation above succeeded: such a root cannot
       // own any of this flush's output ("dropped"), and is discarded BEFORE its list is prepared.
@@ -8212,18 +8703,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // The resident state this publish adds (page index growth, the new root) is charged first.
       // The pending publication owns both charges across the await (review B3-p2a-3 #3): they
       // pass to the table state and the new write state when it installs, or are refunded.
-      const metadataBytes = pageIndexBytes(pages.length) + statisticsCharge;
-      const growth = metadataBytes - state.metadataBytes;
+      const growths = builtItems.map(({ item }) => {
+        const metadataBytes = pageIndexBytes(item.pages.length) + item.statisticsCharge;
+        const growth = metadataBytes - item.plan.state.metadataBytes;
+        return { metadataBytes, growth, positiveGrowth: Math.max(0, growth) };
+      });
+      const totalPositiveGrowth = growths.reduce((sum, entry) => sum + entry.positiveGrowth, 0);
       const rootCharge = parseCharge(rootBytes.length);
-      const positiveGrowth = Math.max(0, growth);
       // Funded first: a refusal here leaves nothing else charged (the finally releases funding).
-      const repoint = repointPin(state.tableId);
-      funding = this.#fundPins("flush", [repoint, STATE_PIN]);
-      this.#chargeMetadata(positiveGrowth);
+      const repointLabels = builtItems.map(({ item }) => repointPin(item.plan.state.tableId));
+      funding = this.#fundPins("flush", [...repointLabels, STATE_PIN]);
+      this.#chargeMetadata(totalPositiveGrowth);
       try {
         this.#chargeMetadata(rootCharge);
       } catch (error) {
-        this.#chargeMetadata(-positiveGrowth);
+        this.#chargeMetadata(-totalPositiveGrowth);
         throw error;
       }
       this.#roots.set(root, { refs: 1, bytes: rootCharge });
@@ -8233,134 +8727,145 @@ export class WritePathImpl implements WritePath, EngineHooks {
         switchedRoot = true;
         this.#publicationSwitch?.("switched", "flush");
       } catch (error) {
-        this.#chargeMetadata(-positiveGrowth);
+        this.#chargeMetadata(-totalPositiveGrowth);
         throw error;
       }
       // A table dropped while the publish was in flight never holds the new page index: its own
       // charge went (or goes) with the drop, so the growth is refunded here.
       this.maintenance.flushes += 1;
       this.maintenance.flushBytes += writer.bytes;
-      for (const runs of [
-        ...[...published.values()].map((entry) => entry.runs),
-        ...rowless.values(),
-      ])
-        for (const pieces of runs.values())
-          for (const run of pieces) {
-            this.maintenance.flushRunBytes += runExtent(run).length;
-            this.maintenance.flushRunEntries += run.entryCount;
-          }
-      // Live: the table's current state, or one a pending TRUNCATE replaced (still owned; older
-      // readers and a rollback reach it through the successor's link).
-      const live = this.#ownsState(state);
-      if (live) {
-        if (growth < 0) this.#chargeMetadata(growth);
-        state.metadataBytes = metadataBytes;
-        residentChanged();
-        this.#summaries.set(state.tableId, totals);
-      } else this.#chargeMetadata(-positiveGrowth);
-      // Re-point readers in the same step the publish resolves (ruling R16.3).
-      const pin: SpacePin = this.#space.pin(repoint, funding.budget);
-      const flushed = [...set];
-      // Older readers keep the published group (pin) and the memtables' key deltas (ruling 2).
-      for (const memtable of flushed) this.#published.add(memtable);
-      // A published memtable becomes its group's source (below): its marks outlive its rows,
-      // since a statement on an older view may still mark it (a later seq the source carries).
-      for (const memtable of published.keys()) {
-        memtable.marksOutlive = true;
-        memtable.deletions.pruneAt = through;
-      }
-      // Folded deletions stay for readers older than this publication, then go (with the pin).
-      const folded = state.view.groupDeletes;
-      this.shared.readers.holdUntilOlderClose(
-        () => {
-          folded.prune(through);
-          pin.release();
-          for (const memtable of flushed) {
-            memtable.releaseAll();
-            // Its marks up to `through` are in its group's bitmap: only later ones stay for the
-            // views that read it as a source (#70 round 12 review: an idle writer kept them all).
-            if (memtable.marksOutlive) {
-              memtable.deletions.prune(through);
-              memtable.deletions.pruneAt = null;
+      for (const { item } of builtItems) {
+        for (const runs of [
+          ...[...item.published.values()].map((entry) => entry.runs),
+          ...item.rowless.values(),
+        ])
+          for (const pieces of runs.values())
+            for (const run of pieces) {
+              this.maintenance.flushRunBytes += runExtent(run).length;
+              this.maintenance.flushRunEntries += run.entryCount;
             }
-            this.#published.delete(memtable);
-          }
-        },
-        // What stays charged after the publish below: borrowed chunks, the key deltas and the
-        // marks (`Memtable.releaseBytes`, `MarkTable.prunedBytes`), the memtables' staging pins,
-        // and the published group's pin this release returns too (#82 round 4 review, P1: left
-        // out, a phase that could never fit waited on it instead of being refused).
-        () =>
-          this.#memtableReleaseBytes(flushed) +
-          flushed.reduce(
-            (sum, memtable) =>
-              sum + (memtable.marksOutlive ? memtable.deletions.prunedBytes(through) : 0),
-            0,
-          ) +
-          (pin.bytes ?? 0),
-        "resident",
-      );
-      for (const memtable of set) {
-        const entry = published.get(memtable);
-        if (entry !== undefined)
-          memtable.published = { group: entry.group, groupRoot: entry.root, runs: entry.runs, pin };
-        memtable.state = "published";
-        memtable.release();
       }
       this.#root = root;
       this.#pruneCatalogs(root.globalLsn);
       this.#adoptTableRoots(root);
-      state.pages = pages;
-      state.flushedThroughLsn = through;
-      state.nextGroupId = nextGroupId;
-      state.nextRowId = nextRowId;
-      for (const id of foldedStagings) {
-        for (const source of state.stagings.get(id)?.sources ?? []) source.release();
-        state.stagings.delete(id);
-      }
-      // Rebuilt from the view as it is now: memtables, deletions and sources added during the
-      // flush stay (the flush only removes what it published).
-      const current = state.view;
-      const sources = new Map(current.groupSources);
-      // A source whose deletions are all folded now has nothing left to say (later deletions of
-      // its rows go to groupDeletes): drop it, so a flush visits only groups that changed.
-      const dropped: Memtable[] = [];
-      for (const [groupId, source] of sources) {
-        let pending = false;
-        for (const seq of source.deletions.values()) if (seq > through) pending = true;
-        if (!pending) {
-          sources.delete(groupId);
-          dropped.push(source);
+      for (let index = 0; index < builtItems.length; index++) {
+        const { item, runs, nextRowId } = need(builtItems[index]);
+        const { state, set, through } = item.plan;
+        const { metadataBytes, growth, positiveGrowth } = need(growths[index]);
+        const repoint = need(repointLabels[index]);
+        // Live: the table's current state, or one a pending TRUNCATE replaced (still owned; older
+        // readers and a rollback reach it through the successor's link).
+        const live = this.#ownsState(state);
+        if (live) {
+          if (growth < 0) this.#chargeMetadata(growth);
+          state.metadataBytes = metadataBytes;
+          residentChanged();
+          this.#summaries.set(state.tableId, item.totals);
+        } else this.#chargeMetadata(-positiveGrowth);
+        // Re-point readers in the same step the publish resolves (ruling R16.3).
+        const pin: SpacePin = this.#space.pin(repoint, funding.budget);
+        const flushed = [...set];
+        // Older readers keep the published group (pin) and the memtables' key deltas (ruling 2).
+        for (const memtable of flushed) this.#published.add(memtable);
+        // A published memtable becomes its group's source (below): its marks outlive its rows,
+        // since a statement on an older view may still mark it (a later seq the source carries).
+        for (const memtable of item.published.keys()) {
+          memtable.marksOutlive = true;
+          memtable.deletions.pruneAt = through;
         }
-      }
-      // Its marks go once no view that reads it as a source remains.
-      if (dropped.length > 0)
+        // Folded deletions stay for readers older than this publication, then go (with the pin).
+        const folded = state.view.groupDeletes;
         this.shared.readers.holdUntilOlderClose(
           () => {
-            for (const source of dropped) source.deletions.clear();
+            folded.prune(through);
+            pin.release();
+            for (const memtable of flushed) {
+              memtable.releaseAll();
+              // Its marks up to `through` are in its group's bitmap: only later ones stay for the
+              // views that read it as a source (#70 round 12 review: an idle writer kept them all).
+              if (memtable.marksOutlive) {
+                memtable.deletions.prune(through);
+                memtable.deletions.pruneAt = null;
+              }
+              this.#published.delete(memtable);
+            }
           },
-          // Each byte once: a pending prune of the flush that published it may free them first.
-          () => dropped.reduce((sum, source) => sum + source.deletions.unclaimedBytes(), 0),
+          // What stays charged after the publish below: borrowed chunks, the key deltas and the
+          // marks (`Memtable.releaseBytes`, `MarkTable.prunedBytes`), the memtables' staging pins,
+          // and the published group's pin this release returns too (#82 round 4 review, P1: left
+          // out, a phase that could never fit waited on it instead of being refused).
+          () =>
+            this.#memtableReleaseBytes(flushed) +
+            flushed.reduce(
+              (sum, memtable) =>
+                sum + (memtable.marksOutlive ? memtable.deletions.prunedBytes(through) : 0),
+              0,
+            ) +
+            (pin.bytes ?? 0),
           "resident",
         );
-      for (const [memtable, entry] of published) sources.set(entry.group.groupId, memtable);
+        for (const memtable of set) {
+          const entry = item.published.get(memtable);
+          if (entry !== undefined)
+            memtable.published = {
+              group: entry.group,
+              groupRoot: entry.root,
+              runs: entry.runs,
+              pin,
+            };
+          memtable.state = "published";
+          memtable.release();
+        }
+        state.pages = item.pages;
+        state.flushedThroughLsn = through;
+        state.nextGroupId = item.nextGroupId;
+        state.nextRowId = nextRowId;
+        for (const id of item.foldedStagings) {
+          for (const source of state.stagings.get(id)?.sources ?? []) source.release();
+          state.stagings.delete(id);
+        }
+        // Rebuilt from the view as it is now: memtables, deletions and sources added during the
+        // flush stay (the flush only removes what it published).
+        const current = state.view;
+        const sources = new Map(current.groupSources);
+        // A source whose deletions are all folded now has nothing left to say (later deletions of
+        // its rows go to groupDeletes): drop it, so a flush visits only groups that changed.
+        const dropped: Memtable[] = [];
+        for (const [groupId, source] of sources) {
+          let pending = false;
+          for (const seq of source.deletions.values()) if (seq > through) pending = true;
+          if (!pending) {
+            sources.delete(groupId);
+            dropped.push(source);
+          }
+        }
+        // Its marks go once no view that reads it as a source remains.
+        if (dropped.length > 0)
+          this.shared.readers.holdUntilOlderClose(
+            () => {
+              for (const source of dropped) source.deletions.clear();
+            },
+            // Each byte once: a pending prune of the flush that published it may free them first.
+            () => dropped.reduce((sum, source) => sum + source.deletions.unclaimedBytes(), 0),
+            "resident",
+          );
+        for (const [memtable, entry] of item.published) sources.set(entry.group.groupId, memtable);
 
-      const nextView: TableView = {
-        tableId: state.tableId,
-        generation: state.generation,
-        groups,
-        runs,
-        groupDeletes: current.groupDeletes,
-        foldedThrough: through,
-        groupSources: sources,
-        memtables: current.memtables.filter((memtable) => !set.includes(memtable)),
-      };
-      // The new state retains the root and (for a live table) the directory's chunks.
-      if (live) this.#setView(state, nextView, funding.budget);
-      else {
-        state.view = nextView;
-        this.#publishState(funding.budget);
+        const nextView: TableView = {
+          tableId: state.tableId,
+          generation: state.generation,
+          groups: item.groups,
+          runs,
+          groupDeletes: current.groupDeletes,
+          foldedThrough: through,
+          groupSources: sources,
+          memtables: current.memtables.filter((memtable) => !set.includes(memtable)),
+        };
+        if (live) this.#putView(state, nextView);
+        else state.view = nextView;
       }
+      // The new state retains the root and (for live tables) the directories' chunks.
+      this.#publishState(funding.budget);
       this.publications += 1;
     } catch (error) {
       if (writer.state === "open") await writer.abort().catch(() => undefined);
@@ -8372,8 +8877,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (testCharge > 0) this.#chargeMetadata(-testCharge);
         funding?.release();
         await delta.settle();
-        created?.releaseCreation();
-        pinned?.release();
+        for (const created of createdList) created.releaseCreation();
+        for (const pinned of pinnedList) pinned.release();
         if (madeRoot !== null) this.#releaseRoot(madeRoot);
         unlock?.();
         if (writing) {
@@ -9421,6 +9926,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const states = [...this.#tables.values()].sort(
         (a, b) => Number(building.has(b.tableId)) - Number(building.has(a.tableId)),
       );
+      const toFlush: TableState[] = [];
       for (const state of states) {
         const def = this.#catalog.table(state.tableId);
         if (def === undefined) continue;
@@ -9447,11 +9953,38 @@ export class WritePathImpl implements WritePath, EngineHooks {
           last.measure();
           this.#setView(state, { ...state.view });
         }
+        toFlush.push(state);
+      }
+      const deferred: TableState[] = [];
+      for (const state of toFlush) {
+        if (!this.#flushable(state, cut)) {
+          deferred.push(state);
+          continue;
+        }
         this.maintenance.recycleFlushedTables += 1;
         // On the flush chain, with whatever is still frozen when it runs.
         const flush = this.#flushes.then(async () => {
           const set = state.view.memtables.filter(awaitsFlush);
           if (set.length > 0) await this.#flushTable(state, set, cut);
+        });
+        this.#flushes = flush.catch(() => undefined);
+        await flush;
+        this.#check();
+      }
+      const stillDeferred = deferred.filter(
+        (state) =>
+          this.#catalog.table(state.tableId) !== undefined && state.flushedThroughLsn < cut,
+      );
+      if (stillDeferred.length > 0) {
+        this.maintenance.recycleFlushedTables += stillDeferred.length;
+        const flush = this.#flushes.then(async () => {
+          const batch = stillDeferred.map((state) => ({
+            state,
+            set: state.view.memtables.filter(awaitsFlush),
+            through: cut,
+          }));
+          if (batch.some((entry) => entry.set.length > 0 || !quietTable(entry.state)))
+            await this.#flushBatch(batch);
         });
         this.#flushes = flush.catch(() => undefined);
         await flush;

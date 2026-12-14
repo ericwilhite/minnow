@@ -1347,3 +1347,333 @@ describe("space.ts helper: verify openOver remains clean on single-root corrupti
     await expect(openOver(backend, { reuseLock: true })).rejects.toThrow(StoreCorruptionError);
   });
 });
+
+describe("single root-slot 1-bit flip refusal without wiping WAL/data (OPFS & IndexedDB)", () => {
+  it("OPFS: 1-bit flip in root-0 on a committed 1-root DB throws StoreCorruptionError without mutating WAL/data/root/epoch", async () => {
+    const shim = new MemoryOpfs();
+    const dir = await shim.root.getDirectoryHandle("one-root-opfs", { create: true });
+    const makeBackend = () =>
+      createOpfsBackend({ name: "one-root-opfs", directory: dir, locks: new SimLocks() });
+
+    const h1 = new Harness("strict", "memory", 1024, undefined, { merges: { mode: "off" } });
+    Object.assign(h1, { backend: makeBackend() });
+    const path = await h1.open();
+    await autocommit(path, async (s) => {
+      const t =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("id", INT, false), column("v", INT)]),
+          })
+        ).id ?? 0;
+      await s.table(t).insert(batch(ints([1, 2, 3]), ints([10, 20, 30])), null);
+    });
+    await h1.close();
+
+    // Confirm only root-0 was written (root-1 is empty) and WAL has committed bytes.
+    const mustBytes = (path: string): Uint8Array => {
+      const value = shim.readFileBytes(path);
+      if (value === undefined) throw new Error(`Missing OPFS file ${path}`);
+      return value;
+    };
+    const origRoot0 = mustBytes("one-root-opfs/root-0");
+    const origRoot1 = mustBytes("one-root-opfs/root-1");
+    expect(origRoot0.length).toBeGreaterThan(0);
+    expect(origRoot1.length).toBe(0);
+    expect(mustBytes("one-root-opfs/log").length).toBeGreaterThan(1024);
+
+    // Flip 1 bit in root-0.
+    const flippedRoot0 = origRoot0.slice();
+    flippedRoot0[Math.floor(flippedRoot0.length / 2)] =
+      (flippedRoot0[Math.floor(flippedRoot0.length / 2)] ?? 0) ^ 0x01;
+    shim.writeFileBytes("one-root-opfs/root-0", flippedRoot0);
+
+    const beforeLog = mustBytes("one-root-opfs/log").slice();
+    const beforeData = mustBytes("one-root-opfs/data").slice();
+    const beforeRoot0 = mustBytes("one-root-opfs/root-0").slice();
+    const beforeRoot1 = mustBytes("one-root-opfs/root-1").slice();
+    const beforeEpoch = mustBytes("one-root-opfs/epoch").slice();
+
+    const h2 = new Harness("strict", "memory", 1024, undefined, { merges: { mode: "off" } });
+    Object.assign(h2, { backend: makeBackend() });
+    await expect(h2.open()).rejects.toThrow(StoreCorruptionError);
+
+    // Nothing was wiped or mutated.
+    expect(mustBytes("one-root-opfs/log")).toEqual(beforeLog);
+    expect(mustBytes("one-root-opfs/data")).toEqual(beforeData);
+    expect(mustBytes("one-root-opfs/root-0")).toEqual(beforeRoot0);
+    expect(mustBytes("one-root-opfs/root-1")).toEqual(beforeRoot1);
+    expect(mustBytes("one-root-opfs/epoch")).toEqual(beforeEpoch);
+  });
+
+  it("IndexedDB: 1-bit flip in slot-0 on a committed 1-root DB throws StoreCorruptionError without mutating WAL/data/root/epoch", async () => {
+    const factory = new IDBFactory();
+    const dbName = "one-root-idb";
+    const makeBackend = () =>
+      createIndexedDbBackend({
+        name: dbName,
+        locks: new SimLocks(),
+        database: () => openIndexedDb(factory, dbName),
+      });
+
+    const h1 = new Harness("strict", "memory", 1024, undefined, { merges: { mode: "off" } });
+    Object.assign(h1, { backend: makeBackend() });
+    const path = await h1.open();
+    await autocommit(path, async (s) => {
+      const t =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("id", INT, false), column("v", INT)]),
+          })
+        ).id ?? 0;
+      await s.table(t).insert(batch(ints([1, 2, 3]), ints([10, 20, 30])), null);
+    });
+    await h1.close();
+
+    // Flip 1 bit in roots["slot-0"] and capture pre-reopen snapshot of roots, meta, log, and data.
+    const raw = await openIndexedDb(factory, dbName);
+    let flippedSlot0!: Uint8Array;
+    let beforeEpoch!: Uint8Array;
+    let beforeLogKeys: unknown[] = [];
+    let beforeDataKeys: unknown[] = [];
+    await raw.transaction(["roots", "meta", "log", "data"], "readwrite", "strict", (tx) => {
+      tx.store("roots").get("slot-0", (value) => {
+        expect(value).toBeInstanceOf(ArrayBuffer);
+        const bytes = new Uint8Array(value as ArrayBuffer).slice();
+        bytes[Math.floor(bytes.length / 2)] = (bytes[Math.floor(bytes.length / 2)] ?? 0) ^ 0x01;
+        flippedSlot0 = bytes;
+        tx.store("roots").put("slot-0", bytes.slice().buffer);
+      });
+      tx.store("roots").get("slot-1", (value) => {
+        expect(value).toBeUndefined();
+      });
+      tx.store("meta").get("epoch", (value) => {
+        beforeEpoch = new Uint8Array(value as ArrayBuffer).slice();
+      });
+      tx.store("log").getAllKeys({}, (keys) => {
+        beforeLogKeys = keys.slice();
+      });
+      tx.store("data").getAllKeys({}, (keys) => {
+        beforeDataKeys = keys.slice();
+      });
+    });
+    raw.close();
+    expect(beforeLogKeys.length).toBeGreaterThan(0);
+
+    const h2 = new Harness("strict", "memory", 1024, undefined, { merges: { mode: "off" } });
+    Object.assign(h2, { backend: makeBackend() });
+    await expect(h2.open()).rejects.toThrow(StoreCorruptionError);
+
+    // Verify nothing was mutated on reopen refusal.
+    const check = await openIndexedDb(factory, dbName);
+    let afterSlot0!: Uint8Array;
+    let afterSlot1: unknown;
+    let afterEpoch!: Uint8Array;
+    let afterLogKeys: unknown[] = [];
+    let afterDataKeys: unknown[] = [];
+    await check.transaction(["roots", "meta", "log", "data"], "readonly", "strict", (tx) => {
+      tx.store("roots").get("slot-0", (value) => {
+        afterSlot0 = new Uint8Array(value as ArrayBuffer).slice();
+      });
+      tx.store("roots").get("slot-1", (value) => {
+        afterSlot1 = value;
+      });
+      tx.store("meta").get("epoch", (value) => {
+        afterEpoch = new Uint8Array(value as ArrayBuffer).slice();
+      });
+      tx.store("log").getAllKeys({}, (keys) => {
+        afterLogKeys = keys.slice();
+      });
+      tx.store("data").getAllKeys({}, (keys) => {
+        afterDataKeys = keys.slice();
+      });
+    });
+    check.close();
+
+    expect(afterSlot0).toEqual(flippedSlot0);
+    expect(afterSlot1).toBeUndefined();
+    expect(afterEpoch).toEqual(beforeEpoch);
+    expect(afterLogKeys).toEqual(beforeLogKeys);
+    expect(afterDataKeys).toEqual(beforeDataKeys);
+  });
+});
+
+describe("checkIntegrity() detects corrupted non-indexed table data blobs (OPFS & IndexedDB)", () => {
+  const findPayloadColumnOffset = async (
+    harness: Harness,
+    path: Awaited<ReturnType<Harness["open"]>>,
+  ): Promise<number> => {
+    const def = path.catalog.tableByName("docs");
+    if (def === undefined) throw new Error("missing docs table");
+    const payloadCol = def.columns.find((c) => c.name === "payload");
+    if (payloadCol === undefined) throw new Error("missing payload column");
+    const snap = path.pin({ label: "locate-blob", atLeastLsn: path.appliedLsn });
+    try {
+      const table = snap.internalTable(def.id);
+      const group = table.tableView.groups.get(0);
+      const lease = await harness.space.read([group.root], {
+        budget: { allocate: () => true, free: () => undefined },
+      });
+      try {
+        const rootBlob = lease.bytes[0];
+        if (rootBlob === undefined) throw new Error("missing group root blob");
+        const { decodeGroupRoot } = await import("../format/manifest-codec.js");
+        const parsed = decodeGroupRoot(rootBlob, {
+          allocate: () => true,
+          free: () => undefined,
+        });
+        const chunk = parsed.value.columns.find((c) => c.columnId === payloadCol.id);
+        if (chunk === undefined) throw new Error("missing payload chunk");
+        const dirLease = await harness.space.read([chunk.directory], {
+          budget: { allocate: () => true, free: () => undefined },
+        });
+        try {
+          const dirBlob = dirLease.bytes[0];
+          if (dirBlob === undefined) throw new Error("missing directory blob");
+          const { parseDirectory } = await import("../page/directory.js");
+          const dir = parseDirectory(dirBlob, chunk.data.length);
+          const firstPage = dir.pages[0];
+          if (firstPage === undefined) throw new Error("missing payload page");
+          // Byte inside the column chunk's first data page (non-indexed payload column).
+          return chunk.data.extent.offset + chunk.data.offset + firstPage.offset;
+        } finally {
+          dirLease.release();
+        }
+      } finally {
+        lease.release();
+      }
+    } finally {
+      snap.release();
+    }
+  };
+
+  it("OPFS: flipping a byte in a non-indexed column blob reports ok: false, storageOk: false", async () => {
+    const shim = new MemoryOpfs();
+    const dir = await shim.root.getDirectoryHandle("corrupt-col-opfs", { create: true });
+    const makeBackend = () =>
+      createOpfsBackend({ name: "corrupt-col-opfs", directory: dir, locks: new SimLocks() });
+
+    const h1 = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
+    Object.assign(h1, { backend: makeBackend() });
+    const p1 = await h1.open();
+    let tableId = 0;
+    await autocommit(p1, async (s) => {
+      tableId =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("docs", [column("id", INT, false), column("payload", INT)]),
+          })
+        ).id ?? 0;
+    });
+    for (let i = 0; i < 8; i += 4)
+      await autocommit(p1, (s) =>
+        s
+          .table(tableId)
+          .insert(batch(ints([i, i + 1, i + 2, i + 3]), ints([10, 20, 30, 40])), null),
+      );
+    await p1.quiesce();
+    const byteOffset = await findPayloadColumnOffset(h1, p1);
+    await h1.close();
+
+    // Flip 1 byte in the non-indexed column's data blob in OPFS `data` file.
+    const rawData = shim.readFileBytes("corrupt-col-opfs/data");
+    if (rawData === undefined) throw new Error("missing OPFS data file");
+    const dataBytes = rawData.slice();
+    dataBytes[byteOffset] = (dataBytes[byteOffset] ?? 0) ^ 0xff;
+    shim.writeFileBytes("corrupt-col-opfs/data", dataBytes);
+
+    const h2 = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
+    Object.assign(h2, { backend: makeBackend() });
+    const p2 = await h2.open();
+    try {
+      const full = await p2.checkIntegrity();
+      expect(full.ok).toBe(false);
+      expect(full.storageOk).toBe(false);
+      expect(full.storageError).toMatch(/Corrupt table data blob/u);
+      expect(full.corruptIndexes).toEqual([]);
+      expect(full.issues.some((issue) => issue.includes("docs"))).toBe(true);
+
+      const storageOnly = await p2.checkIntegrity({ verifyIndexes: false });
+      expect(storageOnly.ok).toBe(false);
+      expect(storageOnly.storageOk).toBe(false);
+      expect(storageOnly.corruptIndexes).toEqual([]);
+    } finally {
+      await h2.close();
+    }
+  });
+
+  it("IndexedDB: flipping a byte in a non-indexed column blob reports ok: false, storageOk: false", async () => {
+    const factory = new IDBFactory();
+    const dbName = "corrupt-col-idb";
+    const makeBackend = () =>
+      createIndexedDbBackend({
+        name: dbName,
+        locks: new SimLocks(),
+        database: () => openIndexedDb(factory, dbName),
+      });
+
+    const h1 = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
+    Object.assign(h1, { backend: makeBackend() });
+    const p1 = await h1.open();
+    let tableId = 0;
+    await autocommit(p1, async (s) => {
+      tableId =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("docs", [column("id", INT, false), column("payload", INT)]),
+          })
+        ).id ?? 0;
+    });
+    for (let i = 0; i < 8; i += 4)
+      await autocommit(p1, (s) =>
+        s
+          .table(tableId)
+          .insert(batch(ints([i, i + 1, i + 2, i + 3]), ints([10, 20, 30, 40])), null),
+      );
+    await p1.quiesce();
+    const byteOffset = await findPayloadColumnOffset(h1, p1);
+    await h1.close();
+
+    // Flip 1 byte in the IndexedDB `data` record covering `byteOffset`.
+    const raw = await openIndexedDb(factory, dbName);
+    let mutated = false;
+    await raw.transaction(["data"], "readwrite", "strict", (tx) => {
+      tx.store("data").getAll({}, (records) => {
+        for (const rec of records as Array<{ offset: number; bytes: ArrayBuffer }>) {
+          if (byteOffset >= rec.offset && byteOffset < rec.offset + rec.bytes.byteLength) {
+            const copy = new Uint8Array(rec.bytes).slice();
+            const rel = byteOffset - rec.offset;
+            copy[rel] = (copy[rel] ?? 0) ^ 0xff;
+            tx.store("data").put(rec.offset, { offset: rec.offset, bytes: copy.buffer });
+            mutated = true;
+            break;
+          }
+        }
+      });
+    });
+    raw.close();
+    expect(mutated).toBe(true);
+
+    const h2 = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
+    Object.assign(h2, { backend: makeBackend() });
+    const p2 = await h2.open();
+    try {
+      const full = await p2.checkIntegrity();
+      expect(full.ok).toBe(false);
+      expect(full.storageOk).toBe(false);
+      expect(full.storageError).toMatch(/Corrupt table data blob/u);
+      expect(full.corruptIndexes).toEqual([]);
+      expect(full.issues.some((issue) => issue.includes("docs"))).toBe(true);
+
+      const storageOnly = await p2.checkIntegrity({ verifyIndexes: false });
+      expect(storageOnly.ok).toBe(false);
+      expect(storageOnly.storageOk).toBe(false);
+      expect(storageOnly.corruptIndexes).toEqual([]);
+    } finally {
+      await h2.close();
+    }
+  });
+});
