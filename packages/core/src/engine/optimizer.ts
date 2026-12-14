@@ -9147,6 +9147,10 @@ function addSameSignMagnitudesCore(
   return makeUnfoldedMagnitude(hi.exp10, sumMantissa, rscale, negative);
 }
 
+function isProvenExactRounded(mag: UnfoldedNumericMagnitude): boolean {
+  return mag.exact !== undefined && (mag.roundDir ?? 0) === 0 && mag.offset === undefined;
+}
+
 function isProvenRoundedLowerBound(mag: UnfoldedNumericMagnitude): boolean {
   return (
     mag.exact !== undefined &&
@@ -9159,6 +9163,16 @@ function roundUnfoldedMagnitude(
   fnName: "ROUND" | "FLOOR" | "CEIL" | "TRUNC",
   targetScale: number,
 ): UnfoldedNumericMagnitude {
+  if (inner.exact === undefined && inner.lowerBound?.exact !== undefined) {
+    const lbRounded = roundUnfoldedMagnitudeCore(inner.lowerBound, fnName, targetScale);
+    if (isProvenExactRounded(lbRounded)) {
+      return lbRounded;
+    }
+    const primary = roundUnfoldedMagnitudeCore(stripLowerBound(inner), fnName, targetScale);
+    return isProvenRoundedLowerBound(lbRounded)
+      ? (attachLowerBound(primary, lbRounded) ?? primary)
+      : primary;
+  }
   const primary = roundUnfoldedMagnitudeCore(stripLowerBound(inner), fnName, targetScale);
   if (inner.lowerBound === undefined) return primary;
   const lbRounded = roundUnfoldedMagnitudeCore(inner.lowerBound, fnName, targetScale);
@@ -9182,42 +9196,9 @@ function tryRoundSmallShiftExactOrLowerBound(
     inner.lowerBound.exp10 + sc >= 0
   ) {
     const lbRounded = roundUnfoldedMagnitudeCore(inner.lowerBound, fnName, sc);
-    if (!isProvenRoundedLowerBound(lbRounded)) return undefined;
-    const outScale = Math.max(0, sc);
-    const shift = inner.exp10 + sc;
-    let primary: UnfoldedNumericMagnitude | undefined;
-    if (shift > 12) {
-      primary = roundUnfoldedMagnitudeCore(stripLowerBound(inner), fnName, sc);
-    } else if (shift >= 0) {
-      const scaled = inner.mantissa * Math.pow(10, shift);
-      let roundedScaled: number;
-      if (fnName === "TRUNC") {
-        roundedScaled = Math.trunc(scaled);
-      } else if (fnName === "FLOOR") {
-        roundedScaled = inner.negative ? Math.ceil(scaled) : Math.floor(scaled);
-      } else if (fnName === "CEIL") {
-        roundedScaled = inner.negative ? Math.floor(scaled) : Math.ceil(scaled);
-      } else {
-        roundedScaled = Math.floor(scaled + 0.5);
-      }
-      if (roundedScaled > 0) {
-        primary = makeUnfoldedMagnitude(-sc, roundedScaled, outScale, inner.negative);
-      }
+    if (isProvenExactRounded(lbRounded)) {
+      return lbRounded;
     }
-    if (primary === undefined) return undefined;
-    if (
-      primary.exp10 < lbRounded.exp10 ||
-      (primary.exp10 === lbRounded.exp10 && primary.mantissa < lbRounded.mantissa)
-    ) {
-      primary = {
-        exp10: lbRounded.exp10,
-        mantissa: lbRounded.mantissa,
-        estLog10: lbRounded.estLog10,
-        rscale: outScale,
-        negative: inner.negative,
-      };
-    }
-    return attachLowerBound(primary, lbRounded);
   }
   return undefined;
 }
