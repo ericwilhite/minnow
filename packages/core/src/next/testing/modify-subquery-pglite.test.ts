@@ -801,4 +801,72 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   });
+
+  it("closes R4 gaps: derived sources in JOIN ON, join.left/right scope, and unsupported aggregate EXISTS forms", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      // P0-1: hidden ORDER BY derived wrapper inside JOIN ON EXISTS referencing mutation target `t` -> 42P01.
+      const derivedTargetRef =
+        "DELETE FROM t USING u JOIN t b ON u.k = b.id AND EXISTS (SELECT 1 FROM t a WHERE a.id = t.id AND a.id = b.id ORDER BY a.v LIMIT 1) WHERE t.id = u.k RETURNING t.id";
+      await expect(pg.query(derivedTargetRef)).rejects.toMatchObject({ code: "42P01" });
+      await expect(db.execute(derivedTargetRef)).rejects.toMatchObject({ sqlState: "42P01" });
+
+      // P0-4 Repro A: equality JOIN ON (`join.left`/`join.right`) referencing mutation target `t` -> 42P01.
+      const eqTargetRef =
+        "DELETE FROM t USING u JOIN t b ON t.id = b.id WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id";
+      await expect(pg.query(eqTargetRef)).rejects.toMatchObject({ code: "42P01" });
+      await expect(db.execute(eqTargetRef)).rejects.toMatchObject({ sqlState: "42P01" });
+
+      // P0-4 Repro B: equality JOIN ON (`join.left`/`join.right`) with unqualified forward ref `key2` -> 42703.
+      const eqForwardRef =
+        "DELETE FROM t USING u JOIN t b ON key2 = b.id JOIN u2 c ON c.key2 = b.id WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id";
+      await expect(pg.query(eqForwardRef)).rejects.toMatchObject({ code: "42703" });
+      await expect(db.execute(eqForwardRef)).rejects.toMatchObject({ sqlState: "42703" });
+
+      // P0-2: multi-projection aggregate EXISTS refuses cleanly with 0A000 (never falsely 21000 or silent delete).
+      for (const sql of [
+        "DELETE FROM t WHERE EXISTS (SELECT count(*), 10 / (t.id - 2) FROM u WHERE k = t.id) RETURNING id",
+        "DELETE FROM t WHERE EXISTS (SELECT count(*), 1 FROM u WHERE k = t.id) RETURNING id",
+      ]) {
+        await expect(db.execute(sql), `should refuse 0A000: ${sql}`).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
+      }
+
+      // P0-3: aggregate EXISTS with OFFSET > 0 refuses cleanly with 0A000 instead of skipping evaluation.
+      const aggOffset =
+        "DELETE FROM t WHERE NOT EXISTS (SELECT sum(10 / (x - x)) FROM u WHERE k = t.id OFFSET 1) RETURNING id";
+      await expect(pg.query(aggOffset)).rejects.toMatchObject({ code: "22012" });
+      await expect(db.execute(aggOffset)).rejects.toMatchObject({ sqlState: "0A000" });
+
+      // P1: conditional/expression-nested correlated aggregate EXISTS refuses cleanly with 0A000
+      // instead of eagerly evaluating the ELSE branch.
+      const caseAggExists =
+        "DELETE FROM t WHERE CASE WHEN t.id = 1 THEN true ELSE EXISTS (SELECT sum(10 / (x - x)) FROM u WHERE k = t.id) END RETURNING id";
+      await expect(db.execute(caseAggExists)).rejects.toMatchObject({ sqlState: "0A000" });
+
+      // Verify none of the rejected statements mutated `t`.
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

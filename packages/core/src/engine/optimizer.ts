@@ -255,9 +255,65 @@ export function qualifyCorrelatedReferences(
   };
   /**
    * Validates qualified and unqualified column references inside a JOIN ON clause (including
-   * nested subqueries) against only the sources visible at that join step, rejecting forward
-   * references to later joins and illegal references to a mutation target in FROM/USING joins.
+   * nested subqueries and their derived/union/windowed/recursive sources) against only the
+   * sources visible at that join step, rejecting forward references to later joins and illegal
+   * references to a mutation target in FROM/USING joins.
    */
+  const validateBlockScope = (
+    sub: CompiledQuery,
+    subEnclosing: readonly ScopeInfo[],
+    forbiddenAliases: ReadonlySet<string>,
+  ): void => {
+    const subScope = blockScope(sub);
+    const subForbidden = new Set(forbiddenAliases);
+    subForbidden.delete(sub.base.alias);
+    for (const subJoin of sub.joins) subForbidden.delete(subJoin.alias);
+    const subSelectAliases = new Set(sub.select.map((item) => item.alias));
+    for (const item of sub.select) {
+      validateJoinOnScope(item.expression, subScope, subEnclosing, subForbidden);
+    }
+    for (const predicate of [...sub.predicates, ...sub.having]) {
+      validateJoinOnScope(predicate.left, subScope, subEnclosing, subForbidden);
+      validateJoinOnScope(predicate.right, subScope, subEnclosing, subForbidden);
+    }
+    for (const group of sub.groupBy) {
+      validateJoinOnScope(group, subScope, subEnclosing, subForbidden, subSelectAliases);
+    }
+    for (const order of sub.orderBy) {
+      validateJoinOnScope(order.expression, subScope, subEnclosing, subForbidden, subSelectAliases);
+    }
+    for (let j = 0; j < sub.joins.length; j++) {
+      const subJoin = sub.joins[j];
+      if (subJoin === undefined) continue;
+      const subJoinScope = sourcesScope(
+        [sub.base, ...sub.joins.slice(0, j + 1)],
+        sub.joins.slice(0, j + 1),
+      );
+      const subJoinForbidden = new Set(subForbidden);
+      for (const later of sub.joins.slice(j + 1)) subJoinForbidden.add(later.alias);
+      validateJoinOnScope(subJoin.left, subJoinScope, subEnclosing, subJoinForbidden);
+      validateJoinOnScope(subJoin.right, subJoinScope, subEnclosing, subJoinForbidden);
+      if (subJoin.on !== undefined) {
+        validateJoinOnScope(subJoin.on, subJoinScope, subEnclosing, subJoinForbidden);
+      }
+    }
+    for (const source of [sub.base, ...sub.joins]) {
+      const sourceEnclosing = source.lateral === true ? [subScope, ...subEnclosing] : subEnclosing;
+      if (source.derived !== undefined) {
+        validateBlockScope(source.derived, sourceEnclosing, subForbidden);
+      }
+      source.union?.blocks.forEach((member) =>
+        validateBlockScope(member, sourceEnclosing, subForbidden),
+      );
+      if (source.windowed !== undefined) {
+        validateBlockScope(source.windowed.block, sourceEnclosing, subForbidden);
+      }
+      if (source.recursive !== undefined) {
+        validateBlockScope(source.recursive.base, sourceEnclosing, subForbidden);
+        validateBlockScope(source.recursive.step, sourceEnclosing, subForbidden);
+      }
+    }
+  };
   const validateJoinOnScope = (
     expr: Expression,
     currentScope: ScopeInfo,
@@ -302,47 +358,7 @@ export function qualifyCorrelatedReferences(
         return;
       }
       if (node.kind === "subquery" || node.kind === "exists") {
-        const sub = node.block;
-        const subScope = blockScope(sub);
-        const subForbidden = new Set(forbiddenAliases);
-        subForbidden.delete(sub.base.alias);
-        for (const subJoin of sub.joins) subForbidden.delete(subJoin.alias);
-        const subEnclosing = [currentScope, ...enclosingScopes];
-        const subSelectAliases = new Set(sub.select.map((item) => item.alias));
-        for (const item of sub.select) {
-          validateJoinOnScope(item.expression, subScope, subEnclosing, subForbidden);
-        }
-        for (const predicate of [...sub.predicates, ...sub.having]) {
-          validateJoinOnScope(predicate.left, subScope, subEnclosing, subForbidden);
-          validateJoinOnScope(predicate.right, subScope, subEnclosing, subForbidden);
-        }
-        for (const group of sub.groupBy) {
-          validateJoinOnScope(group, subScope, subEnclosing, subForbidden, subSelectAliases);
-        }
-        for (const order of sub.orderBy) {
-          validateJoinOnScope(
-            order.expression,
-            subScope,
-            subEnclosing,
-            subForbidden,
-            subSelectAliases,
-          );
-        }
-        for (let j = 0; j < sub.joins.length; j++) {
-          const subJoin = sub.joins[j];
-          if (subJoin === undefined) continue;
-          const subJoinScope = sourcesScope(
-            [sub.base, ...sub.joins.slice(0, j + 1)],
-            sub.joins.slice(0, j + 1),
-          );
-          const subJoinForbidden = new Set(subForbidden);
-          for (const later of sub.joins.slice(j + 1)) subJoinForbidden.add(later.alias);
-          validateJoinOnScope(subJoin.left, subJoinScope, subEnclosing, subJoinForbidden);
-          validateJoinOnScope(subJoin.right, subJoinScope, subEnclosing, subJoinForbidden);
-          if (subJoin.on !== undefined) {
-            validateJoinOnScope(subJoin.on, subJoinScope, subEnclosing, subJoinForbidden);
-          }
-        }
+        validateBlockScope(node.block, [currentScope, ...enclosingScopes], forbiddenAliases);
         return;
       }
       if (node.kind === "window") {
@@ -416,18 +432,25 @@ export function qualifyCorrelatedReferences(
         ? block.joins.slice(0, i + 1)
         : [block.base, ...block.joins.slice(0, i + 1)];
       const joinScope = sourcesScope(visibleSources, block.joins.slice(0, i + 1));
-      const hasSubqueryInOn = join.on !== undefined && expressionHasAnySubquery(join.on);
+      const hasSubqueryInOn =
+        (join.on !== undefined && expressionHasAnySubquery(join.on)) ||
+        expressionHasAnySubquery(join.left) ||
+        expressionHasAnySubquery(join.right);
       const qualifyUnambiguous = hasSubqueryInOn && (excludeBase || i < block.joins.length - 1);
       const rewriteJoin = makeRewrite(joinScope, qualifyUnambiguous);
       join.left = rewriteJoin(join.left);
       join.right = rewriteJoin(join.right);
       if (join.on !== undefined) {
         join.on = rewriteJoin(join.on);
-        if (hasSubqueryInOn || excludeBase) {
-          const forbiddenAliases = new Set(block.joins.slice(i + 1).map((later) => later.alias));
-          if (excludeBase && !visibleSources.some((source) => source.alias === block.base.alias)) {
-            forbiddenAliases.add(block.base.alias);
-          }
+      }
+      if (hasSubqueryInOn || excludeBase || i < block.joins.length - 1) {
+        const forbiddenAliases = new Set(block.joins.slice(i + 1).map((later) => later.alias));
+        if (excludeBase && !visibleSources.some((source) => source.alias === block.base.alias)) {
+          forbiddenAliases.add(block.base.alias);
+        }
+        validateJoinOnScope(join.left, joinScope, outerScopes, forbiddenAliases);
+        validateJoinOnScope(join.right, joinScope, outerScopes, forbiddenAliases);
+        if (join.on !== undefined) {
           validateJoinOnScope(join.on, joinScope, outerScopes, forbiddenAliases);
         }
       }
@@ -3061,7 +3084,7 @@ function decorrelateExistsExpression(
   const rawInner = exists.block;
   recordDiscardedExists(block, clonePlanTree(rawInner));
   const inner = unwrapExistsBlock(rawInner);
-  const answered = decorrelateAggregateExists(block, inner, exists.negated, scope, nextAlias);
+  const answered = decorrelateAggregateExists(block, inner, exists.negated, scope, nextAlias, true);
   if (answered !== undefined) return answered;
   rejectGroupedInner(inner, "EXISTS");
   rejectCorrelatedLimitOffset(inner, "EXISTS");
@@ -3859,63 +3882,65 @@ function decorrelateAggregateExists(
   negated: boolean,
   scope: ReadonlySet<string>,
   nextAlias: NextAlias,
+  nestedExpression = false,
 ): Expression | undefined {
   if (inner.groupBy.length > 0 || inner.having.length > 0) return undefined;
   if (!inner.select.some((item) => hasAggregate(item.expression))) return undefined;
+  if (!declaredTypesActive()) {
+    const kept = aggregateRowKept(inner);
+    const answered: Expression =
+      typeof kept === "boolean" ? { kind: "literal", value: kept } : kept;
+    return negated ? { kind: "not", operand: answered } : answered;
+  }
   if (
-    declaredTypesActive() &&
-    (inner.limitParameter !== undefined || inner.offsetParameter !== undefined)
+    inner.limitParameter !== undefined ||
+    inner.offsetParameter !== undefined ||
+    (inner.offset !== undefined && inner.offset > 0)
   ) {
     throw new TypeError(
       "Correlated EXISTS subqueries cannot use OFFSET or parameterized LIMIT/OFFSET",
     );
   }
-  const kept = aggregateRowKept(inner);
-  if (!declaredTypesActive()) {
-    const answered: Expression =
-      typeof kept === "boolean" ? { kind: "literal", value: kept } : kept;
-    return negated ? { kind: "not", operand: answered } : answered;
-  }
-  if (kept === false) {
+  if (inner.limit === 0) {
     return { kind: "literal", value: negated };
   }
-  const checks: Expression[] = [];
-  for (const item of inner.select) {
-    if (item.expression.kind === "wildcard") continue;
-    const single = clonePlanTree(inner);
-    single.select = [clonePlanTree(item)];
-    single.orderBy = [];
-    delete single.limit;
-    delete single.offset;
-    delete single.limitParameter;
-    delete single.offsetParameter;
-    delete single.limitWithTies;
-    const evaluated = decorrelateGeneralScalar(block, single, scope, nextAlias, true);
-    checks.push({
-      kind: "case",
-      branches: [
-        {
-          when: {
-            kind: "condition",
-            operator: "IS NULL",
-            left: evaluated,
-            right: { kind: "literal", value: null },
-          },
-          then: { kind: "literal", value: true },
-        },
-      ],
-      otherwise: { kind: "literal", value: true },
-    });
+  if (nestedExpression) {
+    throw new TypeError(
+      "Correlated aggregate EXISTS subqueries are supported only as top-level WHERE conditions",
+    );
   }
-  const [first, ...rest] = checks;
-  const combined: Expression =
-    first === undefined
-      ? { kind: "literal", value: true }
-      : rest.reduce<Expression>(
-          (left, right) => ({ kind: "logical", operator: "and", left, right }),
-          first,
-        );
-  return negated ? { kind: "not", operand: combined } : combined;
+  const visible = inner.select.filter((item) => !isMinted(item.alias));
+  const item = visible[0];
+  if (visible.length !== 1 || item === undefined || item.expression.kind === "wildcard") {
+    throw new TypeError(
+      "Correlated aggregate EXISTS subqueries are supported only with a single select expression",
+    );
+  }
+  const single = clonePlanTree(inner);
+  single.select = [clonePlanTree(item)];
+  single.orderBy = [];
+  delete single.limit;
+  delete single.offset;
+  delete single.limitParameter;
+  delete single.offsetParameter;
+  delete single.limitWithTies;
+  const evaluated = decorrelateGeneralScalar(block, single, scope, nextAlias, true);
+  const existsExpr: Expression = {
+    kind: "case",
+    branches: [
+      {
+        when: {
+          kind: "condition",
+          operator: "IS NULL",
+          left: evaluated,
+          right: { kind: "literal", value: null },
+        },
+        then: { kind: "literal", value: true },
+      },
+    ],
+    otherwise: { kind: "literal", value: true },
+  };
+  return negated ? { kind: "not", operand: existsExpr } : existsExpr;
 }
 
 function rejectGroupedInner(inner: CompiledQuery, label: string): void {
