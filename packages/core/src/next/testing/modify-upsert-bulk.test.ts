@@ -167,4 +167,121 @@ describe("vectorized bulk upsert", () => {
     }
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 60_000);
+
+  it("raises 21000 on repeated existing key with changing WHERE and preserves prior state (R2 P1 #1)", async () => {
+    const core = await new StorageCore(128).open();
+    try {
+      await core.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+      await core.execute("INSERT INTO t VALUES (1, 1)");
+
+      // First proposal matches WHERE (updates row 1); second hits same row with WHERE false -> 21000!
+      await expect(
+        core.execute(
+          "INSERT INTO t VALUES (1, 2), (1, 0) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > 0",
+        ),
+      ).rejects.toMatchObject({
+        sqlState: "21000",
+        message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
+      });
+
+      const preserved = await core.execute("SELECT id, v FROM t ORDER BY id");
+      if (!("batches" in preserved)) throw new Error("Expected rows");
+      expect(oracleRows(preserved)).toEqual([{ id: 1, v: 1 }]);
+
+      // Reverse order: first proposal skipped by WHERE false, second updates row 1 -> succeeds!
+      await core.execute(
+        "INSERT INTO t VALUES (1, 0), (1, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > 0",
+      );
+      const updated = await core.execute("SELECT id, v FROM t ORDER BY id");
+      if (!("batches" in updated)) throw new Error("Expected rows");
+      expect(oracleRows(updated)).toEqual([{ id: 1, v: 2 }]);
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }, 30_000);
+
+  it("does not invent duplicate updates when WHERE-filtered vectorized DO UPDATE falls back on memory pressure (R2 P1 #3)", async () => {
+    const core = await new StorageCore(48).open();
+    try {
+      await core.execute("CREATE TABLE big_u (id INTEGER PRIMARY KEY, v TEXT)");
+      const seedVals = Array.from({ length: 256 }, (_, i) => `(${String(i + 1)}, 'init')`).join(
+        ", ",
+      );
+      await core.execute(`INSERT INTO big_u VALUES ${seedVals}`);
+
+      const huge = "z".repeat(140_000);
+      // Half the rows pass WHERE (id > 128), half fail WHERE (id <= 128); 128 * 140 KiB > 17 MiB
+      // expression buffer exceeds step grant and forces ordered fallback without stale-tail duplicates.
+      const proposals = Array.from({ length: 256 }, (_, i) => `(${String(i + 1)}, 'p')`).join(", ");
+      await core.execute(
+        `INSERT INTO big_u VALUES ${proposals} ON CONFLICT (id) DO UPDATE SET v = CASE WHEN EXCLUDED.id > 0 THEN '${huge}' ELSE EXCLUDED.v END WHERE EXCLUDED.id > 128`,
+      );
+
+      const counts = await core.execute(
+        "SELECT COUNT(*) FILTER (WHERE v = 'init') AS kept, COUNT(*) FILTER (WHERE length(v) = 140000) AS grown FROM big_u",
+      );
+      if (!("batches" in counts)) throw new Error("Expected rows");
+      expect(oracleRows(counts)).toEqual([{ kept: 128, grown: 128 }]);
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }, 60_000);
+
+  it("propagates 23502 instead of MINNOW_TRANSACTION_STATE on NOT NULL violation during DO UPDATE (R2 P2 #6)", async () => {
+    const core = await new StorageCore(64).open();
+    try {
+      await core.execute("CREATE TABLE nn (id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+      await expect(
+        core.execute(
+          "INSERT INTO nn VALUES (1, 'foo'), (2, NULL) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        ),
+      ).rejects.toMatchObject({ sqlState: "23502" });
+
+      const rows = await core.execute("SELECT id, v FROM nn ORDER BY id");
+      if (!("batches" in rows)) throw new Error("Expected rows");
+      expect(oracleRows(rows)).toEqual([]);
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }, 30_000);
+
+  it("preserves exact first-failing-row error precedence across CHECK and expression errors (R2 P2 #7)", async () => {
+    const core = await new StorageCore(64).open();
+    try {
+      await core.execute("CREATE TABLE chk (id INTEGER PRIMARY KEY, v INTEGER CHECK (v >= 0))");
+      await core.execute("INSERT INTO chk VALUES (1, 1), (2, 2)");
+
+      // Row 1 fails CHECK (v = -1 -> 23514); row 2 fails expression (-10/0 -> 22012).
+      // PostgreSQL processes row 1 first and raises 23514, never 22012.
+      await expect(
+        core.execute(
+          "INSERT INTO chk VALUES (1, 10), (2, 0) ON CONFLICT (id) DO UPDATE SET v = -10 / EXCLUDED.v",
+        ),
+      ).rejects.toMatchObject({ sqlState: "23514" });
+
+      // Non-arbiter unique constraint: colliding on u raises 23505; swapping/moving u succeeds.
+      await core.execute("CREATE TABLE uq (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)");
+      await core.execute("INSERT INTO uq VALUES (1, 10)");
+      await expect(
+        core.execute(
+          "INSERT INTO uq VALUES (2, 10), (1, 10) ON CONFLICT (id) DO UPDATE SET u = EXCLUDED.u",
+        ),
+      ).rejects.toMatchObject({ sqlState: "23505" });
+      await core.execute(
+        "INSERT INTO uq VALUES (1, 20), (2, 10) ON CONFLICT (id) DO UPDATE SET u = EXCLUDED.u",
+      );
+      const uqRows = await core.execute("SELECT id, u FROM uq ORDER BY id");
+      if (!("batches" in uqRows)) throw new Error("Expected rows");
+      expect(oracleRows(uqRows)).toEqual([
+        { id: 1, u: 20 },
+        { id: 2, u: 10 },
+      ]);
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }, 30_000);
 });

@@ -14,11 +14,14 @@ import type { Vector } from "../vector/vector.js";
 import { coefficientAt, scaleAt } from "./kernels/numeric.js";
 import { flatOf, slotIndex, isValidSlot } from "./kernels/vectors.js";
 
-/** NFKC + lowercase expansion + regex match + bounded token list (at most 4096 tokens of <= 32
- * UTF-16 code units). emitRun streams code points, never Array.from(normalized). One arena shares
- * this scratch across synchronous cells/nodes, sized from actual source bytes (capped at 16 KiB). */
+/** Worst-case Unicode NFKC expansion is 18 UTF-16 code units (36 B) per scalar (e.g. U+FDFA).
+ * Account decoded input (2 B/char) + NFKC string (36 B/char) + lowercase string (36 B/char) +
+ * regex match slice (36 B/char) = 110 B/char, plus up to 4096 bounded token strings/objects
+ * (~128 B each) and 32 KiB base scratch. One arena shares this scratch across synchronous
+ * cells/nodes, sized from actual source bytes (capped at 16,384 characters). */
 export function ftsWorkspaceBytes(inputBytes: number): number {
-  return 32 * 1024 + 32 * Math.min(16384, Math.max(0, inputBytes));
+  const chars = Math.min(16384, Math.max(0, inputBytes));
+  return 32 * 1024 + 110 * chars + 128 * Math.min(4096, chars);
 }
 export const FTS_WORKSPACE_BYTES = ftsWorkspaceBytes(16384);
 /** Numeric scale can render many zeros from a tiny coefficient; encoded bytes alone do

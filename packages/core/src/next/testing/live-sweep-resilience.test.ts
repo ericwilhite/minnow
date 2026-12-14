@@ -6,17 +6,46 @@ import { describe, expect, it, vi } from "vitest";
 import { LiveRuntime } from "../live/runtime.js";
 import { ChangeFeed } from "../access/changes.js";
 import type { EvictableCache } from "../memory/governor.js";
+import { Governor } from "../memory/governor.js";
 import { FTS_WORKSPACE_BYTES, ftsWorkspaceBytes } from "../exec/fts-value.js";
+import { createLowerer } from "../lower/create.js";
+import { chunkReads } from "../exec/scan.js";
+import { composeEngine } from "../owner/compose.js";
+import { ProtocolClient } from "../owner/client.js";
+import { OwnerServer } from "../owner/server.js";
+import { MemorySpillService } from "../spill/memory-spill.js";
+import { Harness } from "../write/test-support.js";
 import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
 
 describe("FTS workspace sizing and live-sweep resilience", () => {
-  it("keeps FTS workspace sizing bounded and proportional to input bytes", () => {
+  it("keeps FTS workspace sizing bounded and proportional to input bytes while covering worst-case Unicode NFKC", () => {
     expect(ftsWorkspaceBytes(0)).toBe(32 * 1024);
     expect(ftsWorkspaceBytes(30)).toBeLessThan(64 * 1024);
-    expect(FTS_WORKSPACE_BYTES).toBeLessThanOrEqual(1024 * 1024);
+    // Worst-case U+FDFA expands 18x in UTF-16 (36 B/char) across NFKC + lowercase + regex match.
+    const worstCaseNfkcBytes = "\uFDFA".repeat(16384).normalize("NFKC").length * 2;
+    expect(worstCaseNfkcBytes).toBe(589_824);
+    expect(FTS_WORKSPACE_BYTES).toBeGreaterThan(worstCaseNfkcBytes * 3);
+    expect(FTS_WORKSPACE_BYTES).toBeLessThanOrEqual(3 << 20);
     expect(ftsWorkspaceBytes(16384)).toBe(FTS_WORKSPACE_BYTES);
     expect(ftsWorkspaceBytes(1_000_000)).toBe(FTS_WORKSPACE_BYTES);
   });
+
+  it("executes FTS over worst-case NFKC expansion (16384 x U+FDFA) without memory leak", async () => {
+    const active = await setup(64 << 20);
+    const { client, h } = active;
+    try {
+      await client.query("CREATE TABLE nfkc_docs (id INTEGER PRIMARY KEY, body TEXT)");
+      const worst = "\uFDFA".repeat(16384);
+      await client.query("INSERT INTO nfkc_docs VALUES ($1, $2)", [1, worst]);
+      const result = await client.query(
+        "SELECT id, BM25(body) AGAINST 'صلى' AS r FROM nfkc_docs WHERE MATCH(body) AGAINST 'صلى'",
+      );
+      expect(result.rows().length).toBe(1);
+    } finally {
+      await active.close();
+    }
+    expect(h.governor.usedBytes).toBe(0);
+  }, 60_000);
 
   it("runs 30 concurrent live queries (26 SQL + 4 FTS) under 128 MiB cap with zero errors on init and writes", async () => {
     const active = await setup(128 << 20);
@@ -229,9 +258,8 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
     expect(used).toBe(0);
   });
 
-  it("preserves deduplication after governor cache eviction and caches plans across data-only commits", async () => {
+  it("preserves deduplication after governor cache eviction without aliases on NaN", async () => {
     let registeredCache: EvictableCache | undefined;
-    let planCalls = 0;
     const active = await setup(64 << 20, (engine, governor) => {
       const register = governor.registerCache.bind(governor);
       const spy = vi.spyOn(governor, "registerCache").mockImplementationOnce((options) => {
@@ -240,19 +268,6 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
       });
       void engine.live;
       spy.mockRestore();
-
-      const open = engine.openSession.bind(engine);
-      engine.openSession = (...args) => {
-        const session = open(...args);
-        if (args[0] === "live") {
-          const plan = session.plan.bind(session);
-          session.plan = (sql) => {
-            planCalls++;
-            return plan(sql);
-          };
-        }
-        return session;
-      };
     });
     const { client, engine, h } = active;
     const runtime = engine.live;
@@ -260,6 +275,8 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
     let deliveries = 0;
     let lastVersion = 0;
     let handle: ReturnType<LiveRuntime["subscribe"]> | undefined;
+    let nanDeliveries = 0;
+    let nanHandle: ReturnType<LiveRuntime["subscribe"]> | undefined;
     try {
       await client.query("CREATE TABLE items (id INTEGER PRIMARY KEY, v INTEGER)");
       await client.query("INSERT INTO items VALUES (1, 10)");
@@ -283,8 +300,6 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
           runtime.stats.running === 0 &&
           runtime.stats.waiting === 0,
       );
-      const plansAfterInit = planCalls;
-      expect(plansAfterInit).toBe(1);
 
       // Force governor eviction of the retained result baseline.
       expect(registeredCache).toBeDefined();
@@ -301,9 +316,8 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
           runtime.stats.running === 0 &&
           runtime.stats.waiting === 0,
       );
-      // Fingerprint dedup suppressed the spurious notification, and plan was reused without replanning.
+      // Fingerprint dedup suppressed the spurious notification even with retained baseline evicted.
       expect(deliveries).toBe(1);
-      expect(planCalls).toBe(plansAfterInit);
 
       // Write a row that DOES change the query output -> must deliver immediately.
       await client.query("INSERT INTO items VALUES (3, 50)");
@@ -317,11 +331,31 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
       );
       expect(deliveries).toBe(2);
       expect(lastVersion).toBeGreaterThan(1);
-      // Still reused cached plan because catalogVersion did not change.
-      expect(planCalls).toBe(plansAfterInit);
 
-      // DDL changes catalogVersion -> must replan cleanly.
-      await client.query("ALTER TABLE items ADD COLUMN extra INTEGER DEFAULT 0");
+      // NaN must not alias with finite float 1.060738863e-314 after baseline eviction.
+      await client.query("CREATE TABLE floats (id INTEGER PRIMARY KEY, x DOUBLE PRECISION)");
+      await client.query("INSERT INTO floats VALUES (1, $1)", [Number.NaN]);
+      nanHandle = runtime.subscribe(
+        "SELECT x FROM floats WHERE id = 1",
+        [],
+        (delivery) => {
+          nanDeliveries++;
+          nanHandle?.ack(delivery.version, true);
+        },
+        (error) => {
+          throw new Error(error.message);
+        },
+        () => undefined,
+      );
+      await until(
+        () =>
+          nanDeliveries === 1 &&
+          runtime.stats.dirty === 0 &&
+          runtime.stats.running === 0 &&
+          runtime.stats.waiting === 0,
+      );
+      registeredCache?.evict(Number.MAX_SAFE_INTEGER);
+      await client.query("UPDATE floats SET x = $1 WHERE id = 1", [1.060738863e-314]);
       await publicationTurn();
       await until(
         () =>
@@ -330,11 +364,212 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
           runtime.stats.running === 0 &&
           runtime.stats.waiting === 0,
       );
-      expect(planCalls).toBeGreaterThan(plansAfterInit);
+      expect(nanDeliveries).toBe(2);
     } finally {
       handle?.close();
+      nanHandle?.close();
       await active.close();
     }
     expect(h.governor.usedBytes).toBe(0);
   }, 60_000);
+
+  it("honors planCacheBytes: 0 without retaining unbudgeted plans on live entries", async () => {
+    const h = new Harness("strict", "memory");
+    Object.defineProperty(h, "governor", { value: new Governor(64 << 20) });
+    await h.open();
+    let registeredCache: EvictableCache | undefined;
+    const register = h.governor.registerCache.bind(h.governor);
+    const engine = composeEngine({
+      planner: createLowerer(),
+      writePath: h.path,
+      governor: h.governor,
+      spill: new MemorySpillService(),
+      reads: chunkReads,
+      planCacheBytes: 0,
+    });
+    const spy = vi.spyOn(h.governor, "registerCache").mockImplementationOnce((options) => {
+      registeredCache = options;
+      return register(options);
+    });
+    const runtime = engine.live;
+    spy.mockRestore();
+    if (!runtime) throw new Error("Missing live runtime");
+
+    let planCalls = 0;
+    const open = engine.openSession.bind(engine);
+    engine.openSession = (...args) => {
+      const session = open(...args);
+      if (args[0] === "live") {
+        const plan = session.plan.bind(session);
+        session.plan = (sql) => {
+          planCalls++;
+          return plan(sql);
+        };
+      }
+      return session;
+    };
+
+    const server = new OwnerServer(engine, { ownerId: "live-nocache", epoch: 1, build: "test" });
+    const client = new ProtocolClient();
+    const { port1, port2 } = new MessageChannel();
+    server.accept(port1);
+    await client.connect(port2);
+
+    let handle: ReturnType<LiveRuntime["subscribe"]> | undefined;
+    let deliveries = 0;
+    try {
+      await client.query("CREATE TABLE wide (id INTEGER PRIMARY KEY, v INTEGER)");
+      await client.query("INSERT INTO wide VALUES (1, 10)");
+      // Warm table page cache before measuring retained live subscription bytes.
+      await client.query("SELECT * FROM wide");
+      const beforeSubBytes = h.governor.usedBytes;
+      const exprs = Array.from({ length: 100 }, (_, i) => `v + ${String(i)} AS c${String(i)}`).join(
+        ", ",
+      );
+      handle = runtime.subscribe(
+        `SELECT id, ${exprs} FROM wide ORDER BY id`,
+        [],
+        (delivery) => {
+          deliveries++;
+          handle?.ack(delivery.version, true);
+        },
+        (error) => {
+          throw new Error(error.message);
+        },
+        () => undefined,
+      );
+      await until(
+        () =>
+          deliveries === 1 &&
+          runtime.stats.dirty === 0 &&
+          runtime.stats.running === 0 &&
+          runtime.stats.waiting === 0,
+      );
+      expect(planCalls).toBe(1);
+
+      // Evict retained baseline frames; Entry must not hold an unbudgeted strong plan reference.
+      registeredCache?.evict(Number.MAX_SAFE_INTEGER);
+      const retainedDelta = h.governor.usedBytes - beforeSubBytes;
+      // With planCacheBytes: 0 and baseline evicted, only tiny subscription/catalog metadata remains.
+      expect(retainedDelta).toBeLessThan(16 * 1024);
+
+      // Subsequent write must go through session.plan (respecting planCacheBytes: 0 & stats drift).
+      await client.query("INSERT INTO wide VALUES (2, 20)");
+      await publicationTurn();
+      await until(
+        () =>
+          runtime.seenLsn === runtime.feed.probe() &&
+          runtime.stats.dirty === 0 &&
+          runtime.stats.running === 0 &&
+          runtime.stats.waiting === 0,
+      );
+      expect(deliveries).toBe(2);
+      expect(planCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      handle?.close();
+      client.close();
+      const stop = server.quiesce("closing");
+      await stop.drained;
+      stop.finish();
+      port1.close();
+      port2.close();
+      await engine.close();
+      await h.close();
+    }
+    expect(h.governor.usedBytes).toBe(0);
+  }, 60_000);
+
+  it("does not deadlock a sweep when a waiting subscription closes right at wakeup handoff", async () => {
+    const active = await setup(64 << 20);
+    const { client, engine, h } = active;
+    const runtime = engine.live;
+    if (!runtime) throw new Error("Missing live runtime");
+
+    let handle1: ReturnType<LiveRuntime["subscribe"]> | undefined;
+    let handle2: ReturnType<LiveRuntime["subscribe"]> | undefined;
+    let handle3: ReturnType<LiveRuntime["subscribe"]> | undefined;
+    let pressure: Awaited<ReturnType<typeof h.governor.admit>> | undefined;
+    const delivered = { s1: 0, s2: 0, s3: 0 };
+    const errors: string[] = [];
+    let closedSub2AtHandoff = false;
+
+    try {
+      await client.query("CREATE TABLE gate_t (id INTEGER PRIMARY KEY, v INTEGER)");
+      await client.query("INSERT INTO gate_t VALUES (1, 10)");
+
+      // Occupy 48 MiB of the 64 MiB cap so remaining headroom (~9.6 MiB) is below the 30%
+      // headroom floor (~17.3 MiB), forcing only 1 active worker while subs 2 & 3 queue in waiters.
+      pressure = await h.governor.admit({
+        label: "test-pressure",
+        minimumBytes: 48 << 20,
+        spillable: false,
+      });
+
+      // Hook worker 1's session.close() (invoked synchronously right before gate.release(token)
+      // in #execute's finally block) to queue a microtask that closes handle2 AFTER wakeWaiters()
+      // pops handle2 from waiters and BEFORE handle2's awaited acquire() continuation runs.
+      const open = engine.openSession.bind(engine);
+      let closeCount = 0;
+      engine.openSession = (...args) => {
+        const session = open(...args);
+        if (args[0] === "live") {
+          const origClose = session.close.bind(session);
+          session.close = () => {
+            const myIndex = ++closeCount;
+            if (myIndex === 1 && !closedSub2AtHandoff) {
+              closedSub2AtHandoff = true;
+              queueMicrotask(() => {
+                handle2?.close();
+              });
+            }
+            origClose();
+          };
+        }
+        return session;
+      };
+
+      const sub = (sql: string, key: keyof typeof delivered) =>
+        runtime.subscribe(
+          sql,
+          [],
+          (delivery) => {
+            delivered[key]++;
+            const hdl = key === "s1" ? handle1 : key === "s2" ? handle2 : handle3;
+            hdl?.ack(delivery.version, true);
+          },
+          (error, version) => {
+            errors.push(`${key}: ${error.message}`);
+            const hdl = key === "s1" ? handle1 : key === "s2" ? handle2 : handle3;
+            hdl?.ack(version, true);
+          },
+          () => undefined,
+        );
+
+      handle1 = sub("SELECT id, v FROM gate_t WHERE id = 1", "s1");
+      handle2 = sub("SELECT id, v + 1 AS v FROM gate_t WHERE id = 1", "s2");
+      handle3 = sub("SELECT id, v + 2 AS v FROM gate_t WHERE id = 1", "s3");
+
+      // Sweep must complete cleanly without deadlocking on sub 3!
+      await until(
+        () =>
+          delivered.s1 === 1 &&
+          delivered.s3 === 1 &&
+          runtime.stats.dirty === 0 &&
+          runtime.stats.running === 0 &&
+          runtime.stats.waiting === 0,
+      );
+      expect(closedSub2AtHandoff).toBe(true);
+      expect(errors).toEqual([]);
+      expect(delivered.s1).toBe(1);
+      expect(delivered.s2).toBe(0);
+      expect(delivered.s3).toBe(1);
+    } finally {
+      handle1?.close();
+      handle2?.close();
+      handle3?.close();
+      pressure?.close();
+      await active.close();
+    }
+    expect(h.governor.usedBytes).toBe(0);
+  }, 30_000);
 });

@@ -70,8 +70,6 @@ interface Entry {
   failed: boolean;
   session: EngineSession | null;
   plan: PlannedStatement | null;
-  cachedPlan: PlannedStatement | null;
-  cachedCatalogVersion: number;
   estimatedBytes: number;
 }
 const EMPTY_CAPTURE: readonly never[] = Object.freeze([]);
@@ -137,13 +135,12 @@ class FingerprintHasher {
       return;
     }
     if (kind === "number") {
-      this.mix32(4);
       const n = value as number;
       if (Number.isNaN(n)) {
-        // Canonicalize NaN to match Object.is(NaN, NaN).
-        this.mix32(0x7ff80000);
-        this.mix32(0);
+        // Dedicated tag so NaN matches Object.is(NaN, NaN) and never aliases a finite float.
+        this.mix32(10);
       } else {
+        this.mix32(4);
         F64_SCRATCH[0] = n;
         this.mix32(U32_SCRATCH[0] ?? 0);
         this.mix32(U32_SCRATCH[1] ?? 0);
@@ -324,8 +321,6 @@ export class LiveRuntime {
         for (const entry of this.#entries) {
           entry.dirty = true;
           entry.dependenciesKnown = false;
-          entry.cachedPlan = null;
-          entry.cachedCatalogVersion = -1;
         }
       }
       const now = Date.now();
@@ -432,8 +427,6 @@ export class LiveRuntime {
         failed: false,
         session: null,
         plan: null,
-        cachedPlan: null,
-        cachedCatalogVersion: -1,
         estimatedBytes: 0,
       };
       // Parameter capture is consumer code too; it cannot publish after retirement.
@@ -480,8 +473,6 @@ export class LiveRuntime {
       for (const entry of this.#entries) {
         entry.dirty = true;
         entry.dependenciesKnown = false;
-        entry.cachedPlan = null;
-        entry.cachedCatalogVersion = -1;
       }
     } else {
       for (const entry of this.#entries) if (!entry.dependenciesKnown) entry.dirty = true;
@@ -511,9 +502,17 @@ export class LiveRuntime {
       });
     }, 0);
   }
-  #dependencies(entry: Entry, plan: PlannedStatement): void {
+  #dependencies(entry: Entry, plan: PlannedStatement, reuseIfSame = false): void {
     // Keep the old index intact if admission refuses the replacement.
     const tables = this.engine.readSet(plan);
+    if (
+      reuseIfSame &&
+      tables.length === entry.tables.length &&
+      tables.every((id, i) => id === entry.tables[i])
+    ) {
+      entry.dependenciesKnown = true;
+      return;
+    }
     const bytes = 256 * tables.length;
     this.#charge(bytes);
     if (entry.closed) {
@@ -635,29 +634,14 @@ export class LiveRuntime {
           void entry.ready.catch(() => undefined);
           // A read-only transaction takes its snapshot at its first statement, which runs after
           // an await (`#execute`): pin it here, before planning, so the cohort shares one state
-          // and each plan is lowered at its snapshot's catalog.
+          // and each plan is lowered at its snapshot's catalog. Always plan through the engine's
+          // governor-accounted PlanCache (never retain an unbudgeted plan on Entry).
           entry.session.pinSnapshot();
-          const catalogVersion = entry.session.catalogVersion;
-          if (
-            entry.dependenciesKnown &&
-            entry.cachedPlan !== null &&
-            entry.cachedCatalogVersion === catalogVersion
-          ) {
-            entry.plan = entry.cachedPlan;
-          } else {
-            // A failed replan cannot keep using the previous catalog's dependency proof.
-            entry.dependenciesKnown = false;
-            entry.cachedPlan = null;
-            entry.cachedCatalogVersion = -1;
-            entry.plan = entry.session.plan(entry.sql);
-            if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
-            this.#dependencies(entry, entry.plan);
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- dependency admission can close entry reentrantly.
-            if (!entry.closed) {
-              entry.cachedPlan = entry.plan;
-              entry.cachedCatalogVersion = catalogVersion;
-            }
-          }
+          const hadKnownDeps = entry.dependenciesKnown;
+          entry.dependenciesKnown = false;
+          entry.plan = entry.session.plan(entry.sql);
+          if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
+          this.#dependencies(entry, entry.plan, hadKnownDeps);
         } catch (error) {
           this.#prepareFailure(entry, error);
         }
@@ -726,7 +710,12 @@ export class LiveRuntime {
               waiters.push(record);
             });
           }
-          if (entry.closed || this.#closed) return null;
+          if (entry.closed || this.#closed) {
+            // If an awakened waiter closed before taking the token, hand the wakeup off so
+            // subsequent queued subscriptions cannot deadlock.
+            if (!this.#closed && waiters.length > 0) wakeWaiters();
+            return null;
+          }
           inFlight++;
           const token = { estimate, observed: 0 };
           inFlightTokens.add(token);
@@ -994,8 +983,6 @@ export class LiveRuntime {
     if (entry.retired) return;
     entry.retired = true;
     entry.params = EMPTY_CAPTURE;
-    entry.cachedPlan = null;
-    entry.cachedCatalogVersion = -1;
     entry.failure = null;
     const failureBytes = entry.failureBytes;
     entry.failureBytes = 0;
