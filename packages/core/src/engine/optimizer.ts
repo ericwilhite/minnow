@@ -8609,14 +8609,15 @@ function addSameSignMagnitudes(
   const diff = hi.exp10 - lo.exp10;
   const rscale = Math.max(lMag.rscale, rMag.rscale);
   if (hi.exact !== undefined && lo.exact !== undefined) {
-    // Large `hi` (`exp10 > 200`) plus smaller exact `lo`: fold `lo` into `hi.offset` ONLY when
-    // `diff > 125` (too small to fit in `hi.exact`) or `hi` already carries a negative offset at
-    // comparable scale (`lo.exp10 <= hi.offset.exp10 + 2`), so significant main-term addends stay
-    // in `hi.exact` while offset-scale addends cancel cleanly (e.g. `-10^130952 + 10^130952 = 0`).
+    // Large `hi` (`exp10 > 200`) plus smaller exact `lo` (`diff > 16`, strictly below float64
+    // mantissa precision): fold `lo` into `hi.offset` only when `diff > 125` (too small to fit in
+    // `hi.exact`) or `hi` already carries a negative offset at comparable scale
+    // (`lo.exp10 <= hi.offset.exp10 + 2`), so significant main-term addends always stay in
+    // `hi.exact` / `mantissa` while offset-scale addends cancel cleanly.
     if (
       hi.exp10 > 200 &&
       (hi.roundDir ?? 0) === 0 &&
-      diff > 2 &&
+      diff > 16 &&
       (diff > 125 ||
         (hi.offset !== undefined && hi.offset.num < 0n && lo.exp10 <= hi.offset.exp10 + 2))
     ) {
@@ -8676,7 +8677,7 @@ function addSameSignMagnitudes(
           combinedOff,
         );
         if (exact?.exact !== undefined) return exact;
-        if (hi.exp10 > 200 && diff > 2) {
+        if (hi.exp10 > 200 && diff > 16) {
           const loRat = magToCompactRational(lo);
           const foldedOff = loRat !== undefined ? addCompactOffsets(hi.offset, loRat) : undefined;
           if (foldedOff !== undefined) {
