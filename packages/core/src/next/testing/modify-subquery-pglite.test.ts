@@ -1648,6 +1648,21 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(0, -1), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, SQRT('-Infinity'::numeric)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN('-Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      // R32: fold immutable text functions (UPPER/LOWER/INITCAP/REVERSE/TRIM/REPLACE/LEFT/RIGHT/
+      // REPEAT/LPAD/RPAD/OCTET_LENGTH/ASCII) and use exact PG domain/overflow rules for POWER/EXP.
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(REPEAT('a', 2))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(10.0, 101)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(LEFT('abc', 1)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2, 2), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(501), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN LENGTH(UPPER('a')) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN LENGTH(UPPER('a')) > 0 THEN 2 ELSE 1 / 0 END, NULL::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN LENGTH(UPPER('a')) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(RIGHT('abc', 1)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(LPAD('a', 3, 'x')), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(RPAD('a', 3, 'x')), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(710), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2, 0.5), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }

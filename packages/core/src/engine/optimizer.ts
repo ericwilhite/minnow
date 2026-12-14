@@ -6188,6 +6188,181 @@ function sliceCodePoints(text: string, startCp: number, endCp?: number): string 
   return text.slice(startUtf16);
 }
 
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    count++;
+    if (
+      (text.charCodeAt(i) & 0xfc00) === 0xd800 &&
+      i + 1 < text.length &&
+      (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      i++;
+    }
+  }
+  return count;
+}
+
+function countUtf8Bytes(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c <= 0x7f) {
+      bytes += 1;
+    } else if (c <= 0x7ff) {
+      bytes += 2;
+    } else if (
+      (c & 0xfc00) === 0xd800 &&
+      i + 1 < text.length &&
+      (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function reverseCodePoints(text: string): string {
+  const parts: string[] = [];
+  for (let i = 0; i < text.length;) {
+    const step =
+      (text.charCodeAt(i) & 0xfc00) === 0xd800 &&
+      i + 1 < text.length &&
+      (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+        ? 2
+        : 1;
+    parts.push(text.slice(i, i + step));
+    i += step;
+  }
+  parts.reverse();
+  return parts.join("");
+}
+
+function trimCodePoints(
+  text: string,
+  chars: string,
+  mode: "both" | "leading" | "trailing",
+): string {
+  if (text.length === 0 || chars.length === 0) return text;
+  const charSet = new Set<number>();
+  for (let i = 0; i < chars.length;) {
+    const cp = chars.codePointAt(i);
+    if (cp === undefined) break;
+    charSet.add(cp);
+    i += cp > 0xffff ? 2 : 1;
+  }
+  let start = 0;
+  if (mode === "both" || mode === "leading") {
+    while (start < text.length) {
+      const cp = text.codePointAt(start);
+      if (cp === undefined || !charSet.has(cp)) break;
+      start += cp > 0xffff ? 2 : 1;
+    }
+  }
+  let end = text.length;
+  if (mode === "both" || mode === "trailing") {
+    while (end > start) {
+      const low = text.charCodeAt(end - 1);
+      let cp: number;
+      let step = 1;
+      if (
+        (low & 0xfc00) === 0xdc00 &&
+        end - 2 >= start &&
+        (text.charCodeAt(end - 2) & 0xfc00) === 0xd800
+      ) {
+        cp = ((text.charCodeAt(end - 2) - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+        step = 2;
+      } else {
+        cp = low;
+      }
+      if (!charSet.has(cp)) break;
+      end -= step;
+    }
+  }
+  return text.slice(start, end);
+}
+
+function padCodePoints(text: string, targetLen: number, fill: string, left: boolean): string {
+  if (targetLen <= 0) return "";
+  const curLen = countCodePoints(text);
+  if (curLen >= targetLen) return truncateCodePoints(text, targetLen);
+  if (fill.length === 0) return text;
+  const fillLen = countCodePoints(fill);
+  const need = targetLen - curLen;
+  const fullReps = Math.floor(need / fillLen);
+  const rem = need % fillLen;
+  const pad = fill.repeat(fullReps) + (rem > 0 ? truncateCodePoints(fill, rem) : "");
+  return left ? pad + text : text + pad;
+}
+
+function asciiInitcap(text: string): string {
+  let out = "";
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const isUpper = code >= 65 && code <= 90;
+    const isLower = code >= 97 && code <= 122;
+    const isDigit = code >= 48 && code <= 57;
+    if (isUpper || isLower) {
+      if (!inWord) {
+        out += isLower ? String.fromCharCode(code - 32) : text.charAt(i);
+      } else {
+        out += isUpper ? String.fromCharCode(code + 32) : text.charAt(i);
+      }
+      inWord = true;
+    } else {
+      out += text.charAt(i);
+      inWord = isDigit;
+    }
+  }
+  return out;
+}
+
+function isAsciiOnly(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+const MAX_CONST_TEXT_FOLD_LEN = 65536;
+
+function isIntegerConstant(val: ConstantValue): boolean {
+  if (val.kind === "int") return true;
+  if (val.kind === "numeric") {
+    return val.value.scale === 0 || val.value.coeff % 10n ** BigInt(val.value.scale) === 0n;
+  }
+  if (val.kind === "float") return Number.isInteger(val.value);
+  return false;
+}
+
+function constantAsFloat8(val: ConstantValue): number | undefined {
+  if (val.kind === "float") return val.value;
+  if (val.kind === "int") return Number(val.value);
+  if (val.kind === "numeric") {
+    const fl = convertConstantToSqlType(val, "float8");
+    return fl.ok && fl.val.kind === "float" ? fl.val.value : undefined;
+  }
+  return undefined;
+}
+
+function isExactDecimalNegative(dec: ExactDecimal): boolean {
+  return dec.coeff < 0n;
+}
+
+function isExactDecimalZero(dec: ExactDecimal): boolean {
+  return dec.coeff === 0n;
+}
+
+function isExactDecimalOddInt(dec: ExactDecimal): boolean {
+  const unit = 10n ** BigInt(dec.scale);
+  if (dec.coeff % unit !== 0n) return false;
+  return (dec.coeff / unit) % 2n !== 0n;
+}
+
 function bigintIsqrt(n: bigint): bigint {
   if (n < 2n) return n;
   let x = 1n << BigInt((n.toString(2).length + 1) >> 1);
@@ -7022,6 +7197,52 @@ function classifyTextNullability(
     if (sawNull) return "null";
     return allNonNull ? "non_null" : "unknown";
   }
+  if (
+    expr.kind === "call" &&
+    (expr.name === "LEFT" ||
+      expr.name === "RIGHT" ||
+      expr.name === "REPEAT" ||
+      expr.name === "LPAD" ||
+      expr.name === "RPAD") &&
+    expr.arguments[0] !== undefined &&
+    expr.arguments[1] !== undefined
+  ) {
+    const validArity =
+      expr.name === "LPAD" || expr.name === "RPAD"
+        ? expr.arguments.length === 2 || expr.arguments.length === 3
+        : expr.arguments.length === 2;
+    if (!validArity) return "unknown";
+    const t0 = classifyTextNullability(expr.arguments[0], memo);
+    if (t0 === "unknown") return "unknown";
+    const a1 = tryEvalSafeConstant(expr.arguments[1], memo);
+    if (!a1.ok) return "unknown";
+    const n1: ConstantEval =
+      a1.val.kind === "null"
+        ? a1
+        : a1.val.kind === "text" && a1.val.unknown === true
+          ? convertConstantToSqlType(a1.val, "int4")
+          : a1;
+    if (!n1.ok) return "unknown";
+    if (
+      n1.val.kind !== "null" &&
+      (n1.val.kind !== "int" || n1.val.sqlType === "int8" || !intFitsType(n1.val.value, "int4"))
+    ) {
+      return "unknown";
+    }
+    let t2: "null" | "non_null" | "unknown" = "non_null";
+    if (expr.arguments[2] !== undefined) {
+      t2 = classifyTextNullability(expr.arguments[2], memo);
+      if (t2 === "unknown") return "unknown";
+    }
+    if (t0 === "null" || n1.val.kind === "null" || t2 === "null") return "null";
+    if (
+      (expr.name === "REPEAT" || expr.name === "LPAD" || expr.name === "RPAD") &&
+      Number(n1.val.value) > MAX_CONST_TEXT_FOLD_LEN
+    ) {
+      return "unknown";
+    }
+    return "non_null";
+  }
   return "unknown";
 }
 
@@ -7093,22 +7314,74 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       if (ak === "null" || bk === "null") return "null";
       if (ak === "unknown" || bk === "unknown") return "unknown";
       if (ak === "nan" || bk === "nan") return "nan";
-      if (ak === "one" && (bk === "non_pos" || bk === "one" || bk === "finite")) return "finite";
-      if (ak === "finite" && (bk === "non_pos" || bk === "one" || bk === "finite")) {
-        const aEv = tryEvalSafeConstant(expr.arguments[0], memo);
-        const bEv = tryEvalSafeConstant(expr.arguments[1], memo);
-        if (aEv.ok && bEv.ok) {
-          const aFl = convertConstantToSqlType(aEv.val, "float8");
-          const bFl = convertConstantToSqlType(bEv.val, "float8");
-          if (
-            aFl.ok &&
-            bFl.ok &&
-            aFl.val.kind === "float" &&
-            bFl.val.kind === "float" &&
-            aFl.val.value > 0 &&
-            aFl.val.value <= 1e6 &&
-            Math.abs(bFl.val.value) <= 100
-          ) {
+      if (ak === "one" && (bk === "non_pos" || bk === "one" || bk === "finite")) return "one";
+      const aEv = tryEvalSafeConstant(expr.arguments[0], memo);
+      const bEv = tryEvalSafeConstant(expr.arguments[1], memo);
+      if (aEv.ok && bEv.ok) {
+        const isNumeric = aEv.val.sqlType === "numeric" || bEv.val.sqlType === "numeric";
+        if (isNumeric) {
+          const aDec = toExactDecimal(
+            aEv.val.kind === "text" && aEv.val.unknown === true
+              ? (() => {
+                  const c = convertConstantToSqlType(aEv.val, "numeric");
+                  return c.ok ? c.val : aEv.val;
+                })()
+              : aEv.val,
+          );
+          const bDec = toExactDecimal(
+            bEv.val.kind === "text" && bEv.val.unknown === true
+              ? (() => {
+                  const c = convertConstantToSqlType(bEv.val, "numeric");
+                  return c.ok ? c.val : bEv.val;
+                })()
+              : bEv.val,
+          );
+          if (aDec !== undefined && bDec !== undefined) {
+            if (isExactDecimalZero(aDec)) {
+              if (isExactDecimalNegative(bDec)) return "unknown";
+              return isExactDecimalZero(bDec) ? "one" : "non_pos";
+            }
+            if (
+              isExactDecimalNegative(aDec) &&
+              !isIntegerConstant({ kind: "numeric", value: bDec, sqlType: "numeric" })
+            ) {
+              return "unknown";
+            }
+            const af = constantAsFloat8({ kind: "numeric", value: aDec, sqlType: "numeric" });
+            const bf = constantAsFloat8({ kind: "numeric", value: bDec, sqlType: "numeric" });
+            if (
+              af !== undefined &&
+              bf !== undefined &&
+              Number.isFinite(af) &&
+              Number.isFinite(bf)
+            ) {
+              const log10Mag = bf * Math.log10(Math.abs(af));
+              if (log10Mag <= 100000) {
+                if (isExactDecimalNegative(aDec) && isExactDecimalOddInt(bDec)) return "non_pos";
+                if (isExactDecimalZero(bDec)) return "one";
+                return "finite";
+              }
+            }
+          }
+          return "unknown";
+        }
+        const aFl =
+          aEv.val.kind === "text" && aEv.val.unknown === true
+            ? parseFloatConstantText(aEv.val.value, "float8")
+            : convertConstantToSqlType(aEv.val, "float8");
+        const bFl =
+          bEv.val.kind === "text" && bEv.val.unknown === true
+            ? parseFloatConstantText(bEv.val.value, "float8")
+            : convertConstantToSqlType(bEv.val, "float8");
+        if (aFl.ok && bFl.ok && aFl.val.kind === "float" && bFl.val.kind === "float") {
+          const af = aFl.val.value;
+          const bf = bFl.val.value;
+          if (af === 0 && bf < 0) return "unknown";
+          if (af < 0 && !Number.isInteger(bf)) return "unknown";
+          const p = Math.pow(af, bf);
+          if (Number.isFinite(p) && (p !== 0 || af === 0)) {
+            if (p <= 0) return "non_pos";
+            if (p === 1) return "one";
             return "finite";
           }
         }
@@ -7120,11 +7393,26 @@ function classifyLogOperand(expression: Expression, memo: ConstEvalMemo): LogOpe
       if (k === "null") return "null";
       if (k === "unknown") return "unknown";
       if (k === "nan") return "nan";
+      if (k === "pos_inf") return "pos_inf";
+      if (k === "neg_inf") return "non_pos";
       const ev = tryEvalSafeConstant(expr.arguments[0], memo);
       if (ev.ok) {
-        const fl = convertConstantToSqlType(ev.val, "float8");
-        if (fl.ok && fl.val.kind === "float" && Math.abs(fl.val.value) <= 500) {
-          return "finite";
+        if (ev.val.kind === "numeric") {
+          const fl = constantAsFloat8(ev.val);
+          if (fl !== undefined && Number.isFinite(fl) && fl <= 130000) {
+            return ev.val.value.coeff === 0n ? "one" : "finite";
+          }
+          return "unknown";
+        }
+        const fl =
+          ev.val.kind === "text" && ev.val.unknown === true
+            ? parseFloatConstantText(ev.val.value, "float8")
+            : convertConstantToSqlType(ev.val, "float8");
+        if (fl.ok && fl.val.kind === "float") {
+          const r = Math.exp(fl.val.value);
+          if (Number.isFinite(r) && r !== 0) {
+            return r === 1 ? "one" : "finite";
+          }
         }
       }
       return "unknown";
@@ -7335,7 +7623,8 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
           expr.name === "CEIL" ||
           expr.name === "TRUNC" ||
           expr.name === "SIGN" ||
-          expr.name === "SQRT") &&
+          expr.name === "SQRT" ||
+          expr.name === "EXP") &&
         expr.arguments[0] !== undefined
       ) {
         if ((expr.name === "ROUND" || expr.name === "TRUNC") && expr.arguments.length >= 2) {
@@ -7353,6 +7642,17 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
                   : undefined;
           }
         }
+      } else if (
+        expr.name === "POWER" &&
+        expr.arguments[0] !== undefined &&
+        expr.arguments[1] !== undefined
+      ) {
+        const l = inferConstantSqlType(expr.arguments[0], memo);
+        const r = inferConstantSqlType(expr.arguments[1], memo);
+        const lOk = l === null || l === "unknown" || isNumericSqlType(l);
+        const rOk = r === null || r === "unknown" || isNumericSqlType(r);
+        result =
+          lOk && rOk ? (l === "numeric" || r === "numeric" ? "numeric" : "float8") : undefined;
       }
       break;
     }
@@ -7867,7 +8167,13 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         }
         return convertConstantToSqlType(selected.val, resolved.sqlType);
       }
-      if (expression.name === "LENGTH" && expression.arguments[0] !== undefined) {
+      if (
+        (expression.name === "LENGTH" ||
+          expression.name === "OCTET_LENGTH" ||
+          expression.name === "ASCII") &&
+        expression.arguments.length === 1 &&
+        expression.arguments[0] !== undefined
+      ) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
         if (!ev.ok) return ev;
         if (ev.val.kind === "null") {
@@ -7875,23 +8181,233 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         }
         if (ev.val.kind === "text") {
           const text = ev.val.value;
-          let count = 0;
-          for (let i = 0; i < text.length; i++) {
-            count++;
-            if (
-              (text.charCodeAt(i) & 0xfc00) === 0xd800 &&
-              i + 1 < text.length &&
-              (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
-            ) {
-              i++;
-            }
-          }
+          const out =
+            expression.name === "LENGTH"
+              ? countCodePoints(text)
+              : expression.name === "OCTET_LENGTH"
+                ? countUtf8Bytes(text)
+                : text.length === 0
+                  ? 0
+                  : (text.codePointAt(0) ?? 0);
           return {
             ok: true,
-            val: { kind: "int", value: BigInt(count), sqlType: "int4" },
+            val: { kind: "int", value: BigInt(out), sqlType: "int4" },
           };
         }
         return { ok: false, mayError: false };
+      }
+      if (
+        (expression.name === "UPPER" ||
+          expression.name === "LOWER" ||
+          expression.name === "INITCAP" ||
+          expression.name === "REVERSE") &&
+        expression.arguments.length === 1 &&
+        expression.arguments[0] !== undefined
+      ) {
+        const ev = tryEvalSafeConstant(expression.arguments[0], memo);
+        if (!ev.ok) return ev;
+        if (ev.val.kind === "null") {
+          return { ok: true, val: { kind: "null", sqlType: "text" } };
+        }
+        if (ev.val.kind !== "text") return { ok: false, mayError: true };
+        if (expression.name === "REVERSE") {
+          return {
+            ok: true,
+            val: { kind: "text", value: reverseCodePoints(ev.val.value), sqlType: "text" },
+          };
+        }
+        if (!isAsciiOnly(ev.val.value)) return { ok: false, mayError: false };
+        const out =
+          expression.name === "UPPER"
+            ? ev.val.value.toUpperCase()
+            : expression.name === "LOWER"
+              ? ev.val.value.toLowerCase()
+              : asciiInitcap(ev.val.value);
+        return { ok: true, val: { kind: "text", value: out, sqlType: "text" } };
+      }
+      if (
+        (expression.name === "TRIM" ||
+          expression.name === "BTRIM" ||
+          expression.name === "LTRIM" ||
+          expression.name === "RTRIM") &&
+        (expression.arguments.length === 1 || expression.arguments.length === 2) &&
+        expression.arguments[0] !== undefined
+      ) {
+        const a0 = tryEvalSafeConstant(expression.arguments[0], memo);
+        const a1 =
+          expression.arguments[1] !== undefined
+            ? tryEvalSafeConstant(expression.arguments[1], memo)
+            : undefined;
+        if ((!a0.ok && a0.mayError) || (a1 !== undefined && !a1.ok && a1.mayError)) {
+          return { ok: false, mayError: true };
+        }
+        if (!a0.ok || (a1 !== undefined && !a1.ok)) return { ok: false, mayError: false };
+        if (a0.val.kind !== "null" && a0.val.kind !== "text") return { ok: false, mayError: true };
+        if (a1 !== undefined && a1.val.kind !== "null" && a1.val.kind !== "text") {
+          return { ok: false, mayError: true };
+        }
+        if (a0.val.kind === "null" || a1?.val.kind === "null") {
+          return { ok: true, val: { kind: "null", sqlType: "text" } };
+        }
+        const chars = a1?.val.kind === "text" ? a1.val.value : " ";
+        const mode =
+          expression.name === "LTRIM"
+            ? "leading"
+            : expression.name === "RTRIM"
+              ? "trailing"
+              : "both";
+        return {
+          ok: true,
+          val: { kind: "text", value: trimCodePoints(a0.val.value, chars, mode), sqlType: "text" },
+        };
+      }
+      if (
+        expression.name === "REPLACE" &&
+        expression.arguments.length === 3 &&
+        expression.arguments[0] !== undefined &&
+        expression.arguments[1] !== undefined &&
+        expression.arguments[2] !== undefined
+      ) {
+        const a0 = tryEvalSafeConstant(expression.arguments[0], memo);
+        const a1 = tryEvalSafeConstant(expression.arguments[1], memo);
+        const a2 = tryEvalSafeConstant(expression.arguments[2], memo);
+        if ((!a0.ok && a0.mayError) || (!a1.ok && a1.mayError) || (!a2.ok && a2.mayError)) {
+          return { ok: false, mayError: true };
+        }
+        if (!a0.ok || !a1.ok || !a2.ok) return { ok: false, mayError: false };
+        if (
+          (a0.val.kind !== "null" && a0.val.kind !== "text") ||
+          (a1.val.kind !== "null" && a1.val.kind !== "text") ||
+          (a2.val.kind !== "null" && a2.val.kind !== "text")
+        ) {
+          return { ok: false, mayError: true };
+        }
+        if (a0.val.kind === "null" || a1.val.kind === "null" || a2.val.kind === "null") {
+          return { ok: true, val: { kind: "null", sqlType: "text" } };
+        }
+        if (a1.val.value.length === 0) {
+          return { ok: true, val: { kind: "text", value: a0.val.value, sqlType: "text" } };
+        }
+        const parts = a0.val.value.split(a1.val.value);
+        const outLen =
+          a0.val.value.length + (parts.length - 1) * (a2.val.value.length - a1.val.value.length);
+        if (outLen > MAX_CONST_TEXT_FOLD_LEN) return { ok: false, mayError: false };
+        return {
+          ok: true,
+          val: { kind: "text", value: parts.join(a2.val.value), sqlType: "text" },
+        };
+      }
+      if (
+        (expression.name === "LEFT" ||
+          expression.name === "RIGHT" ||
+          expression.name === "REPEAT") &&
+        expression.arguments.length === 2 &&
+        expression.arguments[0] !== undefined &&
+        expression.arguments[1] !== undefined
+      ) {
+        const a0 = tryEvalSafeConstant(expression.arguments[0], memo);
+        const a1 = tryEvalSafeConstant(expression.arguments[1], memo);
+        if ((!a0.ok && a0.mayError) || (!a1.ok && a1.mayError)) {
+          return { ok: false, mayError: true };
+        }
+        if (!a0.ok || !a1.ok) return { ok: false, mayError: false };
+        if (a0.val.kind !== "null" && a0.val.kind !== "text") return { ok: false, mayError: true };
+        const n1: ConstantEval =
+          a1.val.kind === "null"
+            ? a1
+            : a1.val.kind === "text" && a1.val.unknown === true
+              ? convertConstantToSqlType(a1.val, "int4")
+              : a1;
+        if (!n1.ok) return n1;
+        if (
+          n1.val.kind !== "null" &&
+          (n1.val.kind !== "int" || n1.val.sqlType === "int8" || !intFitsType(n1.val.value, "int4"))
+        ) {
+          return { ok: false, mayError: true };
+        }
+        if (a0.val.kind === "null" || n1.val.kind === "null") {
+          return { ok: true, val: { kind: "null", sqlType: "text" } };
+        }
+        const n = Number(n1.val.value);
+        if (expression.name === "REPEAT") {
+          if (n <= 0 || a0.val.value.length === 0) {
+            return { ok: true, val: { kind: "text", value: "", sqlType: "text" } };
+          }
+          if (a0.val.value.length * n > MAX_CONST_TEXT_FOLD_LEN) {
+            return { ok: false, mayError: false };
+          }
+          return {
+            ok: true,
+            val: { kind: "text", value: a0.val.value.repeat(n), sqlType: "text" },
+          };
+        }
+        if (expression.name === "RIGHT" && n === -2147483648) {
+          return { ok: false, mayError: false };
+        }
+        const total = countCodePoints(a0.val.value);
+        const sliced =
+          expression.name === "LEFT"
+            ? n >= 0
+              ? sliceCodePoints(a0.val.value, 0, n)
+              : sliceCodePoints(a0.val.value, 0, Math.max(0, total + n))
+            : n >= 0
+              ? sliceCodePoints(a0.val.value, Math.max(0, total - n))
+              : sliceCodePoints(a0.val.value, Math.min(total, -n));
+        return { ok: true, val: { kind: "text", value: sliced, sqlType: "text" } };
+      }
+      if (
+        (expression.name === "LPAD" || expression.name === "RPAD") &&
+        (expression.arguments.length === 2 || expression.arguments.length === 3) &&
+        expression.arguments[0] !== undefined &&
+        expression.arguments[1] !== undefined
+      ) {
+        const a0 = tryEvalSafeConstant(expression.arguments[0], memo);
+        const a1 = tryEvalSafeConstant(expression.arguments[1], memo);
+        const a2 =
+          expression.arguments[2] !== undefined
+            ? tryEvalSafeConstant(expression.arguments[2], memo)
+            : undefined;
+        if (
+          (!a0.ok && a0.mayError) ||
+          (!a1.ok && a1.mayError) ||
+          (a2 !== undefined && !a2.ok && a2.mayError)
+        ) {
+          return { ok: false, mayError: true };
+        }
+        if (!a0.ok || !a1.ok || (a2 !== undefined && !a2.ok)) {
+          return { ok: false, mayError: false };
+        }
+        if (a0.val.kind !== "null" && a0.val.kind !== "text") return { ok: false, mayError: true };
+        const n1: ConstantEval =
+          a1.val.kind === "null"
+            ? a1
+            : a1.val.kind === "text" && a1.val.unknown === true
+              ? convertConstantToSqlType(a1.val, "int4")
+              : a1;
+        if (!n1.ok) return n1;
+        if (
+          n1.val.kind !== "null" &&
+          (n1.val.kind !== "int" || n1.val.sqlType === "int8" || !intFitsType(n1.val.value, "int4"))
+        ) {
+          return { ok: false, mayError: true };
+        }
+        if (a2 !== undefined && a2.val.kind !== "null" && a2.val.kind !== "text") {
+          return { ok: false, mayError: true };
+        }
+        if (a0.val.kind === "null" || n1.val.kind === "null" || a2?.val.kind === "null") {
+          return { ok: true, val: { kind: "null", sqlType: "text" } };
+        }
+        const targetLen = Number(n1.val.value);
+        if (targetLen > MAX_CONST_TEXT_FOLD_LEN) return { ok: false, mayError: false };
+        const fill = a2?.val.kind === "text" ? a2.val.value : " ";
+        return {
+          ok: true,
+          val: {
+            kind: "text",
+            value: padCodePoints(a0.val.value, targetLen, fill, expression.name === "LPAD"),
+            sqlType: "text",
+          },
+        };
       }
       if (
         expression.name === "SUBSTR" &&
@@ -8178,6 +8694,117 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
         const r = v - floored === 0.5 ? (floored % 2 === 0 ? floored : floored + 1) : Math.round(v);
         const signed = r === 0 && (v < 0 || Object.is(v, -0)) ? -0 : r;
         return { ok: true, val: { kind: "float", value: signed, sqlType: "float8" } };
+      }
+      if (
+        expression.name === "POWER" &&
+        expression.arguments.length === 2 &&
+        expression.arguments[0] !== undefined &&
+        expression.arguments[1] !== undefined
+      ) {
+        const a0 = tryEvalSafeConstant(expression.arguments[0], memo);
+        const a1 = tryEvalSafeConstant(expression.arguments[1], memo);
+        if ((!a0.ok && a0.mayError) || (!a1.ok && a1.mayError)) {
+          return { ok: false, mayError: true };
+        }
+        if (!a0.ok || !a1.ok) return { ok: false, mayError: false };
+        const isNumeric = a0.val.sqlType === "numeric" || a1.val.sqlType === "numeric";
+        const c0: ConstantEval =
+          a0.val.kind === "null"
+            ? a0
+            : a0.val.kind === "text" && a0.val.unknown === true
+              ? isNumeric
+                ? convertConstantToSqlType(a0.val, "numeric")
+                : parseFloatConstantText(a0.val.value, "float8")
+              : a0;
+        if (!c0.ok) return c0;
+        const c1: ConstantEval =
+          a1.val.kind === "null"
+            ? a1
+            : a1.val.kind === "text" && a1.val.unknown === true
+              ? isNumeric
+                ? convertConstantToSqlType(a1.val, "numeric")
+                : parseFloatConstantText(a1.val.value, "float8")
+              : a1;
+        if (!c1.ok) return c1;
+        if (c0.val.kind === "null" || c1.val.kind === "null") {
+          return { ok: true, val: { kind: "null", sqlType: isNumeric ? "numeric" : "float8" } };
+        }
+        if (isNumeric) {
+          const aDec = toExactDecimal(c0.val);
+          const bDec = toExactDecimal(c1.val);
+          if (aDec !== undefined && bDec !== undefined) {
+            if (isExactDecimalZero(aDec) && isExactDecimalNegative(bDec)) {
+              return { ok: false, mayError: true };
+            }
+            if (
+              isExactDecimalNegative(aDec) &&
+              !isIntegerConstant({ kind: "numeric", value: bDec, sqlType: "numeric" })
+            ) {
+              return { ok: false, mayError: true };
+            }
+            const af = constantAsFloat8({ kind: "numeric", value: aDec, sqlType: "numeric" });
+            const bf = constantAsFloat8({ kind: "numeric", value: bDec, sqlType: "numeric" });
+            if (
+              af !== undefined &&
+              bf !== undefined &&
+              af !== 0 &&
+              Number.isFinite(af) &&
+              Number.isFinite(bf) &&
+              bf * Math.log10(Math.abs(af)) > 131072
+            ) {
+              return { ok: false, mayError: true };
+            }
+          }
+          return { ok: false, mayError: false };
+        }
+        const af = constantAsFloat8(c0.val);
+        const bf = constantAsFloat8(c1.val);
+        if (af === undefined || bf === undefined) return { ok: false, mayError: false };
+        if (af === 0 && bf < 0) return { ok: false, mayError: true };
+        if (af < 0 && Number.isFinite(af) && Number.isFinite(bf) && !Number.isInteger(bf)) {
+          return { ok: false, mayError: true };
+        }
+        if (Number.isFinite(af) && Number.isFinite(bf)) {
+          const p = Math.pow(af, bf);
+          if (!Number.isFinite(p) || (p === 0 && af !== 0)) {
+            return { ok: false, mayError: true };
+          }
+        }
+        return { ok: false, mayError: false };
+      }
+      if (
+        expression.name === "EXP" &&
+        expression.arguments.length === 1 &&
+        expression.arguments[0] !== undefined
+      ) {
+        const ev = tryEvalSafeConstant(expression.arguments[0], memo);
+        if (!ev.ok) return ev;
+        if (ev.val.kind === "null") {
+          return {
+            ok: true,
+            val: { kind: "null", sqlType: ev.val.sqlType === "numeric" ? "numeric" : "float8" },
+          };
+        }
+        if (ev.val.kind === "numeric") {
+          const v = constantAsFloat8(ev.val);
+          if (v !== undefined && v > 301805) return { ok: false, mayError: true };
+          return { ok: false, mayError: false };
+        }
+        const fl =
+          ev.val.kind === "float"
+            ? { ok: true as const, val: ev.val }
+            : ev.val.kind === "text" && ev.val.unknown === true
+              ? parseFloatConstantText(ev.val.value, "float8")
+              : ev.val.kind === "int"
+                ? convertConstantToSqlType(ev.val, "float8")
+                : { ok: false as const, mayError: true };
+        if (!fl.ok) return fl;
+        if (fl.val.kind !== "float") return { ok: false, mayError: false };
+        if (Number.isFinite(fl.val.value)) {
+          const r = Math.exp(fl.val.value);
+          if (!Number.isFinite(r) || r === 0) return { ok: false, mayError: true };
+        }
+        return { ok: false, mayError: false };
       }
       if (expression.name === "SQRT" && expression.arguments[0] !== undefined) {
         const ev = tryEvalSafeConstant(expression.arguments[0], memo);
