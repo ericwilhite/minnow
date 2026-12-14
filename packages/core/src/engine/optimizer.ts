@@ -31,6 +31,7 @@ import {
   forEachNestedBlock,
   hasAggregate,
   isAggregateCall,
+  isCommaJoinBoundary,
   mapBlockExpressions,
   mapChildExpressions,
   mutationBaseExcludedJoinCount,
@@ -147,36 +148,46 @@ export function qualifyCorrelatedReferences(
     readonly allKnown: boolean;
     readonly merged: ReadonlySet<string>;
   }
+  const blockOutputColumns = (block: CompiledQuery): readonly string[] | undefined => {
+    if (block.joins.some((join) => join.natural === true || join.using !== undefined)) {
+      if (block.select.some((item) => item.expression.kind === "wildcard")) return undefined;
+    }
+    const out: string[] = [];
+    for (const item of block.select) {
+      if (item.expression.kind !== "wildcard") {
+        out.push(item.alias);
+        continue;
+      }
+      const qualifier = item.expression.table;
+      const sources = [block.base, ...block.joins];
+      const targets =
+        qualifier === undefined ? sources : sources.filter((source) => source.alias === qualifier);
+      if (targets.length === 0) return undefined;
+      for (const target of targets) {
+        const cols = outputColumns(target);
+        if (cols === undefined) return undefined;
+        out.push(...cols);
+      }
+    }
+    return out;
+  };
   const outputColumns = (source: TableSource): readonly string[] | undefined => {
     if (isNoFromSource(source)) return [];
     if (source.columnAliases !== undefined) return source.columnAliases;
     if (source.derived !== undefined) {
-      if (source.derived.select.some((item) => item.expression.kind === "wildcard")) {
-        return undefined;
-      }
-      return source.derived.select.map(({ alias }) => alias);
+      return blockOutputColumns(source.derived);
     }
     if (source.union !== undefined) {
       const first = source.union.blocks[0];
-      if (first === undefined || first.select.some((item) => item.expression.kind === "wildcard")) {
-        return undefined;
-      }
-      return first.select.map(({ alias }) => alias);
+      return first === undefined ? undefined : blockOutputColumns(first);
     }
     if (source.windowed !== undefined) {
-      if (source.windowed.block.select.some((item) => item.expression.kind === "wildcard")) {
-        return undefined;
-      }
-      return [
-        ...source.windowed.block.select.map(({ alias }) => alias),
-        ...source.windowed.windows.map(({ alias }) => alias),
-      ];
+      const baseCols = blockOutputColumns(source.windowed.block);
+      if (baseCols === undefined) return undefined;
+      return [...baseCols, ...source.windowed.windows.map(({ alias }) => alias)];
     }
     if (source.recursive !== undefined) {
-      if (source.recursive.base.select.some((item) => item.expression.kind === "wildcard")) {
-        return undefined;
-      }
-      return source.recursive.base.select.map(({ alias }) => alias);
+      return blockOutputColumns(source.recursive.base);
     }
     return tableColumns.get(source.table);
   };
@@ -424,29 +435,43 @@ export function qualifyCorrelatedReferences(
     block.groupBy = block.groupBy.map(rewriteLocal);
     for (const order of block.orderBy) order.expression = rewriteLocal(order.expression);
     const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
+    let commaWindowStart = -1;
     for (let i = 0; i < block.joins.length; i++) {
       const join = block.joins[i];
       if (join === undefined) continue;
+      if (isCommaJoinBoundary(join)) {
+        commaWindowStart = i;
+      }
       const excludeBase = i < excludedBaseJoins;
-      const visibleSources = excludeBase
-        ? block.joins.slice(0, i + 1)
-        : [block.base, ...block.joins.slice(0, i + 1)];
-      const joinScope = sourcesScope(visibleSources, block.joins.slice(0, i + 1));
+      const visibleSources =
+        commaWindowStart >= 0
+          ? block.joins.slice(commaWindowStart, i + 1)
+          : excludeBase
+            ? block.joins.slice(0, i + 1)
+            : [block.base, ...block.joins.slice(0, i + 1)];
+      const visibleJoins =
+        commaWindowStart >= 0
+          ? block.joins.slice(commaWindowStart, i + 1)
+          : block.joins.slice(0, i + 1);
+      const joinScope = sourcesScope(visibleSources, visibleJoins);
       const hasSubqueryInOn =
         (join.on !== undefined && expressionHasAnySubquery(join.on)) ||
         expressionHasAnySubquery(join.left) ||
         expressionHasAnySubquery(join.right);
-      const qualifyUnambiguous = excludeBase || (hasSubqueryInOn && i < block.joins.length - 1);
+      const qualifyUnambiguous =
+        joinScope.allKnown &&
+        (excludeBase || commaWindowStart >= 0 || (hasSubqueryInOn && i < block.joins.length - 1));
       const rewriteJoin = makeRewrite(joinScope, qualifyUnambiguous);
       join.left = rewriteJoin(join.left);
       join.right = rewriteJoin(join.right);
       if (join.on !== undefined) {
         join.on = rewriteJoin(join.on);
       }
-      if (hasSubqueryInOn || excludeBase || i < block.joins.length - 1) {
-        const forbiddenAliases = new Set(block.joins.slice(i + 1).map((later) => later.alias));
-        if (excludeBase && !visibleSources.some((source) => source.alias === block.base.alias)) {
-          forbiddenAliases.add(block.base.alias);
+      if (hasSubqueryInOn || excludeBase || commaWindowStart >= 0 || i < block.joins.length - 1) {
+        const visibleAliases = new Set(visibleSources.map((source) => source.alias));
+        const forbiddenAliases = new Set<string>();
+        for (const source of [block.base, ...block.joins]) {
+          if (!visibleAliases.has(source.alias)) forbiddenAliases.add(source.alias);
         }
         validateJoinOnScope(join.left, joinScope, outerScopes, forbiddenAliases);
         validateJoinOnScope(join.right, joinScope, outerScopes, forbiddenAliases);
@@ -874,9 +899,11 @@ function extractJoinKeys(block: CompiledQuery, resolvedNames: boolean): void {
   const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
   const deferScopedJoinOn = declaredTypesActive() && !resolvedNames;
   const available = new Set([block.base.alias]);
+  let commaWindowStart = -1;
   for (let i = 0; i < block.joins.length; i++) {
     const join = block.joins[i];
     if (join === undefined) continue;
+    if (isCommaJoinBoundary(join)) commaWindowStart = i;
     const condition = join.on;
     if (condition === undefined || join.kind !== "inner") {
       available.add(join.alias);
@@ -887,7 +914,10 @@ function extractJoinKeys(block: CompiledQuery, resolvedNames: boolean): void {
       available.add(join.alias);
       continue;
     }
-    if (deferScopedJoinOn && (laterJoins.length > 0 || i < excludedBaseJoins)) {
+    if (
+      deferScopedJoinOn &&
+      (laterJoins.length > 0 || i < excludedBaseJoins || commaWindowStart >= 0)
+    ) {
       available.add(join.alias);
       continue;
     }
@@ -1496,8 +1526,10 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
     // 3. In native mode with later joins or an excluded mutation base, wait until
     //    `qualifyCorrelatedReferences` (`resolvedNames: true`) has validated unqualified names
     //    against the join step's exact lexical scope.
+    let commaWindowStart = -1;
     for (let i = 0; i < block.joins.length; i++) {
       const join = block.joins[i];
+      if (join !== undefined && isCommaJoinBoundary(join)) commaWindowStart = i;
       if (join?.kind !== "inner" || join.on === undefined || !expressionHasAnySubquery(join.on)) {
         continue;
       }
@@ -1505,15 +1537,22 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
       if (laterJoins.some((later) => later.full === true)) {
         continue;
       }
-      if (deferScopedJoinOn && (laterJoins.length > 0 || i < excludedBaseJoins)) {
+      if (
+        deferScopedJoinOn &&
+        (laterJoins.length > 0 || i < excludedBaseJoins || commaWindowStart >= 0)
+      ) {
         continue;
       }
-      const forbiddenAliases = new Set(laterJoins.map((later) => later.alias));
-      if (
-        i < excludedBaseJoins &&
-        !block.joins.slice(0, i + 1).some((prev) => prev.alias === block.base.alias)
-      ) {
-        forbiddenAliases.add(block.base.alias);
+      const visibleSources =
+        commaWindowStart >= 0
+          ? block.joins.slice(commaWindowStart, i + 1)
+          : i < excludedBaseJoins
+            ? block.joins.slice(0, i + 1)
+            : [block.base, ...block.joins.slice(0, i + 1)];
+      const visibleAliases = new Set(visibleSources.map((source) => source.alias));
+      const forbiddenAliases = new Set<string>();
+      for (const source of [block.base, ...block.joins]) {
+        if (!visibleAliases.has(source.alias)) forbiddenAliases.add(source.alias);
       }
       if (forbiddenAliases.size > 0) {
         const referenced = new Set<string>();
@@ -3999,16 +4038,18 @@ function assertNoCorrelation(block: CompiledQuery, deferScopedJoinOn = false): v
   }
   for (const group of block.groupBy) visit(group);
   for (const order of block.orderBy) visit(order.expression);
+  let commaWindowStart = -1;
   for (let i = 0; i < block.joins.length; i++) {
     const join = block.joins[i];
     if (join === undefined) continue;
+    if (isCommaJoinBoundary(join)) commaWindowStart = i;
     visit(join.left);
     visit(join.right);
     if (join.on === undefined) continue;
     if (
       deferScopedJoinOn &&
       join.kind === "inner" &&
-      (i < block.joins.length - 1 || i < excludedBaseJoins) &&
+      (i < block.joins.length - 1 || i < excludedBaseJoins || commaWindowStart >= 0) &&
       !block.joins.slice(i + 1).some((later) => later.full === true)
     ) {
       continue;

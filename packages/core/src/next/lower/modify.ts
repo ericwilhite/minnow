@@ -665,13 +665,22 @@ function prepareMutationSubqueries(
     having: [],
     orderBy: [],
   };
-  const hasSubqueries = blockHasSubqueries(synthetic);
+  const hasDerivedSource =
+    sources !== undefined &&
+    [sources.base, ...sources.joins].some(
+      (source) =>
+        source.derived !== undefined ||
+        source.union !== undefined ||
+        source.windowed !== undefined ||
+        source.recursive !== undefined,
+    );
+  const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedSource;
   if (sources !== undefined && sources.joins.length > 0) {
     markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
     // Validate FROM/USING JOIN ON lexical scope (excluding the mutation target) and qualify
     // unambiguous bare column names before wildcard binding or optimization runs.
     const scoped = qualifyCorrelatedReferences(synthetic, frontEndCatalog(builder.catalog).columns);
-    if (!hasSubqueries) {
+    if (!needsPrepare) {
       return {
         predicates: scoped.predicates,
         sources: undefined,
@@ -696,7 +705,7 @@ function prepareMutationSubqueries(
       discardedExists: discardedExistsOf(prepared),
     };
   }
-  if (!hasSubqueries) {
+  if (!needsPrepare) {
     return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
   }
   markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);

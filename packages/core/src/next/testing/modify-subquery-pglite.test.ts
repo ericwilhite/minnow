@@ -920,4 +920,82 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
   });
+
+  it("closes R6 gaps: wildcard derived source ambiguity, parenthesized join ON target exclusion, and comma FROM boundaries", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE u2 (id INTEGER PRIMARY KEY, key2 INTEGER)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7)",
+      "INSERT INTO u2 VALUES (1, 1), (2, 2), (3, 3)",
+    ];
+    // Valid derived-source join with unambiguous bare `v = 10` (`b.v`), both with and without EXISTS.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT * FROM u) s JOIN t b ON v = 10 WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    await runDiff(
+      schema,
+      "DELETE FROM t USING (SELECT * FROM u) s JOIN t b ON v = 10 WHERE t.id = s.k RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    // Explicit CROSS JOIN keeps `u` in scope for subsequent `JOIN t b ON u.k = b.id`.
+    await runDiff(
+      schema,
+      "DELETE FROM t USING u CROSS JOIN u2 c JOIN t b ON u.k = b.id WHERE t.id = u.k RETURNING t.id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+
+      // P0 #1: `(SELECT * FROM u) s JOIN t b ON id = b.id` is ambiguous (`s.id` vs `b.id`) -> 42702
+      // both with `SELECT 1` and `SELECT *` in EXISTS, and without a subquery.
+      for (const sql of [
+        "DELETE FROM t USING (SELECT * FROM u) s JOIN t b ON id = b.id WHERE EXISTS (SELECT 1 FROM t a WHERE a.id = b.id) RETURNING t.id",
+        "DELETE FROM t USING (SELECT * FROM u) s JOIN t b ON id = b.id WHERE EXISTS (SELECT * FROM t a WHERE a.id = b.id) RETURNING t.id",
+        "DELETE FROM t USING (SELECT * FROM u) s JOIN t b ON id = b.id WHERE t.id = s.k RETURNING t.id",
+      ]) {
+        await expect(pg.query(sql), `pg should reject 42702: ${sql}`).rejects.toMatchObject({
+          code: "42702",
+        });
+        await expect(db.execute(sql), `minnow should reject 42702: ${sql}`).rejects.toMatchObject({
+          sqlState: "42702",
+        });
+      }
+
+      // P0 #2: parenthesized join outer ON referencing mutation target `t` -> 42P01.
+      const parenTargetRef =
+        "DELETE FROM t USING u JOIN (t b JOIN u2 c ON c.key2 = b.id) ON t.id = b.id RETURNING t.id";
+      await expect(pg.query(parenTargetRef)).rejects.toMatchObject({ code: "42P01" });
+      await expect(db.execute(parenTargetRef)).rejects.toMatchObject({ sqlState: "42P01" });
+
+      // P0 #3: comma-separated USING item starts a fresh lexical scope (`u` not visible in `c JOIN b ON`).
+      const commaQualRef = "DELETE FROM t USING u, u2 c JOIN t b ON u.k = b.id RETURNING t.id";
+      await expect(pg.query(commaQualRef)).rejects.toMatchObject({ code: "42P01" });
+      await expect(db.execute(commaQualRef)).rejects.toMatchObject({ sqlState: "42P01" });
+
+      const commaBareRef = "DELETE FROM t USING u, u2 c JOIN t b ON k = b.id RETURNING t.id";
+      await expect(pg.query(commaBareRef)).rejects.toMatchObject({ code: "42703" });
+      await expect(db.execute(commaBareRef)).rejects.toMatchObject({ sqlState: "42703" });
+
+      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

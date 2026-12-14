@@ -3700,6 +3700,22 @@ function copyMutationBaseExcludedJoins(source: object, target: object): void {
   if (count !== undefined) mutationBaseExcludedJoinsByBlock.set(target, count);
 }
 
+const commaJoinBoundaries = new WeakSet();
+
+/** Marks a CROSS JOIN that originated from a comma-separated FROM/USING item, which starts a
+ * fresh lexical join-tree scope in PostgreSQL (subsequent JOIN ON cannot see earlier items). */
+export function markCommaJoinBoundary(join: JoinPlan): void {
+  commaJoinBoundaries.add(join);
+}
+
+export function isCommaJoinBoundary(join: JoinPlan): boolean {
+  return commaJoinBoundaries.has(join);
+}
+
+function copyCommaJoinBoundary(source: object, target: object): void {
+  if (commaJoinBoundaries.has(source)) commaJoinBoundaries.add(target);
+}
+
 export function clonePlanRoot<T>(value: T): T {
   return asTransientCopy(() => clonePlanTree(value));
 }
@@ -3759,6 +3775,7 @@ function cloneTreeValue(value: unknown): unknown {
     copyDiscardedExists(value, copy);
   }
   copyMutationBaseExcludedJoins(value, copy);
+  copyCommaJoinBoundary(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);
@@ -11889,9 +11906,12 @@ class Parser {
       this.#isKeyword("CROSS")
     ) {
       if (this.#punctuation(",")) {
-        // F041-07: a comma between table references is a cross join.
+        // F041-07: a comma between table references is a cross join, and in PostgreSQL starts a
+        // fresh FROM-item scope (subsequent JOIN ... ON cannot see items before the comma).
         const operand = this.#joinOperand(select, groupConditions);
-        joins.push(crossJoinPlan(operand.base), ...operand.joins);
+        const entry = crossJoinPlan(operand.base);
+        markCommaJoinBoundary(entry);
+        joins.push(entry, ...operand.joins);
         rightJoins += operand.rightJoins;
         continue;
       }
@@ -11941,8 +11961,48 @@ class Parser {
           throw new TypeError("A parenthesized join takes an ON condition, not USING");
         }
         this.#keyword("ON");
-        groupConditions.push(this.#expression());
-        joins.push(crossJoinPlan(operand.base), ...operand.joins);
+        const onCondition = this.#expression();
+        const flattened = [crossJoinPlan(operand.base), ...operand.joins];
+        const lastJoin = flattened.at(-1);
+        if (lastJoin?.kind === "inner") {
+          if (lastJoin.on !== undefined) {
+            lastJoin.on = {
+              kind: "logical",
+              operator: "and",
+              left: lastJoin.on,
+              right: onCondition,
+            };
+          } else if (
+            lastJoin.left.kind === "literal" &&
+            lastJoin.left.value === null &&
+            lastJoin.right.kind === "literal" &&
+            lastJoin.right.value === null
+          ) {
+            if (onCondition.kind === "condition" && onCondition.operator === "=") {
+              lastJoin.left = onCondition.left;
+              lastJoin.right = onCondition.right;
+            } else {
+              lastJoin.on = onCondition;
+            }
+          } else {
+            lastJoin.on = {
+              kind: "logical",
+              operator: "and",
+              left: {
+                kind: "condition",
+                operator: "=",
+                left: lastJoin.left,
+                right: lastJoin.right,
+              },
+              right: onCondition,
+            };
+            lastJoin.left = { kind: "literal", value: null };
+            lastJoin.right = { kind: "literal", value: null };
+          }
+        } else {
+          groupConditions.push(onCondition);
+        }
+        joins.push(...flattened);
         rightJoins += operand.rightJoins;
         continue;
       }
