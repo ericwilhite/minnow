@@ -83,6 +83,8 @@ function physicalToMergedJoinType(type: PhysicalType): MergedJoinType | undefine
       return { tag: "date" };
     case "timestamp":
       return { tag: type.zoned ? "timestamptz" : "timestamp" };
+    case "text":
+      return { tag: "text" };
     default:
       return undefined;
   }

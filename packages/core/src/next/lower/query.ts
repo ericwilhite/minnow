@@ -1212,8 +1212,14 @@ function lowerBlockBody(
   }
   const containsC11LoweredCast = (expr: unknown): boolean => {
     if (expr === null || typeof expr !== "object") return false;
+    if (Array.isArray(expr)) return expr.some(containsC11LoweredCast);
+    if (!("op" in expr) || typeof (expr as { readonly op?: unknown }).op !== "string") {
+      return Object.values(expr).some(containsC11LoweredCast);
+    }
     const se = expr as ScalarExpr;
     if (se.op === "cast" && isC11LoweredCast(se)) return true;
+    const tag = orderCastTagOf(se);
+    if (tag?.inner !== undefined && containsC11LoweredCast(tag.inner)) return true;
     const origin = orderOriginOf(se);
     if (origin !== undefined && containsC11LoweredCast(origin)) return true;
     switch (se.op) {
@@ -1248,6 +1254,24 @@ function lowerBlockBody(
     type.kind === "decimal" && type.precision === null && type.scale === null
       ? { kind: "float64" }
       : type;
+  const normalizeOrderOriginForC11 = (origin: unknown): unknown => {
+    if (origin === null || typeof origin !== "object") return origin;
+    if (Array.isArray(origin)) {
+      const mapped = origin.map(normalizeOrderOriginForC11);
+      return mapped.every((item, i) => item === origin[i]) ? origin : mapped;
+    }
+    if ("op" in origin && typeof (origin as { readonly op?: unknown }).op === "string") {
+      return normalizeForC11OrderCompare(origin as ScalarExpr);
+    }
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(origin)) {
+      const next = normalizeOrderOriginForC11(v);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : origin;
+  };
   const normalizeForC11OrderCompare = (expr: ScalarExpr): ScalarExpr => {
     const unfolded = unfoldedScalarExpr(expr);
     if (unfolded !== expr) return normalizeForC11OrderCompare(unfolded);
@@ -1255,6 +1279,17 @@ function lowerBlockBody(
     if (origin !== undefined && typeof origin === "object" && origin !== null && "op" in origin) {
       return normalizeForC11OrderCompare(origin as ScalarExpr);
     }
+    const attachMeta = (out: ScalarExpr): ScalarExpr => {
+      const tag = orderCastTagOf(expr);
+      const nextTagInner =
+        tag?.inner === undefined ? undefined : normalizeForC11OrderCompare(tag.inner);
+      const nextOrig = origin === undefined ? undefined : normalizeOrderOriginForC11(origin);
+      if (out === expr && nextTagInner === tag?.inner && nextOrig === origin) return out;
+      const tagged = out === expr ? { ...out } : out;
+      if (tag !== undefined) rememberOrderCastTag(tagged, tag.tag, nextTagInner);
+      if (nextOrig !== undefined) rememberOrderOrigin(tagged, nextOrig);
+      return tagged;
+    };
     if (expr.op === "cast") {
       if (isC11LoweredCast(expr)) return normalizeForC11OrderCompare(expr.input);
       if (
@@ -1267,49 +1302,55 @@ function lowerBlockBody(
         return normalizeForC11OrderCompare(expr.input);
       }
       const input = normalizeForC11OrderCompare(expr.input);
-      return input === expr.input ? expr : { ...expr, input };
+      return attachMeta(input === expr.input ? expr : { ...expr, input });
     }
     switch (expr.op) {
       case "column": {
         const type = normalizeC11Type(expr.type);
-        const out = type === expr.type ? expr : { ...expr, type };
-        if (out !== expr && origin !== undefined) rememberOrderOrigin(out, origin);
-        return out;
+        return attachMeta(type === expr.type ? expr : { ...expr, type });
       }
       case "call": {
         const args = expr.args.map(normalizeForC11OrderCompare);
         const type = normalizeC11Type(expr.type);
-        return type === expr.type && args.every((arg, i) => arg === expr.args[i])
-          ? expr
-          : { ...expr, args, type };
+        return attachMeta(
+          type === expr.type && args.every((arg, i) => arg === expr.args[i])
+            ? expr
+            : { ...expr, args, type },
+        );
       }
       case "and":
       case "or": {
         const args = expr.args.map(normalizeForC11OrderCompare);
-        return args.every((arg, i) => arg === expr.args[i]) ? expr : { ...expr, args };
+        return attachMeta(args.every((arg, i) => arg === expr.args[i]) ? expr : { ...expr, args });
       }
       case "not":
       case "isNull": {
         const arg = normalizeForC11OrderCompare(expr.arg);
-        return arg === expr.arg ? expr : { ...expr, arg };
+        return attachMeta(arg === expr.arg ? expr : { ...expr, arg });
       }
       case "compare":
       case "distinctFrom": {
         const left = normalizeForC11OrderCompare(expr.left);
         const right = normalizeForC11OrderCompare(expr.right);
-        return left === expr.left && right === expr.right ? expr : { ...expr, left, right };
+        return attachMeta(
+          left === expr.left && right === expr.right ? expr : { ...expr, left, right },
+        );
       }
       case "inList": {
         const arg = normalizeForC11OrderCompare(expr.arg);
         const list = expr.list.map(normalizeForC11OrderCompare);
-        return arg === expr.arg && list.every((item, i) => item === expr.list[i])
-          ? expr
-          : { ...expr, arg, list };
+        return attachMeta(
+          arg === expr.arg && list.every((item, i) => item === expr.list[i])
+            ? expr
+            : { ...expr, arg, list },
+        );
       }
       case "like": {
         const arg = normalizeForC11OrderCompare(expr.arg);
         const pattern = normalizeForC11OrderCompare(expr.pattern);
-        return arg === expr.arg && pattern === expr.pattern ? expr : { ...expr, arg, pattern };
+        return attachMeta(
+          arg === expr.arg && pattern === expr.pattern ? expr : { ...expr, arg, pattern },
+        );
       }
       case "case": {
         let changed = false;
@@ -1323,10 +1364,10 @@ function lowerBlockBody(
           expr.otherwise === null ? null : normalizeForC11OrderCompare(expr.otherwise);
         const type = normalizeC11Type(expr.type);
         if (otherwise !== expr.otherwise || type !== expr.type) changed = true;
-        return changed ? { ...expr, branches, otherwise, type } : expr;
+        return attachMeta(changed ? { ...expr, branches, otherwise, type } : expr);
       }
       default:
-        return expr;
+        return attachMeta(expr);
     }
   };
   const compareOrderExprList = (

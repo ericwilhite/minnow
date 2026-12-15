@@ -3822,6 +3822,10 @@ function copyScopedAliases(source: object, target: object): void {
 }
 
 const mergedJoinColumnsByJoin = new WeakMap<object, readonly string[]>();
+const mergedJoinExprsByJoin = new WeakMap<
+  object,
+  ReadonlyMap<string, { readonly alias: string; readonly expr: Expression }>
+>();
 
 /** Preserves the merged column list of a FULL USING/NATURAL join after `mergeJoinColumns`
  * rewrites it into an explicit `ON` condition so later correlation qualification still resolves
@@ -3834,9 +3838,32 @@ export function mergedJoinColumnsOf(join: JoinPlan): readonly string[] | undefin
   return mergedJoinColumnsByJoin.get(join);
 }
 
+/** Records the resolved merged-column owner alias and expression computed by `mergeJoinColumns`
+ * so later correlation qualification binds bare outer references to the same widened/coerced
+ * expression as the outer query block. */
+export function markMergedJoinExprs(
+  join: JoinPlan,
+  exprs: ReadonlyMap<string, { readonly alias: string; readonly expr: Expression }>,
+): void {
+  if (exprs.size > 0) mergedJoinExprsByJoin.set(join, exprs);
+}
+
+export function mergedJoinExprOf(
+  join: JoinPlan,
+  column: string,
+): { readonly alias: string; readonly expr: Expression } | undefined {
+  return mergedJoinExprsByJoin.get(join)?.get(column);
+}
+
 function copyMergedJoinColumns(source: object, target: object): void {
   const names = mergedJoinColumnsByJoin.get(source);
   if (names !== undefined) mergedJoinColumnsByJoin.set(target, [...names]);
+  const exprs = mergedJoinExprsByJoin.get(source);
+  if (exprs !== undefined) {
+    const copied = new Map<string, { readonly alias: string; readonly expr: Expression }>();
+    for (const [k, v] of exprs) copied.set(k, { alias: v.alias, expr: copyLowered(v.expr) });
+    mergedJoinExprsByJoin.set(target, copied);
+  }
 }
 
 const lateralColumnAliased = new WeakSet();
@@ -9381,7 +9408,16 @@ function sourceEffectiveColumns(
 }
 
 export type MergedJoinTypeTag =
-  "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "date" | "timestamp" | "timestamptz";
+  | "int2"
+  | "int4"
+  | "int8"
+  | "numeric"
+  | "float4"
+  | "float8"
+  | "date"
+  | "timestamp"
+  | "timestamptz"
+  | "text";
 
 export interface MergedJoinType {
   readonly tag: MergedJoinTypeTag;
@@ -9453,6 +9489,7 @@ function commonMergedJoinType(
   rightType: MergedJoinType | undefined,
 ): MergedJoinType | undefined {
   if (leftType === undefined || rightType === undefined) return undefined;
+  if (leftType.tag === "text" || rightType.tag === "text") return undefined;
   if (leftType.tag === rightType.tag) {
     const rf =
       leftType.tag === "numeric" &&
@@ -9486,6 +9523,7 @@ function widenMergedJoinType(
 ): MergedJoinType | undefined {
   if (leftType === undefined) return rightType;
   if (rightType === undefined) return leftType;
+  if (leftType.tag === "text" && rightType.tag === "text") return { tag: "text" };
   return commonMergedJoinType(leftType, rightType);
 }
 
@@ -9572,6 +9610,9 @@ function castExprForMergedType(expr: Expression, target: MergedJoinType): Expres
       break;
     case "timestamptz":
       targetLiteral = { kind: "literal", value: "datetime" };
+      break;
+    case "text":
+      targetLiteral = { kind: "literal", value: "string" };
       break;
   }
   return {
@@ -9792,6 +9833,7 @@ function inferMergedExpressionType(
         if (target.value === "datetime") {
           return { tag: target.timestamp === true ? "timestamp" : "timestamptz" };
         }
+        if (target.value === "string") return { tag: "text" };
       }
       return undefined;
     }
@@ -9827,35 +9869,110 @@ function inferMergedExpressionType(
       (t.tag === "int2" || t.tag === "int4" || t.tag === "int8" || t.tag === "numeric");
     const isInt2OrInt4Type = (t: MergedJoinType | undefined): t is MergedJoinType =>
       t !== undefined && (t.tag === "int2" || t.tag === "int4");
-    const isBoolOrNonStringExpr = (expr: Expression): boolean => {
-      if (expr.kind === "literal") return typeof expr.value === "boolean";
-      if (
-        expr.kind === "condition" ||
-        expr.kind === "logical" ||
-        expr.kind === "not" ||
-        expr.kind === "exists"
-      ) {
-        return true;
+    const isTextOrUnknownExpr = (expr: Expression | undefined, subDepth = 0): boolean => {
+      if (expr === undefined || subDepth > 8) return false;
+      if (isUntypedNullLiteral(expr)) return true;
+      const inferred = inferMergedExpressionType(expr, block, lookupCols, columnTypeOf, depth + 1);
+      if (inferred !== undefined) return inferred.tag === "text";
+      if (expr.kind === "case") {
+        const branchesOk = expr.branches.every((b) => isTextOrUnknownExpr(b.then, subDepth + 1));
+        const elseOk =
+          expr.otherwise === undefined || isTextOrUnknownExpr(expr.otherwise, subDepth + 1);
+        return branchesOk && elseOk;
+      }
+      if (expr.kind === "binary" && expr.operator === "||") {
+        return (
+          isTextOrUnknownExpr(expr.left, subDepth + 1) ||
+          isTextOrUnknownExpr(expr.right, subDepth + 1)
+        );
+      }
+      if (expr.kind === "subquery") {
+        const first = expr.block.select[0];
+        if (first === undefined) return false;
+        if (isUntypedNullLiteral(first.expression)) return true;
+        return (
+          inferMergedExpressionType(
+            first.expression,
+            expr.block,
+            lookupCols,
+            columnTypeOf,
+            depth + 1,
+          )?.tag === "text"
+        );
       }
       if (expr.kind === "call") {
-        if (expr.name === "ARRAY") return true;
-        if (expr.name === "CAST" && expr.arguments[1]?.kind === "literal") {
-          return expr.arguments[1].value !== "string";
+        const fn: string = expr.name;
+        if (
+          fn === "COALESCE" ||
+          fn === "NULLIF" ||
+          fn === "GREATEST" ||
+          fn === "LEAST" ||
+          fn === "MIN" ||
+          fn === "MAX"
+        ) {
+          return (
+            expr.arguments.length > 0 &&
+            expr.arguments.every((a) => isTextOrUnknownExpr(a, subDepth + 1))
+          );
         }
       }
       return false;
     };
-    const isNonTextArg = (index: number): boolean => {
+    const isTextOrUnknownArg = (index: number): boolean =>
+      isTextOrUnknownExpr(expression.arguments[index]);
+    const isArrayArg = (index: number): boolean => {
       const arg = expression.arguments[index];
-      if (arg === undefined) return true;
-      if (isUntypedNullLiteral(arg)) return false;
-      return (
-        isBoolOrNonStringExpr(arg) ||
-        inferArg(index) !== undefined ||
-        isIntervalExpression(arg) ||
-        isTimeExpression(arg)
-      );
+      if (arg === undefined) return false;
+      if (arg.kind === "call") {
+        const argName: string = arg.name;
+        if (argName === "ARRAY" || argName === "ARRAY_AGG") return true;
+        if (
+          arg.name === "CAST" &&
+          arg.arguments[1]?.kind === "literal" &&
+          typeof arg.arguments[1].value === "string" &&
+          arg.arguments[1].value.startsWith("array:")
+        ) {
+          return true;
+        }
+      }
+      return false;
     };
+    if (
+      callName === "UPPER" ||
+      callName === "LOWER" ||
+      callName === "INITCAP" ||
+      callName === "TRIM" ||
+      callName === "LTRIM" ||
+      callName === "RTRIM" ||
+      callName === "BTRIM" ||
+      callName === "SUBSTRING" ||
+      callName === "SUBSTR" ||
+      callName === "LEFT" ||
+      callName === "RIGHT" ||
+      callName === "LPAD" ||
+      callName === "RPAD" ||
+      callName === "REPEAT" ||
+      callName === "REPLACE" ||
+      callName === "REVERSE" ||
+      callName === "TRANSLATE" ||
+      callName === "CHR" ||
+      callName === "CONCAT" ||
+      callName === "CONCAT_WS" ||
+      callName === "SPLIT_PART" ||
+      callName === "REGEXP_REPLACE" ||
+      callName === "REGEXP_SUBSTR" ||
+      callName === "MD5" ||
+      callName === "ENCODE" ||
+      callName === "FORMAT" ||
+      callName === "TO_CHAR" ||
+      callName === "QUOTE_IDENT" ||
+      callName === "QUOTE_LITERAL" ||
+      callName === "QUOTE_NULLABLE" ||
+      callName === "STRING_AGG" ||
+      callName === "MINNOW_JSON_GET_TEXT"
+    ) {
+      return { tag: "text" };
+    }
     if (callName === "ABS") {
       if (expression.arguments.length !== 1) return undefined;
       const argType = inferArg(0);
@@ -9967,7 +10084,7 @@ function inferMergedExpressionType(
       return expression.arguments.length === 0 ? { tag: "float8" } : undefined;
     }
     if (callName === "DATE_PART" || callName === "EXTRACT") {
-      if (expression.arguments.length !== 2 || isNonTextArg(0)) return undefined;
+      if (expression.arguments.length !== 2 || !isTextOrUnknownArg(0)) return undefined;
       const targetArg = expression.arguments[1];
       if (targetArg === undefined) return undefined;
       const targetType = inferArg(1);
@@ -9995,10 +10112,12 @@ function inferMergedExpressionType(
       callName === "BIT_LENGTH" ||
       callName === "ASCII"
     ) {
-      return expression.arguments.length === 1 && !isNonTextArg(0) ? { tag: "int4" } : undefined;
+      return expression.arguments.length === 1 && isTextOrUnknownArg(0)
+        ? { tag: "int4" }
+        : undefined;
     }
     if (callName === "STRPOS" || callName === "INSTR" || callName === "POSITION") {
-      return expression.arguments.length === 2 && !isNonTextArg(0) && !isNonTextArg(1)
+      return expression.arguments.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
         ? { tag: "int4" }
         : undefined;
     }
@@ -10012,14 +10131,16 @@ function inferMergedExpressionType(
       callName === "ARRAY_LOWER" ||
       callName === "ARRAY_NDIMS"
     ) {
-      return !isNonTextArg(0) ? { tag: "int4" } : undefined;
+      return isArrayArg(0) ? { tag: "int4" } : undefined;
     }
     if (callName === "NEXTVAL" || callName === "CURRVAL") {
-      return expression.arguments.length === 1 && !isNonTextArg(0) ? { tag: "int8" } : undefined;
+      return expression.arguments.length === 1 && isTextOrUnknownArg(0)
+        ? { tag: "int8" }
+        : undefined;
     }
     if (callName === "SETVAL") {
       return (expression.arguments.length === 2 || expression.arguments.length === 3) &&
-        !isNonTextArg(0) &&
+        isTextOrUnknownArg(0) &&
         isExactNumericType(inferArg(1))
         ? { tag: "int8" }
         : undefined;
@@ -10036,7 +10157,7 @@ function inferMergedExpressionType(
         : undefined;
     }
     if (callName === "TO_DATE") {
-      return expression.arguments.length === 2 && !isNonTextArg(0) && !isNonTextArg(1)
+      return expression.arguments.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
         ? { tag: "date" }
         : undefined;
     }
@@ -10059,7 +10180,7 @@ function inferMergedExpressionType(
         return isNumericType(inferArg(0)) ? { tag: "timestamptz" } : undefined;
       }
       if (expression.arguments.length === 2) {
-        return !isNonTextArg(0) && !isNonTextArg(1) ? { tag: "timestamptz" } : undefined;
+        return isTextOrUnknownArg(0) && isTextOrUnknownArg(1) ? { tag: "timestamptz" } : undefined;
       }
       return undefined;
     }
@@ -10080,8 +10201,8 @@ function inferMergedExpressionType(
     if (callName === "DATE_TRUNC") {
       if (
         (expression.arguments.length !== 2 && expression.arguments.length !== 3) ||
-        isNonTextArg(0) ||
-        (expression.arguments.length === 3 && isNonTextArg(2))
+        !isTextOrUnknownArg(0) ||
+        (expression.arguments.length === 3 && !isTextOrUnknownArg(2))
       ) {
         return undefined;
       }
@@ -10114,7 +10235,8 @@ function inferMergedExpressionType(
         MERGED_NUMERIC_RANK[a.tag] !== undefined && MERGED_NUMERIC_RANK[b.tag] !== undefined;
       const bothTemporal =
         MERGED_TEMPORAL_RANK[a.tag] !== undefined && MERGED_TEMPORAL_RANK[b.tag] !== undefined;
-      if (!bothNumeric && !bothTemporal) return undefined;
+      const bothText = a.tag === "text" && b.tag === "text";
+      if (!bothNumeric && !bothTemporal && !bothText) return undefined;
       if (a.tag === "int2" || a.tag === "int4" || a.tag === "int8") {
         if (b.tag === "numeric") return withRuntimeFloat8("numeric", b.runtimeFloat8 === true);
         if (b.tag === "float4" || b.tag === "float8") return { tag: "float8" };
@@ -20264,6 +20386,10 @@ export function mergeJoinColumns(
       if (copyMeterActive()) chargeSlotArrays(names.map(() => index + 1));
       const leftAliases = joinLeftAliasesOf(join);
       const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
+      const perJoinMergedExprs = new Map<
+        string,
+        { readonly alias: string; readonly expr: Expression }
+      >();
       const owners = names.map((name) => {
         const list = ownersByCol.get(name) ?? [];
         const leftOwners = list.filter((entry) => leftSet === null || leftSet.has(entry.alias));
@@ -20337,11 +20463,16 @@ export function mergeJoinColumns(
             leftEntry.type = leftType;
           }
         }
+        perJoinMergedExprs.set(name, {
+          alias: leftEntry.alias,
+          expr: copyLowered(leftEntry.expr),
+        });
         if (conditions !== null) {
           conditions.push({ kind: "condition", operator: "=", left, right });
         }
         return { owner: leftOwnerSource, leftExpr: left, name };
       });
+      markMergedJoinExprs(join, perJoinMergedExprs);
       for (const col of joinCols) {
         if (mergedSet.has(col)) continue;
         const list = ownersByCol.get(col) ?? [];

@@ -190,6 +190,7 @@ export function canonicalizeRelForOrder(
     if (orig !== undefined) {
       rememberOrderOrigin(sOut, canonicalizeRelForOrder(orig, slotToOuter));
     }
+    if (isC11LoweredCast(sOrig)) markC11LoweredCast(sOut);
   }
   return out;
 }

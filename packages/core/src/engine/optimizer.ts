@@ -59,6 +59,7 @@ import {
   mapChildExpressions,
   isC11NumericCast,
   mergedJoinColumnsOf,
+  mergedJoinExprOf,
   mutationBaseExcludedJoinCount,
   orderVisibleOriginalAlias,
   parseQuantified,
@@ -400,15 +401,18 @@ function runJoinScopeAndCorrelation(
           }
           const leftIdx = existing.findIndex((owner) => leftSet === null || leftSet.has(owner));
           if (leftIdx >= 0) {
-            const surviving = existing[leftIdx] ?? source.alias;
+            const resolved = mergedJoinExprOf(join, column);
+            const surviving = resolved?.alias ?? existing[leftIdx] ?? source.alias;
             const leftExpr = existingExprs[leftIdx] ?? {
               kind: "column",
               reference: `${surviving}.${column}`,
             };
             const mergedExpr: Expression =
-              join.full === true
-                ? { kind: "call", name: "COALESCE", arguments: [leftExpr, rightExpr] }
-                : leftExpr;
+              resolved !== undefined
+                ? clonePlanTree(resolved.expr)
+                : join.full === true
+                  ? { kind: "call", name: "COALESCE", arguments: [leftExpr, rightExpr] }
+                  : leftExpr;
             const kept: string[] = [];
             const keptExprs: Expression[] = [];
             for (let idx = 0; idx < existing.length; idx++) {

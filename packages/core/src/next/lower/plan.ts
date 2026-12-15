@@ -422,6 +422,7 @@ export function mapOrderOrigin(value: unknown, f: (index: number) => number): un
     if (tag !== undefined) rememberOrderCastTag(sOut, tag.tag, nextTagInner);
     if (unf !== sOrig) rememberUnfoldedExpr(sOut, nextUnf);
     if (nextOrig !== undefined) rememberOrderOrigin(sOut, nextOrig);
+    if (isC11LoweredCast(sOrig)) markC11LoweredCast(sOut);
     return out;
   }
   return changed ? out : value;
