@@ -4584,6 +4584,34 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE",
           ["-9223372036854775808"],
         ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT ($2 OR t.id = 1) ORDER BY t.id",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT ($2 OR t.id = 1) ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON NOT ($2 OR t.id = 1) ORDER BY t.id",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT ($2 OR t.id = 1) ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE $2",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE $2",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE $2",
+          [-1, true],
+        ],
       ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -4637,7 +4665,17 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER)");
       await db.execute("INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)");
       await db.execute("CREATE TABLE pat_u (id INTEGER PRIMARY KEY, k INTEGER, v TEXT, pat TEXT)");
-      await db.execute("INSERT INTO pat_u VALUES (1, 1, 'abc', 'a\\\\')");
+      await db.execute("INSERT INTO pat_u VALUES (1, 1, 'abc', 'a\\')");
+      expect(await executeObjects(db, "SELECT length(pat)::int AS n FROM pat_u")).toEqual([
+        { n: 2 },
+      ]);
+      let directLikeCode: string | null = null;
+      try {
+        await db.execute("SELECT a.v FROM pat_u a WHERE a.v LIKE a.pat");
+      } catch (error) {
+        directLikeCode = (error as { sqlState?: string }).sqlState ?? "ERR";
+      }
+      expect(directLikeCode).toBe("22025");
       let negNotNullCode: string | null = null;
       try {
         await db.execute(
@@ -4670,6 +4708,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "SELECT t.id, s.v FROM t CROSS JOIN LATERAL (SELECT a.v FROM pat_u a WHERE a.k = t.id AND a.v LIKE a.pat ORDER BY a.id LIMIT $1) s",
           [0],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM (SELECT * FROM u ORDER BY x OFFSET $2) a WHERE a.k = t.id ORDER BY x LIMIT $1) s ON TRUE",
+          [0, -1],
         ],
         [
           "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id LIMIT 0) s",

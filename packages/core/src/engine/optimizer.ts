@@ -1271,7 +1271,7 @@ function decorrelateLateralSources(block: CompiledQuery): void {
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with other joins",
         );
       }
-      if (!isSafeParameterizedLateralBlock(derived)) {
+      if (!isSafeParameterizedLateralBlock(derived, inner)) {
         throw new TypeError(
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
         );
@@ -1357,15 +1357,16 @@ function decorrelateLateralSources(block: CompiledQuery): void {
     const isConstantNonTrueOn =
       original !== undefined &&
       (evalLateralOnTruthMask(original, createConstEvalMemo()) & LATERAL_ON_MAY_TRUE) === 0;
-    const zeroColOnConjuncts =
-      original === undefined
-        ? []
-        : splitLogicalAnd(original).filter(
-            (conjunct) =>
-              !expressionHasColumnReference(conjunct) &&
-              !expressionHasVolatileOrSequenceCall(conjunct) &&
-              !expressionHasSubqueryOrExists(conjunct),
-          );
+    const predicateExpressions: Expression[] = block.predicates.map((predicate) => ({
+      kind: "condition",
+      operator: predicate.operator,
+      left: predicate.left,
+      right: predicate.right,
+    }));
+    const zeroColOnConjuncts = [
+      ...(original === undefined ? [] : extractSafeZeroColConjuncts(original, false)),
+      ...predicateExpressions.flatMap((expr) => extractSafeZeroColConjuncts(expr, false)),
+    ];
     const zeroColOnGate: Expression | undefined =
       zeroColOnConjuncts.length === 0
         ? undefined
@@ -1525,11 +1526,47 @@ function evalLateralOnTruthMask(expression: Expression, memo: ConstEvalMemo): nu
   return LATERAL_ON_ANY;
 }
 
-function splitLogicalAnd(expression: Expression): Expression[] {
-  if (expression.kind === "logical" && expression.operator === "and") {
-    return [...splitLogicalAnd(expression.left), ...splitLogicalAnd(expression.right)];
+/**
+ * Extracts zero-column, evaluation-safe boolean conjuncts guaranteed to be required for
+ * `expression` (or `NOT expression` when `negated`) to evaluate to TRUE, using De Morgan's laws
+ * over `AND`, `OR`, and `NOT`.
+ */
+function extractSafeZeroColConjuncts(expression: Expression, negated: boolean): Expression[] {
+  if (
+    !expressionHasColumnReference(expression) &&
+    !expressionHasVolatileOrSequenceCall(expression) &&
+    !expressionHasSubqueryOrExists(expression) &&
+    isSafeParameterizedLateralExpr(expression)
+  ) {
+    return [
+      negated ? { kind: "not", operand: clonePlanTree(expression) } : clonePlanTree(expression),
+    ];
   }
-  return [expression];
+  if (expression.kind === "not") {
+    return extractSafeZeroColConjuncts(expression.operand, !negated);
+  }
+  if (
+    expression.kind === "condition" &&
+    expression.operator === "IS TRUE" &&
+    expression.right.kind === "literal" &&
+    expression.right.value === true &&
+    !negated
+  ) {
+    return extractSafeZeroColConjuncts(expression.left, false);
+  }
+  if (!negated && expression.kind === "logical" && expression.operator === "and") {
+    return [
+      ...extractSafeZeroColConjuncts(expression.left, false),
+      ...extractSafeZeroColConjuncts(expression.right, false),
+    ];
+  }
+  if (negated && expression.kind === "logical" && expression.operator === "or") {
+    return [
+      ...extractSafeZeroColConjuncts(expression.left, true),
+      ...extractSafeZeroColConjuncts(expression.right, true),
+    ];
+  }
+  return [];
 }
 
 function expressionHasColumnReference(expression: Expression): boolean {
@@ -1591,22 +1628,28 @@ function isSafeParameterizedLateralExpr(expression: Expression): boolean {
   }
 }
 
-function isSafeParameterizedLateralBlock(block: CompiledQuery): boolean {
-  for (const predicate of block.predicates) {
-    if (!SAFE_LATERAL_CONDITION_OPERATORS.has(predicate.operator)) return false;
+function isSafeParameterizedLateralBlock(derived: CompiledQuery, inner: CompiledQuery): boolean {
+  if (
+    inner.base.derived !== undefined ||
+    inner.base.windowed !== undefined ||
+    inner.joins.length > 0
+  ) {
+    return false;
   }
-  for (const predicate of block.having) {
-    if (!SAFE_LATERAL_CONDITION_OPERATORS.has(predicate.operator)) return false;
-  }
-  const state = { safe: true };
-  forEachBlockExpression(block, (expression) => {
-    if (state.safe && !isSafeParameterizedLateralExpr(expression)) state.safe = false;
-  });
-  if (!state.safe) return false;
-  forEachNestedBlock(block, (nested) => {
-    if (state.safe && !isSafeParameterizedLateralBlock(nested)) state.safe = false;
-  });
-  return state.safe;
+  const checkBlock = (block: CompiledQuery): boolean => {
+    for (const predicate of block.predicates) {
+      if (!SAFE_LATERAL_CONDITION_OPERATORS.has(predicate.operator)) return false;
+    }
+    for (const predicate of block.having) {
+      if (!SAFE_LATERAL_CONDITION_OPERATORS.has(predicate.operator)) return false;
+    }
+    const state = { safe: true };
+    forEachBlockExpression(block, (expression) => {
+      if (state.safe && !isSafeParameterizedLateralExpr(expression)) state.safe = false;
+    });
+    return state.safe;
+  };
+  return checkBlock(derived) && (derived === inner || checkBlock(inner));
 }
 
 /**
