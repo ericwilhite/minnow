@@ -1092,11 +1092,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   };
   const compilation = { parameters: plan.parameters, resolveCall };
 
+  const ftsBySlot =
+    plan.ftsParameters !== undefined && plan.ftsParameters.length > 0
+      ? new Map(plan.ftsParameters.map((mapping) => [mapping.slot, mapping]))
+      : null;
   const compiledInitPlans = plan.initPlans.map((entry) => {
     const referencedSet = new Set(collectRelParamSlots(entry.plan));
-    if (plan.ftsParameters !== undefined) {
-      for (const mapping of plan.ftsParameters) {
-        if (referencedSet.has(mapping.slot)) referencedSet.add(mapping.source);
+    if (ftsBySlot !== null) {
+      for (const slot of [...referencedSet]) {
+        const mapping = ftsBySlot.get(slot);
+        if (mapping !== undefined) referencedSet.add(mapping.source);
       }
     }
     const referencedSlots = [...referencedSet].sort((a, b) => a - b);
@@ -1113,21 +1118,24 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       if (parentSlot < plan.placeholderCount) subPlaceholderCount++;
     }
     const subClockSlot = plan.clockSlot !== null ? (slotMap.get(plan.clockSlot) ?? null) : null;
-    const subFtsParameters = plan.ftsParameters
-      ?.filter((mapping) => slotMap.has(mapping.slot))
-      .map((mapping) => ({
-        source: slotMap.get(mapping.source) ?? mapping.source,
-        slot: slotMap.get(mapping.slot) ?? mapping.slot,
-      }));
+    let subFtsParameters: Array<{ readonly source: number; readonly slot: number }> | undefined;
+    if (ftsBySlot !== null) {
+      for (const parentSlot of referencedSlots) {
+        const mapping = ftsBySlot.get(parentSlot);
+        if (mapping === undefined) continue;
+        (subFtsParameters ??= []).push({
+          source: slotMap.get(mapping.source) ?? mapping.source,
+          slot: slotMap.get(mapping.slot) ?? mapping.slot,
+        });
+      }
+    }
     const subPlan: PhysicalPlan = {
       root: remappedRoot,
       columns: entry.plan.output,
       parameters: subParameters,
       placeholderCount: subPlaceholderCount,
       clockSlot: subClockSlot,
-      ...(subFtsParameters && subFtsParameters.length > 0
-        ? { ftsParameters: subFtsParameters }
-        : {}),
+      ...(subFtsParameters !== undefined ? { ftsParameters: subFtsParameters } : {}),
       initPlans: [],
       catalogVersion: plan.catalogVersion,
       volatile: plan.volatile,
@@ -7110,7 +7118,16 @@ function runPureConstantValidation(
           foldExpr(expr, owner);
           collectExprColumns(expr, childUsed);
         }
-        walkRel(node.input, owner, childUsed, inExists);
+        // Only keep `inExists` across a column-passthrough projection wrapping this query's own
+        // DISTINCT / GROUP BY / ORDER BY; crossing any other SELECT projection enters the FROM /
+        // derived clause where nested derived OFFSET/DISTINCT/ORDER BY must not inherit `inExists`.
+        const nextInExists =
+          inExists &&
+          (node.input.op === "aggregate" ||
+            node.input.op === "distinct" ||
+            node.input.op === "sort") &&
+          node.exprs.every((e) => e.op === "column");
+        walkRel(node.input, owner, childUsed, nextInExists);
         return;
       }
       case "values":
@@ -7127,7 +7144,13 @@ function runPureConstantValidation(
         if (node.filter !== undefined && node.filter !== null) foldExpr(node.filter, owner);
         if (node.residual !== null) foldExpr(node.residual, owner);
         walkRel(node.left, owner, null, false);
-        walkRel(node.right, owner, null, isExistsMarkRight(node));
+        if (isExistsMarkRight(node) && node.right.op === "project") {
+          // Skip the synthetic `[literal(true)]` mark-probe wrapper so `inExists` starts at the
+          // EXISTS subquery itself and clears once its own target-list projection is crossed.
+          walkRel(node.right.input, owner, new Set<number>(), true);
+        } else {
+          walkRel(node.right, owner, null, false);
+        }
         return;
       case "aggregate":
         if (inExists && usedCols !== null && usedCols.size === 0 && node.aggregates.length === 0) {

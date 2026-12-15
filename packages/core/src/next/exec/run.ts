@@ -282,6 +282,7 @@ export class QueryRuntime {
   #parentInitRuntime: QueryRuntime | null = null;
   #inheritedSlotMap: readonly number[] = [];
   #inheritedInitLocalSlots: readonly number[] = [];
+  #ftsSlotSet: ReadonlySet<number> | null | undefined = undefined;
   #ownedParamSlots = false;
   #initPlanRels: Map<number, Rel> | null = null;
   #sharedInitPlanRels = false;
@@ -392,13 +393,18 @@ export class QueryRuntime {
   copyInitPlanValues(source: ReadonlyMap<number, InitPlanSlot>): void {
     for (const [slot, value] of source) this.#initPlanSlots.set(slot, value);
   }
+  #getFtsSlotSet(): ReadonlySet<number> | null {
+    if (this.#ftsSlotSet === undefined) {
+      const mappings = this.plan.ftsParameters;
+      this.#ftsSlotSet =
+        mappings !== undefined && mappings.length > 0 ? new Set(mappings.map((m) => m.slot)) : null;
+    }
+    return this.#ftsSlotSet;
+  }
   inheritInitPlans(parent: QueryRuntime, referencedSlots: readonly number[] = []): void {
     this.#parentInitRuntime = parent;
     this.#inheritedSlotMap = referencedSlots;
-    const ftsSlots =
-      parent.plan.ftsParameters === undefined
-        ? null
-        : new Set(parent.plan.ftsParameters.map((m) => m.slot));
+    const ftsSlots = parent.#getFtsSlotSet();
     const initLocals: number[] = [];
     for (let localSlot = 0; localSlot < referencedSlots.length; localSlot++) {
       const parentSlot = referencedSlots[localSlot];

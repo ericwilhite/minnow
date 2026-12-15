@@ -2795,10 +2795,12 @@ function isSinglePointLookupRel(rel: Rel): boolean {
   }
 }
 
-/** Count of top-level AND conjuncts across a scan/filter/project pipeline. */
-function filterConjunctCount(rel: Rel): number {
-  const countExpr = (expr: ScalarExpr): number =>
-    expr.op === "and" ? expr.args.reduce((acc, arg) => acc + countExpr(arg), 0) : 1;
+/** Count of top-level selective equality (`=`) conjuncts across a scan/filter/project pipeline. */
+function equalityConjunctCount(rel: Rel): number {
+  const countExpr = (expr: ScalarExpr): number => {
+    if (expr.op === "and") return expr.args.reduce((acc, arg) => acc + countExpr(arg), 0);
+    return expr.op === "compare" && expr.cmp === "=" ? 1 : 0;
+  };
   let total = 0;
   let cur: Rel = rel;
   for (;;) {
@@ -2918,7 +2920,7 @@ function joinUnits(
       (isSinglePointLookupRel(right.rel) &&
         isSimpleScanPipeline(left.rel) &&
         (minSourceOf(right.sources) < minSourceOf(left.sources) ||
-          (filterConjunctCount(left.rel) <= 1 && !hasDirectUniqueEqFilter(left.rel, builder)))));
+          (equalityConjunctCount(left.rel) <= 1 && !hasDirectUniqueEqFilter(left.rel, builder)))));
   return {
     rel: {
       op: "join",
