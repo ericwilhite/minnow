@@ -1467,12 +1467,36 @@ function decorrelateLateralSources(block: CompiledQuery): void {
 const GATE_TRUE: Expression = { kind: "literal", value: true };
 const GATE_FALSE: Expression = { kind: "literal", value: false };
 
+function isPureSafeGateExpr(expression: Expression): boolean {
+  switch (expression.kind) {
+    case "literal":
+    case "parameter":
+      return true;
+    case "not":
+      return isPureSafeGateExpr(expression.operand);
+    case "logical":
+      return isPureSafeGateExpr(expression.left) && isPureSafeGateExpr(expression.right);
+    case "condition":
+      return (
+        (expression.operator === "IS NULL" ||
+          expression.operator === "IS NOT NULL" ||
+          expression.operator === "IS DISTINCT FROM" ||
+          expression.operator === "IS NOT DISTINCT FROM" ||
+          expression.operator === "IS TRUE") &&
+        isPureSafeGateExpr(expression.left) &&
+        isPureSafeGateExpr(expression.right)
+      );
+    default:
+      return false;
+  }
+}
+
 function gateAnd(left: Expression, right: Expression): Expression {
-  if (
-    (left.kind === "literal" && left.value === false) ||
-    (right.kind === "literal" && right.value === false)
-  ) {
-    return GATE_FALSE;
+  if (left.kind === "literal" && left.value === false) return GATE_FALSE;
+  if (right.kind === "literal" && right.value === false) {
+    return isPureSafeGateExpr(left)
+      ? GATE_FALSE
+      : { kind: "logical", operator: "and", left, right: GATE_FALSE };
   }
   if (left.kind === "literal" && left.value === true) return right;
   if (right.kind === "literal" && right.value === true) return left;
@@ -1480,11 +1504,11 @@ function gateAnd(left: Expression, right: Expression): Expression {
 }
 
 function gateOr(left: Expression, right: Expression): Expression {
-  if (
-    (left.kind === "literal" && left.value === true) ||
-    (right.kind === "literal" && right.value === true)
-  ) {
-    return GATE_TRUE;
+  if (left.kind === "literal" && left.value === true) return GATE_TRUE;
+  if (right.kind === "literal" && right.value === true) {
+    return isPureSafeGateExpr(left)
+      ? GATE_TRUE
+      : { kind: "logical", operator: "or", left, right: GATE_TRUE };
   }
   if (left.kind === "literal" && left.value === false) return right;
   if (right.kind === "literal" && right.value === false) return left;
@@ -1524,6 +1548,37 @@ function constNullGate(expression: Expression, memo: ConstEvalMemo): Expression 
   }
   if (expression.kind === "binary") {
     return gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo));
+  }
+  if (expression.kind === "call") {
+    if (expression.name === "CAST") {
+      const [operand, target] = expression.arguments;
+      if (operand !== undefined && target?.kind === "literal" && typeof target.value === "string") {
+        const baseTarget = target.value.toLowerCase().split(/[:(]/)[0]?.trim() ?? "";
+        if (IMMUTABLE_GATE_CAST_TARGETS.has(baseTarget)) {
+          return constNullGate(operand, memo);
+        }
+      }
+      return GATE_FALSE;
+    }
+    if (expression.name === "COALESCE") {
+      return expression.arguments.reduce<Expression>(
+        (acc, arg) => gateAnd(acc, constNullGate(arg, memo)),
+        GATE_TRUE,
+      );
+    }
+    if (
+      (expression.name === "LENGTH" && expression.arguments.length === 1) ||
+      (IMMUTABLE_GATE_CALLS.has(expression.name) &&
+        expression.name !== "NULLIF" &&
+        expression.name !== "GREATEST" &&
+        expression.name !== "LEAST")
+    ) {
+      return expression.arguments.reduce<Expression>(
+        (acc, arg) => gateOr(acc, constNullGate(arg, memo)),
+        GATE_FALSE,
+      );
+    }
+    return GATE_FALSE;
   }
   if (expression.kind === "condition" && STRICT_COMPARISON_OPERATORS.has(expression.operator)) {
     return gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo));
@@ -1594,6 +1649,18 @@ function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalG
       f: GATE_FALSE,
       n: gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo)),
     };
+  }
+  if (expression.kind === "call" && expression.name === "COALESCE") {
+    let t: Expression = GATE_FALSE;
+    let f: Expression = GATE_FALSE;
+    let allPrevNull: Expression = GATE_TRUE;
+    for (const arg of expression.arguments) {
+      const g = constEvalGates(arg, memo);
+      t = gateOr(t, gateAnd(allPrevNull, g.t));
+      f = gateOr(f, gateAnd(allPrevNull, g.f));
+      allPrevNull = gateAnd(allPrevNull, g.n);
+    }
+    return { t, f, n: allPrevNull };
   }
   if (expression.kind === "logical" && expression.operator === "and") {
     const left = constEvalGates(expression.left, memo);
