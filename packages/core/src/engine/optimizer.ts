@@ -13261,9 +13261,10 @@ function isConstantFalsePredicate(predicate: Predicate, memo: ConstEvalMemo): bo
 }
 
 function expressionHasColumnOrParam(expression: Expression): boolean {
-  if (expression.kind === "column" || expression.kind === "parameter") return true;
-  if (expression.kind === "subquery" || expression.kind === "exists") return true;
-  return childExpressions(expression).some(expressionHasColumnOrParam);
+  const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "column" || expr.kind === "parameter") return true;
+  if (expr.kind === "subquery" || expr.kind === "exists") return true;
+  return childExpressions(expr).some(expressionHasColumnOrParam);
 }
 
 /**
@@ -13351,26 +13352,34 @@ function isPredicateSortSafeUncached(expression: Expression, memo: ConstEvalMemo
  */
 function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predicate[] {
   const memo = createConstEvalMemo();
-  let barrierIndex = -1;
+  let firstFalseIndex = -1;
+  let lastErrIndex = -1;
   for (let i = 0; i < predicates.length; i++) {
     const pred = predicates[i];
-    if (
-      pred !== undefined &&
-      (isConstantFalsePredicate(pred, memo) || isZeroColumnUncertainPredicate(pred, memo))
-    ) {
-      barrierIndex = i;
+    if (pred === undefined) continue;
+    if (isConstantFalsePredicate(pred, memo)) {
+      firstFalseIndex = i;
       break;
     }
+    if (hasConstantErrorCandidate(pred.left, memo) || hasConstantErrorCandidate(pred.right, memo)) {
+      lastErrIndex = i;
+    }
   }
+  if (lastErrIndex === -1) return [...predicates];
+  // Promote constant errors together with any preceding zero-column uncertain constants
+  // (e.g. `'x' LIKE 'x'`, `2 IN (1, 2)`) in their exact left-to-right SQL order ahead of
+  // row-dependent filters, so true constants still reach the error while false ones short-circuit.
   const promoted: Predicate[] = [];
   const rest: Predicate[] = [];
   for (let i = 0; i < predicates.length; i++) {
     const pred = predicates[i];
     if (pred === undefined) continue;
-    const beforeBarrier = barrierIndex === -1 || i < barrierIndex;
+    const withinWindow = i <= lastErrIndex && (firstFalseIndex === -1 || i < firstFalseIndex);
     if (
-      beforeBarrier &&
-      (hasConstantErrorCandidate(pred.left, memo) || hasConstantErrorCandidate(pred.right, memo))
+      withinWindow &&
+      (hasConstantErrorCandidate(pred.left, memo) ||
+        hasConstantErrorCandidate(pred.right, memo) ||
+        isZeroColumnUncertainPredicate(pred, memo))
     ) {
       promoted.push(pred);
     } else {
@@ -13383,34 +13392,48 @@ function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predi
 function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[] {
   if (predicates.length <= 1) return [...predicates];
   const memo = createConstEvalMemo();
-  // Match PostgreSQL `eval_const_expressions` left-to-right `AND` short-circuiting: a
-  // constant-FALSE (or unknown zero-column constant) predicate blocks promoting later constant
-  // errors ahead of it, while constant errors to its left still raise before it is reached.
+  // Match PostgreSQL `eval_const_expressions` left-to-right `AND` short-circuiting: promote
+  // constant errors and any preceding zero-column uncertain constants together at cost `-1`
+  // (preserving their left-to-right relative order via index tie-breaking) ahead of FALSE (`-0.5`)
+  // and row filters, while keeping predicates after FALSE unpromoted.
   let firstFalseIndex = -1;
-  let barrierIndex = -1;
+  let lastErrIndex = -1;
   for (let i = 0; i < predicates.length; i++) {
     const pred = predicates[i];
     if (pred === undefined) continue;
     if (isConstantFalsePredicate(pred, memo)) {
       firstFalseIndex = i;
-      if (barrierIndex === -1) barrierIndex = i;
       break;
     }
-    if (barrierIndex === -1 && isZeroColumnUncertainPredicate(pred, memo)) {
-      barrierIndex = i;
+    if (hasConstantErrorCandidate(pred.left, memo) || hasConstantErrorCandidate(pred.right, memo)) {
+      lastErrIndex = i;
     }
   }
   return predicates
-    .map((pred, index) => ({
-      pred,
-      index,
-      cost:
+    .map((pred, index) => {
+      const beforeFalse = firstFalseIndex === -1 || index < firstFalseIndex;
+      const promoteUncertain =
+        beforeFalse &&
+        lastErrIndex !== -1 &&
+        index < lastErrIndex &&
+        isZeroColumnUncertainPredicate(pred, memo);
+      const cost =
         index === firstFalseIndex
           ? -0.5
-          : predicateEvalCost(pred, memo, barrierIndex === -1 || index < barrierIndex),
-      fallible:
-        isPredicateSortSafe(pred.left, memo) && isPredicateSortSafe(pred.right, memo) ? 0 : 1,
-    }))
+          : promoteUncertain
+            ? -1
+            : predicateEvalCost(pred, memo, beforeFalse);
+      return {
+        pred,
+        index,
+        cost,
+        fallible:
+          cost === -1 ||
+          (isPredicateSortSafe(pred.left, memo) && isPredicateSortSafe(pred.right, memo))
+            ? 0
+            : 1,
+      };
+    })
     .sort((a, b) => a.cost - b.cost || a.fallible - b.fallible || a.index - b.index)
     .map((entry) => entry.pred);
 }

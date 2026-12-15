@@ -1113,6 +1113,9 @@ export function lowerFrom(
             deferred.push(part);
           else add(part);
         }
+      const initialInitSlots =
+        builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
+      promoteZeroSourceErrors(pool, initialInitSlots);
       const unitOf = (entry: Entry, extra: readonly Typed[]): Unit => {
         const initSlots =
           builder.initPlans.length === 0
@@ -1123,12 +1126,16 @@ export function lowerFrom(
         if (!entry.nullSupplied) {
           let priorZeroSource = false;
           let priorZeroBarrier = false;
+          let priorZeroMayBeFalse = false;
           for (const conjunct of pool) {
             if (!conjunct.used && conjunct.sources.size === 0) {
               priorZeroSource = true;
               const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
               if (analysis.mayError || analysis.value === false) {
                 priorZeroBarrier = true;
+              }
+              if (analysis.value === false || analysis.value === undefined) {
+                priorZeroMayBeFalse = true;
               }
               continue;
             }
@@ -1137,6 +1144,7 @@ export function lowerFrom(
               !priorZeroBarrier &&
               conjunct.sources.size === 1 &&
               conjunct.sources.has(entry.source) &&
+              !(priorZeroMayBeFalse && analyzeZeroSourceBool(conjunct.typed.expr).mayError) &&
               !(
                 (priorZeroSource || hasConstantFalse) &&
                 exprUsesInitPlan(conjunct.typed.expr, initSlots)
@@ -1572,6 +1580,18 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
       }
       return { value: sawUnknownWhen ? undefined : null, mayError: false };
     }
+    case "like": {
+      const a = analyzeZeroSourceBool(expr.arg);
+      const p = analyzeZeroSourceBool(expr.pattern);
+      return { value: undefined, mayError: a.mayError || p.mayError };
+    }
+    case "inList": {
+      if (analyzeZeroSourceBool(expr.arg).mayError) return { value: undefined, mayError: true };
+      for (const item of expr.list) {
+        if (analyzeZeroSourceBool(item).mayError) return { value: undefined, mayError: true };
+      }
+      return { value: undefined, mayError: false };
+    }
     default:
       return { value: undefined, mayError: true };
   }
@@ -1583,6 +1603,63 @@ function isConstantFalseExpr(expr: ScalarExpr): boolean {
     (expr.value.validity !== null ||
       (expr.value.data.layout === "bool" && expr.value.data.values[0] === 0))
   );
+}
+
+function isLiteralFalseExpr(expr: ScalarExpr): boolean {
+  return (
+    expr.op === "literal" &&
+    expr.value.validity === null &&
+    expr.value.data.layout === "bool" &&
+    expr.value.data.values[0] === 0
+  );
+}
+
+/**
+ * Promotes unused zero-source conjuncts up through the last zero-source error candidate before any
+ * constant-FALSE (or init-plan) barrier to the front of `pool`, preserving their exact left-to-right
+ * SQL order. Matches PostgreSQL's `eval_const_expressions` constant evaluation ahead of row filters
+ * and join matching while letting preceding FALSE/uncertain constants short-circuit naturally.
+ */
+function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number> | null): void {
+  let firstBarrierIdx = -1;
+  let lastErrIdx = -1;
+  for (let i = 0; i < pool.length; i++) {
+    const c = pool[i];
+    if (c === undefined || c.used || c.sources.size > 0) continue;
+    if (exprUsesInitPlan(c.typed.expr, initSlots)) {
+      firstBarrierIdx = i;
+      break;
+    }
+    const analysis = analyzeZeroSourceBool(c.typed.expr);
+    if (analysis.value === false) {
+      firstBarrierIdx = i;
+      break;
+    }
+    if (analysis.mayError) {
+      lastErrIdx = i;
+    }
+  }
+  if (lastErrIdx === -1) return;
+  const promoted: Conjunct[] = [];
+  const rest: Conjunct[] = [];
+  for (let i = 0; i < pool.length; i++) {
+    const c = pool[i];
+    if (c === undefined) continue;
+    const withinWindow = i <= lastErrIdx && (firstBarrierIdx === -1 || i < firstBarrierIdx);
+    if (
+      withinWindow &&
+      !c.used &&
+      c.sources.size === 0 &&
+      !exprUsesInitPlan(c.typed.expr, initSlots)
+    ) {
+      promoted.push(c);
+    } else {
+      rest.push(c);
+    }
+  }
+  if (promoted.length === 0) return;
+  pool.length = 0;
+  pool.push(...promoted, ...rest);
 }
 
 function exprUsesInitPlan(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
@@ -1625,12 +1702,26 @@ function exprUsesInitPlan(expr: ScalarExpr, initSlots: ReadonlySet<number> | nul
 function filterUnit(unit: Unit, conjuncts: readonly Typed[], builder: PlanBuilder): Unit {
   if (conjuncts.length === 0) return unit;
   const position = positionIn(unit.layout);
-  const ordered = conjuncts.some((c) => isConstantFalseExpr(c.expr))
-    ? [
-        ...conjuncts.filter((c) => isConstantFalseExpr(c.expr)),
-        ...conjuncts.filter((c) => !isConstantFalseExpr(c.expr)),
-      ]
-    : conjuncts;
+  let firstLiteralFalse = -1;
+  let hasPriorMayError = false;
+  for (let i = 0; i < conjuncts.length; i++) {
+    const c = conjuncts[i];
+    if (c === undefined) continue;
+    if (isLiteralFalseExpr(c.expr)) {
+      firstLiteralFalse = i;
+      break;
+    }
+    if (analyzeZeroSourceBool(c.expr).mayError) {
+      hasPriorMayError = true;
+    }
+  }
+  const ordered =
+    firstLiteralFalse !== -1 && !hasPriorMayError
+      ? [
+          ...conjuncts.filter((c) => isLiteralFalseExpr(c.expr)),
+          ...conjuncts.filter((c) => !isLiteralFalseExpr(c.expr)),
+        ]
+      : conjuncts;
   const predicate = andOf(
     ordered.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, position) })),
   );
@@ -1814,25 +1905,48 @@ function orderInner(
   // A conjunct whose sources one unit covers filters that unit, in pool order.
   const initSlots =
     builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
+  promoteZeroSourceErrors(pool, initSlots);
   const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
   const coveredBy: Typed[][] = units.map(() => []);
   let priorZeroSource = false;
   let priorZeroBarrier = false;
+  let priorZeroMayBeFalse = false;
+  let seenNonZero = false;
   for (const conjunct of pool) {
-    if (conjunct.used) continue;
+    if (conjunct.used) {
+      if (conjunct.sources.size > 0) seenNonZero = true;
+      continue;
+    }
     if (conjunct.sources.size === 0) {
       priorZeroSource = true;
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
       if (analysis.mayError || analysis.value === false) {
         priorZeroBarrier = true;
       }
+      if (analysis.value === false || analysis.value === undefined) {
+        priorZeroMayBeFalse = true;
+      }
+      if (units.length > 1 && !seenNonZero && !exprUsesInitPlan(conjunct.typed.expr, initSlots)) {
+        conjunct.used = true;
+        at(coveredBy, 0).push(conjunct.typed);
+      }
       continue;
     }
-    if (priorZeroBarrier) continue;
-    if ((priorZeroSource || hasConstantFalse) && exprUsesInitPlan(conjunct.typed.expr, initSlots))
+    if ((priorZeroSource || hasConstantFalse) && exprUsesInitPlan(conjunct.typed.expr, initSlots)) {
+      seenNonZero = true;
       continue;
+    }
     const unit = unitIndexCovering(conjunct.sources);
-    if (unit === undefined) continue;
+    if (
+      unit === undefined ||
+      (priorZeroBarrier && (units.length === 1 || unit !== 0)) ||
+      (priorZeroMayBeFalse &&
+        (units.length === 1 || unit !== 0) &&
+        analyzeZeroSourceBool(conjunct.typed.expr).mayError)
+    ) {
+      seenNonZero = true;
+      continue;
+    }
     conjunct.used = true;
     at(coveredBy, unit).push(conjunct.typed);
   }

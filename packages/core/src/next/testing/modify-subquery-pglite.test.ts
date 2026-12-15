@@ -2139,6 +2139,18 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE COALESCE(FALSE, TRUE) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN TRUE THEN FALSE ELSE ABS(1) = 1 END) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN FALSE THEN 1 / 0 = 0 ELSE FALSE END) AND b.v + c.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      // R80: true uncertain constants still reach later errors ahead of row filters, and
+      // leading zero-source errors run on ready[0] before nonmatching equijoins.
+      "UPDATE t SET v = (SELECT v FROM t WHERE 'x' LIKE 'x' AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE 2 IN (1, 2) AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 1 / 0 = 0 AND b.v = c.id) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 'x' LIKE 'x' AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.v WHERE NULL::boolean AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b WHERE 1 / 0 = 0 AND 'x' LIKE 'y' AND 2 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE b.id = t.id AND 'x' LIKE 'y' AND b.v = c.id AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE b.id = t.id AND 'x' LIKE 'x' AND b.v = c.id AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.v WHERE b.id = t.id AND 'x' LIKE 'y' AND b.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b LEFT JOIN t c ON b.id = c.id WHERE b.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
