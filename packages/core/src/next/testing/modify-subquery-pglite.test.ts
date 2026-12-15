@@ -5906,12 +5906,23 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT (SELECT row_number() OVER () AS "o.id" ORDER BY "o.id") FROM (SELECT 1 AS id) o',
         'SELECT (SELECT row_number() OVER () AS "o.id" FROM qv ORDER BY o.id, v LIMIT 1) FROM (SELECT 1 AS id) o',
         'SELECT (SELECT row_number() OVER () AS "o.id" ORDER BY o.missing) FROM (SELECT 1 AS id) o',
-        // Quoted single-part "o.id" must NOT be mistaken for qualified outer reference o.id
-        'SELECT (SELECT row_number() OVER (ORDER BY id) FROM (VALUES (1,2),(2,1)) b(id,"o.id") ORDER BY "o.id" LIMIT 1) FROM (SELECT 1 AS id) o',
-        'SELECT (SELECT row_number() OVER () ORDER BY "o.id") FROM (SELECT 1 AS id) o',
+        // Genuine outer reference to a quoted dotted column name must stay supported
+        'SELECT (SELECT "o.id") FROM (SELECT 7 AS "o.id") o',
       ];
       for (const sql of queries) {
         await runPair(sql);
+      }
+      // Quoted single-part "o.id" in windowed ORDER BY must NOT be hoisted as qualified outer o.id
+      for (const refusedSql of [
+        'SELECT (SELECT row_number() OVER (ORDER BY id) FROM (VALUES (1,2),(2,1)) b(id,"o.id") ORDER BY "o.id" LIMIT 1) FROM (SELECT 1 AS id) o',
+        'SELECT (SELECT row_number() OVER () ORDER BY "o.id") FROM (SELECT 1 AS id) o',
+      ]) {
+        await expect(
+          db.execute(refusedSql),
+          `must not hoist quoted "o.id": ${refusedSql}`,
+        ).rejects.toMatchObject({
+          sqlState: "0A000",
+        });
       }
     } finally {
       await db.close();

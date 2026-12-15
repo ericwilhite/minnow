@@ -15464,7 +15464,6 @@ function collectExpressionOutsideReferences(
 ): void {
   const visit = (expression: Expression): void => {
     if (expression.kind === "column") {
-      if (identifierSource(expression)?.parts.length === 1) return;
       const parts = expression.reference.split(".");
       const alias = parts[0];
       if (parts.length === 2 && alias !== undefined && !scope.has(alias)) {
