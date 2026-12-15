@@ -2337,6 +2337,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v::text LIKE '1!%' ESCAPE '!') >= FALSE AND (b.v::text LIKE '1!%' ESCAPE '#') <= TRUE AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v::text LIKE '1%' ESCAPE '!') >= FALSE AND (b.v::text LIKE '1%' ESCAPE '#') <= TRUE AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v::text ILIKE '1%' ESCAPE '!') >= FALSE AND (b.v::text ILIKE '1%' ESCAPE '#') <= TRUE AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
+      // R101 cases: preserve leading U+FEFF BOM in LIKE/ILIKE keys and fold trailing custom escapes to '\\'.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v::text LIKE '\uFEFF1%') >= FALSE AND (b.v::text LIKE '1%') <= TRUE AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v::text LIKE '9!' ESCAPE '!') >= FALSE AND (b.v::text LIKE '9#' ESCAPE '#') <= TRUE AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(

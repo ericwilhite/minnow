@@ -3035,9 +3035,12 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
     for (let i = 0; i < chars.length; i++) {
       const ch = chars[i] ?? "";
       if (ch === esc) {
-        if (i + 1 >= chars.length) return null;
-        out += `\\${chars[i + 1] ?? ""}`;
-        i += 1;
+        if (i + 1 >= chars.length) {
+          out += "\\";
+        } else {
+          out += `\\${chars[i + 1] ?? ""}`;
+          i += 1;
+        }
       } else if (ch === "\\") {
         out += "\\\\";
       } else {
@@ -3083,7 +3086,7 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
         ) {
           const s = expr.pattern.value.data.offsets[0] ?? 0;
           const e = expr.pattern.value.data.offsets[1] ?? s;
-          const rawPat = new TextDecoder().decode(expr.pattern.value.data.bytes.subarray(s, e));
+          const rawPat = UTF8_DECODER_KEEP_BOM.decode(expr.pattern.value.data.bytes.subarray(s, e));
           const normPat = normalizeLikePattern(rawPat, expr.escape);
           if (normPat !== null) {
             return `like:${expr.mode}:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation ?? null)}:norm(${exprKey(expr.arg)},${JSON.stringify(normPat)})`;
@@ -3201,7 +3204,7 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
         ) {
           const start = expr.pattern.value.data.offsets[0] ?? 0;
           const end = expr.pattern.value.data.offsets[1] ?? start;
-          const pattern = new TextDecoder().decode(
+          const pattern = UTF8_DECODER_KEEP_BOM.decode(
             expr.pattern.value.data.bytes.subarray(start, end),
           );
           matchSel = likeSelectivity(pattern, expr.escape, expr.mode === "ilike");
