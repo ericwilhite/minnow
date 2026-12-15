@@ -1,3 +1,7 @@
+import {
+  expressionSignatureWithIdentifiers,
+  hasExplicitOrderDirection,
+} from "../../engine/query.js";
 import { windowInputsOf } from "../../engine/window-inputs.js";
 import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
 /**
@@ -74,7 +78,7 @@ function int(value: number | bigint, type: PhysicalType): ScalarExpr {
 function signature(
   spec: WindowSpec,
   argument: RelColumn | null,
-): { fn: string; type: PhysicalType; nullable: boolean; big: boolean } {
+): { fn: string; type: PhysicalType; nullable: boolean; big: boolean; varchar?: true } {
   const name = RANKING[spec.name];
   if (name === undefined) throw unsupported("window", `window function ${spec.name.toLowerCase()}`);
   const arg = argument?.type ?? null;
@@ -113,9 +117,33 @@ function signature(
     const type = aggregateResult(name, [arg]);
     if (type === null)
       throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
-    if (arg.kind === "decimal") return { fn: name, type, nullable: true, big: false };
+    const outType: PhysicalType =
+      arg.kind === "decimal" || (arg.kind === "text" && arg.fixed !== true)
+        ? type
+        : arg.kind === "text" && arg.fixed === true
+          ? { kind: "text", fixed: true }
+          : arg;
+    return { fn: name, type: outType, nullable: true, big: argument?.big ?? false };
   }
-  return { fn: name, type: arg, nullable: true, big: argument?.big ?? false };
+  const valueType: PhysicalType =
+    arg.kind === "decimal"
+      ? baseType(arg)
+      : arg.kind === "text" && arg.fixed === true
+        ? { kind: "text", fixed: true }
+        : arg.kind === "text"
+          ? { kind: "text" }
+          : arg;
+  const keepVarchar =
+    arg.kind === "text" &&
+    arg.fixed !== true &&
+    (argument?.varchar === true || arg.maxLength !== undefined);
+  return {
+    fn: name,
+    type: valueType,
+    nullable: true,
+    big: argument?.big ?? false,
+    ...(keepVarchar ? { varchar: true as const } : {}),
+  };
 }
 
 function fallbackOf(
@@ -351,11 +379,34 @@ export function lowerWindowed(
         type: result.type,
       });
       results.set(spec, columns.length + added.length);
+      const innerExprs = inner.orderExprs;
+      const innerSelectByAlias = new Map(
+        windowed.block.select.map((item) => [item.alias, item.expression]),
+      );
+      const rawWindowKey = (alias: string): string => {
+        const input = innerSelectByAlias.get(alias);
+        return input === undefined ? alias : expressionSignatureWithIdentifiers(input);
+      };
+      const orderOrigin = {
+        __win: spec.name,
+        partition: spec.partitionAliases.map(rawWindowKey),
+        order: spec.orderAliases.map((o) => ({
+          expr: rawWindowKey(o.alias),
+          direction: o.direction,
+          explicitDir: hasExplicitOrderDirection(o),
+          nulls: o.nulls,
+        })),
+        arg: argumentIndex === null ? undefined : (innerExprs?.[argumentIndex] ?? argumentIndex),
+        extraArgs: args.slice(argument === null ? 0 : 1),
+        frame: spec.frame,
+      };
       added.push({
         name: spec.alias,
         type: result.type,
         nullable: result.nullable,
         big: result.big,
+        ...(result.varchar ? { varchar: true as const } : {}),
+        orderOrigin,
       });
     }
     columns = [...columns, ...added];
@@ -370,7 +421,10 @@ export function lowerWindowed(
     };
   }
   const visible: RelColumn[] = [
-    ...inner.columns,
+    ...inner.columns.map((col, index) => {
+      const origin = inner.orderExprs?.[index];
+      return origin === undefined ? col : { ...col, orderOrigin: origin };
+    }),
     ...windowed.windows.map((spec) => at(columns, results.get(spec) ?? -1)),
   ];
   const exprs = [

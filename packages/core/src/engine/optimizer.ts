@@ -58,6 +58,7 @@ import {
   mapChildExpressions,
   mergedJoinColumnsOf,
   mutationBaseExcludedJoinCount,
+  orderVisibleOriginalAlias,
   parseQuantified,
   recordDiscardedExists,
   recordedJoinScopesOf,
@@ -2023,8 +2024,25 @@ function replaceOuterReferences(
     predicate.right = rewrite(predicate.right);
   }
   block.groupBy = block.groupBy.map(rewrite);
+  const outerOrderAliases = new Set<string>();
+  for (const item of block.select) {
+    if (isAnonymousExpressionItem(item)) continue;
+    const original = orderVisibleOriginalAlias(item);
+    if (original !== undefined) {
+      outerOrderAliases.add(original);
+      continue;
+    }
+    const sep = item.alias.indexOf("\0");
+    outerOrderAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
+  }
   for (const order of block.orderBy) {
     if (isResolvedOrderTarget(order.expression)) continue;
+    if (order.expression.kind === "column") {
+      const idSrc = identifierSource(order.expression);
+      const isUnqualified =
+        idSrc !== undefined ? idSrc.parts.length === 1 : !order.expression.reference.includes(".");
+      if (isUnqualified && outerOrderAliases.has(order.expression.reference)) continue;
+    }
     order.expression = rewrite(order.expression);
   }
   for (const join of block.joins) {

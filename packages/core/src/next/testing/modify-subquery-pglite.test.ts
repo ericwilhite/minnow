@@ -4954,6 +4954,159 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS expression, 42 FROM qv b WHERE b.k = a.id ORDER BY "expression" DESC LIMIT 1) s',
           [],
         ],
+        // Duplicate wildcard output ambiguity vs USING/NATURAL merging
+        ['SELECT a."id" FROM (SELECT * FROM qv b JOIN qt t ON b.k = t.id) a ORDER BY 1', []],
+        ['SELECT a."id" FROM (SELECT b.*, t.* FROM qv b JOIN qt t USING (id)) a ORDER BY 1', []],
+        ['SELECT a."id" FROM (SELECT * FROM qv b JOIN qt t USING (id)) a ORDER BY 1', []],
+        ['SELECT a."k" FROM (SELECT * FROM qv b JOIN qt t USING (id)) a ORDER BY 1', []],
+        ['SELECT a."s" FROM (SELECT * FROM qv b JOIN qt t USING (id)) a ORDER BY 1', []],
+        ['SELECT "id" FROM qv b JOIN qt t USING (id) ORDER BY 1', []],
+        ['SELECT a."id" FROM (SELECT * FROM qv b NATURAL JOIN qt t) a ORDER BY 1', []],
+        ['SELECT a."id" FROM (SELECT id, id FROM qv) a ORDER BY 1', []],
+        [
+          'SELECT (SELECT b."id" FROM qv c LIMIT 1) FROM (SELECT * FROM qv x JOIN qt y ON x.k = y.id) b',
+          [],
+        ],
+        [
+          'SELECT (SELECT b."id" FROM qv c LIMIT 1) FROM (SELECT * FROM qv x JOIN qt y USING (id)) b',
+          [],
+        ],
+        // Authoritative lowerer type equivalence for NTILE, MIN/MAX, value windows, UNION, binary ops, CASE/COALESCE/NULLIF, subqueries, and error precedence
+        [
+          "SELECT ntile(2) OVER (ORDER BY id) AS x, (ntile(2) OVER (ORDER BY id))::integer AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT ntile(2) OVER (ORDER BY id) AS x, (ntile(2) OVER (ORDER BY id))::bigint AS x FROM qv ORDER BY x",
+          [],
+        ],
+        ["SELECT min(t) AS x, min(t)::varchar AS x FROM qt ORDER BY x", []],
+        ["SELECT min(t) AS x, min(t)::text AS x FROM qt ORDER BY x", []],
+        ["SELECT max(t) AS x, max(t)::varchar AS x FROM qt ORDER BY x", []],
+        ["SELECT max(t) AS x, max(t)::text AS x FROM qt ORDER BY x", []],
+        [
+          "SELECT min(v::numeric(4,1)) AS x, min(v::numeric(4,1))::numeric(4,1) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT min(v::numeric(4,1)) AS x, min(v::numeric(4,1))::numeric AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT first_value(v::numeric(4,1)) OVER (ORDER BY id) AS x, (first_value(v::numeric(4,1)) OVER (ORDER BY id))::numeric(4,1) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT first_value(v::numeric(4,1)) OVER (ORDER BY id) AS x, (first_value(v::numeric(4,1)) OVER (ORDER BY id))::numeric AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT first_value(t) OVER (ORDER BY id) AS x, (first_value(t) OVER (ORDER BY id))::varchar AS x FROM qt ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT first_value(t) OVER (ORDER BY id) AS x, (first_value(t) OVER (ORDER BY id))::text AS x FROM qt ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT lag(v::numeric(4,1)) OVER (ORDER BY id) AS x, (lag(v::numeric(4,1)) OVER (ORDER BY id))::numeric AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT lag(v::numeric(4,1)) OVER (ORDER BY id) AS x, (lag(v::numeric(4,1)) OVER (ORDER BY id))::numeric(4,1) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT lead(t) OVER (ORDER BY id) AS x, (lead(t) OVER (ORDER BY id))::varchar AS x FROM qt ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT lead(t) OVER (ORDER BY id) AS x, (lead(t) OVER (ORDER BY id))::text AS x FROM qt ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT v AS x, v::bigint AS x FROM (SELECT v FROM qv UNION ALL SELECT v::bigint FROM qv) q ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT v AS x, v::bigint AS x FROM (SELECT v::bigint AS v FROM qv UNION ALL SELECT v FROM qv) q ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT v AS x, v::integer AS x FROM (SELECT v FROM qv UNION ALL SELECT NULL) q ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT t AS x, t::varchar AS x FROM (SELECT t FROM qt UNION ALL SELECT s FROM qt) q ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT t AS x, t::text AS x FROM (SELECT t FROM qt UNION ALL SELECT s FROM qt) q ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT s AS x, s::text AS x FROM (SELECT s FROM qt UNION ALL SELECT t FROM qt) q ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT s AS x, s::varchar AS x FROM (SELECT s FROM qt UNION ALL SELECT t FROM qt) q ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT '2025-01-01'::date - '2024-01-01'::date AS x, ('2025-01-01'::date - '2024-01-01'::date)::integer AS x ORDER BY x",
+          [],
+        ],
+        ["SELECT v + NULL AS x, (v + NULL)::integer AS x FROM qv ORDER BY x", []],
+        ["SELECT v + '1' AS x, (v + '1')::integer AS x FROM qv ORDER BY x", []],
+        ["SELECT v AS x, v::int AS x FROM (SELECT v FROM qv) a(z) ORDER BY x", []],
+        ["SELECT COALESCE(t, s) AS x, COALESCE(t, s)::varchar AS x FROM qt ORDER BY x", []],
+        ["SELECT COALESCE(t, s) AS x, COALESCE(t, s)::text AS x FROM qt ORDER BY x", []],
+        ["SELECT COALESCE(s, t) AS x, COALESCE(s, t)::text AS x FROM qt ORDER BY x", []],
+        ["SELECT COALESCE(s, t) AS x, COALESCE(s, t)::varchar AS x FROM qt ORDER BY x", []],
+        [
+          "SELECT (CASE WHEN true THEN t ELSE s END) AS x, (CASE WHEN true THEN t ELSE s END)::text AS x FROM qt ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (CASE WHEN true THEN t ELSE s END) AS x, (CASE WHEN true THEN t ELSE s END)::varchar AS x FROM qt ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (CASE WHEN true THEN s ELSE t END) AS x, (CASE WHEN true THEN s ELSE t END)::varchar AS x FROM qt ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (CASE WHEN true THEN s ELSE t END) AS x, (CASE WHEN true THEN s ELSE t END)::text AS x FROM qt ORDER BY x",
+          [],
+        ],
+        ["SELECT NULLIF(t, 'z') AS x, NULLIF(t, 'z')::text AS x FROM qt ORDER BY x", []],
+        ["SELECT NULLIF(t, 'z') AS x, NULLIF(t, 'z')::varchar AS x FROM qt ORDER BY x", []],
+        [
+          "SELECT (SELECT t FROM qt LIMIT 1) AS x, (SELECT t FROM qt LIMIT 1)::varchar AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT t FROM qt LIMIT 1) AS x, (SELECT t FROM qt LIMIT 1)::text AS x ORDER BY x",
+          [],
+        ],
+        ["SELECT (1::text)::varchar AS x, 1::varchar AS x ORDER BY x", []],
+        ["SELECT s::varchar::text AS x, s AS x FROM qt ORDER BY x", []],
+        ["SELECT t::text::varchar AS x, t AS x FROM qt ORDER BY x", []],
+        ["SELECT (1 + 0)::bigint AS x, 1::bigint AS x ORDER BY x", []],
+        ["SELECT (1 + 0)::integer AS x, 1::integer AS x ORDER BY x", []],
+        ["SELECT (1 + 0)::integer AS x, 1 + 0 AS x ORDER BY x", []],
+        ["SELECT -1::bigint AS x, (-1)::bigint AS x ORDER BY x", []],
+        ["SELECT -(1::bigint) AS x, -1::bigint AS x ORDER BY x", []],
+        ["SELECT NULL AS x, NULL::text AS x ORDER BY x", []],
+        ["SELECT NULL AS x, NULL::integer AS x ORDER BY x", []],
+        ["SELECT 'a' AS x, 'a'::text AS x ORDER BY x", []],
+        ["SELECT 'a' AS x, 'a'::varchar AS x ORDER BY x", []],
+        ["SELECT '1'::varchar AS x, 1::varchar AS x ORDER BY x", []],
+        ["SELECT NULL::varchar AS x, ''::varchar AS x ORDER BY x", []],
+        ["SELECT min(v) AS x, min(qv.v) AS x FROM qv ORDER BY x", []],
+        ["SELECT min(v) AS x, min(v + 0) AS x FROM qv ORDER BY x", []],
+        ["SELECT t AS x, t::varchar AS x FROM qt GROUP BY t ORDER BY x", []],
+        ["SELECT t AS x, t::text AS x FROM qt GROUP BY t ORDER BY x", []],
       ];
       for (const [sql, params] of orderAliasDiffCases) {
         let pgErr: string | null = null;

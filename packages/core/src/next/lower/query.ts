@@ -24,10 +24,21 @@ import {
   isAnonymousExpressionItem,
   isResolvedOrderTarget,
   markAnonymousExpressionItem,
+  orderVisibleOriginalAlias,
 } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
-import { canImplicitlyCast, coerce, settle, type Typed } from "./coerce.js";
+import {
+  canImplicitlyCast,
+  coerce,
+  orderCastTagOf,
+  orderOriginOf,
+  rememberOrderCastTag,
+  rememberOrderOrigin,
+  settle,
+  unfoldedScalarExpr,
+  type Typed,
+} from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { nullLiteral } from "./literals.js";
 import {
@@ -72,6 +83,7 @@ interface AggregateDraft {
   readonly type: PhysicalType;
   readonly nullable: boolean;
   readonly big: boolean;
+  readonly varchar?: true;
   readonly filter?: Typed;
   readonly json?: AggregateCall["json"];
 }
@@ -104,6 +116,63 @@ function sameExpression(a: unknown, b: unknown): boolean {
     x.every(
       ([key, value]) =>
         Object.hasOwn(b, key) && sameExpression(value, (b as Record<string, unknown>)[key]),
+    )
+  );
+}
+
+/**
+ * PostgreSQL `findTargetlistEntrySQL92` equivalence for duplicate `ORDER BY` output aliases:
+ * preserves `text` ↔ `varchar` relabel tags, untyped literal tags, pre-fold expressions
+ * (`1 + 0` ≠ `1`, `-1::int` ≠ `(-1)::int`), and underlying window / aggregate origins.
+ */
+function sameOrderExpression(a: unknown, b: unknown): boolean {
+  if (a !== null && typeof a === "object" && b !== null && typeof b === "object") {
+    const sa = a as ScalarExpr;
+    const sb = b as ScalarExpr;
+    const tagA = orderCastTagOf(sa);
+    const tagB = orderCastTagOf(sb);
+    if (tagA !== undefined || tagB !== undefined) {
+      if (tagA?.tag !== tagB?.tag) return false;
+      if (
+        tagA !== undefined &&
+        tagB !== undefined &&
+        (tagA.inner !== undefined || tagB.inner !== undefined)
+      ) {
+        if (tagA.inner === undefined || tagB.inner === undefined) return false;
+        return sameOrderExpression(tagA.inner, tagB.inner);
+      }
+    }
+    const ua = unfoldedScalarExpr(sa);
+    const ub = unfoldedScalarExpr(sb);
+    if (ua !== sa || ub !== sb) return sameOrderExpression(ua, ub);
+    const oa = orderOriginOf(sa);
+    const ob = orderOriginOf(sb);
+    if (oa !== undefined || ob !== undefined) {
+      return sameOrderExpression(oa ?? sa, ob ?? sb);
+    }
+  }
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (
+      !ArrayBuffer.isView(a) ||
+      !ArrayBuffer.isView(b) ||
+      a.constructor !== b.constructor ||
+      a.byteLength !== b.byteLength
+    )
+      return false;
+    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
+      y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+    return true;
+  }
+  const x = Object.entries(a),
+    y = Object.entries(b);
+  return (
+    x.length === y.length &&
+    x.every(
+      ([key, value]) =>
+        Object.hasOwn(b, key) && sameOrderExpression(value, (b as Record<string, unknown>)[key]),
     )
   );
 }
@@ -265,6 +334,7 @@ function aggregateDraft(
       type: result,
       nullable: true,
       big: fn !== "percentile_cont" && value.big,
+      ...(fn !== "percentile_cont" && value.varchar ? { varchar: true as const } : {}),
     };
   }
   if (first === undefined)
@@ -315,16 +385,23 @@ function aggregateDraft(
     case "MIN":
     case "MAX": {
       const fn = name === "MIN" ? "min" : "max";
-      // PostgreSQL has no min / max over bool, json, jsonb or uuid (42883). The result keeps
-      // the argument's modifiers (a VARCHAR(n) column's min renders as the column does).
-      if (aggregateResult(fn, [type]) === null)
+      // PostgreSQL has no min / max over bool, json, jsonb or uuid (42883). Numeric drops its
+      // typmod (numeric(p,s) -> numeric) and varchar resolves to min/max(text).
+      const result = aggregateResult(fn, [type]);
+      if (result === null)
         throw new PlanningError(`function ${fn}(${type.kind}) does not exist`, "42883");
+      const outType: PhysicalType =
+        type.kind === "decimal" || (type.kind === "text" && type.fixed !== true)
+          ? result
+          : type.kind === "text" && type.fixed === true
+            ? { kind: "text", fixed: true }
+            : type;
       return {
         fn,
         args: [arg],
         distinct,
         orderBy: [],
-        type,
+        type: outType,
         nullable: true,
         big: arg.big,
       };
@@ -535,17 +612,36 @@ class Grouping {
   #aggregateColumn(position: number): Typed {
     const draft = this.aggregates[position];
     if (draft === undefined) throw new PlanningError("aggregate vanished", "XX000");
+    const expr = column(this.keys.length + position, draft.type);
+    rememberOrderOrigin(expr, {
+      __agg: draft.fn,
+      args: draft.args.map((arg) => arg.expr),
+      distinct: draft.distinct,
+      filter: draft.filter?.expr,
+      orderBy: draft.orderBy.map((o) => ({
+        expr: o.typed.expr,
+        direction: o.direction,
+        nulls: o.nulls,
+      })),
+      json: draft.json,
+    });
     return {
-      expr: column(this.keys.length + position, draft.type),
+      expr,
       nullable: draft.nullable,
       big: draft.big,
+      ...(draft.varchar ? { varchar: true as const } : {}),
     };
   }
 
   #keyColumn(position: number): Typed {
     const key = this.keys[position];
     if (key === undefined) throw new PlanningError("group key vanished", "XX000");
-    return { expr: column(position, key.expr.type), nullable: key.nullable, big: key.big };
+    return {
+      expr: column(position, key.expr.type),
+      nullable: key.nullable,
+      big: key.big,
+      ...(key.varchar ? { varchar: true as const } : {}),
+    };
   }
 
   /** The scope of expressions over the grouped rows (HAVING, the select list, ORDER BY). */
@@ -751,7 +847,12 @@ export function installSubqueries(builder: PlanBuilder): void {
     if (request.kind === "quantified")
       throw unsupported("correlatedSubquery", "IN / ANY / ALL over a subquery here");
     const inner = lowerBlock(request.block, builder, uncorrelated);
-    return request.kind === "scalar" ? builder.initPlan(inner) : builder.existsInitPlan(inner);
+    if (request.kind === "scalar") {
+      const init = builder.initPlan(inner);
+      rememberOrderOrigin(init.expr, { __subquery: encodeQueryIdentity(request.block) });
+      return init;
+    }
+    return builder.existsInitPlan(inner);
   };
 }
 
@@ -896,6 +997,12 @@ export function lowerBlock(
   validateDiscardedExists(discardedExistsOf(block), from.scope, builder, outer);
   const source = from.scope;
   const select = expandWildcards(block.select, from, block);
+  const baseAlias = (item: (typeof select)[number]): string => {
+    const original = orderVisibleOriginalAlias(item);
+    if (original !== undefined) return original;
+    const sep = item.alias.indexOf(NUL);
+    return sep > 0 ? item.alias.slice(0, sep) : item.alias;
+  };
   const lowerWhere = () =>
     block.predicates.map((predicate) => asBool(lowerPredicate(predicate, source, state), state));
   const lowerHaving = (scope: Scope) =>
@@ -917,12 +1024,9 @@ export function lowerBlock(
         expression.kind === "column" &&
         (isResolvedOrderTarget(expression) ||
           isMinted(expression.reference) ||
-          select.some((item) => {
-            if (isAnonymousExpressionItem(item)) return false;
-            const sep = item.alias.indexOf(NUL);
-            const base = sep > 0 ? item.alias.slice(0, sep) : item.alias;
-            return base === expression.reference;
-          }));
+          select.some(
+            (item) => !isAnonymousExpressionItem(item) && baseAlias(item) === expression.reference,
+          ));
       if (!isOutputTarget) lowerExpression(expression, scope, state);
     }
   }
@@ -962,11 +1066,16 @@ export function lowerBlock(
       typed.pending?.kind === "param" &&
       builder.parameters.type(typed.pending.index) === null,
   );
-  const items: Collated[] = raw.map((typed, index) =>
-    unknown[index] === true
-      ? { expr: nullLiteral({ kind: "text" }), nullable: true, big: false }
-      : settle(typed, builder.parameters),
-  );
+  const items: Collated[] = raw.map((typed, index) => {
+    if (unknown[index] === true) {
+      const expr = nullLiteral({ kind: "text" });
+      rememberOrderCastTag(expr, "unknown");
+      return { expr, nullable: true, big: false };
+    }
+    const settled = settle(typed, builder.parameters);
+    if (typed.pending !== undefined) rememberOrderCastTag(settled.expr, "unknown");
+    return settled;
+  });
   // Unknown-typed constants and parameters a set operation still resolves.
   const pending = raw.map((typed, index) =>
     typed.pending?.kind === "null" || typed.pending?.kind === "text" || unknown[index] === true
@@ -974,10 +1083,6 @@ export function lowerBlock(
       : undefined,
   );
   const names = select.map((item) => item.alias);
-  const baseAlias = (alias: string): string => {
-    const sep = alias.indexOf(NUL);
-    return sep > 0 ? alias.slice(0, sep) : alias;
-  };
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
   const hidden: Collated[] = [];
   const order = block.orderBy.map((entry) => {
@@ -997,7 +1102,7 @@ export function lowerBlock(
           for (let i = 0; i < select.length; i++) {
             const item = select[i];
             if (item === undefined || isAnonymousExpressionItem(item)) continue;
-            if (baseAlias(item.alias) === expression.reference) matches.push(i);
+            if (baseAlias(item) === expression.reference) matches.push(i);
           }
           if (matches.length === 1 && matches[0] !== undefined) {
             position = matches[0];
@@ -1007,7 +1112,7 @@ export function lowerBlock(
               (idx) =>
                 first !== undefined &&
                 items[idx] !== undefined &&
-                sameExpression(first.expr, items[idx].expr),
+                sameOrderExpression(first.expr, items[idx].expr),
             );
             if (!allSame) {
               throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
@@ -1090,6 +1195,7 @@ export function lowerBlock(
     type: item.expr.type,
     nullable: item.nullable,
     big: item.big,
+    ...(item.varchar ? { varchar: true as const } : {}),
     ...(item.record ? { record: true as const } : {}),
     ...(item.collation === undefined ? {} : { collation: item.collation }),
   }));
@@ -1162,6 +1268,7 @@ export function lowerBlock(
     rows: limited,
     pointRead: base.pointRead && grouping === null && order.length === 0,
     ...(pending.some((typed) => typed !== undefined) ? { pending } : {}),
+    orderExprs: items.map((item) => item.expr),
   };
 }
 

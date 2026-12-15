@@ -34,6 +34,47 @@ import {
   textLiteral,
 } from "./literals.js";
 
+export interface OrderCastTag {
+  readonly tag: "text" | "varchar" | "unknown";
+  readonly inner?: ScalarExpr;
+}
+
+const unfoldedExprByFolded = new WeakMap<ScalarExpr, ScalarExpr>();
+const orderCastTagByExpr = new WeakMap<ScalarExpr, OrderCastTag>();
+const orderOriginByExpr = new WeakMap<ScalarExpr, unknown>();
+
+/** Records the pre-constant-folding ScalarExpr so ORDER BY alias matching sees `1 + 0` != `1`. */
+export function rememberUnfoldedExpr(folded: ScalarExpr, original: ScalarExpr): void {
+  unfoldedExprByFolded.set(folded, original);
+}
+
+/** Returns the pre-constant-folding ScalarExpr when folded, else `expr`. */
+export function unfoldedScalarExpr(expr: ScalarExpr): ScalarExpr {
+  return unfoldedExprByFolded.get(expr) ?? expr;
+}
+
+/** Records a PostgreSQL `text` ↔ `varchar` relabel or untyped-literal tag for ORDER BY matching. */
+export function rememberOrderCastTag(
+  expr: ScalarExpr,
+  tag: "text" | "varchar" | "unknown",
+  inner?: ScalarExpr,
+): void {
+  orderCastTagByExpr.set(expr, inner === undefined ? { tag } : { tag, inner });
+}
+
+export function orderCastTagOf(expr: ScalarExpr): OrderCastTag | undefined {
+  return orderCastTagByExpr.get(expr);
+}
+
+/** Records the underlying window/aggregate/pass-through origin of a synthetic column reference. */
+export function rememberOrderOrigin(expr: ScalarExpr, origin: unknown): void {
+  orderOriginByExpr.set(expr, origin);
+}
+
+export function orderOriginOf(expr: ScalarExpr): unknown {
+  return orderOriginByExpr.get(expr);
+}
+
 /**
  * A lowered expression. `pending` marks a value whose type the context decides (PostgreSQL's
  * `unknown`): a string constant, a bare NULL, or a placeholder not yet typed by its position.
@@ -42,6 +83,8 @@ import {
 export interface Typed {
   /** Internal composite rendered as JSON bytes only for a later JSON consumer. */
   readonly record?: true;
+  /** PostgreSQL `varchar` (OID 1043) vs `text` (OID 25) distinction for ORDER BY cast matching. */
+  readonly varchar?: true;
   readonly expr: ScalarExpr;
   readonly nullable: boolean;
   /** Renders as a JS bigint (ruling R17.1; lower/result.ts). */
@@ -625,18 +668,32 @@ export function coerce(
   // Fold an integer constant into an integer, numeric or float type it fits exactly.
   const value = integerLiteralValue(typed.expr);
   if (value !== null) {
+    const rawUnfolded = unfoldedScalarExpr(typed.expr);
+    const keepUnfolded = (folded: ScalarExpr): ScalarExpr => {
+      if (rawUnfolded !== typed.expr) {
+        rememberUnfoldedExpr(
+          folded,
+          castTo(rawUnfolded, type, context === "assignment", context === "implicit"),
+        );
+      }
+      return folded;
+    };
     if (
       type.kind === "int64" ||
       type.kind === "int32" ||
       (type.kind === "decimal" && type.scale === null)
     ) {
       const folded = integerLiteral(value, type);
-      if (folded !== null) return { expr: folded, nullable: false, big };
+      if (folded !== null) return { expr: keepUnfolded(folded), nullable: false, big };
     } else if (
       (type.kind === "float64" || type.kind === "float32") &&
       Number.isSafeInteger(Number(value))
     )
-      return { expr: floatLiteral(Number(value), type), nullable: false, big: false };
+      return {
+        expr: keepUnfolded(floatLiteral(Number(value), type)),
+        nullable: false,
+        big: false,
+      };
   }
   return {
     expr: castTo(typed.expr, type, context === "assignment", context === "implicit"),

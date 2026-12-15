@@ -35,6 +35,7 @@ import { viewSources } from "./view-sources.js";
  *   parameter slots; `memoize` unless the subquery is volatile.
  * - An uncorrelated scalar subquery is an init plan (query.ts `installSubqueries`).
  */
+import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import { FullTextScope } from "./fts.js";
 import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
 import { seriesArgumentCount } from "../../engine/series-sources.js";
@@ -46,7 +47,15 @@ import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
 import { accessPath, selectivityOf } from "./access-path.js";
-import { baseType, coerce, commonType, comparisonType, settle, type Typed } from "./coerce.js";
+import {
+  baseType,
+  coerce,
+  commonType,
+  comparisonType,
+  rememberOrderOrigin,
+  settle,
+  type Typed,
+} from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   asBool,
@@ -121,6 +130,8 @@ type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
 interface Resolved {
   readonly label?: string;
   readonly record?: true;
+  readonly varchar?: true;
+  readonly orderOrigin?: unknown;
   readonly local: number;
   readonly type: PhysicalType;
   readonly nullable: boolean;
@@ -196,6 +207,8 @@ function relationEntry(
           type: found.type,
           nullable: found.nullable,
           big: found.big,
+          ...(found.varchar ? { varchar: true as const } : {}),
+          ...(found.orderOrigin === undefined ? {} : { orderOrigin: found.orderOrigin }),
           ...(found.record ? { record: true as const } : {}),
           ...(found.collation === undefined ? {} : { collation: found.collation }),
         };
@@ -246,6 +259,12 @@ function tableEntry(
 ): Entry {
   const read = new TableRead(table, alias);
   let fields: typeof table.columns | null = null;
+  const isVarcharDef = (def: TableDef["columns"][number]): boolean => {
+    if (def.type.kind !== "text" || def.type.fixed === true) return false;
+    if (def.type.maxLength !== undefined) return true;
+    const decl = def.declared.declaredTypeName?.toLowerCase();
+    return decl === "varchar" || decl === "character varying";
+  };
   return {
     source,
     kind,
@@ -261,6 +280,7 @@ function tableEntry(
         type: def.type,
         nullable: def.nullable,
         big: def.type.kind === "int64",
+        ...(isVarcharDef(def) ? { varchar: true as const } : {}),
       };
     },
     field: (ordinal) => {
@@ -273,6 +293,7 @@ function tableEntry(
             type: def.type,
             nullable: def.nullable,
             big: def.type.kind === "int64",
+            ...(isVarcharDef(def) ? { varchar: true as const } : {}),
           };
     },
     names: () => table.columns.map((def) => def.name),
@@ -421,13 +442,18 @@ export function lowerFrom(
       throw new PlanningError(`relation "${source.table}" does not exist`, "42P01");
     return tableEntry(id, kind, nullSupplied, table, source.alias, builder);
   });
-  const typedOf = (entry: Entry, found: Resolved): Typed => ({
-    expr: column(virtual(entry.source, found.local), found.type),
-    nullable: found.nullable || entry.nullSupplied,
-    big: found.big,
-    ...(found.record ? { record: true as const } : {}),
-    ...(found.collation === undefined ? {} : { collation: found.collation }),
-  });
+  const typedOf = (entry: Entry, found: Resolved): Typed => {
+    const expr = column(virtual(entry.source, found.local), found.type);
+    if (found.orderOrigin !== undefined) rememberOrderOrigin(expr, found.orderOrigin);
+    return {
+      expr,
+      nullable: found.nullable || entry.nullSupplied,
+      big: found.big,
+      ...(found.varchar ? { varchar: true as const } : {}),
+      ...(found.record ? { record: true as const } : {}),
+      ...(found.collation === undefined ? {} : { collation: found.collation }),
+    };
+  };
   const attachments: Attachment[] = [];
 
   const rowMarkers = new Set<number>();
@@ -536,7 +562,11 @@ export function lowerFrom(
     state.volatile ||= wasVolatile;
     if (request.kind !== "exists" && inner.columns.length !== 1)
       throw new PlanningError("subquery must return only one column", "42601");
-    if (request.kind === "scalar" && bindings.length === 0) return builder.initPlan(inner);
+    if (request.kind === "scalar" && bindings.length === 0) {
+      const init = builder.initPlan(inner);
+      rememberOrderOrigin(init.expr, { __subquery: encodeQueryIdentity(request.block) });
+      return init;
+    }
     const id = builder.source();
     const innerColumn = inner.columns[0];
     let innerRel = inner.rel;
@@ -582,6 +612,7 @@ export function lowerFrom(
             type: innerColumn?.type ?? { kind: "text" },
             nullable: true,
             big: innerColumn?.big ?? false,
+            ...(innerColumn?.varchar ? { varchar: true as const } : {}),
           }
         : {
             name: mint("subquery"),
@@ -4028,11 +4059,28 @@ export function lowerSetOperation(
     };
     const left = conform(acc);
     const right = conform(next);
-    const columns = left.columns.map((col, position) => ({
-      ...col,
-      nullable: col.nullable || (right.columns[position]?.nullable ?? true),
-      big: col.big || (right.columns[position]?.big ?? false),
-    }));
+    const columns = left.columns.map((col, position) => {
+      const leftSide = side(acc, position);
+      const rightSide = side(next, position);
+      const firstKnown =
+        leftSide.pending === undefined
+          ? acc.columns[position]
+          : rightSide.pending === undefined
+            ? next.columns[position]
+            : undefined;
+      const isVarchar =
+        col.type.kind === "text" &&
+        col.type.fixed !== true &&
+        (col.type.maxLength !== undefined || firstKnown?.varchar === true);
+      const { varchar: _ignored, ...baseCol } = col;
+      void _ignored;
+      return {
+        ...baseCol,
+        nullable: col.nullable || (right.columns[position]?.nullable ?? true),
+        big: col.big || (right.columns[position]?.big ?? false),
+        ...(isVarchar ? { varchar: true as const } : {}),
+      };
+    });
     const [kind, all] = op.split(" ") as ["union" | "intersect" | "except", string | undefined];
     // Every set operation but UNION ALL compares rows, and json has no equality operator.
     if (

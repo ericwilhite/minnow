@@ -18,6 +18,10 @@ import type { OuterResolver } from "./from.js";
 /** An output column of a lowered relation, with what result descriptors need. */
 export interface RelColumn {
   readonly record?: true;
+  /** PostgreSQL `varchar` (OID 1043) vs `text` (OID 25) distinction for ORDER BY cast matching. */
+  readonly varchar?: true;
+  /** Underlying window/pass-through expression identity for ORDER BY alias disambiguation. */
+  readonly orderOrigin?: unknown;
   readonly name: string;
   /** SQL display label; name remains the unique internal binding identity. */
   readonly label?: string;
@@ -39,6 +43,8 @@ export interface LoweredRel {
    * A set operation resolves it against the other side (lower/from.ts `lowerSetOperation`).
    */
   readonly pending?: ReadonlyArray<Typed | undefined>;
+  /** Pre-remap lowered select expressions of a query block (used for windowed ORDER BY matching). */
+  readonly orderExprs?: readonly ScalarExpr[];
 }
 
 /**
@@ -137,7 +143,12 @@ export class PlanBuilder {
         output: [{ name: only.name, type: only.type, nullable: true }],
       },
     });
-    return { expr: { op: "param", slot, type: only.type }, nullable: true, big: only.big };
+    return {
+      expr: { op: "param", slot, type: only.type },
+      nullable: true,
+      big: only.big,
+      ...(only.varchar ? { varchar: true as const } : {}),
+    };
   }
   /** An uncorrelated EXISTS as an init plan: `count(*) > 0` over one row of the subquery. */
   existsInitPlan(inner: LoweredRel): Typed {

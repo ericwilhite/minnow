@@ -18,7 +18,7 @@ import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
-import { isAggregateCall, isUnaryMinus } from "../../engine/query.js";
+import { isAggregateCall, isUnaryMinus, isUnboundedVarcharNode } from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
 import { timestampLiteralSources } from "../../date-value.js";
 import { parseDate, parseIntervalFields, timestampFromDate } from "../temporal.js";
@@ -32,6 +32,8 @@ import {
   listCommonType,
   nameOf,
   operandName,
+  rememberOrderCastTag,
+  rememberUnfoldedExpr,
   resolveFunction,
   settle,
   type ParameterTypes,
@@ -499,10 +501,23 @@ export function callFunction(
     args: coerced.map((arg) => arg.expr),
     type: resolved.result,
   };
+  const folded = foldConstant(expr);
+  if (folded !== null) rememberUnfoldedExpr(folded, expr);
+  const firstKnown =
+    (fn === "coalesce" || fn === "greatest" || fn === "least") &&
+    resolved.result.kind === "text" &&
+    resolved.result.fixed !== true
+      ? args.find((arg) => arg.pending === undefined)
+      : undefined;
+  const preserveVarchar =
+    firstKnown?.expr.type.kind === "text" &&
+    firstKnown.expr.type.fixed !== true &&
+    (firstKnown.varchar === true || firstKnown.expr.type.maxLength !== undefined);
   return {
-    expr: foldConstant(expr) ?? expr,
+    expr: folded ?? expr,
     nullable: nullable ?? anyNullable,
     big: resolved.result.kind === "int64" && coerced.some((arg) => arg.big),
+    ...(preserveVarchar ? { varchar: true as const } : {}),
   };
 }
 
@@ -1266,7 +1281,51 @@ function lowerCall(
       // enum_out can change after a label rename. Assignment coercion is distinct:
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;
-      return coerce(input, type, "explicit", state.parameters);
+      const targetIsVarchar =
+        type.kind === "text" &&
+        type.fixed !== true &&
+        (type.maxLength !== undefined || isUnboundedVarcharNode(target));
+      const targetIsPlainText =
+        type.kind === "text" &&
+        type.fixed !== true &&
+        type.maxLength === undefined &&
+        !isUnboundedVarcharNode(target);
+      const inputIsVarchar =
+        input.pending === undefined &&
+        input.expr.type.kind === "text" &&
+        input.expr.type.fixed !== true &&
+        (input.varchar === true || input.expr.type.maxLength !== undefined);
+      const result = coerce(input, type, "explicit", state.parameters);
+      if (targetIsVarchar) {
+        if (type.maxLength === undefined) {
+          if (inputIsVarchar && input.expr.type.maxLength === undefined) {
+            return { ...result, varchar: true };
+          }
+          const expr = result.expr === input.expr ? { ...result.expr } : result.expr;
+          rememberOrderCastTag(
+            expr,
+            "varchar",
+            input.pending === undefined ? input.expr : undefined,
+          );
+          return { ...result, expr, varchar: true };
+        }
+        return { ...result, varchar: true };
+      }
+      if (targetIsPlainText) {
+        if (inputIsVarchar) {
+          const expr = result.expr === input.expr ? { ...result.expr } : result.expr;
+          rememberOrderCastTag(expr, "text", input.expr);
+          const { varchar: _ignored, ...plain } = result;
+          void _ignored;
+          return { ...plain, expr };
+        }
+        if (result.varchar === true) {
+          const { varchar: _ignored, ...plain } = result;
+          void _ignored;
+          return plain;
+        }
+      }
+      return result;
     }
     case "ARRAY": {
       if (args.length === 0)
@@ -1678,6 +1737,16 @@ export function lowerExpression(
       const values = otherwise === null ? results : results.slice(0, -1);
       const last = otherwise === null ? null : (results.at(-1) ?? null);
       const type = results[0]?.expr.type ?? { kind: "text" };
+      const firstKnownBranch =
+        type.kind === "text" && type.fixed !== true
+          ? (otherwise === null ? thens : [otherwise, ...thens]).find(
+              (branch) => branch.pending === undefined,
+            )
+          : undefined;
+      const caseVarchar =
+        firstKnownBranch?.expr.type.kind === "text" &&
+        firstKnownBranch.expr.type.fixed !== true &&
+        (firstKnownBranch.varchar === true || firstKnownBranch.expr.type.maxLength !== undefined);
       return {
         expr: {
           op: "case",
@@ -1690,6 +1759,7 @@ export function lowerExpression(
         },
         nullable: last === null || results.some((result) => result.nullable),
         big: type.kind === "int64" && results.some((result) => result.big),
+        ...(caseVarchar ? { varchar: true as const } : {}),
       };
     }
     case "list":
