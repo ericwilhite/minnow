@@ -519,9 +519,11 @@ export function lowerWindowed(
     inner.orderMeta !== undefined && !Array.isArray(inner.orderMeta) && "sources" in inner.orderMeta
       ? {
           ...inner.orderMeta,
-          exprs: inner.orderMeta.exprs.filter(
-            (_, idx) => inner.columns[idx]?.name.startsWith(`${NUL}window `) !== true,
-          ),
+          exprs: inner.orderMeta.exprs.filter((_, idx) => {
+            const name = inner.columns[idx]?.name;
+            if (name === undefined) return true;
+            return !name.startsWith(`${NUL}window `) && !/^\0order \d+\0$/.test(name);
+          }),
         }
       : (inner.orderMeta ?? inner.orderExprs);
   return {

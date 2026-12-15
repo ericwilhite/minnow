@@ -15447,7 +15447,16 @@ function collectOutsideReferences(
   }
   for (const group of block.groupBy) collectExpressionOutsideReferences(group, scope, refs);
   for (const order of block.orderBy) {
-    collectExpressionOutsideReferences(order.expression, scope, refs);
+    const expr = order.expression;
+    if (isResolvedOrderTarget(expr)) continue;
+    if (
+      expr.kind === "column" &&
+      identifierSource(expr)?.parts.length === 1 &&
+      block.select.some((item) => item.alias === expr.reference)
+    ) {
+      continue;
+    }
+    collectExpressionOutsideReferences(expr, scope, refs);
   }
   for (let i = 0; i < block.joins.length; i++) {
     const join = block.joins[i];

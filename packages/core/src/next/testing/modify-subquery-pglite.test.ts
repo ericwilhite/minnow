@@ -5880,8 +5880,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT (SELECT row_number() OVER (ORDER BY random())) AS x, (SELECT row_number() OVER (ORDER BY random(), random())) AS x ORDER BY x",
         "SELECT (SELECT row_number() OVER (PARTITION BY random())) AS x, (SELECT row_number() OVER (PARTITION BY random(), random())) AS x ORDER BY x",
         "SELECT (SELECT row_number() OVER (ORDER BY nextval('order_dedup_seq'))) AS x, (SELECT row_number() OVER (ORDER BY nextval('order_dedup_seq'), nextval('order_dedup_seq'))) AS x ORDER BY x",
-        "SELECT (SELECT v FROM qv ORDER BY random() LIMIT 1) AS x, (SELECT v FROM qv ORDER BY random(), random() LIMIT 1) AS x ORDER BY x",
-        "SELECT (SELECT v FROM qv ORDER BY nextval('order_dedup_seq') LIMIT 1) AS x, (SELECT v FROM qv ORDER BY nextval('order_dedup_seq'), nextval('order_dedup_seq') LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv WHERE id = 1 ORDER BY random() LIMIT 1) AS x, (SELECT v FROM qv WHERE id = 1 ORDER BY random(), random() LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv WHERE id = 1 ORDER BY nextval('order_dedup_seq') LIMIT 1) AS x, (SELECT v FROM qv WHERE id = 1 ORDER BY nextval('order_dedup_seq'), nextval('order_dedup_seq') LIMIT 1) AS x ORDER BY x",
         "SELECT (SELECT id FROM qv GROUP BY id, random() ORDER BY id LIMIT 1) AS x, (SELECT id FROM qv GROUP BY id, random(), random() ORDER BY id LIMIT 1) AS x ORDER BY x",
         "SELECT row_number() OVER (ORDER BY random()) AS x, row_number() OVER (ORDER BY random(), random()) AS x ORDER BY x",
         "SELECT row_number() OVER (PARTITION BY random()) AS x, row_number() OVER (PARTITION BY random(), random()) AS x ORDER BY x",
@@ -5890,6 +5890,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT row_number() OVER (PARTITION BY 9007199254740992)",
         "SELECT (SELECT row_number() OVER (ORDER BY 9007199254740992)) AS x, (SELECT row_number() OVER (ORDER BY 9007199254740992, 9007199254740992)) AS x ORDER BY x",
         "SELECT (SELECT row_number() OVER (ORDER BY 9007199254740992)) AS x, (SELECT row_number() OVER (ORDER BY 9007199254740993)) AS x ORDER BY x",
+        // 14. Windowed hidden ORDER BY duplicates and dotted ORDER BY aliases inside scalar subqueries
+        "SELECT (SELECT row_number() OVER () FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER () FROM qv ORDER BY id, id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER () FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER () FROM qv ORDER BY id, qv.id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER () FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER () FROM qv ORDER BY id, id::int LIMIT 1) AS x ORDER BY x",
+        'SELECT (SELECT id AS "a.b" FROM qv ORDER BY id LIMIT 1)',
+        'SELECT (SELECT id AS "a.b" FROM qv ORDER BY "a.b" LIMIT 1)',
+        'SELECT (SELECT id AS "a.b" FROM qv ORDER BY id LIMIT 1) AS x, (SELECT id AS "a.b" FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x',
       ];
       for (const sql of queries) {
         await runPair(sql);
