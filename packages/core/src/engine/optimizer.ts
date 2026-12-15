@@ -6308,8 +6308,8 @@ interface ConstEvalMemo {
   readonly simplifiedBool: Map<Expression, Array<Expression | undefined>>;
   /** Memoized syntactic boolean check for O(N) NOT-chain cancellation. */
   readonly syntacticBool: Map<Expression, boolean>;
-  /** Memoized provably type-valid constant booleans & numeric constants for O(N) rewriting. */
-  readonly safeRewriteBool: Map<Expression, boolean | undefined>;
+  /** Memoized provably type-valid constant booleans (or bare/bool NULL) & numeric constants for O(N) rewriting. */
+  readonly safeRewriteBool: Map<Expression, boolean | null | undefined>;
   readonly safeRewriteNum: Map<Expression, boolean>;
   /** Memoized hash-consed structural keys for O(N) OR-branch deduplication. */
   readonly branchKeys: Map<Expression, string>;
@@ -13430,6 +13430,8 @@ function isSafeNumericSqlTypeTarget(target: string): boolean {
     norm === "bigint" ||
     norm === "numeric" ||
     norm === "decimal" ||
+    norm.startsWith("numeric:") ||
+    norm.startsWith("decimal:") ||
     norm === "float4" ||
     norm === "real" ||
     norm === "float8" ||
@@ -13473,65 +13475,167 @@ function isSafeNumericConstantForRewrite(expression: Expression, memo: ConstEval
   return result;
 }
 
-/**
- * Structurally sound, memoized O(N) constant-boolean evaluator used by BOTH AST-rewriting
- * `simplifyNegations` / `normalizeBooleanPredicates` and non-mutating
- * `simplifyBooleanExprForPlanCost`. Validates every sub-operand recursively (never short-circuiting
- * `AND`/`OR`, never accepting `CASE`/`COALESCE`/`IS [NOT] DISTINCT FROM`/typed NULLs/non-boolean
- * casts), so dropping the constant side can never suppress any lowering (`42804`/`42883`/`42846`)
- * or runtime (`22012`/`22003`/`22P02`) error.
- */
-function safeConstantBoolForRewrite(
-  expression: Expression,
-  memo: ConstEvalMemo,
-): boolean | undefined {
-  if (memo.safeRewriteBool.has(expression)) return memo.safeRewriteBool.get(expression);
-  const expr = unwrapGuardedExpression(expression);
-  let result: boolean | undefined;
-  if (expr.kind === "literal" && typeof expr.value === "boolean") {
-    result = expr.value;
-  } else if (expr.kind === "not") {
-    const inner = safeConstantBoolForRewrite(expr.operand, memo);
-    if (inner !== undefined) result = !inner;
-  } else if (expr.kind === "logical") {
-    // Validate BOTH operands strictly; never short-circuit an unvalidated branch (`TRUE OR 1`).
-    const l = safeConstantBoolForRewrite(expr.left, memo);
-    const r = safeConstantBoolForRewrite(expr.right, memo);
-    if (l !== undefined && r !== undefined) {
-      result = expr.operator === "and" ? l && r : l || r;
-    }
-  } else if (
+function isExplicitBooleanCast(expr: Expression): expr is Extract<Expression, { kind: "call" }> {
+  return (
     expr.kind === "call" &&
     expr.name === "CAST" &&
     expr.arguments.length === 2 &&
-    expr.arguments[0] !== undefined &&
     expr.arguments[1]?.kind === "literal" &&
-    typeof expr.arguments[1].value === "string"
-  ) {
-    const target = expr.arguments[1].value.trim().toLowerCase();
-    if (target === "boolean" || target === "bool") {
-      result = safeConstantBoolForRewrite(expr.arguments[0], memo);
+    typeof expr.arguments[1].value === "string" &&
+    (expr.arguments[1].value.trim().toLowerCase() === "boolean" ||
+      expr.arguments[1].value.trim().toLowerCase() === "bool")
+  );
+}
+
+function isBareUntypedNull(expression: Expression): boolean {
+  const expr = unwrapGuardedExpression(expression);
+  return expr.kind === "literal" && expr.value === null;
+}
+
+/**
+ * Structurally sound, memoized O(N) constant-boolean (or provably-boolean/untyped NULL) evaluator
+ * used by BOTH AST-rewriting `simplifyNegations` / `normalizeBooleanPredicates` and non-mutating
+ * `simplifyBooleanExprForPlanCost`. Validates every sub-operand and branch recursively (never
+ * short-circuiting `AND`/`OR`/`CASE`/`COALESCE`, never accepting non-boolean typed NULLs or
+ * non-boolean casts, and rejecting all-untyped-NULL `COALESCE`/`CASE` whose PG type resolves to
+ * `text`), so dropping the constant side can never suppress any lowering (`42804`/`42883`/`42846`)
+ * or runtime (`22012`/`22003`/`22P02`) error.
+ */
+function safeConstantBoolOrNullForRewrite(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): boolean | null | undefined {
+  if (memo.safeRewriteBool.has(expression)) return memo.safeRewriteBool.get(expression);
+  const expr = unwrapGuardedExpression(expression);
+  let result: boolean | null | undefined;
+  if (expr.kind === "literal") {
+    if (typeof expr.value === "boolean" || expr.value === null) result = expr.value;
+  } else if (expr.kind === "not") {
+    const inner = safeConstantBoolOrNullForRewrite(expr.operand, memo);
+    if (inner !== undefined) result = inner === null ? null : !inner;
+  } else if (expr.kind === "logical") {
+    // Validate BOTH operands strictly; never short-circuit an unvalidated branch (`TRUE OR 1`).
+    const l = safeConstantBoolOrNullForRewrite(expr.left, memo);
+    const r = safeConstantBoolOrNullForRewrite(expr.right, memo);
+    if (l !== undefined && r !== undefined) {
+      if (expr.operator === "and") {
+        if (l === false || r === false) result = false;
+        else if (l === true && r === true) result = true;
+        else result = null;
+      } else if (l === true || r === true) {
+        result = true;
+      } else if (l === false && r === false) {
+        result = false;
+      } else {
+        result = null;
+      }
     }
-  } else if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
-    const lb = safeConstantBoolForRewrite(expr.left, memo);
-    const rb = lb !== undefined ? safeConstantBoolForRewrite(expr.right, memo) : undefined;
-    if (lb !== undefined && rb !== undefined) {
-      const cmp = Number(lb) - Number(rb);
-      if (expr.operator === "=") result = cmp === 0;
-      else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
-      else if (expr.operator === "<") result = cmp < 0;
-      else if (expr.operator === "<=") result = cmp <= 0;
-      else if (expr.operator === ">") result = cmp > 0;
-      else if (expr.operator === ">=") result = cmp >= 0;
-    } else if (
-      isSafeNumericConstantForRewrite(expr.left, memo) &&
-      isSafeNumericConstantForRewrite(expr.right, memo)
-    ) {
-      const l = tryEvalSafeConstant(expr.left, memo);
-      const r = tryEvalSafeConstant(expr.right, memo);
-      if (l.ok && r.ok) {
-        const cmp = compareConstantValues(l.val, r.val);
-        if (cmp !== undefined) {
+  } else if (isExplicitBooleanCast(expr) && expr.arguments[0] !== undefined) {
+    result = safeConstantBoolOrNullForRewrite(expr.arguments[0], memo);
+  } else if (expr.kind === "call" && expr.name === "COALESCE" && expr.arguments.length > 0) {
+    let allValid = true;
+    let hasTypedBool = false;
+    let firstBool: boolean | undefined;
+    for (const arg of expr.arguments) {
+      const v = safeConstantBoolOrNullForRewrite(arg, memo);
+      if (v === undefined) {
+        allValid = false;
+        break;
+      }
+      if (typeof v === "boolean") {
+        hasTypedBool = true;
+        firstBool ??= v;
+      } else if (!isBareUntypedNull(arg)) {
+        hasTypedBool = true;
+      }
+    }
+    // Reject all-untyped-NULL `COALESCE(NULL, NULL)` because PG resolves it to `text`, not `bool`.
+    if (allValid && hasTypedBool) {
+      result = firstBool ?? null;
+    }
+  } else if (expr.kind === "case") {
+    let allValid = true;
+    let hasTypedBoolResult = false;
+    let chosen: boolean | null | undefined;
+    let decided = false;
+    for (const branch of expr.branches) {
+      const w = safeConstantBoolOrNullForRewrite(branch.when, memo);
+      const t = safeConstantBoolOrNullForRewrite(branch.then, memo);
+      if (w === undefined || t === undefined) {
+        allValid = false;
+        break;
+      }
+      if (typeof t === "boolean" || !isBareUntypedNull(branch.then)) {
+        hasTypedBoolResult = true;
+      }
+      if (!decided && w === true) {
+        chosen = t;
+        decided = true;
+      }
+    }
+    if (allValid && expr.otherwise !== undefined) {
+      const e = safeConstantBoolOrNullForRewrite(expr.otherwise, memo);
+      if (e === undefined) {
+        allValid = false;
+      } else {
+        if (typeof e === "boolean" || !isBareUntypedNull(expr.otherwise)) {
+          hasTypedBoolResult = true;
+        }
+        if (!decided) {
+          chosen = e;
+          decided = true;
+        }
+      }
+    }
+    if (allValid && hasTypedBoolResult) {
+      result = decided ? chosen : null;
+    }
+  } else if (expr.kind === "condition") {
+    if (expr.operator === "IS TRUE") {
+      const inner = safeConstantBoolOrNullForRewrite(expr.left, memo);
+      if (inner !== undefined) result = inner === true;
+    } else if (expr.operator === "IS NULL" || expr.operator === "IS NOT NULL") {
+      const inner = safeConstantBoolOrNullForRewrite(expr.left, memo);
+      if (inner !== undefined) {
+        result = expr.operator === "IS NULL" ? inner === null : inner !== null;
+      } else if (isSafeNumericConstantForRewrite(expr.left, memo)) {
+        result = expr.operator === "IS NOT NULL";
+      }
+    } else if (expr.operator === "IS DISTINCT FROM" || expr.operator === "IS NOT DISTINCT FROM") {
+      const lb = safeConstantBoolOrNullForRewrite(expr.left, memo);
+      const rb = lb !== undefined ? safeConstantBoolOrNullForRewrite(expr.right, memo) : undefined;
+      if (lb !== undefined && rb !== undefined) {
+        const eq = lb === rb;
+        result = expr.operator === "IS NOT DISTINCT FROM" ? eq : !eq;
+      } else if (rewriteSource(expr.right) !== 1) {
+        const lNum = isSafeNumericConstantForRewrite(expr.left, memo);
+        const rNum = isSafeNumericConstantForRewrite(expr.right, memo);
+        const lNull = isBareUntypedNull(expr.left);
+        const rNull = isBareUntypedNull(expr.right);
+        if ((lNum && rNum) || (lNum && rNull) || (lNull && rNum)) {
+          if (lNull || rNull) {
+            result = expr.operator === "IS DISTINCT FROM";
+          } else {
+            const l = tryEvalSafeConstant(expr.left, memo);
+            const r = tryEvalSafeConstant(expr.right, memo);
+            if (l.ok && r.ok) {
+              const cmp = compareConstantValues(l.val, r.val);
+              if (cmp !== undefined) {
+                const eq = cmp === 0;
+                result = expr.operator === "IS NOT DISTINCT FROM" ? eq : !eq;
+              }
+            }
+          }
+        }
+      }
+    } else if (STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
+      const lb = safeConstantBoolOrNullForRewrite(expr.left, memo);
+      const rb = lb !== undefined ? safeConstantBoolOrNullForRewrite(expr.right, memo) : undefined;
+      if (lb !== undefined && rb !== undefined) {
+        if (lb === null || rb === null) {
+          result = null;
+        } else {
+          const cmp = Number(lb) - Number(rb);
           if (expr.operator === "=") result = cmp === 0;
           else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
           else if (expr.operator === "<") result = cmp < 0;
@@ -13539,11 +13643,41 @@ function safeConstantBoolForRewrite(
           else if (expr.operator === ">") result = cmp > 0;
           else if (expr.operator === ">=") result = cmp >= 0;
         }
+      } else {
+        const lNum = isSafeNumericConstantForRewrite(expr.left, memo);
+        const rNum = isSafeNumericConstantForRewrite(expr.right, memo);
+        const lNull = isBareUntypedNull(expr.left);
+        const rNull = isBareUntypedNull(expr.right);
+        if ((lNum && rNull) || (lNull && rNum)) {
+          result = null;
+        } else if (lNum && rNum) {
+          const l = tryEvalSafeConstant(expr.left, memo);
+          const r = tryEvalSafeConstant(expr.right, memo);
+          if (l.ok && r.ok) {
+            const cmp = compareConstantValues(l.val, r.val);
+            if (cmp !== undefined) {
+              if (expr.operator === "=") result = cmp === 0;
+              else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
+              else if (expr.operator === "<") result = cmp < 0;
+              else if (expr.operator === "<=") result = cmp <= 0;
+              else if (expr.operator === ">") result = cmp > 0;
+              else if (expr.operator === ">=") result = cmp >= 0;
+            }
+          }
+        }
       }
     }
   }
   memo.safeRewriteBool.set(expression, result);
   return result;
+}
+
+function safeConstantBoolForRewrite(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): boolean | undefined {
+  const val = safeConstantBoolOrNullForRewrite(expression, memo);
+  return typeof val === "boolean" ? val : undefined;
 }
 
 function constantBoolForPlanCost(expression: Expression, memo: ConstEvalMemo): boolean | undefined {
