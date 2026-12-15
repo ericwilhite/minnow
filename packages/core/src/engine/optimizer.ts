@@ -13445,7 +13445,9 @@ function isSafeNumericConstantForRewrite(expression: Expression, memo: ConstEval
   const expr = unwrapGuardedExpression(expression);
   let result = false;
   if (expr.kind === "literal") {
-    result = typeof expr.value === "number" || typeof expr.value === "bigint";
+    result =
+      (typeof expr.value === "number" || typeof expr.value === "bigint") &&
+      tryEvalSafeConstant(expr, memo).ok;
   } else if (
     expr.kind === "binary" &&
     (expr.operator === "+" ||
