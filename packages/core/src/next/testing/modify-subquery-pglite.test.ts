@@ -4627,9 +4627,34 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [10, 10, 10],
         ],
         [
+          "SELECT s.* FROM v_ids a CROSS JOIN LATERAL (SELECT v FROM (SELECT * FROM t ORDER BY id) b LIMIT 1) s",
+          [],
+          [10, 10, 10],
+        ],
+        [
+          "SELECT s.* FROM v_ids a CROSS JOIN LATERAL (SELECT v FROM (SELECT * FROM t ORDER BY id) b LIMIT $1) s",
+          [1],
+          [10, 10, 10],
+        ],
+        [
+          "SELECT s.* FROM v_ids a CROSS JOIN LATERAL (SELECT v FROM (SELECT v FROM t UNION ALL SELECT v FROM t) b LIMIT 1) s",
+          [],
+          [10, 10, 10],
+        ],
+        [
+          "SELECT s.* FROM v_ids a CROSS JOIN LATERAL (SELECT v FROM (SELECT v FROM t UNION ALL SELECT v FROM t) b LIMIT $1) s",
+          [1],
+          [10, 10, 10],
+        ],
+        [
           "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT b.v AS expression, 42 FROM t b WHERE b.id = a.id LIMIT 1) s ORDER BY a.id",
           [],
           [10, 20, 30],
+        ],
+        [
+          'SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT b.v AS "?column?", 42 AS expression FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY a.id',
+          [1],
+          [42, 42, 42],
         ],
       ] as ReadonlyArray<readonly [string, readonly number[], readonly number[]]>) {
         const res = await db.execute(sql, [...params]);
@@ -4691,6 +4716,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.* FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
           [1],
+        ],
+        [
+          "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT 42, b.v AS expression FROM t b WHERE b.id = a.id LIMIT 1) s",
+          [],
         ],
         [
           'SELECT s."?column?" FROM t a CROSS JOIN LATERAL (SELECT b.v AS "?column?", 42 FROM t b WHERE b.id = a.id LIMIT $1) s',

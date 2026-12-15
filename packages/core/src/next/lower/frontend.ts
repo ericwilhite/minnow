@@ -286,6 +286,47 @@ function prepareTypedQuery(
 
 const LATERAL_RANKED_PREFIX = `${NUL}lateral ranked `;
 
+function sourceOutputColumns(
+  src: CompiledQuery["base"],
+  columnsOf: (name: string) => readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (src.columnAliases !== undefined) return src.columnAliases;
+  if (src.noFrom === true) return [];
+  if (src.derived !== undefined) return blockOutputColumns(src.derived, columnsOf);
+  if (src.union !== undefined) {
+    const first = src.union.blocks[0];
+    return first === undefined ? undefined : blockOutputColumns(first, columnsOf);
+  }
+  if (src.windowed !== undefined) return blockOutputColumns(src.windowed.block, columnsOf);
+  if (src.recursive !== undefined) return undefined;
+  return columnsOf(src.table);
+}
+
+function blockOutputColumns(
+  block: CompiledQuery,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): readonly string[] | undefined {
+  const cols: string[] = [];
+  for (const item of block.select) {
+    if (item.expression.kind === "wildcard") {
+      const target = item.expression.table;
+      const sources =
+        target === undefined
+          ? [block.base, ...block.joins]
+          : [block.base, ...block.joins].filter((s) => s.alias === target || s.table === target);
+      if (sources.length === 0) return undefined;
+      for (const s of sources) {
+        const sCols = sourceOutputColumns(s, columnsOf);
+        if (sCols === undefined) return undefined;
+        cols.push(...sCols);
+      }
+    } else {
+      cols.push(item.alias);
+    }
+  }
+  return cols;
+}
+
 function lateralMayBeCorrelated(
   derived: CompiledQuery,
   columnsOf: (name: string) => readonly string[] | undefined,
@@ -319,23 +360,7 @@ function lateralMayBeCorrelated(
   if (unqualified.length === 0) return false;
   const localColumns = new Set<string>(inner.select.map((item) => item.alias));
   for (const src of [inner.base, ...inner.joins]) {
-    if (src.noFrom === true) continue;
-    let cols: readonly string[] | undefined;
-    if (src.derived !== undefined) {
-      if (!src.derived.select.some((item) => item.expression.kind === "wildcard")) {
-        cols = src.derived.select.map((item) => item.alias);
-      }
-    } else if (src.union !== undefined) {
-      const first = src.union.blocks[0];
-      if (
-        first !== undefined &&
-        !first.select.some((item) => item.expression.kind === "wildcard")
-      ) {
-        cols = first.select.map((item) => item.alias);
-      }
-    } else if (src.recursive === undefined && src.windowed === undefined) {
-      cols = columnsOf(src.table);
-    }
+    const cols = sourceOutputColumns(src, columnsOf);
     if (cols === undefined) return true;
     for (const col of cols) localColumns.add(col);
   }

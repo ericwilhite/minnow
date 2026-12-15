@@ -50,6 +50,7 @@ import {
   hasAggregate,
   hasLateralColumnAliases,
   isAggregateCall,
+  isAnonymousExpressionItem,
   isCommaJoinBoundary,
   joinLeftAliasesOf,
   mapChildExpressions,
@@ -1293,6 +1294,15 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
       );
     }
     if (
+      ranked &&
+      declaredTypesActive() &&
+      (hasAnonymousExpressionSteal(derived) || hasAnonymousExpressionSteal(inner))
+    ) {
+      throw new TypeError(
+        "Correlated LATERAL queries with LIMIT or OFFSET are not supported when an anonymous expression precedes an explicit expression alias",
+      );
+    }
+    if (
       declaredTypesActive() &&
       (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined)
     ) {
@@ -1465,6 +1475,22 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
   }
 }
 
+function hasAnonymousExpressionSteal(block: CompiledQuery): boolean {
+  let sawAnonymous = false;
+  for (const item of block.select) {
+    if (isMinted(item.alias)) continue;
+    const sep = item.alias.indexOf(NUL);
+    const base = sep >= 0 ? item.alias.slice(0, sep) : item.alias;
+    if (base !== "expression") continue;
+    if (isAnonymousExpressionItem(item)) {
+      sawAnonymous = true;
+    } else if (sawAnonymous) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasRepeatedOutputAlias(block: CompiledQuery): boolean {
   const seen = new Set<string>();
   const pgSeen = new Set<string>();
@@ -1475,9 +1501,10 @@ function hasRepeatedOutputAlias(block: CompiledQuery): boolean {
     if (seen.has(base)) return true;
     seen.add(base);
     // Minnow assigns the internal alias `"expression"` to anonymous non-column items (such as
-    // literals), whereas PostgreSQL names them `"?column?"`. Check both so `AS "?column?", 42`
-    // and `AS expression, 42` are both refused under parameterized LATERAL.
-    const pgName = base === "expression" && item.expression.kind !== "column" ? "?column?" : base;
+    // literals), whereas PostgreSQL names them `"?column?"`. Use exact parse-time provenance so
+    // `AS "?column?", 42` is detected as a duplicate while `AS "?column?", 42 AS expression` stays
+    // distinct.
+    const pgName = isAnonymousExpressionItem(item) ? "?column?" : base;
     if (pgSeen.has(pgName)) return true;
     pgSeen.add(pgName);
   }

@@ -3804,13 +3804,19 @@ function copyMergedJoinColumns(source: object, target: object): void {
 }
 
 const lateralColumnAliased = new WeakSet();
+const anonymousExpressionItems = new WeakSet();
 
 export function hasLateralColumnAliases(block: CompiledQuery): boolean {
   return lateralColumnAliased.has(block);
 }
 
+export function isAnonymousExpressionItem(item: SelectItem): boolean {
+  return anonymousExpressionItems.has(item);
+}
+
 function copyLateralColumnAliases(source: object, target: object): void {
   if (lateralColumnAliased.has(source)) lateralColumnAliased.add(target);
+  if (anonymousExpressionItems.has(source)) anonymousExpressionItems.add(target);
 }
 
 export function clonePlanRoot<T>(value: T): T {
@@ -12345,16 +12351,22 @@ class Parser {
         recordDeclaredTypes &&
         expression.kind === "column" &&
         (identifierSource(expression)?.quoted.at(-1) ?? false);
+      let explicitAlias = false;
       if (this.#isKeyword("AS")) {
         this.#keyword("AS");
         quotedLabel = recordDeclaredTypes && this.#peek().quoted === true;
         alias = this.#identifier();
+        explicitAlias = true;
       } else if (this.#bareLabelAhead()) {
         // `SELECT amount total`: a label needs no AS, as in PostgreSQL and SQLite.
         quotedLabel = recordDeclaredTypes && this.#peek().quoted === true;
         alias = this.#identifier();
+        explicitAlias = true;
       }
       const item = { expression, alias };
+      if (!explicitAlias && alias === "expression" && expression.kind !== "column") {
+        anonymousExpressionItems.add(item);
+      }
       if (recordDeclaredTypes) {
         const label = quotedLabel ? alias : alias.toLowerCase();
         rememberRowOutputName(expression, label);
