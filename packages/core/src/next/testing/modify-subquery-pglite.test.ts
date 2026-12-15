@@ -6294,11 +6294,31 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT a.id FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT -v AS id FROM qn) b USING (id) GROUP BY id",
         "SELECT a.id FROM (VALUES (1::int)) a(id) JOIN (SELECT b AS id FROM qn) b USING (id) GROUP BY id",
         "SELECT a.id FROM (VALUES (1::bigint)) a(id) JOIN (SELECT b AS id FROM qn) b USING (id) GROUP BY id",
+        // 34. Unstripped-first C11 duplicate ORDER BY (div/round/%), correlated subqueries under
+        // C11 GROUP BY id, windowed/DISTINCT/DISTINCT ON C11 duplicate ORDER BY provenance across
+        // mapColumns, and boolean/array/DATE_PART/DATE_TRUNC/DATE_ADD overload guards
+        "SELECT div(id, 1) AS x, div(id, 1) AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        "SELECT round(id, 1) AS x, round(id, 1) AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        "SELECT div(id, 1) AS x, div(id, 1) AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id ORDER BY x",
+        "SELECT DISTINCT div(id, 1) AS x, div(id, 1) AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        "SELECT count(*) FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id ORDER BY (SELECT id)",
+        "SELECT DISTINCT id = 1 AS x, a.id = 1 AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY a.id ORDER BY x",
+        "SELECT DISTINCT ON (id) id AS x, a.id AS x FROM (VALUES (1)) a(id) JOIN (VALUES (1)) b(id) USING (id) ORDER BY id, x",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT ascii(true) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT length(true) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT char_length(1 = 1) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT octet_length(ARRAY[1]) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT length(1::int::boolean) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT strpos(true, 'a') AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (DATE '2000-01-01')) a(id) JOIN (SELECT to_timestamp(true, 'YYYY') AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT date_part(1, DATE '2000-01-01') AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT date_part(true, DATE '2000-01-01') AS id) b USING (id) GROUP BY id",
       ];
       for (const sql of queries) {
         await runPair(sql);
       }
-      // C11 AVG(int) DISTINCT/compound ORDER BY equivalence (Minnow formats avg(int) as compact "1"/"2" vs PG's 20-decimal string):
+      // C11 AVG(int) DISTINCT/windowed/DISTINCT ON/correlated/compound ORDER BY equivalence
+      // (Minnow formats avg(int) as compact "1"/"2" vs PG's 20-decimal string):
       expect(
         await executeObjects(
           db,
@@ -6321,6 +6341,60 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         await executeObjects(
           db,
           "SELECT -id AS x, -a.id AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT id % 2 AS x, id % 2 AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT (SELECT id + x FROM (VALUES (1)) t(x)) AS v FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id",
+        ),
+      ).toEqual([{ v: 2 }]);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT id, a.id, count(*) OVER () FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY id",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT id + 1 AS x, a.id + 1 AS x, count(*) OVER () FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT id + sum(1) OVER () AS x, a.id + sum(1) OVER () AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT DISTINCT id + 1 AS x, a.id + 1 AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY a.id ORDER BY x",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT DISTINCT -id AS x, -a.id AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY a.id ORDER BY x",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT DISTINCT id + 1 AS x, a.id + 1 AS x, count(*) OVER () FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT DISTINCT ON (id) id, a.id FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY id",
         ),
       ).toHaveLength(1);
       // Quoted single-part "o.id" in windowed ORDER BY without a local column must NOT be hoisted,

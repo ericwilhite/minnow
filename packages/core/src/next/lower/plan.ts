@@ -10,6 +10,8 @@ import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import {
+  isC11LoweredCast,
+  markC11LoweredCast,
   orderCastTagOf,
   orderOriginOf,
   rememberOrderCastTag,
@@ -443,6 +445,7 @@ export function mapColumns(expr: ScalarExpr, f: (index: number) => number): Scal
   }
   if (unf !== expr) rememberUnfoldedExpr(result, mapColumns(unf, f));
   if (mappedOrig !== undefined) rememberOrderOrigin(result, mappedOrig);
+  if (isC11LoweredCast(expr)) markC11LoweredCast(result);
   return result;
 }
 

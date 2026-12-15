@@ -57,6 +57,7 @@ import {
   renamedOrderTargetsOf,
   joinLeftAliasesOf,
   mapChildExpressions,
+  isC11NumericCast,
   mergedJoinColumnsOf,
   mutationBaseExcludedJoinCount,
   orderVisibleOriginalAlias,
@@ -68,6 +69,7 @@ import {
   scopedAliasesOf,
   splitCondition,
   statementDatetimeNames,
+  stripC11NumericCasts,
   volatileScalarFunctionNames,
   type ComparisonOperator,
   type CompiledQuery,
@@ -3149,36 +3151,56 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
         };
         for (const group of block.groupBy) {
           groupedExprIdentities.add(encodeQueryIdentity(group));
+          const stripped = stripC11NumericCasts(group);
+          if (stripped !== group) groupedExprIdentities.add(encodeQueryIdentity(stripped));
           if (singleAlias !== undefined) {
             groupedExprIdentities.add(encodeQueryIdentity(normalizeGroupExpr(group)));
+            if (stripped !== group) {
+              groupedExprIdentities.add(encodeQueryIdentity(normalizeGroupExpr(stripped)));
+            }
           }
-          if (group.kind !== "column") continue;
-          const field = rowFieldSource(group);
+          const keyNode = stripped;
+          if (keyNode.kind !== "column") continue;
+          const isMergedC11 = isC11NumericCast(group);
+          const field = rowFieldSource(keyNode);
           if (field !== undefined) {
             const colName = sourceColsMap.get(field.qualifier)?.[field.ordinal];
             if (colName !== undefined) {
               addGroupKey(field.qualifier, colName);
+              if (isMergedC11) addGroupKey(undefined, colName);
               continue;
             }
           }
-          const idSrc = identifierSource(group);
+          const idSrc = identifierSource(keyNode);
           if (idSrc !== undefined) {
             const [first, second] = idSrc.parts;
             if (idSrc.parts.length === 1 && first !== undefined) {
               addGroupKey(undefined, first);
             } else if (idSrc.parts.length === 2 && first !== undefined && second !== undefined) {
               addGroupKey(first, second);
+              if (isMergedC11) addGroupKey(undefined, second);
             }
             continue;
           }
-          const dot = group.reference.indexOf(".");
-          if (dot === -1) addGroupKey(undefined, group.reference);
-          else addGroupKey(group.reference.slice(0, dot), group.reference.slice(dot + 1));
+          const dot = keyNode.reference.indexOf(".");
+          if (dot === -1) addGroupKey(undefined, keyNode.reference);
+          else {
+            const colName = keyNode.reference.slice(dot + 1);
+            addGroupKey(keyNode.reference.slice(0, dot), colName);
+            if (isMergedC11) addGroupKey(undefined, colName);
+          }
         }
-        const isGroupedExpr = (expr: Expression): boolean =>
-          groupedExprIdentities.has(encodeQueryIdentity(expr)) ||
-          (singleAlias !== undefined &&
-            groupedExprIdentities.has(encodeQueryIdentity(normalizeGroupExpr(expr))));
+        const isGroupedExpr = (expr: Expression): boolean => {
+          const stripped = stripC11NumericCasts(expr);
+          return (
+            groupedExprIdentities.has(encodeQueryIdentity(expr)) ||
+            (stripped !== expr && groupedExprIdentities.has(encodeQueryIdentity(stripped))) ||
+            (singleAlias !== undefined &&
+              (groupedExprIdentities.has(encodeQueryIdentity(normalizeGroupExpr(expr))) ||
+                (stripped !== expr &&
+                  groupedExprIdentities.has(encodeQueryIdentity(normalizeGroupExpr(stripped))))))
+          );
+        };
         const outerReferences = correlatedOuterReferencesStructured(
           item.expression,
           nextAlias,

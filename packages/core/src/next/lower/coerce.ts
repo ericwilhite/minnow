@@ -90,6 +90,17 @@ export function orderOriginOf(expr: ScalarExpr): unknown {
   return orderOriginByExpr.get(expr);
 }
 
+const c11LoweredCastByExpr = new WeakSet<ScalarExpr>();
+
+/** Marks a lowered `CAST(... AS numeric)` emitted for Minnow's C11 `AVG(int)` merged-key rule. */
+export function markC11LoweredCast(expr: ScalarExpr): void {
+  c11LoweredCastByExpr.add(expr);
+}
+
+export function isC11LoweredCast(expr: ScalarExpr): boolean {
+  return c11LoweredCastByExpr.has(expr);
+}
+
 /**
  * Strips sequential operator IDs / minted output names from a lowered IR relation or scalar
  * expression and substitutes bound correlation parameter slots with their outer expressions so

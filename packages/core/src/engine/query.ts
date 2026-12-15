@@ -56,6 +56,7 @@ import {
   windowInputsOf,
 } from "./window-inputs.js";
 import {
+  intervalArithmeticSource,
   rememberIntervalArithmeticSource,
   copyIntervalArithmeticSource,
 } from "./interval-arithmetic-sources.js";
@@ -9494,7 +9495,7 @@ export function isSyntheticDistinctSource(source: TableSource): boolean {
   return (
     source.derived !== undefined &&
     isMinted(source.alias) &&
-    source.alias.startsWith(`${NUL}distinct`)
+    (source.alias === `${NUL}distinct${NUL}` || source.alias === `${NUL}distinct on${NUL}`)
   );
 }
 
@@ -9826,11 +9827,34 @@ function inferMergedExpressionType(
       (t.tag === "int2" || t.tag === "int4" || t.tag === "int8" || t.tag === "numeric");
     const isInt2OrInt4Type = (t: MergedJoinType | undefined): t is MergedJoinType =>
       t !== undefined && (t.tag === "int2" || t.tag === "int4");
+    const isBoolOrNonStringExpr = (expr: Expression): boolean => {
+      if (expr.kind === "literal") return typeof expr.value === "boolean";
+      if (
+        expr.kind === "condition" ||
+        expr.kind === "logical" ||
+        expr.kind === "not" ||
+        expr.kind === "exists"
+      ) {
+        return true;
+      }
+      if (expr.kind === "call") {
+        if (expr.name === "ARRAY") return true;
+        if (expr.name === "CAST" && expr.arguments[1]?.kind === "literal") {
+          return expr.arguments[1].value !== "string";
+        }
+      }
+      return false;
+    };
     const isNonTextArg = (index: number): boolean => {
       const arg = expression.arguments[index];
       if (arg === undefined) return true;
       if (isUntypedNullLiteral(arg)) return false;
-      return inferArg(index) !== undefined || isIntervalExpression(arg) || isTimeExpression(arg);
+      return (
+        isBoolOrNonStringExpr(arg) ||
+        inferArg(index) !== undefined ||
+        isIntervalExpression(arg) ||
+        isTimeExpression(arg)
+      );
     };
     if (callName === "ABS") {
       if (expression.arguments.length !== 1) return undefined;
@@ -9943,7 +9967,7 @@ function inferMergedExpressionType(
       return expression.arguments.length === 0 ? { tag: "float8" } : undefined;
     }
     if (callName === "DATE_PART" || callName === "EXTRACT") {
-      if (expression.arguments.length !== 2) return undefined;
+      if (expression.arguments.length !== 2 || isNonTextArg(0)) return undefined;
       const targetArg = expression.arguments[1];
       if (targetArg === undefined) return undefined;
       const targetType = inferArg(1);
@@ -10040,12 +10064,27 @@ function inferMergedExpressionType(
       return undefined;
     }
     if (callName === "DATE_ADD") {
+      const hasIntervalArith =
+        expression.arguments[2] !== undefined &&
+        intervalArithmeticSource(expression.arguments[2]) !== undefined;
+      const hasIntervalArg =
+        (expression.arguments.length === 2 || expression.arguments.length === 3) &&
+        expression.arguments[1] !== undefined &&
+        isIntervalExpression(expression.arguments[1]);
+      if (!hasIntervalArith && !hasIntervalArg) return undefined;
       const target = inferArg(0);
       if (target?.tag === "timestamptz") return { tag: "timestamptz" };
       if (target?.tag === "date" || target?.tag === "timestamp") return { tag: "timestamp" };
       return undefined;
     }
     if (callName === "DATE_TRUNC") {
+      if (
+        (expression.arguments.length !== 2 && expression.arguments.length !== 3) ||
+        isNonTextArg(0) ||
+        (expression.arguments.length === 3 && isNonTextArg(2))
+      ) {
+        return undefined;
+      }
       const target = inferArg(1);
       // PostgreSQL resolves `date_trunc(text, date)` to `date_trunc(text, timestamptz)`.
       if (target?.tag === "timestamptz" || target?.tag === "date") return { tag: "timestamptz" };

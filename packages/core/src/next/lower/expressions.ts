@@ -36,6 +36,7 @@ import {
   commonType,
   comparisonType,
   listCommonType,
+  markC11LoweredCast,
   nameOf,
   operandName,
   rememberOrderCastTag,
@@ -61,12 +62,6 @@ import {
   textLiteral,
   timestampLiteral,
 } from "./literals.js";
-
-const c11LoweredCasts = new WeakSet<ScalarExpr>();
-
-export function isC11LoweredCast(expr: ScalarExpr): boolean {
-  return c11LoweredCasts.has(expr);
-}
 
 /** A subquery an expression needs (scalar, EXISTS, or `test cmp ANY|ALL (subquery)`). */
 export type SubqueryRequest =
@@ -1331,7 +1326,7 @@ function lowerCall(
         (input.varchar === true || input.expr.type.maxLength !== undefined);
       const result = coerce(input, type, "explicit", state.parameters);
       if (isC11NumericCast(target) && result.expr.op === "cast") {
-        c11LoweredCasts.add(result.expr);
+        markC11LoweredCast(result.expr);
       }
       if (targetIsVarchar) {
         if (type.maxLength === undefined) {

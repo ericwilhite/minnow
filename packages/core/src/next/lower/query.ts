@@ -41,6 +41,7 @@ import {
   canImplicitlyCast,
   canonicalizeRelForOrder,
   coerce,
+  isC11LoweredCast,
   orderCastTagOf,
   orderOriginOf,
   rememberOrderCastTag,
@@ -54,7 +55,6 @@ import { PlanningError, unsupported } from "./errors.js";
 import { nullLiteral } from "./literals.js";
 import {
   asBool,
-  isC11LoweredCast,
   lowerPredicate,
   lowerExpression,
   lowerJsonValue,
@@ -1210,57 +1210,141 @@ function lowerBlockBody(
       if (!isOutputTarget) lowerExpression(expression, scope, state);
     }
   }
-  const stripC11ScalarCasts = (expr: ScalarExpr): ScalarExpr => {
-    if (expr.op === "cast" && isC11LoweredCast(expr)) return stripC11ScalarCasts(expr.input);
-    switch (expr.op) {
-      case "cast": {
-        const input = stripC11ScalarCasts(expr.input);
-        return input === expr.input ? expr : { ...expr, input };
-      }
+  const containsC11LoweredCast = (expr: unknown): boolean => {
+    if (expr === null || typeof expr !== "object") return false;
+    const se = expr as ScalarExpr;
+    if (se.op === "cast" && isC11LoweredCast(se)) return true;
+    const origin = orderOriginOf(se);
+    if (origin !== undefined && containsC11LoweredCast(origin)) return true;
+    switch (se.op) {
+      case "cast":
+        return containsC11LoweredCast(se.input);
       case "call":
       case "and":
+      case "or":
+        return se.args.some(containsC11LoweredCast);
+      case "not":
+      case "isNull":
+        return containsC11LoweredCast(se.arg);
+      case "compare":
+      case "distinctFrom":
+        return containsC11LoweredCast(se.left) || containsC11LoweredCast(se.right);
+      case "inList":
+        return containsC11LoweredCast(se.arg) || se.list.some(containsC11LoweredCast);
+      case "like":
+        return containsC11LoweredCast(se.arg) || containsC11LoweredCast(se.pattern);
+      case "case":
+        return (
+          se.branches.some(
+            (b) => containsC11LoweredCast(b.when) || containsC11LoweredCast(b.then),
+          ) ||
+          (se.otherwise !== null && containsC11LoweredCast(se.otherwise))
+        );
+      default:
+        return false;
+    }
+  };
+  const normalizeC11Type = (type: PhysicalType): PhysicalType =>
+    type.kind === "decimal" && type.precision === null && type.scale === null
+      ? { kind: "float64" }
+      : type;
+  const normalizeForC11OrderCompare = (expr: ScalarExpr): ScalarExpr => {
+    const unfolded = unfoldedScalarExpr(expr);
+    if (unfolded !== expr) return normalizeForC11OrderCompare(unfolded);
+    const origin = orderOriginOf(expr);
+    if (origin !== undefined && typeof origin === "object" && origin !== null && "op" in origin) {
+      return normalizeForC11OrderCompare(origin as ScalarExpr);
+    }
+    if (expr.op === "cast") {
+      if (isC11LoweredCast(expr)) return normalizeForC11OrderCompare(expr.input);
+      if (
+        expr.implicit === true &&
+        ((expr.type.kind === "decimal" &&
+          expr.type.precision === null &&
+          expr.type.scale === null) ||
+          expr.type.kind === "float64")
+      ) {
+        return normalizeForC11OrderCompare(expr.input);
+      }
+      const input = normalizeForC11OrderCompare(expr.input);
+      return input === expr.input ? expr : { ...expr, input };
+    }
+    switch (expr.op) {
+      case "column": {
+        const type = normalizeC11Type(expr.type);
+        const out = type === expr.type ? expr : { ...expr, type };
+        if (out !== expr && origin !== undefined) rememberOrderOrigin(out, origin);
+        return out;
+      }
+      case "call": {
+        const args = expr.args.map(normalizeForC11OrderCompare);
+        const type = normalizeC11Type(expr.type);
+        return type === expr.type && args.every((arg, i) => arg === expr.args[i])
+          ? expr
+          : { ...expr, args, type };
+      }
+      case "and":
       case "or": {
-        const args = expr.args.map(stripC11ScalarCasts);
+        const args = expr.args.map(normalizeForC11OrderCompare);
         return args.every((arg, i) => arg === expr.args[i]) ? expr : { ...expr, args };
       }
       case "not":
       case "isNull": {
-        const arg = stripC11ScalarCasts(expr.arg);
+        const arg = normalizeForC11OrderCompare(expr.arg);
         return arg === expr.arg ? expr : { ...expr, arg };
       }
       case "compare":
       case "distinctFrom": {
-        const left = stripC11ScalarCasts(expr.left);
-        const right = stripC11ScalarCasts(expr.right);
+        const left = normalizeForC11OrderCompare(expr.left);
+        const right = normalizeForC11OrderCompare(expr.right);
         return left === expr.left && right === expr.right ? expr : { ...expr, left, right };
       }
       case "inList": {
-        const arg = stripC11ScalarCasts(expr.arg);
-        const list = expr.list.map(stripC11ScalarCasts);
+        const arg = normalizeForC11OrderCompare(expr.arg);
+        const list = expr.list.map(normalizeForC11OrderCompare);
         return arg === expr.arg && list.every((item, i) => item === expr.list[i])
           ? expr
           : { ...expr, arg, list };
       }
       case "like": {
-        const arg = stripC11ScalarCasts(expr.arg);
-        const pattern = stripC11ScalarCasts(expr.pattern);
+        const arg = normalizeForC11OrderCompare(expr.arg);
+        const pattern = normalizeForC11OrderCompare(expr.pattern);
         return arg === expr.arg && pattern === expr.pattern ? expr : { ...expr, arg, pattern };
       }
       case "case": {
         let changed = false;
         const branches = expr.branches.map((b) => {
-          const when = stripC11ScalarCasts(b.when);
-          const then = stripC11ScalarCasts(b.then);
+          const when = normalizeForC11OrderCompare(b.when);
+          const then = normalizeForC11OrderCompare(b.then);
           if (when !== b.when || then !== b.then) changed = true;
           return when === b.when && then === b.then ? b : { when, then };
         });
-        const otherwise = expr.otherwise === null ? null : stripC11ScalarCasts(expr.otherwise);
-        if (otherwise !== expr.otherwise) changed = true;
-        return changed ? { ...expr, branches, otherwise } : expr;
+        const otherwise =
+          expr.otherwise === null ? null : normalizeForC11OrderCompare(expr.otherwise);
+        const type = normalizeC11Type(expr.type);
+        if (otherwise !== expr.otherwise || type !== expr.type) changed = true;
+        return changed ? { ...expr, branches, otherwise, type } : expr;
       }
       default:
         return expr;
     }
+  };
+  const compareOrderExprList = (
+    exprs: ReadonlyArray<ScalarExpr | undefined>,
+    resolver?: (expr: Expression) => unknown,
+  ): boolean => {
+    const first = exprs[0];
+    if (first === undefined) return false;
+    if (exprs.every((cur) => cur !== undefined && sameOrderExpression(first, cur, resolver))) {
+      return true;
+    }
+    if (!exprs.some((cur) => cur !== undefined && containsC11LoweredCast(cur))) return false;
+    const firstNorm = normalizeForC11OrderCompare(first);
+    return exprs.every(
+      (cur) =>
+        cur !== undefined &&
+        sameOrderExpression(firstNorm, normalizeForC11OrderCompare(cur), resolver),
+    );
   };
   const syntheticDistinctOrderExprs = isSyntheticDistinctSource(block.base)
     ? (from.sourceOrderMeta[0] as { readonly exprs?: readonly ScalarExpr[] } | undefined)?.exprs
@@ -1274,42 +1358,46 @@ function lowerBlockBody(
       }
       const targetIndices = renamedTargets.map((alias) => selectAliasIndex.get(alias));
       if (syntheticDistinctOrderExprs !== undefined) {
-        const firstIdx = targetIndices[0];
-        const firstInner =
-          firstIdx === undefined ? undefined : syntheticDistinctOrderExprs[firstIdx];
-        const firstCmp = firstInner === undefined ? undefined : stripC11ScalarCasts(firstInner);
-        const allSame = targetIndices.every((idx) => {
-          const cur = idx === undefined ? undefined : syntheticDistinctOrderExprs[idx];
-          return (
-            firstCmp !== undefined &&
-            cur !== undefined &&
-            sameOrderExpression(firstCmp, stripC11ScalarCasts(cur))
-          );
-        });
-        if (!allSame) {
+        const innerTargets = targetIndices.map((idx) =>
+          idx === undefined ? undefined : syntheticDistinctOrderExprs[idx],
+        );
+        if (!compareOrderExprList(innerTargets)) {
           throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
         }
         continue;
       }
       const snap = builder.parameters.snapshot();
       const preScope = new Grouping([], source, builder).scope(true);
-      const anyC11 = targetIndices.some((idx) => {
-        const item = idx === undefined ? undefined : select[idx];
-        return item !== undefined && hasC11NumericCast(item.expression);
-      });
       let allSame: boolean;
       try {
-        const loweredTargets = targetIndices.map((idx) => {
+        const unstrippedTargets = targetIndices.map((idx) => {
           const item = idx === undefined ? undefined : select[idx];
           if (item === undefined) return undefined;
-          const exprToLower = anyC11 ? stripC11NumericCasts(item.expression) : item.expression;
-          return settle(lowerJsonValue(exprToLower, preScope, state), builder.parameters);
+          return settle(lowerJsonValue(item.expression, preScope, state), builder.parameters).expr;
         });
-        const first = loweredTargets[0];
-        allSame = loweredTargets.every(
-          (cur) =>
-            first !== undefined && cur !== undefined && sameOrderExpression(first.expr, cur.expr),
-        );
+        allSame = compareOrderExprList(unstrippedTargets);
+        if (
+          !allSame &&
+          targetIndices.some((idx) => {
+            const item = idx === undefined ? undefined : select[idx];
+            return item !== undefined && hasC11NumericCast(item.expression);
+          })
+        ) {
+          builder.parameters.restore(snap);
+          try {
+            const strippedTargets = targetIndices.map((idx) => {
+              const item = idx === undefined ? undefined : select[idx];
+              if (item === undefined) return undefined;
+              return settle(
+                lowerJsonValue(stripC11NumericCasts(item.expression), preScope, state),
+                builder.parameters,
+              ).expr;
+            });
+            allSame = compareOrderExprList(strippedTargets);
+          } catch {
+            allSame = false;
+          }
+        }
       } finally {
         builder.parameters.restore(snap);
       }
@@ -1525,58 +1613,41 @@ function lowerBlockBody(
     const firstIdx = targetIndices[0];
     if (firstIdx === undefined || firstIdx === -1) return false;
     if (syntheticDistinctOrderExprs !== undefined) {
-      const firstInner = syntheticDistinctOrderExprs[firstIdx];
-      if (firstInner === undefined) return false;
-      const firstCmp = stripC11ScalarCasts(firstInner);
-      const ok = targetIndices.every((idx) => {
-        const cur = idx !== -1 ? syntheticDistinctOrderExprs[idx] : undefined;
-        return (
-          cur !== undefined &&
-          sameOrderExpression(firstCmp, stripC11ScalarCasts(cur), resolveDecorrelated)
-        );
-      });
+      const innerTargets = targetIndices.map((idx) =>
+        idx !== -1 ? syntheticDistinctOrderExprs[idx] : undefined,
+      );
+      const ok = compareOrderExprList(innerTargets, resolveDecorrelated);
       if (ok) ensureSelectLowered(firstIdx);
       return ok;
     }
+    const loweredTargets = targetIndices.map((idx) =>
+      idx !== -1 ? ensureSelectLowered(idx)?.expr : undefined,
+    );
+    if (compareOrderExprList(loweredTargets, resolveDecorrelated)) return true;
     const anyC11 = targetIndices.some((idx) => {
       const item = idx !== -1 ? select[idx] : undefined;
       return item !== undefined && hasC11NumericCast(item.expression);
     });
-    if (anyC11) {
-      const snap = builder.parameters.snapshot();
-      const preScope = grouped ? new Grouping([], source, builder).scope(true) : source;
-      let ok: boolean;
-      try {
-        const loweredTargets = targetIndices.map((idx) => {
-          const item = idx !== -1 ? select[idx] : undefined;
-          if (item === undefined) return undefined;
-          return settle(
-            lowerJsonValue(stripC11NumericCasts(item.expression), preScope, state),
-            builder.parameters,
-          ).expr;
-        });
-        const first = loweredTargets[0];
-        ok = loweredTargets.every(
-          (cur) =>
-            first !== undefined &&
-            cur !== undefined &&
-            sameOrderExpression(first, cur, resolveDecorrelated),
-        );
-      } finally {
-        builder.parameters.restore(snap);
-      }
-      if (ok) ensureSelectLowered(firstIdx);
-      return ok;
+    if (!anyC11) return false;
+    const snap = builder.parameters.snapshot();
+    const preScope = grouped ? new Grouping([], source, builder).scope(true) : source;
+    let ok: boolean;
+    try {
+      const strippedTargets = targetIndices.map((idx) => {
+        const item = idx !== -1 ? select[idx] : undefined;
+        if (item === undefined) return undefined;
+        return settle(
+          lowerJsonValue(stripC11NumericCasts(item.expression), preScope, state),
+          builder.parameters,
+        ).expr;
+      });
+      ok = compareOrderExprList(strippedTargets, resolveDecorrelated);
+    } catch {
+      ok = false;
+    } finally {
+      builder.parameters.restore(snap);
     }
-    const first = ensureSelectLowered(firstIdx)?.expr;
-    return targetIndices.every((idx) => {
-      const current = idx !== -1 ? ensureSelectLowered(idx)?.expr : undefined;
-      return (
-        first !== undefined &&
-        current !== undefined &&
-        sameOrderExpression(first, current, resolveDecorrelated)
-      );
-    });
+    return ok;
   };
   for (const entry of block.orderBy) {
     const expression = entry.expression;
