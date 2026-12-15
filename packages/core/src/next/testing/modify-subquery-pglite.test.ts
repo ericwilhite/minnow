@@ -2290,6 +2290,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND NOT TRUE AND b.v = 1 / 0) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = (SELECT id FROM t) AND c.v = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND c.v = 999) WHERE id = 1 RETURNING v",
+      // R92 cases: indexed point-lookup build side skips non-unique-key CROSS JOIN probes.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = (SELECT id FROM t) AND c.id = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2459,6 +2462,28 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t t2 WHERE FALSE) RETURNING v",
       ],
       [true, "SELECT nextval('s') AS n FROM t WHERE id::text = (SELECT 2::text)"],
+      // R92 cases: UNION distinct validates all arms, EXISTS DISTINCT/ORDER BY skips unused
+      // projections, and indexed c.id=999 vs non-unique b.v=nextval vs separate initPlan+PK eq.
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE UNION SELECT 1 FROM t) u) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = (SELECT 10) AND b.id = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT DISTINCT 1 / 0 FROM t t2 WHERE FALSE) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t t2 WHERE FALSE ORDER BY 1) RETURNING v",
+      ],
     ] as const) {
       await pg.exec(
         `DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE SEQUENCE s; INSERT INTO t VALUES (1, 10)${twoRows ? ", (2, 1)" : ""};`,
@@ -2507,6 +2532,46 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         }
         expect(Number(minnowNext[0]?.n), `${volatileSql} (nextval)`).toBe(Number(pgNext[0]?.n));
         expect(minnowAfter, `${volatileSql} (persisted)`).toEqual(pgAfter);
+      } finally {
+        await db.close();
+      }
+    }
+    // R92 parameterized sort LIMIT/OFFSET initPlan remapping cases.
+    for (const [paramSql, params] of [
+      [
+        "UPDATE t SET v = (SELECT id FROM t WHERE id > $2 ORDER BY v LIMIT 1 OFFSET $1) WHERE id = 1 RETURNING v",
+        [1, 0],
+      ],
+      ["SELECT (SELECT id FROM t ORDER BY v LIMIT $1) AS x", [1]],
+      ["SELECT (SELECT id FROM t WHERE id > $1 ORDER BY v LIMIT $2 OFFSET $3) AS x", [0, 1, 1]],
+    ] as const) {
+      await pg.exec(
+        "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (1, 10), (2, 1);",
+      );
+      const pgRows = (await pg.query(paramSql, [...params])).rows as Array<Record<string, unknown>>;
+      const pgAfter = (await pg.query("SELECT id, v FROM t ORDER BY id")).rows as Array<
+        Record<string, unknown>
+      >;
+      const backend = new MemoryBackend();
+      let db = await MinnowDatabase.open({ backend });
+      try {
+        await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+        await db.execute("INSERT INTO t VALUES (1, 10), (2, 1)");
+        const res = await db.execute(paramSql, [...params]);
+        const minnowRows: Array<Record<string, unknown>> = [];
+        for (let r = 0; r < res.rowCount; r++) {
+          const obj: Record<string, unknown> = {};
+          for (let c = 0; c < res.columns.length; c++) {
+            const col = res.columns[c];
+            if (col !== undefined) obj[col.name] = resultCell(res, r, c);
+          }
+          minnowRows.push(obj);
+        }
+        await db.close();
+        db = await MinnowDatabase.open({ backend });
+        const minnowAfter = await executeObjects(db, "SELECT id, v FROM t ORDER BY id");
+        expect(minnowRows, paramSql).toEqual(pgRows);
+        expect(minnowAfter, `${paramSql} (persisted)`).toEqual(pgAfter);
       } finally {
         await db.close();
       }

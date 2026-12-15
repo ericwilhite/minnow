@@ -6420,6 +6420,14 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
       return {
         ...node,
         keys: node.keys.map((k) => ({ ...k, expr: mapE(k.expr) })),
+        limit:
+          node.limit !== null && node.limit.kind === "param"
+            ? { kind: "param", slot: slotMap.get(node.limit.slot) ?? node.limit.slot }
+            : node.limit,
+        offset:
+          node.offset !== null && node.offset.kind === "param"
+            ? { kind: "param", slot: slotMap.get(node.offset.slot) ?? node.offset.slot }
+            : node.offset,
         input: remapRelParamSlots(node.input, slotMap),
       };
     case "window":
@@ -6449,7 +6457,10 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
     case "apply":
       return {
         ...node,
-        bindings: node.bindings.map((b) => ({ ...b, expr: mapE(b.expr) })),
+        bindings: node.bindings.map((b) => ({
+          slot: slotMap.get(b.slot) ?? b.slot,
+          expr: mapE(b.expr),
+        })),
         quantified:
           node.quantified === null
             ? null
@@ -6519,10 +6530,15 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
               },
             }),
       };
+    case "fts":
+      return {
+        ...node,
+        calls: node.calls.map((call) => ({ ...call, query: mapE(call.query) })),
+        input: remapRelParamSlots(node.input, slotMap),
+      };
     case "series":
     case "fetch":
     case "distinct":
-    case "fts":
       return { ...node, input: remapRelParamSlots(node.input, slotMap) };
     case "setOp":
       return { ...node, inputs: node.inputs.map((inp) => remapRelParamSlots(inp, slotMap)) };
@@ -6672,6 +6688,8 @@ function collectRelParamSlots(root: Rel): number[] {
         return;
       case "sort":
         for (const k of node.keys) collectExprParamSlots(k.expr, slots);
+        if (node.limit !== null && node.limit.kind === "param") slots.add(node.limit.slot);
+        if (node.offset !== null && node.offset.kind === "param") slots.add(node.offset.slot);
         walk(node.input);
         return;
       case "window":
@@ -6686,7 +6704,10 @@ function collectRelParamSlots(root: Rel): number[] {
         walk(node.input);
         return;
       case "apply":
-        for (const b of node.bindings) collectExprParamSlots(b.expr, slots);
+        for (const b of node.bindings) {
+          slots.add(b.slot);
+          collectExprParamSlots(b.expr, slots);
+        }
         if (node.quantified !== null) collectExprParamSlots(node.quantified.test, slots);
         walk(node.outer);
         walk(node.inner);
@@ -6718,10 +6739,13 @@ function collectRelParamSlots(root: Rel): number[] {
           }
         }
         return;
+      case "fts":
+        for (const call of node.calls) collectExprParamSlots(call.query, slots);
+        walk(node.input);
+        return;
       case "series":
       case "fetch":
       case "distinct":
-      case "fts":
         walk(node.input);
         return;
       case "setOp":
@@ -6822,11 +6846,15 @@ function relContainsVolatile(node: Rel, volatileInitSlots?: ReadonlySet<number>)
               entry.action.values.some((v) => exprContainsVolatile(v, volatileInitSlots))),
         ) === true
       );
+    case "fts":
+      return (
+        node.calls.some((call) => exprContainsVolatile(call.query, volatileInitSlots)) ||
+        relContainsVolatile(node.input, volatileInitSlots)
+      );
     case "series":
     case "fetch":
     case "limit":
     case "distinct":
-    case "fts":
       return relContainsVolatile(node.input, volatileInitSlots);
     case "setOp":
       return node.inputs.some((inp) => relContainsVolatile(inp, volatileInitSlots));
@@ -7079,6 +7107,10 @@ function runPureConstantValidation(
         walkRel(node.right, owner, null);
         return;
       case "aggregate":
+        if (usedCols !== null && usedCols.size === 0 && node.aggregates.length === 0) {
+          walkRel(node.input, owner, usedCols);
+          return;
+        }
         for (const agg of node.aggregates) {
           for (const a of agg.args) foldExpr(a, owner);
           if (agg.filter !== null) foldExpr(agg.filter, owner);
@@ -7087,6 +7119,10 @@ function runPureConstantValidation(
         walkRel(node.input, owner, null);
         return;
       case "sort": {
+        if (usedCols !== null && usedCols.size === 0) {
+          walkRel(node.input, owner, usedCols);
+          return;
+        }
         for (const k of node.keys) foldExpr(k.expr, owner);
         if (usedCols === null) {
           walkRel(node.input, owner, null);
@@ -7112,7 +7148,7 @@ function runPureConstantValidation(
         for (const b of node.bindings) foldExpr(b.expr, owner);
         if (node.quantified !== null) foldExpr(node.quantified.test, owner);
         walkRel(node.outer, owner, null);
-        walkRel(node.inner, owner, null);
+        walkRel(node.inner, owner, node.mode === "exists" ? new Set<number>() : null);
         return;
       case "recursive":
         walkRel(node.base, owner, null);
@@ -7139,15 +7175,22 @@ function runPureConstantValidation(
       case "limit":
         walkRel(node.input, owner, usedCols);
         return;
-      case "series":
-      case "fetch":
       case "distinct":
+        walkRel(node.input, owner, usedCols !== null && usedCols.size === 0 ? usedCols : null);
+        return;
       case "fts":
+        for (const call of node.calls) foldExpr(call.query, owner);
         walkRel(node.input, owner, null);
         return;
-      case "setOp":
-        for (const inp of node.inputs) walkRel(inp, owner, usedCols);
+      case "series":
+      case "fetch":
+        walkRel(node.input, owner, null);
         return;
+      case "setOp": {
+        const childUsed = node.kind === "union" && node.all ? usedCols : null;
+        for (const inp of node.inputs) walkRel(inp, owner, childUsed);
+        return;
+      }
       default:
         return;
     }

@@ -2718,33 +2718,40 @@ function isSimpleSafeProbeRel(rel: Rel, initSlots: ReadonlySet<number> | null): 
   }
 }
 
+/** True when `expr` contains an AND-conjunct that mixes both a volatile call and an initPlan. */
+function exprHasSameConjunctVolatileInit(
+  expr: ScalarExpr,
+  initSlots: ReadonlySet<number>,
+): boolean {
+  if (expr.op === "and") {
+    return expr.args.some((arg) => exprHasSameConjunctVolatileInit(arg, initSlots));
+  }
+  return exprMayBeVolatile(expr) && exprUsesInitPlan(expr, initSlots);
+}
+
 /**
- * True when `rel` is a simple scan/filter/project pipeline carrying a pushed volatile+initPlan
- * filter (e.g. `b.id + (SELECT 0) = nextval('s')`). PostgreSQL prices that combined filter above
- * an indexed or selective peer and skips probing it when the peer produces zero rows.
+ * True when `rel` is a simple scan/filter/project pipeline with a single conjunct carrying both a
+ * volatile call and an initPlan (e.g. `b.id + (SELECT 0) = nextval('s')`). PostgreSQL prices that
+ * combined filter above an indexed or selective peer and skips probing it when the peer is empty.
  */
-function isVolatileInitProbeRel(rel: Rel, initSlots: ReadonlySet<number> | null): boolean {
+function hasSameConjunctVolatileInit(rel: Rel, initSlots: ReadonlySet<number> | null): boolean {
   if (initSlots === null || initSlots.size === 0) return false;
-  let hasVolatile = false;
-  let hasInit = false;
+  let found = false;
   let cur: Rel = rel;
   for (;;) {
     switch (cur.op) {
       case "scan":
-        if (cur.filter !== null) {
-          if (exprMayBeVolatile(cur.filter)) hasVolatile = true;
-          if (exprUsesInitPlan(cur.filter, initSlots)) hasInit = true;
+        if (cur.filter !== null && exprHasSameConjunctVolatileInit(cur.filter, initSlots)) {
+          found = true;
         }
-        return hasVolatile && hasInit;
+        return found;
       case "filter":
-        if (exprMayBeVolatile(cur.predicate)) hasVolatile = true;
-        if (exprUsesInitPlan(cur.predicate, initSlots)) hasInit = true;
+        if (exprHasSameConjunctVolatileInit(cur.predicate, initSlots)) found = true;
         cur = cur.input;
         break;
       case "project":
         for (const expr of cur.exprs) {
-          if (exprMayBeVolatile(expr)) hasVolatile = true;
-          if (exprUsesInitPlan(expr, initSlots)) hasInit = true;
+          if (exprHasSameConjunctVolatileInit(expr, initSlots)) found = true;
         }
         cur = cur.input;
         break;
@@ -2752,6 +2759,93 @@ function isVolatileInitProbeRel(rel: Rel, initSlots: ReadonlySet<number> | null)
         return false;
     }
   }
+}
+
+/** True when `rel` is a scan/filter/project pipeline (eligible for empty-build probe skipping). */
+function isSimpleScanPipeline(rel: Rel): boolean {
+  let cur: Rel = rel;
+  for (;;) {
+    switch (cur.op) {
+      case "scan":
+        return true;
+      case "filter":
+      case "project":
+        cur = cur.input;
+        break;
+      default:
+        return false;
+    }
+  }
+}
+
+/** True when `rel` is an indexed point-lookup (`keyLookup`), optionally wrapped in filter/project. */
+function isKeyLookupRel(rel: Rel): boolean {
+  let cur: Rel = rel;
+  for (;;) {
+    switch (cur.op) {
+      case "keyLookup":
+        return true;
+      case "filter":
+      case "project":
+        cur = cur.input;
+        break;
+      default:
+        return false;
+    }
+  }
+}
+
+/**
+ * True when `rel` is a scan pipeline with a direct equality conjunct (`col = expr`) on a
+ * single-column unique/PK index of its base table (e.g. `b.id = nextval('s')`). PostgreSQL gives
+ * that scan the same 1-row estimate as a point lookup, keeping FROM-order outer evaluation.
+ */
+function hasDirectUniqueEqFilter(rel: Rel, builder: PlanBuilder): boolean {
+  const filters: ScalarExpr[] = [];
+  let scan: Extract<Rel, { op: "scan" }> | null = null;
+  let cur: Rel = rel;
+  for (;;) {
+    if (cur.op === "scan") {
+      scan = cur;
+      if (cur.filter !== null) filters.push(cur.filter);
+      break;
+    }
+    if (cur.op === "filter") {
+      filters.push(cur.predicate);
+      cur = cur.input;
+      continue;
+    }
+    if (cur.op === "project") {
+      // Only follow pass-through projections whose column index matches scan output.
+      cur = cur.input;
+      continue;
+    }
+    return false;
+  }
+  if (filters.length === 0) return false;
+  const table = builder.catalog.table(scan.tableId);
+  if (table === undefined) return false;
+  const uniqueColIds = new Set<number>();
+  for (const idx of table.indexes) {
+    if (idx.unique && idx.columnIds.length === 1) {
+      const colId = idx.columnIds[0];
+      if (colId !== undefined) uniqueColIds.add(colId);
+    }
+  }
+  if (uniqueColIds.size === 0) return false;
+  const isUniqueColExpr = (expr: ScalarExpr): boolean => {
+    let e = expr;
+    while (e.op === "cast") e = e.input;
+    if (e.op !== "column") return false;
+    const colId = scan.columns[e.index];
+    return colId !== undefined && uniqueColIds.has(colId);
+  };
+  const check = (expr: ScalarExpr): boolean => {
+    if (expr.op === "and") return expr.args.some(check);
+    if (expr.op !== "compare" || expr.cmp !== "=") return false;
+    return isUniqueColExpr(expr.left) || isUniqueColExpr(expr.right);
+  };
+  return filters.some(check);
 }
 
 function joinUnits(
@@ -2788,7 +2882,10 @@ function joinUnits(
   const skipEmptyProbe =
     (kind === "inner" || kind === "semi") &&
     ((keys.length > 0 && isSimpleSafeProbeRel(left.rel, initSlots)) ||
-      isVolatileInitProbeRel(left.rel, initSlots));
+      hasSameConjunctVolatileInit(left.rel, initSlots) ||
+      (isKeyLookupRel(right.rel) &&
+        isSimpleScanPipeline(left.rel) &&
+        !hasDirectUniqueEqFilter(left.rel, builder)));
   return {
     rel: {
       op: "join",
@@ -3128,11 +3225,18 @@ function orderInner(
     }
     covered.sort((a, b) => a.position - b.position);
     const conditions = covered.map((item) => item.conjunct.typed);
-    // Prefer placing the non-volatile peer on build (IR `right`) when the other side carries a
-    // pushed volatile+initPlan filter, so an empty peer skips probing it; otherwise smaller rows.
-    const accVolInit = isVolatileInitProbeRel(acc.rel, initSlots);
-    const unitVolInit = isVolatileInitProbeRel(unit.rel, initSlots);
-    const rightIsUnit = accVolInit !== unitVolInit ? !unitVolInit : unit.rows <= acc.rows;
+    // Prefer placing an indexed point-lookup or non-volatile peer on build (IR `right`) when
+    // paired with a scan/volatile+initPlan probe so an empty peer skips probing; else smaller rows.
+    const accLookup = isKeyLookupRel(acc.rel);
+    const unitLookup = isKeyLookupRel(unit.rel);
+    const accVolInit = hasSameConjunctVolatileInit(acc.rel, initSlots);
+    const unitVolInit = hasSameConjunctVolatileInit(unit.rel, initSlots);
+    const rightIsUnit =
+      accLookup !== unitLookup
+        ? unitLookup
+        : accVolInit !== unitVolInit
+          ? !unitVolInit
+          : unit.rows <= acc.rows;
     acc = rightIsUnit
       ? joinUnits(acc, unit, "inner", conditions, step.rows, builder)
       : joinUnits(unit, acc, "inner", conditions, step.rows, builder);
