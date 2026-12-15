@@ -1,7 +1,10 @@
 import {
+  childExpressions,
   expressionSignatureWithIdentifiers,
   hasExplicitOrderDirection,
 } from "../../engine/query.js";
+import { NUL } from "../../engine/minted-names.js";
+import { identifierSource } from "../../engine/identifier-sources.js";
 import { windowInputsOf } from "../../engine/window-inputs.js";
 import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
 /**
@@ -383,9 +386,20 @@ export function lowerWindowed(
       const innerSelectByAlias = new Map(
         windowed.block.select.map((item) => [item.alias, item.expression]),
       );
-      const rawWindowKey = (alias: string): string => {
+      const exprHasMintedName = (node: Expression): boolean => {
+        if (node.kind === "column") {
+          if (node.reference.includes(NUL)) return true;
+          const src = identifierSource(node);
+          if (src?.parts.some((p) => p.includes(NUL)) === true) return true;
+          return false;
+        }
+        return childExpressions(node).some(exprHasMintedName);
+      };
+      const rawWindowKey = (alias: string): unknown => {
         const input = innerSelectByAlias.get(alias);
-        return input === undefined ? alias : expressionSignatureWithIdentifiers(input);
+        if (input === undefined) return alias;
+        if (exprHasMintedName(input)) return innerExprs?.[position(alias)] ?? alias;
+        return expressionSignatureWithIdentifiers(input);
       };
       const orderOrigin = {
         __win: spec.name,
@@ -438,5 +452,8 @@ export function lowerWindowed(
     rel: { op: "project", id: builder.id(), input: rel, exprs, output: outputColumns(visible) },
     columns: visible,
     ...(inner.rows === undefined ? {} : { rows: inner.rows }),
+    ...(inner.orderMeta !== undefined || inner.orderExprs !== undefined
+      ? { orderMeta: inner.orderMeta ?? inner.orderExprs }
+      : {}),
   };
 }

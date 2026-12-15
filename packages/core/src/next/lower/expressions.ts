@@ -113,6 +113,8 @@ export interface ExpressionState {
   /** Stable explicit casts are legal in queries/defaults but not stored generation. */
   stable?: boolean;
   sequences: boolean;
+  /** Set when any expression lowered in the current query block carries a decorrelated origin. */
+  sawDecorrelated?: boolean;
   /**
    * Subqueries in scopes that cannot attach one (HAVING, grouped select lists, DML
    * expressions): uncorrelated ones become init plans; anything else is refused.
@@ -1588,6 +1590,7 @@ export function lowerExpression(
   const result = lowerExpressionBody(expression, scope, state);
   const decorrelated = decorrelatedOriginOf(expression);
   if (decorrelated !== undefined) {
+    state.sawDecorrelated = true;
     rememberOrderOrigin(result.expr, { __decorrelatedExpr: decorrelated });
   }
   return result;

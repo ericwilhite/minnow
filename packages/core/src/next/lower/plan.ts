@@ -42,12 +42,30 @@ export interface RelColumn {
 }
 
 /** Normalized block metadata for PostgreSQL `ORDER BY` duplicate-alias / subquery equivalence. */
-export interface LoweredOrderMeta {
-  readonly exprs: readonly ScalarExpr[];
-  readonly where: readonly ScalarExpr[];
-  readonly having: readonly ScalarExpr[];
-  readonly sources: readonly string[];
+export interface LoweredOrderSourceMeta {
+  readonly alias: string;
+  readonly explicitAlias?: true;
+  readonly columnAliases?: readonly string[];
+  readonly inner?: unknown;
 }
+
+export type LoweredOrderMeta =
+  | {
+      readonly exprs: readonly ScalarExpr[];
+      readonly where: readonly ScalarExpr[];
+      readonly having: readonly ScalarExpr[];
+      readonly sources: readonly LoweredOrderSourceMeta[];
+    }
+  | {
+      readonly __setOp: readonly string[];
+      readonly branches: readonly unknown[];
+    }
+  | {
+      readonly __recursive: boolean;
+      readonly base: unknown;
+      readonly step: unknown;
+    }
+  | readonly ScalarExpr[];
 
 export interface LoweredRel {
   readonly rel: Rel;
@@ -356,24 +374,76 @@ export function andOf(conjuncts: readonly Typed[]): ScalarExpr | null {
   return { op: "and", args: conjuncts.map((conjunct) => conjunct.expr), type: { kind: "bool" } };
 }
 
+/**
+ * Remaps current-block outer-correlation expressions (`__pendingOuter`) inside an `orderOrigin`
+ * from virtual column indices to 0-based positions, converting them into `__boundOuter` so
+ * enclosing blocks never remap inner 0-based columns.
+ */
+export function mapOrderOrigin(value: unknown, f: (index: number) => number): unknown {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (ArrayBuffer.isView(value)) return value;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out: unknown[] = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = value[i];
+      const next = mapOrderOrigin(item, f);
+      if (next !== item) changed = true;
+      out[i] = next;
+    }
+    return changed ? out : value;
+  }
+  const obj = value as Record<string, unknown>;
+  if ("__pendingOuter" in obj) {
+    return { __boundOuter: mapColumns(obj.__pendingOuter as ScalarExpr, f) };
+  }
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(obj)) {
+    const next = mapOrderOrigin(entry, f);
+    if (next !== entry) changed = true;
+    out[key] = next;
+  }
+  if (typeof obj.op === "string") {
+    const sOrig = obj as unknown as ScalarExpr;
+    const tag = orderCastTagOf(sOrig);
+    const unf = unfoldedScalarExpr(sOrig);
+    const orig = orderOriginOf(sOrig);
+    const nextTagInner =
+      tag?.inner === undefined ? undefined : (mapOrderOrigin(tag.inner, f) as ScalarExpr);
+    const nextUnf = unf === sOrig ? sOrig : (mapOrderOrigin(unf, f) as ScalarExpr);
+    const nextOrig = orig === undefined ? undefined : mapOrderOrigin(orig, f);
+    if (!changed && nextTagInner === tag?.inner && nextUnf === unf && nextOrig === orig) {
+      return value;
+    }
+    const sOut = out as unknown as ScalarExpr;
+    if (tag !== undefined) rememberOrderCastTag(sOut, tag.tag, nextTagInner);
+    if (unf !== sOrig) rememberUnfoldedExpr(sOut, nextUnf);
+    if (nextOrig !== undefined) rememberOrderOrigin(sOut, nextOrig);
+    return out;
+  }
+  return changed ? out : value;
+}
+
 /** `expr` with every column index mapped through `f` (literals and params unchanged). */
 export function mapColumns(expr: ScalarExpr, f: (index: number) => number): ScalarExpr {
   const mapped = mapColumnsBody(expr, f);
-  if (mapped !== expr) {
-    const tag = orderCastTagOf(expr);
-    if (tag !== undefined) {
-      rememberOrderCastTag(
-        mapped,
-        tag.tag,
-        tag.inner === undefined ? undefined : mapColumns(tag.inner, f),
-      );
-    }
-    const unf = unfoldedScalarExpr(expr);
-    if (unf !== expr) rememberUnfoldedExpr(mapped, mapColumns(unf, f));
-    const orig = orderOriginOf(expr);
-    if (orig !== undefined) rememberOrderOrigin(mapped, orig);
+  const tag = orderCastTagOf(expr);
+  const unf = unfoldedScalarExpr(expr);
+  const orig = orderOriginOf(expr);
+  const mappedOrig = orig === undefined ? undefined : mapOrderOrigin(orig, f);
+  if (mapped === expr && mappedOrig === orig) return expr;
+  const result = mapped === expr ? { ...expr } : mapped;
+  if (tag !== undefined) {
+    rememberOrderCastTag(
+      result,
+      tag.tag,
+      tag.inner === undefined ? undefined : mapColumns(tag.inner, f),
+    );
   }
-  return mapped;
+  if (unf !== expr) rememberUnfoldedExpr(result, mapColumns(unf, f));
+  if (mappedOrig !== undefined) rememberOrderOrigin(result, mappedOrig);
+  return result;
 }
 
 function mapColumnsBody(expr: ScalarExpr, f: (index: number) => number): ScalarExpr {

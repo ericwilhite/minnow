@@ -20,6 +20,7 @@ import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import {
   discardedExistsOf,
+  hasExplicitSourceAlias,
   isAggregateCall,
   isAnonymousExpressionItem,
   isResolvedOrderTarget,
@@ -56,6 +57,7 @@ import {
   andOf,
   column,
   mapColumns,
+  mapOrderOrigin,
   outputColumns,
   PlanBuilder,
   type LoweredRel,
@@ -152,15 +154,15 @@ function sameOrderExpression(
     const ub = unfoldedScalarExpr(sb);
     if (ua !== sa || ub !== sb) return sameOrderExpression(ua, ub, resolveDecorrelated);
     const unwrapOrigin = (raw: unknown): unknown => {
-      if (
-        resolveDecorrelated !== undefined &&
-        raw !== null &&
-        typeof raw === "object" &&
-        "__decorrelatedExpr" in raw
-      ) {
-        return resolveDecorrelated(
-          (raw as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr,
-        );
+      if (raw !== null && typeof raw === "object") {
+        if ("__decorrelatedThunk" in raw && typeof raw.__decorrelatedThunk === "function") {
+          return (raw.__decorrelatedThunk as () => unknown)();
+        }
+        if (resolveDecorrelated !== undefined && "__decorrelatedExpr" in raw) {
+          return resolveDecorrelated(
+            (raw as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr,
+          );
+        }
       }
       return raw;
     };
@@ -1024,6 +1026,23 @@ export function lowerBlock(
   if (block.pendingSelectShape !== undefined && !diagnostic)
     throw new PlanningError("unbound select shape", "XX000");
   const state = builder.state;
+  const prevSawDecorrelated = state.sawDecorrelated ?? false;
+  state.sawDecorrelated = false;
+  try {
+    return lowerBlockBody(block, builder, outer, options);
+  } finally {
+    state.sawDecorrelated = prevSawDecorrelated;
+  }
+}
+
+function lowerBlockBody(
+  block: CompiledQuery,
+  builder: PlanBuilder,
+  outer?: OuterResolver,
+  options?: { readonly setOperand?: boolean },
+): LoweredRel & { readonly pointRead?: boolean } {
+  const diagnostic = needsTypeAnalysis(block);
+  const state = builder.state;
   for (const parameter of block.limitValidationParameters ?? []) {
     builder.parameters.fix(parameter, INT8);
   }
@@ -1146,38 +1165,37 @@ export function lowerBlock(
       ...builder.state,
       volatile: false,
       sequences: false,
+      sawDecorrelated: false,
       window: undefined,
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
     for (const [name, wt] of builder.workTables) child.workTables.set(name, wt);
     const boundOuter = new Map<string, { readonly slot: number; readonly expr: ScalarExpr }>();
     const slotToOuter = new Map<number, ScalarExpr>();
-    const resolver: OuterResolver = Object.assign(
-      (reference: string): Typed | undefined => {
-        const existing = boundOuter.get(reference);
-        if (existing !== undefined) {
-          return {
-            expr: { op: "param", slot: existing.slot, type: existing.expr.type },
-            nullable: true,
-            big: existing.expr.type.kind === "int64",
-          };
-        }
-        const outerTyped = source.column(reference) ?? outer?.(reference);
-        if (outerTyped === undefined) return undefined;
-        const slot = child.slot(outerTyped.expr.type);
-        boundOuter.set(reference, { slot, expr: outerTyped.expr });
-        slotToOuter.set(slot, outerTyped.expr);
+    const resolveOuterRef = (reference: string): Typed | undefined => {
+      const existing = boundOuter.get(reference);
+      if (existing !== undefined) {
         return {
-          ...outerTyped,
-          expr: { op: "param", slot, type: outerTyped.expr.type },
+          expr: { op: "param", slot: existing.slot, type: existing.expr.type },
+          nullable: true,
+          big: existing.expr.type.kind === "int64",
         };
-      },
-      {
-        knowsQualifier: (qualifier: string) =>
-          source.knowsQualifier?.(qualifier) === true ||
-          outer?.knowsQualifier?.(qualifier) === true,
-      },
-    );
+      }
+      const outerTyped = source.column(reference) ?? outer?.peek?.(reference) ?? outer?.(reference);
+      if (outerTyped === undefined) return undefined;
+      const slot = child.slot(outerTyped.expr.type);
+      boundOuter.set(reference, { slot, expr: outerTyped.expr });
+      slotToOuter.set(slot, outerTyped.expr);
+      return {
+        ...outerTyped,
+        expr: { op: "param", slot, type: outerTyped.expr.type },
+      };
+    };
+    const resolver: OuterResolver = Object.assign(resolveOuterRef, {
+      knowsQualifier: (qualifier: string) =>
+        source.knowsQualifier?.(qualifier) === true || outer?.knowsQualifier?.(qualifier) === true,
+      peek: resolveOuterRef,
+    });
     let canonical: unknown;
     try {
       if (origExpr.kind === "subquery") {
@@ -1218,7 +1236,7 @@ export function lowerBlock(
           rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
           orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotToOuter),
           labels: inner.columns.map((c) => c.label ?? c.name),
-          test: left.expr,
+          test: { __pendingOuter: left.expr },
           cmp,
           quantifier,
         };
@@ -1316,24 +1334,89 @@ export function lowerBlock(
   // Assemble bottom-up: every expression is typed, so the FROM clause can be built and its
   // virtual columns mapped to positions.
   // A scoring corpus is the visible base table, before WHERE or demand bounds.
+  const blockSawDecorrelated = state.sawDecorrelated === true;
+  const materializeDecorrelated = (
+    root: unknown,
+    onOrigin: (origExpr: Expression) => unknown,
+  ): void => {
+    const visited = new Set<object>();
+    const walk = (node: unknown): void => {
+      if (node === null || node === undefined || typeof node !== "object") return;
+      if (ArrayBuffer.isView(node) || visited.has(node)) return;
+      visited.add(node);
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+        return;
+      }
+      const obj = node as Record<string, unknown>;
+      if (typeof obj.op === "string") {
+        const s = obj as unknown as ScalarExpr;
+        const orig = orderOriginOf(s);
+        if (orig !== undefined) {
+          if (orig !== null && typeof orig === "object" && "__decorrelatedExpr" in orig) {
+            rememberOrderOrigin(
+              s,
+              onOrigin((orig as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr),
+            );
+          } else {
+            walk(orig);
+          }
+        }
+        const tag = orderCastTagOf(s);
+        if (tag?.inner !== undefined) walk(tag.inner);
+        const unf = unfoldedScalarExpr(s);
+        if (unf !== s) walk(unf);
+      }
+      for (const entry of Object.values(obj)) walk(entry);
+    };
+    walk(root);
+  };
+  if (blockSawDecorrelated && outer !== undefined) {
+    materializeDecorrelated(conjuncts, resolveDecorrelated);
+  }
   const base = from.build(conjuncts);
   const positions = new Map(base.layout.map((index, position) => [index, position]));
-  const remap = (expr: ScalarExpr): ScalarExpr =>
-    mapColumns(expr, (index) => {
-      const position = positions.get(index);
-      if (position === undefined)
-        throw new PlanningError(`column ${String(index)} vanished`, "XX000");
-      return position;
-    });
+  const remapIndex = (index: number): number => {
+    const position = positions.get(index);
+    if (position === undefined)
+      throw new PlanningError(`column ${String(index)} vanished`, "XX000");
+    return position;
+  };
+  const remapOrderIndex = (index: number): number => positions.get(index) ?? index;
+  const bindDecorrelatedOrigin = (origExpr: Expression): unknown =>
+    outer !== undefined
+      ? mapOrderOrigin(resolveDecorrelated(origExpr), remapOrderIndex)
+      : {
+          __decorrelatedThunk: () => mapOrderOrigin(resolveDecorrelated(origExpr), remapOrderIndex),
+        };
+  if (blockSawDecorrelated) {
+    materializeDecorrelated(base.rel, bindDecorrelatedOrigin);
+  }
+  const remap = (expr: ScalarExpr): ScalarExpr => {
+    if (blockSawDecorrelated) {
+      materializeDecorrelated(
+        expr,
+        outer !== undefined ? resolveDecorrelated : bindDecorrelatedOrigin,
+      );
+    }
+    return mapColumns(expr, remapIndex);
+  };
   let current: LoweredRel = { rel: base.rel, columns: base.columns };
   const projected = [...finalItems, ...hidden];
   const exprs =
     grouping === null
       ? projected.map((item) => remap(item.expr))
-      : projected.map((item) => item.expr);
+      : projected.map((item) => {
+          if (blockSawDecorrelated) materializeDecorrelated(item.expr, bindDecorrelatedOrigin);
+          return mapOrderOrigin(item.expr, remapOrderIndex) as ScalarExpr;
+        });
+  const boundHaving = having.map((item) => {
+    if (blockSawDecorrelated) materializeDecorrelated(item.expr, bindDecorrelatedOrigin);
+    return { ...item, expr: mapOrderOrigin(item.expr, remapOrderIndex) as ScalarExpr };
+  });
   if (grouping !== null) {
     const aggregated = grouping.build(current.rel, remap);
-    const predicate = andOf(having);
+    const predicate = andOf(boundHaving);
     current =
       predicate === null
         ? aggregated
@@ -1433,8 +1516,13 @@ export function lowerBlock(
   const orderMeta = {
     exprs: orderExprs,
     where: conjuncts.map((c) => remap(c.expr)),
-    having: having.map((c) => c.expr),
-    sources: [block.base, ...block.joins].map((s) => (isMinted(s.alias) ? "\0" : s.alias)),
+    having: boundHaving.map((c) => c.expr),
+    sources: [block.base, ...block.joins].map((s, i) => ({
+      alias: isMinted(s.alias) ? "\0" : s.alias,
+      ...(hasExplicitSourceAlias(s) ? { explicitAlias: true as const } : {}),
+      ...(s.columnAliases === undefined ? {} : { columnAliases: s.columnAliases }),
+      ...(from.sourceOrderMeta[i] === undefined ? {} : { inner: from.sourceOrderMeta[i] }),
+    })),
   };
   return {
     ...current,

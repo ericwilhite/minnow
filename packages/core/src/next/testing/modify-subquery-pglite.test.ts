@@ -5742,4 +5742,96 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
   }, 60_000);
+
+  it("matches PostgreSQL on duplicate ORDER BY aliases with correlated views, nested correlations, windows, markJoin, and nested derived aliases", async () => {
+    const schema = [
+      "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+      "INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10)",
+      "CREATE VIEW vv AS SELECT id, k, v FROM qv",
+      "CREATE VIEW vv2 AS SELECT id, v FROM vv",
+    ];
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      const norm = (v: unknown): string | null =>
+        v === null || v === undefined
+          ? null
+          : typeof v === "string" ||
+              typeof v === "number" ||
+              typeof v === "boolean" ||
+              typeof v === "bigint"
+            ? String(v)
+            : JSON.stringify(v);
+      const runPair = async (sql: string) => {
+        let pgOk = true;
+        let pgRows: Array<Array<string | null>> = [];
+        let pgCode: string | null = null;
+        try {
+          const r = await pg.query(sql, [], { rowMode: "array" });
+          pgRows = (r.rows as unknown[][]).map((row) => row.map(norm));
+        } catch (err) {
+          pgOk = false;
+          pgCode = (err as { code?: string }).code ?? "ERR";
+        }
+        let mnOk = true;
+        const mnRows: Array<Array<string | null>> = [];
+        let mnCode: string | null = null;
+        try {
+          const r = await db.execute(sql);
+          for (let i = 0; i < r.rowCount; i++) {
+            const row: Array<string | null> = [];
+            for (let c = 0; c < r.columns.length; c++) row.push(norm(resultCell(r, i, c)));
+            mnRows.push(row);
+          }
+        } catch (err) {
+          mnOk = false;
+          mnCode = (err as { sqlState?: string }).sqlState ?? "ERR";
+        }
+        expect(
+          mnOk,
+          `status mismatch for: ${sql} (pg=${pgCode ?? "ok"}, mn=${mnCode ?? "ok"})`,
+        ).toBe(pgOk);
+        if (pgOk) {
+          expect(mnRows, `rows mismatch for: ${sql}`).toEqual(pgRows);
+        } else {
+          expect(mnCode, `sqlState mismatch for: ${sql}`).toBe(pgCode);
+        }
+      };
+
+      const queries = [
+        // 1. Correlated view (and view-over-view, uppercase unquoted) in duplicate ORDER BY aliases
+        "SELECT (SELECT b.v FROM vv b WHERE b.id=o.id) AS x, (SELECT b.v FROM vv b WHERE b.id=o.id) AS x FROM qv o ORDER BY x",
+        "SELECT (SELECT b.v FROM vv2 b WHERE b.id=o.id) AS x, (SELECT b.v FROM vv2 b WHERE b.id=o.id) AS x FROM qv o ORDER BY x",
+        "SELECT (SELECT B.V FROM VV B WHERE B.ID=O.ID) AS x, (SELECT b.v FROM vv b WHERE b.id=o.id) AS x FROM qv o ORDER BY x",
+        // 2. Nested scalar-passthrough correlation materialized in owning block scope + 42702 control
+        "SELECT (SELECT (SELECT b.id) FROM qv b WHERE b.id=1) AS x, (SELECT (SELECT b.id) FROM qv b WHERE b.id=1) AS x ORDER BY x",
+        "SELECT (SELECT (SELECT b.id) FROM qv b WHERE b.id=1) AS x, (SELECT b.id FROM qv b WHERE b.id=1) AS x ORDER BY x",
+        // 3. Nested decorrelated subquery with minted correlation window partition aliases
+        "SELECT (SELECT (SELECT v FROM qv c WHERE c.id=b.id) FROM qv b ORDER BY b.id LIMIT 1) AS x, (SELECT (SELECT v FROM qv c WHERE c.id=b.id) FROM qv b ORDER BY b.id LIMIT 1) AS x ORDER BY x",
+        // 4. Windowed outer query with duplicate decorrelated view subquery aliases
+        "SELECT (SELECT b.v FROM vv b WHERE b.id=o.id) AS x, (SELECT b.v FROM vv b WHERE b.id=o.id) AS x, row_number() OVER (ORDER BY o.id) FROM qv o ORDER BY x",
+        // 5. Nested markJoin IN / NOT IN and quantified > ANY inside duplicate subquery aliases
+        "SELECT (SELECT b.id IN (SELECT c.id FROM qv c) FROM qv b ORDER BY b.id LIMIT 1) AS x, (SELECT b.id IN (SELECT c.id FROM qv c) FROM qv b ORDER BY b.id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT b.id NOT IN (SELECT c.id FROM qv c) FROM qv b ORDER BY b.id LIMIT 1) AS x, (SELECT b.id NOT IN (SELECT c.id FROM qv c) FROM qv b ORDER BY b.id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT b.v > ANY (SELECT c.v FROM qv c WHERE c.k=b.k) FROM qv b ORDER BY b.id LIMIT 1) AS x, (SELECT b.v > ANY (SELECT c.v FROM qv c WHERE c.k=b.k) FROM qv b ORDER BY b.id LIMIT 1) AS x ORDER BY x",
+        // 6. Nested EXISTS in WHERE of subquery (same vs different alias -> 42702)
+        "SELECT (SELECT b.id FROM qv b WHERE EXISTS (SELECT 1 FROM qv z WHERE z.id=b.id) ORDER BY b.id LIMIT 1) AS x, (SELECT b.id FROM qv b WHERE EXISTS (SELECT 1 FROM qv z WHERE z.id=b.id) ORDER BY b.id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT b.id FROM qv b WHERE EXISTS (SELECT 1 FROM qv z WHERE z.id=b.id) ORDER BY b.id LIMIT 1) AS x, (SELECT b.id FROM qv b WHERE EXISTS (SELECT 1 FROM qv w WHERE w.id=b.id) ORDER BY b.id LIMIT 1) AS x ORDER BY x",
+        // 7. Nested derived-table alias & explicit vs implicit table alias (PG rte->alias) -> 42702
+        "SELECT (SELECT v FROM (SELECT v FROM qv a) d ORDER BY v LIMIT 1) AS x, (SELECT v FROM (SELECT v FROM qv a) d ORDER BY v LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM (SELECT v FROM qv a) d ORDER BY v LIMIT 1) AS x, (SELECT v FROM (SELECT v FROM qv b) d ORDER BY v LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv ORDER BY v LIMIT 1) AS x, (SELECT v FROM qv qv ORDER BY v LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv qv ORDER BY v LIMIT 1) AS x, (SELECT v FROM qv qv ORDER BY v LIMIT 1) AS x ORDER BY x",
+      ];
+      for (const sql of queries) {
+        await runPair(sql);
+      }
+    } finally {
+      await db.close();
+    }
+  }, 60_000);
 });

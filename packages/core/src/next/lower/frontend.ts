@@ -25,6 +25,7 @@ import {
   compileNativeQuery,
   compileNativeStatement,
   compileWithDeclaredTypes,
+  decorrelatedOriginOf,
   expandNaturalJoins,
   expandRowReferences,
   expandSourceColumnAliases,
@@ -39,6 +40,7 @@ import {
   orderVisibleOriginalAlias,
   blockHasSubqueries,
   prepareColumnarShape,
+  rememberDecorrelatedOrigin,
   transparentProjectionSource,
 } from "../../engine/query.js";
 import {
@@ -395,7 +397,132 @@ function prepareTypedQuery(
       ...nestedOption,
     });
   checkHavingNames(plan, columnsOf);
-  return prepareColumnarShape(plan, columnsOf);
+  plan = prepareColumnarShape(plan, columnsOf);
+  prepareDecorrelatedOrigins(plan, front, columnsOf, viewBody);
+  return plan;
+}
+
+/**
+ * Decorrelated subquery AST origins saved at parse time (before `prepareTypedQuery`) have not yet
+ * run view expansion, case folding, join-column merging, or shape passes. Prepare them lazily when
+ * present so `resolveDecorrelated` lowers views, NATURAL/USING joins, and nested subqueries cleanly.
+ */
+function prepareDecorrelatedOrigins(
+  root: CompiledQuery,
+  front: FrontEndCatalog,
+  columnsOf: (name: string) => readonly string[] | undefined,
+  viewBody: (name: string) => CompiledQuery | undefined,
+): void {
+  const prepared = new WeakSet<Expression>();
+  const prepareBlock = (origBlock: CompiledQuery): CompiledQuery => {
+    let b = foldIdentifierCase(origBlock, front.columns);
+    b = expandRowReferences(b, columnsOf);
+    const expandViewsDeep = (blk: CompiledQuery): CompiledQuery => {
+      const expanded = expandViewSources(blk, viewBody);
+      const visitSubExpr = (node: Expression): void => {
+        if (node.kind === "subquery" || node.kind === "exists") {
+          node.block = expandViewsDeep(node.block);
+          return;
+        }
+        for (const child of childExpressions(node)) visitSubExpr(child);
+      };
+      const visitSubBlock = (cur: CompiledQuery): void => {
+        for (const item of cur.select) visitSubExpr(item.expression);
+        for (const p of cur.predicates) {
+          visitSubExpr(p.left);
+          visitSubExpr(p.right);
+        }
+        for (const join of cur.joins) {
+          if (join.on !== undefined) visitSubExpr(join.on);
+        }
+        for (const g of cur.groupBy) visitSubExpr(g);
+        for (const p of cur.having) {
+          visitSubExpr(p.left);
+          visitSubExpr(p.right);
+        }
+        for (const o of cur.orderBy) visitSubExpr(o.expression);
+        forEachNestedBlock(cur, visitSubBlock);
+      };
+      visitSubBlock(expanded);
+      return expanded;
+    };
+    if (front.views.size > 0) b = expandViewsDeep(b);
+    if (front.keys.size > 0) {
+      b = extendGroupByWithKeyDependents(b, (name) => front.keys.get(name), columnsOf);
+    }
+    b = bindNativePendingSelectShapes(b, columnsOf, { nested: true });
+    b = expandRowReferences(b, columnsOf);
+    b = mergeJoinColumns(b, columnsOf);
+    b = expandSourceColumnAliases(b, columnsOf);
+    b = expandNaturalJoins(b, columnsOf);
+    if (blockHasSubqueries(b)) {
+      b = optimizeNativePlan(qualifyCorrelatedReferences(b, front.columns), {
+        resolvedNames: true,
+        tableColumns: front.columns,
+        nested: true,
+      });
+    }
+    // Wrap `b` as a derived source of a trivial shell so `prepareColumnarShape` runs every
+    // shape pass on `b` while skipping `assertTopLevelNamesResolve` on outer correlated columns.
+    const shell = parseQuery("SELECT 1");
+    shell.base = { table: mint("bound view"), alias: mint("view source"), derived: b };
+    const shaped = prepareColumnarShape(shell, columnsOf);
+    const result = shaped.base.derived ?? b;
+    visitBlock(result);
+    return result;
+  };
+  const prepareOrigin = (origin: Expression): Expression => {
+    if (origin.kind === "subquery" || origin.kind === "exists") {
+      const preparedOrigin: Expression = { ...origin, block: prepareBlock(origin.block) };
+      prepared.add(preparedOrigin);
+      return preparedOrigin;
+    }
+    if (origin.kind === "condition" && origin.right.kind === "subquery") {
+      const leftShell = parseQuery("SELECT 1");
+      leftShell.select = [{ expression: origin.left, alias: "x" }];
+      const foldedLeft =
+        foldIdentifierCase(leftShell, front.columns).select[0]?.expression ?? origin.left;
+      const preparedOrigin: Expression = {
+        ...origin,
+        left: foldedLeft,
+        right: { ...origin.right, block: prepareBlock(origin.right.block) },
+      };
+      prepared.add(preparedOrigin);
+      visitExpr(preparedOrigin.left);
+      return preparedOrigin;
+    }
+    return origin;
+  };
+  const visitExpr = (expr: Expression): void => {
+    const origin = decorrelatedOriginOf(expr);
+    if (origin !== undefined && !prepared.has(origin)) {
+      prepared.add(origin);
+      rememberDecorrelatedOrigin(expr, prepareOrigin(origin));
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") {
+      visitBlock(expr.block);
+      return;
+    }
+    for (const child of childExpressions(expr)) visitExpr(child);
+  };
+  const visitBlock = (block: CompiledQuery): void => {
+    for (const item of block.select) visitExpr(item.expression);
+    for (const p of block.predicates) {
+      visitExpr(p.left);
+      visitExpr(p.right);
+    }
+    for (const join of block.joins) {
+      if (join.on !== undefined) visitExpr(join.on);
+    }
+    for (const g of block.groupBy) visitExpr(g);
+    for (const p of block.having) {
+      visitExpr(p.left);
+      visitExpr(p.right);
+    }
+    for (const o of block.orderBy) visitExpr(o.expression);
+    forEachNestedBlock(block, visitBlock);
+  };
+  visitBlock(root);
 }
 
 const LATERAL_RANKED_PREFIX = `${NUL}lateral ranked `;

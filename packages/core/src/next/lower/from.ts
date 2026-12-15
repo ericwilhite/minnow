@@ -1,4 +1,5 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
+import { hasExplicitSourceAlias } from "../../engine/query.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
 import { viewSources } from "./view-sources.js";
@@ -52,8 +53,13 @@ import {
   coerce,
   commonType,
   comparisonType,
+  orderCastTagOf,
+  orderOriginOf,
+  rememberOrderCastTag,
   rememberOrderOrigin,
+  rememberUnfoldedExpr,
   settle,
+  unfoldedScalarExpr,
   type Typed,
 } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
@@ -103,6 +109,8 @@ export const sourceOf = (index: number): number => Math.floor(index / SOURCE_STR
 export type OuterResolver = ((reference: string) => Typed | undefined) & {
   /** Whether an enclosing query has a FROM entry of this name (Scope.knowsQualifier). */
   knowsQualifier?: (qualifier: string) => boolean;
+  /** Read-only resolution for order-origin canonicalization without mutating `apply` bindings. */
+  peek?: (reference: string) => Typed | undefined;
 };
 
 /** Lowers a whole block (query.ts), passed in so this module needs no import of it. */
@@ -157,6 +165,8 @@ interface Entry {
   distinct(local: number): number | null;
   /** True when `local` is the leading column of an index on this table. */
   indexedColumn?(local: number): boolean;
+  /** Semantic ORDER BY equivalence metadata for derived/union/windowed/recursive sources. */
+  readonly orderMeta?: unknown;
 }
 
 interface Conjunct {
@@ -218,6 +228,9 @@ function relationEntry(
     kind,
     qualifiers,
     nullSupplied,
+    ...(inner.orderMeta !== undefined || inner.orderExprs !== undefined
+      ? { orderMeta: inner.orderMeta ?? inner.orderExprs }
+      : {}),
     resolve: (name) => field(columns.findIndex((candidate) => candidate.name === name)),
     field: (ordinal) => {
       visible ??= columns.flatMap((c, i) => (isMinted(c.name) ? [] : [i]));
@@ -349,6 +362,8 @@ export interface FromClause {
   locator(entry: number): number;
   /** The entry ids, in FROM order. */
   readonly sources: readonly number[];
+  /** Semantic ORDER BY equivalence metadata per FROM entry (undefined for plain tables). */
+  readonly sourceOrderMeta: readonly unknown[];
   /** The table read of a table entry (by FROM position), or undefined. */
   tableRead(position: number): TableRead | undefined;
   /** Names an entry's `*` covers (by FROM position), as `[virtual index, name]`. */
@@ -538,12 +553,25 @@ export function lowerFrom(
     const mark = request.kind === "quantified" ? markJoin(request) : null;
     if (mark !== null) return mark;
     const bindings: Array<{ readonly slot: number; readonly typed: Typed }> = [];
+    const byRef = new Map<string, { readonly slot: number; readonly typed: Typed }>();
+    const extraSlots = new Map<number, ScalarExpr>();
+    const extraByRef = new Map<string, { readonly slot: number; readonly typed: Typed }>();
     const resolver: OuterResolver = Object.assign(
       (reference: string): Typed | undefined => {
+        const cached = byRef.get(reference);
+        if (cached !== undefined) {
+          return {
+            expr: { op: "param", slot: cached.slot, type: cached.typed.expr.type },
+            nullable: cached.typed.nullable,
+            big: cached.typed.big,
+          };
+        }
         const outer = activeScope.column(reference);
         if (outer === undefined) return undefined;
         const slot = builder.slot(outer.expr.type);
-        bindings.push({ slot, typed: outer });
+        const entry = { slot, typed: outer };
+        byRef.set(reference, entry);
+        bindings.push(entry);
         return {
           expr: { op: "param", slot, type: outer.expr.type },
           nullable: outer.nullable,
@@ -552,6 +580,26 @@ export function lowerFrom(
       },
       {
         knowsQualifier: (qualifier: string) => activeScope.knowsQualifier?.(qualifier) ?? false,
+        peek: (reference: string): Typed | undefined => {
+          const cached = byRef.get(reference) ?? extraByRef.get(reference);
+          if (cached !== undefined) {
+            return {
+              expr: { op: "param", slot: cached.slot, type: cached.typed.expr.type },
+              nullable: cached.typed.nullable,
+              big: cached.typed.big,
+            };
+          }
+          const outer = activeScope.column(reference);
+          if (outer === undefined) return undefined;
+          const slot = -(extraSlots.size + 1);
+          extraSlots.set(slot, outer.expr);
+          extraByRef.set(reference, { slot, typed: outer });
+          return {
+            expr: { op: "param", slot, type: outer.expr.type },
+            nullable: outer.nullable,
+            big: outer.big,
+          };
+        },
       },
     );
     const state = builder.state;
@@ -900,7 +948,10 @@ export function lowerFrom(
       directIn && request.quantifier === "all"
         ? { op: "not", arg: colExpr, type: { kind: "bool" } }
         : colExpr;
-    const slotMap = new Map<number, ScalarExpr>(bindings.map((b) => [b.slot, b.typed.expr]));
+    const slotMap = new Map<number, ScalarExpr>([
+      ...bindings.map((b) => [b.slot, b.typed.expr] as const),
+      ...extraSlots,
+    ]);
     rememberOrderOrigin(
       expr,
       request.kind === "quantified"
@@ -909,7 +960,7 @@ export function lowerFrom(
             rel: canonicalizeRelForOrder(inner.rel, slotMap),
             orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotMap),
             labels: inner.columns.map((c) => c.label ?? c.name),
-            test: request.test.expr,
+            test: { __pendingOuter: request.test.expr },
             cmp: request.cmp,
             quantifier: request.quantifier,
           }
@@ -1059,18 +1110,79 @@ export function lowerFrom(
     const expr: ScalarExpr =
       request.quantifier === "all" ? { op: "not", arg: mark, type: { kind: "bool" } } : mark;
     const buildPositions = new Map(build.layout.map((idx, pos) => [idx, pos]));
-    const remapBuild = (e: ScalarExpr): ScalarExpr =>
-      mapColumns(e, (idx) => buildPositions.get(idx) ?? idx);
+    const markOrderExpr = (e: ScalarExpr): unknown => {
+      if (e.op === "column" && !innerSources.has(sourceOf(e.index))) {
+        return { __pendingOuter: e };
+      }
+      const mapped = (() => {
+        switch (e.op) {
+          case "column":
+            return { ...e, index: buildPositions.get(e.index) ?? e.index };
+          case "literal":
+          case "param":
+            return e;
+          case "cast":
+            return { ...e, input: markOrderExpr(e.input) };
+          case "call":
+          case "and":
+          case "or":
+            return { ...e, args: e.args.map(markOrderExpr) };
+          case "compare":
+          case "distinctFrom":
+            return { ...e, left: markOrderExpr(e.left), right: markOrderExpr(e.right) };
+          case "not":
+          case "isNull":
+            return { ...e, arg: markOrderExpr(e.arg) };
+          case "case":
+            return {
+              ...e,
+              branches: e.branches.map((branch) => ({
+                when: markOrderExpr(branch.when),
+                then: markOrderExpr(branch.then),
+              })),
+              otherwise: e.otherwise === null ? null : markOrderExpr(e.otherwise),
+            };
+          case "inList":
+            return { ...e, arg: markOrderExpr(e.arg), list: e.list.map(markOrderExpr) };
+          case "like":
+            return { ...e, arg: markOrderExpr(e.arg), pattern: markOrderExpr(e.pattern) };
+        }
+      })();
+      if (mapped !== e) {
+        const sOut = mapped as ScalarExpr;
+        const tag = orderCastTagOf(e);
+        if (tag !== undefined) {
+          rememberOrderCastTag(
+            sOut,
+            tag.tag,
+            tag.inner === undefined ? undefined : (markOrderExpr(tag.inner) as ScalarExpr),
+          );
+        }
+        const unf = unfoldedScalarExpr(e);
+        if (unf !== e) rememberUnfoldedExpr(sOut, markOrderExpr(unf) as ScalarExpr);
+        const orig = orderOriginOf(e);
+        if (orig !== undefined) rememberOrderOrigin(sOut, orig);
+      }
+      return mapped;
+    };
     rememberOrderOrigin(expr, {
       __markSubquery: request.kind,
       rel: canonicalizeRelForOrder(build.rel, new Map()),
-      selected: remapBuild(tested.expr),
+      selected: markOrderExpr(tested.expr),
       label: selected.alias,
-      where: where.map((w) => remapBuild(w.expr)),
-      sources: [block.base, ...block.joins].map((s) => (isMinted(s.alias) ? "\0" : s.alias)),
-      correlated: correlated.map((k) => ({ probe: k.probe, build: remapBuild(k.build) })),
-      filter: filter.map(remapBuild),
-      test: request.test.expr,
+      where: where.map((w) => markOrderExpr(w.expr)),
+      sources: [block.base, ...block.joins].map((s, i) => ({
+        alias: isMinted(s.alias) ? "\0" : s.alias,
+        ...(hasExplicitSourceAlias(s) ? { explicitAlias: true as const } : {}),
+        ...(s.columnAliases === undefined ? {} : { columnAliases: s.columnAliases }),
+        ...(inner.sourceOrderMeta[i] === undefined ? {} : { inner: inner.sourceOrderMeta[i] }),
+      })),
+      correlated: correlated.map((k) => ({
+        probe: { __pendingOuter: k.probe },
+        build: markOrderExpr(k.build),
+      })),
+      filter: filter.map(markOrderExpr),
+      test: { __pendingOuter: request.test.expr },
       cmp: request.cmp,
       quantifier: request.quantifier,
     });
@@ -1158,6 +1270,7 @@ export function lowerFrom(
       return makeScope(entry === undefined ? [] : [entry]);
     },
     sources,
+    sourceOrderMeta: entries.map((entry) => entry.orderMeta),
     locator: (position) => virtual(entries[position]?.source ?? -1, LOCATOR_LOCAL),
     tableRead: (position) => entries[position]?.read,
     columnsOf: (position) => {
@@ -4151,10 +4264,18 @@ export function lowerSetOperation(
         (kind === "union" ? (right.rows ?? DEFAULT_TABLE_ROWS) : 0),
     };
   }
+  const orderMeta = {
+    __setOp: union.ops,
+    branches: [first, ...rest].map((member) => member.orderMeta ?? member.orderExprs),
+  };
   const rows = constantRows(acc.rel);
   return rows === null
-    ? acc
-    : { ...acc, rel: { op: "values", id: builder.id(), rows, output: outputColumns(acc.columns) } };
+    ? { ...acc, orderMeta }
+    : {
+        ...acc,
+        rel: { op: "values", id: builder.id(), rows, output: outputColumns(acc.columns) },
+        orderMeta,
+      };
 }
 
 /** WITH RECURSIVE (and GENERATE_SERIES): base, then the step over the work table, to a fixpoint. */
@@ -4243,5 +4364,10 @@ export function lowerRecursive(
       output: outputColumns(columns),
     },
     columns,
+    orderMeta: {
+      __recursive: recursive.all,
+      base: base.orderMeta ?? base.orderExprs,
+      step: step.orderMeta ?? step.orderExprs,
+    },
   };
 }

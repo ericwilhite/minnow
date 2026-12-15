@@ -3708,6 +3708,21 @@ function copyDecorrelatedOrigin(source: object, target: object, memo: Map<object
   }
 }
 
+const explicitSourceAliases = new WeakSet();
+
+/** Marks a FROM/JOIN source whose SQL carried an explicit table alias (PG `rte->alias != NULL`). */
+export function markExplicitSourceAlias(source: object): void {
+  if (recordDeclaredTypes) explicitSourceAliases.add(source);
+}
+
+export function hasExplicitSourceAlias(source: object): boolean {
+  return explicitSourceAliases.has(source);
+}
+
+function copyExplicitSourceAlias(source: object, target: object): void {
+  if (explicitSourceAliases.has(source)) explicitSourceAliases.add(target);
+}
+
 const mutationBaseExcludedJoinsByBlock = new WeakMap<object, number>();
 
 /** Marks the first `count` joins of a synthetic UPDATE...FROM / DELETE...USING block so their
@@ -3937,6 +3952,7 @@ function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unkn
     copyCatalogDeclarations(value, copy);
     copyDiscardedExists(value, copy);
     copyDecorrelatedOrigin(value, copy, memo);
+    copyExplicitSourceAlias(value, copy);
   }
   copyMutationBaseExcludedJoins(value, copy);
   copyCommaJoinBoundary(value, copy);
@@ -12823,13 +12839,17 @@ class Parser {
     const candidate = this.#recursiveCandidate;
     if (candidate?.name === table) {
       this.#recursiveUses.add(table);
-      return {
+      const parsedAlias = this.#sourceAlias();
+      const recSource: TableSource = {
         table: candidate.reference,
-        alias: this.#sourceAlias() ?? table,
+        alias: parsedAlias ?? table,
         ...(recordDeclaredTypes ? { workTable: true as const } : {}),
       };
+      if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
+      return recSource;
     }
-    const alias = this.#sourceAlias() ?? table;
+    const parsedAlias = this.#sourceAlias();
+    const alias = parsedAlias ?? table;
     const cte = this.#ctes.get(table);
     if (cte !== undefined) {
       this.#cteRefCounts.set(cte, (this.#cteRefCounts.get(cte) ?? 0) + 1);
@@ -12840,7 +12860,9 @@ class Parser {
         this.#expectPunctuation("(");
         this.#applyColumnAliases(source);
       }
-      return this.#derivedSource(source, alias);
+      const derived = this.#derivedSource(source, alias);
+      if (parsedAlias !== undefined) markExplicitSourceAlias(derived);
+      return derived;
     }
     const recursive = this.#recursiveCtes.get(table);
     if (recursive !== undefined) {
@@ -12850,11 +12872,13 @@ class Parser {
         recursive.base.rowLocking,
         recursive.step.rowLocking,
       ]);
-      return {
+      const recSource: TableSource = {
         table: mint("recursive source", this.nextDerivedSequence(), table),
         alias,
         recursive: clonePlanTree(recursive),
       };
+      if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
+      return recSource;
     }
     if (this.#peek().text === "(") {
       // E051-09: `FROM t AS y(a, b)` renames the table's columns positionally. The names are
@@ -12866,9 +12890,13 @@ class Parser {
         if (!this.#punctuation(",")) break;
       }
       this.#expectPunctuation(")");
-      return { table, alias, columnAliases };
+      const aliasedSource: TableSource = { table, alias, columnAliases };
+      if (parsedAlias !== undefined) markExplicitSourceAlias(aliasedSource);
+      return aliasedSource;
     }
-    return { table, alias };
+    const plainSource: TableSource = { table, alias };
+    if (parsedAlias !== undefined) markExplicitSourceAlias(plainSource);
+    return plainSource;
   }
 
   /** A column label written without AS: an identifier that no clause or operator can claim. */

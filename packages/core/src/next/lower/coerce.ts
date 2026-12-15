@@ -83,7 +83,7 @@ export function orderOriginOf(expr: ScalarExpr): unknown {
  */
 export function canonicalizeRelForOrder(
   value: unknown,
-  slotToOuter: ReadonlyMap<number, ScalarExpr>,
+  slotToOuter: ReadonlyMap<number, unknown>,
 ): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
   if (ArrayBuffer.isView(value)) return value;
@@ -91,18 +91,39 @@ export function canonicalizeRelForOrder(
     return value.map((item) => canonicalizeRelForOrder(item, slotToOuter));
   }
   const obj = value as Record<string, unknown>;
+  if ("__decorrelatedThunk" in obj && typeof obj.__decorrelatedThunk === "function") {
+    return canonicalizeRelForOrder((obj.__decorrelatedThunk as () => unknown)(), slotToOuter);
+  }
   if (obj.op === "param" && typeof obj.slot === "number") {
     const outerExpr = slotToOuter.get(obj.slot);
-    if (outerExpr !== undefined) return { __outerParam: outerExpr };
+    if (outerExpr !== undefined) {
+      return typeof outerExpr === "object" && outerExpr !== null && "__applyBinding" in outerExpr
+        ? outerExpr
+        : { __pendingOuter: outerExpr };
+    }
   }
-  if (
-    slotToOuter.size === 0 &&
-    typeof obj.op === "string" &&
-    (orderCastTagOf(obj as unknown as ScalarExpr) !== undefined ||
-      unfoldedScalarExpr(obj as unknown as ScalarExpr) !== (obj as unknown as ScalarExpr) ||
-      orderOriginOf(obj as unknown as ScalarExpr) !== undefined)
-  ) {
-    return value;
+  if (obj.op === "apply" && Array.isArray(obj.bindings)) {
+    const innerSlots = new Map<number, unknown>(slotToOuter);
+    const canonicalBindings: unknown[] = [];
+    for (let i = 0; i < obj.bindings.length; i++) {
+      const binding = obj.bindings[i] as { readonly slot?: number; readonly expr?: unknown };
+      if (typeof binding.slot === "number") {
+        innerSlots.set(binding.slot, { __applyBinding: i });
+      }
+      canonicalBindings.push({ expr: canonicalizeRelForOrder(binding.expr, slotToOuter) });
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(obj)) {
+      if (key === "id") continue;
+      if (key === "bindings") {
+        out[key] = canonicalBindings;
+      } else if (key === "inner") {
+        out[key] = canonicalizeRelForOrder(entry, innerSlots);
+      } else {
+        out[key] = canonicalizeRelForOrder(entry, slotToOuter);
+      }
+    }
+    return out;
   }
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(obj)) {
