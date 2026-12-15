@@ -2649,13 +2649,14 @@ export async function runInitPlan(
         }
         break;
       } catch (error) {
-        if (
-          error instanceof NestedInitPlanWouldWait &&
-          capture.count === 0 &&
-          !resolvedNested.has(error.slot)
-        ) {
+        if (error instanceof NestedInitPlanWouldWait && !resolvedNested.has(error.slot)) {
           resolvedNested.add(error.slot);
           subRuntime.abort(error);
+          await pending.catch(() => undefined);
+          closeCaptured();
+          capture.count = 0;
+          capture.bytes = 512;
+          pending = Promise.resolve();
           await subRuntime.close();
           subRuntime = null;
           preparation?.close();
@@ -2666,11 +2667,7 @@ export async function runInitPlan(
           preparation = makePreparation();
           continue;
         }
-        if (
-          error instanceof PreparationWouldWait &&
-          parent.hasActiveInitPlans() &&
-          capture.count === 0
-        ) {
+        if (error instanceof PreparationWouldWait && parent.hasActiveInitPlans()) {
           throw new NestedInitPlanWouldWait(slot);
         }
         if (
@@ -2787,7 +2784,10 @@ export async function runInitPlan(
     preparation?.close();
     if (subRuntime !== null) {
       subRuntime.abort(error);
+      await pending.catch(() => undefined);
       await Promise.resolve(subRuntime.close()).catch(() => undefined);
+    } else {
+      await pending.catch(() => undefined);
     }
     if (!keepDeferred) {
       closeCaptured();

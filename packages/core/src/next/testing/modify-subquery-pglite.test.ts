@@ -2243,6 +2243,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE 2 IN (1, 2) AND 1 / (b.id - 1) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE 1 / 2 = 0 AND 1 / (b.id - 1) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE div(4, 2) = 2 AND 1 / (b.id - 1) = 1) RETURNING v",
+      // R84 cases: skipEmptyProbe must not hide constant/initPlan errors in hash join probe keys,
+      // while still skipping safe row-dependent probe key errors on empty builds.
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 1 / 0 = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 100::numeric(1, 0) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + (SELECT 1 / 0) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 1 / (b.id - 1) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE c.v = 999 AND ABS(-32768::smallint) = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE c.v = 999 AND (-32768::smallint / -1::smallint) = 0) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(

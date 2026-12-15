@@ -3972,6 +3972,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   if (runtime.handingOff) return;
                   if (
                     rel.skipEmptyProbe === true &&
+                    (rel.kind === "inner" || rel.kind === "semi") &&
                     join.buildComplete &&
                     join.profile.buildRows === 0
                   ) {

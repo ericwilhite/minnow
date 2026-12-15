@@ -1577,8 +1577,13 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
             };
           }
           if (a.literal.kind === "int") {
-            const minInt = expr.type.kind === "int64" ? -9223372036854775808n : -2147483648n;
-            if (a.literal.value !== minInt) {
+            const minInt =
+              expr.type.kind === "int64"
+                ? -9223372036854775808n
+                : expr.type.kind === "int32"
+                  ? -2147483648n
+                  : null;
+            if (minInt !== null && a.literal.value !== minInt) {
               return {
                 value: undefined,
                 mayError: false,
@@ -1620,8 +1625,13 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
             };
           }
           if (a.literal.kind === "int" && b.literal.kind === "int" && b.literal.value !== 0n) {
-            const minInt = expr.type.kind === "int64" ? -9223372036854775808n : -2147483648n;
-            if (!(a.literal.value === minInt && b.literal.value === -1n)) {
+            const minInt =
+              expr.type.kind === "int64"
+                ? -9223372036854775808n
+                : expr.type.kind === "int32"
+                  ? -2147483648n
+                  : null;
+            if (minInt !== null && !(a.literal.value === minInt && b.literal.value === -1n)) {
               return {
                 value: undefined,
                 mayError: false,
@@ -1665,7 +1675,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
             b.literal.coeff !== 0n
           ) {
             const diff = a.literal.scale - b.literal.scale;
-            if (Math.abs(diff) <= 1000) {
+            if (Math.abs(diff) <= 1000 && a.literal.coeff.toString().length <= 1000) {
               const lhs = diff < 0 ? a.literal.coeff * 10n ** BigInt(-diff) : a.literal.coeff;
               const rhs = diff > 0 ? b.literal.coeff * 10n ** BigInt(diff) : b.literal.coeff;
               return {
@@ -2452,16 +2462,22 @@ const JOIN_KINDS = {
 /** Per input column of one join: position-map entries, layout slots, column and output records. */
 const JOIN_COLUMN_BYTES = 512;
 
-/**
- * True when `rel` is a simple scan/filter/project pipeline with no constant errors or volatile
- * expressions, so an inner/semi hash join with an empty build side can safely skip probing `rel`
- * (matching PostgreSQL's `ExecHashJoinImpl` empty-inner shortcut without hiding plan-time errors).
- */
-function isSimpleSafeProbeRel(rel: Rel, initSlots: ReadonlySet<number> | null): boolean {
-  const safeExpr = (expr: ScalarExpr) =>
+function isSafeSkipExpr(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
+  return (
     !analyzeZeroSourceBool(expr).hasConstError &&
     !exprMayBeVolatile(expr) &&
-    !exprUsesInitPlan(expr, initSlots);
+    !exprUsesInitPlan(expr, initSlots)
+  );
+}
+
+/**
+ * True when `rel` is a simple scan/filter/project pipeline with no constant errors, volatile
+ * expressions, or initPlans, so an inner/semi hash join with an empty build side can safely skip
+ * probing `rel` (matching PostgreSQL's `ExecHashJoinImpl` empty-inner shortcut without hiding
+ * plan-time errors).
+ */
+function isSimpleSafeProbeRel(rel: Rel, initSlots: ReadonlySet<number> | null): boolean {
+  const safeExpr = (expr: ScalarExpr) => isSafeSkipExpr(expr, initSlots);
   switch (rel.op) {
     case "scan":
       return rel.filter === null || safeExpr(rel.filter);
@@ -2503,9 +2519,12 @@ function joinUnits(
       ];
   const initSlots =
     builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
+  const leftKeys = keys.map((key) => mapColumns(key.left, leftPosition));
+  const rightKeys = keys.map((key) => mapColumns(key.right, rightPosition));
   const skipEmptyProbe =
     keys.length > 0 &&
     (kind === "inner" || kind === "semi") &&
+    leftKeys.every((key) => isSafeSkipExpr(key, initSlots)) &&
     isSimpleSafeProbeRel(left.rel, initSlots);
   return {
     rel: {
@@ -2515,8 +2534,8 @@ function joinUnits(
       algorithm: keys.length > 0 ? "hash" : "nestedLoop",
       left: left.rel,
       right: right.rel,
-      leftKeys: keys.map((key) => mapColumns(key.left, leftPosition)),
-      rightKeys: keys.map((key) => mapColumns(key.right, rightPosition)),
+      leftKeys,
+      rightKeys,
       nullSafe: keys.map(() => false),
       ...(skipEmptyProbe ? { skipEmptyProbe: true as const } : {}),
       residual,
@@ -2665,11 +2684,9 @@ function orderInner(
         priorZeroNull = true;
         if (!attach) priorUnattachedZeroNull = true;
       } else if (analysis.value === false || analysis.value === undefined) {
-        if (usesInit) {
+        if (usesInit && !exprMayBeVolatile(conjunct.typed.expr)) {
           priorUnattachedInitPlanZero = true;
-          if (!exprMayBeVolatile(conjunct.typed.expr)) {
-            unattachedInitGuards.push(conjunct.typed);
-          }
+          unattachedInitGuards.push(conjunct.typed);
         } else {
           priorZeroMayBeFalse = true;
           if (!attach) priorUnattachedZeroMayBeFalse = true;
