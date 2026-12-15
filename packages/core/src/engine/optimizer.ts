@@ -1317,6 +1317,7 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
         );
       }
       if (
+        block.select.some(isAnonymousExpressionItem) ||
         derived.select.some(isAnonymousExpressionItem) ||
         inner.select.some(isAnonymousExpressionItem)
       ) {

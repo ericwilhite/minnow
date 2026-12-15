@@ -4666,6 +4666,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [1],
           [42, 42, 42],
         ],
+        [
+          "SELECT a.id, 42 AS n FROM t a CROSS JOIN LATERAL (SELECT b.id AS expression FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY expression DESC, a.id",
+          [1],
+          [3, 2, 1],
+        ],
       ] as ReadonlyArray<readonly [string, readonly number[], readonly number[]]>) {
         const res = await db.execute(sql, [...params]);
         expect(
@@ -4725,6 +4730,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ],
         [
           "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.* FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
+          [1],
+        ],
+        [
+          "SELECT a.id, 42 FROM t a CROSS JOIN LATERAL (SELECT b.id AS expression FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY expression DESC, a.id",
+          [1],
+        ],
+        [
+          'SELECT a.id, 42 FROM t a CROSS JOIN LATERAL (SELECT b.id AS expression FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY "?column?", a.id',
           [1],
         ],
         [
