@@ -3976,6 +3976,7 @@ function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unkn
     copyExplicitSourceAlias(value, copy);
     if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
   }
+  if (c11NumericCasts.has(value)) c11NumericCasts.add(copy);
   copyMutationBaseExcludedJoins(value, copy);
   copyCommaJoinBoundary(value, copy);
   copyRecordedJoinScopes(value, copy, memo);
@@ -9483,6 +9484,33 @@ function widenMergedJoinType(
   return commonMergedJoinType(leftType, rightType) ?? leftType;
 }
 
+const c11NumericCasts = new WeakSet();
+
+export function isC11NumericCast(node: Expression): boolean {
+  return (
+    c11NumericCasts.has(node) ||
+    (node.kind === "call" &&
+      node.name === "CAST" &&
+      node.arguments[1] !== undefined &&
+      c11NumericCasts.has(node.arguments[1]))
+  );
+}
+
+function makeC11NumericCast(expr: Expression): Expression {
+  const cast = castExprForMergedType(expr, { tag: "numeric" });
+  c11NumericCasts.add(cast);
+  if (cast.kind === "call" && cast.arguments[1] !== undefined) {
+    c11NumericCasts.add(cast.arguments[1]);
+  }
+  return cast;
+}
+
+function unwrapC11NumericCast(expr: Expression): Expression {
+  return isC11NumericCast(expr) && expr.kind === "call" && expr.arguments[0] !== undefined
+    ? expr.arguments[0]
+    : expr;
+}
+
 function castExprForMergedType(expr: Expression, target: MergedJoinType): Expression {
   let targetLiteral: Extract<Expression, { kind: "literal" }>;
   switch (target.tag) {
@@ -9815,6 +9843,13 @@ function inferMergedExpressionType(
               depth + 1,
             );
       if (l === undefined || r === undefined) return undefined;
+      if (l.tag === "float4" || l.tag === "float8" || r.tag === "float4" || r.tag === "float8") {
+        return undefined;
+      }
+      // PG has gcd/lcm(int4,int4), (int8,int8), (numeric,numeric); (int2,int2) raises 42725.
+      if ((callName === "GCD" || callName === "LCM") && l.tag === "int2" && r.tag === "int2") {
+        return undefined;
+      }
       const common = commonMergedJoinType(l, r);
       return common === undefined
         ? undefined
@@ -9850,7 +9885,13 @@ function inferMergedExpressionType(
         ? withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true)
         : { tag: "float8" };
     }
-    if (callName === "SQRT" || callName === "LN" || callName === "LOG" || callName === "EXP") {
+    if (
+      callName === "SQRT" ||
+      callName === "LN" ||
+      callName === "LOG" ||
+      callName === "LOG10" ||
+      callName === "EXP"
+    ) {
       if (callName === "LOG" && expression.arguments.length >= 2) {
         return { tag: "numeric" };
       }
@@ -9873,6 +9914,13 @@ function inferMergedExpressionType(
       callName === "SIN" ||
       callName === "COS" ||
       callName === "TAN" ||
+      callName === "ASIN" ||
+      callName === "ACOS" ||
+      callName === "ATAN" ||
+      callName === "ATAN2" ||
+      callName === "CBRT" ||
+      callName === "DEGREES" ||
+      callName === "RADIANS" ||
       callName === "PI" ||
       callName === "RANDOM" ||
       callName === "DATE_PART"
@@ -9888,6 +9936,8 @@ function inferMergedExpressionType(
       callName === "BIT_LENGTH" ||
       callName === "ASCII" ||
       callName === "WIDTH_BUCKET" ||
+      callName === "NUM_NULLS" ||
+      callName === "NUM_NONNULLS" ||
       callName === "STRPOS" ||
       callName === "INSTR" ||
       callName === "POSITION" ||
@@ -9899,7 +9949,13 @@ function inferMergedExpressionType(
     ) {
       return { tag: "int4" };
     }
-    if (callName === "CURRENT_DATE" || callName === "MAKE_DATE") return { tag: "date" };
+    if (callName === "NEXTVAL" || callName === "CURRVAL" || callName === "SETVAL") {
+      return { tag: "int8" };
+    }
+    if (callName === "CURRENT_DATE" || callName === "MAKE_DATE" || callName === "TO_DATE") {
+      return { tag: "date" };
+    }
+    if (callName === "MAKE_TIMESTAMP") return { tag: "timestamp" };
     if (callName === "CURRENT_TIMESTAMP" || callName === "TO_TIMESTAMP") {
       return { tag: "timestamptz" };
     }
@@ -9929,8 +9985,9 @@ function inferMergedExpressionType(
               columnTypeOf,
               depth + 1,
             );
-      if (target?.tag === "timestamptz") return { tag: "timestamptz" };
-      if (target?.tag === "date" || target?.tag === "timestamp") return { tag: "timestamp" };
+      // PostgreSQL resolves `date_trunc(text, date)` to `date_trunc(text, timestamptz)`.
+      if (target?.tag === "timestamptz" || target?.tag === "date") return { tag: "timestamptz" };
+      if (target?.tag === "timestamp") return { tag: "timestamp" };
       return undefined;
     }
     if (callName === "NULLIF") {
@@ -10411,10 +10468,7 @@ function sourceColumnOwnership(
             if (mergedTypesEqual(rightType, common)) {
               if (rightType?.runtimeFloat8 === true && common.tag === "numeric") {
                 ownerByColumn.set(name, null);
-                mergedExprByColumn.set(
-                  name,
-                  castExprForMergedType(colExpr(join.alias, name), { tag: "numeric" }),
-                );
+                mergedExprByColumn.set(name, makeC11NumericCast(colExpr(join.alias, name)));
                 typeByColumn.set(name, { tag: "numeric" });
               } else {
                 ownerByColumn.set(name, join.alias);
@@ -10434,10 +10488,7 @@ function sourceColumnOwnership(
           } else if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
             ownerByColumn.set(name, null);
             if (currentLeftExpr !== undefined) {
-              mergedExprByColumn.set(
-                name,
-                castExprForMergedType(currentLeftExpr, { tag: "numeric" }),
-              );
+              mergedExprByColumn.set(name, makeC11NumericCast(currentLeftExpr));
             }
             typeByColumn.set(name, { tag: "numeric" });
           }
@@ -10455,10 +10506,7 @@ function sourceColumnOwnership(
           } else if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
             ownerByColumn.set(name, null);
             if (currentLeftExpr !== undefined) {
-              mergedExprByColumn.set(
-                name,
-                castExprForMergedType(currentLeftExpr, { tag: "numeric" }),
-              );
+              mergedExprByColumn.set(name, makeC11NumericCast(currentLeftExpr));
             }
             typeByColumn.set(name, { tag: "numeric" });
           }
@@ -10500,7 +10548,7 @@ function normalizeBlockGroupingExpr(
     if (qualifier === undefined) {
       const coerced = ownership.mergedExprOf(colParts.column);
       if (coerced !== undefined) {
-        return normalizeBlockGroupingExpr(coerced, ownership, sourceAliases);
+        return normalizeBlockGroupingExpr(unwrapC11NumericCast(coerced), ownership, sourceAliases);
       }
       qualifier = ownership.ownerOf(colParts.column);
       if (qualifier === undefined) return expression;
@@ -18658,8 +18706,8 @@ export function expandNaturalJoins(
       const conditions = shared.map<Expression>(({ left, name }) => ({
         kind: "condition",
         operator: "=",
-        left: { kind: "column", reference: `${left}.${name}` },
-        right: { kind: "column", reference: `${join.alias}.${name}` },
+        left: qualifiedColumnExpr(left, name),
+        right: qualifiedColumnExpr(join.alias, name),
       }));
       const [first] = conditions;
       if (conditions.length === 1 && first?.kind === "condition") {
@@ -19733,7 +19781,14 @@ function rewriteMergedReferences(
       predicate.left = rewrite(predicate.left);
       predicate.right = rewrite(predicate.right);
     }
-    parts.groupBy = parts.groupBy.map(rewrite);
+    // In GROUP BY, unwrap synthetic C11 AVG(int) -> numeric casts so bare owner references
+    // (`SELECT a.id ... GROUP BY id`) remain valid as in PostgreSQL.
+    const groupRewrite = makeRewrite(
+      new Map(
+        [...blockReplacements.entries()].map(([k, v]) => [k, unwrapC11NumericCast(v)] as const),
+      ),
+    );
+    parts.groupBy = parts.groupBy.map(groupRewrite);
     for (const order of parts.orderBy) {
       const expression = order.expression;
       if (expression.kind === "column" && !isNonOutputOrderColumn(expression)) {
@@ -19900,7 +19955,11 @@ function mergedWildcardColumns(
     const merged = names.flatMap((name): WildcardCol[] => {
       const column = leftPart.find((candidate) => candidate.name === name);
       if (column === undefined) return [];
-      if (hasFull) return [{ name, reference: name }];
+      if (hasFull) {
+        const expr: Expression = { kind: "column", reference: name };
+        if (name.includes(".")) rememberIdentifierSource(expr, [name], [true]);
+        return [{ name, reference: name, expr }];
+      }
       if (!recordDeclaredTypes) return [column];
       const leftExpr: Expression =
         column.expr ??
@@ -19921,7 +19980,7 @@ function mergedWildcardColumns(
                   name,
                   reference: rightRef,
                   qualifier: join.alias,
-                  expr: castExprForMergedType(rightExpr, { tag: "numeric" }),
+                  expr: makeC11NumericCast(rightExpr),
                   type: { tag: "numeric" },
                 },
               ];
@@ -19949,7 +20008,7 @@ function mergedWildcardColumns(
           return [
             {
               ...column,
-              expr: castExprForMergedType(leftExpr, { tag: "numeric" }),
+              expr: makeC11NumericCast(leftExpr),
               type: { tag: "numeric" },
             },
           ];
@@ -19970,7 +20029,7 @@ function mergedWildcardColumns(
         return [
           {
             ...column,
-            expr: castExprForMergedType(leftExpr, { tag: "numeric" }),
+            expr: makeC11NumericCast(leftExpr),
             type: { tag: "numeric" },
           },
         ];
@@ -20043,7 +20102,7 @@ export function mergeJoinColumns(
           const list = ownersByCol.get(col) ?? [];
           list.push({
             alias: join.alias,
-            expr: { kind: "column", reference: `${join.alias}.${col}` },
+            expr: qualifiedColumnExpr(join.alias, col),
             merged: false,
             type: sourceMergedColumnType(join, col, columnsOf, columnTypeOf),
           });
@@ -20098,15 +20157,26 @@ export function mergeJoinColumns(
         leftEntry.merged = true;
         if (join.full === true) {
           if (conditions !== null) {
-            leftEntry.expr = { kind: "call", name: "COALESCE", arguments: [left, right] };
+            const cLeft =
+              leftType?.runtimeFloat8 === true && common?.tag === "numeric"
+                ? makeC11NumericCast(left)
+                : left;
+            const cRight =
+              rightType?.runtimeFloat8 === true && common?.tag === "numeric"
+                ? makeC11NumericCast(right)
+                : right;
+            leftEntry.expr = { kind: "call", name: "COALESCE", arguments: [cLeft, cRight] };
           }
-          leftEntry.type = common ?? leftType ?? rightType;
+          leftEntry.type =
+            common?.tag === "numeric"
+              ? stripRuntimeFloat8(common)
+              : (common ?? leftType ?? rightType);
         } else if (join.kind === "inner") {
           if (common !== undefined && !mergedTypesEqual(leftType, common)) {
             if (mergedTypesEqual(rightType, common)) {
               leftEntry.alias = join.alias;
               if (rightType?.runtimeFloat8 === true && common.tag === "numeric") {
-                leftEntry.expr = castExprForMergedType(right, { tag: "numeric" });
+                leftEntry.expr = makeC11NumericCast(right);
                 leftEntry.type = { tag: "numeric" };
               } else {
                 leftEntry.expr = right;
@@ -20118,7 +20188,7 @@ export function mergeJoinColumns(
               leftEntry.type = target;
             }
           } else if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
-            leftEntry.expr = castExprForMergedType(left, { tag: "numeric" });
+            leftEntry.expr = makeC11NumericCast(left);
             leftEntry.type = { tag: "numeric" };
           } else {
             leftEntry.type = leftType;
@@ -20130,7 +20200,7 @@ export function mergeJoinColumns(
             leftEntry.expr = castExprForMergedType(left, target);
             leftEntry.type = target;
           } else if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
-            leftEntry.expr = castExprForMergedType(left, { tag: "numeric" });
+            leftEntry.expr = makeC11NumericCast(left);
             leftEntry.type = { tag: "numeric" };
           } else {
             leftEntry.type = leftType;
@@ -20224,8 +20294,8 @@ function usingCondition(
     .map<Expression>((name, index) => ({
       kind: "condition",
       operator: "=",
-      left: { kind: "column", reference: `${leftAliases?.[index] ?? leftAlias}.${name}` },
-      right: { kind: "column", reference: `${rightAlias}.${name}` },
+      left: qualifiedColumnExpr(leftAliases?.[index] ?? leftAlias, name),
+      right: qualifiedColumnExpr(rightAlias, name),
     }))
     .reduce((accumulated, condition) => ({
       kind: "logical",

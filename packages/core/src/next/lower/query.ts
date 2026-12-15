@@ -24,6 +24,7 @@ import {
   isAggregateCall,
   hasDeferredDistinctOrderError,
   isAnonymousExpressionItem,
+  isC11NumericCast,
   isNonOutputOrderColumn,
   isResolvedOrderTarget,
   markAnonymousExpressionItem,
@@ -1190,9 +1191,14 @@ function lowerBlockBody(
       try {
         const loweredTargets = targetIndices.map((idx) => {
           const item = idx === undefined ? undefined : select[idx];
-          return item === undefined
-            ? undefined
-            : settle(lowerJsonValue(item.expression, preScope, state), builder.parameters);
+          if (item === undefined) return undefined;
+          const lowered = settle(
+            lowerJsonValue(item.expression, preScope, state),
+            builder.parameters,
+          );
+          return isC11NumericCast(item.expression) && lowered.expr.op === "cast"
+            ? { ...lowered, expr: lowered.expr.input }
+            : lowered;
         });
         const first = loweredTargets[0];
         allSame = loweredTargets.every(
@@ -1410,6 +1416,15 @@ function lowerBlockBody(
   }> = [];
   const orderExprAt = (pos: number): ScalarExpr | undefined =>
     pos < items.length ? items[pos]?.expr : hidden[pos - items.length]?.expr;
+  const orderCompareExpr = (idx: number): ScalarExpr | undefined => {
+    const lowered = ensureSelectLowered(idx);
+    if (lowered === undefined) return undefined;
+    const raw = select[idx]?.expression;
+    if (raw !== undefined && isC11NumericCast(raw) && lowered.expr.op === "cast") {
+      return lowered.expr.input;
+    }
+    return lowered.expr;
+  };
   for (const entry of block.orderBy) {
     const expression = entry.expression;
     let position = -1;
@@ -1419,13 +1434,13 @@ function lowerBlockBody(
         const targetIndices = renamedTargets.map((alias) => names.indexOf(alias));
         const firstIdx = targetIndices[0];
         const first =
-          firstIdx !== undefined && firstIdx !== -1 ? ensureSelectLowered(firstIdx) : undefined;
+          firstIdx !== undefined && firstIdx !== -1 ? orderCompareExpr(firstIdx) : undefined;
         const allSame = targetIndices.every((idx) => {
-          const current = idx !== -1 ? ensureSelectLowered(idx) : undefined;
+          const current = idx !== -1 ? orderCompareExpr(idx) : undefined;
           return (
             first !== undefined &&
             current !== undefined &&
-            sameOrderExpression(first.expr, current.expr, resolveDecorrelated)
+            sameOrderExpression(first, current, resolveDecorrelated)
           );
         });
         if (!allSame || firstIdx === undefined || firstIdx === -1) {
@@ -1456,13 +1471,13 @@ function lowerBlockBody(
             position = matches[0];
             ensureSelectLowered(position);
           } else if (matches.length > 1 && matches[0] !== undefined) {
-            const first = ensureSelectLowered(matches[0]);
+            const first = orderCompareExpr(matches[0]);
             const allSame = matches.every((idx) => {
-              const current = ensureSelectLowered(idx);
+              const current = orderCompareExpr(idx);
               return (
                 first !== undefined &&
                 current !== undefined &&
-                sameOrderExpression(first.expr, current.expr, resolveDecorrelated)
+                sameOrderExpression(first, current, resolveDecorrelated)
               );
             });
             if (!allSame) {

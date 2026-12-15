@@ -6241,6 +6241,23 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT id FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF(DATE '2000-01-02' - DATE '2000-01-01', 2::numeric(4,2)) AS id) b USING (id) GROUP BY a.id",
         "SELECT id FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF('1', 2::bigint) AS id) b USING (id) GROUP BY b.id",
         "SELECT id FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF('1', 2::numeric(4,2)) AS id) b USING (id) GROUP BY b.id",
+        // 32. Complete scalar math/temporal catalog (acos/degrees/cbrt/log10/date_trunc(date)),
+        // transparent C11 AVG(int) casts for GROUP BY & ORDER BY equivalence, gcd(int2,int2) 42725,
+        // dotted cross-join & FULL JOIN merged keys
+        "SELECT id / 2 FROM (VALUES (1)) a(id) JOIN (SELECT NULLIF(1::bigint, acos(1)) AS id) b USING (id)",
+        "SELECT (id / 3) * 3 = 1 FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF(1::bigint, (degrees(0) + 1) + 1) AS id) b USING (id)",
+        "SELECT a.id = 1 FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id",
+        "SELECT a.id = 1 FROM (SELECT avg(1) AS id) a JOIN (SELECT avg(1) AS id) b USING (id) GROUP BY id",
+        "SELECT b.id FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT round(avg(1)) AS id) b USING (id) GROUP BY id",
+        "SELECT *, a.* FROM (SELECT round(avg(1)) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(2))) a(id) JOIN (SELECT gcd(1::smallint, 2::smallint) AS id) b USING (id) GROUP BY id",
+        'SELECT "a.id" FROM (VALUES (1)) c(x) CROSS JOIN (VALUES (1)) "a.a"("a.id") LEFT JOIN (VALUES (1::bigint)) b("a.id") USING ("a.id") GROUP BY b."a.id"',
+        "SELECT id, count(*) FROM (VALUES (TIMESTAMP '2000-01-01')) a(id) JOIN (SELECT date_trunc('day', DATE '2000-01-01') AS id) b USING (id) GROUP BY ROLLUP(a.id)",
+        "SELECT (id / 3) * 3 = 1 FROM (VALUES (1::numeric(4,2))) a(id) FULL JOIN (SELECT avg(1) OVER () AS id) b USING (id)",
+        'SELECT * FROM (VALUES (1)) a("a.id") FULL JOIN (VALUES (1::bigint)) b("a.id") USING ("a.id")',
+        'SELECT *, "a.a".* FROM (VALUES (1)) "a.a"("a.id") JOIN (VALUES (1::bigint)) b("a.id") USING ("a.id") ORDER BY "a.id"',
+        "SELECT id / 2 FROM (VALUES (1)) a(id) JOIN (SELECT avg(1) AS id) b USING (id) GROUP BY b.id",
+        "SELECT (id / 3) * 3 = 1 FROM (SELECT avg(1) AS id) a JOIN (SELECT avg(1) AS id) b USING (id) GROUP BY a.id",
       ];
       for (const sql of queries) {
         await runPair(sql);
