@@ -11125,11 +11125,13 @@ function inferConstantSqlType(expression: Expression, memo: ConstEvalMemo): Infe
           const raw =
             expr.right.exactText ??
             (typeof expr.right.value === "number" ? String(expr.right.value) : undefined);
-          if (raw === "2147483648") {
+          const normalized =
+            raw !== undefined && /^\d+$/.test(raw) ? raw.replace(/^0+(?=\d)/, "") : undefined;
+          if (normalized === "2147483648") {
             result = "int4";
             break;
           }
-          if (raw === "9223372036854775808") {
+          if (normalized === "9223372036854775808") {
             result = "int8";
             break;
           }
