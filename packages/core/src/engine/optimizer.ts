@@ -1356,8 +1356,10 @@ function decorrelateLateralSources(block: CompiledQuery): void {
         });
     const memo = createConstEvalMemo();
     const skipPredicates: Expression[] = [];
+    const reachableEffects: Expression[] = [];
     if (original !== undefined) {
       skipPredicates.push(qualRefutesGate(original, false, memo));
+      reachableEffects.push(...collectReachableZeroColEffects(original, memo));
     }
     for (const predicate of block.predicates) {
       const expr: Expression =
@@ -1370,14 +1372,15 @@ function decorrelateLateralSources(block: CompiledQuery): void {
               right: predicate.right,
             };
       skipPredicates.push(qualRefutesGate(expr, false, memo));
+      reachableEffects.push(...collectReachableZeroColEffects(expr, memo));
     }
     const skipValidation = skipPredicates.reduce<Expression>(
       (acc, next) => gateOr(acc, next),
       GATE_FALSE,
     );
-    const isConstantNonTrueOn = skipValidation.kind === "literal" && skipValidation.value === true;
+    const isConstantSkipped = skipValidation.kind === "literal" && skipValidation.value === true;
     const zeroColOnGate: Expression | undefined =
-      isConstantNonTrueOn || (skipValidation.kind === "literal" && skipValidation.value === false)
+      isConstantSkipped || (skipValidation.kind === "literal" && skipValidation.value === false)
         ? undefined
         : { kind: "not", operand: skipValidation };
     const correlations = keys.map<Expression>((key, index) => ({
@@ -1386,16 +1389,54 @@ function decorrelateLateralSources(block: CompiledQuery): void {
       left: key.outer,
       right: { kind: "column", reference: `${join.alias}.${keyAliases[index] ?? ""}` },
     }));
+    const hasParameterizedLateralBounds =
+      declaredTypesActive() &&
+      (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined) &&
+      keys.length > 0;
+    if (hasParameterizedLateralBounds && reachableEffects.length > 0) {
+      // Every reachable constant effect in ON/WHERE runs ahead of WHERE FALSE or row filters,
+      // matching PostgreSQL `eval_const_expressions`. `(CASE WHEN effect IS NULL THEN 1 ELSE 2 END) > 0`
+      // evaluates `effect` once for any SQL type, has distinct branch results so no pass folds it
+      // away, and always yields TRUE so the conjunction never short-circuits subsequent effects.
+      const allEffectsTrue = reachableEffects
+        .map<Expression>((effect) => ({
+          kind: "condition",
+          operator: ">",
+          left: {
+            kind: "case",
+            branches: [
+              {
+                when: {
+                  kind: "condition",
+                  operator: "IS NULL",
+                  left: clonePlanTree(effect),
+                  right: { kind: "literal", value: null },
+                },
+                then: { kind: "literal", value: 1 },
+              },
+            ],
+            otherwise: { kind: "literal", value: 2 },
+          },
+          right: { kind: "literal", value: 0 },
+        }))
+        .reduce((left, right) => ({ kind: "logical", operator: "and", left, right }));
+      block.predicates.unshift({
+        left: { kind: "literal", value: 1 },
+        operator: "=",
+        right: {
+          kind: "case",
+          branches: [{ when: allEffectsTrue, then: { kind: "literal", value: 1 } }],
+          otherwise: { kind: "literal", value: 0 },
+        },
+      });
+    }
     const guardedBoundOne = guardParameterizedScalarBounds(
       { kind: "literal", value: 1 },
       lateralLimitParameter,
       lateralOffsetParameter,
     );
     const boundValidationCondition: Expression | undefined =
-      declaredTypesActive() &&
-      !isConstantNonTrueOn &&
-      (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined) &&
-      keys.length > 0
+      hasParameterizedLateralBounds && !isConstantSkipped
         ? {
             kind: "condition",
             operator: "=",
@@ -1549,6 +1590,26 @@ function constNullGate(expression: Expression, memo: ConstEvalMemo): Expression 
   if (expression.kind === "binary") {
     return gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo));
   }
+  if (expression.kind === "case") {
+    let result: Expression = GATE_FALSE;
+    let notTakenYet: Expression = GATE_TRUE;
+    for (const branch of expression.branches) {
+      if (notTakenYet.kind === "literal" && notTakenYet.value === false) break;
+      if (!expressionIsImmutableZeroCol(branch.when)) {
+        return result;
+      }
+      const w = constEvalGates(branch.when, memo);
+      const taken = gateAnd(notTakenYet, w.t);
+      result = gateOr(result, gateAnd(taken, constNullGate(branch.then, memo)));
+      notTakenYet = gateAnd(notTakenYet, gateOr(w.f, w.n));
+    }
+    if (notTakenYet.kind === "literal" && notTakenYet.value === false) {
+      return result;
+    }
+    return expression.otherwise === undefined
+      ? gateOr(result, notTakenYet)
+      : gateOr(result, gateAnd(notTakenYet, constNullGate(expression.otherwise, memo)));
+  }
   if (expression.kind === "call") {
     if (expression.name === "CAST") {
       const [operand, target] = expression.arguments;
@@ -1580,10 +1641,230 @@ function constNullGate(expression: Expression, memo: ConstEvalMemo): Expression 
     }
     return GATE_FALSE;
   }
-  if (expression.kind === "condition" && STRICT_COMPARISON_OPERATORS.has(expression.operator)) {
-    return gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo));
+  if (expression.kind === "logical" || expression.kind === "not") {
+    return constEvalGates(expression, memo).n;
+  }
+  if (expression.kind === "condition") {
+    if (STRICT_COMPARISON_OPERATORS.has(expression.operator)) {
+      return gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo));
+    }
+    return GATE_FALSE;
   }
   return GATE_FALSE;
+}
+
+function constNonNullGate(expression: Expression, memo: ConstEvalMemo): Expression {
+  const exact = safeConstantBoolOrNullForRewrite(expression, memo);
+  if (exact === true || exact === false) return GATE_TRUE;
+  if (exact === null) return GATE_FALSE;
+  if (expression.kind === "literal") {
+    return expression.value !== null ? GATE_TRUE : GATE_FALSE;
+  }
+  if (expressionIsImmutableZeroCol(expression)) {
+    return {
+      kind: "condition",
+      operator: "IS NOT NULL",
+      left: clonePlanTree(expression),
+      right: { kind: "literal", value: null },
+    };
+  }
+  if (expression.kind === "logical" || expression.kind === "not") {
+    const g = constEvalGates(expression, memo);
+    return gateOr(g.t, g.f);
+  }
+  if (expression.kind === "condition") {
+    if (
+      expression.operator === "IS NULL" ||
+      expression.operator === "IS NOT NULL" ||
+      expression.operator === "IS DISTINCT FROM" ||
+      expression.operator === "IS NOT DISTINCT FROM" ||
+      expression.operator === "IS TRUE"
+    ) {
+      return GATE_TRUE;
+    }
+    if (STRICT_COMPARISON_OPERATORS.has(expression.operator)) {
+      const g = constEvalGates(expression, memo);
+      return gateOr(g.t, g.f);
+    }
+    return GATE_FALSE;
+  }
+  if (expression.kind === "call" && expression.name === "COALESCE") {
+    let nonNull: Expression = GATE_FALSE;
+    let allPrevNull: Expression = GATE_TRUE;
+    for (const arg of expression.arguments) {
+      if (allPrevNull.kind === "literal" && allPrevNull.value === false) break;
+      if (!expressionIsImmutableZeroCol(arg)) {
+        // PostgreSQL `eval_const_expressions` stops collapsing COALESCE to a constant once a
+        // non-constant argument is reached.
+        break;
+      }
+      nonNull = gateOr(nonNull, gateAnd(allPrevNull, constNonNullGate(arg, memo)));
+      allPrevNull = gateAnd(allPrevNull, constNullGate(arg, memo));
+    }
+    return nonNull;
+  }
+  if (expression.kind === "case") {
+    let nonNull: Expression = GATE_FALSE;
+    let notTakenYet: Expression = GATE_TRUE;
+    for (const branch of expression.branches) {
+      if (notTakenYet.kind === "literal" && notTakenYet.value === false) break;
+      if (!expressionIsImmutableZeroCol(branch.when)) {
+        return nonNull;
+      }
+      const w = constEvalGates(branch.when, memo);
+      const taken = gateAnd(notTakenYet, w.t);
+      nonNull = gateOr(nonNull, gateAnd(taken, constNonNullGate(branch.then, memo)));
+      notTakenYet = gateAnd(notTakenYet, gateOr(w.f, w.n));
+    }
+    if (
+      expression.otherwise === undefined ||
+      (notTakenYet.kind === "literal" && notTakenYet.value === false)
+    ) {
+      return nonNull;
+    }
+    return gateOr(nonNull, gateAnd(notTakenYet, constNonNullGate(expression.otherwise, memo)));
+  }
+  return GATE_FALSE;
+}
+
+function constZeroColValue(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): { guard: Expression; value: Expression } | null {
+  if (expressionIsImmutableZeroCol(expression)) {
+    return { guard: GATE_TRUE, value: expression };
+  }
+  if (expression.kind === "binary") {
+    const leftZ = constZeroColValue(expression.left, memo);
+    const rightZ = constZeroColValue(expression.right, memo);
+    if (leftZ === null || rightZ === null) return null;
+    const guard = gateAnd(leftZ.guard, rightZ.guard);
+    if (guard.kind === "literal" && guard.value === false) return null;
+    return {
+      guard,
+      value: {
+        ...expression,
+        left: clonePlanTree(leftZ.value),
+        right: clonePlanTree(rightZ.value),
+      },
+    };
+  }
+  if (expression.kind === "call") {
+    if (expression.name === "COALESCE") {
+      const prefix: Expression[] = [];
+      let guaranteedNonNull = false;
+      for (const arg of expression.arguments) {
+        if (!expressionIsImmutableZeroCol(arg)) break;
+        if (arg.kind === "literal" && arg.value === null) continue;
+        prefix.push(clonePlanTree(arg));
+        if (arg.kind === "literal") {
+          guaranteedNonNull = true;
+          break;
+        }
+      }
+      const firstPrefix = prefix[0];
+      if (firstPrefix === undefined) return null;
+      const value: Expression =
+        prefix.length === 1 ? firstPrefix : { kind: "call", name: "COALESCE", arguments: prefix };
+      const guard: Expression = guaranteedNonNull
+        ? GATE_TRUE
+        : {
+            kind: "condition",
+            operator: "IS NOT NULL",
+            left: clonePlanTree(value),
+            right: { kind: "literal", value: null },
+          };
+      return { guard, value };
+    }
+    if (expression.name === "CAST") {
+      const [operand, target] = expression.arguments;
+      if (operand === undefined || target?.kind !== "literal" || typeof target.value !== "string") {
+        return null;
+      }
+      const baseTarget = target.value.toLowerCase().split(/[:(]/)[0]?.trim() ?? "";
+      if (!IMMUTABLE_GATE_CAST_TARGETS.has(baseTarget)) return null;
+      const inner = constZeroColValue(operand, memo);
+      if (inner === null) return null;
+      return {
+        guard: inner.guard,
+        value: {
+          ...expression,
+          arguments: [clonePlanTree(inner.value), clonePlanTree(target)],
+        },
+      };
+    }
+    if (
+      (expression.name === "LENGTH" && expression.arguments.length === 1) ||
+      IMMUTABLE_GATE_CALLS.has(expression.name)
+    ) {
+      let guard: Expression = GATE_TRUE;
+      const args: Expression[] = [];
+      for (const arg of expression.arguments) {
+        const argZ = constZeroColValue(arg, memo);
+        if (argZ === null) return null;
+        guard = gateAnd(guard, argZ.guard);
+        if (guard.kind === "literal" && guard.value === false) return null;
+        args.push(clonePlanTree(argZ.value));
+      }
+      return { guard, value: { ...expression, arguments: args } };
+    }
+    return null;
+  }
+  if (expression.kind === "case") {
+    let anyTaken: Expression = GATE_FALSE;
+    let notTakenYet: Expression = GATE_TRUE;
+    const branches: Array<{ when: Expression; then: Expression }> = [];
+    for (const branch of expression.branches) {
+      if (notTakenYet.kind === "literal" && notTakenYet.value === false) break;
+      if (!expressionIsImmutableZeroCol(branch.when)) {
+        return anyTaken.kind === "literal" && anyTaken.value === false
+          ? null
+          : { guard: anyTaken, value: { kind: "case", branches } };
+      }
+      const w = constEvalGates(branch.when, memo);
+      const taken = gateAnd(notTakenYet, w.t);
+      const thenZ = constZeroColValue(branch.then, memo);
+      if (thenZ !== null) {
+        const branchGuard = gateAnd(taken, thenZ.guard);
+        if (!(branchGuard.kind === "literal" && branchGuard.value === false)) {
+          anyTaken = gateOr(anyTaken, branchGuard);
+          branches.push({
+            when: clonePlanTree(branch.when),
+            then: clonePlanTree(thenZ.value),
+          });
+        }
+      }
+      notTakenYet = gateAnd(notTakenYet, gateOr(w.f, w.n));
+    }
+    let otherwise: Expression | undefined;
+    if (!(notTakenYet.kind === "literal" && notTakenYet.value === false)) {
+      if (expression.otherwise === undefined) {
+        anyTaken = gateOr(anyTaken, notTakenYet);
+        otherwise = { kind: "literal", value: null };
+      } else {
+        const elseZ = constZeroColValue(expression.otherwise, memo);
+        if (elseZ !== null) {
+          const elseGuard = gateAnd(notTakenYet, elseZ.guard);
+          if (!(elseGuard.kind === "literal" && elseGuard.value === false)) {
+            anyTaken = gateOr(anyTaken, elseGuard);
+            otherwise = clonePlanTree(elseZ.value);
+          }
+        }
+      }
+    }
+    if (anyTaken.kind === "literal" && anyTaken.value === false) return null;
+    if (branches.length === 0) {
+      return otherwise === undefined ? null : { guard: anyTaken, value: otherwise };
+    }
+    return {
+      guard: anyTaken,
+      value:
+        otherwise === undefined
+          ? { kind: "case", branches }
+          : { kind: "case", branches, otherwise },
+    };
+  }
+  return null;
 }
 
 function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalGates {
@@ -1618,14 +1899,14 @@ function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalG
     return { t: inner.f, f: inner.t, n: inner.n };
   }
   if (expression.kind === "condition" && expression.operator === "IS NULL") {
-    const inner = constEvalGates(expression.left, memo);
-    const nullGate = gateOr(inner.n, constNullGate(expression.left, memo));
-    return { t: nullGate, f: gateOr(inner.t, inner.f), n: GATE_FALSE };
+    const nullGate = constNullGate(expression.left, memo);
+    const nonNullGate = constNonNullGate(expression.left, memo);
+    return { t: nullGate, f: nonNullGate, n: GATE_FALSE };
   }
   if (expression.kind === "condition" && expression.operator === "IS NOT NULL") {
-    const inner = constEvalGates(expression.left, memo);
-    const nullGate = gateOr(inner.n, constNullGate(expression.left, memo));
-    return { t: gateOr(inner.t, inner.f), f: nullGate, n: GATE_FALSE };
+    const nullGate = constNullGate(expression.left, memo);
+    const nonNullGate = constNonNullGate(expression.left, memo);
+    return { t: nonNullGate, f: nullGate, n: GATE_FALSE };
   }
   const truthTest = unwrapBooleanTruthTest(expression);
   if (truthTest !== null) {
@@ -1646,10 +1927,33 @@ function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalG
     return { t: gateOr(inner.t, inner.n), f: inner.f, n: GATE_FALSE };
   }
   if (expression.kind === "condition" && STRICT_COMPARISON_OPERATORS.has(expression.operator)) {
+    const nullGate = gateOr(
+      constNullGate(expression.left, memo),
+      constNullGate(expression.right, memo),
+    );
+    const leftZ = constZeroColValue(expression.left, memo);
+    const rightZ = constZeroColValue(expression.right, memo);
+    if (leftZ !== null && rightZ !== null) {
+      const bothGuard = gateAnd(leftZ.guard, rightZ.guard);
+      if (!(bothGuard.kind === "literal" && bothGuard.value === false)) {
+        const cmp: Expression = {
+          kind: "condition",
+          operator: expression.operator,
+          left: clonePlanTree(leftZ.value),
+          right: clonePlanTree(rightZ.value),
+        };
+        const cmpGates = constEvalGates(cmp, memo);
+        return {
+          t: gateAnd(bothGuard, cmpGates.t),
+          f: gateAnd(bothGuard, cmpGates.f),
+          n: gateOr(nullGate, gateAnd(bothGuard, cmpGates.n)),
+        };
+      }
+    }
     return {
       t: GATE_FALSE,
       f: GATE_FALSE,
-      n: gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo)),
+      n: nullGate,
     };
   }
   if (expression.kind === "call" && expression.name === "COALESCE") {
@@ -1663,6 +1967,37 @@ function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalG
       allPrevNull = gateAnd(allPrevNull, g.n);
     }
     return { t, f, n: allPrevNull };
+  }
+  if (expression.kind === "case") {
+    let t: Expression = GATE_FALSE;
+    let f: Expression = GATE_FALSE;
+    let n: Expression = GATE_FALSE;
+    let notTakenYet: Expression = GATE_TRUE;
+    for (const branch of expression.branches) {
+      if (notTakenYet.kind === "literal" && notTakenYet.value === false) break;
+      if (!expressionIsImmutableZeroCol(branch.when)) {
+        return { t, f, n };
+      }
+      const w = constEvalGates(branch.when, memo);
+      const r = constEvalGates(branch.then, memo);
+      const taken = gateAnd(notTakenYet, w.t);
+      t = gateOr(t, gateAnd(taken, r.t));
+      f = gateOr(f, gateAnd(taken, r.f));
+      n = gateOr(n, gateAnd(taken, r.n));
+      notTakenYet = gateAnd(notTakenYet, gateOr(w.f, w.n));
+    }
+    if (notTakenYet.kind === "literal" && notTakenYet.value === false) {
+      return { t, f, n };
+    }
+    if (expression.otherwise === undefined) {
+      n = gateOr(n, notTakenYet);
+    } else {
+      const r = constEvalGates(expression.otherwise, memo);
+      t = gateOr(t, gateAnd(notTakenYet, r.t));
+      f = gateOr(f, gateAnd(notTakenYet, r.f));
+      n = gateOr(n, gateAnd(notTakenYet, r.n));
+    }
+    return { t, f, n };
   }
   if (expression.kind === "logical" && expression.operator === "and") {
     const left = constEvalGates(expression.left, memo);
@@ -1897,6 +2232,173 @@ function qualRefutesGate(
   }
   const c = constEvalGates(expression, memo);
   return negated ? gateOr(c.t, c.n) : gateOr(c.f, c.n);
+}
+
+/**
+ * Collects every reachable, potentially-erroring zero-column immutable subexpression in exact
+ * PostgreSQL `eval_const_expressions` left-to-right order. Only definite `FALSE` (in `AND`) or
+ * definite `TRUE` (in `OR`) shields subsequent siblings, ensuring errors such as `1/0` inside
+ * `(t.id + $2::int + 1/0) IS NOT NULL` or `(t.id = 1 OR 1/0 = 0) AND FALSE` are never dropped
+ * behind NULL or later FALSE short-circuiting.
+ */
+function collectReachableZeroColEffects(expression: Expression, memo: ConstEvalMemo): Expression[] {
+  if (expressionIsImmutableZeroCol(expression)) {
+    if (isPureSafeGateExpr(expression)) return [];
+    if (expression.kind === "logical" && expression.operator === "and") {
+      return collectGuardedSiblingEffects(
+        expression.left,
+        expression.right,
+        constEvalGates(expression.left, memo).f,
+        memo,
+      );
+    }
+    if (expression.kind === "logical" && expression.operator === "or") {
+      return collectGuardedSiblingEffects(
+        expression.left,
+        expression.right,
+        constEvalGates(expression.left, memo).t,
+        memo,
+      );
+    }
+    return [clonePlanTree(expression)];
+  }
+  if (expression.kind === "logical" && expression.operator === "and") {
+    return collectGuardedSiblingEffects(
+      expression.left,
+      expression.right,
+      constEvalGates(expression.left, memo).f,
+      memo,
+    );
+  }
+  if (expression.kind === "logical" && expression.operator === "or") {
+    return collectGuardedSiblingEffects(
+      expression.left,
+      expression.right,
+      constEvalGates(expression.left, memo).t,
+      memo,
+    );
+  }
+  if (expression.kind === "call" && expression.name === "COALESCE") {
+    const effects: Expression[] = [];
+    let allPrevNull: Expression = GATE_TRUE;
+    for (const arg of expression.arguments) {
+      if (allPrevNull.kind === "literal" && allPrevNull.value === false) break;
+      const argEffects = collectReachableZeroColEffects(arg, memo);
+      effects.push(...guardEffects(argEffects, allPrevNull));
+      if (expressionIsImmutableZeroCol(arg)) {
+        // In PostgreSQL `eval_const_expressions`, only a constant (zero-column) non-NULL
+        // argument stops simplification of subsequent COALESCE arguments; a column argument
+        // leaves later constant arguments reachable.
+        if (arg.kind === "literal") {
+          if (arg.value !== null) {
+            allPrevNull = GATE_FALSE;
+          }
+        } else {
+          allPrevNull = gateAnd(allPrevNull, {
+            kind: "condition",
+            operator: "IS NULL",
+            left: clonePlanTree(arg),
+            right: { kind: "literal", value: null },
+          });
+        }
+      }
+    }
+    return effects;
+  }
+  if (expression.kind === "case") {
+    const effects: Expression[] = [];
+    let notTakenYet: Expression = GATE_TRUE;
+    for (const branch of expression.branches) {
+      if (notTakenYet.kind === "literal" && notTakenYet.value === false) break;
+      effects.push(...guardEffects(collectReachableZeroColEffects(branch.when, memo), notTakenYet));
+      if (expressionIsImmutableZeroCol(branch.when)) {
+        const w = constEvalGates(branch.when, memo);
+        const taken = gateAnd(notTakenYet, w.t);
+        effects.push(...guardEffects(collectReachableZeroColEffects(branch.then, memo), taken));
+        notTakenYet = gateAnd(notTakenYet, gateOr(w.f, w.n));
+      } else {
+        // A column-dependent WHEN cannot eliminate THEN or subsequent branches during
+        // PostgreSQL `eval_const_expressions`.
+        effects.push(
+          ...guardEffects(collectReachableZeroColEffects(branch.then, memo), notTakenYet),
+        );
+      }
+    }
+    if (
+      expression.otherwise !== undefined &&
+      !(notTakenYet.kind === "literal" && notTakenYet.value === false)
+    ) {
+      effects.push(
+        ...guardEffects(collectReachableZeroColEffects(expression.otherwise, memo), notTakenYet),
+      );
+    }
+    return effects;
+  }
+  if (expression.kind === "subquery" || expression.kind === "exists") return [];
+  const effects: Expression[] = [];
+  for (const child of childExpressions(expression)) {
+    effects.push(...collectReachableZeroColEffects(child, memo));
+  }
+  return effects;
+}
+
+function guardEffects(effects: Expression[], guard: Expression): Expression[] {
+  if (effects.length === 0 || (guard.kind === "literal" && guard.value === false)) {
+    return [];
+  }
+  if (guard.kind === "literal" && guard.value === true) {
+    return effects;
+  }
+  return effects.map<Expression>((effect) => ({
+    kind: "case",
+    branches: [
+      {
+        when: clonePlanTree(guard),
+        then: {
+          kind: "condition",
+          operator: "IS NULL",
+          left: effect,
+          right: { kind: "literal", value: null },
+        },
+      },
+    ],
+    otherwise: GATE_TRUE,
+  }));
+}
+
+function collectGuardedSiblingEffects(
+  left: Expression,
+  right: Expression,
+  leftShieldsRight: Expression,
+  memo: ConstEvalMemo,
+): Expression[] {
+  const leftEffects = collectReachableZeroColEffects(left, memo);
+  if (leftShieldsRight.kind === "literal" && leftShieldsRight.value === true) {
+    return leftEffects;
+  }
+  const rightEffects = collectReachableZeroColEffects(right, memo);
+  if (rightEffects.length === 0) return leftEffects;
+  if (leftShieldsRight.kind === "literal" && leftShieldsRight.value === false) {
+    return [...leftEffects, ...rightEffects];
+  }
+  return [
+    ...leftEffects,
+    ...rightEffects.map<Expression>((effect) => ({
+      kind: "case",
+      branches: [
+        {
+          when: clonePlanTree(leftShieldsRight),
+          then: GATE_TRUE,
+        },
+      ],
+      otherwise: {
+        kind: "condition",
+        operator: "IS NULL",
+        left: effect,
+        right: { kind: "literal", value: null },
+      },
+    })),
+  ];
 }
 
 const SAFE_LATERAL_CONDITION_OPERATORS = new Set<string>([
