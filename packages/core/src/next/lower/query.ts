@@ -847,12 +847,13 @@ export function installSubqueries(builder: PlanBuilder): void {
     if (request.kind === "quantified")
       throw unsupported("correlatedSubquery", "IN / ANY / ALL over a subquery here");
     const inner = lowerBlock(request.block, builder, uncorrelated);
-    if (request.kind === "scalar") {
-      const init = builder.initPlan(inner);
-      rememberOrderOrigin(init.expr, { __subquery: encodeQueryIdentity(request.block) });
-      return init;
-    }
-    return builder.existsInitPlan(inner);
+    const init =
+      request.kind === "scalar" ? builder.initPlan(inner) : builder.existsInitPlan(inner);
+    rememberOrderOrigin(init.expr, {
+      __subquery: request.kind,
+      block: encodeQueryIdentity(request.block),
+    });
+    return init;
   };
 }
 
@@ -1043,7 +1044,7 @@ export function lowerBlock(
     },
   };
   const earlyHaving = diagnostic ? null : lowerHaving(outputScope);
-  const raw = select.map((item) => {
+  const lowerSelectItem = (item: (typeof select)[number]): Collated => {
     if (
       rewriteSource(item.expression) === 4 &&
       item.expression.kind === "call" &&
@@ -1052,36 +1053,51 @@ export function lowerBlock(
       return lowerJsonValue(item.expression.arguments[0], groupingSetScope, state);
     }
     return lowerJsonValue(item.expression, outputScope, state);
-  });
+  };
+  // Hidden ORDER BY items appended by `assembleOrderByExpressionBlock` (`\0order N\0`) are
+  // lowered in left-to-right `block.orderBy` order so an earlier ambiguous ORDER BY alias
+  // raises 42702 before a later missing ORDER BY column raises 42703 (matching PostgreSQL).
+  const isDeferredOrderSelect = (item: (typeof select)[number]): boolean =>
+    isMinted(item.alias) && item.alias.startsWith(`${NUL}order `);
+  const raw: Array<Collated | undefined> = select.map((item) =>
+    isDeferredOrderSelect(item) ? undefined : lowerSelectItem(item),
+  );
   // PostgreSQL analyzes target expressions before WHERE and HAVING. Keep the ordinary
   // execution path's inference order; this order only arbitrates a deferred type error.
   const conjuncts = where ?? lowerWhere();
   const having = earlyHaving ?? lowerHaving(outputScope);
-  // A set operation's member leaves its untyped `$n` unknown, as PostgreSQL's leaves do: the set
-  // operation's column matching types it (`SELECT $1 UNION SELECT 1.5` is numeric), so it is
-  // neither settled to text here nor fixed before the other members are lowered.
-  const unknown = raw.map(
-    (typed) =>
+  const settleItem = (typed: Collated): { readonly unknown: boolean; readonly item: Collated } => {
+    const isUnknown =
       options?.setOperand === true &&
       typed.pending?.kind === "param" &&
-      builder.parameters.type(typed.pending.index) === null,
-  );
-  const items: Collated[] = raw.map((typed, index) => {
-    if (unknown[index] === true) {
+      builder.parameters.type(typed.pending.index) === null;
+    if (isUnknown) {
       const expr = nullLiteral({ kind: "text" });
       rememberOrderCastTag(expr, "unknown");
-      return { expr, nullable: true, big: false };
+      return { unknown: true, item: { expr, nullable: true, big: false } };
     }
     const settled = settle(typed, builder.parameters);
     if (typed.pending !== undefined) rememberOrderCastTag(settled.expr, "unknown");
-    return settled;
+    return { unknown: false, item: settled };
+  };
+  const unknown: boolean[] = raw.map(() => false);
+  const items: Array<Collated | undefined> = raw.map((typed, index) => {
+    if (typed === undefined) return undefined;
+    const resolved = settleItem(typed);
+    unknown[index] = resolved.unknown;
+    return resolved.item;
   });
-  // Unknown-typed constants and parameters a set operation still resolves.
-  const pending = raw.map((typed, index) =>
-    typed.pending?.kind === "null" || typed.pending?.kind === "text" || unknown[index] === true
-      ? typed
-      : undefined,
-  );
+  const ensureSelectLowered = (index: number): Collated | undefined => {
+    if (items[index] !== undefined) return items[index];
+    const item = select[index];
+    if (item === undefined) return undefined;
+    const typed = lowerSelectItem(item);
+    raw[index] = typed;
+    const resolved = settleItem(typed);
+    unknown[index] = resolved.unknown;
+    items[index] = resolved.item;
+    return resolved.item;
+  };
   const names = select.map((item) => item.alias);
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
   const hidden: Collated[] = [];
@@ -1091,6 +1107,7 @@ export function lowerBlock(
     if (expression.kind === "column") {
       if (isResolvedOrderTarget(expression) || isMinted(expression.reference)) {
         position = names.indexOf(expression.reference);
+        if (position !== -1) ensureSelectLowered(position);
       } else {
         const idSource = identifierSource(expression);
         const isUnqualified =
@@ -1106,14 +1123,17 @@ export function lowerBlock(
           }
           if (matches.length === 1 && matches[0] !== undefined) {
             position = matches[0];
+            ensureSelectLowered(position);
           } else if (matches.length > 1 && matches[0] !== undefined) {
-            const first = items[matches[0]];
-            const allSame = matches.every(
-              (idx) =>
+            const first = ensureSelectLowered(matches[0]);
+            const allSame = matches.every((idx) => {
+              const current = ensureSelectLowered(idx);
+              return (
                 first !== undefined &&
-                items[idx] !== undefined &&
-                sameOrderExpression(first.expr, items[idx].expr),
-            );
+                current !== undefined &&
+                sameOrderExpression(first.expr, current.expr)
+              );
+            });
             if (!allSame) {
               throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
             }
@@ -1133,8 +1153,10 @@ export function lowerBlock(
       const existing = select.findIndex(
         (item) => encodeQueryIdentity(item.expression) === identity,
       );
-      if (existing !== -1) position = existing;
-      else {
+      if (existing !== -1) {
+        position = existing;
+        ensureSelectLowered(position);
+      } else {
         position = items.length + hidden.length;
         hidden.push(typed);
       }
@@ -1146,6 +1168,18 @@ export function lowerBlock(
       collation,
     };
   });
+  const finalItems: Collated[] = select.map((_, index) => {
+    const resolved = ensureSelectLowered(index);
+    if (resolved === undefined) throw new PlanningError("select item vanished", "XX000");
+    return resolved;
+  });
+  // Unknown-typed constants and parameters a set operation still resolves.
+  const pending = raw.map((typed, index) =>
+    typed !== undefined &&
+    (typed.pending?.kind === "null" || typed.pending?.kind === "text" || unknown[index] === true)
+      ? typed
+      : undefined,
+  );
 
   // Assemble bottom-up: every expression is typed, so the FROM clause can be built and its
   // virtual columns mapped to positions.
@@ -1160,7 +1194,7 @@ export function lowerBlock(
       return position;
     });
   let current: LoweredRel = { rel: base.rel, columns: base.columns };
-  const projected = [...items, ...hidden];
+  const projected = [...finalItems, ...hidden];
   const exprs =
     grouping === null
       ? projected.map((item) => remap(item.expr))
@@ -1247,7 +1281,7 @@ export function lowerBlock(
     };
   }
   if (hidden.length > 0) {
-    const visible = columns.slice(0, items.length);
+    const visible = columns.slice(0, finalItems.length);
     current = {
       rel: {
         op: "project",
@@ -1268,7 +1302,7 @@ export function lowerBlock(
     rows: limited,
     pointRead: base.pointRead && grouping === null && order.length === 0,
     ...(pending.some((typed) => typed !== undefined) ? { pending } : {}),
-    orderExprs: items.map((item) => item.expr),
+    orderExprs: finalItems.map((item) => item.expr),
   };
 }
 

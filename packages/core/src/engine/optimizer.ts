@@ -62,6 +62,7 @@ import {
   parseQuantified,
   recordDiscardedExists,
   recordedJoinScopesOf,
+  rememberDecorrelatedOrigin,
   scalarFunctionNames,
   scopedAliasesOf,
   splitCondition,
@@ -3118,13 +3119,17 @@ function rewriteCorrelatedExpression(
     }
   };
   if (expression.kind === "exists" && blockReferencesOutside(expression.block)) {
-    return withActiveSubquery(expression.block, () =>
+    const origin = encodeQueryIdentity(expression);
+    const rewritten = withActiveSubquery(expression.block, () =>
       decorrelateExistsExpression(block, expression, scope, nextAlias),
     );
+    if (rewritten !== expression) rememberDecorrelatedOrigin(rewritten, origin);
+    return rewritten;
   }
   if (expression.kind === "condition") {
     expression.left = rewriteCorrelatedExpression(block, expression.left, scope, nextAlias);
     if (expression.right.kind === "subquery" && blockReferencesOutside(expression.right.block)) {
+      const origin = encodeQueryIdentity(expression);
       const rightBlock = expression.right.block;
       if (expression.operator === "IN" || expression.operator === "NOT IN") {
         const value = withActiveSubquery(rightBlock, () =>
@@ -3138,11 +3143,14 @@ function rewriteCorrelatedExpression(
             "IN",
           ),
         );
-        return expression.operator === "NOT IN" ? { kind: "not", operand: value } : value;
+        const rewritten: Expression =
+          expression.operator === "NOT IN" ? { kind: "not", operand: value } : value;
+        rememberDecorrelatedOrigin(rewritten, origin);
+        return rewritten;
       }
       const quantified = parseQuantified(expression.operator);
       if (quantified !== undefined) {
-        return withActiveSubquery(rightBlock, () =>
+        const rewritten = withActiveSubquery(rightBlock, () =>
           decorrelateQuantifiedExpression(
             block,
             expression.left,
@@ -3153,15 +3161,20 @@ function rewriteCorrelatedExpression(
             "ANY/ALL",
           ),
         );
+        if (rewritten !== expression) rememberDecorrelatedOrigin(rewritten, origin);
+        return rewritten;
       }
     }
     expression.right = rewriteCorrelatedExpression(block, expression.right, scope, nextAlias);
     return expression;
   }
   if (expression.kind === "subquery" && blockReferencesOutside(expression.block)) {
-    return withActiveSubquery(expression.block, () =>
+    const origin = encodeQueryIdentity(expression);
+    const rewritten = withActiveSubquery(expression.block, () =>
       decorrelateScalarSubquery(block, expression, scope, nextAlias),
     );
+    if (rewritten !== expression) rememberDecorrelatedOrigin(rewritten, origin);
+    return rewritten;
   }
   if (expression.kind === "binary") {
     expression.left = rewriteCorrelatedExpression(block, expression.left, scope, nextAlias);

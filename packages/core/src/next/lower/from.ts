@@ -564,7 +564,10 @@ export function lowerFrom(
       throw new PlanningError("subquery must return only one column", "42601");
     if (request.kind === "scalar" && bindings.length === 0) {
       const init = builder.initPlan(inner);
-      rememberOrderOrigin(init.expr, { __subquery: encodeQueryIdentity(request.block) });
+      rememberOrderOrigin(init.expr, {
+        __subquery: request.kind,
+        block: encodeQueryIdentity(request.block),
+      });
       return init;
     }
     const id = builder.source();
@@ -890,13 +893,31 @@ export function lowerFrom(
         };
       },
     });
+    const colExpr = column(virtual(id, 0), result.type);
+    const expr: ScalarExpr =
+      directIn && request.quantifier === "all"
+        ? { op: "not", arg: colExpr, type: { kind: "bool" } }
+        : colExpr;
+    rememberOrderOrigin(
+      expr,
+      request.kind === "quantified"
+        ? {
+            __subquery: request.kind,
+            block: encodeQueryIdentity(request.block),
+            test: request.test.expr,
+            cmp: request.cmp,
+            quantifier: request.quantifier,
+          }
+        : {
+            __subquery: request.kind,
+            block: encodeQueryIdentity(request.block),
+          },
+    );
     return {
-      expr:
-        directIn && request.quantifier === "all"
-          ? { op: "not", arg: column(virtual(id, 0), result.type), type: { kind: "bool" } }
-          : column(virtual(id, 0), result.type),
+      expr,
       nullable: result.nullable,
       big: result.big,
+      ...(result.varchar ? { varchar: true as const } : {}),
     };
   }
 
@@ -1028,8 +1049,17 @@ export function lowerFrom(
       },
     });
     const mark: ScalarExpr = column(virtual(id, 0), result.type);
+    const expr: ScalarExpr =
+      request.quantifier === "all" ? { op: "not", arg: mark, type: { kind: "bool" } } : mark;
+    rememberOrderOrigin(expr, {
+      __subquery: request.kind,
+      block: encodeQueryIdentity(request.block),
+      test: request.test.expr,
+      cmp: request.cmp,
+      quantifier: request.quantifier,
+    });
     return {
-      expr: request.quantifier === "all" ? { op: "not", arg: mark, type: { kind: "bool" } } : mark,
+      expr,
       nullable: true,
       big: false,
     };
@@ -4068,14 +4098,16 @@ export function lowerSetOperation(
           : rightSide.pending === undefined
             ? next.columns[position]
             : undefined;
+      const unifiedType = types[position] ?? col.type;
       const isVarchar =
-        col.type.kind === "text" &&
-        col.type.fixed !== true &&
-        (col.type.maxLength !== undefined || firstKnown?.varchar === true);
+        unifiedType.kind === "text" &&
+        unifiedType.fixed !== true &&
+        (unifiedType.maxLength !== undefined || firstKnown?.varchar === true);
       const { varchar: _ignored, ...baseCol } = col;
       void _ignored;
       return {
         ...baseCol,
+        type: unifiedType,
         nullable: col.nullable || (right.columns[position]?.nullable ?? true),
         big: col.big || (right.columns[position]?.big ?? false),
         ...(isVarchar ? { varchar: true as const } : {}),

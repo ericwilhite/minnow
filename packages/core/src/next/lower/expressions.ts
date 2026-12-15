@@ -18,7 +18,12 @@ import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
-import { isAggregateCall, isUnaryMinus, isUnboundedVarcharNode } from "../../engine/query.js";
+import {
+  decorrelatedOriginOf,
+  isAggregateCall,
+  isUnaryMinus,
+  isUnboundedVarcharNode,
+} from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
 import { timestampLiteralSources } from "../../date-value.js";
 import { parseDate, parseIntervalFields, timestampFromDate } from "../temporal.js";
@@ -33,6 +38,7 @@ import {
   nameOf,
   operandName,
   rememberOrderCastTag,
+  rememberOrderOrigin,
   rememberUnfoldedExpr,
   resolveFunction,
   settle,
@@ -551,15 +557,21 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
     left !== right &&
     ((INTEGER_FAMILY.has(left) && INTEGER_FAMILY.has(right)) ||
       (FLOAT_FAMILY.has(left) && FLOAT_FAMILY.has(right)));
+  const resultType: PhysicalType =
+    common.kind === "decimal" && a.pending === undefined && a.expr.type.kind === "decimal"
+      ? a.expr.type
+      : common.kind === "text" && common.fixed !== true
+        ? { kind: "text" }
+        : common;
   const call: Typed = {
     expr: {
       op: "call",
       fn: "nullif",
       args: coerced,
-      type: common,
+      type: resultType,
     },
     nullable: true,
-    big: common.kind === "int64" && first.big,
+    big: resultType.kind === "int64" && first.big,
   };
   // Widening an integer (or a float4) and back is exact, so the value is the first argument's.
   return sameFamily ? coerce(call, a.expr.type, "explicit", state.parameters) : call;
@@ -1573,6 +1585,19 @@ export function lowerExpression(
   scope: Scope,
   state: ExpressionState,
 ): Collated {
+  const result = lowerExpressionBody(expression, scope, state);
+  const decorrelated = decorrelatedOriginOf(expression);
+  if (decorrelated !== undefined) {
+    rememberOrderOrigin(result.expr, { __decorrelated: decorrelated });
+  }
+  return result;
+}
+
+function lowerExpressionBody(
+  expression: Expression,
+  scope: Scope,
+  state: ExpressionState,
+): Collated {
   const matched = scope.match?.(expression);
   if (matched !== undefined) return matched;
   switch (expression.kind) {
@@ -1728,7 +1753,23 @@ export function lowerExpression(
           ? null
           : lowerExpression(expression.otherwise, scope, state);
       // PostgreSQL resolves the ELSE result first (transformCaseExpr), then the THEN results.
-      const ordered = unify(otherwise === null ? thens : [otherwise, ...thens], state, "CASE");
+      // An omitted ELSE is an implicit untyped NULL, which drops numeric/varchar typmods.
+      const branchInputs: readonly Typed[] =
+        otherwise === null
+          ? [
+              {
+                expr: nullLiteral({ kind: "text" }),
+                nullable: true,
+                big: false,
+                pending: { kind: "null" },
+              },
+              ...thens,
+            ]
+          : [otherwise, ...thens];
+      const type = commonType(branchInputs, "CASE");
+      const ordered = (otherwise === null ? thens : [otherwise, ...thens]).map((value) =>
+        coerce(value, type, "implicit", state.parameters),
+      );
       const [resolvedElse] = ordered;
       const results =
         otherwise === null || resolvedElse === undefined
@@ -1736,7 +1777,6 @@ export function lowerExpression(
           : [...ordered.slice(1), resolvedElse];
       const values = otherwise === null ? results : results.slice(0, -1);
       const last = otherwise === null ? null : (results.at(-1) ?? null);
-      const type = results[0]?.expr.type ?? { kind: "text" };
       const firstKnownBranch =
         type.kind === "text" && type.fixed !== true
           ? (otherwise === null ? thens : [otherwise, ...thens]).find(

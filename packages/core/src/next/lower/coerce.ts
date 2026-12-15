@@ -670,12 +670,10 @@ export function coerce(
   if (value !== null) {
     const rawUnfolded = unfoldedScalarExpr(typed.expr);
     const keepUnfolded = (folded: ScalarExpr): ScalarExpr => {
-      if (rawUnfolded !== typed.expr) {
-        rememberUnfoldedExpr(
-          folded,
-          castTo(rawUnfolded, type, context === "assignment", context === "implicit"),
-        );
-      }
+      rememberUnfoldedExpr(
+        folded,
+        castTo(rawUnfolded, type, context === "assignment", context === "implicit"),
+      );
       return folded;
     };
     if (
@@ -972,12 +970,17 @@ function matchTypes(
   let candidate: PhysicalType | null = null;
   let named: PhysicalType | null = null;
   let candidateName = "";
+  let hasPending = false;
+  let hasTypmodMismatch = false;
   const sameCategory: Array<{ index: number; type: PhysicalType }> = [];
   for (const [index, value] of values.entries()) {
     // An untyped literal, NULL or `$n` is UNKNOWN: a parameter is pending only when it was lowered
     // before its type was deduced, and PostgreSQL ignores it there even if a later item deduced it
     // (its coercion to the result is then 42P08, `coerce`).
-    if (value.pending !== undefined) continue;
+    if (value.pending !== undefined) {
+      hasPending = true;
+      continue;
+    }
     const type = value.expr.type;
     if (candidate === null) {
       candidate = named = type;
@@ -985,9 +988,10 @@ function matchTypes(
       continue;
     }
     if (samePhysicalType(candidate, type)) continue;
+    hasTypmodMismatch = true;
     if (sameBase(candidate, type)) {
       // Without the modifier, under the first one's name (character varying beside character).
-      candidate = baseType(type);
+      candidate = withoutModifier(candidate);
       continue;
     }
     // PostgreSQL (select_common_type: UNION, CASE, ARRAY, an IN list): types of different
@@ -1017,7 +1021,11 @@ function matchTypes(
       );
     }
   }
-  const type = candidate ?? { kind: "text" };
+  const baseResult = candidate ?? { kind: "text" };
+  const type =
+    what !== "comparison" && (hasPending || hasTypmodMismatch)
+      ? withoutModifier(baseResult)
+      : baseResult;
   const context = what === "CASE" ? "CASE/WHEN" : what;
   const unconvertible = new Map<number, string>();
   for (const item of sameCategory)

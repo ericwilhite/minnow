@@ -4605,8 +4605,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, t VARCHAR, vc VARCHAR(10))",
       );
       await db.execute("INSERT INTO qt VALUES (1, 'hi', 'abc', 'yo')");
+      await db.execute(
+        "CREATE TABLE uu (n INTEGER PRIMARY KEY, k INTEGER, name VARCHAR(4), d NUMERIC(4,1))",
+      );
+      await db.execute("INSERT INTO uu VALUES (100, 1, 'aa', 10.1), (200, 2, 'bb', 20.2)");
       await pg.exec(
-        "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50); CREATE TABLE qd (id INTEGER PRIMARY KEY, \"b.v\" INTEGER, v INTEGER); INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2); CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, t VARCHAR, vc VARCHAR(10)); INSERT INTO qt VALUES (1, 'hi', 'abc', 'yo');",
+        "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50); CREATE TABLE qd (id INTEGER PRIMARY KEY, \"b.v\" INTEGER, v INTEGER); INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2); CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, t VARCHAR, vc VARCHAR(10)); INSERT INTO qt VALUES (1, 'hi', 'abc', 'yo'); CREATE TABLE uu (n INTEGER PRIMARY KEY, k INTEGER, name VARCHAR(4), d NUMERIC(4,1)); INSERT INTO uu VALUES (100, 1, 'aa', 10.1), (200, 2, 'bb', 20.2);",
       );
       // Ordinary correlated scalar subquery and uncorrelated LATERAL over views must still work.
       const scalarViewRes = await db.execute(
@@ -5107,6 +5111,180 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ["SELECT min(v) AS x, min(v + 0) AS x FROM qv ORDER BY x", []],
         ["SELECT t AS x, t::varchar AS x FROM qt GROUP BY t ORDER BY x", []],
         ["SELECT t AS x, t::text AS x FROM qt GROUP BY t ORDER BY x", []],
+        // Nested USING / NATURAL column order, self-join qualified wildcards, correlated subqueries, select_common_typmod, NULLIF typmods, folded literal casts, and left-to-right ORDER BY error precedence
+        [
+          'SELECT a."k", a."id" FROM (SELECT * FROM (SELECT * FROM qv JOIN uu USING (k)) x) a ORDER BY 2',
+          [],
+        ],
+        [
+          'SELECT a."k" FROM (SELECT * FROM (SELECT * FROM qv JOIN uu USING (k)) x) a ORDER BY 1',
+          [],
+        ],
+        ['SELECT a."k" FROM (SELECT * FROM (SELECT * FROM qv NATURAL JOIN uu) x) a ORDER BY 1', []],
+        [
+          'SELECT "k" FROM (SELECT * FROM (SELECT * FROM qv b JOIN uu t USING (k)) xx) a ORDER BY 1',
+          [],
+        ],
+        [
+          'SELECT "k" FROM (SELECT * FROM (SELECT * FROM qv b NATURAL JOIN uu t) xx) a ORDER BY 1',
+          [],
+        ],
+        ['SELECT a."id" FROM (SELECT qv.* FROM qv JOIN qv t ON qv.k = t.id) a ORDER BY 1', []],
+        ['SELECT a."id" FROM (SELECT qv.* FROM qv JOIN qv t USING (id)) a ORDER BY 1', []],
+        ['SELECT a."id" FROM (SELECT t.* FROM qv JOIN qv t USING (id)) a ORDER BY 1', []],
+        [
+          "SELECT (SELECT b.v FROM qv b WHERE b.id = qv.id) AS x, (SELECT b.v FROM qv b WHERE b.id = qv.id) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT b.v FROM qv b WHERE b.id = qv.id) AS x, (SELECT b.v FROM qv b WHERE b.id = qv.id)::integer AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT b.v FROM qv b WHERE b.id = qv.id) AS x, (SELECT b.v FROM qv b WHERE b.id = qv.id)::bigint AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT b.v FROM qv b WHERE b.id = qv.id) AS x, (SELECT b.k FROM qv b WHERE b.id = qv.id) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        ["SELECT EXISTS(SELECT 1 FROM qv) AS x, EXISTS(SELECT 1 FROM qv) AS x ORDER BY x", []],
+        [
+          "SELECT EXISTS(SELECT 1 FROM qv) AS x, EXISTS(SELECT 1 FROM qv) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT count(*) FROM qt WHERE qt.id = qv.id) AS x, (SELECT count(*) FROM qt WHERE qt.id = qv.id) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT count(*) FROM qt WHERE qt.id = qv.id) AS x, (SELECT count(*) FROM qt WHERE qt.id = qv.id)::bigint AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT count(*) FROM qt WHERE qt.id = qv.id) AS x, (SELECT count(*) FROM qt WHERE qt.id = qv.id)::integer AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (id IN (SELECT id FROM qv)) AS x, (id IN (SELECT id FROM qv)) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        ["SELECT coalesce(d, NULL) AS x, coalesce(d, NULL)::numeric AS x FROM uu ORDER BY x", []],
+        [
+          "SELECT coalesce(d, NULL) AS x, coalesce(d, NULL)::numeric(4,1) AS x FROM uu ORDER BY x",
+          [],
+        ],
+        ["SELECT coalesce(d, d) AS x, coalesce(d, d)::numeric(4,1) AS x FROM uu ORDER BY x", []],
+        ["SELECT coalesce(d, d) AS x, coalesce(d, d)::numeric AS x FROM uu ORDER BY x", []],
+        [
+          "SELECT coalesce(name, NULL) AS x, coalesce(name, NULL)::varchar AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT coalesce(name, NULL) AS x, coalesce(name, NULL)::varchar(4) AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT CASE WHEN n > 0 THEN name END AS x, (CASE WHEN n > 0 THEN name END)::varchar AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT CASE WHEN n > 0 THEN name END AS x, (CASE WHEN n > 0 THEN name END)::varchar(4) AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT CASE WHEN n > 0 THEN name ELSE name END AS x, (CASE WHEN n > 0 THEN name ELSE name END)::varchar(4) AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT CASE WHEN n > 0 THEN name ELSE name END AS x, (CASE WHEN n > 0 THEN name ELSE name END)::varchar AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT CASE WHEN 1 = 1 THEN d END AS x, (CASE WHEN 1 = 1 THEN d END)::numeric AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT CASE WHEN 1 = 1 THEN d END AS x, (CASE WHEN 1 = 1 THEN d END)::numeric(4,1) AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT CASE WHEN 1 = 1 THEN d ELSE d END AS x, (CASE WHEN 1 = 1 THEN d ELSE d END)::numeric(4,1) AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT CASE WHEN 1 = 1 THEN d ELSE d END AS x, (CASE WHEN 1 = 1 THEN d ELSE d END)::numeric AS x FROM uu ORDER BY x",
+          [],
+        ],
+        ["SELECT nullif(d, d) AS x, nullif(d, d)::numeric(4,1) AS x FROM uu ORDER BY x", []],
+        ["SELECT nullif(d, d) AS x, nullif(d, d)::numeric AS x FROM uu ORDER BY x", []],
+        ["SELECT nullif(d, 0) AS x, nullif(d, 0)::numeric(4,1) AS x FROM uu ORDER BY x", []],
+        ["SELECT nullif(d, 0) AS x, nullif(d, 0)::numeric AS x FROM uu ORDER BY x", []],
+        ["SELECT nullif(name, name) AS x, nullif(name, name)::text AS x FROM uu ORDER BY x", []],
+        [
+          "SELECT nullif(name, name) AS x, nullif(name, name)::varchar(4) AS x FROM uu ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::numeric AS x FROM (SELECT d AS a FROM uu UNION ALL SELECT NULL) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::numeric(4,1) AS x FROM (SELECT d AS a FROM uu UNION ALL SELECT NULL) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::numeric AS x FROM (SELECT d AS a FROM uu UNION ALL SELECT d::numeric FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::numeric(4,1) AS x FROM (SELECT d AS a FROM uu UNION ALL SELECT d::numeric FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::numeric AS x FROM (SELECT d AS a FROM uu UNION ALL SELECT d::numeric(5,1) FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::numeric(4,1) AS x FROM (SELECT d AS a FROM uu UNION ALL SELECT d::numeric(5,1) FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::numeric(4,1) AS x FROM (SELECT d AS a FROM uu UNION ALL SELECT d FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::numeric AS x FROM (SELECT d AS a FROM uu UNION ALL SELECT d FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::varchar AS x FROM (SELECT name AS a FROM uu UNION ALL SELECT NULL FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::varchar(4) AS x FROM (SELECT name AS a FROM uu UNION ALL SELECT NULL FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::varchar AS x FROM (SELECT name AS a FROM uu UNION ALL SELECT name::varchar FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::varchar(4) AS x FROM (SELECT name AS a FROM uu UNION ALL SELECT name::varchar FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::varchar AS x FROM (SELECT name AS a FROM uu UNION ALL SELECT name::text FROM uu) z ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT a AS x, a::varchar(4) AS x FROM (SELECT name AS a FROM uu UNION ALL SELECT name::text FROM uu) z ORDER BY x",
+          [],
+        ],
+        ["SELECT 1::bigint AS x, '1'::bigint AS x ORDER BY x", []],
+        ["SELECT 1::numeric AS x, '1'::numeric AS x ORDER BY x", []],
+        ["SELECT v AS x, id AS x FROM qv ORDER BY x, missing", []],
+        ["SELECT v AS x, id AS x FROM qv ORDER BY missing, x", []],
       ];
       for (const [sql, params] of orderAliasDiffCases) {
         let pgErr: string | null = null;

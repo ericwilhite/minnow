@@ -280,15 +280,19 @@ function bindQuotedIdentifiers(
         }
         throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
       }
+      const hasMergedWildcardSource = (src: CompiledQuery["base"]): boolean => {
+        if (src.derived === undefined) return false;
+        const block = src.derived;
+        const hasUnqualifiedStar = block.select.some(
+          (item) => item.expression.kind === "wildcard" && item.expression.table === undefined,
+        );
+        if (!hasUnqualifiedStar) return false;
+        if (block.joins.some((j) => j.using !== undefined || j.natural === true)) return true;
+        return [block.base, ...block.joins].some(hasMergedWildcardSource);
+      };
       const match = matches[0];
       if (match !== undefined) {
-        const hasMergedWildcard =
-          match.entry.derived !== undefined &&
-          match.entry.derived.select.some(
-            (item) => item.expression.kind === "wildcard" && item.expression.table === undefined,
-          ) &&
-          match.entry.derived.joins.some((j) => j.using !== undefined || j.natural === true);
-        if (!hasMergedWildcard) {
+        if (!hasMergedWildcardSource(match.entry) || name.includes(".")) {
           rememberRowField(expression, match.entry.alias, match.ordinal);
         }
         expression.reference = `${match.entry.alias}.${name}`;
@@ -424,23 +428,40 @@ function blockOutputColumns(
       if (target === undefined) {
         const baseCols = sourceOutputColumns(block.base, columnsOf);
         if (baseCols === undefined) return undefined;
-        const seen = new Set<string>(baseCols);
-        cols.push(...baseCols);
+        let starCols = [...baseCols];
         for (const join of block.joins) {
           const joinCols = sourceOutputColumns(join, columnsOf);
           if (joinCols === undefined) return undefined;
-          const merged = join.using !== undefined ? new Set(join.using) : undefined;
-          for (const col of joinCols) {
-            if (merged?.has(col) === true) continue;
-            if (join.natural === true && seen.has(col)) continue;
-            cols.push(col);
-            seen.add(col);
+          if (join.using !== undefined) {
+            const merged = join.using;
+            const mergedSet = new Set(merged);
+            starCols = [
+              ...merged,
+              ...starCols.filter((c) => !mergedSet.has(c)),
+              ...joinCols.filter((c) => !mergedSet.has(c)),
+            ];
+          } else if (join.natural === true) {
+            const rightSet = new Set(joinCols);
+            const merged: string[] = [];
+            const mergedSet = new Set<string>();
+            for (const col of starCols) {
+              if (rightSet.has(col) && !mergedSet.has(col)) {
+                merged.push(col);
+                mergedSet.add(col);
+              }
+            }
+            starCols = [
+              ...merged,
+              ...starCols.filter((c) => !mergedSet.has(c)),
+              ...joinCols.filter((c) => !mergedSet.has(c)),
+            ];
+          } else {
+            starCols.push(...joinCols);
           }
         }
+        cols.push(...starCols);
       } else {
-        const sources = [block.base, ...block.joins].filter(
-          (s) => s.alias === target || s.table === target,
-        );
+        const sources = [block.base, ...block.joins].filter((s) => s.alias === target);
         if (sources.length === 0) return undefined;
         for (const s of sources) {
           const sCols = sourceOutputColumns(s, columnsOf);
