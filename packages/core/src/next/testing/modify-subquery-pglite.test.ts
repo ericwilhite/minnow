@@ -4595,7 +4595,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("CREATE VIEW v_seq AS SELECT id, nextval('seq') AS x FROM t");
       await db.execute("CREATE VIEW v_div AS SELECT id, 1 / (id - 1) AS x FROM t");
       await db.execute("CREATE VIEW v_ids AS SELECT id FROM t");
-      // Ordinary correlated scalar subquery over a view with parameterized LIMIT must still work.
+      // Ordinary correlated scalar subquery and uncorrelated LATERAL over views must still work.
       const scalarViewRes = await db.execute(
         "SELECT (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) AS id FROM v_ids a ORDER BY a.id",
         [1],
@@ -4603,6 +4603,22 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       expect(
         Array.from({ length: scalarViewRes.rowCount }, (_, r) => resultCell(scalarViewRes, r, 0)),
       ).toEqual([1, 2, 3]);
+      for (const [sql, params] of [
+        [
+          "SELECT s.* FROM v_ids a CROSS JOIN LATERAL (SELECT b.v FROM t b ORDER BY b.id LIMIT 1) s",
+          [],
+        ],
+        [
+          "SELECT s.* FROM v_ids a CROSS JOIN LATERAL (SELECT b.v FROM t b ORDER BY b.id LIMIT $1) s",
+          [1],
+        ],
+      ] as ReadonlyArray<readonly [string, readonly number[]]>) {
+        const res = await db.execute(sql, [...params]);
+        expect(
+          Array.from({ length: res.rowCount }, (_, r) => resultCell(res, r, 0)),
+          sql,
+        ).toEqual([10, 10, 10]);
+      }
       expect(await executeObjects(db, "SELECT length(pat)::int AS n FROM pat_u")).toEqual([
         { n: 2 },
       ]);
@@ -4655,6 +4671,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ],
         [
           "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.* FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
+          [1],
+        ],
+        [
+          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id AS v, b.v FROM t b WHERE b.id = a.id LIMIT $1) s",
+          [1],
+        ],
+        [
+          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id AS v, b.* FROM t b WHERE b.id = a.id LIMIT $1) s",
           [1],
         ],
         [

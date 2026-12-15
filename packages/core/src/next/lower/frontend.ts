@@ -39,6 +39,7 @@ import {
   transparentProjectionSource,
 } from "../../engine/query.js";
 import {
+  blockReferencesOutside,
   optimizeNativePlan,
   qualifyCorrelatedReferences,
   validateRecordedJoinScopes,
@@ -255,7 +256,7 @@ function prepareTypedQuery(
     return body;
   };
   if (front.views.size > 0) {
-    assertNoRankedLateralOverViews(plan, front.views);
+    assertNoRankedLateralOverViews(plan, front.views, columnsOf);
     plan = expandViewSources(plan, viewBody);
   }
   bindQuotedIdentifiers(plan, columnsOf);
@@ -285,9 +286,52 @@ function prepareTypedQuery(
 
 const LATERAL_RANKED_PREFIX = `${NUL}lateral ranked `;
 
+function lateralMayBeCorrelated(
+  derived: CompiledQuery,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): boolean {
+  if (blockReferencesOutside(derived)) return true;
+  const inner = transparentProjectionSource(derived)?.inner ?? derived;
+  const localColumns = new Set<string>(inner.select.map((item) => item.alias));
+  for (const src of [inner.base, ...inner.joins]) {
+    const cols =
+      src.derived === undefined &&
+      src.union === undefined &&
+      src.recursive === undefined &&
+      src.windowed === undefined
+        ? columnsOf(src.table)
+        : undefined;
+    if (cols === undefined) return true;
+    for (const col of cols) localColumns.add(col);
+  }
+  const hasUnqualifiedOutside = (expr: Expression): boolean => {
+    if (expr.kind === "column" && !expr.reference.includes(".")) {
+      return !localColumns.has(expr.reference);
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") {
+      return blockReferencesOutside(expr.block);
+    }
+    return childExpressions(expr).some(hasUnqualifiedOutside);
+  };
+  return (
+    inner.select.some((item) => hasUnqualifiedOutside(item.expression)) ||
+    inner.predicates.some((p) => hasUnqualifiedOutside(p.left) || hasUnqualifiedOutside(p.right)) ||
+    inner.joins.some(
+      (j) =>
+        (j.on !== undefined && hasUnqualifiedOutside(j.on)) ||
+        hasUnqualifiedOutside(j.left) ||
+        hasUnqualifiedOutside(j.right),
+    ) ||
+    inner.groupBy.some(hasUnqualifiedOutside) ||
+    inner.having.some((p) => hasUnqualifiedOutside(p.left) || hasUnqualifiedOutside(p.right)) ||
+    inner.orderBy.some((o) => hasUnqualifiedOutside(o.expression))
+  );
+}
+
 function assertNoRankedLateralOverViews(
   plan: CompiledQuery,
   views: ReadonlyMap<string, string>,
+  columnsOf: (name: string) => readonly string[] | undefined,
 ): void {
   const state = { hasRankedLateral: false, hasView: false };
   const visitExpr = (expression: Expression): void => {
@@ -302,7 +346,11 @@ function assertNoRankedLateralOverViews(
       if (source.table.startsWith(LATERAL_RANKED_PREFIX)) {
         state.hasRankedLateral = true;
       }
-      if (source.lateral === true && source.derived !== undefined) {
+      if (
+        source.lateral === true &&
+        source.derived !== undefined &&
+        lateralMayBeCorrelated(source.derived, columnsOf)
+      ) {
         const inner = transparentProjectionSource(source.derived)?.inner ?? source.derived;
         if (
           inner.limit !== undefined ||

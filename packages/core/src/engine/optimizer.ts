@@ -1293,6 +1293,15 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
       );
     }
     if (
+      ranked &&
+      declaredTypesActive() &&
+      (hasRepeatedOutputAlias(derived) || hasRepeatedOutputAlias(inner))
+    ) {
+      throw new TypeError(
+        "Correlated LATERAL queries with LIMIT or OFFSET are not supported with duplicate output column names",
+      );
+    }
+    if (
       declaredTypesActive() &&
       (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined)
     ) {
@@ -1458,6 +1467,18 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
     }
     available.add(join.alias);
   }
+}
+
+function hasRepeatedOutputAlias(block: CompiledQuery): boolean {
+  const seen = new Set<string>();
+  for (const item of block.select) {
+    if (isMinted(item.alias)) continue;
+    const sep = item.alias.indexOf(NUL);
+    const base = sep >= 0 ? item.alias.slice(0, sep) : item.alias;
+    if (seen.has(base)) return true;
+    seen.add(base);
+  }
+  return false;
 }
 
 function isPlainTableSource(source: TableSource): boolean {
@@ -15200,7 +15221,7 @@ function pushCorrelationJoin(
   });
 }
 
-function blockReferencesOutside(block: CompiledQuery): boolean {
+export function blockReferencesOutside(block: CompiledQuery): boolean {
   const refs: string[] = [];
   collectOutsideReferences(block, new Set(), refs);
   return refs.length > 0;
