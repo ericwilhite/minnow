@@ -5753,6 +5753,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO qb VALUES (7, 8, 9), (10, 11, 12)",
       'CREATE TABLE qu (id INTEGER, "o.id" INTEGER, n INTEGER)',
       "INSERT INTO qu VALUES (1, 2, 3), (1, 7, 3)",
+      "CREATE TABLE qk (k INTEGER)",
+      "INSERT INTO qk VALUES (1), (2)",
       "CREATE VIEW vv AS SELECT id, k, v FROM qv",
       "CREATE VIEW vv2 AS SELECT id, v FROM vv",
       "CREATE SEQUENCE order_dedup_seq",
@@ -6055,14 +6057,27 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT o.id AS "o.id", count(*) FROM (VALUES (1), (2)) o(id) GROUP BY ROLLUP(o.id) ORDER BY o.id + 1',
         'SELECT id AS "o.id", count(*) FROM qu o GROUP BY ROLLUP(id) ORDER BY id, 1, 2',
         "SELECT o.id + 1 AS x, count(*) FROM qu o GROUP BY ROLLUP(o.id + 1) ORDER BY count(*) + o.n, 1, 2",
+        // 24. Grouped ORDER BY output-alias vs input-column precedence, hidden grouping-set ORDER BY,
+        // grouped quantified subqueries (IN/ANY/ALL), and independent subqueries in ROLLUP
+        "SELECT id, count(*) AS n FROM (VALUES (1, 2), (1, 7)) o(id, n) GROUP BY ROLLUP(id) ORDER BY count(*) + n",
+        "SELECT id AS x, count(*) AS id FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(id) ORDER BY count(*) + id",
+        "SELECT id AS x, count(*) AS id FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(id) ORDER BY count(*) + o.id",
+        "SELECT o.id AS x, count(*) AS id FROM (VALUES (1, 2), (1, 7), (3, 4)) o(id, n) GROUP BY ROLLUP(id) ORDER BY o.id + 1, 1, 2",
+        "SELECT count(*) FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(o.id + 1) ORDER BY o.id + 1",
+        "SELECT n IN (SELECT i.x FROM (VALUES (1), (2)) i(x) WHERE i.x = o.id), count(*) FROM (VALUES (1, 1), (1, 2)) o(id, n) GROUP BY id ORDER BY 1",
+        "SELECT n = ANY (SELECT i.x FROM (VALUES (1), (2)) i(x) WHERE i.x = o.id), count(*) FROM (VALUES (1, 1), (1, 2)) o(id, n) GROUP BY id ORDER BY 1",
+        "SELECT n <> ALL (SELECT i.x FROM (VALUES (1), (2)) i(x) WHERE i.x = o.id), count(*) FROM (VALUES (1, 1), (1, 2)) o(id, n) GROUP BY id ORDER BY 1",
+        "SELECT id IN (SELECT i.x FROM (VALUES (1), (2)) i(x) WHERE i.x = o.id), count(*) FROM (VALUES (1, 1), (1, 2)) o(id, n) GROUP BY id ORDER BY 1",
+        "SELECT (SELECT id FROM (SELECT 42 AS id) i), count(*) FROM (VALUES (1), (1)) o(id) GROUP BY ROLLUP(id)",
+        "SELECT (SELECT max(id) FROM qv), count(*) FROM (VALUES (1), (1)) o(id) GROUP BY ROLLUP(id)",
       ];
       for (const sql of queries) {
         await runPair(sql);
       }
       // Quoted single-part "o.id" in windowed ORDER BY without a local column must NOT be hoisted,
       // outer-only aggregates inside correlated scalar subqueries (including nested catalog-backed
-      // subquery arguments), and correlated subqueries over rolled-up GROUPING SETS columns
-      // must refuse with 0A000.
+      // subquery arguments with shadowed column names), correlated subqueries over rolled-up
+      // GROUPING SETS columns, and correlated quantified subqueries over aggregates must refuse with 0A000.
       for (const refusedSql of [
         'SELECT (SELECT row_number() OVER () ORDER BY "o.id") FROM (SELECT 1 AS id) o',
         'SELECT (SELECT max("o.id") FROM (SELECT 10 AS x) o) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
@@ -6075,9 +6090,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT (SELECT max((SELECT o."o.id")+x) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (2),(7)) o(id) ORDER BY 1',
         'SELECT (SELECT max((SELECT count(*) FROM qv j WHERE k=o."o.id")) FROM (SELECT 1 AS x) i) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
         'SELECT (SELECT max((SELECT count(*) FROM qv j WHERE k=o."o.id")) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
+        'SELECT (SELECT max((SELECT count(*) FROM qk j WHERE k=o."o.id")) FROM (SELECT 1 AS k) i) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
+        'SELECT (SELECT max((SELECT count(*) FROM qk j WHERE k=o."o.id")) FROM (VALUES (1),(2)) i(k)) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
+        'SELECT (SELECT max((SELECT count(*) FROM (SELECT k FROM qk) j WHERE j.k=o."o.id")) FROM (VALUES (1),(2)) i(k)) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
         "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY ROLLUP(id) ORDER BY 1",
         "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY CUBE(id) ORDER BY 1",
         "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY GROUPING SETS ((),(id)) ORDER BY 1",
+        "SELECT id, count(*) IN (SELECT i.x FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1,1),(1,2),(2,3)) o(id,n) GROUP BY id ORDER BY 1,2",
       ]) {
         await expect(
           db.execute(refusedSql),

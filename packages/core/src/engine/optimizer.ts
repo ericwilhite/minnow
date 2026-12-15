@@ -3065,6 +3065,11 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
             "Correlated subqueries cannot be nested inside an aggregate (not supported)",
           );
         }
+        if (hasCorrelatedQuantifiedOverAggregate(item.expression, nextAlias)) {
+          throw new TypeError(
+            "Correlated quantified subqueries over aggregate expressions are not supported",
+          );
+        }
         const allSources = [block.base, ...block.joins];
         const sourceByAlias = new Map(allSources.map((s) => [s.alias, s]));
         const singleAlias = allSources.length === 1 ? block.base.alias : undefined;
@@ -3212,6 +3217,28 @@ function hasCorrelatedSubqueryInsideAggregate(
   );
 }
 
+function hasCorrelatedQuantifiedOverAggregate(
+  expression: Expression,
+  nextAlias: NextAlias,
+): boolean {
+  if (
+    expression.kind === "condition" &&
+    (expression.operator === "IN" ||
+      expression.operator === "NOT IN" ||
+      parseQuantified(expression.operator) !== undefined) &&
+    expression.right.kind === "subquery" &&
+    !deferUnresolvedQuotedDotted(expression.right.block, nextAlias) &&
+    blockReferencesOutside(expression.right.block) &&
+    hasAggregate(expression.left)
+  ) {
+    return true;
+  }
+  if (expression.kind === "subquery" || expression.kind === "exists") return false;
+  return childExpressions(expression).some((child) =>
+    hasCorrelatedQuantifiedOverAggregate(child, nextAlias),
+  );
+}
+
 function expressionHasActiveCorrelatedSubquery(
   expression: Expression,
   nextAlias: NextAlias,
@@ -3228,7 +3255,9 @@ function expressionHasActiveCorrelatedSubquery(
 }
 
 /** Structured outer references used by active correlated subqueries inside one expression, in
- * depth-first order. */
+ * depth-first order. For quantified conditions (`lhs IN/ANY/ALL (SELECT ...)`), plain columns in
+ * `lhs` (outside aggregates) are also collected because decorrelation absorbs `lhs` into the
+ * correlation join key. */
 function correlatedOuterReferencesStructured(
   expression: Expression,
   nextAlias: NextAlias,
@@ -3241,6 +3270,25 @@ function correlatedOuterReferencesStructured(
   ) {
     collectOutsideReferences(expression.block, new Set(), [], references);
     return references;
+  }
+  if (
+    expression.kind === "condition" &&
+    (expression.operator === "IN" ||
+      expression.operator === "NOT IN" ||
+      parseQuantified(expression.operator) !== undefined) &&
+    expression.right.kind === "subquery" &&
+    !deferUnresolvedQuotedDotted(expression.right.block, nextAlias) &&
+    blockReferencesOutside(expression.right.block)
+  ) {
+    const collectProbeColumns = (node: Expression): void => {
+      if (node.kind === "column") {
+        references.push(structuredRefOf(node));
+        return;
+      }
+      if (node.kind === "subquery" || node.kind === "exists" || isAggregateCall(node)) return;
+      for (const child of childExpressions(node)) collectProbeColumns(child);
+    };
+    collectProbeColumns(expression.left);
   }
   for (const child of childExpressions(expression)) {
     correlatedOuterReferencesStructured(child, nextAlias, references);
@@ -15759,9 +15807,79 @@ function blockHasUnresolvedQuotedDottedRef(block: CompiledQuery): boolean {
   return state.hasUnknownSource && state.hasQuotedDotted;
 }
 
+function blockHasUnresolvedNestedAggSubquery(block: CompiledQuery): boolean {
+  if (activeTableColumns !== undefined) return false;
+  const subBlockHasUnknownSource = (sub: CompiledQuery): boolean => {
+    for (const s of [sub.base, ...sub.joins]) {
+      if (knownSourceColumns(s) === undefined) return true;
+      if (s.derived !== undefined && subBlockHasUnknownSource(s.derived)) return true;
+      if (s.union?.blocks.some(subBlockHasUnknownSource) === true) return true;
+      if (s.windowed !== undefined && subBlockHasUnknownSource(s.windowed.block)) return true;
+      if (
+        s.recursive !== undefined &&
+        (subBlockHasUnknownSource(s.recursive.base) || subBlockHasUnknownSource(s.recursive.step))
+      ) {
+        return true;
+      }
+    }
+    const exprHasUnknownSub = (expr: Expression): boolean => {
+      if (expr.kind === "subquery" || expr.kind === "exists") {
+        return subBlockHasUnknownSource(expr.block);
+      }
+      return childExpressions(expr).some(exprHasUnknownSub);
+    };
+    for (const item of sub.select) if (exprHasUnknownSub(item.expression)) return true;
+    for (const p of sub.predicates) {
+      if (exprHasUnknownSub(p.left) || exprHasUnknownSub(p.right)) return true;
+    }
+    for (const p of sub.having) {
+      if (exprHasUnknownSub(p.left) || exprHasUnknownSub(p.right)) return true;
+    }
+    return false;
+  };
+  const aggExprHasUnknownSub = (expr: Expression, insideAgg: boolean): boolean => {
+    if (expr.kind === "subquery" || expr.kind === "exists") {
+      return insideAgg && subBlockHasUnknownSource(expr.block);
+    }
+    const nextAgg = insideAgg || isAggregateCall(expr);
+    if (isAggregateCall(expr)) {
+      for (const arg of expr.arguments) {
+        if (arg.kind !== "wildcard" && aggExprHasUnknownSub(arg, true)) return true;
+      }
+      if (expr.aggregateOrderBy?.some((o) => aggExprHasUnknownSub(o.expression, true)) === true) {
+        return true;
+      }
+      return false;
+    }
+    return childExpressions(expr).some((child) => aggExprHasUnknownSub(child, nextAgg));
+  };
+  const checkBlock = (query: CompiledQuery): boolean => {
+    for (const item of query.select) if (aggExprHasUnknownSub(item.expression, false)) return true;
+    for (const p of query.having) {
+      if (aggExprHasUnknownSub(p.left, false) || aggExprHasUnknownSub(p.right, false)) return true;
+    }
+    for (const o of query.orderBy) if (aggExprHasUnknownSub(o.expression, false)) return true;
+    for (const s of [query.base, ...query.joins]) {
+      if (s.derived !== undefined && checkBlock(s.derived)) return true;
+      if (s.union?.blocks.some(checkBlock) === true) return true;
+      if (s.windowed !== undefined && checkBlock(s.windowed.block)) return true;
+      if (
+        s.recursive !== undefined &&
+        (checkBlock(s.recursive.base) || checkBlock(s.recursive.step))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkBlock(block);
+}
+
 function deferUnresolvedQuotedDotted(block: CompiledQuery, nextAlias: NextAlias): boolean {
   return (
-    declaredTypesActive() && !nextAlias.resolvedNames && blockHasUnresolvedQuotedDottedRef(block)
+    declaredTypesActive() &&
+    !nextAlias.resolvedNames &&
+    (blockHasUnresolvedQuotedDottedRef(block) || blockHasUnresolvedNestedAggSubquery(block))
   );
 }
 

@@ -15156,7 +15156,11 @@ interface SelectBlockParts {
  * expression's type through schema inference. GROUPING() becomes one constant bitmask per member
  * block, distinguishing columns aggregated away by the set from data NULLs.
  */
-function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number): CompiledQuery {
+function desugarGroupingSets(
+  parts: SelectBlockParts,
+  nextSequence: () => number,
+  columnsOf?: (tableName: string) => readonly string[] | undefined,
+): CompiledQuery {
   const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
   const sets = groupingSets ?? [];
   if (parts.distinct) {
@@ -15183,27 +15187,38 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     signatureOf(normalizeGroupingExpr(expression, singleAlias));
   const universe = new Set(sets.flat().map(signatureOf));
   const universeNormalized = new Set(sets.flat().map(sigOfNormalized));
+  const lookupCols = columnsOf ?? ((): undefined => undefined);
   const subqueryReferencesRolledUp = (
     expression: Expression,
     setNorm: ReadonlySet<string>,
   ): boolean => {
-    const checkBlock = (sub: CompiledQuery, innerAliases: ReadonlySet<string>): boolean => {
-      const localAliases = new Set([
-        ...innerAliases,
-        sub.base.alias,
-        ...sub.joins.map((j) => j.alias),
-      ]);
+    const checkBlock = (
+      sub: CompiledQuery,
+      innerAliases: ReadonlySet<string>,
+      innerCols: ReadonlySet<string>,
+    ): boolean => {
+      const subSources = [sub.base, ...sub.joins];
+      const localAliases = new Set([...innerAliases, ...subSources.map((s) => s.alias)]);
+      const localCols = new Set(innerCols);
+      for (const s of subSources) {
+        const cols = s.columnAliases ?? sourceWildcardColumns(s, lookupCols);
+        if (cols !== undefined) {
+          for (const c of cols) localCols.add(c);
+        }
+      }
       const checkExpr = (node: Expression): boolean => {
         if (node.kind === "column") {
           const colParts = columnExprParts(node);
           if (colParts?.qualifier !== undefined) {
             if (localAliases.has(colParts.qualifier)) return false;
+          } else if (colParts !== undefined && localCols.has(colParts.column)) {
+            return false;
           }
           const sig = sigOfNormalized(node);
           return universeNormalized.has(sig) && !setNorm.has(sig);
         }
         if (node.kind === "subquery" || node.kind === "exists") {
-          return checkBlock(node.block, localAliases);
+          return checkBlock(node.block, localAliases, localCols);
         }
         return childExpressions(node).some(checkExpr);
       };
@@ -15216,13 +15231,16 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
         if (checkExpr(j.left) || checkExpr(j.right) || (j.on !== undefined && checkExpr(j.on)))
           return true;
       }
-      for (const s of [sub.base, ...sub.joins]) {
-        if (s.derived !== undefined && checkBlock(s.derived, innerAliases)) return true;
-        if (s.union?.blocks.some((m) => checkBlock(m, innerAliases)) === true) return true;
-        if (s.windowed !== undefined && checkBlock(s.windowed.block, innerAliases)) return true;
+      for (const s of subSources) {
+        if (s.derived !== undefined && checkBlock(s.derived, innerAliases, innerCols)) return true;
+        if (s.union?.blocks.some((m) => checkBlock(m, innerAliases, innerCols)) === true)
+          return true;
+        if (s.windowed !== undefined && checkBlock(s.windowed.block, innerAliases, innerCols))
+          return true;
         if (
           s.recursive !== undefined &&
-          (checkBlock(s.recursive.base, innerAliases) || checkBlock(s.recursive.step, innerAliases))
+          (checkBlock(s.recursive.base, innerAliases, innerCols) ||
+            checkBlock(s.recursive.step, innerAliases, innerCols))
         ) {
           return true;
         }
@@ -15231,12 +15249,114 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     };
     const visit = (node: Expression): boolean => {
       if (node.kind === "subquery" || node.kind === "exists") {
-        return checkBlock(node.block, new Set());
+        return checkBlock(node.block, new Set(), new Set());
       }
       return childExpressions(node).some(visit);
     };
     return visit(expression);
   };
+  const selectAliases = new Set(blockParts.select.map((item) => item.alias));
+  const selectByExpr = new Map<string, string>();
+  for (const item of blockParts.select) {
+    const rawSig = signatureOf(item.expression);
+    if (!selectByExpr.has(rawSig)) selectByExpr.set(rawSig, item.alias);
+    if (singleAlias !== undefined) {
+      const normSig = sigOfNormalized(item.expression);
+      if (!selectByExpr.has(normSig)) selectByExpr.set(normSig, item.alias);
+    }
+  }
+  const hiddenOrderItems: SelectItem[] = [];
+  const rewriteOrderForUnion = (expr: Expression, isTopLevel: boolean): Expression => {
+    if (expr.kind === "column") {
+      if (isResolvedOrderTarget(expr)) return expr;
+      if (isTopLevel) {
+        const colParts = columnExprParts(expr);
+        if (
+          colParts !== undefined &&
+          colParts.qualifier === undefined &&
+          selectAliases.has(colParts.column)
+        ) {
+          return expr;
+        }
+      }
+    }
+    const rawSig = signatureOf(expr);
+    const normSig = singleAlias !== undefined ? sigOfNormalized(expr) : undefined;
+    const matched =
+      selectByExpr.get(rawSig) ?? (normSig !== undefined ? selectByExpr.get(normSig) : undefined);
+    if (matched !== undefined) {
+      const rewritten: Expression = { kind: "column", reference: matched };
+      resolvedOrderTargets.add(rewritten);
+      if (matched.includes(".")) rememberIdentifierSource(rewritten, [matched], [true]);
+      return rewritten;
+    }
+    if (
+      sets.length > 1 &&
+      (universe.has(rawSig) ||
+        (normSig !== undefined && universeNormalized.has(normSig)) ||
+        isAggregateCall(expr))
+    ) {
+      const alias = mint("order", hiddenOrderItems.length + 1);
+      hiddenOrderItems.push({ alias, expression: copyLowered(expr) });
+      selectByExpr.set(rawSig, alias);
+      if (normSig !== undefined) selectByExpr.set(normSig, alias);
+      const rewritten: Expression = { kind: "column", reference: alias };
+      resolvedOrderTargets.add(rewritten);
+      return rewritten;
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") return expr;
+    return mapChildExpressions(expr, (child) => rewriteOrderForUnion(child, false));
+  };
+  const rewrittenOrderBy =
+    sets.length > 1
+      ? parts.orderBy.map((order) => ({
+          ...order,
+          expression: rewriteOrderForUnion(order.expression, true),
+        }))
+      : parts.orderBy;
+  const hasHiddenOrder = hiddenOrderItems.length > 0;
+  const visibleInner = hasHiddenOrder
+    ? blockParts.select.map((item, index) => {
+        const renamed = item.alias.includes(".");
+        const mapped = rowSelectItem(item, {
+          alias: renamed ? mint("order visible", index + 1) : item.alias,
+        });
+        if (renamed) {
+          const sep = item.alias.indexOf(NUL);
+          orderVisibleAliases.set(mapped, sep > 0 ? item.alias.slice(0, sep) : item.alias);
+        }
+        return mapped;
+      })
+    : blockParts.select;
+  const visibleAliasMap = hasHiddenOrder
+    ? new Map(
+        blockParts.select.map(
+          (item, index) => [item.alias, visibleInner[index]?.alias ?? item.alias] as const,
+        ),
+      )
+    : undefined;
+  const remapVisibleOrderExpr = (expr: Expression): Expression => {
+    if (visibleAliasMap === undefined) return expr;
+    if (expr.kind === "column") {
+      const mapped = visibleAliasMap.get(expr.reference);
+      if (mapped !== undefined && mapped !== expr.reference) {
+        const rewritten: Expression = { kind: "column", reference: mapped };
+        if (isResolvedOrderTarget(expr)) resolvedOrderTargets.add(rewritten);
+        return rewritten;
+      }
+      return expr;
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") return expr;
+    return mapChildExpressions(expr, remapVisibleOrderExpr);
+  };
+  const unionOrderBy =
+    visibleAliasMap !== undefined
+      ? rewrittenOrderBy.map((order) => ({
+          ...order,
+          expression: remapVisibleOrderExpr(order.expression),
+        }))
+      : rewrittenOrderBy;
+  const memberSelectTemplate = [...visibleInner, ...hiddenOrderItems];
   const members = sets.map((set) => {
     const setSignatures = new Set(set.map(signatureOf));
     const setNormalized = new Set(set.map(sigOfNormalized));
@@ -15269,7 +15389,7 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
       }
       return mapChildExpressions(expression, resolveGrouping);
     };
-    const select = blockParts.select
+    const select = memberSelectTemplate
       .map((item) => {
         const cloned = copyLowered(item.expression);
         if (
@@ -15334,45 +15454,7 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
   });
   const first = members[0];
   if (members.length === 1 && first !== undefined) return first;
-  const selectAliases = new Set(blockParts.select.map((item) => item.alias));
-  const selectByExpr = new Map<string, string>();
-  for (const item of blockParts.select) {
-    const rawSig = signatureOf(item.expression);
-    if (!selectByExpr.has(rawSig)) selectByExpr.set(rawSig, item.alias);
-    if (singleAlias !== undefined) {
-      const normSig = sigOfNormalized(item.expression);
-      if (!selectByExpr.has(normSig)) selectByExpr.set(normSig, item.alias);
-    }
-  }
-  const rewriteOrderForUnion = (expr: Expression): Expression => {
-    if (expr.kind === "column") {
-      if (isResolvedOrderTarget(expr)) return expr;
-      const colParts = columnExprParts(expr);
-      if (
-        colParts !== undefined &&
-        colParts.qualifier === undefined &&
-        selectAliases.has(colParts.column)
-      ) {
-        return expr;
-      }
-    }
-    const matched =
-      selectByExpr.get(signatureOf(expr)) ??
-      (singleAlias !== undefined ? selectByExpr.get(sigOfNormalized(expr)) : undefined);
-    if (matched !== undefined) {
-      const rewritten: Expression = { kind: "column", reference: matched };
-      resolvedOrderTargets.add(rewritten);
-      if (matched.includes(".")) rememberIdentifierSource(rewritten, [matched], [true]);
-      return rewritten;
-    }
-    if (expr.kind === "subquery" || expr.kind === "exists") return expr;
-    return mapChildExpressions(expr, rewriteOrderForUnion);
-  };
-  const unionOrderBy = parts.orderBy.map((order) => ({
-    ...order,
-    expression: rewriteOrderForUnion(order.expression),
-  }));
-  return compoundSelectBlock(
+  const compound = compoundSelectBlock(
     parts.sql,
     members,
     members.slice(1).map(() => "union all" as const),
@@ -15385,6 +15467,25 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     },
     nextSequence,
   );
+  if (!hasHiddenOrder) return compound;
+  const source = derivedTableSource(compound, mint("ordered"), nextSequence);
+  return {
+    sql: parts.sql,
+    base: source,
+    joins: [],
+    select: blockParts.select.map((item, index) =>
+      rowSelectItem(item, {
+        expression: {
+          kind: "column",
+          reference: visibleInner[index]?.alias ?? item.alias,
+        } satisfies Expression,
+      }),
+    ),
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  };
 }
 
 /** Validates and assembles one select block, applying every parser desugar. */
@@ -16199,6 +16300,36 @@ function lowerSelectBlock(
     const sources = [parts.base, ...parts.joins];
     const singleAlias = parts.joins.length === 0 ? parts.base.alias : undefined;
     const sourceByAlias = new Map(sources.map((source) => [source.alias, source]));
+    const selectAliases = new Set(parts.select.map((item) => item.alias));
+    const lookupCols = columnsOf ?? ((): undefined => undefined);
+    if (columnsOf === undefined && parts.groupingSets.length > 1) {
+      const subBlockNeedsSchema = (sub: CompiledQuery): boolean => {
+        for (const s of [sub.base, ...sub.joins]) {
+          if (s.columnAliases === undefined && sourceWildcardColumns(s, lookupCols) === undefined) {
+            return true;
+          }
+          if (s.derived !== undefined && subBlockNeedsSchema(s.derived)) return true;
+          if (s.union?.blocks.some(subBlockNeedsSchema) === true) return true;
+          if (s.windowed !== undefined && subBlockNeedsSchema(s.windowed.block)) return true;
+          if (
+            s.recursive !== undefined &&
+            (subBlockNeedsSchema(s.recursive.base) || subBlockNeedsSchema(s.recursive.step))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      const exprNeedsSubquerySchema = (expr: Expression): boolean => {
+        if (expr.kind === "subquery" || expr.kind === "exists") {
+          return subBlockNeedsSchema(expr.block);
+        }
+        return childExpressions(expr).some(exprNeedsSubquerySchema);
+      };
+      if (parts.select.some((item) => exprNeedsSubquerySchema(item.expression))) {
+        return pendingSelectBlock(parts);
+      }
+    }
     const universe = new Set<string>();
     for (const expr of parts.groupingSets.flat()) {
       universe.add(encodeQueryIdentity(expr));
@@ -16206,7 +16337,7 @@ function lowerSelectBlock(
         universe.add(encodeQueryIdentity(normalizeGroupingExpr(expr, singleAlias)));
       }
     }
-    const checkOrderExpr = (expr: Expression): "ok" | "defer" => {
+    const checkOrderExpr = (expr: Expression, isTopLevel: boolean): "ok" | "defer" => {
       if (isAggregateCall(expr)) return "ok";
       if (
         universe.has(encodeQueryIdentity(expr)) ||
@@ -16218,11 +16349,23 @@ function lowerSelectBlock(
       if (expr.kind === "column") {
         if (isResolvedOrderTarget(expr)) return "ok";
         const colParts = columnExprParts(expr);
-        if (colParts?.qualifier === undefined) return "ok";
+        if (colParts === undefined) return "ok";
+        if (colParts.qualifier === undefined) {
+          if (isTopLevel && selectAliases.has(colParts.column)) return "ok";
+          let hasUnknown = false;
+          let exists = false;
+          for (const source of sources) {
+            const cols = source.columnAliases ?? sourceWildcardColumns(source, lookupCols);
+            if (cols === undefined) hasUnknown = true;
+            else if (cols.includes(colParts.column)) exists = true;
+          }
+          if (!exists && hasUnknown) return "defer";
+          if (!exists) throw new TypeError(`column "${colParts.column}" does not exist`);
+          throw new TypeError(`Selected column must appear in GROUP BY: ${colParts.column}`);
+        }
         const source = sourceByAlias.get(colParts.qualifier);
         if (source === undefined) return "ok";
-        const cols =
-          source.columnAliases ?? sourceWildcardColumns(source, columnsOf ?? (() => undefined));
+        const cols = source.columnAliases ?? sourceWildcardColumns(source, lookupCols);
         if (cols === undefined) return "defer";
         if (!cols.includes(colParts.column)) {
           throw new TypeError(`column ${colParts.qualifier}.${colParts.column} does not exist`);
@@ -16231,16 +16374,16 @@ function lowerSelectBlock(
       }
       if (expr.kind === "subquery" || expr.kind === "exists") return "ok";
       for (const child of childExpressions(expr)) {
-        if (checkOrderExpr(child) === "defer") return "defer";
+        if (checkOrderExpr(child, false) === "defer") return "defer";
       }
       return "ok";
     };
     for (const order of parts.orderBy) {
-      if (checkOrderExpr(order.expression) === "defer") {
+      if (checkOrderExpr(order.expression, true) === "defer") {
         return pendingSelectBlock(parts);
       }
     }
-    return desugarGroupingSets(parts, nextSequence);
+    return desugarGroupingSets(parts, nextSequence, columnsOf);
   }
   if (parts.select.some((item) => containsGrouping(item.expression))) {
     // Only the grouping-sets desugar can answer GROUPING, and it has already run above.
