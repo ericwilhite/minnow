@@ -4599,8 +4599,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10)");
       await db.execute("CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER)");
       await db.execute("INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50)");
+      await db.execute('CREATE TABLE qd (id INTEGER PRIMARY KEY, "b.v" INTEGER, v INTEGER)');
+      await db.execute("INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2)");
       await pg.exec(
-        "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50);",
+        'CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50); CREATE TABLE qd (id INTEGER PRIMARY KEY, "b.v" INTEGER, v INTEGER); INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2);',
       );
       // Ordinary correlated scalar subquery and uncorrelated LATERAL over views must still work.
       const scalarViewRes = await db.execute(
@@ -4723,9 +4725,35 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ["SELECT 42, 43 FROM qv ORDER BY 1", []],
         ['SELECT 42, id AS expression FROM qv ORDER BY "expression" DESC, v + 1', []],
         ['SELECT 1 AS "a.b", 2 AS "a.b" FROM qv ORDER BY "a.b", v + 1', []],
+        ['SELECT id AS "a.b", qv.id AS "a.b" FROM qv ORDER BY "a.b", v + 1', []],
+        ['SELECT "b.v" AS x, b.v AS y FROM qd b ORDER BY "b.v" LIMIT 1', []],
+        ['SELECT "b.v" AS x, b.v AS y FROM qd b ORDER BY b.v LIMIT 1', []],
+        ["SELECT 1 AS x, 1 + 0 AS x ORDER BY x", []],
+        ["SELECT 1 AS x, 1 + 0 AS x FROM qv ORDER BY x, v + 1", []],
+        ["SELECT row_number() OVER () AS x, row_number() OVER () AS x ORDER BY x", []],
+        ["SELECT row_number() OVER () AS x, rank() OVER () AS x ORDER BY x", []],
+        [
+          "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY id) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY qv.id) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        ["SELECT 42, 1 AS expression UNION ALL SELECT 43, 0 ORDER BY expression", []],
+        ["SELECT 1 AS x, 1 AS x UNION ALL SELECT 3, 4 ORDER BY x", []],
+        ["SELECT * FROM (SELECT 42, 1 AS expression) sub ORDER BY expression", []],
         ['SELECT b.id AS "b.v", b.v AS other FROM qv b ORDER BY "b.v"', []],
         ['SELECT b.id AS "b.v", b.v AS other FROM qv b ORDER BY b.v', []],
         ['SELECT b.id AS "b.v" FROM qv b ORDER BY 1', []],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY b.v LIMIT 1) s',
+          [],
+        ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY b.v LIMIT $1) s',
+          [1],
+        ],
         [
           'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY "b.v" LIMIT $1) s',
           [1],

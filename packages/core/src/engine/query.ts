@@ -3806,6 +3806,7 @@ function copyMergedJoinColumns(source: object, target: object): void {
 const lateralColumnAliased = new WeakSet();
 const anonymousExpressionItems = new WeakSet();
 const resolvedOrderTargets = new WeakSet();
+const orderVisibleAliases = new WeakMap<object, string>();
 
 export function hasLateralColumnAliases(block: CompiledQuery): boolean {
   return lateralColumnAliased.has(block);
@@ -3815,14 +3816,28 @@ export function isAnonymousExpressionItem(item: SelectItem): boolean {
   return anonymousExpressionItems.has(item);
 }
 
+export function markAnonymousExpressionItem(item: SelectItem): void {
+  anonymousExpressionItems.add(item);
+}
+
 export function isResolvedOrderTarget(expression: Expression): boolean {
   return resolvedOrderTargets.has(expression);
+}
+
+export function markResolvedOrderTarget(expression: Expression): void {
+  resolvedOrderTargets.add(expression);
+}
+
+export function orderVisibleOriginalAlias(item: SelectItem): string | undefined {
+  return orderVisibleAliases.get(item);
 }
 
 function copyLateralColumnAliases(source: object, target: object): void {
   if (lateralColumnAliased.has(source)) lateralColumnAliased.add(target);
   if (anonymousExpressionItems.has(source)) anonymousExpressionItems.add(target);
   if (resolvedOrderTargets.has(source)) resolvedOrderTargets.add(target);
+  const originalAlias = orderVisibleAliases.get(source);
+  if (originalAlias !== undefined) orderVisibleAliases.set(target, originalAlias);
 }
 
 export function clonePlanRoot<T>(value: T): T {
@@ -16249,6 +16264,17 @@ function rowWildcardItem(
   }
   const item = { expression, alias };
   if (recordDeclaredTypes) rememberRowOutputName(item, rowOutputName(expression) ?? alias);
+  if (source.columnAliases === undefined) {
+    const srcSelect =
+      source.union !== undefined
+        ? setOutputSelect(source.union.blocks[0])
+        : (source.derived ?? source.windowed?.block)?.select;
+    const srcVisible = srcSelect?.filter((entry) => !isMinted(entry.alias));
+    const srcItem = srcVisible?.[ordinal];
+    if (srcItem !== undefined && anonymousExpressionItems.has(srcItem)) {
+      anonymousExpressionItems.add(item);
+    }
+  }
   return item;
 }
 
@@ -16802,6 +16828,8 @@ function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts)
   return !parts.select.some((item) => {
     if (isUnqualified) {
       if (isAnonymousExpressionItem(item)) return false;
+      const original = orderVisibleAliases.get(item);
+      if (original !== undefined) return original === reference;
       const sep = item.alias.indexOf(NUL);
       const base = sep > 0 ? item.alias.slice(0, sep) : item.alias;
       return base === reference;
@@ -16812,6 +16840,21 @@ function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts)
       item.expression.reference === reference
     );
   });
+}
+
+/**
+ * Structural expression signature that preserves single-part vs qualified `identifierSource`
+ * distinctions (e.g. quoted column `"b.v"` vs qualified `b.v`).
+ */
+export function expressionSignatureWithIdentifiers(expression: Expression): string {
+  const id = encodeQueryIdentity(expression);
+  if (expression.kind === "column") {
+    const src = identifierSource(expression);
+    return src === undefined ? id : `${id}${NUL}id:${src.parts.join(NUL)}`;
+  }
+  const children = childExpressions(expression);
+  if (children.length === 0) return id;
+  return `${id}${NUL}[${children.map(expressionSignatureWithIdentifiers).join(",")}]`;
 }
 
 function assembleOrderByExpressionBlock(
@@ -16834,13 +16877,17 @@ function assembleOrderByExpressionBlock(
       throw new TypeError("ORDER BY position is outside the select list");
     }
   }
-  const selectSignatures = new Map(
-    parts.select.map((item) => [encodeQueryIdentity(item.expression), item.alias] as const),
-  );
+  const selectSignatures = new Map<string, string>();
+  for (const item of parts.select) {
+    const sig = expressionSignatureWithIdentifiers(item.expression);
+    if (!selectSignatures.has(sig)) selectSignatures.set(sig, item.alias);
+  }
   const hiddenItems: SelectItem[] = [];
   const rewrittenOrder = parts.orderBy.map((order) => {
     if (!orderNeedsHiddenColumn(order.expression, parts)) return order;
-    const existingAlias = selectSignatures.get(encodeQueryIdentity(order.expression));
+    const existingAlias = selectSignatures.get(
+      expressionSignatureWithIdentifiers(order.expression),
+    );
     if (existingAlias !== undefined) {
       const rewritten: Expression = { kind: "column", reference: existingAlias };
       resolvedOrderTargets.add(rewritten);
@@ -16867,11 +16914,17 @@ function assembleOrderByExpressionBlock(
   // output names such as `people.id` are legal result labels but are not legal internal column
   // references there — the dot would be read as the vanished `people` source qualifier. Carry
   // every visible value through a private dot-free name and restore its public label outside.
-  const visibleInner = parts.select.map((item, index) =>
-    rowSelectItem(item, {
-      alias: item.alias.includes(".") ? mint("order visible", index + 1) : item.alias,
-    }),
-  );
+  const visibleInner = parts.select.map((item, index) => {
+    const renamed = item.alias.includes(".");
+    const mapped = rowSelectItem(item, {
+      alias: renamed ? mint("order visible", index + 1) : item.alias,
+    });
+    if (renamed) {
+      const sep = item.alias.indexOf(NUL);
+      orderVisibleAliases.set(mapped, sep > 0 ? item.alias.slice(0, sep) : item.alias);
+    }
+    return mapped;
+  });
   const visibleAlias = new Map(
     parts.select.map(
       (item, index) => [item.alias, visibleInner[index]?.alias ?? item.alias] as const,
@@ -16906,25 +16959,9 @@ function assembleOrderByExpressionBlock(
       resolvedOrderTargets.add(rewritten);
       return { ...order, expression: rewritten };
     }
-    if (
-      matchIndices.length > 1 &&
-      matchIndices[0] !== undefined &&
-      matchIndices.some((i) => parts.select[i]?.alias.includes(".") === true)
-    ) {
-      const firstExpr = parts.select[matchIndices[0]]?.expression;
-      const firstId = encodeQueryIdentity(firstExpr);
-      const allSame = matchIndices.every(
-        (i) => encodeQueryIdentity(parts.select[i]?.expression) === firstId,
-      );
-      if (!allSame) {
-        throw new TypeError(`ORDER BY "${orderExpr.reference}" is ambiguous`);
-      }
-      const alias = visibleInner[matchIndices[0]]?.alias;
-      if (alias === undefined) return order;
-      const rewritten: Expression = { kind: "column", reference: alias };
-      resolvedOrderTargets.add(rewritten);
-      return { ...order, expression: rewritten };
-    }
+    // Leave duplicate aliases (including dotted aliases whose original base name is preserved in
+    // `orderVisibleAliases`) for post-binding `resolveOrderByAliases` so `id` vs `t.id` compares
+    // after qualification and before constant folding.
     return order;
   });
   const inner = assembleSelectBlock(
@@ -16976,6 +17013,7 @@ export function blockHasRowWindow(block: CompiledQuery): boolean {
  */
 export function transparentProjectionSource(
   plan: CompiledQuery,
+  options?: { readonly allowMintedRenames?: boolean },
 ): { inner: CompiledQuery; aliases: string[] } | undefined {
   if (
     plan.joins.length > 0 ||
@@ -16998,13 +17036,15 @@ export function transparentProjectionSource(
   }
   if (inner.select[0]?.expression.kind === "wildcard") return undefined;
   const innerAliases = new Set(inner.select.map((item) => item.alias));
+  const allowMintedRenames = options?.allowMintedRenames === true;
   const aliases: string[] = [];
   for (const item of plan.select) {
-    if (
-      item.expression.kind !== "column" ||
-      item.expression.reference !== item.alias ||
-      !innerAliases.has(item.alias)
-    ) {
+    if (item.expression.kind !== "column") return undefined;
+    const reference = item.expression.reference;
+    const matchesSameName = reference === item.alias && innerAliases.has(item.alias);
+    const matchesMintedRename =
+      allowMintedRenames && isMinted(reference) && innerAliases.has(reference);
+    if (!matchesSameName && !matchesMintedRename) {
       return undefined;
     }
     aliases.push(item.alias);

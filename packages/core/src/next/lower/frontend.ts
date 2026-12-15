@@ -1,8 +1,10 @@
 import { installWindowInputs } from "./window-inputs.js";
-import { mint, NUL } from "../../engine/minted-names.js";
+import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
+import { encodeQueryIdentity } from "../../engine/query-identity.js";
+import { windowInputsOf } from "../../engine/window-inputs.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
-import { rememberRowField } from "../../engine/json-call-sources.js";
+import { rememberRowField, rowFieldSource } from "../../engine/json-call-sources.js";
 import { PlanningError } from "./errors.js";
 import { catalogDrop } from "../../engine/catalog-ddl-sources.js";
 import type { NativeStatement } from "./statements.js";
@@ -31,11 +33,15 @@ import {
   expandViewSources,
   expandRowLockCteViews,
   expressionColumns,
+  expressionSignatureWithIdentifiers,
   extendGroupByWithKeyDependents,
   foldIdentifierCase,
+  forEachBlockExpression,
   isAnonymousExpressionItem,
   isResolvedOrderTarget,
+  markResolvedOrderTarget,
   mergeJoinColumns,
+  orderVisibleOriginalAlias,
   blockHasSubqueries,
   prepareColumnarShape,
   transparentProjectionSource,
@@ -161,6 +167,11 @@ function bindQuotedIdentifiers(
   const outputAliases = new Set<string>();
   for (const item of plan.select) {
     if (isAnonymousExpressionItem(item)) continue;
+    const orig = orderVisibleOriginalAlias(item);
+    if (orig !== undefined) {
+      outputAliases.add(orig);
+      continue;
+    }
     const sep = item.alias.indexOf(NUL);
     outputAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
   }
@@ -287,6 +298,7 @@ function prepareTypedQuery(
   plan = mergeJoinColumns(plan, columnsOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
+  resolveOrderByAliases(plan, columnsOf);
   if (blockHasSubqueries(plan))
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
       resolvedNames: true,
@@ -345,7 +357,8 @@ function lateralMayBeCorrelated(
   columnsOf: (name: string) => readonly string[] | undefined,
 ): boolean {
   if (blockReferencesOutside(derived)) return true;
-  const inner = transparentProjectionSource(derived)?.inner ?? derived;
+  const inner =
+    transparentProjectionSource(derived, { allowMintedRenames: true })?.inner ?? derived;
   const unqualified: string[] = [];
   const collectUnqualified = (expr: Expression): boolean => {
     if (expr.kind === "column" && !expr.reference.includes(".")) {
@@ -388,7 +401,9 @@ function assertNoUnnamedParameterizedLateral(
     for (const join of block.joins) {
       if (join.lateral !== true || join.derived === undefined) continue;
       if (!lateralMayBeCorrelated(join.derived, columnsOf)) continue;
-      const inner = transparentProjectionSource(join.derived)?.inner ?? join.derived;
+      const inner =
+        transparentProjectionSource(join.derived, { allowMintedRenames: true })?.inner ??
+        join.derived;
       if (inner.limitParameter === undefined && inner.offsetParameter === undefined) continue;
       if (
         block.select.some(isAnonymousExpressionItem) ||
@@ -428,7 +443,9 @@ function assertNoRankedLateralOverViews(
         source.derived !== undefined &&
         lateralMayBeCorrelated(source.derived, columnsOf)
       ) {
-        const inner = transparentProjectionSource(source.derived)?.inner ?? source.derived;
+        const inner =
+          transparentProjectionSource(source.derived, { allowMintedRenames: true })?.inner ??
+          source.derived;
         if (
           inner.limit !== undefined ||
           inner.offset !== undefined ||
@@ -514,4 +531,217 @@ function checkHavingNames(
       if (known[index]?.includes(reference.slice(dot + 1)) !== true)
         throw new TypeError(`column ${reference} does not exist`);
     }
+}
+
+function baseOutputAlias(item: CompiledQuery["select"][number]): string {
+  const original = orderVisibleOriginalAlias(item);
+  if (original !== undefined) return original;
+  const sep = item.alias.indexOf(NUL);
+  return sep > 0 ? item.alias.slice(0, sep) : item.alias;
+}
+
+/**
+ * Canonicalizes a select-list expression after name binding and before constant folding or
+ * window lowering: columns normalize to `(sourceAlias, columnName)` so `id` and `t.id` match
+ * while `"b.v"` and `b.v` stay distinct; window output references expand to their `WindowSpec`
+ * (ignoring the minted window alias and preserving raw partition/order expressions as PostgreSQL
+ * `WindowClause` matching does); arithmetic like `1 + 0` stays distinct from `1`.
+ */
+function canonicalizeOrderExpr(
+  expression: Expression,
+  block: CompiledQuery,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): unknown {
+  const sources = [block.base, ...block.joins];
+  const windowed = block.base.windowed;
+  const windowByAlias =
+    windowed === undefined
+      ? undefined
+      : new Map(windowed.windows.map((spec) => [spec.alias, spec]));
+  const windowInputByAlias =
+    windowed === undefined
+      ? undefined
+      : new Map(windowed.block.select.map((item) => [item.alias, item.expression]));
+  const rawWindowInput = (alias: string): string => {
+    const input = windowInputByAlias?.get(alias);
+    return input === undefined ? alias : expressionSignatureWithIdentifiers(input);
+  };
+  const sourceColumns = (source: CompiledQuery["base"]): readonly string[] | undefined => {
+    if (source.columnAliases !== undefined) return source.columnAliases;
+    if (source.derived !== undefined) return source.derived.select.map((item) => item.alias);
+    if (source.union !== undefined) {
+      return source.union.blocks[0]?.select.map((item) => item.alias);
+    }
+    if (source.windowed !== undefined) {
+      return [
+        ...source.windowed.block.select.map((item) => item.alias),
+        ...source.windowed.windows.map((spec) => spec.alias),
+      ];
+    }
+    if (source.noFrom === true) return [];
+    if (source.recursive !== undefined) return undefined;
+    return columnsOf(source.table);
+  };
+  const canonicalColumn = (expr: Extract<Expression, { kind: "column" }>): unknown => {
+    const idSource = identifierSource(expr);
+    const rf = rowFieldSource(expr);
+    let sourceAlias: string | undefined;
+    let colName: string;
+    if (rf !== undefined) {
+      const entry = sources.find((s) => s.alias === rf.qualifier);
+      sourceAlias = rf.qualifier;
+      colName =
+        sourceColumns(entry ?? block.base)?.[rf.ordinal] ??
+        idSource?.parts.at(-1) ??
+        expr.reference.slice(expr.reference.indexOf(".") + 1);
+    } else if (idSource !== undefined) {
+      if (idSource.parts.length >= 2) {
+        const qual = idSource.parts[0] ?? "";
+        const entry = sources.find(
+          (s) => s.alias === qual || (!idSource.quoted[0] && s.alias === qual.toLowerCase()),
+        );
+        sourceAlias = entry?.alias ?? qual;
+        colName = idSource.parts.at(-1) ?? "";
+      } else {
+        colName = idSource.parts[0] ?? "";
+        const owners = sources.filter((s) => sourceColumns(s)?.includes(colName) === true);
+        if (owners.length === 1) sourceAlias = owners[0]?.alias;
+      }
+    } else {
+      const dot = expr.reference.indexOf(".");
+      if (dot > 0) {
+        const qual = expr.reference.slice(0, dot);
+        colName = expr.reference.slice(dot + 1);
+        const entry = sources.find((s) => s.alias === qual);
+        sourceAlias = entry?.alias ?? qual;
+      } else {
+        colName = expr.reference;
+        const owners = sources.filter((s) => sourceColumns(s)?.includes(colName) === true);
+        if (owners.length === 1) sourceAlias = owners[0]?.alias;
+      }
+    }
+    if (
+      windowed !== undefined &&
+      windowByAlias !== undefined &&
+      (sourceAlias === undefined || sourceAlias === block.base.alias)
+    ) {
+      const spec = windowByAlias.get(colName);
+      if (spec !== undefined) {
+        const inputs = windowInputsOf(spec);
+        const argExpr =
+          spec.argumentAlias === undefined
+            ? undefined
+            : windowInputByAlias?.get(spec.argumentAlias);
+        return {
+          __win: spec.name,
+          partition: spec.partitionAliases.map(rawWindowInput),
+          order: spec.orderAliases.map((o) => ({
+            expr: rawWindowInput(o.alias),
+            direction: o.direction,
+            nulls: o.nulls,
+          })),
+          arg:
+            argExpr === undefined
+              ? spec.argumentAlias
+              : canonicalizeOrderExpr(argExpr, windowed.block, columnsOf),
+          integerArgument: spec.integerArgument,
+          offset: spec.offset,
+          fallback: spec.fallback,
+          frame: spec.frame,
+          offsetInput:
+            inputs.offsetAlias !== undefined
+              ? rawWindowInput(inputs.offsetAlias)
+              : inputs.offsetExpression !== undefined
+                ? canonicalizeOrderExpr(inputs.offsetExpression, windowed.block, columnsOf)
+                : undefined,
+          fallbackInput:
+            inputs.fallbackExpression !== undefined
+              ? canonicalizeOrderExpr(inputs.fallbackExpression, windowed.block, columnsOf)
+              : undefined,
+        };
+      }
+    }
+    return sourceAlias !== undefined
+      ? { __col: sourceAlias, name: colName }
+      : { __unqual: colName };
+  };
+  const transform = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(transform);
+    const obj = value as Record<string, unknown>;
+    if (obj.kind === "column" && typeof obj.reference === "string") {
+      return canonicalColumn(obj as unknown as Extract<Expression, { kind: "column" }>);
+    }
+    if (obj.kind === "literal") return obj;
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(obj)) {
+      if (entry !== undefined) out[key] = transform(entry);
+    }
+    return out;
+  };
+  return transform(expression);
+}
+
+/**
+ * Resolves unqualified `ORDER BY` output-alias references after name binding and before
+ * constant folding or decorrelation, matching PostgreSQL's `findTargetlistEntrySQL92`:
+ * anonymous expression items are skipped, identical expressions share the first output slot,
+ * and distinct duplicate output aliases raise SQLSTATE `42702`.
+ */
+function resolveOrderByAliases(
+  plan: CompiledQuery,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): void {
+  const visited = new WeakSet();
+  const visitExpr = (expression: Expression): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      visitBlock(expression.block);
+      return;
+    }
+    childExpressions(expression).forEach(visitExpr);
+  };
+  const visitBlock = (block: CompiledQuery): void => {
+    if (visited.has(block)) return;
+    visited.add(block);
+    forEachNestedBlock(block, visitBlock);
+    forEachBlockExpression(block, visitExpr);
+    if (block.orderBy.length === 0) return;
+    if (block.select.some((item) => item.expression.kind === "wildcard")) return;
+    for (const order of block.orderBy) {
+      const expr = order.expression;
+      if (expr.kind !== "column") continue;
+      if (isResolvedOrderTarget(expr) || isMinted(expr.reference)) continue;
+      if (rowFieldSource(expr) !== undefined) continue;
+      const idSource = identifierSource(expr);
+      const isUnqualified =
+        idSource !== undefined ? idSource.parts.length === 1 : !expr.reference.includes(".");
+      if (!isUnqualified) continue;
+      const matches = block.select.filter(
+        (item) => !isAnonymousExpressionItem(item) && baseOutputAlias(item) === expr.reference,
+      );
+      if (matches.length === 0) continue;
+      const target = matches[0];
+      if (target === undefined) continue;
+      if (matches.length > 1) {
+        const firstIdentity = encodeQueryIdentity(
+          canonicalizeOrderExpr(target.expression, block, columnsOf),
+        );
+        const allSame = matches.every(
+          (item) =>
+            encodeQueryIdentity(canonicalizeOrderExpr(item.expression, block, columnsOf)) ===
+            firstIdentity,
+        );
+        if (!allSame) {
+          throw new PlanningError(`ORDER BY "${expr.reference}" is ambiguous`, "42702");
+        }
+      }
+      const rewritten: Expression = { kind: "column", reference: target.alias };
+      markResolvedOrderTarget(rewritten);
+      if (target.alias.includes(".")) {
+        rememberIdentifierSource(rewritten, [target.alias], [true]);
+      }
+      order.expression = rewritten;
+    }
+  };
+  visitBlock(plan);
 }

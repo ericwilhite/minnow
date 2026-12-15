@@ -23,6 +23,7 @@ import {
   isAggregateCall,
   isAnonymousExpressionItem,
   isResolvedOrderTarget,
+  markAnonymousExpressionItem,
 } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
@@ -754,24 +755,62 @@ export function installSubqueries(builder: PlanBuilder): void {
   };
 }
 
+function firstUnionSelect(block: CompiledQuery | undefined): CompiledQuery["select"] | undefined {
+  let member = block;
+  while (
+    member?.base.union !== undefined &&
+    member.select.length === 1 &&
+    member.select[0]?.expression.kind === "wildcard"
+  ) {
+    member = member.base.union.blocks[0];
+  }
+  return member?.select;
+}
+
 /** `*` and `alias.*` select items expanded over the FROM clause's columns. */
 function expandWildcards(
   select: CompiledQuery["select"],
   from: FromClause,
+  block: CompiledQuery,
 ): CompiledQuery["select"] {
   if (!select.some((item) => item.expression.kind === "wildcard")) return select;
+  const sources = [block.base, ...block.joins];
   return select.flatMap((item) => {
     const expression = item.expression;
     if (expression.kind !== "wildcard") return [item];
     if (expression.table !== undefined && from.scope.knowsQualifier?.(expression.table) === false)
       throw new PlanningError(`missing FROM-clause entry for table "${expression.table}"`, "42P01");
-    return from.wildcard(expression.table).map((reference) => ({
-      expression: reference,
-      alias:
+    return from.wildcard(expression.table).map((reference) => {
+      const alias =
         reference.kind === "column"
           ? (reference.reference.split(".").at(-1) ?? reference.reference)
-          : item.alias,
-    }));
+          : item.alias;
+      const expanded = { expression: reference, alias };
+      if (reference.kind === "column") {
+        const dot = reference.reference.indexOf(".");
+        const qualifier = dot > 0 ? reference.reference.slice(0, dot) : undefined;
+        const colName = dot > 0 ? reference.reference.slice(dot + 1) : reference.reference;
+        const src =
+          qualifier !== undefined
+            ? sources.find((entry) => entry.alias === qualifier)
+            : sources.length === 1
+              ? sources[0]
+              : undefined;
+        if (src !== undefined && src.columnAliases === undefined) {
+          const srcSelect =
+            src.union !== undefined
+              ? firstUnionSelect(src.union.blocks[0])
+              : (src.derived ?? src.windowed?.block)?.select;
+          const srcItem = srcSelect?.find(
+            (entry) => !isMinted(entry.alias) && entry.alias === colName,
+          );
+          if (srcItem !== undefined && isAnonymousExpressionItem(srcItem)) {
+            markAnonymousExpressionItem(expanded);
+          }
+        }
+      }
+      return expanded;
+    });
   });
 }
 
@@ -854,7 +893,7 @@ export function lowerBlock(
   });
   validateDiscardedExists(discardedExistsOf(block), from.scope, builder, outer);
   const source = from.scope;
-  const select = expandWildcards(block.select, from);
+  const select = expandWildcards(block.select, from, block);
   const lowerWhere = () =>
     block.predicates.map((predicate) => asBool(lowerPredicate(predicate, source, state), state));
   const lowerHaving = (scope: Scope) =>

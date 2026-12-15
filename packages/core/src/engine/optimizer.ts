@@ -1256,7 +1256,7 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
     // An ORDER BY over an unselected expression parses as a projection over the ordered block;
     // the correlation, grouping, and ranking live in that inner block, and the projection is
     // widened afterwards so the join can reach the key columns it adds.
-    const wrapper = transparentProjectionSource(derived);
+    const wrapper = transparentProjectionSource(derived, { allowMintedRenames: true });
     const inner = wrapper?.inner ?? derived;
     const keys = extractCorrelation(inner, available, "LATERAL", true);
     const keyAliases = keys.map((_, index) => mint("lateral key", index + 1));
@@ -1381,12 +1381,17 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
         reference: `${join.alias}.${keyAliases[0] ?? ""}`,
       };
       const replacements = new Map<string, Expression>();
-      const visible = new Set(derived.select.map((item) => item.alias));
+      const visibleOuter = new Map<string, string>();
+      for (const item of derived.select) {
+        const innerRef = item.expression.kind === "column" ? item.expression.reference : item.alias;
+        visibleOuter.set(innerRef, item.alias);
+      }
       for (const item of inner.select) {
-        if (isMinted(item.alias) || !visible.has(item.alias)) continue;
+        const outerAlias = visibleOuter.get(item.alias);
+        if (outerAlias === undefined) continue;
         const empty = emptyScalarExpression(clonePlanTree(item.expression));
         if (empty.kind === "literal" && empty.value === null) continue;
-        replacements.set(`${join.alias}.${item.alias}`, {
+        replacements.set(`${join.alias}.${outerAlias}`, {
           kind: "case",
           branches: [
             {
