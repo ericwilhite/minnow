@@ -13439,15 +13439,54 @@ function isSafeNumericSqlTypeTarget(target: string): boolean {
   );
 }
 
+/**
+ * Exact PostgreSQL `numeric_in` (`set_var_from_str`) range check for numeric literal text,
+ * decoupled from `EXACT_DEC_MAX_DIGITS` (3000) so valid boundary literals (`1e-3000`, `1e-16383`,
+ * `1e131071`, `0e131072`) fold while out-of-range literals (`1e-16384`, `1e131072`, `0e-16384`,
+ * `0e2147483647`) are never folded away before lowering raises `22003`.
+ */
+function isValidPgNumericLiteralText(raw: string): boolean {
+  const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(
+    trimAsciiSpace(raw),
+  );
+  if (match === null) return false;
+  const whole = match[2] ?? "";
+  const frac = match[3] ?? match[4] ?? "";
+  const exp = match[5] !== undefined ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1_073_741_823) return false;
+  const digits = whole + frac;
+  if (digits.length === 0) return false;
+  const scale = Math.max(0, frac.length - exp);
+  if (scale > 16_383) return false;
+  let firstNonZero = -1;
+  for (let i = 0; i < digits.length; i++) {
+    const c = digits.charCodeAt(i);
+    if (c >= 49 && c <= 57) {
+      firstNonZero = i;
+      break;
+    }
+  }
+  if (firstNonZero === -1) return true;
+  return whole.length - firstNonZero + exp <= 131_072;
+}
+
 function isSafeNumericConstantForRewrite(expression: Expression, memo: ConstEvalMemo): boolean {
   const cached = memo.safeRewriteNum.get(expression);
   if (cached !== undefined) return cached;
   const expr = unwrapGuardedExpression(expression);
   let result = false;
   if (expr.kind === "literal") {
-    result =
-      (typeof expr.value === "number" || typeof expr.value === "bigint") &&
-      tryEvalSafeConstant(expr, memo).ok;
+    if (expr.sqlDomain?.kind === "numeric" && expr.exactText !== undefined) {
+      result = isValidPgNumericLiteralText(expr.exactText);
+    } else if (expr.internalSqlValue === true) {
+      result = false;
+    } else if (expr.exactText !== undefined) {
+      result = isValidPgNumericLiteralText(expr.exactText);
+    } else {
+      result =
+        typeof expr.value === "bigint" ||
+        (typeof expr.value === "number" && Number.isFinite(expr.value));
+    }
   } else if (
     expr.kind === "binary" &&
     (expr.operator === "+" ||
