@@ -5747,6 +5747,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     const schema = [
       "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
       "INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10)",
+      'CREATE TABLE qa ("b.id" INTEGER PRIMARY KEY, v INTEGER, "a.v" INTEGER)',
+      "INSERT INTO qa VALUES (1, 2, 3), (4, 5, 6)",
+      'CREATE TABLE qb (id INTEGER PRIMARY KEY, v INTEGER, "b.v" INTEGER)',
+      "INSERT INTO qb VALUES (7, 8, 9), (10, 11, 12)",
       "CREATE VIEW vv AS SELECT id, k, v FROM qv",
       "CREATE VIEW vv2 AS SELECT id, v FROM vv",
       "CREATE SEQUENCE order_dedup_seq",
@@ -6006,16 +6010,36 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT (SELECT max(o.id + "o.id") FROM (SELECT 10 AS "o.id", 2 AS id) i) FROM (SELECT 2 AS id, 7 AS "o.id") o',
         'SELECT (SELECT o."o.id" FROM (SELECT 1 AS n) i) FROM (SELECT 7 AS "o.id") o',
         'SELECT (SELECT o."o.id" FROM (SELECT 1 AS n) i) FROM (SELECT 7 AS "o.id") t CROSS JOIN (SELECT 2 AS id) o',
+        // 21. 2-part dotted correlation keys (a."b.id" vs "a.b".id), PK GROUP BY dependencies,
+        // single-source GROUP BY "id" / quoted "o.id" non-unification, and catalog-backed derived aggregates
+        'SELECT (SELECT a."b.id" - "a.b".id FROM (SELECT 1 AS x) i) FROM (SELECT 2 AS "b.id") a CROSS JOIN (SELECT 7 AS id) "a.b"',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 1 AS x) i WHERE a."b.id" < "a.b".id) FROM (SELECT 2 AS "b.id") a CROSS JOIN (SELECT 7 AS id) "a.b"',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 1 AS x) i WHERE "a.b".id < a."b.id") FROM (SELECT 2 AS "b.id") a CROSS JOIN (SELECT 7 AS id) "a.b"',
+        'SELECT "a.b".v, count(*) FROM (SELECT 1 AS "b.id") a CROSS JOIN qv "a.b" GROUP BY a."b.id"',
+        'SELECT "a.b".v, count(*) FROM qa a CROSS JOIN qb "a.b" GROUP BY a."b.id"',
+        'SELECT "a.b".v, count(*) FROM qa a CROSS JOIN qb "a.b" GROUP BY id ORDER BY 1, 2',
+        'SELECT "b.v", count(*) FROM qa a CROSS JOIN qb "a.b" GROUP BY id ORDER BY 1, 2',
+        'SELECT id, count(*) FROM (VALUES (7), (7)) o(id) GROUP BY "id"',
+        'SELECT "o.id", count(*) FROM (VALUES (7, 2, 3), (7, 5, 4)) o(id, "o.id", "a.b") GROUP BY id ORDER BY 1, 2',
+        'SELECT "o.id", count(*) FROM (VALUES (7, 2, 3), (7, 5, 4)) o(id, "o.id", "a.b") GROUP BY "id" ORDER BY 1, 2',
+        'SELECT "o.id", count(*) FROM (SELECT 7 AS id) o GROUP BY id ORDER BY 1, 2',
+        'SELECT o."o.id", count(*) FROM (VALUES (7, 2, 3), (7, 5, 4)) o(id, "o.id", "a.b") GROUP BY "o.id" ORDER BY 1, 2',
+        'SELECT (SELECT max("o.id" + x) FROM (SELECT id AS x FROM qv) i) FROM (VALUES (2), (7)) o("o.id") ORDER BY 1',
+        'SELECT (SELECT max("o.id" + x) FROM (SELECT id AS x FROM qv) i) FROM (VALUES (2), (7)) o(id) ORDER BY 1',
+        'SELECT (SELECT max(a."b.id" + "a.b".id + x) FROM (SELECT id AS x FROM qv) i) FROM (SELECT 2 AS "b.id") a CROSS JOIN (SELECT 7 AS id) "a.b"',
       ];
       for (const sql of queries) {
         await runPair(sql);
       }
       // Quoted single-part "o.id" in windowed ORDER BY without a local column must NOT be hoisted,
-      // and outer-only aggregates inside correlated scalar subqueries must refuse with 0A000.
+      // and outer-only aggregates inside correlated scalar subqueries (including ORDER BY / derived wrappers)
+      // must refuse with 0A000.
       for (const refusedSql of [
         'SELECT (SELECT row_number() OVER () ORDER BY "o.id") FROM (SELECT 1 AS id) o',
         'SELECT (SELECT max("o.id") FROM (SELECT 10 AS x) o) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
         'SELECT (SELECT max(o.id) FROM (SELECT 10 AS x) i) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
+        'SELECT (SELECT max("o.id") FROM (SELECT 10 AS x) o ORDER BY count(*)) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
+        'SELECT (SELECT t.m FROM (SELECT max("o.id") AS m FROM (SELECT 10 AS x) o) t) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
       ]) {
         await expect(
           db.execute(refusedSql),

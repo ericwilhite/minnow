@@ -6964,11 +6964,45 @@ export function extendGroupByWithKeyDependents(
     if (block.groupBy.length === 0) return;
     const sources = [block.base, ...block.joins];
     const multipleSources = sources.length > 1;
-    const groupedColumns = new Set(
-      block.groupBy.flatMap((expression) =>
-        expression.kind === "column" ? [expression.reference] : [],
-      ),
+    const groupedIdentities = new Set(
+      block.groupBy.map((expression) => encodeQueryIdentity(expression)),
     );
+    let otherSourceColumns: Map<TableSource, ReadonlySet<string> | undefined> | undefined;
+    const unqualifiedColumnUniqueTo = (colName: string, target: TableSource): boolean => {
+      if (!multipleSources) return true;
+      if (otherSourceColumns === undefined) {
+        otherSourceColumns = new Map();
+        for (const s of sources) {
+          const cols = sourceWildcardColumns(s, tableColumns);
+          otherSourceColumns.set(s, cols === undefined ? undefined : new Set(cols));
+        }
+      }
+      for (const s of sources) {
+        if (s === target) continue;
+        const cols = otherSourceColumns.get(s);
+        if (cols === undefined || cols.has(colName)) return false;
+      }
+      return true;
+    };
+    const groupMatchesSourceColumn = (
+      expr: Expression,
+      source: TableSource,
+      columns: readonly string[],
+      colName: string,
+    ): boolean => {
+      if (expr.kind !== "column") return false;
+      const field = rowFieldSource(expr);
+      if (field !== undefined) {
+        return field.qualifier === source.alias && columns[field.ordinal] === colName;
+      }
+      const parts = columnExprParts(expr);
+      if (parts === undefined) return false;
+      if (parts.qualifier !== undefined) {
+        return parts.qualifier === source.alias && parts.column === colName;
+      }
+      return parts.column === colName && unqualifiedColumnUniqueTo(colName, source);
+    };
+    const selectAliases = new Set(block.select.map((item) => item.alias));
     const additions: Expression[] = [];
     for (const source of sources) {
       const plain =
@@ -6981,34 +7015,32 @@ export function extendGroupByWithKeyDependents(
       const key = keyColumns(source.table);
       if (key === undefined || key.length === 0) continue;
       const columns = tableColumns(source.table) ?? key;
-      const namesFor = (column: string): string[] =>
-        multipleSources ? [`${source.alias}.${column}`] : [column, `${source.alias}.${column}`];
       const keyGrouped = key.every((column) =>
-        namesFor(column).some((name) => groupedColumns.has(name)),
+        block.groupBy.some((expr) => groupMatchesSourceColumn(expr, source, columns, column)),
       );
       if (!keyGrouped) continue;
       // Every ungrouped plain column reference to this source, outside aggregates, is dependent.
       const referenced = new Map<string, Expression>();
       const collect = (expression: Expression, insideAggregate: boolean): void => {
         if (expression.kind === "column") {
-          if (insideAggregate || groupedColumns.has(expression.reference)) return;
+          const idKey = encodeQueryIdentity(expression);
+          if (insideAggregate || groupedIdentities.has(idKey)) return;
           const field = rowFieldSource(expression);
           if (field !== undefined) {
             if (field.qualifier !== source.alias) return;
             const colName = columns[field.ordinal];
             if (colName === undefined) return;
-            const idKey = encodeQueryIdentity(expression);
             if (!referenced.has(idKey)) referenced.set(idKey, expression);
             return;
           }
-          const separator = expression.reference.indexOf(".");
-          const qualifier = separator === -1 ? undefined : expression.reference.slice(0, separator);
-          if (qualifier === undefined ? multipleSources : qualifier !== source.alias) return;
-          // Only a column of this table is dependent; an output alias (`ORDER BY n`) is not.
-          const name =
-            separator === -1 ? expression.reference : expression.reference.slice(separator + 1);
-          if (!columns.includes(name)) return;
-          const idKey = encodeQueryIdentity(expression);
+          const parts = columnExprParts(expression);
+          if (parts === undefined) return;
+          if (parts.qualifier !== undefined) {
+            if (parts.qualifier !== source.alias || !columns.includes(parts.column)) return;
+          } else {
+            if (!columns.includes(parts.column) || !unqualifiedColumnUniqueTo(parts.column, source))
+              return;
+          }
           if (!referenced.has(idKey)) referenced.set(idKey, expression);
           return;
         }
@@ -7023,13 +7055,24 @@ export function extendGroupByWithKeyDependents(
         collect(predicate.left, false);
         collect(predicate.right, false);
       }
-      for (const order of block.orderBy) collect(order.expression, false);
-      for (const expr of referenced.values()) {
+      for (const order of block.orderBy) {
+        if (order.expression.kind === "column") {
+          const parts = columnExprParts(order.expression);
+          if (
+            parts !== undefined &&
+            parts.qualifier === undefined &&
+            selectAliases.has(parts.column)
+          )
+            continue;
+        }
+        collect(order.expression, false);
+      }
+      for (const [idKey, expr] of referenced) {
         if (pass.probing) {
           pass.needed = true;
           return;
         }
-        if (expr.kind === "column") groupedColumns.add(expr.reference);
+        groupedIdentities.add(idKey);
         additions.push(clonePlanTree(expr));
       }
     }
@@ -9226,15 +9269,54 @@ export function isAggregateCall(
  * of them, or every column it reads sits inside a subexpression that is one of them. PostgreSQL
  * accepts `FLOOR(amount / 25) * 25` grouped by `FLOOR(amount / 25)` on exactly this rule.
  */
-function groupedExpression(expression: Expression, grouped: ReadonlySet<string>): boolean {
-  if (grouped.has(encodeQueryIdentity(expression))) return true;
+function normalizeGroupingExpr(
+  expression: Expression,
+  singleAlias: string | undefined,
+): Expression {
+  if (singleAlias === undefined) return expression;
+  if (expression.kind === "column") {
+    const idSrc = identifierSource(expression);
+    let colName: string | undefined;
+    if (idSrc !== undefined) {
+      if (idSrc.parts.length === 1) colName = idSrc.parts[0];
+      else if (idSrc.parts.length === 2 && idSrc.parts[0] === singleAlias) colName = idSrc.parts[1];
+    } else if (rowFieldSource(expression) === undefined) {
+      const dot = expression.reference.indexOf(".");
+      if (dot === -1) colName = expression.reference;
+      else if (expression.reference.slice(0, dot) === singleAlias) {
+        colName = expression.reference.slice(dot + 1);
+      }
+    }
+    if (colName !== undefined) {
+      const normalized: Expression = { kind: "column", reference: colName };
+      if (colName.includes(".")) rememberIdentifierSource(normalized, [colName], [true]);
+      return normalized;
+    }
+    return expression;
+  }
+  return mapChildExpressions(expression, (child) => normalizeGroupingExpr(child, singleAlias));
+}
+
+function groupedExpression(
+  expression: Expression,
+  grouped: ReadonlySet<string>,
+  singleAlias: string | undefined,
+): boolean {
+  if (
+    grouped.has(encodeQueryIdentity(expression)) ||
+    (singleAlias !== undefined &&
+      grouped.has(encodeQueryIdentity(normalizeGroupingExpr(expression, singleAlias))))
+  ) {
+    return true;
+  }
   // A full-text node reads its row's searchable columns even when MATCH(*) lists none, so it
   // is only grouped when the GROUP BY names it outright.
   if (expression.kind === "column" || containsFtsExpression(expression)) return false;
   const children = childExpressions(expression);
   if (children.length === 0) return expressionColumns(expression).length === 0;
   return children.every(
-    (child) => expressionColumns(child).length === 0 || groupedExpression(child, grouped),
+    (child) =>
+      expressionColumns(child).length === 0 || groupedExpression(child, grouped, singleAlias),
   );
 }
 
@@ -9242,9 +9324,14 @@ function validateGrouping(plan: CompiledQuery): void {
   const grouped =
     plan.groupBy.length > 0 || plan.select.some((item) => hasAggregate(item.expression));
   if (!grouped) return;
-  const groupExpressions = new Set(
-    plan.groupBy.map((expression) => encodeQueryIdentity(expression)),
-  );
+  const singleAlias = plan.joins.length === 0 ? plan.base.alias : undefined;
+  const groupExpressions = new Set<string>();
+  for (const expression of plan.groupBy) {
+    groupExpressions.add(encodeQueryIdentity(expression));
+    if (singleAlias !== undefined) {
+      groupExpressions.add(encodeQueryIdentity(normalizeGroupingExpr(expression, singleAlias)));
+    }
+  }
   for (const item of plan.select) {
     if (hasAggregate(item.expression)) continue;
     // A constant expression is the same for every group, as PostgreSQL allows. A full-text
@@ -9256,14 +9343,14 @@ function validateGrouping(plan: CompiledQuery): void {
     ) {
       continue;
     }
-    if (!groupedExpression(item.expression, groupExpressions)) {
+    if (!groupedExpression(item.expression, groupExpressions, singleAlias)) {
       throw new TypeError(`Selected column must appear in GROUP BY: ${item.alias}`);
     }
   }
   for (const predicate of plan.having) {
     for (const side of [predicate.left, predicate.right]) {
       if (hasAggregate(side) || expressionColumns(side).length === 0) continue;
-      if (!groupedExpression(side, groupExpressions)) {
+      if (!groupedExpression(side, groupExpressions, singleAlias)) {
         throw new TypeError(
           "HAVING conditions must use aggregates, literals, or GROUP BY expressions",
         );
@@ -15359,52 +15446,107 @@ function sourceColumnPresence(
  * when the block cannot tell: an outer reference, or an unqualified name across several sources
  * before the schemas are known. Returns the same object when nothing needed respelling.
  */
+function columnExprParts(
+  expression: Extract<Expression, { kind: "column" }>,
+): { qualifier?: string; column: string } | undefined {
+  const idSrc = identifierSource(expression);
+  if (idSrc !== undefined) {
+    const [first, second] = idSrc.parts;
+    if (idSrc.parts.length === 1 && first !== undefined) return { column: first };
+    if (idSrc.parts.length === 2 && first !== undefined && second !== undefined) {
+      return { qualifier: first, column: second };
+    }
+    return undefined;
+  }
+  const separator = expression.reference.indexOf(".");
+  if (separator === -1) return { column: expression.reference };
+  return {
+    qualifier: expression.reference.slice(0, separator),
+    column: expression.reference.slice(separator + 1),
+  };
+}
+
 function unifyGroupedReferences<
   T extends Pick<CompiledQuery, "select" | "groupBy" | "having" | "orderBy"> & {
     groupingSets?: Expression[][];
   },
->(block: T, resolve: (reference: string) => string | undefined): T {
+>(
+  block: T,
+  resolve: (expression: Extract<Expression, { kind: "column" }>) => string | undefined,
+): T {
   if (copyMeterActive() && block.groupingSets !== undefined)
     chargeSlotArrays([3 * (block.groupBy.length + groupingSetSlots(block.groupingSets))]);
-  const groupingReferences = [...block.groupBy, ...(block.groupingSets ?? []).flat()].flatMap(
-    (expression) => (expression.kind === "column" ? [expression.reference] : []),
+  const groupingColumns = [...block.groupBy, ...(block.groupingSets ?? []).flat()].filter(
+    (expression): expression is Extract<Expression, { kind: "column" }> =>
+      expression.kind === "column",
   );
-  if (groupingReferences.length === 0) return block;
+  if (groupingColumns.length === 0) return block;
   // Syntax alone says whether any reference could be another spelling of a grouped column:
   // one outside the GROUP BY spellings whose bare name a grouping reference shares. Nothing to
   // do is the common case, and it must not cost a schema lookup or a rebuilt tree.
-  const spelled = new Set(groupingReferences);
-  const bareNames = new Set(groupingReferences.map(bareColumnName));
-  const candidate = (expression: Expression): boolean =>
-    expressionColumns(expression).some(
-      (reference) => !spelled.has(reference) && bareNames.has(bareColumnName(reference)),
-    );
+  const spelled = new Set<string>();
+  const bareNames = new Set<string>();
+  let duplicateGroupBareName = false;
+  for (const col of groupingColumns) {
+    const id = encodeQueryIdentity(col);
+    const isNew = !spelled.has(id);
+    spelled.add(id);
+    const parts = columnExprParts(col);
+    const bare = parts?.column ?? bareColumnName(col.reference);
+    if (isNew && bareNames.has(bare)) duplicateGroupBareName = true;
+    bareNames.add(bare);
+  }
+  const candidate = (expression: Expression): boolean => {
+    if (expression.kind === "column") {
+      if (spelled.has(encodeQueryIdentity(expression))) return false;
+      if (rowFieldSource(expression) !== undefined) return true;
+      const parts = columnExprParts(expression);
+      return parts !== undefined && bareNames.has(parts.column);
+    }
+    if (expression.kind === "subquery" || expression.kind === "exists") return false;
+    if (expression.kind === "window") {
+      return (
+        (expression.argument !== undefined && candidate(expression.argument)) ||
+        expression.partitionBy.some(candidate) ||
+        expression.orderBy.some((order) => candidate(order.expression))
+      );
+    }
+    return childExpressions(expression).some(candidate);
+  };
   const aliases = new Set(block.select.map((item) => item.alias));
-  const orderCandidates = block.orderBy.filter(
-    (order) => !(order.expression.kind === "column" && aliases.has(order.expression.reference)),
-  );
+  const isOrderAlias = (expression: Expression): boolean => {
+    if (expression.kind !== "column") return false;
+    const parts = columnExprParts(expression);
+    return parts !== undefined && parts.qualifier === undefined && aliases.has(parts.column);
+  };
+  const orderCandidates = block.orderBy.filter((order) => !isOrderAlias(order.expression));
   if (
+    !duplicateGroupBareName &&
     !block.select.some((item) => candidate(item.expression)) &&
     !block.having.some((predicate) => candidate(predicate.left) || candidate(predicate.right)) &&
-    !orderCandidates.some((order) => candidate(order.expression)) &&
-    !groupingReferences.some((reference) => !spelled.has(reference))
+    !orderCandidates.some((order) => candidate(order.expression))
   ) {
     return block;
   }
-  const spellings = new Map<string, string>();
-  for (const reference of groupingReferences) {
-    const column = resolve(reference);
-    if (column !== undefined && !spellings.has(column)) spellings.set(column, reference);
+  const spellings = new Map<string, Extract<Expression, { kind: "column" }>>();
+  for (const col of groupingColumns) {
+    const column = resolve(col);
+    if (column !== undefined && !spellings.has(column)) spellings.set(column, col);
   }
   if (spellings.size === 0) return block;
   let respelled = 0;
   const respell = (expression: Expression): Expression => {
     if (expression.kind === "column") {
-      const column = resolve(expression.reference);
+      const column = resolve(expression);
       const spelling = column === undefined ? undefined : spellings.get(column);
-      if (spelling === undefined || spelling === expression.reference) return expression;
+      if (
+        spelling === undefined ||
+        encodeQueryIdentity(spelling) === encodeQueryIdentity(expression)
+      ) {
+        return expression;
+      }
       respelled += 1;
-      return { ...expression, reference: spelling };
+      return clonePlanTree(spelling);
     }
     if (expression.kind === "subquery" || expression.kind === "exists") return expression;
     if (expression.kind === "window") {
@@ -15424,9 +15566,7 @@ function unifyGroupedReferences<
       right: respell(predicate.right),
     })),
     orderBy: block.orderBy.map((order) =>
-      order.expression.kind === "column" && aliases.has(order.expression.reference)
-        ? order
-        : { ...order, expression: respell(order.expression) },
+      isOrderAlias(order.expression) ? order : { ...order, expression: respell(order.expression) },
     ),
     ...(block.groupingSets === undefined
       ? {}
@@ -15449,10 +15589,12 @@ function bareColumnName(reference: string): string {
 function unifyBlockGroupedReferences(parts: SelectBlockParts): SelectBlockParts {
   if (parts.joins.length > 0 || isNoFromSource(parts.base)) return parts;
   const alias = parts.base.alias;
-  return unifyGroupedReferences(parts, (reference) => {
-    const separator = reference.indexOf(".");
-    if (separator === -1) return `${alias}.${reference}`;
-    return reference.slice(0, separator) === alias ? reference : undefined;
+  return unifyGroupedReferences(parts, (expression) => {
+    if (rowFieldSource(expression) !== undefined) return undefined;
+    const colParts = columnExprParts(expression);
+    if (colParts === undefined) return undefined;
+    if (colParts.qualifier === undefined) return `${alias}\0${colParts.column}`;
+    return colParts.qualifier === alias ? `${alias}\0${colParts.column}` : undefined;
   });
 }
 
@@ -15467,23 +15609,44 @@ export function unifyPlanGroupedReferences(
   if (plan.joins.length === 0 || plan.groupBy.length === 0) return plan;
   const sources = [plan.base, ...plan.joins];
   const aliases = new Set(sources.map((source) => source.alias));
-  let columnsBySource: Map<string, ReadonlySet<string>> | undefined;
-  return unifyGroupedReferences(plan, (reference) => {
-    const separator = reference.indexOf(".");
-    if (separator !== -1) return aliases.has(reference.slice(0, separator)) ? reference : undefined;
-    columnsBySource ??= new Map(
-      sources.map((source) => [
-        source.alias,
-        new Set(sourceWildcardColumns(source, columnsOf) ?? []),
-      ]),
-    );
+  let columnsBySource: Map<string, readonly string[]> | undefined;
+  let columnSetsBySource: Map<string, ReadonlySet<string>> | undefined;
+  const loadColumns = (): {
+    bySource: Map<string, readonly string[]>;
+    setsBySource: Map<string, ReadonlySet<string>>;
+  } => {
+    if (columnsBySource === undefined || columnSetsBySource === undefined) {
+      columnsBySource = new Map(
+        sources.map((source) => [source.alias, sourceWildcardColumns(source, columnsOf) ?? []]),
+      );
+      columnSetsBySource = new Map(
+        [...columnsBySource.entries()].map(([alias, cols]) => [alias, new Set(cols)]),
+      );
+    }
+    return { bySource: columnsBySource, setsBySource: columnSetsBySource };
+  };
+  return unifyGroupedReferences(plan, (expression) => {
+    const field = rowFieldSource(expression);
+    if (field !== undefined) {
+      const { bySource } = loadColumns();
+      const colName = bySource.get(field.qualifier)?.[field.ordinal];
+      return colName === undefined ? undefined : `${field.qualifier}\0${colName}`;
+    }
+    const colParts = columnExprParts(expression);
+    if (colParts === undefined) return undefined;
+    if (colParts.qualifier !== undefined) {
+      return aliases.has(colParts.qualifier)
+        ? `${colParts.qualifier}\0${colParts.column}`
+        : undefined;
+    }
+    const { setsBySource } = loadColumns();
     let owner: string | undefined;
-    for (const [alias, columns] of columnsBySource) {
-      if (!columns.has(reference)) continue;
+    for (const [alias, columns] of setsBySource) {
+      if (!columns.has(colParts.column)) continue;
       if (owner !== undefined) return undefined;
       owner = alias;
     }
-    return owner === undefined ? undefined : `${owner}.${reference}`;
+    return owner === undefined ? undefined : `${owner}\0${colParts.column}`;
   });
 }
 

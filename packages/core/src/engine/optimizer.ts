@@ -4292,7 +4292,7 @@ function inlineDerivedProjection(
       }
       if (
         (parts.length === 2 && parts[0] === alias) ||
-        (parts.length === 1 && declaredTypesActive() && resolvedNames)
+        (parts.length === 1 && !name.includes(".") && declaredTypesActive() && resolvedNames)
       ) {
         throw new TypeError(
           parts.length === 2
@@ -4356,15 +4356,10 @@ function decorrelateGeneralScalar(
   fromExists = false,
 ): Expression {
   if (declaredTypesActive() && !fromExists) {
-    const rawItem = inner.select[0];
-    if (rawItem !== undefined && inner.select.length === 1) {
-      const innerAliases = new Set([inner.base.alias, ...inner.joins.map((j) => j.alias)]);
-      const getInnerCols = memoizedCols(() => knownSourcesColumns([inner.base, ...inner.joins]));
-      if (hasOuterOnlyAggregate(rawItem.expression, innerAliases, getInnerCols)) {
-        throw new TypeError(
-          "Correlated scalar subqueries with outer-level aggregates are not supported",
-        );
-      }
+    if (blockHasOuterOnlyAggregate(inner)) {
+      throw new TypeError(
+        "Correlated scalar subqueries with outer-level aggregates are not supported",
+      );
     }
   }
   const shape = scalarShape(inner, nextAlias.resolvedNames);
@@ -4807,7 +4802,10 @@ function decorrelateGeneralScalar(
     }
     if (
       (parts.length === 2 && parts[0] === wd.alias) ||
-      (parts.length === 1 && declaredTypesActive() && nextAlias.resolvedNames)
+      (parts.length === 1 &&
+        !name.includes(".") &&
+        declaredTypesActive() &&
+        nextAlias.resolvedNames)
     ) {
       throw new TypeError(
         parts.length === 2
@@ -6604,19 +6602,27 @@ function replaceExpressionReferences(
   return rewrite(expression);
 }
 
+function replacementQualifier(key: string): string | undefined {
+  if (key.startsWith("1\0")) return undefined;
+  if (key.startsWith("2\0")) {
+    const sep = key.indexOf("\0", 2);
+    return sep === -1 ? undefined : key.slice(2, sep);
+  }
+  const dot = key.indexOf(".");
+  return dot === -1 ? undefined : key.slice(0, dot);
+}
+
 function filterScopedReplacements(
   replacements: ReadonlyMap<string, Expression | null>,
   shadowedAliases: ReadonlySet<string>,
 ): ReadonlyMap<string, Expression | null> {
   for (const key of replacements.keys()) {
-    if (key.startsWith("1\0")) continue;
-    const dot = key.indexOf(".");
-    if (dot !== -1 && shadowedAliases.has(key.slice(0, dot))) {
+    const qualifier = replacementQualifier(key);
+    if (qualifier !== undefined && shadowedAliases.has(qualifier)) {
       return new Map(
         [...replacements].filter(([ref]) => {
-          if (ref.startsWith("1\0")) return true;
-          const i = ref.indexOf(".");
-          return i === -1 || !shadowedAliases.has(ref.slice(0, i));
+          const refQualifier = replacementQualifier(ref);
+          return refQualifier === undefined || !shadowedAliases.has(refQualifier);
         }),
       );
     }
@@ -15544,70 +15550,58 @@ function pushCorrelationJoin(
 
 function blockHasUnresolvedQuotedDottedRef(block: CompiledQuery): boolean {
   if (activeTableColumns !== undefined) return false;
-  const checkBlock = (query: CompiledQuery, outerAllKnown: boolean): boolean => {
-    const allSources = [query.base, ...query.joins];
-    let allKnown = outerAllKnown;
-    if (allKnown) {
-      for (const source of allSources) {
-        if (knownSourceColumns(source) === undefined) {
-          allKnown = false;
-          break;
+  const state = { hasUnknownSource: false, hasQuotedDotted: false };
+  const visitExpr = (expr: Expression): void => {
+    if (state.hasUnknownSource && state.hasQuotedDotted) return;
+    if (expr.kind === "column") {
+      if (!state.hasQuotedDotted && rowFieldSource(expr) === undefined) {
+        const idSrc = identifierSource(expr);
+        if (idSrc?.parts.length === 1 && (idSrc.parts[0] ?? expr.reference).includes(".")) {
+          state.hasQuotedDotted = true;
         }
+      }
+      return;
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") {
+      visitBlock(expr.block);
+      return;
+    }
+    for (const child of childExpressions(expr)) visitExpr(child);
+  };
+  const visitBlock = (query: CompiledQuery): void => {
+    if (state.hasUnknownSource && state.hasQuotedDotted) return;
+    const allSources = [query.base, ...query.joins];
+    for (const source of allSources) {
+      if (!state.hasUnknownSource && knownSourceColumns(source) === undefined) {
+        state.hasUnknownSource = true;
+      }
+      if (source.derived !== undefined) visitBlock(source.derived);
+      source.union?.blocks.forEach(visitBlock);
+      if (source.windowed !== undefined) visitBlock(source.windowed.block);
+      if (source.recursive !== undefined) {
+        visitBlock(source.recursive.base);
+        visitBlock(source.recursive.step);
       }
     }
-    const visitExpr = (expr: Expression): boolean => {
-      if (expr.kind === "column") {
-        if (!allKnown && rowFieldSource(expr) === undefined) {
-          const idSrc = identifierSource(expr);
-          if (idSrc?.parts.length === 1 && (idSrc.parts[0] ?? expr.reference).includes(".")) {
-            return true;
-          }
-        }
-        return false;
-      }
-      if (expr.kind === "subquery" || expr.kind === "exists") {
-        return checkBlock(expr.block, allKnown);
-      }
-      for (const child of childExpressions(expr)) {
-        if (visitExpr(child)) return true;
-      }
-      return false;
-    };
-    for (const item of query.select) if (visitExpr(item.expression)) return true;
+    for (const item of query.select) visitExpr(item.expression);
     for (const p of query.predicates) {
-      if (visitExpr(p.left) || visitExpr(p.right)) return true;
+      visitExpr(p.left);
+      visitExpr(p.right);
     }
     for (const p of query.having) {
-      if (visitExpr(p.left) || visitExpr(p.right)) return true;
+      visitExpr(p.left);
+      visitExpr(p.right);
     }
-    for (const g of query.groupBy) if (visitExpr(g)) return true;
-    for (const o of query.orderBy) if (visitExpr(o.expression)) return true;
+    for (const g of query.groupBy) visitExpr(g);
+    for (const o of query.orderBy) visitExpr(o.expression);
     for (const j of query.joins) {
-      if (visitExpr(j.left) || visitExpr(j.right)) return true;
-      if (j.on !== undefined && visitExpr(j.on)) return true;
+      visitExpr(j.left);
+      visitExpr(j.right);
+      if (j.on !== undefined) visitExpr(j.on);
     }
-    for (const source of allSources) {
-      const sourceOuterAllKnown = source.lateral === true ? allKnown : outerAllKnown;
-      if (source.derived !== undefined && checkBlock(source.derived, sourceOuterAllKnown)) {
-        return true;
-      }
-      if (source.union?.blocks.some((member) => checkBlock(member, sourceOuterAllKnown))) {
-        return true;
-      }
-      if (source.windowed !== undefined && checkBlock(source.windowed.block, sourceOuterAllKnown)) {
-        return true;
-      }
-      if (
-        source.recursive !== undefined &&
-        (checkBlock(source.recursive.base, sourceOuterAllKnown) ||
-          checkBlock(source.recursive.step, sourceOuterAllKnown))
-      ) {
-        return true;
-      }
-    }
-    return false;
   };
-  return checkBlock(block, true);
+  visitBlock(block);
+  return state.hasUnknownSource && state.hasQuotedDotted;
 }
 
 function deferUnresolvedQuotedDotted(block: CompiledQuery, nextAlias: NextAlias): boolean {
@@ -15629,9 +15623,14 @@ interface StructuredOuterRef {
 }
 
 function structuredRefKey(expression: Extract<Expression, { kind: "column" }>): string {
-  return identifierSource(expression)?.parts.length === 1
-    ? `1\0${expression.reference}`
-    : expression.reference;
+  const src = identifierSource(expression);
+  if (src !== undefined) {
+    if (src.parts.length === 1) return `1\0${src.parts[0] ?? expression.reference}`;
+    if (src.parts.length === 2 && (src.parts[0]?.includes(".") || src.parts[1]?.includes("."))) {
+      return `2\0${src.parts[0] ?? ""}\0${src.parts[1] ?? ""}`;
+    }
+  }
+  return expression.reference;
 }
 
 function structuredRefOf(expression: Extract<Expression, { kind: "column" }>): StructuredOuterRef {
@@ -15721,6 +15720,75 @@ function combineCols(outer: LocalColsProvider, sources: readonly TableSource[]):
       allKnown: o.allKnown && s.allKnown,
     };
   });
+}
+
+function blockHasOuterOnlyAggregate(block: CompiledQuery): boolean {
+  const checkBlock = (
+    query: CompiledQuery,
+    enclosingAliases: ReadonlySet<string>,
+    getEnclosingCols: LocalColsProvider,
+  ): boolean => {
+    const allSources = [query.base, ...query.joins];
+    const localAliases = new Set([
+      ...enclosingAliases,
+      query.base.alias,
+      ...query.joins.map((j) => j.alias),
+    ]);
+    const getLocalCols = combineCols(getEnclosingCols, allSources);
+    for (const item of query.select) {
+      if (hasOuterOnlyAggregate(item.expression, localAliases, getLocalCols)) return true;
+    }
+    for (const pred of query.having) {
+      if (
+        hasOuterOnlyAggregate(pred.left, localAliases, getLocalCols) ||
+        hasOuterOnlyAggregate(pred.right, localAliases, getLocalCols)
+      ) {
+        return true;
+      }
+    }
+    for (const order of query.orderBy) {
+      if (hasOuterOnlyAggregate(order.expression, localAliases, getLocalCols)) return true;
+    }
+    const visitSource = (
+      source: TableSource,
+      srcAliases: ReadonlySet<string>,
+      getSrcCols: LocalColsProvider,
+    ): boolean => {
+      if (source.derived !== undefined && checkBlock(source.derived, srcAliases, getSrcCols)) {
+        return true;
+      }
+      if (source.union?.blocks.some((m) => checkBlock(m, srcAliases, getSrcCols))) return true;
+      if (
+        source.windowed !== undefined &&
+        checkBlock(source.windowed.block, srcAliases, getSrcCols)
+      ) {
+        return true;
+      }
+      if (
+        source.recursive !== undefined &&
+        (checkBlock(source.recursive.base, srcAliases, getSrcCols) ||
+          checkBlock(source.recursive.step, srcAliases, getSrcCols))
+      ) {
+        return true;
+      }
+      return false;
+    };
+    if (visitSource(query.base, enclosingAliases, getEnclosingCols)) return true;
+    for (let i = 0; i < query.joins.length; i++) {
+      const join = query.joins[i];
+      if (join === undefined) continue;
+      const prior = [query.base, ...query.joins.slice(0, i)];
+      const srcAliases =
+        join.lateral === true
+          ? new Set([...enclosingAliases, ...prior.map((p) => p.alias)])
+          : enclosingAliases;
+      const getSrcCols =
+        join.lateral === true ? combineCols(getEnclosingCols, prior) : getEnclosingCols;
+      if (visitSource(join, srcAliases, getSrcCols)) return true;
+    }
+    return false;
+  };
+  return checkBlock(block, new Set(), emptyKnownCols);
 }
 
 /**
