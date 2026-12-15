@@ -3057,24 +3057,115 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
       );
     if (canFloorProbes) nextAlias.probeJoinFloor = block.joins.length;
     for (const item of block.select) {
-      if (!expressionHasCorrelatedSubquery(item.expression)) continue;
+      if (!expressionHasActiveCorrelatedSubquery(item.expression, nextAlias)) continue;
       if (grouped) {
-        const groupedExpressions = new Set(
-          block.groupBy.map((group) => encodeQueryIdentity(group)),
-        );
-        const outerReferences = correlatedOuterReferences(item.expression);
-        if (
-          containsAggregateCall(item.expression) ||
-          outerReferences.some(
-            (reference) =>
-              !groupedExpressions.has(
-                encodeQueryIdentity({ kind: "column", reference } satisfies Expression),
-              ),
-          )
-        ) {
+        if (containsAggregateCall(item.expression)) {
           throw new TypeError(
-            "A grouped correlated select-list subquery must reference only GROUP BY columns and cannot be nested inside an aggregate",
+            "Correlated subqueries cannot be nested inside an aggregate (not supported)",
           );
+        }
+        const allSources = [block.base, ...block.joins];
+        const sourceByAlias = new Map(allSources.map((s) => [s.alias, s]));
+        const singleAlias = allSources.length === 1 ? block.base.alias : undefined;
+        const sourceColsMap = new Map<string, readonly string[] | undefined>();
+        let allSourcesKnown = true;
+        for (const s of allSources) {
+          const cols = knownSourceColumns(s);
+          sourceColsMap.set(s.alias, cols);
+          if (cols === undefined) allSourcesKnown = false;
+        }
+        const uniqueOwnerOf = (colName: string): string | undefined => {
+          if (singleAlias !== undefined) return singleAlias;
+          if (!allSourcesKnown) return undefined;
+          let owner: string | undefined;
+          for (const [alias, cols] of sourceColsMap) {
+            if (cols?.includes(colName) === true) {
+              if (owner !== undefined) return undefined;
+              owner = alias;
+            }
+          }
+          return owner;
+        };
+        const groupedKeys = new Set<string>();
+        const addGroupKey = (qualifier: string | undefined, colName: string): void => {
+          if (qualifier === undefined) {
+            groupedKeys.add(`1\0${colName}`);
+            const owner = uniqueOwnerOf(colName);
+            if (owner !== undefined) groupedKeys.add(`2\0${owner}\0${colName}`);
+          } else {
+            groupedKeys.add(`2\0${qualifier}\0${colName}`);
+            if (uniqueOwnerOf(colName) === qualifier) groupedKeys.add(`1\0${colName}`);
+          }
+        };
+        for (const group of block.groupBy) {
+          if (group.kind !== "column") continue;
+          const field = rowFieldSource(group);
+          if (field !== undefined) {
+            const colName = sourceColsMap.get(field.qualifier)?.[field.ordinal];
+            if (colName !== undefined) {
+              addGroupKey(field.qualifier, colName);
+              continue;
+            }
+          }
+          const idSrc = identifierSource(group);
+          if (idSrc !== undefined) {
+            const [first, second] = idSrc.parts;
+            if (idSrc.parts.length === 1 && first !== undefined) {
+              addGroupKey(undefined, first);
+            } else if (idSrc.parts.length === 2 && first !== undefined && second !== undefined) {
+              addGroupKey(first, second);
+            }
+            continue;
+          }
+          const dot = group.reference.indexOf(".");
+          if (dot === -1) addGroupKey(undefined, group.reference);
+          else addGroupKey(group.reference.slice(0, dot), group.reference.slice(dot + 1));
+        }
+        const outerReferences = correlatedOuterReferencesStructured(item.expression, nextAlias);
+        for (const ref of outerReferences) {
+          let qualifier: string | undefined;
+          let colName: string;
+          if (ref.source !== undefined) {
+            const [first, second] = ref.source.parts;
+            if (ref.source.parts.length === 1 && first !== undefined) {
+              colName = first;
+            } else if (
+              ref.source.parts.length === 2 &&
+              first !== undefined &&
+              second !== undefined
+            ) {
+              qualifier = first;
+              colName = second;
+            } else {
+              colName = ref.reference;
+            }
+          } else {
+            const dot = ref.reference.indexOf(".");
+            if (dot === -1) {
+              colName = ref.reference;
+            } else {
+              qualifier = ref.reference.slice(0, dot);
+              colName = ref.reference.slice(dot + 1);
+            }
+          }
+          const refKey = qualifier === undefined ? `1\0${colName}` : `2\0${qualifier}\0${colName}`;
+          if (groupedKeys.has(refKey)) continue;
+          if (qualifier !== undefined) {
+            if (sourceByAlias.has(qualifier)) {
+              const cols = sourceColsMap.get(qualifier);
+              if (cols !== undefined && !cols.includes(colName)) {
+                throw new TypeError(`column "${colName}" does not exist`);
+              }
+            }
+          } else if (allSourcesKnown) {
+            const existsLocally = [...sourceColsMap.values()].some(
+              (cols) => cols?.includes(colName) === true,
+            );
+            if (!existsLocally) {
+              throw new TypeError(`column "${colName}" does not exist`);
+            }
+          }
+          throw new TypeError(`Correlated subquery column must appear in GROUP BY: ${colName}`);
         }
       }
       item.expression = rewriteCorrelatedExpression(block, item.expression, scope, nextAlias);
@@ -3092,25 +3183,39 @@ function containsAggregateCall(expression: Expression): boolean {
   return hasAggregate(expression);
 }
 
-function expressionHasCorrelatedSubquery(expression: Expression): boolean {
+function expressionHasActiveCorrelatedSubquery(
+  expression: Expression,
+  nextAlias: NextAlias,
+): boolean {
   if (expression.kind === "subquery" || expression.kind === "exists") {
-    return blockReferencesOutside(expression.block);
+    return (
+      !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
+      blockReferencesOutside(expression.block)
+    );
   }
-  return childExpressions(expression).some(expressionHasCorrelatedSubquery);
+  return childExpressions(expression).some((child) =>
+    expressionHasActiveCorrelatedSubquery(child, nextAlias),
+  );
 }
 
-/** Qualified outer references used by correlated scalar subqueries inside one expression, in
- * depth-first order. One accumulator: a per-level flatMap would copy every descendant's list
- * again at each enclosing node, quadratic in the expression depth. */
-function correlatedOuterReferences(expression: Expression, references: string[] = []): string[] {
+/** Structured outer references used by active correlated subqueries inside one expression, in
+ * depth-first order. */
+function correlatedOuterReferencesStructured(
+  expression: Expression,
+  nextAlias: NextAlias,
+  references: StructuredOuterRef[] = [],
+): StructuredOuterRef[] {
   if (
     (expression.kind === "subquery" || expression.kind === "exists") &&
+    !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
     blockReferencesOutside(expression.block)
   ) {
-    collectOutsideReferences(expression.block, new Set(), references);
+    collectOutsideReferences(expression.block, new Set(), [], references);
     return references;
   }
-  for (const child of childExpressions(expression)) correlatedOuterReferences(child, references);
+  for (const child of childExpressions(expression)) {
+    correlatedOuterReferencesStructured(child, nextAlias, references);
+  }
   return references;
 }
 
@@ -15800,43 +15905,135 @@ function hasOuterOnlyAggregate(
   innerAliases: ReadonlySet<string>,
   getLocalCols: LocalColsProvider,
 ): boolean {
-  const isOutsideColumn = (col: Extract<Expression, { kind: "column" }>): boolean => {
+  const classifyColumn = (
+    col: Extract<Expression, { kind: "column" }>,
+    subAliases: ReadonlySet<string>,
+    getSubCols: LocalColsProvider,
+  ): "sub" | "inner" | "outer" => {
+    const field = rowFieldSource(col);
+    if (field !== undefined) {
+      if (subAliases.has(field.qualifier)) return "sub";
+      return innerAliases.has(field.qualifier) ? "inner" : "outer";
+    }
     const idSrc = identifierSource(col);
     if (idSrc !== undefined) {
-      if (idSrc.parts.length === 1) {
-        if (rowFieldSource(col) !== undefined) return false;
-        const name = idSrc.parts[0] ?? col.reference;
-        if (!name.includes(".")) return false;
-        const { cols, allKnown } = getLocalCols();
-        return allKnown && !cols.has(name);
+      const [first] = idSrc.parts;
+      if (idSrc.parts.length === 1 && first !== undefined) {
+        const sub = getSubCols();
+        if (sub.cols.has(first)) return "sub";
+        const local = getLocalCols();
+        if (local.cols.has(first)) return "inner";
+        return sub.allKnown && local.allKnown ? "outer" : "inner";
       }
-      if (idSrc.parts.length === 2) {
-        const alias = idSrc.parts[0];
-        return alias !== undefined && !innerAliases.has(alias);
+      if (idSrc.parts.length === 2 && first !== undefined) {
+        if (subAliases.has(first)) return "sub";
+        return innerAliases.has(first) ? "inner" : "outer";
       }
-      return false;
+      return "inner";
     }
-    const parts = col.reference.split(".");
-    const alias = parts[0];
-    return parts.length === 2 && alias !== undefined && !innerAliases.has(alias);
+    const dot = col.reference.indexOf(".");
+    if (dot === -1) {
+      const sub = getSubCols();
+      if (sub.cols.has(col.reference)) return "sub";
+      const local = getLocalCols();
+      if (local.cols.has(col.reference)) return "inner";
+      return sub.allKnown && local.allKnown ? "outer" : "inner";
+    }
+    const alias = col.reference.slice(0, dot);
+    if (subAliases.has(alias)) return "sub";
+    return innerAliases.has(alias) ? "inner" : "outer";
   };
-  const inspectAgg = (node: Expression, found: { inner: boolean; outer: boolean }): void => {
+  const inspectAggBlock = (
+    subBlock: CompiledQuery,
+    enclosingSubAliases: ReadonlySet<string>,
+    getEnclosingSubCols: LocalColsProvider,
+    found: { inner: boolean; outer: boolean },
+  ): void => {
+    const allSources = [subBlock.base, ...subBlock.joins];
+    const subAliases = new Set([
+      ...enclosingSubAliases,
+      subBlock.base.alias,
+      ...subBlock.joins.map((j) => j.alias),
+    ]);
+    const getSubCols = combineCols(getEnclosingSubCols, allSources);
+    const visitSubSource = (
+      source: TableSource,
+      srcAliases: ReadonlySet<string>,
+      getSrcCols: LocalColsProvider,
+    ): void => {
+      if (source.derived !== undefined)
+        inspectAggBlock(source.derived, srcAliases, getSrcCols, found);
+      if (source.union !== undefined) {
+        for (const member of source.union.blocks) {
+          inspectAggBlock(member, srcAliases, getSrcCols, found);
+        }
+      }
+      if (source.windowed !== undefined) {
+        inspectAggBlock(source.windowed.block, srcAliases, getSrcCols, found);
+      }
+      if (source.recursive !== undefined) {
+        inspectAggBlock(source.recursive.base, srcAliases, getSrcCols, found);
+        inspectAggBlock(source.recursive.step, srcAliases, getSrcCols, found);
+      }
+    };
+    visitSubSource(subBlock.base, enclosingSubAliases, getEnclosingSubCols);
+    for (let i = 0; i < subBlock.joins.length; i++) {
+      const join = subBlock.joins[i];
+      if (join === undefined) continue;
+      const prior = [subBlock.base, ...subBlock.joins.slice(0, i)];
+      const srcAliases =
+        join.lateral === true
+          ? new Set([...enclosingSubAliases, ...prior.map((p) => p.alias)])
+          : enclosingSubAliases;
+      const getSrcCols =
+        join.lateral === true ? combineCols(getEnclosingSubCols, prior) : getEnclosingSubCols;
+      visitSubSource(join, srcAliases, getSrcCols);
+      inspectAgg(join.left, subAliases, getSubCols, found);
+      inspectAgg(join.right, subAliases, getSubCols, found);
+      if (join.on !== undefined) inspectAgg(join.on, subAliases, getSubCols, found);
+    }
+    for (const item of subBlock.select) inspectAgg(item.expression, subAliases, getSubCols, found);
+    for (const pred of subBlock.predicates) {
+      inspectAgg(pred.left, subAliases, getSubCols, found);
+      inspectAgg(pred.right, subAliases, getSubCols, found);
+    }
+    for (const pred of subBlock.having) {
+      inspectAgg(pred.left, subAliases, getSubCols, found);
+      inspectAgg(pred.right, subAliases, getSubCols, found);
+    }
+    for (const group of subBlock.groupBy) inspectAgg(group, subAliases, getSubCols, found);
+    for (const order of subBlock.orderBy)
+      inspectAgg(order.expression, subAliases, getSubCols, found);
+  };
+  const inspectAgg = (
+    node: Expression,
+    subAliases: ReadonlySet<string>,
+    getSubCols: LocalColsProvider,
+    found: { inner: boolean; outer: boolean },
+  ): void => {
     if (node.kind === "column") {
-      if (isOutsideColumn(node)) found.outer = true;
-      else found.inner = true;
+      const cls = classifyColumn(node, subAliases, getSubCols);
+      if (cls === "outer") found.outer = true;
+      else if (cls === "inner") found.inner = true;
       return;
     }
-    if (node.kind === "subquery" || node.kind === "exists") return;
-    for (const child of childExpressions(node)) inspectAgg(child, found);
+    if (node.kind === "subquery" || node.kind === "exists") {
+      inspectAggBlock(node.block, subAliases, getSubCols, found);
+      return;
+    }
+    for (const child of childExpressions(node)) inspectAgg(child, subAliases, getSubCols, found);
   };
+  const emptyAliases = new Set<string>();
   const visit = (node: Expression): boolean => {
     if (isAggregateCall(node)) {
       const found = { inner: false, outer: false };
       for (const arg of node.arguments) {
-        if (arg.kind !== "wildcard") inspectAgg(arg, found);
+        if (arg.kind !== "wildcard") inspectAgg(arg, emptyAliases, emptyKnownCols, found);
       }
       if (node.aggregateOrderBy !== undefined) {
-        for (const order of node.aggregateOrderBy) inspectAgg(order.expression, found);
+        for (const order of node.aggregateOrderBy) {
+          inspectAgg(order.expression, emptyAliases, emptyKnownCols, found);
+        }
       }
       return found.outer && !found.inner;
     }
@@ -16728,7 +16925,19 @@ function pruneDerivedProjections(block: CompiledQuery): void {
         (item.expression.kind === "column" && orderReferences.has(item.expression.reference)),
     );
     if (kept.length === derived.select.length) continue;
-    derived.select = kept.length > 0 ? kept : derived.select.slice(0, 1);
+    const prunedDerived: CompiledQuery = {
+      ...derived,
+      select: kept.length > 0 ? kept : derived.select.slice(0, 1),
+    };
+    if (source === block.base) {
+      block.base = { ...block.base, derived: prunedDerived };
+    } else {
+      const joinIndex = block.joins.indexOf(source as JoinPlan);
+      if (joinIndex !== -1) {
+        const join = block.joins[joinIndex];
+        if (join !== undefined) block.joins[joinIndex] = { ...join, derived: prunedDerived };
+      }
+    }
   }
 }
 
