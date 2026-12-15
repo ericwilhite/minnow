@@ -12867,6 +12867,88 @@ function tryEvalConstantBool(
           }
         }
       }
+    } else if (
+      (expr.operator === "IN" || expr.operator === "NOT IN") &&
+      expr.right.kind === "list"
+    ) {
+      if (
+        !hasConstantErrorCandidate(expr.left, memo) &&
+        !expr.right.items.some((item) => hasConstantErrorCandidate(item, memo))
+      ) {
+        const lb = tryEvalConstantBool(expr.left, memo);
+        const l = lb === undefined ? tryEvalSafeConstant(expr.left, memo) : undefined;
+        const leftIsNull = lb === null || (l?.ok === true && l.val.kind === "null");
+        const leftKnown = lb !== undefined || l?.ok === true;
+        if (leftKnown) {
+          let matched = false;
+          let sawNull = false;
+          let sawUnknown = false;
+          for (const item of expr.right.items) {
+            const rb = tryEvalConstantBool(item, memo);
+            if (rb !== undefined) {
+              if (rb === null) {
+                sawNull = true;
+              } else if (!leftIsNull) {
+                if (lb !== undefined) {
+                  if (lb === rb) matched = true;
+                } else {
+                  sawUnknown = true;
+                }
+              }
+              continue;
+            }
+            const r = tryEvalSafeConstant(item, memo);
+            if (!r.ok) {
+              sawUnknown = true;
+              continue;
+            }
+            if (r.val.kind === "null") {
+              sawNull = true;
+              continue;
+            }
+            if (leftIsNull) continue;
+            if (l?.ok === true) {
+              const cmp = compareConstantValues(l.val, r.val);
+              if (cmp === undefined) {
+                sawUnknown = true;
+              } else if (cmp === 0) {
+                matched = true;
+              }
+            } else {
+              sawUnknown = true;
+            }
+          }
+          if (!sawUnknown) {
+            if (leftIsNull) {
+              result = expr.right.items.length === 0 ? expr.operator === "NOT IN" : null;
+            } else if (matched) {
+              result = expr.operator === "IN";
+            } else if (sawNull) {
+              result = null;
+            } else {
+              result = expr.operator === "NOT IN";
+            }
+          }
+        }
+      }
+    } else if (expr.operator === "LIKE" || expr.operator === "NOT LIKE") {
+      if (
+        !hasConstantErrorCandidate(expr.left, memo) &&
+        !hasConstantErrorCandidate(expr.right, memo)
+      ) {
+        const l = tryEvalSafeConstant(expr.left, memo);
+        const r = tryEvalSafeConstant(expr.right, memo);
+        if (l.ok && r.ok) {
+          if (l.val.kind === "null" || r.val.kind === "null") {
+            result = null;
+          } else if (l.val.kind === "text" && r.val.kind === "text") {
+            const matched = tryEvalSqlLike(l.val.value, r.val.value);
+            if (matched !== undefined) {
+              result = expr.operator === "LIKE" ? matched : !matched;
+            }
+          }
+        }
+      }
     }
   } else if (expr.kind === "logical") {
     const l = tryEvalConstantBool(expr.left, memo);
@@ -13223,6 +13305,51 @@ function expressionEvalCostUncached(expression: Expression, memo: ConstEvalMemo)
   }
 }
 
+function tryEvalSqlLike(text: string, pattern: string): boolean | undefined {
+  const patChars = Array.from(pattern);
+  const tokens: Array<{ kind: "any" } | { kind: "one" } | { kind: "char"; ch: string }> = [];
+  for (let i = 0; i < patChars.length; i++) {
+    const ch = patChars[i];
+    if (ch === undefined) continue;
+    if (ch === "\\") {
+      const next = patChars[++i];
+      if (next === undefined) return undefined;
+      tokens.push({ kind: "char", ch: next });
+    } else if (ch === "%") {
+      if (tokens[tokens.length - 1]?.kind !== "any") tokens.push({ kind: "any" });
+    } else if (ch === "_") {
+      tokens.push({ kind: "one" });
+    } else {
+      tokens.push({ kind: "char", ch });
+    }
+  }
+  const textChars = Array.from(text);
+  if (textChars.length * tokens.length > 16_384) return undefined;
+  let prev = new Uint8Array(textChars.length + 1);
+  let next = new Uint8Array(textChars.length + 1);
+  prev[0] = 1;
+  for (const tok of tokens) {
+    next.fill(0);
+    if (tok.kind === "any") {
+      let seen = 0;
+      for (let j = 0; j <= textChars.length; j++) {
+        if (prev[j] === 1) seen = 1;
+        next[j] = seen;
+      }
+    } else {
+      for (let j = 1; j <= textChars.length; j++) {
+        if (prev[j - 1] === 1 && (tok.kind === "one" || textChars[j - 1] === tok.ch)) {
+          next[j] = 1;
+        }
+      }
+    }
+    const tmp = prev;
+    prev = next;
+    next = tmp;
+  }
+  return prev[textChars.length] === 1;
+}
+
 function predicateConstantBool(
   predicate: Predicate,
   memo: ConstEvalMemo,
@@ -13241,6 +13368,10 @@ function predicateConstantBool(
     predicate.operator === "IS NOT NULL" ||
     predicate.operator === "IS DISTINCT FROM" ||
     predicate.operator === "IS NOT DISTINCT FROM" ||
+    predicate.operator === "IN" ||
+    predicate.operator === "NOT IN" ||
+    predicate.operator === "LIKE" ||
+    predicate.operator === "NOT LIKE" ||
     STRICT_NULL_COMPARE_OPS.has(predicate.operator)
   ) {
     return tryEvalConstantBool(
@@ -14538,13 +14669,19 @@ function pushPredicatesIntoDerived(block: CompiledQuery): void {
     if (
       target === undefined ||
       priorConstantFalse ||
-      (isConstFalse && block.joins.length > 0) ||
+      (isConstFalse && (priorConstantError || block.joins.some((join) => join.full === true))) ||
       (priorConstantError && target.derived.sql === "(correlation probes)")
     ) {
       remaining.push(predicate);
       if (isConstError) priorConstantError = true;
       if (isConstFalse) priorConstantFalse = true;
       continue;
+    }
+    if (isConstFalse && block.joins.length > 0) {
+      // Keep a copy of constant FALSE in outer `remaining` so sibling join inputs still see
+      // the FALSE barrier before any later fallible predicates on those sibling tables.
+      remaining.push(predicate);
+      priorConstantFalse = true;
     }
     target.derived.predicates.push(target.rewritten);
     if (declaredTypesActive()) {

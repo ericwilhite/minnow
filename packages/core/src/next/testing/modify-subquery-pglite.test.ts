@@ -2139,18 +2139,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE COALESCE(FALSE, TRUE) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN TRUE THEN FALSE ELSE ABS(1) = 1 END) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN FALSE THEN 1 / 0 = 0 ELSE FALSE END) AND b.v + c.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      // R80: true uncertain constants still reach later errors ahead of row filters, and
-      // leading zero-source errors run on ready[0] before nonmatching equijoins.
-      "UPDATE t SET v = (SELECT v FROM t WHERE 'x' LIKE 'x' AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE 2 IN (1, 2) AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 1 / 0 = 0 AND b.v = c.id) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 'x' LIKE 'x' AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.v WHERE NULL::boolean AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b WHERE 1 / 0 = 0 AND 'x' LIKE 'y' AND 2 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE b.id = t.id AND 'x' LIKE 'y' AND b.v = c.id AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE b.id = t.id AND 'x' LIKE 'x' AND b.v = c.id AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.v WHERE b.id = t.id AND 'x' LIKE 'y' AND b.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b LEFT JOIN t c ON b.id = c.id WHERE b.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
@@ -2188,7 +2176,80 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 2",
       [],
     );
-  });
+  }, 60_000);
+
+  it("matches PostgreSQL for R80/R81 zero-source constant barriers, FULL JOIN WHERE FALSE, and nullable IN ordering", async () => {
+    const cases = [
+      // R80: true uncertain constants still reach later errors ahead of row filters, and
+      // leading zero-source errors run on ready[0] before nonmatching equijoins.
+      "UPDATE t SET v = (SELECT v FROM t WHERE 'x' LIKE 'x' AND v = 4 AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE 2 IN (1, 2) AND v = 4 AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 1 / 0 = 0 AND b.v = c.id) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 'x' LIKE 'x' AND b.id = c.v AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.v WHERE NULL::boolean AND 1 / 0 = 0 AND FALSE) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b WHERE 1 / 0 = 0 AND 'x' LIKE 'y' AND 2 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE b.id = t.id AND 'x' LIKE 'y' AND b.v = c.id AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE b.id = t.id AND 'x' LIKE 'x' AND b.v = c.id AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.v WHERE b.id = t.id AND 'x' LIKE 'y' AND b.v = 4 AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b LEFT JOIN t c ON b.id = c.id WHERE b.v = 4 AND 1 / 0 = 0) RETURNING v",
+      // R81: FULL JOIN WHERE FALSE, unattached FALSE/LIKE/NULL barriers, nullable IN, and
+      // preserving earlier fallible predicates ahead of later zero-source constants.
+      "UPDATE t SET v = (SELECT d.id FROM t b CROSS JOIN t c FULL JOIN t d ON c.id = d.id WHERE FALSE) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b, t c WHERE b.id = c.id AND FALSE AND b.v = 1 / 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b, t c WHERE b.id = c.id AND 'x' LIKE 'y' AND 1 / (b.id - c.id) = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT v FROM t WHERE v = 1 / 0 AND ABS(1) = 2) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b WHERE b.id = t.id AND 1 IN (2, NULL) AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON NULL::boolean AND b.v = 1 / 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.v WHERE (SELECT TRUE) AND 1 / (c.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.v WHERE 1 / (c.id - 1) = 1 AND ABS(1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = c.id AND NULL::boolean AND 1 / (b.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b WHERE b.v = 1 / 0 AND CASE WHEN 'a' LIKE 'a' THEN FALSE ELSE 1 / 0 = 0 END) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM (SELECT * FROM t) b JOIN t c ON b.id = c.id WHERE 1 / (b.id - 1) = 1 AND 2 IN (1, 3)) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM (SELECT * FROM t) b JOIN t c ON b.id = c.id WHERE FALSE AND 1 / (c.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT c.id FROM t b JOIN t c ON NULL::boolean WHERE (SELECT 1 / (id - 1) FROM t) = 1) RETURNING v",
+    ];
+    for (const sql of cases) {
+      await pg.exec(
+        "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (1, 10);",
+      );
+      let pgErr: { code?: string } | undefined;
+      let pgRows: Array<Record<string, unknown>> | undefined;
+      try {
+        pgRows = (await pg.query(sql)).rows as Array<Record<string, unknown>>;
+      } catch (error) {
+        pgErr = error as { code?: string };
+      }
+      const pgAfter = (await pg.query("SELECT id, v FROM t ORDER BY id")).rows as Array<
+        Record<string, unknown>
+      >;
+
+      const backend = new MemoryBackend();
+      let db = await MinnowDatabase.open({ backend });
+      try {
+        await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+        await db.execute("INSERT INTO t VALUES (1, 10)");
+        let minnowErr: { sqlState?: string } | undefined;
+        let minnowRows: Array<Record<string, unknown>> | undefined;
+        try {
+          minnowRows = await executeObjects(db, sql);
+        } catch (error) {
+          minnowErr = error as { sqlState?: string };
+        }
+        await db.close();
+        db = await MinnowDatabase.open({ backend });
+        const minnowAfter = await executeObjects(db, "SELECT id, v FROM t ORDER BY id");
+        if (pgErr !== undefined) {
+          expect(minnowErr?.sqlState, sql).toBe(pgErr.code);
+        } else {
+          expect(minnowErr, sql).toBeUndefined();
+          expect(minnowRows, sql).toEqual(pgRows);
+        }
+        expect(minnowAfter, `${sql} (persisted)`).toEqual(pgAfter);
+      } finally {
+        await db.close();
+      }
+    }
+  }, 60_000);
 
   it("refuses WITH TIES + OFFSET, nested correlated aggregate derived tables, and parameterized LATERAL bounds (0A000)", async () => {
     const schema = [

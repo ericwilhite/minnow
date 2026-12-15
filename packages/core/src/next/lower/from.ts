@@ -1127,6 +1127,7 @@ export function lowerFrom(
           let priorZeroSource = false;
           let priorZeroBarrier = false;
           let priorZeroMayBeFalse = false;
+          let priorZeroNull = false;
           for (const conjunct of pool) {
             if (!conjunct.used && conjunct.sources.size === 0) {
               priorZeroSource = true;
@@ -1134,7 +1135,14 @@ export function lowerFrom(
               if (analysis.mayError || analysis.value === false) {
                 priorZeroBarrier = true;
               }
-              if (analysis.value === false || analysis.value === undefined) {
+              if (analysis.value === null) {
+                priorZeroNull = true;
+              } else if (
+                analysis.value === false ||
+                (analysis.value === undefined &&
+                  conjunct.typed.expr.op !== "param" &&
+                  !exprUsesInitPlan(conjunct.typed.expr, initSlots))
+              ) {
                 priorZeroMayBeFalse = true;
               }
               continue;
@@ -1144,7 +1152,11 @@ export function lowerFrom(
               !priorZeroBarrier &&
               conjunct.sources.size === 1 &&
               conjunct.sources.has(entry.source) &&
-              !(priorZeroMayBeFalse && analyzeZeroSourceBool(conjunct.typed.expr).mayError) &&
+              !(
+                (priorZeroMayBeFalse ||
+                  (priorZeroNull && !exprHasZeroSourceError(conjunct.typed.expr))) &&
+                analyzeZeroSourceBool(conjunct.typed.expr).mayError
+              ) &&
               !(
                 (priorZeroSource || hasConstantFalse) &&
                 exprUsesInitPlan(conjunct.typed.expr, initSlots)
@@ -1180,7 +1192,8 @@ export function lowerFrom(
       };
       let acc: Unit | null = null;
       let group: Unit[] = [];
-      for (const entry of entries) {
+      for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
+        const entry = at(entries, entryIndex);
         if (entry.kind === "base" || entry.kind === "inner") {
           // An INNER ON belongs to this group. A later one-sided condition must not filter
           // the input of an earlier FULL/LEFT join before that join supplies its NULL rows.
@@ -1188,7 +1201,14 @@ export function lowerFrom(
           group.push(unitOf(entry, []));
           continue;
         }
-        acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries);
+        const hasLaterFullJoin = entries.slice(entryIndex).some((item) => item.kind === "full");
+        acc = orderInner(
+          acc === null ? group : [acc, ...group],
+          pool,
+          builder,
+          entries,
+          !hasLaterFullJoin,
+        );
         group = [];
         const conditions = joinConditions.get(entry.source) ?? [];
         const own = conditions.filter(
@@ -1199,7 +1219,7 @@ export function lowerFrom(
         const rest = conditions.filter((typed) => !own.includes(typed));
         acc = outerJoin(acc, unit, entry.kind, rest, builder);
       }
-      acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries);
+      acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries, true);
       for (const attachment of attachments) {
         const current: Unit = acc;
         const position = positionIn(current.layout);
@@ -1605,27 +1625,122 @@ function isConstantFalseExpr(expr: ScalarExpr): boolean {
   );
 }
 
-function isLiteralFalseExpr(expr: ScalarExpr): boolean {
-  return (
-    expr.op === "literal" &&
-    expr.value.validity === null &&
-    expr.value.data.layout === "bool" &&
-    expr.value.data.values[0] === 0
-  );
+/**
+ * Single-pass O(N) check for whether `expr` contains any column-free subexpression that may error
+ * (e.g. `1/0` inside `b.v = 1/0`), distinguishing constant errors from row-dependent errors like
+ * `1/(b.id - 1) = 1`.
+ */
+function exprHasZeroSourceError(expr: ScalarExpr): boolean {
+  const walk = (node: ScalarExpr): { hasCol: boolean; hasConstError: boolean } => {
+    switch (node.op) {
+      case "literal":
+      case "param":
+        return { hasCol: false, hasConstError: false };
+      case "column":
+        return { hasCol: true, hasConstError: false };
+      case "not":
+      case "isNull":
+        return walk(node.arg);
+      case "cast": {
+        const inner = walk(node.input);
+        return {
+          hasCol: inner.hasCol,
+          hasConstError:
+            inner.hasConstError || (!inner.hasCol && analyzeZeroSourceBool(node).mayError),
+        };
+      }
+      case "compare":
+      case "distinctFrom": {
+        const l = walk(node.left);
+        const r = walk(node.right);
+        return { hasCol: l.hasCol || r.hasCol, hasConstError: l.hasConstError || r.hasConstError };
+      }
+      case "and":
+      case "or": {
+        let hasCol = false;
+        let hasConstError = false;
+        for (const arg of node.args) {
+          const a = walk(arg);
+          hasCol ||= a.hasCol;
+          hasConstError ||= a.hasConstError;
+        }
+        return { hasCol, hasConstError };
+      }
+      case "call": {
+        let hasCol = false;
+        let hasConstError = false;
+        for (const arg of node.args) {
+          const a = walk(arg);
+          hasCol ||= a.hasCol;
+          hasConstError ||= a.hasConstError;
+        }
+        return {
+          hasCol,
+          hasConstError: hasConstError || (!hasCol && analyzeZeroSourceBool(node).mayError),
+        };
+      }
+      case "case": {
+        let hasCol = false;
+        let hasConstError = false;
+        for (const branch of node.branches) {
+          const w = walk(branch.when);
+          const t = walk(branch.then);
+          hasCol ||= w.hasCol || t.hasCol;
+          hasConstError ||= w.hasConstError || t.hasConstError;
+        }
+        if (node.otherwise !== null) {
+          const o = walk(node.otherwise);
+          hasCol ||= o.hasCol;
+          hasConstError ||= o.hasConstError;
+        }
+        return {
+          hasCol,
+          hasConstError: hasConstError || (!hasCol && analyzeZeroSourceBool(node).mayError),
+        };
+      }
+      case "inList": {
+        const a = walk(node.arg);
+        let hasCol = a.hasCol;
+        let hasConstError = a.hasConstError;
+        for (const item of node.list) {
+          const r = walk(item);
+          hasCol ||= r.hasCol;
+          hasConstError ||= r.hasConstError;
+        }
+        return { hasCol, hasConstError };
+      }
+      case "like": {
+        const a = walk(node.arg);
+        const p = walk(node.pattern);
+        return { hasCol: a.hasCol || p.hasCol, hasConstError: a.hasConstError || p.hasConstError };
+      }
+    }
+  };
+  return walk(expr).hasConstError;
 }
 
 /**
  * Promotes unused zero-source conjuncts up through the last zero-source error candidate before any
- * constant-FALSE (or init-plan) barrier to the front of `pool`, preserving their exact left-to-right
- * SQL order. Matches PostgreSQL's `eval_const_expressions` constant evaluation ahead of row filters
- * and join matching while letting preceding FALSE/uncertain constants short-circuit naturally.
+ * constant-FALSE, init-plan, or fallible column-bearing barrier to the front of `pool`, preserving
+ * their exact left-to-right SQL order. Skips known TRUE and NULL constants so `FilterOperator`
+ * never drops rows on NULL before a promoted error executes.
  */
 function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number> | null): void {
   let firstBarrierIdx = -1;
   let lastErrIdx = -1;
   for (let i = 0; i < pool.length; i++) {
     const c = pool[i];
-    if (c === undefined || c.used || c.sources.size > 0) continue;
+    if (c === undefined || c.used) continue;
+    if (c.sources.size > 0) {
+      if (
+        analyzeZeroSourceBool(c.typed.expr).mayError ||
+        exprUsesInitPlan(c.typed.expr, initSlots)
+      ) {
+        firstBarrierIdx = i;
+        break;
+      }
+      continue;
+    }
     if (exprUsesInitPlan(c.typed.expr, initSlots)) {
       firstBarrierIdx = i;
       break;
@@ -1652,10 +1767,13 @@ function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number
       c.sources.size === 0 &&
       !exprUsesInitPlan(c.typed.expr, initSlots)
     ) {
-      promoted.push(c);
-    } else {
-      rest.push(c);
+      const analysis = analyzeZeroSourceBool(c.typed.expr);
+      if (analysis.mayError || analysis.value === undefined) {
+        promoted.push(c);
+        continue;
+      }
     }
+    rest.push(c);
   }
   if (promoted.length === 0) return;
   pool.length = 0;
@@ -1702,26 +1820,20 @@ function exprUsesInitPlan(expr: ScalarExpr, initSlots: ReadonlySet<number> | nul
 function filterUnit(unit: Unit, conjuncts: readonly Typed[], builder: PlanBuilder): Unit {
   if (conjuncts.length === 0) return unit;
   const position = positionIn(unit.layout);
-  let firstLiteralFalse = -1;
+  const front: Typed[] = [];
+  const rest: Typed[] = [];
   let hasPriorMayError = false;
-  for (let i = 0; i < conjuncts.length; i++) {
-    const c = conjuncts[i];
-    if (c === undefined) continue;
-    if (isLiteralFalseExpr(c.expr)) {
-      firstLiteralFalse = i;
-      break;
+  for (const c of conjuncts) {
+    if (!hasPriorMayError && isConstantFalseExpr(c.expr)) {
+      front.push(c);
+      continue;
     }
     if (analyzeZeroSourceBool(c.expr).mayError) {
       hasPriorMayError = true;
     }
+    rest.push(c);
   }
-  const ordered =
-    firstLiteralFalse !== -1 && !hasPriorMayError
-      ? [
-          ...conjuncts.filter((c) => isLiteralFalseExpr(c.expr)),
-          ...conjuncts.filter((c) => !isLiteralFalseExpr(c.expr)),
-        ]
-      : conjuncts;
+  const ordered = front.length > 0 ? [...front, ...rest] : conjuncts;
   const predicate = andOf(
     ordered.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, position) })),
   );
@@ -1884,6 +1996,7 @@ function orderInner(
   pool: Conjunct[],
   builder: PlanBuilder,
   entries: readonly Entry[],
+  allowZeroAttach: boolean,
 ): Unit {
   if (units.length === 0) throw new PlanningError("empty FROM", "XX000");
   // Units read disjoint sources, so each source names at most one unit. Conjuncts are matched to
@@ -1906,13 +2019,32 @@ function orderInner(
   const initSlots =
     builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
   promoteZeroSourceErrors(pool, initSlots);
+  let lastLeadingZeroErrIdx = -1;
+  if (allowZeroAttach && units.length > 1) {
+    for (let i = 0; i < pool.length; i++) {
+      const c = pool[i];
+      if (c === undefined) continue;
+      if (c.sources.size > 0) break;
+      if (c.used) continue;
+      if (exprUsesInitPlan(c.typed.expr, initSlots)) break;
+      const analysis = analyzeZeroSourceBool(c.typed.expr);
+      if (analysis.value === false) break;
+      if (analysis.mayError) lastLeadingZeroErrIdx = i;
+    }
+  }
   const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
   const coveredBy: Typed[][] = units.map(() => []);
   let priorZeroSource = false;
   let priorZeroBarrier = false;
+  let priorUnattachedZeroBarrier = false;
   let priorZeroMayBeFalse = false;
+  let priorUnattachedZeroMayBeFalse = false;
+  let priorZeroNull = false;
+  let priorUnattachedZeroNull = false;
   let seenNonZero = false;
-  for (const conjunct of pool) {
+  for (let i = 0; i < pool.length; i++) {
+    const conjunct = pool[i];
+    if (conjunct === undefined) continue;
     if (conjunct.used) {
       if (conjunct.sources.size > 0) seenNonZero = true;
       continue;
@@ -1920,15 +2052,32 @@ function orderInner(
     if (conjunct.sources.size === 0) {
       priorZeroSource = true;
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
-      if (analysis.mayError || analysis.value === false) {
-        priorZeroBarrier = true;
-      }
-      if (analysis.value === false || analysis.value === undefined) {
-        priorZeroMayBeFalse = true;
-      }
-      if (units.length > 1 && !seenNonZero && !exprUsesInitPlan(conjunct.typed.expr, initSlots)) {
+      const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
+      const attach =
+        allowZeroAttach &&
+        units.length > 1 &&
+        !seenNonZero &&
+        lastLeadingZeroErrIdx !== -1 &&
+        i <= lastLeadingZeroErrIdx &&
+        analysis.value !== null &&
+        !usesInit;
+      if (attach) {
         conjunct.used = true;
         at(coveredBy, 0).push(conjunct.typed);
+      }
+      if (analysis.mayError || analysis.value === false) {
+        priorZeroBarrier = true;
+        if (!attach) priorUnattachedZeroBarrier = true;
+      }
+      if (analysis.value === null) {
+        priorZeroNull = true;
+        if (!attach) priorUnattachedZeroNull = true;
+      } else if (
+        analysis.value === false ||
+        (analysis.value === undefined && conjunct.typed.expr.op !== "param" && !usesInit)
+      ) {
+        priorZeroMayBeFalse = true;
+        if (!attach) priorUnattachedZeroMayBeFalse = true;
       }
       continue;
     }
@@ -1937,13 +2086,17 @@ function orderInner(
       continue;
     }
     const unit = unitIndexCovering(conjunct.sources);
-    if (
-      unit === undefined ||
-      (priorZeroBarrier && (units.length === 1 || unit !== 0)) ||
-      (priorZeroMayBeFalse &&
-        (units.length === 1 || unit !== 0) &&
-        analyzeZeroSourceBool(conjunct.typed.expr).mayError)
-    ) {
+    const exprMayError = analyzeZeroSourceBool(conjunct.typed.expr).mayError;
+    const blockedByBarrier =
+      priorUnattachedZeroBarrier ||
+      (priorZeroBarrier && (units.length === 1 || unit !== 0 || exprMayError));
+    const blockedByUncertainOrNull =
+      exprMayError &&
+      (priorUnattachedZeroMayBeFalse ||
+        priorZeroMayBeFalse ||
+        (!exprHasZeroSourceError(conjunct.typed.expr) &&
+          (priorUnattachedZeroNull || (priorZeroNull && (units.length === 1 || unit !== 0)))));
+    if (unit === undefined || blockedByBarrier || blockedByUncertainOrNull) {
       seenNonZero = true;
       continue;
     }
@@ -1981,7 +2134,7 @@ function orderInner(
     if (conjunct.used) continue;
     if (conjunct.sources.size === 0) {
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
-      if (analysis.mayError || analysis.value === false) {
+      if (analysis.mayError || analysis.value !== true) {
         priorZeroBarrierOpen = true;
       }
       continue;
