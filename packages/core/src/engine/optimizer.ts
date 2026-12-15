@@ -1354,23 +1354,29 @@ function decorrelateLateralSources(block: CompiledQuery): void {
           left: join.left,
           right: join.right,
         });
+    const memo = createConstEvalMemo();
     const isConstantNonTrueOn =
       original !== undefined &&
-      (evalLateralOnTruthMask(original, createConstEvalMemo()) & LATERAL_ON_MAY_TRUE) === 0;
+      (evalLateralOnTruthMask(original, memo) & LATERAL_ON_MAY_TRUE) === 0;
     const predicateExpressions: Expression[] = block.predicates.map((predicate) => ({
       kind: "condition",
       operator: predicate.operator,
       left: predicate.left,
       right: predicate.right,
     }));
-    const zeroColOnConjuncts = [
-      ...(original === undefined ? [] : extractSafeZeroColConjuncts(original, false)),
-      ...predicateExpressions.flatMap((expr) => extractSafeZeroColConjuncts(expr, false)),
-    ];
+    const zeroColGates: Expression[] = [];
+    if (original !== undefined) {
+      const onGate = zeroColNecessaryCondition(original, false, memo);
+      if (onGate !== null) zeroColGates.push(onGate);
+    }
+    for (const expr of predicateExpressions) {
+      const predGate = zeroColNecessaryCondition(expr, false, memo);
+      if (predGate !== null) zeroColGates.push(predGate);
+    }
     const zeroColOnGate: Expression | undefined =
-      zeroColOnConjuncts.length === 0
+      zeroColGates.length === 0
         ? undefined
-        : zeroColOnConjuncts.reduce((left, right) => ({
+        : zeroColGates.reduce((left, right) => ({
             kind: "logical",
             operator: "and",
             left: clonePlanTree(left),
@@ -1527,46 +1533,64 @@ function evalLateralOnTruthMask(expression: Expression, memo: ConstEvalMemo): nu
 }
 
 /**
- * Extracts zero-column, evaluation-safe boolean conjuncts guaranteed to be required for
- * `expression` (or `NOT expression` when `negated`) to evaluate to TRUE, using De Morgan's laws
- * over `AND`, `OR`, and `NOT`.
+ * Returns a zero-column boolean expression `P` that MUST evaluate to TRUE whenever `expression`
+ * evaluates to TRUE (if `!negated`) or FALSE (if `negated`), or `null` if no zero-column
+ * necessary condition exists. Sound over arbitrary 3-valued `AND`, `OR`, `NOT`, and `IS TRUE`
+ * nesting (including dead branches like `($2 AND t.id = 1) OR FALSE`, De Morgan forms like
+ * `NOT ($2 OR s.x = 1)`, shared-branch ORs like `($2 AND t.id = 1) OR ($3 AND t.id = 2)`, and
+ * pure zero-column casts/expressions like `$2::boolean`).
  */
-function extractSafeZeroColConjuncts(expression: Expression, negated: boolean): Expression[] {
+function zeroColNecessaryCondition(
+  expression: Expression,
+  negated: boolean,
+  memo: ConstEvalMemo,
+): Expression | null {
   if (
     !expressionHasColumnReference(expression) &&
     !expressionHasVolatileOrSequenceCall(expression) &&
-    !expressionHasSubqueryOrExists(expression) &&
-    isSafeParameterizedLateralExpr(expression)
+    !expressionHasSubqueryOrExists(expression)
   ) {
-    return [
-      negated ? { kind: "not", operand: clonePlanTree(expression) } : clonePlanTree(expression),
-    ];
+    return negated
+      ? { kind: "not", operand: clonePlanTree(expression) }
+      : clonePlanTree(expression);
   }
   if (expression.kind === "not") {
-    return extractSafeZeroColConjuncts(expression.operand, !negated);
+    return zeroColNecessaryCondition(expression.operand, !negated, memo);
+  }
+  if (!negated && expression.kind === "condition" && expression.operator === "IS TRUE") {
+    return zeroColNecessaryCondition(expression.left, false, memo);
   }
   if (
-    expression.kind === "condition" &&
-    expression.operator === "IS TRUE" &&
-    expression.right.kind === "literal" &&
-    expression.right.value === true &&
-    !negated
+    (!negated && expression.kind === "logical" && expression.operator === "and") ||
+    (negated && expression.kind === "logical" && expression.operator === "or")
   ) {
-    return extractSafeZeroColConjuncts(expression.left, false);
+    const left = zeroColNecessaryCondition(expression.left, negated, memo);
+    const right = zeroColNecessaryCondition(expression.right, negated, memo);
+    if (left !== null && right !== null) {
+      return { kind: "logical", operator: "and", left, right };
+    }
+    return left ?? right;
   }
-  if (!negated && expression.kind === "logical" && expression.operator === "and") {
-    return [
-      ...extractSafeZeroColConjuncts(expression.left, false),
-      ...extractSafeZeroColConjuncts(expression.right, false),
-    ];
+  if (
+    (!negated && expression.kind === "logical" && expression.operator === "or") ||
+    (negated && expression.kind === "logical" && expression.operator === "and")
+  ) {
+    const requiredBit = negated ? LATERAL_ON_MAY_FALSE : LATERAL_ON_MAY_TRUE;
+    const leftPossible = (evalLateralOnTruthMask(expression.left, memo) & requiredBit) !== 0;
+    const rightPossible = (evalLateralOnTruthMask(expression.right, memo) & requiredBit) !== 0;
+    if (!leftPossible && !rightPossible) {
+      return { kind: "literal", value: false };
+    }
+    if (!leftPossible) return zeroColNecessaryCondition(expression.right, negated, memo);
+    if (!rightPossible) return zeroColNecessaryCondition(expression.left, negated, memo);
+    const left = zeroColNecessaryCondition(expression.left, negated, memo);
+    const right = zeroColNecessaryCondition(expression.right, negated, memo);
+    if (left !== null && right !== null) {
+      return { kind: "logical", operator: "or", left, right };
+    }
+    return null;
   }
-  if (negated && expression.kind === "logical" && expression.operator === "or") {
-    return [
-      ...extractSafeZeroColConjuncts(expression.left, true),
-      ...extractSafeZeroColConjuncts(expression.right, true),
-    ];
-  }
-  return [];
+  return null;
 }
 
 function expressionHasColumnReference(expression: Expression): boolean {

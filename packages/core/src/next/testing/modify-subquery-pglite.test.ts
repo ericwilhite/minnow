@@ -4612,6 +4612,46 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE $2",
           [-1, true],
         ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR FALSE ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON ($2 AND t.id = 1) OR FALSE ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR ($3 AND t.id = 2) ORDER BY t.id",
+          [-1, false, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR ($3 AND t.id = 2) ORDER BY t.id",
+          [-1, false, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE NOT ($2 OR s.x = 1)",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s WHERE NOT ($2 OR s.x = 1)",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE $2::boolean",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s WHERE $2::boolean",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE $2::boolean",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE COALESCE($2, FALSE)",
+          [-1, null],
+        ],
       ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -4686,6 +4726,16 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         negNotNullCode = (error as { sqlState?: string }).sqlState ?? "ERR";
       }
       expect(negNotNullCode).toBe("2201W");
+      // DELETE with LEFT JOIN LATERAL ... ON ($2 AND t.id = 1) OR FALSE and [-1, false] must
+      // delete all 3 rows, matching PostgreSQL.
+      await db.execute("CREATE TABLE w2 (id INTEGER PRIMARY KEY, v INTEGER)");
+      await db.execute("INSERT INTO w2 VALUES (1, 10), (2, 20), (3, 30)");
+      const delRes = await db.execute(
+        "DELETE FROM w2 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR FALSE) RETURNING id",
+        [-1, false],
+      );
+      expect(delRes.rowCount).toBe(3);
+      expect(await executeObjects(db, "SELECT id FROM w2")).toEqual([]);
       const unsupportedLateral: ReadonlyArray<
         readonly [string, ReadonlyArray<number | string | null>]
       > = [
