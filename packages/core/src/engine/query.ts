@@ -3841,6 +3841,8 @@ function copyMergedJoinColumns(source: object, target: object): void {
 const lateralColumnAliased = new WeakSet();
 const anonymousExpressionItems = new WeakSet();
 const resolvedOrderTargets = new WeakSet();
+const nonOutputOrderColumns = new WeakSet<Expression>();
+const groupingMaskLiterals = new WeakSet<Expression>();
 const explicitOrderDirections = new WeakSet();
 const unboundedVarcharNodes = new WeakSet();
 const orderVisibleAliases = new WeakMap<object, string>();
@@ -3863,6 +3865,10 @@ export function isResolvedOrderTarget(expression: Expression): boolean {
 
 export function markResolvedOrderTarget(expression: Expression): void {
   resolvedOrderTargets.add(expression);
+}
+
+export function isNonOutputOrderColumn(expression: Expression): boolean {
+  return nonOutputOrderColumns.has(expression);
 }
 
 export function hasExplicitOrderDirection(order: object): boolean {
@@ -9352,29 +9358,95 @@ function sourceEffectiveColumns(
   return baseCols.map((col, index) => source.columnAliases?.[index] ?? col);
 }
 
-function uniqueSourceColumnOwner(
-  sources: readonly TableSource[],
+interface SourceColumnOwnership {
+  readonly ownerOf: (column: string) => string | undefined;
+  readonly ambiguous: ReadonlySet<string>;
+  readonly known: ReadonlySet<string>;
+  readonly allKnown: boolean;
+}
+
+function sourceColumnOwnership(
+  base: TableSource,
+  joins: readonly JoinPlan[],
   columnsOf?: (tableName: string) => readonly string[] | undefined,
-): ((column: string) => string | undefined) | undefined {
-  if (sources.length === 0) return undefined;
-  if (sources.length === 1) {
-    const only = sources[0];
-    if (only === undefined || isNoFromSource(only)) return undefined;
-    return () => only.alias;
-  }
+): SourceColumnOwnership | undefined {
   const lookupCols = columnsOf ?? ((): undefined => undefined);
+  if (joins.length === 0) {
+    if (isNoFromSource(base)) return undefined;
+    const cols = sourceEffectiveColumns(base, lookupCols);
+    const ambiguous = new Set<string>();
+    const known = new Set<string>();
+    if (cols !== undefined) {
+      for (const col of cols) {
+        const sep = col.indexOf(NUL);
+        const name = sep > 0 ? col.slice(0, sep) : col;
+        if (known.has(name)) ambiguous.add(name);
+        else known.add(name);
+      }
+    }
+    return {
+      ownerOf: (column: string) => (ambiguous.has(column) ? undefined : base.alias),
+      ambiguous,
+      known,
+      allKnown: cols !== undefined,
+    };
+  }
+  const baseCols = sourceEffectiveColumns(base, lookupCols);
+  if (baseCols === undefined) return undefined;
   const ownerByColumn = new Map<string, string | null>();
-  for (const source of sources) {
-    const cols = sourceEffectiveColumns(source, lookupCols);
-    if (cols === undefined) return undefined;
-    for (const col of cols) {
-      const sep = col.indexOf(NUL);
-      const name = sep > 0 ? col.slice(0, sep) : col;
-      if (!ownerByColumn.has(name)) ownerByColumn.set(name, source.alias);
-      else ownerByColumn.set(name, null);
+  const ambiguous = new Set<string>();
+  const known = new Set<string>();
+  for (const col of baseCols) {
+    const sep = col.indexOf(NUL);
+    const name = sep > 0 ? col.slice(0, sep) : col;
+    if (known.has(name)) {
+      ownerByColumn.set(name, null);
+      ambiguous.add(name);
+    } else {
+      known.add(name);
+      ownerByColumn.set(name, base.alias);
     }
   }
-  return (column: string) => ownerByColumn.get(column) ?? undefined;
+  for (const join of joins) {
+    const rightCols = sourceEffectiveColumns(join, lookupCols);
+    if (rightCols === undefined) return undefined;
+    const rightCounts = new Map<string, number>();
+    for (const col of rightCols) {
+      const sep = col.indexOf(NUL);
+      const name = sep > 0 ? col.slice(0, sep) : col;
+      rightCounts.set(name, (rightCounts.get(name) ?? 0) + 1);
+    }
+    const mergedNames =
+      join.using !== undefined
+        ? new Set(join.using)
+        : join.natural === true
+          ? new Set([...rightCounts.keys()].filter((name) => known.has(name)))
+          : new Set<string>();
+    for (const [name, count] of rightCounts) {
+      if (mergedNames.has(name) && count === 1 && !ambiguous.has(name)) {
+        known.add(name);
+        if (join.full === true || (join.kind !== "inner" && join.kind !== "left")) {
+          ownerByColumn.set(name, null);
+        }
+        // Under INNER or LEFT USING/NATURAL (and mirrored RIGHT joins), PostgreSQL defines
+        // the merged column as the left side's column, so ownerByColumn keeps its left owner.
+      } else {
+        if (known.has(name) || count > 1) {
+          ownerByColumn.set(name, null);
+          ambiguous.add(name);
+        } else {
+          ownerByColumn.set(name, join.alias);
+        }
+        known.add(name);
+      }
+    }
+  }
+  return {
+    ownerOf: (column: string) => ownerByColumn.get(column) ?? undefined,
+    ambiguous,
+    known,
+    allKnown: true,
+  };
 }
 
 function normalizeBlockGroupingExpr(
@@ -15222,6 +15294,8 @@ interface SelectBlockParts {
   groupingSets?: Expression[][];
   /** GROUP BY ordinals and aliases are already resolved (resolveGroupByReferences). */
   groupByResolved?: true;
+  /** ORDER BY integer ordinals are already resolved (resolveOrderByOrdinals). */
+  orderByOrdinalsResolved?: true;
 }
 
 /**
@@ -15258,7 +15332,8 @@ function desugarGroupingSets(
   }
   const sources = [blockParts.base, ...blockParts.joins];
   const sourceAliases = new Set(sources.map((source) => source.alias));
-  const ownerOf = uniqueSourceColumnOwner(sources, columnsOf);
+  const ownership = sourceColumnOwnership(blockParts.base, blockParts.joins, columnsOf);
+  const ownerOf = ownership?.ownerOf;
   const sigOfNormalized = (expression: Expression): string =>
     signatureOf(normalizeBlockGroupingExpr(expression, ownerOf, sourceAliases));
   const universe = new Set(sets.flat().map(signatureOf));
@@ -15556,14 +15631,13 @@ function desugarGroupingSets(
           const inSet = setSignatures.has(signature) || setNormalized.has(normSig);
           mask = mask * 2 + (inSet ? 0 : 1);
         }
-        // MIN over the constant, not the bare constant: the mask is the same either way, and
-        // being an aggregate keeps the member block grouped. A literal-only select list over
-        // the empty grouping set would otherwise degenerate into one row per input row.
-        return {
-          kind: "call",
-          name: "MIN",
-          arguments: [{ kind: "literal", value: mask }],
-        };
+        // Emit the bare integer constant mask rather than MIN(mask): MIN(mask) evaluates to
+        // NULL over empty input (`WHERE false`), whereas PostgreSQL returns the integer mask
+        // for the empty grouping set. Empty grouping sets without another aggregate stay
+        // grouped via the synthetic `HAVING COUNT(*) >= 0` predicate below.
+        const literal: Expression = { kind: "literal", value: mask };
+        groupingMaskLiterals.add(literal);
+        return literal;
       }
       return mapChildExpressions(expression, resolveGrouping);
     };
@@ -16069,9 +16143,9 @@ function unifyBlockGroupedReferences(
   parts: SelectBlockParts,
   columnsOf?: (tableName: string) => readonly string[] | undefined,
 ): SelectBlockParts {
+  const ownership = sourceColumnOwnership(parts.base, parts.joins, columnsOf);
+  if (ownership === undefined) return parts;
   const sources = [parts.base, ...parts.joins];
-  const ownerOf = uniqueSourceColumnOwner(sources, columnsOf);
-  if (ownerOf === undefined) return parts;
   const sourceAliases = new Set(sources.map((source) => source.alias));
   return unifyGroupedReferences(parts, (expression) => {
     const colParts = columnExprParts(expression);
@@ -16081,7 +16155,7 @@ function unifyBlockGroupedReferences(
         ? `${colParts.qualifier}\0${colParts.column}`
         : undefined;
     }
-    const owner = ownerOf(colParts.column);
+    const owner = ownership.ownerOf(colParts.column);
     return owner === undefined ? undefined : `${owner}\0${colParts.column}`;
   });
 }
@@ -16098,26 +16172,25 @@ export function unifyPlanGroupedReferences(
   const sources = [plan.base, ...plan.joins];
   const aliases = new Set(sources.map((source) => source.alias));
   let columnsBySource: Map<string, readonly string[]> | undefined;
-  let columnSetsBySource: Map<string, ReadonlySet<string>> | undefined;
-  const loadColumns = (): {
-    bySource: Map<string, readonly string[]>;
-    setsBySource: Map<string, ReadonlySet<string>>;
-  } => {
-    if (columnsBySource === undefined || columnSetsBySource === undefined) {
-      columnsBySource = new Map(
-        sources.map((source) => [source.alias, sourceWildcardColumns(source, columnsOf) ?? []]),
-      );
-      columnSetsBySource = new Map(
-        [...columnsBySource.entries()].map(([alias, cols]) => [alias, new Set(cols)]),
-      );
+  let ownership: SourceColumnOwnership | undefined;
+  let ownershipLoaded = false;
+  const loadColumns = (): Map<string, readonly string[]> => {
+    columnsBySource ??= new Map(
+      sources.map((source) => [source.alias, sourceEffectiveColumns(source, columnsOf) ?? []]),
+    );
+    return columnsBySource;
+  };
+  const loadOwnership = (): SourceColumnOwnership | undefined => {
+    if (!ownershipLoaded) {
+      ownership = sourceColumnOwnership(plan.base, plan.joins, columnsOf);
+      ownershipLoaded = true;
     }
-    return { bySource: columnsBySource, setsBySource: columnSetsBySource };
+    return ownership;
   };
   return unifyGroupedReferences(plan, (expression) => {
     const field = rowFieldSource(expression);
     if (field !== undefined) {
-      const { bySource } = loadColumns();
-      const colName = bySource.get(field.qualifier)?.[field.ordinal];
+      const colName = loadColumns().get(field.qualifier)?.[field.ordinal];
       return colName === undefined ? undefined : `${field.qualifier}\0${colName}`;
     }
     const colParts = columnExprParts(expression);
@@ -16127,13 +16200,7 @@ export function unifyPlanGroupedReferences(
         ? `${colParts.qualifier}\0${colParts.column}`
         : undefined;
     }
-    const { setsBySource } = loadColumns();
-    let owner: string | undefined;
-    for (const [alias, columns] of setsBySource) {
-      if (!columns.has(colParts.column)) continue;
-      if (owner !== undefined) return undefined;
-      owner = alias;
-    }
+    const owner = loadOwnership()?.ownerOf(colParts.column);
     return owner === undefined ? undefined : `${owner}\0${colParts.column}`;
   });
 }
@@ -16531,14 +16598,16 @@ function lowerSelectBlock(
       groupByResolved: true,
     };
   }
+  if (parts.orderByOrdinalsResolved !== true) {
+    parts = {
+      ...parts,
+      orderBy: resolveOrderByOrdinals(parts.orderBy, parts.select),
+      orderByOrdinalsResolved: true,
+    };
+  }
   parts = {
     ...parts,
-    orderBy: resolveOrderQualifiers(
-      resolveOrderByOrdinals(parts.orderBy, parts.select),
-      parts.select,
-      parts.base,
-      parts.joins,
-    ),
+    orderBy: resolveOrderQualifiers(parts.orderBy, parts.select, parts.base, parts.joins),
   };
   parts = unifyBlockGroupedReferences(parts, columnsOf);
   // Typed lowering has a native FULL join; only the shipped execution path needs its UNION desugar.
@@ -16548,8 +16617,9 @@ function lowerSelectBlock(
   if (parts.groupingSets !== undefined && parts.groupingSets.length > 0) {
     const sources = [parts.base, ...parts.joins];
     const sourceAliases = new Set(sources.map((source) => source.alias));
-    const ownerOf = uniqueSourceColumnOwner(sources, columnsOf);
-    if (columnsOf === undefined && parts.joins.length > 0 && ownerOf === undefined) {
+    const ownership = sourceColumnOwnership(parts.base, parts.joins, columnsOf);
+    const ownerOf = ownership?.ownerOf;
+    if (columnsOf === undefined && parts.joins.length > 0 && ownership === undefined) {
       return pendingSelectBlock(parts);
     }
     const sourceByAlias = new Map(sources.map((source) => [source.alias, source]));
@@ -16590,6 +16660,26 @@ function lowerSelectBlock(
         return pendingSelectBlock(parts);
       }
     }
+    // PostgreSQL analyzes GROUP BY before ORDER BY: an ambiguous unqualified column in
+    // GROUPING SETS / ROLLUP / CUBE must raise 42702 before ORDER BY checks raise 42803.
+    if (ownership !== undefined && ownership.ambiguous.size > 0) {
+      const checkGroupingAmbiguous = (expr: Expression): void => {
+        if (expr.kind === "column") {
+          const colParts = columnExprParts(expr);
+          if (
+            colParts !== undefined &&
+            colParts.qualifier === undefined &&
+            ownership.ambiguous.has(colParts.column)
+          ) {
+            throw new TypeError(`column reference "${colParts.column}" is ambiguous`);
+          }
+          return;
+        }
+        if (expr.kind === "subquery" || expr.kind === "exists") return;
+        for (const child of childExpressions(expr)) checkGroupingAmbiguous(child);
+      };
+      for (const expr of parts.groupingSets.flat()) checkGroupingAmbiguous(expr);
+    }
     const universe = new Set<string>();
     for (const expr of parts.groupingSets.flat()) {
       universe.add(encodeQueryIdentity(expr));
@@ -16614,26 +16704,31 @@ function lowerSelectBlock(
         if (colParts === undefined) return "ok";
         if (colParts.qualifier === undefined) {
           if (isTopLevel && selectAliases.has(colParts.column)) return "ok";
-          const mergedUsing = new Set(parts.joins.flatMap((join) => join.using ?? []));
-          const hasNatural = parts.joins.some((join) => join.natural === true);
+          if (ownership !== undefined) {
+            if (ownership.ambiguous.has(colParts.column)) {
+              throw new TypeError(`column reference "${colParts.column}" is ambiguous`);
+            }
+            if (ownership.known.has(colParts.column)) {
+              throw new TypeError(`Selected column must appear in GROUP BY: ${colParts.column}`);
+            }
+            if (!ownership.allKnown) return "defer";
+            throw new TypeError(`column "${colParts.column}" does not exist`);
+          }
           let hasUnknown = false;
-          let matchCount = 0;
+          let exists = false;
           for (const source of sources) {
             const cols = sourceEffectiveColumns(source, lookupCols);
             if (cols === undefined) hasUnknown = true;
-            else {
-              for (const col of cols) {
-                const sep = col.indexOf(NUL);
-                const name = sep > 0 ? col.slice(0, sep) : col;
-                if (name === colParts.column) matchCount += 1;
-              }
+            else if (
+              cols.some(
+                (c) => (c.includes(NUL) ? c.slice(0, c.indexOf(NUL)) : c) === colParts.column,
+              )
+            ) {
+              exists = true;
             }
           }
-          if (matchCount === 0 && hasUnknown) return "defer";
-          if (matchCount === 0) throw new TypeError(`column "${colParts.column}" does not exist`);
-          if (matchCount > 1 && !mergedUsing.has(colParts.column) && !hasNatural) {
-            throw new TypeError(`column reference "${colParts.column}" is ambiguous`);
-          }
+          if (!exists && hasUnknown) return "defer";
+          if (!exists) throw new TypeError(`column "${colParts.column}" does not exist`);
           throw new TypeError(`Selected column must appear in GROUP BY: ${colParts.column}`);
         }
         const source = sourceByAlias.get(colParts.qualifier);
@@ -17785,7 +17880,7 @@ function assembleOrderByExpressionBlock(
     if (!orderNeedsHiddenColumn(order.expression, parts)) continue;
     // A bare literal is almost always a SQL ordinal (ORDER BY 2); sorting by a constant would
     // silently do nothing. Valid ordinals have already resolved; a remaining literal is invalid.
-    if (order.expression.kind === "literal") {
+    if (order.expression.kind === "literal" && !groupingMaskLiterals.has(order.expression)) {
       throw new TypeError("ORDER BY position is outside the select list");
     }
   }
@@ -18012,6 +18107,65 @@ export function validateLimit(limit: number): number {
  * the count has to match; a wildcard has no names to replace until its input schema is known,
  * which is later than this.
  */
+function remapRenamedOrderBy(
+  block: CompiledQuery,
+  oldSelect: readonly SelectItem[],
+  newSelect: readonly SelectItem[],
+): void {
+  if (block.orderBy.length === 0) return;
+  const baseAliasOf = (alias: string): string => {
+    const sep = alias.indexOf(NUL);
+    return sep > 0 ? alias.slice(0, sep) : alias;
+  };
+  block.orderBy = block.orderBy.map((order) => {
+    const expr = order.expression;
+    if (expr.kind !== "column") return order;
+    if (isResolvedOrderTarget(expr)) {
+      const idx = oldSelect.findIndex((item) => item.alias === expr.reference);
+      if (idx === -1) return order;
+      const nextAlias = newSelect[idx]?.alias;
+      if (nextAlias === undefined || nextAlias === expr.reference) return order;
+      const rewritten: Expression = { kind: "column", reference: nextAlias };
+      resolvedOrderTargets.add(rewritten);
+      if (nextAlias.includes(".")) rememberIdentifierSource(rewritten, [nextAlias], [true]);
+      return { ...order, expression: rewritten };
+    }
+    if (isMinted(expr.reference)) return order;
+    const colParts = columnExprParts(expr);
+    if (colParts === undefined || colParts.qualifier !== undefined) return order;
+    const oldIndices: number[] = [];
+    oldSelect.forEach((item, idx) => {
+      if (!isAnonymousExpressionItem(item) && baseAliasOf(item.alias) === colParts.column) {
+        oldIndices.push(idx);
+      }
+    });
+    if (oldIndices.length === 0) {
+      nonOutputOrderColumns.add(expr);
+      return order;
+    }
+    if (oldIndices.length > 1) {
+      const firstItem = oldSelect[oldIndices[0] ?? 0];
+      const firstSig =
+        firstItem !== undefined ? encodeQueryIdentity(firstItem.expression) : undefined;
+      const allSame =
+        firstSig !== undefined &&
+        oldIndices.every((idx) => {
+          const candidate = oldSelect[idx];
+          return candidate !== undefined && encodeQueryIdentity(candidate.expression) === firstSig;
+        });
+      if (!allSame) {
+        throw new TypeError(`ORDER BY "${colParts.column}" is ambiguous`);
+      }
+    }
+    const nextAlias = newSelect[oldIndices[0] ?? 0]?.alias;
+    if (nextAlias === undefined) return order;
+    const rewritten: Expression = { kind: "column", reference: nextAlias };
+    resolvedOrderTargets.add(rewritten);
+    if (nextAlias.includes(".")) rememberIdentifierSource(rewritten, [nextAlias], [true]);
+    return { ...order, expression: rewritten };
+  });
+}
+
 function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], name: string): void {
   // Set-operation output names come from the first member. Its width may itself be pending on a
   // wildcard, so preserve the alias list on the compound until all members have schema-bound.
@@ -18021,7 +18175,9 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
       block.pendingOutputAliases = { columns: [...columns], sourceName: name };
       return;
     }
+    const oldSelect = first.select;
     renameBlockOutputs(first, columns, name);
+    remapRenamedOrderBy(block, oldSelect, first.select);
     return;
   }
   if (block.pendingSelectShape !== undefined) {
@@ -18039,15 +18195,26 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
       `CTE ${name} declares ${String(columns.length)} columns but selects ${String(block.select.length)}`,
     );
   }
-  block.select = block.select.map((item, index) =>
-    rowSelectItem(
+  const oldSelect = block.select;
+  const seenAliases = new Set<string>();
+  block.select = oldSelect.map((item, index) => {
+    const base = columns[index] ?? item.alias;
+    let uniqueAlias = base;
+    if (seenAliases.has(uniqueAlias)) {
+      let suffix = 2;
+      while (seenAliases.has(numbered(base, suffix))) suffix += 1;
+      uniqueAlias = numbered(base, suffix);
+    }
+    seenAliases.add(uniqueAlias);
+    return rowSelectItem(
       item,
       {
-        alias: columns[index] ?? item.alias,
+        alias: uniqueAlias,
       },
-      columns[index] ?? item.alias,
-    ),
-  );
+      base,
+    );
+  });
+  remapRenamedOrderBy(block, oldSelect, block.select);
 }
 
 /**

@@ -24,6 +24,7 @@ import {
   isAggregateCall,
   hasDeferredDistinctOrderError,
   isAnonymousExpressionItem,
+  isNonOutputOrderColumn,
   isResolvedOrderTarget,
   markAnonymousExpressionItem,
   orderVisibleOriginalAlias,
@@ -1165,9 +1166,11 @@ function lowerBlockBody(
         expression.kind === "column" &&
         (isResolvedOrderTarget(expression) ||
           isMinted(expression.reference) ||
-          select.some(
-            (item) => !isAnonymousExpressionItem(item) && baseAlias(item) === expression.reference,
-          ));
+          (!isNonOutputOrderColumn(expression) &&
+            select.some(
+              (item) =>
+                !isAnonymousExpressionItem(item) && baseAlias(item) === expression.reference,
+            )));
       if (!isOutputTarget) lowerExpression(expression, scope, state);
     }
   }
@@ -1387,7 +1390,11 @@ function lowerBlockBody(
           idSource !== undefined
             ? idSource.parts.length === 1
             : !expression.reference.includes(".");
-        if (isUnqualified && rowFieldSource(expression) === undefined) {
+        if (
+          isUnqualified &&
+          rowFieldSource(expression) === undefined &&
+          !isNonOutputOrderColumn(expression)
+        ) {
           const matches: number[] = [];
           for (let i = 0; i < select.length; i++) {
             const item = select[i];
