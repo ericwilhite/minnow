@@ -36,6 +36,7 @@ import {
   mergeJoinColumns,
   blockHasSubqueries,
   prepareColumnarShape,
+  transparentProjectionSource,
 } from "../../engine/query.js";
 import {
   optimizeNativePlan,
@@ -297,25 +298,20 @@ function assertNoRankedLateralOverViews(
     for (const child of childExpressions(expression)) visitExpr(child);
   };
   const visitBlock = (block: CompiledQuery): void => {
-    if (
-      block.limitValidationParameters !== undefined ||
-      block.offsetValidationParameters !== undefined
-    ) {
-      state.hasRankedLateral = true;
-    }
     for (const source of [block.base, ...block.joins]) {
       if (source.table.startsWith(LATERAL_RANKED_PREFIX)) {
         state.hasRankedLateral = true;
       }
-      if (
-        source.lateral === true &&
-        source.derived !== undefined &&
-        (source.derived.limit !== undefined ||
-          source.derived.offset !== undefined ||
-          source.derived.limitParameter !== undefined ||
-          source.derived.offsetParameter !== undefined)
-      ) {
-        state.hasRankedLateral = true;
+      if (source.lateral === true && source.derived !== undefined) {
+        const inner = transparentProjectionSource(source.derived)?.inner ?? source.derived;
+        if (
+          inner.limit !== undefined ||
+          inner.offset !== undefined ||
+          inner.limitParameter !== undefined ||
+          inner.offsetParameter !== undefined
+        ) {
+          state.hasRankedLateral = true;
+        }
       }
       if (
         source.derived === undefined &&

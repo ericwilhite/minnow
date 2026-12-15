@@ -16361,6 +16361,7 @@ function bindPendingSelectShapesInternal(
 
   const carryPlanFlags = (from: CompiledQuery, to: CompiledQuery): void => {
     if (recordDeclaredTypes) copyCatalogDeclarations(from, to);
+    copyLateralColumnAliases(from, to);
     for (const key of [
       "parameterCount",
       "usesStatementDatetime",

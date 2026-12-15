@@ -4594,6 +4594,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("INSERT INTO mix_u VALUES (1, 9007199254740992), (2, 9007199254740993)");
       await db.execute("CREATE VIEW v_seq AS SELECT id, nextval('seq') AS x FROM t");
       await db.execute("CREATE VIEW v_div AS SELECT id, 1 / (id - 1) AS x FROM t");
+      await db.execute("CREATE VIEW v_ids AS SELECT id FROM t");
+      // Ordinary correlated scalar subquery over a view with parameterized LIMIT must still work.
+      const scalarViewRes = await db.execute(
+        "SELECT (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) AS id FROM v_ids a ORDER BY a.id",
+        [1],
+      );
+      expect(
+        Array.from({ length: scalarViewRes.rowCount }, (_, r) => resultCell(scalarViewRes, r, 0)),
+      ).toEqual([1, 2, 3]);
       expect(await executeObjects(db, "SELECT length(pat)::int AS n FROM pat_u")).toEqual([
         { n: 2 },
       ]);
@@ -4639,6 +4648,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_div b WHERE b.id = a.id LIMIT $1) s",
           [0],
+        ],
+        [
+          "SELECT s.* FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_div b WHERE b.id = a.id ORDER BY b.id LIMIT 0) s",
+          [],
+        ],
+        [
+          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.* FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
+          [1],
         ],
         [
           "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id, b.v FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
