@@ -61,6 +61,8 @@ export type ScalarExpr =
       readonly input: ScalarExpr;
       readonly type: PhysicalType;
       readonly assignment?: true;
+      /** Internal: cast inserted by implicit coercion (not an explicit SQL CAST/::). */
+      readonly implicit?: true;
       /** Private executor proof: canonical JSONB bytes can transfer as TEXT. Recomputed at preparation. */
       readonly jsonCanonical?: true;
     }

@@ -2321,6 +2321,17 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > b.id + 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v::bigint > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::bigint > 0 AND b.v::bigint > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      // R98 cases: IN NULL skipping, multiplicative large NOT IN (200 elems), general expr
+      // RangeQuery grouping (abs/add/implicit int4->int8), and case-invariant ILIKE prefix.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,NULL) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      `UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v NOT IN (${Array.from({ length: 199 }, (_, i) => i + 11).join(",")}) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v`,
+      `UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v NOT IN (${Array.from({ length: 200 }, (_, i) => i + 11).join(",")}) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v`,
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE abs(b.v) > 0 AND abs(b.v) > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v + 1 > 0 AND b.v + 1 > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > 1::bigint AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > 1.5 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::text ILIKE '1%' AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::text ILIKE 'a%' AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2642,6 +2653,19 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27) AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      // R98 cases: nested derived-table LIMIT 0 / OFFSET 0 / OFFSET 1 inside NOT EXISTS.
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT * FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE LIMIT 0) u) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT * FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE OFFSET 0) u) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT * FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE OFFSET 1) u) RETURNING v",
       ],
     ] as const) {
       await pg.exec(

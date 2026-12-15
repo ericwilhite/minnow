@@ -7095,6 +7095,7 @@ function runPureConstantValidation(
     for (;;) {
       switch (cur.op) {
         case "limit":
+          if (crossedTargetProject) return false;
           if (
             cur.offset !== null ||
             (cur.limit !== null && cur.limit.kind === "const" && cur.limit.value === 0)
@@ -7104,6 +7105,7 @@ function runPureConstantValidation(
           cur = cur.input;
           continue;
         case "sort":
+          if (crossedTargetProject) return false;
           if (
             cur.offset !== null ||
             (cur.limit !== null && cur.limit.kind === "const" && cur.limit.value === 0)
@@ -7127,9 +7129,11 @@ function runPureConstantValidation(
         case "aggregate":
           return cur.aggregates.length > 0;
         case "window":
-        case "setOp":
           return true;
+        case "setOp":
+          return !crossedTargetProject;
         case "distinct":
+          if (crossedTargetProject) return false;
           cur = cur.input;
           continue;
         default:

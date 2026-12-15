@@ -2944,42 +2944,107 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
   };
   const isPseudoConstant = (expr: ScalarExpr): boolean =>
     !hasColumnRef(expr) && !exprMayBeVolatile(expr);
-  const rangeKeyOf = (expr: ScalarExpr): string | null => {
-    if (expr.op === "column") return `c:${String(expr.index)}`;
-    if (expr.op === "cast") {
-      const inner = rangeKeyOf(expr.input);
-      if (inner === null) return null;
-      const tag =
-        expr.type.kind === "int32"
-          ? `int${String(expr.type.bits)}`
-          : expr.type.kind === "decimal"
-            ? `dec(${String(expr.type.precision)},${String(expr.type.scale)})`
-            : expr.type.kind === "text" && expr.type.maxLength !== undefined
-              ? `text(${String(expr.type.maxLength)})`
-              : expr.type.kind;
-      return `cast:${tag}(${inner})`;
-    }
-    return null;
+  const typeTag = (t: ScalarExpr["type"]): string =>
+    t.kind === "int32"
+      ? `int${String(t.bits)}`
+      : t.kind === "decimal"
+        ? `dec(${String(t.precision)},${String(t.scale)})`
+        : t.kind === "text" && t.maxLength !== undefined
+          ? `text(${String(t.maxLength)})`
+          : t.kind;
+  const isCrossTypeImplicitCast = (from: ScalarExpr["type"], to: ScalarExpr["type"]): boolean => {
+    const isInt = (k: string) => k === "int32" || k === "int64";
+    const isFlt = (k: string) => k === "float32" || k === "float64";
+    return (
+      (isInt(from.kind) && isInt(to.kind)) ||
+      (isFlt(from.kind) && isFlt(to.kind)) ||
+      (from.kind === "date" && to.kind === "timestamp")
+    );
   };
-  const likeSelectivity = (pattern: string, escape: string | null, usePrefix: boolean): number => {
+  const isNullLiteralExpr = (expr: ScalarExpr): boolean =>
+    expr.op === "literal" &&
+    expr.value.validity !== null &&
+    ((expr.value.validity[0] ?? 0) & 1) === 0;
+  const literalKey = (expr: Extract<ScalarExpr, { op: "literal" }>): string => {
+    if (isNullLiteralExpr(expr)) return `null:${typeTag(expr.type)}`;
+    const d = expr.value.data;
+    switch (d.layout) {
+      case "i32":
+      case "f32":
+      case "f64":
+      case "bool":
+        return `lit:${typeTag(expr.type)}:${String(d.values[0])}`;
+      case "int64":
+        return `lit:${typeTag(expr.type)}:${String(d.values.values[0])}`;
+      case "varlen": {
+        const s = d.offsets[0] ?? 0;
+        const e = d.offsets[1] ?? s;
+        return `lit:${typeTag(expr.type)}:${JSON.stringify(new TextDecoder().decode(d.bytes.subarray(s, e)))}`;
+      }
+      default:
+        return `lit:${typeTag(expr.type)}`;
+    }
+  };
+  const exprKey = (expr: ScalarExpr): string => {
+    switch (expr.op) {
+      case "column":
+        return `c:${String(expr.index)}`;
+      case "param":
+        return `p:${String(expr.slot)}`;
+      case "literal":
+        return literalKey(expr);
+      case "cast":
+        if (expr.implicit === true && isCrossTypeImplicitCast(expr.input.type, expr.type)) {
+          return exprKey(expr.input);
+        }
+        return `cast:${typeTag(expr.type)}(${exprKey(expr.input)})`;
+      case "call":
+        return `call:${expr.fn}(${expr.args.map(exprKey).join(",")})`;
+      case "not":
+        return `not(${exprKey(expr.arg)})`;
+      case "isNull":
+        return `isNull:${expr.negated ? "1" : "0"}(${exprKey(expr.arg)})`;
+      case "compare":
+        return `cmp:${expr.cmp}(${exprKey(expr.left)},${exprKey(expr.right)})`;
+      case "distinctFrom":
+        return `df:${expr.negated ? "1" : "0"}(${exprKey(expr.left)},${exprKey(expr.right)})`;
+      case "and":
+      case "or":
+        return `${expr.op}(${expr.args.map(exprKey).join(",")})`;
+      case "inList":
+        return `in:${expr.negated ? "1" : "0"}(${exprKey(expr.arg)};${expr.list.map(exprKey).join(",")})`;
+      case "like":
+        return `like:${expr.mode}:${expr.negated ? "1" : "0"}(${exprKey(expr.arg)},${exprKey(expr.pattern)})`;
+      case "case":
+        return `case(${expr.branches.map((b) => `${exprKey(b.when)}=>${exprKey(b.then)}`).join(",")};${expr.otherwise === null ? "" : exprKey(expr.otherwise)})`;
+    }
+  };
+  const rangeKeyOf = (expr: ScalarExpr): string | null =>
+    hasColumnRef(expr) && !exprMayBeVolatile(expr) ? exprKey(expr) : null;
+  const likeSelectivity = (
+    pattern: string,
+    escape: string | null,
+    caseInsensitive: boolean,
+  ): number => {
     const esc = escape ?? "\\";
     let sel = 1;
     let pos = 0;
-    if (usePrefix) {
-      let hasPrefix = false;
-      while (pos < pattern.length) {
-        const ch = pattern[pos];
-        if (ch === esc && pos + 1 < pattern.length) {
-          hasPrefix = true;
-          pos += 2;
-          continue;
-        }
-        if (ch === "%" || ch === "_") break;
+    let hasPrefix = false;
+    while (pos < pattern.length) {
+      const ch = pattern[pos] ?? "";
+      if (ch === esc && pos + 1 < pattern.length) {
+        const escaped = pattern[pos + 1] ?? "";
+        if (caseInsensitive && escaped.toLowerCase() !== escaped.toUpperCase()) break;
         hasPrefix = true;
-        pos += 1;
+        pos += 2;
+        continue;
       }
-      if (hasPrefix) sel *= DEFAULT_MATCH_SEL;
+      if (ch === "%" || ch === "_") break;
+      if (caseInsensitive && ch.toLowerCase() !== ch.toUpperCase()) break;
+      hasPrefix = true;
+      pos += 1;
     }
+    if (hasPrefix) sel *= DEFAULT_MATCH_SEL;
     while (pos < pattern.length && (pattern[pos] === "%" || pattern[pos] === "_")) {
       pos += 1;
     }
@@ -3037,8 +3102,18 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
         return expr.negated ? 1 - DEFAULT_UNK_SEL : DEFAULT_UNK_SEL;
       case "inList": {
         const eqSel = isUniqueCol(colIndexOf(expr.arg)) ? 1 / PG_DEFAULT_ROWS : DEFAULT_EQ_SEL;
-        const matchSel = Math.min(1, expr.list.length * eqSel);
-        return expr.negated ? 1 - matchSel : matchSel;
+        let nonNullCount = 0;
+        let hasNull = false;
+        for (const item of expr.list) {
+          if (isNullLiteralExpr(item)) hasNull = true;
+          else nonNullCount += 1;
+        }
+        const sumSel = nonNullCount * eqSel;
+        if (expr.negated) {
+          if (hasNull) return 0;
+          return sumSel < 1 ? 1 - sumSel : Math.pow(1 - eqSel, nonNullCount);
+        }
+        return sumSel < 1 ? sumSel : 1 - Math.pow(1 - eqSel, nonNullCount);
       }
       case "like": {
         let matchSel = DEFAULT_MATCH_SEL;
@@ -3053,7 +3128,7 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
           const pattern = new TextDecoder().decode(
             expr.pattern.value.data.bytes.subarray(start, end),
           );
-          matchSel = likeSelectivity(pattern, expr.escape, expr.mode === "like");
+          matchSel = likeSelectivity(pattern, expr.escape, expr.mode === "ilike");
         }
         return expr.negated ? 1 - matchSel : matchSel;
       }

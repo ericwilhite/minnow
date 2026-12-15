@@ -534,10 +534,15 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
   }
 }
 
-function castTo(expr: ScalarExpr, type: PhysicalType, assignment = false): ScalarExpr {
-  return assignment
-    ? { op: "cast", input: expr, type, assignment: true }
-    : { op: "cast", input: expr, type };
+function castTo(
+  expr: ScalarExpr,
+  type: PhysicalType,
+  assignment = false,
+  implicit = false,
+): ScalarExpr {
+  if (assignment) return { op: "cast", input: expr, type, assignment: true };
+  if (implicit) return { op: "cast", input: expr, type, implicit: true };
+  return { op: "cast", input: expr, type };
 }
 
 /**
@@ -634,7 +639,7 @@ export function coerce(
       return { expr: floatLiteral(Number(value), type), nullable: false, big: false };
   }
   return {
-    expr: castTo(typed.expr, type, context === "assignment"),
+    expr: castTo(typed.expr, type, context === "assignment", context === "implicit"),
     nullable: typed.nullable,
     big,
   };
