@@ -5285,6 +5285,99 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ["SELECT 1::numeric AS x, '1'::numeric AS x ORDER BY x", []],
         ["SELECT v AS x, id AS x FROM qv ORDER BY x, missing", []],
         ["SELECT v AS x, id AS x FROM qv ORDER BY missing, x", []],
+        // Semantic subquery ORDER BY equivalence (qualified refs, redundant/non-redundant casts, varchar vs text, resname FigureColname)
+        [
+          "SELECT (SELECT v FROM qv LIMIT 1) AS x, (SELECT qv.v FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT EXISTS(SELECT v FROM qv) AS x, EXISTS(SELECT qv.v FROM qv) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT o.id IN (SELECT v FROM qv) AS x, o.id IN (SELECT qv.v FROM qv) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT o.id = ANY (SELECT v FROM qv) AS x, o.id = ANY (SELECT qv.v FROM qv) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv WHERE qv.id = o.id LIMIT 1) AS x, (SELECT qv.v FROM qv WHERE qv.id = o.id LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT EXISTS(SELECT v FROM qv WHERE qv.id = o.id) AS x, EXISTS(SELECT qv.v FROM qv WHERE qv.id = o.id) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT o.id IN (SELECT v FROM qv WHERE qv.id = o.id) AS x, o.id IN (SELECT qv.v FROM qv WHERE qv.id = o.id) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT o.id = ANY (SELECT v FROM qv WHERE qv.id = o.id) AS x, o.id = ANY (SELECT qv.v FROM qv WHERE qv.id = o.id) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv LIMIT 1) AS x, (SELECT v::int FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT EXISTS(SELECT v FROM qv) AS x, EXISTS(SELECT v::int FROM qv) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT o.id IN (SELECT v FROM qv) AS x, o.id IN (SELECT v::int FROM qv) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv WHERE qv.id = o.id LIMIT 1) AS x, (SELECT v::int FROM qv WHERE qv.id = o.id LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT EXISTS(SELECT v FROM qv WHERE qv.id = o.id) AS x, EXISTS(SELECT v::int FROM qv WHERE qv.id = o.id) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT o.id IN (SELECT v FROM qv WHERE qv.id = o.id) AS x, o.id IN (SELECT v::int FROM qv WHERE qv.id = o.id) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv LIMIT 1) AS x, (SELECT v::bigint FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT EXISTS(SELECT v FROM qv WHERE qv.id = o.id) AS x, EXISTS(SELECT v::bigint FROM qv WHERE qv.id = o.id) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT o.id IN (SELECT v FROM qv WHERE qv.id = o.id) AS x, o.id IN (SELECT v::bigint FROM qv WHERE qv.id = o.id) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT '1'::varchar FROM qv LIMIT 1) AS x, (SELECT '1'::text FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT EXISTS(SELECT '1'::varchar FROM qv WHERE qv.id = o.id) AS x, EXISTS(SELECT '1'::text FROM qv WHERE qv.id = o.id) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT NULL::varchar FROM qv LIMIT 1) AS x, (SELECT NULL::text FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT 1 FROM qv LIMIT 1) AS x, (SELECT 1::integer FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT 1 AS a FROM qv LIMIT 1) AS x, (SELECT 1::integer AS a FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v AS a FROM qv LIMIT 1) AS x, (SELECT v AS b FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
+          [],
+        ],
       ];
       for (const [sql, params] of orderAliasDiffCases) {
         let pgErr: string | null = null;

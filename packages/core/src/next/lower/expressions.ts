@@ -1588,7 +1588,7 @@ export function lowerExpression(
   const result = lowerExpressionBody(expression, scope, state);
   const decorrelated = decorrelatedOriginOf(expression);
   if (decorrelated !== undefined) {
-    rememberOrderOrigin(result.expr, { __decorrelated: decorrelated });
+    rememberOrderOrigin(result.expr, { __decorrelatedExpr: decorrelated });
   }
   return result;
 }

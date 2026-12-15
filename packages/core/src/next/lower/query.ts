@@ -25,11 +25,13 @@ import {
   isResolvedOrderTarget,
   markAnonymousExpressionItem,
   orderVisibleOriginalAlias,
+  parseQuantified,
 } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import {
   canImplicitlyCast,
+  canonicalizeRelForOrder,
   coerce,
   orderCastTagOf,
   orderOriginOf,
@@ -123,9 +125,13 @@ function sameExpression(a: unknown, b: unknown): boolean {
 /**
  * PostgreSQL `findTargetlistEntrySQL92` equivalence for duplicate `ORDER BY` output aliases:
  * preserves `text` ↔ `varchar` relabel tags, untyped literal tags, pre-fold expressions
- * (`1 + 0` ≠ `1`, `-1::int` ≠ `(-1)::int`), and underlying window / aggregate origins.
+ * (`1 + 0` ≠ `1`, `-1::int` ≠ `(-1)::int`), and underlying window / aggregate / subquery origins.
  */
-function sameOrderExpression(a: unknown, b: unknown): boolean {
+function sameOrderExpression(
+  a: unknown,
+  b: unknown,
+  resolveDecorrelated?: (expr: Expression) => unknown,
+): boolean {
   if (a !== null && typeof a === "object" && b !== null && typeof b === "object") {
     const sa = a as ScalarExpr;
     const sb = b as ScalarExpr;
@@ -139,16 +145,29 @@ function sameOrderExpression(a: unknown, b: unknown): boolean {
         (tagA.inner !== undefined || tagB.inner !== undefined)
       ) {
         if (tagA.inner === undefined || tagB.inner === undefined) return false;
-        return sameOrderExpression(tagA.inner, tagB.inner);
+        return sameOrderExpression(tagA.inner, tagB.inner, resolveDecorrelated);
       }
     }
     const ua = unfoldedScalarExpr(sa);
     const ub = unfoldedScalarExpr(sb);
-    if (ua !== sa || ub !== sb) return sameOrderExpression(ua, ub);
-    const oa = orderOriginOf(sa);
-    const ob = orderOriginOf(sb);
+    if (ua !== sa || ub !== sb) return sameOrderExpression(ua, ub, resolveDecorrelated);
+    const unwrapOrigin = (raw: unknown): unknown => {
+      if (
+        resolveDecorrelated !== undefined &&
+        raw !== null &&
+        typeof raw === "object" &&
+        "__decorrelatedExpr" in raw
+      ) {
+        return resolveDecorrelated(
+          (raw as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr,
+        );
+      }
+      return raw;
+    };
+    const oa = unwrapOrigin(orderOriginOf(sa));
+    const ob = unwrapOrigin(orderOriginOf(sb));
     if (oa !== undefined || ob !== undefined) {
-      return sameOrderExpression(oa ?? sa, ob ?? sb);
+      return sameOrderExpression(oa ?? sa, ob ?? sb, resolveDecorrelated);
     }
   }
   if (a === b) return true;
@@ -172,7 +191,8 @@ function sameOrderExpression(a: unknown, b: unknown): boolean {
     x.length === y.length &&
     x.every(
       ([key, value]) =>
-        Object.hasOwn(b, key) && sameOrderExpression(value, (b as Record<string, unknown>)[key]),
+        Object.hasOwn(b, key) &&
+        sameOrderExpression(value, (b as Record<string, unknown>)[key], resolveDecorrelated),
     )
   );
 }
@@ -851,7 +871,9 @@ export function installSubqueries(builder: PlanBuilder): void {
       request.kind === "scalar" ? builder.initPlan(inner) : builder.existsInitPlan(inner);
     rememberOrderOrigin(init.expr, {
       __subquery: request.kind,
-      block: encodeQueryIdentity(request.block),
+      rel: canonicalizeRelForOrder(inner.rel, new Map()),
+      orderExprs: canonicalizeRelForOrder(inner.orderExprs, new Map()),
+      labels: inner.columns.map((c) => c.label ?? c.name),
     });
     return init;
   };
@@ -1099,6 +1121,99 @@ export function lowerBlock(
     return resolved.item;
   };
   const names = select.map((item) => item.alias);
+  const decorrelatedCache = new Map<Expression, unknown>();
+  const resolveDecorrelated = (origExpr: Expression): unknown => {
+    if (decorrelatedCache.has(origExpr)) return decorrelatedCache.get(origExpr);
+    const paramSnapshot = builder.parameters.snapshot();
+    const childState = {
+      ...builder.state,
+      volatile: false,
+      sequences: false,
+      window: undefined,
+    };
+    const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
+    for (const [name, wt] of builder.workTables) child.workTables.set(name, wt);
+    const boundOuter = new Map<string, { readonly slot: number; readonly expr: ScalarExpr }>();
+    const slotToOuter = new Map<number, ScalarExpr>();
+    const resolver: OuterResolver = Object.assign(
+      (reference: string): Typed | undefined => {
+        const existing = boundOuter.get(reference);
+        if (existing !== undefined) {
+          return {
+            expr: { op: "param", slot: existing.slot, type: existing.expr.type },
+            nullable: true,
+            big: existing.expr.type.kind === "int64",
+          };
+        }
+        const outerTyped = source.column(reference) ?? outer?.(reference);
+        if (outerTyped === undefined) return undefined;
+        const slot = child.slot(outerTyped.expr.type);
+        boundOuter.set(reference, { slot, expr: outerTyped.expr });
+        slotToOuter.set(slot, outerTyped.expr);
+        return {
+          ...outerTyped,
+          expr: { op: "param", slot, type: outerTyped.expr.type },
+        };
+      },
+      {
+        knowsQualifier: (qualifier: string) =>
+          source.knowsQualifier?.(qualifier) === true ||
+          outer?.knowsQualifier?.(qualifier) === true,
+      },
+    );
+    let canonical: unknown;
+    try {
+      if (origExpr.kind === "subquery") {
+        const inner = lowerBlock(origExpr.block, child, resolver);
+        canonical = {
+          __subquery: "scalar",
+          rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
+          orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotToOuter),
+          labels: inner.columns.map((c) => c.label ?? c.name),
+        };
+      } else if (origExpr.kind === "exists") {
+        const inner = lowerBlock(origExpr.block, child, resolver);
+        const core = {
+          __subquery: "exists",
+          rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
+          orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotToOuter),
+          labels: inner.columns.map((c) => c.label ?? c.name),
+        };
+        canonical = origExpr.negated ? { __not: core } : core;
+      } else if (origExpr.kind === "condition" && origExpr.right.kind === "subquery") {
+        const left = lowerExpression(origExpr.left, source, childState);
+        const inner = lowerBlock(origExpr.right.block, child, resolver);
+        const q = parseQuantified(origExpr.operator);
+        const cmp =
+          origExpr.operator === "IN"
+            ? "="
+            : origExpr.operator === "NOT IN"
+              ? "<>"
+              : (q?.comparison ?? origExpr.operator);
+        const quantifier =
+          origExpr.operator === "IN"
+            ? "any"
+            : origExpr.operator === "NOT IN"
+              ? "all"
+              : (q?.quantifier ?? "any");
+        canonical = {
+          __subquery: "quantified",
+          rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
+          orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotToOuter),
+          labels: inner.columns.map((c) => c.label ?? c.name),
+          test: left.expr,
+          cmp,
+          quantifier,
+        };
+      } else {
+        canonical = encodeQueryIdentity(origExpr);
+      }
+    } finally {
+      builder.parameters.restore(paramSnapshot);
+    }
+    decorrelatedCache.set(origExpr, canonical);
+    return canonical;
+  };
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
   const hidden: Collated[] = [];
   const order = block.orderBy.map((entry) => {
@@ -1131,7 +1246,7 @@ export function lowerBlock(
               return (
                 first !== undefined &&
                 current !== undefined &&
-                sameOrderExpression(first.expr, current.expr)
+                sameOrderExpression(first.expr, current.expr, resolveDecorrelated)
               );
             });
             if (!allSame) {
@@ -1302,7 +1417,7 @@ export function lowerBlock(
     rows: limited,
     pointRead: base.pointRead && grouping === null && order.length === 0,
     ...(pending.some((typed) => typed !== undefined) ? { pending } : {}),
-    orderExprs: finalItems.map((item) => item.expr),
+    orderExprs: exprs.slice(0, finalItems.length),
   };
 }
 

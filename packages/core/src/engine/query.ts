@@ -3689,21 +3689,23 @@ function copyDiscardedExists(source: object, target: object): void {
   if (list !== undefined) discardedExistsByBlock.set(target, [...list]);
 }
 
-const decorrelatedOriginByExpr = new WeakMap<object, string>();
+const decorrelatedOriginByExpr = new WeakMap<object, Expression>();
 
-/** Records the original correlated subquery identity on a decorrelated replacement expression. */
-export function rememberDecorrelatedOrigin(expr: object, origin: string): void {
+/** Records the original correlated subquery AST on a decorrelated replacement expression. */
+export function rememberDecorrelatedOrigin(expr: object, origin: Expression): void {
   if (!recordDeclaredTypes) return;
   decorrelatedOriginByExpr.set(expr, origin);
 }
 
-export function decorrelatedOriginOf(expr: object): string | undefined {
+export function decorrelatedOriginOf(expr: object): Expression | undefined {
   return decorrelatedOriginByExpr.get(expr);
 }
 
-function copyDecorrelatedOrigin(source: object, target: object): void {
+function copyDecorrelatedOrigin(source: object, target: object, memo: Map<object, unknown>): void {
   const origin = decorrelatedOriginByExpr.get(source);
-  if (origin !== undefined) decorrelatedOriginByExpr.set(target, origin);
+  if (origin !== undefined) {
+    decorrelatedOriginByExpr.set(target, cloneTreeValue(origin, memo) as Expression);
+  }
 }
 
 const mutationBaseExcludedJoinsByBlock = new WeakMap<object, number>();
@@ -3934,7 +3936,7 @@ function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unkn
   if (recordDeclaredTypes) {
     copyCatalogDeclarations(value, copy);
     copyDiscardedExists(value, copy);
-    copyDecorrelatedOrigin(value, copy);
+    copyDecorrelatedOrigin(value, copy, memo);
   }
   copyMutationBaseExcludedJoins(value, copy);
   copyCommaJoinBoundary(value, copy);

@@ -3,6 +3,7 @@
  * expressions, untyped constants and placeholders, implicit / assignment / explicit coercion,
  * common types (CASE, COALESCE, comparison operands) and overload choice.
  */
+import { isMinted } from "../../engine/minted-names.js";
 import {
   explicitCastAllowed,
   FUNCTIONS,
@@ -73,6 +74,65 @@ export function rememberOrderOrigin(expr: ScalarExpr, origin: unknown): void {
 
 export function orderOriginOf(expr: ScalarExpr): unknown {
   return orderOriginByExpr.get(expr);
+}
+
+/**
+ * Strips sequential operator IDs / minted output names from a lowered IR relation or scalar
+ * expression and substitutes bound correlation parameter slots with their outer expressions so
+ * two semantically identical subqueries compare equal in `sameOrderExpression`.
+ */
+export function canonicalizeRelForOrder(
+  value: unknown,
+  slotToOuter: ReadonlyMap<number, ScalarExpr>,
+): unknown {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (ArrayBuffer.isView(value)) return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeRelForOrder(item, slotToOuter));
+  }
+  const obj = value as Record<string, unknown>;
+  if (obj.op === "param" && typeof obj.slot === "number") {
+    const outerExpr = slotToOuter.get(obj.slot);
+    if (outerExpr !== undefined) return { __outerParam: outerExpr };
+  }
+  if (
+    slotToOuter.size === 0 &&
+    typeof obj.op === "string" &&
+    (orderCastTagOf(obj as unknown as ScalarExpr) !== undefined ||
+      unfoldedScalarExpr(obj as unknown as ScalarExpr) !== (obj as unknown as ScalarExpr) ||
+      orderOriginOf(obj as unknown as ScalarExpr) !== undefined)
+  ) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(obj)) {
+    if (key === "id" && typeof obj.op === "string") continue;
+    if (key === "name" && typeof entry === "string" && isMinted(entry)) continue;
+    out[key] = canonicalizeRelForOrder(entry, slotToOuter);
+  }
+  if (typeof obj.op === "string") {
+    const sOrig = obj as unknown as ScalarExpr;
+    const sOut = out as unknown as ScalarExpr;
+    const tag = orderCastTagOf(sOrig);
+    if (tag !== undefined) {
+      rememberOrderCastTag(
+        sOut,
+        tag.tag,
+        tag.inner === undefined
+          ? undefined
+          : (canonicalizeRelForOrder(tag.inner, slotToOuter) as ScalarExpr),
+      );
+    }
+    const unf = unfoldedScalarExpr(sOrig);
+    if (unf !== sOrig) {
+      rememberUnfoldedExpr(sOut, canonicalizeRelForOrder(unf, slotToOuter) as ScalarExpr);
+    }
+    const orig = orderOriginOf(sOrig);
+    if (orig !== undefined) {
+      rememberOrderOrigin(sOut, canonicalizeRelForOrder(orig, slotToOuter));
+    }
+  }
+  return out;
 }
 
 /**

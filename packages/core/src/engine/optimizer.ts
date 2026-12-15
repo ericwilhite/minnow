@@ -3119,17 +3119,19 @@ function rewriteCorrelatedExpression(
     }
   };
   if (expression.kind === "exists" && blockReferencesOutside(expression.block)) {
-    const origin = encodeQueryIdentity(expression);
+    const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
     const rewritten = withActiveSubquery(expression.block, () =>
       decorrelateExistsExpression(block, expression, scope, nextAlias),
     );
-    if (rewritten !== expression) rememberDecorrelatedOrigin(rewritten, origin);
+    if (origin !== undefined && rewritten !== expression) {
+      rememberDecorrelatedOrigin(rewritten, origin);
+    }
     return rewritten;
   }
   if (expression.kind === "condition") {
     expression.left = rewriteCorrelatedExpression(block, expression.left, scope, nextAlias);
     if (expression.right.kind === "subquery" && blockReferencesOutside(expression.right.block)) {
-      const origin = encodeQueryIdentity(expression);
+      const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
       const rightBlock = expression.right.block;
       if (expression.operator === "IN" || expression.operator === "NOT IN") {
         const value = withActiveSubquery(rightBlock, () =>
@@ -3145,7 +3147,7 @@ function rewriteCorrelatedExpression(
         );
         const rewritten: Expression =
           expression.operator === "NOT IN" ? { kind: "not", operand: value } : value;
-        rememberDecorrelatedOrigin(rewritten, origin);
+        if (origin !== undefined) rememberDecorrelatedOrigin(rewritten, origin);
         return rewritten;
       }
       const quantified = parseQuantified(expression.operator);
@@ -3161,7 +3163,9 @@ function rewriteCorrelatedExpression(
             "ANY/ALL",
           ),
         );
-        if (rewritten !== expression) rememberDecorrelatedOrigin(rewritten, origin);
+        if (origin !== undefined && rewritten !== expression) {
+          rememberDecorrelatedOrigin(rewritten, origin);
+        }
         return rewritten;
       }
     }
@@ -3169,11 +3173,13 @@ function rewriteCorrelatedExpression(
     return expression;
   }
   if (expression.kind === "subquery" && blockReferencesOutside(expression.block)) {
-    const origin = encodeQueryIdentity(expression);
+    const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
     const rewritten = withActiveSubquery(expression.block, () =>
       decorrelateScalarSubquery(block, expression, scope, nextAlias),
     );
-    if (rewritten !== expression) rememberDecorrelatedOrigin(rewritten, origin);
+    if (origin !== undefined && rewritten !== expression) {
+      rememberDecorrelatedOrigin(rewritten, origin);
+    }
     return rewritten;
   }
   if (expression.kind === "binary") {

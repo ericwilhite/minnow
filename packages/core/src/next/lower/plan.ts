@@ -9,7 +9,16 @@ import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import type { ParameterTypes, Typed } from "./coerce.js";
+import {
+  orderCastTagOf,
+  orderOriginOf,
+  rememberOrderCastTag,
+  rememberOrderOrigin,
+  rememberUnfoldedExpr,
+  unfoldedScalarExpr,
+  type ParameterTypes,
+  type Typed,
+} from "./coerce.js";
 import { PlanningError } from "./errors.js";
 import type { ExpressionState, Scope } from "./expressions.js";
 import type { PlanningStatistics } from "./statistics.js";
@@ -339,6 +348,25 @@ export function andOf(conjuncts: readonly Typed[]): ScalarExpr | null {
 
 /** `expr` with every column index mapped through `f` (literals and params unchanged). */
 export function mapColumns(expr: ScalarExpr, f: (index: number) => number): ScalarExpr {
+  const mapped = mapColumnsBody(expr, f);
+  if (mapped !== expr) {
+    const tag = orderCastTagOf(expr);
+    if (tag !== undefined) {
+      rememberOrderCastTag(
+        mapped,
+        tag.tag,
+        tag.inner === undefined ? undefined : mapColumns(tag.inner, f),
+      );
+    }
+    const unf = unfoldedScalarExpr(expr);
+    if (unf !== expr) rememberUnfoldedExpr(mapped, mapColumns(unf, f));
+    const orig = orderOriginOf(expr);
+    if (orig !== undefined) rememberOrderOrigin(mapped, orig);
+  }
+  return mapped;
+}
+
+function mapColumnsBody(expr: ScalarExpr, f: (index: number) => number): ScalarExpr {
   const map = (inner: ScalarExpr): ScalarExpr => mapColumns(inner, f);
   switch (expr.op) {
     case "column":

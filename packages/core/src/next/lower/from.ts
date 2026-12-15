@@ -35,7 +35,6 @@ import { viewSources } from "./view-sources.js";
  *   parameter slots; `memoize` unless the subquery is volatile.
  * - An uncorrelated scalar subquery is an init plan (query.ts `installSubqueries`).
  */
-import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import { FullTextScope } from "./fts.js";
 import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
 import { seriesArgumentCount } from "../../engine/series-sources.js";
@@ -49,6 +48,7 @@ import { isCrossJoinPlan } from "../../plan/model.js";
 import { accessPath, selectivityOf } from "./access-path.js";
 import {
   baseType,
+  canonicalizeRelForOrder,
   coerce,
   commonType,
   comparisonType,
@@ -566,7 +566,9 @@ export function lowerFrom(
       const init = builder.initPlan(inner);
       rememberOrderOrigin(init.expr, {
         __subquery: request.kind,
-        block: encodeQueryIdentity(request.block),
+        rel: canonicalizeRelForOrder(inner.rel, new Map()),
+        orderExprs: canonicalizeRelForOrder(inner.orderExprs, new Map()),
+        labels: inner.columns.map((c) => c.label ?? c.name),
       });
       return init;
     }
@@ -898,19 +900,24 @@ export function lowerFrom(
       directIn && request.quantifier === "all"
         ? { op: "not", arg: colExpr, type: { kind: "bool" } }
         : colExpr;
+    const slotMap = new Map<number, ScalarExpr>(bindings.map((b) => [b.slot, b.typed.expr]));
     rememberOrderOrigin(
       expr,
       request.kind === "quantified"
         ? {
             __subquery: request.kind,
-            block: encodeQueryIdentity(request.block),
+            rel: canonicalizeRelForOrder(inner.rel, slotMap),
+            orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotMap),
+            labels: inner.columns.map((c) => c.label ?? c.name),
             test: request.test.expr,
             cmp: request.cmp,
             quantifier: request.quantifier,
           }
         : {
             __subquery: request.kind,
-            block: encodeQueryIdentity(request.block),
+            rel: canonicalizeRelForOrder(inner.rel, slotMap),
+            orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotMap),
+            labels: inner.columns.map((c) => c.label ?? c.name),
           },
     );
     return {
@@ -1051,9 +1058,16 @@ export function lowerFrom(
     const mark: ScalarExpr = column(virtual(id, 0), result.type);
     const expr: ScalarExpr =
       request.quantifier === "all" ? { op: "not", arg: mark, type: { kind: "bool" } } : mark;
+    const buildPositions = new Map(build.layout.map((idx, pos) => [idx, pos]));
+    const remapBuild = (e: ScalarExpr): ScalarExpr =>
+      mapColumns(e, (idx) => buildPositions.get(idx) ?? idx);
     rememberOrderOrigin(expr, {
-      __subquery: request.kind,
-      block: encodeQueryIdentity(request.block),
+      __markSubquery: request.kind,
+      rel: canonicalizeRelForOrder(build.rel, new Map()),
+      selected: remapBuild(tested.expr),
+      label: selected.alias,
+      correlated: correlated.map((k) => ({ probe: k.probe, build: remapBuild(k.build) })),
+      filter: filter.map(remapBuild),
       test: request.test.expr,
       cmp: request.cmp,
       quantifier: request.quantifier,
