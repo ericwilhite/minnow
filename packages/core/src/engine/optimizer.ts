@@ -1257,14 +1257,25 @@ function decorrelateLateralSources(block: CompiledQuery): void {
         "Correlated LATERAL aggregates without GROUP BY cannot use LIMIT or OFFSET",
       );
     }
+    if (ranked && declaredTypesActive() && blockHasVolatileOrSequenceCall(derived)) {
+      throw new TypeError(
+        "Volatile or sequence expressions are not supported in correlated LATERAL queries with LIMIT or OFFSET",
+      );
+    }
     if (
       declaredTypesActive() &&
-      (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined) &&
-      block.joins.length > 1
+      (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined)
     ) {
-      throw new TypeError(
-        "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with other joins",
-      );
+      if (block.joins.length > 1) {
+        throw new TypeError(
+          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with other joins",
+        );
+      }
+      if (!isSafeParameterizedLateralBlock(derived)) {
+        throw new TypeError(
+          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
+        );
+      }
     }
     if (grouped || globalAggregate || ranked || inner.having.length > 0) {
       if (!keys.every((key) => key.operator === "=")) {
@@ -1346,10 +1357,7 @@ function decorrelateLateralSources(block: CompiledQuery): void {
     const originalConstBool =
       original === undefined
         ? undefined
-        : original.kind === "literal" &&
-            (typeof original.value === "boolean" || original.value === null)
-          ? original.value
-          : safeConstantBoolOrNullForRewrite(original, createConstEvalMemo());
+        : evalStaticLateralOnTruth(original, createConstEvalMemo());
     const isConstantNonTrueOn = originalConstBool === false || originalConstBool === null;
     const correlations = keys.map<Expression>((key, index) => ({
       kind: "condition",
@@ -1425,6 +1433,95 @@ function decorrelateLateralSources(block: CompiledQuery): void {
     }
     available.add(join.alias);
   }
+}
+
+function evalStaticLateralOnTruth(
+  expression: Expression,
+  memo: ConstEvalMemo,
+): boolean | null | undefined {
+  const exact = safeConstantBoolOrNullForRewrite(expression, memo);
+  if (exact !== undefined) return exact;
+  if (expression.kind === "logical" && expression.operator === "and") {
+    const left = evalStaticLateralOnTruth(expression.left, memo);
+    const right = evalStaticLateralOnTruth(expression.right, memo);
+    if (left === false || right === false) return false;
+    if (left === null || right === null) return null;
+    if (left === true && right === true) return true;
+    return undefined;
+  }
+  if (expression.kind === "logical" && expression.operator === "or") {
+    const left = evalStaticLateralOnTruth(expression.left, memo);
+    const right = evalStaticLateralOnTruth(expression.right, memo);
+    if (left === true || right === true) return true;
+    if (left === false && right === false) return false;
+    if ((left === false || left === null) && (right === false || right === null)) return null;
+    return undefined;
+  }
+  if (expression.kind === "not") {
+    const inner = evalStaticLateralOnTruth(expression.operand, memo);
+    return inner === undefined ? undefined : inner === null ? null : !inner;
+  }
+  return undefined;
+}
+
+const SAFE_LATERAL_CONDITION_OPERATORS = new Set<string>([
+  "=",
+  "!=",
+  "<>",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "IS NULL",
+  "IS NOT NULL",
+  "IS DISTINCT FROM",
+  "IS NOT DISTINCT FROM",
+  "IS TRUE",
+  "IS FALSE",
+  "IS NOT TRUE",
+  "IS NOT FALSE",
+]);
+
+/**
+ * True when an expression inside a correlated LATERAL block with parameterized LIMIT/OFFSET is
+ * guaranteed free of volatility, sequence side effects, and runtime errors (such as division by
+ * zero or failing casts), so eager per-key ranking before window filtering preserves PostgreSQL
+ * evaluation order.
+ */
+function isSafeParameterizedLateralExpr(expression: Expression): boolean {
+  switch (expression.kind) {
+    case "column":
+    case "literal":
+    case "parameter":
+      return true;
+    case "not":
+      return isSafeParameterizedLateralExpr(expression.operand);
+    case "logical":
+      return (
+        isSafeParameterizedLateralExpr(expression.left) &&
+        isSafeParameterizedLateralExpr(expression.right)
+      );
+    case "condition":
+      return (
+        SAFE_LATERAL_CONDITION_OPERATORS.has(expression.operator) &&
+        isSafeParameterizedLateralExpr(expression.left) &&
+        isSafeParameterizedLateralExpr(expression.right)
+      );
+    default:
+      return false;
+  }
+}
+
+function isSafeParameterizedLateralBlock(block: CompiledQuery): boolean {
+  const state = { safe: true };
+  forEachBlockExpression(block, (expression) => {
+    if (state.safe && !isSafeParameterizedLateralExpr(expression)) state.safe = false;
+  });
+  if (!state.safe) return false;
+  forEachNestedBlock(block, (nested) => {
+    if (state.safe && !isSafeParameterizedLateralBlock(nested)) state.safe = false;
+  });
+  return state.safe;
 }
 
 /**

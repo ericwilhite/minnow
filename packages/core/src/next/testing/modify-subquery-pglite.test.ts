@@ -4492,6 +4492,22 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [-1],
       ],
       [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE AND t.id = 1 ORDER BY t.id",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL AND t.id = 1 ORDER BY t.id",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.id = 1 AND FALSE",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (TRUE OR t.id = 1) ORDER BY t.id",
+        [-1],
+      ],
+      [
         "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.v = 999",
         [-1],
       ],
@@ -4579,6 +4595,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // Correlated LATERAL global aggregates with LIMIT/OFFSET and multi-join parameterized
       // LATERAL bounds must refuse cleanly with 0A000 rather than losing rows or mis-ordering
       // lazy validation.
+      await db.execute("CREATE SEQUENCE seq");
       await db.execute("CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER)");
       await db.execute("INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)");
       const unsupportedLateral: ReadonlyArray<
@@ -4587,6 +4604,18 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1) s) RETURNING id",
           [0],
+        ],
+        [
+          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT nextval('seq') AS n FROM u WHERE u.k = t.id ORDER BY u.x LIMIT $1) s WHERE s.n = 3) RETURNING id",
+          [1],
+        ],
+        [
+          "SELECT t.id, s.n FROM t LEFT JOIN LATERAL (SELECT nextval('seq') AS n FROM u WHERE u.k = t.id ORDER BY u.x LIMIT $1) s ON NULL",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.r FROM t CROSS JOIN LATERAL (SELECT 1 / (u.x - 200) AS r FROM u WHERE u.k = t.id ORDER BY u.x LIMIT $1) s",
+          [1],
         ],
         [
           "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id LIMIT 0) s",
@@ -4618,13 +4647,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         }
         expect(code, `Expected 0A000 for ${sql}`).toBe("0A000");
       }
-      // Verify the refused DELETE left w completely intact.
+      // Verify the refused DELETEs left w and seq completely intact.
       const wAfter = await executeObjects(db, "SELECT id, v FROM w ORDER BY id");
       expect(wAfter).toEqual([
         { id: 1, v: 10 },
         { id: 2, v: 20 },
         { id: 3, v: 30 },
       ]);
+      const seqAfter = await executeObjects(db, "SELECT nextval('seq')::int AS n");
+      expect(seqAfter).toEqual([{ n: 1 }]);
     } finally {
       await db.close();
     }
