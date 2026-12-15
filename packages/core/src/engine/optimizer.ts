@@ -155,6 +155,7 @@ type NextAlias = (() => string) & {
   inConditional?: boolean | undefined;
   extraProbePredicates?: Predicate[] | undefined;
   activeSubqueries?: Set<CompiledQuery> | undefined;
+  rewrittenGroupedLeaves?: Expression[] | undefined;
 };
 
 /**
@@ -3059,7 +3060,7 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
     for (const item of block.select) {
       if (!expressionHasActiveCorrelatedSubquery(item.expression, nextAlias)) continue;
       if (grouped) {
-        if (containsAggregateCall(item.expression)) {
+        if (hasCorrelatedSubqueryInsideAggregate(item.expression, nextAlias)) {
           throw new TypeError(
             "Correlated subqueries cannot be nested inside an aggregate (not supported)",
           );
@@ -3168,10 +3169,20 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           throw new TypeError(`Correlated subquery column must appear in GROUP BY: ${colName}`);
         }
       }
-      item.expression = rewriteCorrelatedExpression(block, item.expression, scope, nextAlias);
-      // The decorrelated value is functionally determined by the outer grouping keys. Carrying it
-      // as one additional key makes that dependency explicit to both grouped executors.
-      if (grouped) block.groupBy.push(clonePlanTree(item.expression));
+      const prevLeaves = nextAlias.rewrittenGroupedLeaves;
+      const rewrittenLeaves: Expression[] = [];
+      if (grouped) nextAlias.rewrittenGroupedLeaves = rewrittenLeaves;
+      try {
+        item.expression = rewriteCorrelatedExpression(block, item.expression, scope, nextAlias);
+      } finally {
+        nextAlias.rewrittenGroupedLeaves = prevLeaves;
+      }
+      // Each decorrelated subquery leaf is functionally determined by the outer grouping keys.
+      // Carrying only those leaves (not ungrouped sibling columns) makes that dependency explicit
+      // to both grouped executors without legitimizing ungrouped sibling expressions.
+      if (grouped) {
+        for (const leaf of rewrittenLeaves) block.groupBy.push(clonePlanTree(leaf));
+      }
     }
     assertNoCorrelation(block, deferScopedJoinOn);
   } finally {
@@ -3181,6 +3192,24 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
 
 function containsAggregateCall(expression: Expression): boolean {
   return hasAggregate(expression);
+}
+
+function hasCorrelatedSubqueryInsideAggregate(
+  expression: Expression,
+  nextAlias: NextAlias,
+  insideAggregate = false,
+): boolean {
+  if (expression.kind === "subquery" || expression.kind === "exists") {
+    return (
+      insideAggregate &&
+      !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
+      blockReferencesOutside(expression.block)
+    );
+  }
+  const agg = insideAggregate || isAggregateCall(expression);
+  return childExpressions(expression).some((child) =>
+    hasCorrelatedSubqueryInsideAggregate(child, nextAlias, agg),
+  );
 }
 
 function expressionHasActiveCorrelatedSubquery(
@@ -3247,6 +3276,9 @@ function rewriteCorrelatedExpression(
     if (origin !== undefined && rewritten !== expression) {
       rememberDecorrelatedOrigin(rewritten, origin);
     }
+    if (nextAlias.rewrittenGroupedLeaves !== undefined && rewritten !== expression) {
+      nextAlias.rewrittenGroupedLeaves.push(rewritten);
+    }
     return rewritten;
   }
   if (expression.kind === "condition") {
@@ -3258,6 +3290,19 @@ function rewriteCorrelatedExpression(
     ) {
       const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
       const rightBlock = expression.right.block;
+      const recordMintedLeaves = (expr: Expression): void => {
+        const leaves = nextAlias.rewrittenGroupedLeaves;
+        if (leaves === undefined) return;
+        const collectMinted = (node: Expression): void => {
+          if (node.kind === "column") {
+            const dot = node.reference.indexOf(".");
+            if (dot !== -1 && isMinted(node.reference.slice(0, dot))) leaves.push(node);
+            return;
+          }
+          for (const child of childExpressions(node)) collectMinted(child);
+        };
+        collectMinted(expr);
+      };
       if (expression.operator === "IN" || expression.operator === "NOT IN") {
         const value = withActiveSubquery(rightBlock, () =>
           decorrelateQuantifiedExpression(
@@ -3273,6 +3318,7 @@ function rewriteCorrelatedExpression(
         const rewritten: Expression =
           expression.operator === "NOT IN" ? { kind: "not", operand: value } : value;
         if (origin !== undefined) rememberDecorrelatedOrigin(rewritten, origin);
+        recordMintedLeaves(rewritten);
         return rewritten;
       }
       const quantified = parseQuantified(expression.operator);
@@ -3291,6 +3337,7 @@ function rewriteCorrelatedExpression(
         if (origin !== undefined && rewritten !== expression) {
           rememberDecorrelatedOrigin(rewritten, origin);
         }
+        if (rewritten !== expression) recordMintedLeaves(rewritten);
         return rewritten;
       }
     }
@@ -3308,6 +3355,9 @@ function rewriteCorrelatedExpression(
     );
     if (origin !== undefined && rewritten !== expression) {
       rememberDecorrelatedOrigin(rewritten, origin);
+    }
+    if (nextAlias.rewrittenGroupedLeaves !== undefined && rewritten !== expression) {
+      nextAlias.rewrittenGroupedLeaves.push(rewritten);
     }
     return rewritten;
   }
@@ -15923,7 +15973,8 @@ function hasOuterOnlyAggregate(
         if (sub.cols.has(first)) return "sub";
         const local = getLocalCols();
         if (local.cols.has(first)) return "inner";
-        return sub.allKnown && local.allKnown ? "outer" : "inner";
+        if (!sub.allKnown) return "sub";
+        return local.allKnown ? "outer" : "inner";
       }
       if (idSrc.parts.length === 2 && first !== undefined) {
         if (subAliases.has(first)) return "sub";
@@ -15937,7 +15988,8 @@ function hasOuterOnlyAggregate(
       if (sub.cols.has(col.reference)) return "sub";
       const local = getLocalCols();
       if (local.cols.has(col.reference)) return "inner";
-      return sub.allKnown && local.allKnown ? "outer" : "inner";
+      if (!sub.allKnown) return "sub";
+      return local.allKnown ? "outer" : "inner";
     }
     const alias = col.reference.slice(0, dot);
     if (subAliases.has(alias)) return "sub";

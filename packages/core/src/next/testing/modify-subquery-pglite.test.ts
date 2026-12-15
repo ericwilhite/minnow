@@ -6045,13 +6045,24 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT "o.id" AS id, count(*) FROM (SELECT * FROM qu) o GROUP BY id ORDER BY 1',
         'SELECT "o.id" AS id, count(*) FROM (SELECT * FROM qu) o GROUP BY "id" ORDER BY 1',
         'SELECT n AS id, count(*) FROM (SELECT * FROM (SELECT 1 AS id, 2 AS "o.id") a) o GROUP BY id ORDER BY 1, 2',
+        // 23. Sibling ungrouped cols next to correlated subqueries, sibling aggregates next to correlated subqueries,
+        // and grouped ORDER BY expressions in ROLLUP/CUBE/GROUPING SETS
+        "SELECT (SELECT o.id) + v, count(*) FROM (VALUES (1, 2), (1, 7)) o(id, v) GROUP BY id",
+        'SELECT (SELECT o.id) + "o.id", count(*) FROM (VALUES (1, 2), (1, 7)) o(id, "o.id") GROUP BY id ORDER BY 1',
+        "SELECT (SELECT o.id) + count(*) FROM (VALUES (1, 2), (1, 7)) o(id, v) GROUP BY id",
+        'SELECT o.id + 1 AS "o.id", count(*) FROM (VALUES (1), (1)) o(id) GROUP BY ROLLUP(o.id + 1) ORDER BY o.id + 1',
+        'SELECT o.id + 1 AS "o.id", count(*) FROM (VALUES (1), (1)) o(id) GROUP BY ROLLUP(o.id + 1) ORDER BY o.id + 1 + 1',
+        'SELECT o.id AS "o.id", count(*) FROM (VALUES (1), (2)) o(id) GROUP BY ROLLUP(o.id) ORDER BY o.id + 1',
+        'SELECT id AS "o.id", count(*) FROM qu o GROUP BY ROLLUP(id) ORDER BY id, 1, 2',
+        "SELECT o.id + 1 AS x, count(*) FROM qu o GROUP BY ROLLUP(o.id + 1) ORDER BY count(*) + o.n, 1, 2",
       ];
       for (const sql of queries) {
         await runPair(sql);
       }
       // Quoted single-part "o.id" in windowed ORDER BY without a local column must NOT be hoisted,
-      // and outer-only aggregates inside correlated scalar subqueries (including ORDER BY, derived wrappers,
-      // and nested scalar subquery arguments) must refuse with 0A000.
+      // outer-only aggregates inside correlated scalar subqueries (including nested catalog-backed
+      // subquery arguments), and correlated subqueries over rolled-up GROUPING SETS columns
+      // must refuse with 0A000.
       for (const refusedSql of [
         'SELECT (SELECT row_number() OVER () ORDER BY "o.id") FROM (SELECT 1 AS id) o',
         'SELECT (SELECT max("o.id") FROM (SELECT 10 AS x) o) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
@@ -6062,6 +6073,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT (SELECT max((SELECT o."o.id")) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (2),(7)) o("o.id") ORDER BY 1',
         'SELECT (SELECT max((SELECT id)) FROM (SELECT id AS x FROM qv) i) FROM (VALUES (2,7),(7,2)) o(id,"o.id") ORDER BY 1',
         'SELECT (SELECT max((SELECT o."o.id")+x) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (2),(7)) o(id) ORDER BY 1',
+        'SELECT (SELECT max((SELECT count(*) FROM qv j WHERE k=o."o.id")) FROM (SELECT 1 AS x) i) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
+        'SELECT (SELECT max((SELECT count(*) FROM qv j WHERE k=o."o.id")) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
+        "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY ROLLUP(id) ORDER BY 1",
+        "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY CUBE(id) ORDER BY 1",
+        "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY GROUPING SETS ((),(id)) ORDER BY 1",
       ]) {
         await expect(
           db.execute(refusedSql),
