@@ -3803,6 +3803,16 @@ function copyMergedJoinColumns(source: object, target: object): void {
   if (names !== undefined) mergedJoinColumnsByJoin.set(target, [...names]);
 }
 
+const lateralColumnAliased = new WeakSet();
+
+export function hasLateralColumnAliases(block: CompiledQuery): boolean {
+  return lateralColumnAliased.has(block);
+}
+
+function copyLateralColumnAliases(source: object, target: object): void {
+  if (lateralColumnAliased.has(source)) lateralColumnAliased.add(target);
+}
+
 export function clonePlanRoot<T>(value: T): T {
   return asTransientCopy(() => clonePlanTree(value));
 }
@@ -3874,6 +3884,7 @@ function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unkn
   copyJoinLeftAliases(value, copy);
   copyScopedAliases(value, copy);
   copyMergedJoinColumns(value, copy);
+  copyLateralColumnAliases(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression, memo) as Expression);
@@ -12569,7 +12580,10 @@ class Parser {
       this.#expectPunctuation(")");
       const alias = this.#sourceAlias();
       if (alias === undefined) throw new TypeError("A LATERAL derived table requires an alias");
-      if (this.#punctuation("(")) this.#applyColumnAliases(derived);
+      if (this.#punctuation("(")) {
+        this.#applyColumnAliases(derived);
+        lateralColumnAliased.add(derived);
+      }
       return { ...this.#derivedSource(derived, alias), lateral: true };
     }
     if (this.#peek().text === "(") {

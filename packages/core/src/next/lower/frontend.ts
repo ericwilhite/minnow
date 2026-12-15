@@ -1,5 +1,5 @@
 import { installWindowInputs } from "./window-inputs.js";
-import { mint } from "../../engine/minted-names.js";
+import { mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
 import { rememberRowField } from "../../engine/json-call-sources.js";
@@ -42,7 +42,7 @@ import {
   qualifyCorrelatedReferences,
   validateRecordedJoinScopes,
 } from "../../engine/optimizer.js";
-import type { CompiledQuery } from "../../plan/model.js";
+import type { CompiledQuery, Expression } from "../../plan/model.js";
 
 /** The catalog facts the passes read, derived once per (catalog version) and cached. */
 export interface FrontEndCatalog {
@@ -253,7 +253,10 @@ function prepareTypedQuery(
     }
     return body;
   };
-  if (front.views.size > 0) plan = expandViewSources(plan, viewBody);
+  if (front.views.size > 0) {
+    assertNoRankedLateralOverViews(plan, front.views);
+    plan = expandViewSources(plan, viewBody);
+  }
   bindQuotedIdentifiers(plan, columnsOf);
   validateRecordedJoinScopes(plan, front.columns, true);
   const rowLocking = expandedRowLock(
@@ -277,6 +280,77 @@ function prepareTypedQuery(
     });
   checkHavingNames(plan, columnsOf);
   return prepareColumnarShape(plan, columnsOf);
+}
+
+const LATERAL_RANKED_PREFIX = `${NUL}lateral ranked `;
+
+function assertNoRankedLateralOverViews(
+  plan: CompiledQuery,
+  views: ReadonlyMap<string, string>,
+): void {
+  const state = { hasRankedLateral: false, hasView: false };
+  const visitExpr = (expression: Expression): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      visitBlock(expression.block);
+      return;
+    }
+    for (const child of childExpressions(expression)) visitExpr(child);
+  };
+  const visitBlock = (block: CompiledQuery): void => {
+    if (
+      block.limitValidationParameters !== undefined ||
+      block.offsetValidationParameters !== undefined
+    ) {
+      state.hasRankedLateral = true;
+    }
+    for (const source of [block.base, ...block.joins]) {
+      if (source.table.startsWith(LATERAL_RANKED_PREFIX)) {
+        state.hasRankedLateral = true;
+      }
+      if (
+        source.lateral === true &&
+        source.derived !== undefined &&
+        (source.derived.limit !== undefined ||
+          source.derived.offset !== undefined ||
+          source.derived.limitParameter !== undefined ||
+          source.derived.offsetParameter !== undefined)
+      ) {
+        state.hasRankedLateral = true;
+      }
+      if (
+        source.derived === undefined &&
+        source.union === undefined &&
+        source.recursive === undefined &&
+        source.windowed === undefined &&
+        views.has(source.table)
+      ) {
+        state.hasView = true;
+      }
+    }
+    for (const item of block.select) visitExpr(item.expression);
+    for (const predicate of block.predicates) {
+      visitExpr(predicate.left);
+      visitExpr(predicate.right);
+    }
+    for (const join of block.joins) {
+      if (join.on !== undefined) visitExpr(join.on);
+      visitExpr(join.left);
+      visitExpr(join.right);
+    }
+    for (const expr of block.groupBy) visitExpr(expr);
+    for (const predicate of block.having) {
+      visitExpr(predicate.left);
+      visitExpr(predicate.right);
+    }
+    for (const order of block.orderBy) visitExpr(order.expression);
+    forEachNestedBlock(block, visitBlock);
+  };
+  visitBlock(plan);
+  if (state.hasRankedLateral && state.hasView) {
+    throw new TypeError(
+      "Correlated LATERAL queries with LIMIT or OFFSET are not supported over views",
+    );
+  }
 }
 
 /**

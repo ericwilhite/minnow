@@ -4592,6 +4592,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("CREATE TABLE mix_u (id INTEGER PRIMARY KEY, k BIGINT)");
       await db.execute("INSERT INTO mix_t VALUES (1, 9007199254740992)");
       await db.execute("INSERT INTO mix_u VALUES (1, 9007199254740992), (2, 9007199254740993)");
+      await db.execute("CREATE VIEW v_seq AS SELECT id, nextval('seq') AS x FROM t");
+      await db.execute("CREATE VIEW v_div AS SELECT id, 1 / (id - 1) AS x FROM t");
       expect(await executeObjects(db, "SELECT length(pat)::int AS n FROM pat_u")).toEqual([
         { n: 2 },
       ]);
@@ -4625,6 +4627,34 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "DELETE FROM mix_u WHERE id IN (SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT 1) s) RETURNING id",
           [],
+        ],
+        [
+          "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_seq b WHERE b.id = a.id LIMIT $1) s",
+          [0],
+        ],
+        [
+          "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_seq b WHERE b.id = a.id LIMIT 0) s",
+          [],
+        ],
+        [
+          "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_div b WHERE b.id = a.id LIMIT $1) s",
+          [0],
+        ],
+        [
+          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id, b.v FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
+          [1],
+        ],
+        [
+          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id, b.v FROM t b WHERE b.id = a.id ORDER BY 1 LIMIT 1) s(v, id) WHERE a.id = 1",
+          [],
+        ],
+        [
+          "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT $2 AS x FROM t b WHERE b.id = a.id AND b.id <> $2 LIMIT $1) s",
+          [1, 2],
+        ],
+        [
+          "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT $2 IS NULL AS x FROM t b WHERE b.id = a.id LIMIT $1) s",
+          [1, null],
         ],
         [
           "SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT $1 AS x FROM t b WHERE b.id = a.id LIMIT $1) s",

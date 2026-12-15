@@ -48,6 +48,7 @@ import {
   forEachBlockExpression,
   forEachNestedBlock,
   hasAggregate,
+  hasLateralColumnAliases,
   isAggregateCall,
   isCommaJoinBoundary,
   joinLeftAliasesOf,
@@ -1283,6 +1284,15 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
       );
     }
     if (
+      ranked &&
+      declaredTypesActive() &&
+      (join.columnAliases !== undefined || hasLateralColumnAliases(derived))
+    ) {
+      throw new TypeError(
+        "Correlated LATERAL queries with LIMIT or OFFSET are not supported with derived column alias lists",
+      );
+    }
+    if (
       declaredTypesActive() &&
       (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined)
     ) {
@@ -1294,14 +1304,6 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
       if (!isSafeParameterizedLateralBlock(derived, inner)) {
         throw new TypeError(
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
-        );
-      }
-      const boundParams = new Set<number>();
-      if (lateralLimitParameter !== undefined) boundParams.add(lateralLimitParameter);
-      if (lateralOffsetParameter !== undefined) boundParams.add(lateralOffsetParameter);
-      if (blockReferencesAnyParameter(block, boundParams)) {
-        throw new TypeError(
-          "Correlated LATERAL queries are not supported when reusing LIMIT or OFFSET parameters in expressions",
         );
       }
     }
@@ -1458,29 +1460,6 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
   }
 }
 
-function blockReferencesAnyParameter(root: CompiledQuery, params: ReadonlySet<number>): boolean {
-  const state = { found: false };
-  const visitExpr = (expression: Expression): void => {
-    if (state.found) return;
-    if (expression.kind === "parameter" && params.has(expression.index)) {
-      state.found = true;
-      return;
-    }
-    if (expression.kind === "subquery" || expression.kind === "exists") {
-      visitBlock(expression.block);
-      return;
-    }
-    for (const child of childExpressions(expression)) visitExpr(child);
-  };
-  const visitBlock = (block: CompiledQuery): void => {
-    if (state.found) return;
-    forEachBlockExpression(block, visitExpr);
-    forEachNestedBlock(block, visitBlock);
-  };
-  visitBlock(root);
-  return state.found;
-}
-
 function isPlainTableSource(source: TableSource): boolean {
   return (
     source.noFrom !== true &&
@@ -1488,7 +1467,8 @@ function isPlainTableSource(source: TableSource): boolean {
     source.derived === undefined &&
     source.union === undefined &&
     source.recursive === undefined &&
-    source.windowed === undefined
+    source.windowed === undefined &&
+    source.columnAliases === undefined
   );
 }
 
@@ -1593,7 +1573,6 @@ function isSafeParameterizedLateralExpr(expression: Expression): boolean {
     case "column":
     case "wildcard":
     case "literal":
-    case "parameter":
       return true;
     case "not":
       return isSafeParameterizedLateralExpr(expression.operand);
