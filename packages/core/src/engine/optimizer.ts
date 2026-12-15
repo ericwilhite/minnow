@@ -4353,7 +4353,20 @@ function decorrelateGeneralScalar(
   scope: ReadonlySet<string>,
   nextAlias: NextAlias,
   forceProbeLifted = false,
+  fromExists = false,
 ): Expression {
+  if (declaredTypesActive() && !fromExists) {
+    const rawItem = inner.select[0];
+    if (rawItem !== undefined && inner.select.length === 1) {
+      const innerAliases = new Set([inner.base.alias, ...inner.joins.map((j) => j.alias)]);
+      const getInnerCols = memoizedCols(() => knownSourcesColumns([inner.base, ...inner.joins]));
+      if (hasOuterOnlyAggregate(rawItem.expression, innerAliases, getInnerCols)) {
+        throw new TypeError(
+          "Correlated scalar subqueries with outer-level aggregates are not supported",
+        );
+      }
+    }
+  }
   const shape = scalarShape(inner, nextAlias.resolvedNames);
   const rows = shape.rows;
   // A synthetic `\0ordered\0` wrapper (already unwrapped by `scalarShape`) around a `windowed`
@@ -4777,10 +4790,14 @@ function decorrelateGeneralScalar(
 
   let inputSequence = 0;
   const projectedColumns = new Map<string, Expression>();
-  const resolveDerivedReference = (reference: string): Expression | undefined => {
+  const resolveDerivedReference = (
+    expression: Extract<Expression, { kind: "column" }>,
+  ): Expression | undefined => {
     const wd = shape.windowDerived;
     if (wd === undefined) return undefined;
-    const parts = reference.split(".");
+    const idSrc = identifierSource(expression);
+    const parts = idSrc !== undefined ? idSrc.parts : expression.reference.split(".");
+    if (parts.length > 2) return undefined;
     if (parts.length === 2 && parts[0] !== wd.alias) return undefined;
     const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
     const matches = rows.select.filter((item) => derivedOutputLabel(item.alias) === name);
@@ -4802,11 +4819,12 @@ function decorrelateGeneralScalar(
   };
   const projectAfterWindow = (expression: Expression): Expression => {
     if (expression.kind === "column") {
-      const existing = projectedColumns.get(expression.reference);
+      const cacheKey = structuredRefKey(expression);
+      const existing = projectedColumns.get(cacheKey);
       if (existing !== undefined) return clonePlanTree(existing);
-      const innerExpr = resolveDerivedReference(expression.reference) ?? expression;
+      const innerExpr = resolveDerivedReference(expression) ?? expression;
       const ref = project(innerExpr, correlationInputAlias(inputSequence++));
-      projectedColumns.set(expression.reference, ref);
+      projectedColumns.set(cacheKey, ref);
       return clonePlanTree(ref);
     }
     return mapChildExpressions(expression, projectAfterWindow);
@@ -15705,6 +15723,61 @@ function combineCols(outer: LocalColsProvider, sources: readonly TableSource[]):
   });
 }
 
+/**
+ * True when an aggregate call inside `expression` references at least one outer-query column and
+ * zero inner columns (so SQL assigns the aggregate to the outer query level, not the inner block).
+ */
+function hasOuterOnlyAggregate(
+  expression: Expression,
+  innerAliases: ReadonlySet<string>,
+  getLocalCols: LocalColsProvider,
+): boolean {
+  const isOutsideColumn = (col: Extract<Expression, { kind: "column" }>): boolean => {
+    const idSrc = identifierSource(col);
+    if (idSrc !== undefined) {
+      if (idSrc.parts.length === 1) {
+        if (rowFieldSource(col) !== undefined) return false;
+        const name = idSrc.parts[0] ?? col.reference;
+        if (!name.includes(".")) return false;
+        const { cols, allKnown } = getLocalCols();
+        return allKnown && !cols.has(name);
+      }
+      if (idSrc.parts.length === 2) {
+        const alias = idSrc.parts[0];
+        return alias !== undefined && !innerAliases.has(alias);
+      }
+      return false;
+    }
+    const parts = col.reference.split(".");
+    const alias = parts[0];
+    return parts.length === 2 && alias !== undefined && !innerAliases.has(alias);
+  };
+  const inspectAgg = (node: Expression, found: { inner: boolean; outer: boolean }): void => {
+    if (node.kind === "column") {
+      if (isOutsideColumn(node)) found.outer = true;
+      else found.inner = true;
+      return;
+    }
+    if (node.kind === "subquery" || node.kind === "exists") return;
+    for (const child of childExpressions(node)) inspectAgg(child, found);
+  };
+  const visit = (node: Expression): boolean => {
+    if (isAggregateCall(node)) {
+      const found = { inner: false, outer: false };
+      for (const arg of node.arguments) {
+        if (arg.kind !== "wildcard") inspectAgg(arg, found);
+      }
+      if (node.aggregateOrderBy !== undefined) {
+        for (const order of node.aggregateOrderBy) inspectAgg(order.expression, found);
+      }
+      return found.outer && !found.inner;
+    }
+    if (node.kind === "subquery" || node.kind === "exists") return false;
+    return childExpressions(node).some(visit);
+  };
+  return visit(expression);
+}
+
 /** Collects qualified references in one expression whose alias no available scope defines. */
 function collectExpressionOutsideReferences(
   expression: Expression,
@@ -15934,7 +16007,7 @@ function probeOuterReferencesStructured(
   }
   for (const ref of references) {
     if (ref.source?.parts.length === 1) continue;
-    const parts = ref.reference.split(".");
+    const parts = ref.source !== undefined ? ref.source.parts : ref.reference.split(".");
     const alias = parts.length === 2 ? parts[0] : undefined;
     if (alias === undefined || !scope.has(alias)) {
       throw new TypeError(
@@ -16216,7 +16289,7 @@ function decorrelateAggregateExists(
   delete single.limitParameter;
   delete single.offsetParameter;
   delete single.limitWithTies;
-  const evaluated = decorrelateGeneralScalar(block, single, scope, nextAlias, true);
+  const evaluated = decorrelateGeneralScalar(block, single, scope, nextAlias, true, true);
   const existsExpr: Expression = {
     kind: "case",
     branches: [

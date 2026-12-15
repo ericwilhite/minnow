@@ -5995,13 +5995,27 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT "o"."id" + 1 FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY o.id + 1',
         'SELECT o.id, "o.id" FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY o.id, "o.id"',
         'SELECT "o.id" FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY o.id',
+        // 20. Equivalent GROUP BY dotted aliases/columns, multi-row catalog EXISTS, LIMIT derived inlining, and qualified o."o.id"
+        'SELECT "id", count(*) FROM (SELECT 7 AS id) "a.b" GROUP BY "a.b".id',
+        'SELECT "o.id", count(*) FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY o."o.id" ORDER BY 1',
+        'SELECT o."o.id", count(*) FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY "o.id" ORDER BY 1',
+        'SELECT "o.id" + 1 FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY o."o.id" ORDER BY 1',
+        'SELECT o.id, count(*) FROM (SELECT 7 AS id) o GROUP BY "o"."id" ORDER BY 1',
+        'SELECT o.id FROM (VALUES (7,2),(2,7)) o(id,"o.id") WHERE EXISTS (SELECT 1 FROM qv WHERE "o.id" = 2) ORDER BY 1',
+        'SELECT (SELECT max("o.id") + o.id FROM (SELECT 10 AS "o.id" LIMIT 1) i) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY o.id',
+        'SELECT (SELECT max(o.id + "o.id") FROM (SELECT 10 AS "o.id", 2 AS id) i) FROM (SELECT 2 AS id, 7 AS "o.id") o',
+        'SELECT (SELECT o."o.id" FROM (SELECT 1 AS n) i) FROM (SELECT 7 AS "o.id") o',
+        'SELECT (SELECT o."o.id" FROM (SELECT 1 AS n) i) FROM (SELECT 7 AS "o.id") t CROSS JOIN (SELECT 2 AS id) o',
       ];
       for (const sql of queries) {
         await runPair(sql);
       }
-      // Quoted single-part "o.id" in windowed ORDER BY without a local column must NOT be hoisted as qualified outer o.id
+      // Quoted single-part "o.id" in windowed ORDER BY without a local column must NOT be hoisted,
+      // and outer-only aggregates inside correlated scalar subqueries must refuse with 0A000.
       for (const refusedSql of [
         'SELECT (SELECT row_number() OVER () ORDER BY "o.id") FROM (SELECT 1 AS id) o',
+        'SELECT (SELECT max("o.id") FROM (SELECT 10 AS x) o) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
+        'SELECT (SELECT max(o.id) FROM (SELECT 10 AS x) i) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
       ]) {
         await expect(
           db.execute(refusedSql),

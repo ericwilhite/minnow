@@ -1137,9 +1137,22 @@ export function lowerJsonValue(
     if (field !== undefined) {
       const value = scope.rowField?.(field.qualifier, field.ordinal);
       if (value?.record) return value;
+    } else {
+      const source = identifierSource(expression);
+      const dot = expression.reference.indexOf(".");
+      const value =
+        scope.columnParts !== undefined
+          ? source !== undefined
+            ? scope.columnParts(source.parts)
+            : dot !== -1
+              ? scope.columnParts([
+                  expression.reference.slice(0, dot),
+                  expression.reference.slice(dot + 1),
+                ])
+              : scope.column(expression.reference)
+          : scope.column(expression.reference);
+      if (value?.record) return value;
     }
-    const value = scope.column(expression.reference);
-    if (value?.record) return value;
   }
 
   if (

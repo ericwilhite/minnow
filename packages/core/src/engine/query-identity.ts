@@ -1,5 +1,5 @@
 import { identifierSource } from "./identifier-sources.js";
-import { jsonCallSource } from "./json-call-sources.js";
+import { jsonCallSource, rowFieldSource } from "./json-call-sources.js";
 import { isDatePart } from "./date-part-sources.js";
 import { seriesArgumentCount } from "./series-sources.js";
 import { intervalArithmeticSource } from "./interval-arithmetic-sources.js";
@@ -55,9 +55,16 @@ export function encodeQueryIdentity(value: unknown, ancestors = new Set<object>(
   if (count !== undefined) encoded = `g${String(count)};${encoded}`;
   const frame = frameOffsetMetadata(value);
   if (frame !== undefined) encoded = `f${encodeQueryIdentity(frame, ancestors)}${encoded}`;
+  const field = rowFieldSource(value);
   const idSrc = identifierSource(value);
-  if (idSrc?.parts.some((part) => part.includes("."))) {
-    encoded = `q${encodeQueryIdentity(idSrc.parts, ancestors)}${encoded}`;
+  const hasDottedPart =
+    idSrc?.parts.some((part) => part.includes(".")) === true ||
+    field?.qualifier.includes(".") === true;
+  if (hasDottedPart) {
+    encoded =
+      field !== undefined
+        ? `r${encodeQueryIdentity([field.qualifier, field.ordinal], ancestors)}${encoded}`
+        : `q${encodeQueryIdentity(idSrc?.parts, ancestors)}${encoded}`;
   }
   ancestors.delete(value);
   return encoded;

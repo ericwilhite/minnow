@@ -6988,10 +6988,19 @@ export function extendGroupByWithKeyDependents(
       );
       if (!keyGrouped) continue;
       // Every ungrouped plain column reference to this source, outside aggregates, is dependent.
-      const referenced = new Set<string>();
+      const referenced = new Map<string, Expression>();
       const collect = (expression: Expression, insideAggregate: boolean): void => {
         if (expression.kind === "column") {
           if (insideAggregate || groupedColumns.has(expression.reference)) return;
+          const field = rowFieldSource(expression);
+          if (field !== undefined) {
+            if (field.qualifier !== source.alias) return;
+            const colName = columns[field.ordinal];
+            if (colName === undefined) return;
+            const idKey = encodeQueryIdentity(expression);
+            if (!referenced.has(idKey)) referenced.set(idKey, expression);
+            return;
+          }
           const separator = expression.reference.indexOf(".");
           const qualifier = separator === -1 ? undefined : expression.reference.slice(0, separator);
           if (qualifier === undefined ? multipleSources : qualifier !== source.alias) return;
@@ -6999,7 +7008,8 @@ export function extendGroupByWithKeyDependents(
           const name =
             separator === -1 ? expression.reference : expression.reference.slice(separator + 1);
           if (!columns.includes(name)) return;
-          referenced.add(expression.reference);
+          const idKey = encodeQueryIdentity(expression);
+          if (!referenced.has(idKey)) referenced.set(idKey, expression);
           return;
         }
         if (expression.kind === "subquery" || expression.kind === "exists") return;
@@ -7014,13 +7024,13 @@ export function extendGroupByWithKeyDependents(
         collect(predicate.right, false);
       }
       for (const order of block.orderBy) collect(order.expression, false);
-      for (const reference of referenced) {
+      for (const expr of referenced.values()) {
         if (pass.probing) {
           pass.needed = true;
           return;
         }
-        groupedColumns.add(reference);
-        additions.push({ kind: "column", reference });
+        if (expr.kind === "column") groupedColumns.add(expr.reference);
+        additions.push(clonePlanTree(expr));
       }
     }
     if (additions.length > 0) block.groupBy = [...block.groupBy, ...additions];
