@@ -417,32 +417,35 @@ export function liftedSlotsAreEquivalent(
   /** `expr` is a lifted slot, possibly under widening casts. */
   const liftedOperand = (expr: ScalarExpr): boolean =>
     isLifted(expr) || (widening(expr) && expr.op === "cast" && liftedOperand(expr.input));
-  const exprHasColumn = (expr: ScalarExpr): boolean => {
+  /** Whether `expr` reads a row column or a client (non-lifted) parameter, so it cannot fold to a
+   * plan-time constant. */
+  const exprHasRuntimeInput = (expr: ScalarExpr): boolean => {
     switch (expr.op) {
       case "column":
         return true;
-      case "literal":
       case "param":
+        return !lifted.has(expr.slot);
+      case "literal":
         return false;
       case "cast":
-        return exprHasColumn(expr.input);
+        return exprHasRuntimeInput(expr.input);
       case "not":
       case "isNull":
-        return exprHasColumn(expr.arg);
+        return exprHasRuntimeInput(expr.arg);
       case "compare":
       case "distinctFrom":
-        return exprHasColumn(expr.left) || exprHasColumn(expr.right);
+        return exprHasRuntimeInput(expr.left) || exprHasRuntimeInput(expr.right);
       case "and":
       case "or":
       case "call":
-        return expr.args.some(exprHasColumn);
+        return expr.args.some(exprHasRuntimeInput);
       case "case":
         return (
-          expr.branches.some((b) => exprHasColumn(b.when) || exprHasColumn(b.then)) ||
-          (expr.otherwise !== null && exprHasColumn(expr.otherwise))
+          expr.branches.some((b) => exprHasRuntimeInput(b.when) || exprHasRuntimeInput(b.then)) ||
+          (expr.otherwise !== null && exprHasRuntimeInput(expr.otherwise))
         );
       case "like":
-        return exprHasColumn(expr.arg) || exprHasColumn(expr.pattern);
+        return exprHasRuntimeInput(expr.arg) || exprHasRuntimeInput(expr.pattern);
       default:
         return true;
     }
@@ -505,7 +508,7 @@ export function liftedSlotsAreEquivalent(
           compare.cmp === "=" &&
           liftedOperand(side) &&
           !liftedOperand(other) &&
-          exprHasColumn(other) &&
+          exprHasRuntimeInput(other) &&
           sameBase(side.type, other.type)
         )
           permit(side);
