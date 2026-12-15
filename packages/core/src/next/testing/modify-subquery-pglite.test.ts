@@ -6202,6 +6202,26 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT o.id, count(*) FROM (VALUES (DATE '2020-01-01')) o(id) LEFT JOIN (SELECT TIMESTAMP '2020-01-01' AS id) s USING (id) GROUP BY ROLLUP(id) ORDER BY 1",
         "SELECT id, count(*) FROM (VALUES (1::numeric(3,2))) o(id) JOIN (SELECT COALESCE(NULL, 1::numeric(3,2)) AS id) s USING (id) GROUP BY ROLLUP(o.id) ORDER BY 1",
         "SELECT id, count(*) FROM (VALUES (1)) o(id) JOIN (SELECT * FROM (SELECT 1::bigint AS id) inner_s) s USING (id) GROUP BY ROLLUP(s.id) ORDER BY 1",
+        // 30. Chained column renames over duplicate ORDER BY aliases, PG NULLIF operator-resolution
+        // type promotion, omitted CASE ELSE typmod stripping, windowed derived outputs, chained
+        // coerced USING/NATURAL join conditions, and wildcard-derived USING merged-key types
+        "WITH z(a, b, c, d) AS (SELECT id AS x, id AS x, -id, -id FROM (VALUES (1), (2)) t(id) ORDER BY x LIMIT 1) SELECT * FROM z m(c, d, a, b)",
+        "WITH z(a, b, c, d) AS (SELECT id AS x, -id AS x, 1, 1 FROM (VALUES (1), (2)) t(id) ORDER BY x LIMIT 1) SELECT * FROM z m(c, d, a, b)",
+        "WITH z(id, b) AS (SELECT v AS x, -v AS y FROM (VALUES (1, 20), (2, 10)) t(id, v) ORDER BY id LIMIT 1) SELECT * FROM z m(p, q)",
+        "SELECT id / 2 FROM (VALUES (1)) a(id) JOIN (SELECT NULLIF(1, 2.0) AS id) b USING (id)",
+        "SELECT id / 2 FROM (VALUES (1)) a(id) JOIN (SELECT NULLIF(1, 2::bigint) AS id) b USING (id)",
+        "SELECT id / 2 FROM (VALUES (1)) a(id) JOIN (SELECT NULLIF(1, 2::real) AS id) b USING (id)",
+        "SELECT id, count(*) FROM (VALUES (1::numeric(3,2))) a(id) JOIN (SELECT NULLIF(1::numeric(3,2), 2::numeric(5,2)) AS id) b USING (id) GROUP BY ROLLUP(a.id) ORDER BY 1",
+        "SELECT b.id FROM (VALUES (1)) a(id) RIGHT JOIN (SELECT CASE WHEN true THEN 1::numeric(3,2) END AS id) b USING (id) GROUP BY id",
+        "SELECT b.id FROM (VALUES (1)) a(id) RIGHT JOIN (SELECT CASE WHEN true THEN 1::numeric(3,2) ELSE NULL END AS id) b USING (id) GROUP BY id",
+        "SELECT id::text FROM (VALUES (1)) a(id) JOIN (SELECT SUM(1::numeric(3,2)) OVER () AS id) b USING (id)",
+        "SELECT id FROM (VALUES (1)) a(id) JOIN (SELECT row_number() OVER () AS id) b USING (id) GROUP BY b.id",
+        "SELECT count(*) FROM (VALUES (16777217)) a(id) LEFT JOIN (VALUES (0::real)) b(id) USING (id) JOIN (VALUES (16777216)) c(id) USING (id)",
+        "SELECT count(*) FROM (VALUES (16777217)) a(id) NATURAL LEFT JOIN (VALUES (0::real)) b(id) NATURAL JOIN (VALUES (16777216)) c(id)",
+        "SELECT id / 2 FROM (VALUES (1)) a(id) JOIN (SELECT * FROM (VALUES (1)) p(id) JOIN (VALUES (1::numeric)) s(id) USING (id)) b USING (id)",
+        "SELECT * FROM (VALUES (1)) p(id) JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY p.id",
+        "SELECT * FROM (VALUES (1)) p(id) JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY s.id",
+        "SELECT * FROM (VALUES (1)) p(id) LEFT JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY p.id",
       ];
       for (const sql of queries) {
         await runPair(sql);

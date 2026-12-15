@@ -9568,6 +9568,9 @@ function inferMergedExpressionType(
         common,
         inferMergedExpressionType(expression.otherwise, block, lookupCols, columnTypeOf, depth + 1),
       );
+    } else {
+      // Omitted ELSE is semantically ELSE NULL, which strips typmod under PG select_common_typmod.
+      hasUntypedNull = true;
     }
     return common !== undefined && hasUntypedNull ? { tag: common.tag } : common;
   }
@@ -9803,16 +9806,41 @@ function inferMergedExpressionType(
       return undefined;
     }
     if (callName === "NULLIF") {
-      // PostgreSQL `NULLIF(a, b)` always takes the exact type and typmod of its first argument `a`.
-      return expression.arguments[0] === undefined
-        ? undefined
-        : inferMergedExpressionType(
-            expression.arguments[0],
-            block,
-            lookupCols,
-            columnTypeOf,
-            depth + 1,
-          );
+      // PostgreSQL `transformAExprNullIf`: resolves `a = b` and returns the resolved left operand's
+      // type (preserving typmod when no coercion of `a` is needed; promoting `int` + `numeric` to
+      // `numeric`, and `int`/`numeric` + `float4`/`float8` to `float8`).
+      const a =
+        expression.arguments[0] === undefined
+          ? undefined
+          : inferMergedExpressionType(
+              expression.arguments[0],
+              block,
+              lookupCols,
+              columnTypeOf,
+              depth + 1,
+            );
+      const b =
+        expression.arguments[1] === undefined
+          ? undefined
+          : inferMergedExpressionType(
+              expression.arguments[1],
+              block,
+              lookupCols,
+              columnTypeOf,
+              depth + 1,
+            );
+      if (a === undefined) return b === undefined ? undefined : { tag: b.tag };
+      if (b === undefined) return a;
+      if (a.tag === "int2" || a.tag === "int4" || a.tag === "int8") {
+        if (b.tag === "numeric") return { tag: "numeric" };
+        if (b.tag === "float4" || b.tag === "float8") return { tag: "float8" };
+        return a;
+      }
+      if (a.tag === "numeric") {
+        if (b.tag === "float4" || b.tag === "float8") return { tag: "float8" };
+        return a;
+      }
+      return a;
     }
     if (callName === "COALESCE" || callName === "GREATEST" || callName === "LEAST") {
       let common: MergedJoinType | undefined;
@@ -9836,10 +9864,27 @@ function inferMergedExpressionType(
       expression.operator === "/" ||
       expression.operator === "%"
     ) {
-      const common = widenMergedJoinType(
-        inferMergedExpressionType(expression.left, block, lookupCols, columnTypeOf, depth + 1),
-        inferMergedExpressionType(expression.right, block, lookupCols, columnTypeOf, depth + 1),
+      const l = inferMergedExpressionType(
+        expression.left,
+        block,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
       );
+      const r = inferMergedExpressionType(
+        expression.right,
+        block,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
+      if (
+        (l?.tag === "float4" && r !== undefined && r.tag !== "float4") ||
+        (r?.tag === "float4" && l !== undefined && l.tag !== "float4")
+      ) {
+        return { tag: "float8" };
+      }
+      const common = widenMergedJoinType(l, r);
       return common === undefined ? undefined : { tag: common.tag };
     }
     return undefined;
@@ -9889,7 +9934,8 @@ function sourceMergedColumnType(
     let common: MergedJoinType | undefined;
     let hasUntypedNull = false;
     for (const member of source.derived.base.union.blocks) {
-      const item = member.select[colIndex];
+      const visible = member.select.filter((s) => !isMinted(s.alias));
+      const item = visible[colIndex];
       if (item === undefined) continue;
       if (isUntypedNullLiteral(item.expression)) hasUntypedNull = true;
       common = widenMergedJoinType(
@@ -9900,6 +9946,18 @@ function sourceMergedColumnType(
     return common !== undefined && hasUntypedNull ? { tag: common.tag } : common;
   }
   if (source.derived !== undefined) {
+    if (isMinted(columnName)) {
+      const direct = source.derived.select.find((s) => s.alias === columnName);
+      return direct === undefined
+        ? undefined
+        : inferMergedExpressionType(
+            direct.expression,
+            source.derived,
+            lookupCols,
+            columnTypeOf,
+            depth + 1,
+          );
+    }
     if (colIndex === -1) return undefined;
     if (
       source.derived.select.length === 1 &&
@@ -9937,7 +9995,8 @@ function sourceMergedColumnType(
         ? undefined
         : sourceMergedColumnType(owner, innerCol, lookupCols, columnTypeOf, depth + 1);
     }
-    const item = source.derived.select[colIndex];
+    const visible = source.derived.select.filter((s) => !isMinted(s.alias));
+    const item = visible[colIndex];
     return item === undefined
       ? undefined
       : inferMergedExpressionType(
@@ -9953,7 +10012,8 @@ function sourceMergedColumnType(
     let common: MergedJoinType | undefined;
     let hasUntypedNull = false;
     for (const member of source.union.blocks) {
-      const item = member.select[colIndex];
+      const visible = member.select.filter((s) => !isMinted(s.alias));
+      const item = visible[colIndex];
       if (item === undefined) continue;
       if (isUntypedNullLiteral(item.expression)) hasUntypedNull = true;
       common = widenMergedJoinType(
@@ -9964,21 +10024,72 @@ function sourceMergedColumnType(
     return common !== undefined && hasUntypedNull ? { tag: common.tag } : common;
   }
   if (source.windowed !== undefined) {
+    const windowSpecType = (win: WindowSpec): MergedJoinType | undefined => {
+      if (
+        win.name === "ROW_NUMBER" ||
+        win.name === "RANK" ||
+        win.name === "DENSE_RANK" ||
+        win.name === "COUNT"
+      ) {
+        return { tag: "int8" };
+      }
+      if (win.name === "NTILE") return { tag: "int4" };
+      if (win.name === "PERCENT_RANK" || win.name === "CUME_DIST") return { tag: "float8" };
+      const argItem =
+        win.argumentAlias === undefined
+          ? undefined
+          : source.windowed?.block.select.find((s) => s.alias === win.argumentAlias);
+      const argType =
+        argItem === undefined
+          ? undefined
+          : inferMergedExpressionType(
+              argItem.expression,
+              source.windowed?.block,
+              lookupCols,
+              columnTypeOf,
+              depth + 1,
+            );
+      if (win.name === "SUM" || win.name === "AVG") {
+        return inferAggregateMergedType(win.name, argType);
+      }
+      return argType === undefined ? undefined : { tag: argType.tag };
+    };
+    if (isMinted(columnName)) {
+      const directWin = source.windowed.windows.find((w) => w.alias === columnName);
+      if (directWin !== undefined) return windowSpecType(directWin);
+      const directItem = source.windowed.block.select.find((s) => s.alias === columnName);
+      return directItem === undefined
+        ? undefined
+        : inferMergedExpressionType(
+            directItem.expression,
+            source.windowed.block,
+            lookupCols,
+            columnTypeOf,
+            depth + 1,
+          );
+    }
     if (colIndex === -1) return undefined;
-    const item = source.windowed.block.select[colIndex];
-    return item === undefined
-      ? undefined
-      : inferMergedExpressionType(
-          item.expression,
-          source.windowed.block,
-          lookupCols,
-          columnTypeOf,
-          depth + 1,
-        );
+    const visibleSelect = source.windowed.block.select.filter((s) => !isMinted(s.alias));
+    if (colIndex < visibleSelect.length) {
+      const item = visibleSelect[colIndex];
+      return item === undefined
+        ? undefined
+        : inferMergedExpressionType(
+            item.expression,
+            source.windowed.block,
+            lookupCols,
+            columnTypeOf,
+            depth + 1,
+          );
+    }
+    const visibleWindows = source.windowed.windows.filter((w) => !isMinted(w.alias));
+    const win = visibleWindows[colIndex - visibleSelect.length];
+    return win === undefined ? undefined : windowSpecType(win);
   }
   if (source.recursive !== undefined) {
     if (colIndex === -1) return undefined;
-    const item = source.recursive.base.select[colIndex];
+    const visible = source.recursive.base.select.filter((s) => !isMinted(s.alias));
+    const item = visible[colIndex];
     return item === undefined
       ? undefined
       : inferMergedExpressionType(
@@ -18153,6 +18264,8 @@ function bindPendingSelectShapesInternal(
     const merged = mergedWildcardColumns(
       block,
       (source) => source.columnAliases ?? sourceWildcardColumns(source, columnsOf),
+      columnsOf,
+      columnTypeOf,
     );
     if (merged !== undefined) return mergedWildcardSelect(block, merged, shaped, columnsOf);
     // Wildcard outputs keep their bare column names, as PostgreSQL returns them; only a name
@@ -18452,7 +18565,12 @@ function expandQualifiedWildcards(
  */
 function mergedWildcardSelect(
   block: CompiledQuery,
-  merged: ReadonlyArray<{ name: string; reference: string; qualifier?: string }>,
+  merged: ReadonlyArray<{
+    name: string;
+    reference: string;
+    qualifier?: string;
+    expr?: Expression;
+  }>,
   shaped: ReadonlyArray<{ source: TableSource; columns: readonly string[] | undefined }>,
   columnsOf: (tableName: string) => readonly string[] | undefined,
 ): SelectItem[] {
@@ -18485,8 +18603,12 @@ function mergedWildcardSelect(
   const items = expanded.flat().map((entry): SelectItem => {
     if ("item" in entry) return entry.item;
     const { name, reference, qualifier } = entry.column;
+    const expr = "expr" in entry.column ? entry.column.expr : undefined;
     const item: SelectItem = {
-      expression: { kind: "column", reference },
+      expression:
+        recordDeclaredTypes && expr !== undefined
+          ? copyLowered(expr)
+          : { kind: "column", reference },
       alias:
         (contributed.get(name) ?? 0) > 1
           ? qualifier === undefined
@@ -18890,6 +19012,16 @@ function remapRenamedOrderBy(
     if (expr.kind !== "column") {
       return { ...order, expression: remapResolvedTargets(expr) };
     }
+    const prevTargets = renamedOrderAliasTargets.get(expr);
+    if (prevTargets !== undefined) {
+      const remapped = prevTargets.map((oldAlias) => {
+        const idx = oldSelect.findIndex((item) => item.alias === oldAlias);
+        return idx === -1 ? oldAlias : (newSelect[idx]?.alias ?? oldAlias);
+      });
+      renamedOrderAliasTargets.set(expr, remapped);
+      return order;
+    }
+    if (nonOutputOrderColumns.has(expr)) return order;
     if (isResolvedOrderTarget(expr)) {
       return { ...order, expression: remapResolvedTargets(expr) };
     }
@@ -19448,21 +19580,46 @@ function joinMergedNames(
 function mergedWildcardColumns(
   block: Pick<CompiledQuery, "base" | "joins">,
   columnsFor: (source: TableSource) => readonly string[] | undefined,
-): Array<{ name: string; reference: string; qualifier?: string }> | undefined {
+  columnsOf?: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
+):
+  | Array<{
+      name: string;
+      reference: string;
+      qualifier?: string;
+      expr?: Expression;
+      type?: MergedJoinType;
+    }>
+  | undefined {
   if (!block.joins.some((join) => join.using !== undefined || join.natural === true)) {
     return undefined;
   }
   const sources = [block.base, ...block.joins];
-  const own = (
-    source: TableSource,
-  ): Array<{ name: string; reference: string; qualifier?: string }> =>
-    (columnsFor(source) ?? []).map((name) => ({
-      name,
-      reference: `${source.alias}.${name}`,
-      qualifier: source.alias,
-    }));
-  let committed: Array<{ name: string; reference: string; qualifier?: string }> = [];
+  const lookupCols = columnsOf ?? (() => undefined);
+  interface WildcardCol {
+    name: string;
+    reference: string;
+    qualifier?: string;
+    expr?: Expression;
+    type?: MergedJoinType;
+  }
+  const own = (source: TableSource): WildcardCol[] =>
+    (columnsFor(source) ?? []).map((name) => {
+      const reference = `${source.alias}.${name}`;
+      const type = recordDeclaredTypes
+        ? sourceMergedColumnType(source, name, lookupCols, columnTypeOf)
+        : undefined;
+      return {
+        name,
+        reference,
+        qualifier: source.alias,
+        ...(recordDeclaredTypes ? { expr: { kind: "column" as const, reference } } : {}),
+        ...(type === undefined ? {} : { type }),
+      };
+    });
+  let committed: WildcardCol[] = [];
   let windowCols = own(block.base);
+  const hasFull = recordDeclaredTypes && block.joins.some((item) => item.full === true);
   block.joins.forEach((join, index) => {
     const right = own(join);
     if (isCommaJoinBoundary(join)) {
@@ -19485,15 +19642,50 @@ function mergedWildcardColumns(
       leftSet === null
         ? windowCols
         : windowCols.filter((col) => col.qualifier !== undefined && leftSet.has(col.qualifier));
-    const merged = names.flatMap((name) => {
+    const merged = names.flatMap((name): WildcardCol[] => {
       const column = leftPart.find((candidate) => candidate.name === name);
-      return column === undefined
-        ? []
-        : [
-            recordDeclaredTypes && block.joins.some((item) => item.full === true)
-              ? { name, reference: name }
-              : column,
+      if (column === undefined) return [];
+      if (hasFull) return [{ name, reference: name }];
+      if (!recordDeclaredTypes) return [column];
+      const leftExpr: Expression = column.expr ?? { kind: "column", reference: column.reference };
+      const rightRef = `${join.alias}.${name}`;
+      const rightExpr: Expression = { kind: "column", reference: rightRef };
+      const leftType = column.type;
+      const rightType = sourceMergedColumnType(join, name, lookupCols, columnTypeOf);
+      const common = commonMergedJoinType(leftType, rightType);
+      if (join.kind === "inner") {
+        if (common !== undefined && !mergedTypesEqual(leftType, common)) {
+          if (mergedTypesEqual(rightType, common)) {
+            return [
+              {
+                name,
+                reference: rightRef,
+                qualifier: join.alias,
+                expr: rightExpr,
+                ...(rightType === undefined ? {} : { type: rightType }),
+              },
+            ];
+          }
+          return [
+            {
+              ...column,
+              expr: castExprForMergedType(leftExpr, common),
+              type: common,
+            },
           ];
+        }
+        return [column];
+      }
+      if (common !== undefined && !mergedTypesEqual(leftType, common)) {
+        return [
+          {
+            ...column,
+            expr: castExprForMergedType(leftExpr, common),
+            type: common,
+          },
+        ];
+      }
+      return [column];
     });
     windowCols = [
       ...untouched,
@@ -19644,7 +19836,7 @@ export function mergeJoinColumns(
         if (conditions !== null) {
           conditions.push({ kind: "condition", operator: "=", left, right });
         }
-        return leftOwnerSource;
+        return { owner: leftOwnerSource, leftExpr: left, name };
       });
       for (const col of joinCols) {
         if (mergedSet.has(col)) continue;
@@ -19671,21 +19863,31 @@ export function mergeJoinColumns(
         delete join.natural;
         return;
       }
-      if (join.using !== undefined && owners.some((owner) => owner !== block.base)) {
-        const condition = usingCondition(
-          "",
-          join.alias,
-          names,
-          owners.map((owner) => owner.alias),
-        );
-        if (condition.kind === "condition") {
-          join.left = condition.left;
-          join.right = condition.right;
+      if (
+        (join.using !== undefined || (join.natural === true && owners.length > 0)) &&
+        (owners.some((entry) => entry.owner !== block.base) ||
+          owners.some((entry) => entry.leftExpr.kind !== "column"))
+      ) {
+        const [only] = owners;
+        if (owners.length === 1 && only !== undefined) {
+          join.left = copyLowered(only.leftExpr);
+          join.right = { kind: "column", reference: `${join.alias}.${only.name}` };
           delete join.on;
         } else {
           join.left = { kind: "literal", value: null };
           join.right = { kind: "literal", value: null };
-          join.on = condition;
+          join.on = owners
+            .map<Expression>((entry) => ({
+              kind: "condition",
+              operator: "=",
+              left: copyLowered(entry.leftExpr),
+              right: { kind: "column", reference: `${join.alias}.${entry.name}` },
+            }))
+            .reduce((left, right) => ({ kind: "logical", operator: "and", left, right }));
+        }
+        if (join.natural === true) {
+          markMergedJoinColumns(join, names);
+          delete join.natural;
         }
       }
     });
