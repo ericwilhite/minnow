@@ -3024,6 +3024,28 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
         return `lit:${tag}:${String(d.months[0])}:${String(d.days[0])}:${String(d.micros.values[0])}`;
     }
   };
+  const normalizeLikePattern = (pattern: string, escape: string | null): string | null => {
+    if (escape === null || escape === "\\") return pattern;
+    if (escape.length === 0) return pattern.replaceAll("\\", "\\\\");
+    const escChars = Array.from(escape);
+    if (escChars.length !== 1) return null;
+    const esc = escChars[0] ?? "";
+    const chars = Array.from(pattern);
+    let out = "";
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i] ?? "";
+      if (ch === esc) {
+        if (i + 1 >= chars.length) return null;
+        out += `\\${chars[i + 1] ?? ""}`;
+        i += 1;
+      } else if (ch === "\\") {
+        out += "\\\\";
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  };
   const exprKey = (expr: ScalarExpr): string => {
     switch (expr.op) {
       case "column":
@@ -3052,8 +3074,23 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
         return `${expr.op}(${expr.args.map(exprKey).join(",")})`;
       case "inList":
         return `in:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation)}(${exprKey(expr.arg)};${expr.list.map(exprKey).join(",")})`;
-      case "like":
+      case "like": {
+        if (
+          expr.mode !== "similar" &&
+          expr.pattern.op === "literal" &&
+          expr.pattern.value.validity === null &&
+          expr.pattern.value.data.layout === "varlen"
+        ) {
+          const s = expr.pattern.value.data.offsets[0] ?? 0;
+          const e = expr.pattern.value.data.offsets[1] ?? s;
+          const rawPat = new TextDecoder().decode(expr.pattern.value.data.bytes.subarray(s, e));
+          const normPat = normalizeLikePattern(rawPat, expr.escape);
+          if (normPat !== null) {
+            return `like:${expr.mode}:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation ?? null)}:norm(${exprKey(expr.arg)},${JSON.stringify(normPat)})`;
+          }
+        }
         return `like:${expr.mode}:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation ?? null)}:${JSON.stringify(expr.escape)}(${exprKey(expr.arg)},${exprKey(expr.pattern)})`;
+      }
       case "case":
         return `case(${expr.branches.map((b) => `${exprKey(b.when)}=>${exprKey(b.then)}`).join(",")};${expr.otherwise === null ? "" : exprKey(expr.otherwise)})`;
     }
