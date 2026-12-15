@@ -1242,6 +1242,8 @@ function decorrelateLateralSources(block: CompiledQuery): void {
       inner.select.some((item) => containsAggregateCall(item.expression)) &&
       inner.having.length === 0;
     const ranked = blockHasRowWindow(inner);
+    const lateralLimitParameter = ranked ? inner.limitParameter : undefined;
+    const lateralOffsetParameter = ranked ? inner.offsetParameter : undefined;
     const cross =
       (join.on?.kind === "condition" &&
         join.on.operator === "=" &&
@@ -1319,12 +1321,6 @@ function decorrelateLateralSources(block: CompiledQuery): void {
         replaceOuterReferences(block, join.alias, replacements);
       }
     }
-    const correlations = keys.map<Expression>((key, index) => ({
-      kind: "condition",
-      operator: reverseComparison(key.operator),
-      left: key.outer,
-      right: { kind: "column", reference: `${join.alias}.${keyAliases[index] ?? ""}` },
-    }));
     const original = cross
       ? undefined
       : (join.on ?? {
@@ -1333,7 +1329,62 @@ function decorrelateLateralSources(block: CompiledQuery): void {
           left: join.left,
           right: join.right,
         });
-    const conditions = [...correlations, ...(original === undefined ? [] : [original])];
+    const isConstantFalseOn =
+      original !== undefined &&
+      ((original.kind === "literal" && original.value === false) ||
+        safeConstantBoolOrNullForRewrite(original, createConstEvalMemo()) === false);
+    const correlations = keys.map<Expression>((key, index) => ({
+      kind: "condition",
+      operator: reverseComparison(key.operator),
+      left: key.outer,
+      right: { kind: "column", reference: `${join.alias}.${keyAliases[index] ?? ""}` },
+    }));
+    const boundValidationCondition: Expression | undefined =
+      declaredTypesActive() &&
+      !isConstantFalseOn &&
+      (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined) &&
+      keys.length > 0
+        ? {
+            kind: "condition",
+            operator: "=",
+            left: {
+              kind: "case",
+              branches: [
+                {
+                  when: keys
+                    .map<Expression>((key) => ({
+                      kind: "condition",
+                      operator: "IS NULL",
+                      left: clonePlanTree(key.outer),
+                      right: { kind: "literal", value: null },
+                    }))
+                    .reduce((left, right) => ({ kind: "logical", operator: "and", left, right })),
+                  then: { kind: "literal", value: 1 },
+                },
+              ],
+              otherwise: { kind: "literal", value: 1 },
+            },
+            right: guardParameterizedScalarBounds(
+              { kind: "literal", value: 1 },
+              lateralLimitParameter,
+              lateralOffsetParameter,
+            ),
+          }
+        : undefined;
+    if (boundValidationCondition !== undefined && join.kind !== "inner") {
+      block.predicates.push({
+        left: boundValidationCondition.left,
+        operator: "=",
+        right: boundValidationCondition.right,
+      });
+    }
+    const conditions = [
+      ...correlations,
+      ...(original === undefined ? [] : [original]),
+      ...(boundValidationCondition !== undefined && join.kind === "inner"
+        ? [boundValidationCondition]
+        : []),
+    ];
     const first = conditions[0];
     if (conditions.length === 1 && first?.kind === "condition" && first.operator === "=") {
       join.left = first.left;
@@ -1509,12 +1560,6 @@ function rankLateralRows(
   keyAliases: readonly string[],
   sequence: number,
 ): CompiledQuery {
-  if (
-    declaredTypesActive() &&
-    (inner.limitParameter !== undefined || inner.offsetParameter !== undefined)
-  ) {
-    throw new TypeError("Correlated LATERAL queries cannot use parameterized LIMIT or OFFSET");
-  }
   if (
     inner.limitWithTies === true &&
     ((inner.offset ?? 0) > 0 || inner.offsetParameter !== undefined)

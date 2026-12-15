@@ -2864,7 +2864,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   }, 60_000);
 
-  it("refuses WITH TIES + OFFSET, nested correlated aggregate derived tables, and parameterized LATERAL bounds (0A000)", async () => {
+  it("refuses WITH TIES + OFFSET and nested correlated aggregate derived tables (0A000)", async () => {
     const schema = [
       "CREATE SEQUENCE seq",
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
@@ -2903,14 +2903,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "DELETE FROM t WHERE id = 1 AND (SELECT nextval('seq')::int FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) = 3 RETURNING id",
           [1],
-        ],
-        [
-          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s",
-          [-1],
-        ],
-        [
-          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
-          [-1],
         ],
         [
           "DELETE FROM t USING (SELECT nextval('seq')::int AS other) j WHERE t.id = j.other AND (SELECT x FROM u WHERE u.k = j.other ORDER BY x LIMIT $1) IS NULL RETURNING t.id",
@@ -4437,4 +4429,138 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
   });
+
+  it("matches PostgreSQL on correlated LATERAL with parameterized LIMIT and OFFSET", async () => {
+    const schema = [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+      "CREATE TABLE empty_t (id INTEGER PRIMARY KEY)",
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO u VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300)",
+    ];
+    const cases: ReadonlyArray<readonly [string, ReadonlyArray<number | string | null>]> = [
+      [
+        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s",
+        [-1, -1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = 3",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE WHERE t.id = 3",
+        [-1],
+      ],
+      [
+        "SELECT e.id, s.x FROM empty_t e CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = e.id ORDER BY x LIMIT $1) s",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = 999",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE ORDER BY t.id",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.v = 999",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.v = 999",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id AND u.x = 999 ORDER BY x LIMIT $1) s ON TRUE",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s ORDER BY t.id, s.x",
+        [null, null],
+      ],
+      [
+        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s ORDER BY t.id, s.x",
+        [1, 1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
+        [0],
+      ],
+      [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s ON TRUE ORDER BY t.id",
+        [1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE ORDER BY t.id, s.x",
+        ["9223372036854775807"],
+      ],
+      [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON TRUE",
+        ["9223372036854775807"],
+      ],
+      [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE",
+        ["-9223372036854775808"],
+      ],
+    ];
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    try {
+      for (const stmt of schema) {
+        await db.execute(stmt);
+        await pg.exec(stmt);
+      }
+      for (const [sql, params] of cases) {
+        const minnowParams = params.map((p) =>
+          typeof p === "string" && /^-?\d+$/.test(p) ? BigInt(p) : p,
+        );
+        let pgErr: string | null = null;
+        let pgRows: Array<Record<string, unknown>> | null = null;
+        try {
+          pgRows = (await pg.query(sql, [...params])).rows as Array<Record<string, unknown>>;
+        } catch (error) {
+          pgErr = (error as { code?: string }).code ?? "ERR";
+        }
+        let minnowErr: string | null = null;
+        let minnowRows: Array<Record<string, unknown>> | null = null;
+        try {
+          const res = await db.execute(sql, minnowParams);
+          minnowRows = [];
+          for (let r = 0; r < res.rowCount; r++) {
+            const obj: Record<string, unknown> = {};
+            for (let c = 0; c < res.columns.length; c++) {
+              const col = res.columns[c];
+              if (col !== undefined) obj[col.name] = resultCell(res, r, c);
+            }
+            minnowRows.push(obj);
+          }
+        } catch (error) {
+          minnowErr = (error as { sqlState?: string }).sqlState ?? "ERR";
+        }
+        expect(minnowErr, `SQLSTATE mismatch for ${sql} params=${JSON.stringify(params)}`).toBe(
+          pgErr,
+        );
+        if (pgErr === null) {
+          expect(minnowRows, `Rows mismatch for ${sql} params=${JSON.stringify(params)}`).toEqual(
+            pgRows,
+          );
+        }
+      }
+    } finally {
+      await db.close();
+    }
+  }, 60_000);
 });
