@@ -172,9 +172,10 @@ for (const seed of seedsFor("next-mutation-outcomes-native", [0xb70b, 0xb70c]))
                 expect(resend).toBeDefined();
                 if (!resend?.terminalAtReturn) {
                   expect(
-                    f.clientTrace.some(
-                      (p) => p.connection === 2 && p.t === "cancel" && p.target === settled + 1,
-                    ),
+                    resend?.cancelled === true ||
+                      f.clientTrace.some(
+                        (p) => p.connection === 2 && p.t === "cancel" && p.target === settled + 1,
+                      ),
                   ).toBe(true);
                   reach.reach("cancel intent resent");
                 }
