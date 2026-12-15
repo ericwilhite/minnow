@@ -16166,6 +16166,9 @@ function rowSelectItem(
   renamed?: string,
 ): SelectItem {
   const mapped = { ...item, ...changes };
+  if (renamed === undefined && anonymousExpressionItems.has(item)) {
+    anonymousExpressionItems.add(mapped);
+  }
   if (!recordDeclaredTypes) return mapped;
   const name = renamed ?? rowOutputName(item) ?? rowOutputName(item.expression);
   if (name !== undefined) {

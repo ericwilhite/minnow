@@ -306,6 +306,7 @@ function blockOutputColumns(
   block: CompiledQuery,
   columnsOf: (name: string) => readonly string[] | undefined,
 ): readonly string[] | undefined {
+  if (block.pendingOutputAliases !== undefined) return block.pendingOutputAliases.columns;
   const cols: string[] = [];
   for (const item of block.select) {
     if (item.expression.kind === "wildcard") {
