@@ -1189,7 +1189,7 @@ export function lowerFrom(
             if (conjunct.sources.size !== 1 || !conjunct.sources.has(entry.source)) continue;
             const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
             if (
-              (priorZeroSource || hasConstantFalse) &&
+              (priorZeroSource || hasConstantFalse || builder.state.volatile) &&
               exprUsesInitPlan(conjunct.typed.expr, initSlots)
             ) {
               continue;
@@ -1503,6 +1503,7 @@ interface ZeroSourceBoolAnalysis {
   readonly mayError: boolean;
   readonly hasCol: boolean;
   readonly hasConstError: boolean;
+  readonly hasVolatile?: boolean;
   readonly literal?: ScalarLiteralValue | undefined;
 }
 
@@ -1549,19 +1550,21 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
         let sawError = false;
         let hasCol = false;
         let hasConstError = false;
+        let hasVolatile = false;
         for (const arg of expr.args) {
           const a = analyzeZeroSourceBool(arg);
           hasCol ||= a.hasCol;
           hasConstError ||= a.hasConstError;
+          hasVolatile ||= a.hasVolatile === true;
           if (a.mayError) {
             sawError = true;
-            if (!a.hasCol) hasConstError = true;
+            if (!a.hasCol && !a.hasVolatile) hasConstError = true;
             continue;
           }
           if (sawError || sawUnknown) continue;
           if (a.value === null) continue;
           if (a.value === true || a.value === false) {
-            return { value: a.value, mayError: false, hasCol, hasConstError };
+            return { value: a.value, mayError: false, hasCol, hasConstError, hasVolatile };
           }
           sawUnknown = true;
         }
@@ -1570,10 +1573,17 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
             value: undefined,
             mayError: true,
             hasCol,
-            hasConstError: hasConstError || !hasCol,
+            hasConstError: hasConstError || (!hasCol && !hasVolatile),
+            hasVolatile,
           };
         }
-        return { value: sawUnknown ? undefined : null, mayError: false, hasCol, hasConstError };
+        return {
+          value: sawUnknown ? undefined : null,
+          mayError: false,
+          hasCol,
+          hasConstError,
+          hasVolatile,
+        };
       }
       if (expr.fn === "abs" && expr.args.length === 1 && expr.args[0] !== undefined) {
         const a = analyzeZeroSourceBool(expr.args[0]);
@@ -1634,7 +1644,8 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol: a.hasCol,
-          hasConstError: a.hasConstError || !a.hasCol,
+          hasConstError: a.hasConstError || (!a.hasCol && !a.hasVolatile),
+          hasVolatile: a.hasVolatile === true,
         };
       }
       if (
@@ -1647,6 +1658,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
         const b = analyzeZeroSourceBool(expr.args[1]);
         const hasCol = a.hasCol || b.hasCol;
         const hasConstError = a.hasConstError || b.hasConstError;
+        const hasVolatile = a.hasVolatile === true || b.hasVolatile === true;
         if (!a.mayError && !b.mayError && a.literal !== undefined && b.literal !== undefined) {
           if (a.literal.kind === "null" || b.literal.kind === "null") {
             return {
@@ -1681,7 +1693,8 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol,
-          hasConstError: hasConstError || !hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
         };
       }
       if (
@@ -1694,6 +1707,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
         const b = analyzeZeroSourceBool(expr.args[1]);
         const hasCol = a.hasCol || b.hasCol;
         const hasConstError = a.hasConstError || b.hasConstError;
+        const hasVolatile = a.hasVolatile === true || b.hasVolatile === true;
         if (!a.mayError && !b.mayError && a.literal !== undefined && b.literal !== undefined) {
           if (a.literal.kind === "null" || b.literal.kind === "null") {
             return {
@@ -1727,7 +1741,8 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol,
-          hasConstError: hasConstError || !hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
         };
       }
       if (VOLATILE_LOWER_FNS.has(expr.fn)) {
@@ -1738,20 +1753,23 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           hasCol ||= a.hasCol;
           hasConstError ||= a.hasConstError;
         }
-        return { value: undefined, mayError: true, hasCol, hasConstError };
+        return { value: undefined, mayError: true, hasCol, hasConstError, hasVolatile: true };
       }
       let hasCol = false;
       let hasConstError = false;
+      let hasVolatile = false;
       for (const arg of expr.args) {
         const a = analyzeZeroSourceBool(arg);
         hasCol ||= a.hasCol;
         hasConstError ||= a.hasConstError;
+        hasVolatile ||= a.hasVolatile === true;
       }
       return {
         value: undefined,
         mayError: true,
         hasCol,
-        hasConstError: hasConstError || !hasCol,
+        hasConstError: hasConstError || (!hasCol && !hasVolatile),
+        hasVolatile,
       };
     }
     case "not": {
@@ -1762,6 +1780,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           mayError: true,
           hasCol: inner.hasCol,
           hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
         };
       }
       return {
@@ -1769,6 +1788,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
         mayError: false,
         hasCol: inner.hasCol,
         hasConstError: inner.hasConstError,
+        hasVolatile: inner.hasVolatile === true,
       };
     }
     case "and": {
@@ -1777,17 +1797,19 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
       let sawError = false;
       let hasCol = false;
       let hasConstError = false;
+      let hasVolatile = false;
       for (const arg of expr.args) {
         const a = analyzeZeroSourceBool(arg);
         hasCol ||= a.hasCol;
         hasConstError ||= a.hasConstError;
+        hasVolatile ||= a.hasVolatile === true;
         if (a.mayError) {
           sawError = true;
-          if (!a.hasCol) hasConstError = true;
+          if (!a.hasCol && !a.hasVolatile) hasConstError = true;
           continue;
         }
         if (!sawError && a.value === false) {
-          return { value: false, mayError: false, hasCol, hasConstError };
+          return { value: false, mayError: false, hasCol, hasConstError, hasVolatile };
         }
         if (a.value === undefined) sawUnknown = true;
         else if (a.value === null) sawNull = true;
@@ -1797,7 +1819,8 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol,
-          hasConstError: hasConstError || !hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
         };
       }
       return {
@@ -1805,6 +1828,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
         mayError: false,
         hasCol,
         hasConstError,
+        hasVolatile,
       };
     }
     case "or": {
@@ -1813,17 +1837,19 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
       let sawError = false;
       let hasCol = false;
       let hasConstError = false;
+      let hasVolatile = false;
       for (const arg of expr.args) {
         const a = analyzeZeroSourceBool(arg);
         hasCol ||= a.hasCol;
         hasConstError ||= a.hasConstError;
+        hasVolatile ||= a.hasVolatile === true;
         if (a.mayError) {
           sawError = true;
-          if (!a.hasCol) hasConstError = true;
+          if (!a.hasCol && !a.hasVolatile) hasConstError = true;
           continue;
         }
         if (!sawError && a.value === true) {
-          return { value: true, mayError: false, hasCol, hasConstError };
+          return { value: true, mayError: false, hasCol, hasConstError, hasVolatile };
         }
         if (a.value === undefined) sawUnknown = true;
         else if (a.value === null) sawNull = true;
@@ -1833,7 +1859,8 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol,
-          hasConstError: hasConstError || !hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
         };
       }
       return {
@@ -1841,6 +1868,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
         mayError: false,
         hasCol,
         hasConstError,
+        hasVolatile,
       };
     }
     case "cast": {
@@ -1850,7 +1878,8 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol: inner.hasCol,
-          hasConstError: inner.hasConstError || !inner.hasCol,
+          hasConstError: inner.hasConstError || (!inner.hasCol && !inner.hasVolatile),
+          hasVolatile: inner.hasVolatile === true,
         };
       }
       if (expr.type.kind !== "bool") {
@@ -1926,7 +1955,8 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol: inner.hasCol,
-          hasConstError: inner.hasConstError || !inner.hasCol,
+          hasConstError: inner.hasConstError || (!inner.hasCol && !inner.hasVolatile),
+          hasVolatile: inner.hasVolatile === true,
         };
       }
       if (inner.value !== undefined) {
@@ -1935,6 +1965,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           mayError: false,
           hasCol: inner.hasCol,
           hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
         };
       }
       const lit = inner.literal;
@@ -1943,7 +1974,8 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol: inner.hasCol,
-          hasConstError: inner.hasConstError || !inner.hasCol,
+          hasConstError: inner.hasConstError || (!inner.hasCol && !inner.hasVolatile),
+          hasVolatile: inner.hasVolatile === true,
         };
       }
       if (lit.kind === "null") {
@@ -1987,6 +2019,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           mayError: true,
           hasCol: inner.hasCol,
           hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
         };
       }
       if (inner.value !== undefined) {
@@ -1995,6 +2028,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           mayError: false,
           hasCol: inner.hasCol,
           hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
         };
       }
       const lit = inner.literal;
@@ -2004,6 +2038,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           mayError: false,
           hasCol: inner.hasCol,
           hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
         };
       }
       return {
@@ -2018,17 +2053,24 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
       const r = analyzeZeroSourceBool(expr.right);
       const hasCol = l.hasCol || r.hasCol;
       const hasConstError = l.hasConstError || r.hasConstError;
+      const hasVolatile = l.hasVolatile === true || r.hasVolatile === true;
       if (l.mayError || r.mayError) {
-        return { value: undefined, mayError: true, hasCol, hasConstError };
+        return { value: undefined, mayError: true, hasCol, hasConstError, hasVolatile };
       }
       if (l.value !== undefined && r.value !== undefined) {
         const eq = l.value === r.value;
-        return { value: expr.negated ? eq : !eq, mayError: false, hasCol, hasConstError };
+        return {
+          value: expr.negated ? eq : !eq,
+          mayError: false,
+          hasCol,
+          hasConstError,
+          hasVolatile,
+        };
       }
       const lLit = l.literal;
       const rLit = r.literal;
       if (lLit === undefined || rLit === undefined) {
-        return { value: undefined, mayError: false, hasCol, hasConstError };
+        return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
       }
       let eq: boolean | undefined;
       if (lLit.kind === "null" && rLit.kind === "null") eq = true;
@@ -2037,31 +2079,39 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
         const cmp = compareConstantLiterals(lLit, rLit);
         if (cmp !== undefined) eq = cmp === 0;
       }
-      if (eq === undefined) return { value: undefined, mayError: false, hasCol, hasConstError };
-      return { value: expr.negated ? eq : !eq, mayError: false, hasCol, hasConstError };
+      if (eq === undefined)
+        return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
+      return {
+        value: expr.negated ? eq : !eq,
+        mayError: false,
+        hasCol,
+        hasConstError,
+        hasVolatile,
+      };
     }
     case "compare": {
       const l = analyzeZeroSourceBool(expr.left);
       const r = analyzeZeroSourceBool(expr.right);
       const hasCol = l.hasCol || r.hasCol;
       const hasConstError = l.hasConstError || r.hasConstError;
+      const hasVolatile = l.hasVolatile === true || r.hasVolatile === true;
       if (l.mayError || r.mayError) {
-        return { value: undefined, mayError: true, hasCol, hasConstError };
+        return { value: undefined, mayError: true, hasCol, hasConstError, hasVolatile };
       }
       let cmp: number | undefined;
       if (l.value !== undefined && r.value !== undefined) {
         if (l.value === null || r.value === null) {
-          return { value: null, mayError: false, hasCol, hasConstError };
+          return { value: null, mayError: false, hasCol, hasConstError, hasVolatile };
         }
         cmp = Number(l.value) - Number(r.value);
       } else {
         const lLit = l.literal;
         const rLit = r.literal;
         if (lLit === undefined || rLit === undefined) {
-          return { value: undefined, mayError: false, hasCol, hasConstError };
+          return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
         }
         if (lLit.kind === "null" || rLit.kind === "null") {
-          return { value: null, mayError: false, hasCol, hasConstError };
+          return { value: null, mayError: false, hasCol, hasConstError, hasVolatile };
         }
         if (
           lLit.kind === "text" &&
@@ -2069,26 +2119,27 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           expr.collation !== "C" &&
           expr.collation !== "default"
         ) {
-          return { value: undefined, mayError: false, hasCol, hasConstError };
+          return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
         }
         cmp = compareConstantLiterals(lLit, rLit);
       }
-      if (cmp === undefined) return { value: undefined, mayError: false, hasCol, hasConstError };
+      if (cmp === undefined)
+        return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
       switch (expr.cmp) {
         case "=":
-          return { value: cmp === 0, mayError: false, hasCol, hasConstError };
+          return { value: cmp === 0, mayError: false, hasCol, hasConstError, hasVolatile };
         case "<>":
-          return { value: cmp !== 0, mayError: false, hasCol, hasConstError };
+          return { value: cmp !== 0, mayError: false, hasCol, hasConstError, hasVolatile };
         case "<":
-          return { value: cmp < 0, mayError: false, hasCol, hasConstError };
+          return { value: cmp < 0, mayError: false, hasCol, hasConstError, hasVolatile };
         case "<=":
-          return { value: cmp <= 0, mayError: false, hasCol, hasConstError };
+          return { value: cmp <= 0, mayError: false, hasCol, hasConstError, hasVolatile };
         case ">":
-          return { value: cmp > 0, mayError: false, hasCol, hasConstError };
+          return { value: cmp > 0, mayError: false, hasCol, hasConstError, hasVolatile };
         case ">=":
-          return { value: cmp >= 0, mayError: false, hasCol, hasConstError };
+          return { value: cmp >= 0, mayError: false, hasCol, hasConstError, hasVolatile };
         default:
-          return { value: undefined, mayError: false, hasCol, hasConstError };
+          return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
       }
     }
     case "case": {
@@ -2096,46 +2147,57 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
       let sawError = false;
       let hasCol = false;
       let hasConstError = false;
+      let hasVolatile = false;
+      let hitAlwaysTrue = false;
       for (const branch of expr.branches) {
         const w = analyzeZeroSourceBool(branch.when);
         hasCol ||= w.hasCol;
         hasConstError ||= w.hasConstError;
+        hasVolatile ||= w.hasVolatile === true;
         if (w.mayError) {
           sawError = true;
-          if (!w.hasCol) hasConstError = true;
+          if (!w.hasCol && !w.hasVolatile) hasConstError = true;
         }
         if (!sawError && (w.value === false || w.value === null)) continue;
         const t = analyzeZeroSourceBool(branch.then);
         hasCol ||= t.hasCol;
         hasConstError ||= t.hasConstError;
+        hasVolatile ||= t.hasVolatile === true;
         if (!sawError && w.value === true && !sawUnknownWhen) {
           return {
             value: t.value,
             mayError: t.mayError,
             hasCol,
-            hasConstError: hasConstError || (!hasCol && t.mayError),
+            hasConstError: hasConstError || (!hasCol && !hasVolatile && t.mayError),
+            hasVolatile,
           };
         }
         if (t.mayError) {
           sawError = true;
-          if (!t.hasCol) hasConstError = true;
+          if (!t.hasCol && !t.hasVolatile) hasConstError = true;
+        }
+        if (!sawError && w.value === true) {
+          hitAlwaysTrue = true;
+          break;
         }
         sawUnknownWhen = true;
       }
-      if (expr.otherwise !== null) {
+      if (!hitAlwaysTrue && expr.otherwise !== null) {
         const o = analyzeZeroSourceBool(expr.otherwise);
         hasCol ||= o.hasCol;
         hasConstError ||= o.hasConstError;
+        hasVolatile ||= o.hasVolatile === true;
         if (o.mayError) {
           sawError = true;
-          if (!o.hasCol) hasConstError = true;
+          if (!o.hasCol && !o.hasVolatile) hasConstError = true;
         }
         if (!sawError && !sawUnknownWhen) {
           return {
             value: o.value,
             mayError: o.mayError,
             hasCol,
-            hasConstError: hasConstError || (!hasCol && o.mayError),
+            hasConstError: hasConstError || (!hasCol && !hasVolatile && o.mayError),
+            hasVolatile,
           };
         }
       }
@@ -2144,36 +2206,48 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           value: undefined,
           mayError: true,
           hasCol,
-          hasConstError: hasConstError || !hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
         };
       }
-      return { value: sawUnknownWhen ? undefined : null, mayError: false, hasCol, hasConstError };
+      return {
+        value: sawUnknownWhen ? undefined : null,
+        mayError: false,
+        hasCol,
+        hasConstError,
+        hasVolatile,
+      };
     }
     case "like": {
       const a = analyzeZeroSourceBool(expr.arg);
       const p = analyzeZeroSourceBool(expr.pattern);
       const trailingEscape = hasTrailingLikeEscape(p.literal);
       const hasCol = a.hasCol || p.hasCol;
+      const hasVolatile = a.hasVolatile === true || p.hasVolatile === true;
       const mayError = a.mayError || p.mayError || trailingEscape;
       return {
         value: undefined,
         mayError,
         hasCol,
-        hasConstError: a.hasConstError || p.hasConstError || (!hasCol && trailingEscape),
+        hasConstError:
+          a.hasConstError || p.hasConstError || (!hasCol && !hasVolatile && trailingEscape),
+        hasVolatile,
       };
     }
     case "inList": {
       const a = analyzeZeroSourceBool(expr.arg);
       let hasCol = a.hasCol;
       let hasConstError = a.hasConstError;
+      let hasVolatile = a.hasVolatile === true;
       let mayError = a.mayError;
       for (const item of expr.list) {
         const r = analyzeZeroSourceBool(item);
         hasCol ||= r.hasCol;
         hasConstError ||= r.hasConstError;
+        hasVolatile ||= r.hasVolatile === true;
         mayError ||= r.mayError;
       }
-      return { value: undefined, mayError, hasCol, hasConstError };
+      return { value: undefined, mayError, hasCol, hasConstError, hasVolatile };
     }
     default:
       return { value: undefined, mayError: true, hasCol: false, hasConstError: true };
@@ -2752,7 +2826,10 @@ function orderInner(
       }
       continue;
     }
-    if ((priorZeroSource || hasConstantFalse) && exprUsesInitPlan(conjunct.typed.expr, initSlots)) {
+    if (
+      (priorZeroSource || hasConstantFalse || builder.state.volatile) &&
+      exprUsesInitPlan(conjunct.typed.expr, initSlots)
+    ) {
       seenNonZero = true;
       continue;
     }

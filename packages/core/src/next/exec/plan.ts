@@ -5670,7 +5670,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             const found =
               lookup === undefined ||
               !holdsAcrossAdmission(runtime.governor) ||
-              compiledInitPlans.length > 0
+              compiledInitPlans.length > 0 ||
+              runtime.hasPendingInitPlans
                 ? null
                 : yield* readValue(
                     lookupSegments(
@@ -6011,7 +6012,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     // the generic compact sort plus complete result-copy sizing below.
     runtime.resultCopies(resultCopies);
     runtime.resolveCall = resolveCall;
-    if (resultCopies > 1 || compiledInitPlans.length > 0) return genericProgram(runtime, sink);
+    if (resultCopies > 1 || compiledInitPlans.length > 0 || runtime.hasPendingInitPlans)
+      return genericProgram(runtime, sink);
     if (ordered === null) return genericProgram(runtime, sink);
     const { rel, scan, project } = ordered;
     const table = runtime.view.catalog.table(scan.tableId);
@@ -6216,74 +6218,43 @@ const VOLATILE_PROBE_CONST_FNS = new Set([
 ]);
 
 const EMPTY_CONST_BATCH: Batch = { length: 1, columns: [], selection: null };
-const MAX_EMPTY_PROBE_CONST_BYTES = 1024 * 1024;
+
+function boolConstExpr(value: boolean | null): Extract<ScalarExpr, { op: "literal" }> {
+  if (value === null) {
+    return { op: "literal", value: nullParameter({ kind: "bool" }), type: { kind: "bool" } };
+  }
+  return {
+    op: "literal",
+    value: {
+      form: "flat",
+      type: { kind: "bool" },
+      length: 1,
+      validity: null,
+      data: { layout: "bool", values: new Uint8Array([value ? 1 : 0]) },
+    },
+    type: { kind: "bool" },
+  };
+}
 
 /**
- * Evaluates maximal reachable pure-constant subexpressions across a skipped empty-build hash join's
- * `leftKeys`, probe `left` pipeline, and any initPlans referenced by `leftKeys`, propagating any
- * SQL constant-folding error (matching PostgreSQL's `eval_const_expressions` before empty-inner
- * probe skip). Returns false only if an internal scratch memory limit is hit, signaling the caller
- * to fall back to scanning `left`.
+ * Partially evaluates reachable pure-constant subexpressions across a skipped empty-build hash
+ * join's `leftKeys`, probe `left` pipeline, and any initPlans referenced by `leftKeys`, matching
+ * PostgreSQL's `eval_const_expressions` before empty-inner probe skip (including short-circuiting
+ * `AND`/`OR`/`CASE`/`COALESCE` and propagating folded constants into enclosing operators).
  */
 function checkEmptyProbeConstants(
   rel: Extract<Rel, { op: "join" }>,
   runtime: QueryRuntime,
   resolveCall: CallResolver,
 ): boolean {
-  const pureCache = new Map<ScalarExpr, boolean>();
-  const isPureConst = (expr: ScalarExpr): boolean => {
-    const cached = pureCache.get(expr);
-    if (cached !== undefined) return cached;
-    let pure: boolean;
-    switch (expr.op) {
-      case "literal":
-        pure = true;
-        break;
-      case "column":
-      case "param":
-        pure = false;
-        break;
-      case "call":
-        pure = !VOLATILE_PROBE_CONST_FNS.has(expr.fn) && expr.args.every(isPureConst);
-        break;
-      case "cast":
-        pure = isPureConst(expr.input);
-        break;
-      case "not":
-      case "isNull":
-        pure = isPureConst(expr.arg);
-        break;
-      case "compare":
-      case "distinctFrom":
-        pure = isPureConst(expr.left) && isPureConst(expr.right);
-        break;
-      case "like":
-        pure = isPureConst(expr.arg) && isPureConst(expr.pattern);
-        break;
-      case "and":
-      case "or":
-        pure = expr.args.every(isPureConst);
-        break;
-      case "inList":
-        pure = isPureConst(expr.arg) && expr.list.every(isPureConst);
-        break;
-      case "case":
-        pure =
-          expr.branches.every((b) => isPureConst(b.when) && isPureConst(b.then)) &&
-          (expr.otherwise === null || isPureConst(expr.otherwise));
-        break;
-      default:
-        pure = false;
-        break;
-    }
-    pureCache.set(expr, pure);
-    return pure;
-  };
-
+  const scratchLimit = Math.max(
+    4 * 1024 * 1024,
+    Math.min(32 * 1024 * 1024, runtime.request.governor.capBytes),
+  );
   let scratchBytes = 0;
   const charge: ByteCharge = {
     allocate: (n) => {
-      if (scratchBytes + n > MAX_EMPTY_PROBE_CONST_BYTES) return false;
+      if (scratchBytes + n > scratchLimit) return false;
       scratchBytes += n;
       return true;
     },
@@ -6298,138 +6269,178 @@ function checkEmptyProbeConstants(
     input: [],
     resolveCall,
   };
-  const evalConst = (expr: ScalarExpr): { isNull: boolean; boolValue: boolean | null } => {
-    let vec: Vector;
-    if (expr.op === "literal") {
-      vec = expr.value;
-    } else {
-      arena.retireVarlen();
-      vec = compileExpr(expr, ctx).evaluate(EMPTY_CONST_BATCH, null);
-    }
-    const [flat, idx] = slotOf(vec, 0);
-    const valid = isValidSlot(flat, idx);
-    if (!valid) return { isNull: true, boolValue: null };
+
+  type LitExpr = Extract<ScalarExpr, { op: "literal" }>;
+  const readLit = (lit: LitExpr): { isNull: boolean; boolValue: boolean | null } => {
+    const [flat, idx] = slotOf(lit.value, 0);
+    if (!isValidSlot(flat, idx)) return { isNull: true, boolValue: null };
     if (flat.data.layout === "bool") {
       return { isNull: false, boolValue: flat.data.values[idx] !== 0 };
     }
     return { isNull: false, boolValue: null };
   };
 
-  const visitedInitSlots = new Set<number>();
-  const walkExpr = (expr: ScalarExpr): void => {
-    if (isPureConst(expr)) {
-      evalConst(expr);
-      return;
+  const evalNode = (expr: ScalarExpr): LitExpr | null => {
+    const vec = compileExpr(expr, ctx).evaluate(EMPTY_CONST_BATCH, null);
+    if (vec.form === "constant") {
+      return { op: "literal", value: vec.value, type: expr.type };
     }
+    if (vec.form === "flat") {
+      return { op: "literal", value: vec, type: expr.type };
+    }
+    return null;
+  };
+
+  const visitedInitSlots = new Set<number>();
+  const foldExpr = (expr: ScalarExpr): LitExpr | null => {
     switch (expr.op) {
-      case "column":
       case "literal":
-        return;
+        return expr;
+      case "column":
+        return null;
       case "param": {
         const initRel = runtime.initPlanRel(expr.slot);
         if (initRel !== undefined && !visitedInitSlots.has(expr.slot)) {
           visitedInitSlots.add(expr.slot);
           walkRel(initRel);
         }
-        return;
+        return null;
       }
-      case "and":
+      case "and": {
+        let allConst = true;
+        let sawNull = false;
         for (const arg of expr.args) {
-          if (isPureConst(arg)) {
-            if (evalConst(arg).boolValue === false) return;
+          const folded = foldExpr(arg);
+          if (folded !== null) {
+            const info = readLit(folded);
+            if (info.boolValue === false) return boolConstExpr(false);
+            if (info.isNull) sawNull = true;
           } else {
-            walkExpr(arg);
+            allConst = false;
           }
         }
-        return;
-      case "or":
+        return allConst ? boolConstExpr(sawNull ? null : true) : null;
+      }
+      case "or": {
+        let allConst = true;
+        let sawNull = false;
         for (const arg of expr.args) {
-          if (isPureConst(arg)) {
-            if (evalConst(arg).boolValue === true) return;
+          const folded = foldExpr(arg);
+          if (folded !== null) {
+            const info = readLit(folded);
+            if (info.boolValue === true) return boolConstExpr(true);
+            if (info.isNull) sawNull = true;
           } else {
-            walkExpr(arg);
+            allConst = false;
           }
         }
-        return;
+        return allConst ? boolConstExpr(sawNull ? null : false) : null;
+      }
       case "case": {
         let sawUnknownWhen = false;
         for (const branch of expr.branches) {
-          if (isPureConst(branch.when)) {
-            const w = evalConst(branch.when);
-            if (w.isNull || w.boolValue === false) continue;
-            if (w.boolValue === true && !sawUnknownWhen) {
-              walkExpr(branch.then);
-              return;
+          const w = foldExpr(branch.when);
+          if (w !== null) {
+            const info = readLit(w);
+            if (info.isNull || info.boolValue === false) continue;
+            if (info.boolValue === true) {
+              const t = foldExpr(branch.then);
+              return !sawUnknownWhen ? t : null;
             }
-            walkExpr(branch.then);
-            sawUnknownWhen = true;
-          } else {
-            walkExpr(branch.when);
-            walkExpr(branch.then);
-            sawUnknownWhen = true;
           }
+          foldExpr(branch.then);
+          sawUnknownWhen = true;
         }
-        if (expr.otherwise !== null) walkExpr(expr.otherwise);
-        return;
+        if (expr.otherwise !== null) {
+          const o = foldExpr(expr.otherwise);
+          return !sawUnknownWhen ? o : null;
+        }
+        return !sawUnknownWhen
+          ? { op: "literal", value: nullParameter(expr.type), type: expr.type }
+          : null;
       }
-      case "call":
+      case "call": {
         if (expr.fn === "coalesce") {
+          let sawUnknown = false;
           for (const arg of expr.args) {
-            if (isPureConst(arg)) {
-              if (!evalConst(arg).isNull) return;
+            const folded = foldExpr(arg);
+            if (folded !== null) {
+              if (!readLit(folded).isNull) {
+                return !sawUnknown ? folded : null;
+              }
             } else {
-              walkExpr(arg);
+              sawUnknown = true;
             }
           }
-          return;
+          return !sawUnknown
+            ? { op: "literal", value: nullParameter(expr.type), type: expr.type }
+            : null;
         }
-        for (const arg of expr.args) walkExpr(arg);
-        return;
-      case "cast":
-        walkExpr(expr.input);
-        return;
+        const foldedArgs: LitExpr[] = [];
+        let allConst = !VOLATILE_PROBE_CONST_FNS.has(expr.fn);
+        for (const arg of expr.args) {
+          const f = foldExpr(arg);
+          if (f !== null) foldedArgs.push(f);
+          else allConst = false;
+        }
+        return allConst ? evalNode({ ...expr, args: foldedArgs }) : null;
+      }
+      case "cast": {
+        const inner = foldExpr(expr.input);
+        return inner !== null ? evalNode({ ...expr, input: inner }) : null;
+      }
       case "not":
-      case "isNull":
-        walkExpr(expr.arg);
-        return;
+      case "isNull": {
+        const inner = foldExpr(expr.arg);
+        return inner !== null ? evalNode({ ...expr, arg: inner }) : null;
+      }
       case "compare":
-      case "distinctFrom":
-        walkExpr(expr.left);
-        walkExpr(expr.right);
-        return;
-      case "like":
-        walkExpr(expr.arg);
-        walkExpr(expr.pattern);
-        return;
-      case "inList":
-        walkExpr(expr.arg);
-        for (const item of expr.list) walkExpr(item);
-        return;
+      case "distinctFrom": {
+        const l = foldExpr(expr.left);
+        const r = foldExpr(expr.right);
+        return l !== null && r !== null ? evalNode({ ...expr, left: l, right: r }) : null;
+      }
+      case "like": {
+        const a = foldExpr(expr.arg);
+        const p = foldExpr(expr.pattern);
+        return a !== null && p !== null ? evalNode({ ...expr, arg: a, pattern: p }) : null;
+      }
+      case "inList": {
+        const a = foldExpr(expr.arg);
+        const foldedList: LitExpr[] = [];
+        let allConst = a !== null;
+        for (const item of expr.list) {
+          const f = foldExpr(item);
+          if (f !== null) foldedList.push(f);
+          else allConst = false;
+        }
+        return allConst && a !== null ? evalNode({ ...expr, arg: a, list: foldedList }) : null;
+      }
     }
   };
 
   const walkRel = (node: Rel): void => {
     switch (node.op) {
       case "scan":
-        if (node.filter !== null) walkExpr(node.filter);
+        if (node.filter !== null) foldExpr(node.filter);
         return;
       case "filter":
-        walkExpr(node.predicate);
+        foldExpr(node.predicate);
         walkRel(node.input);
         return;
       case "project":
-        for (const e of node.exprs) walkExpr(e);
+        for (const e of node.exprs) foldExpr(e);
         walkRel(node.input);
         return;
       case "values":
         for (const row of node.rows) {
-          for (const e of row) walkExpr(e);
+          for (const e of row) foldExpr(e);
         }
         return;
       case "join":
-        for (const k of node.leftKeys) walkExpr(k);
-        for (const k of node.rightKeys) walkExpr(k);
-        if (node.residual !== null) walkExpr(node.residual);
+        for (const k of node.leftKeys) foldExpr(k);
+        for (const k of node.rightKeys) foldExpr(k);
+        if (node.residual !== null) foldExpr(node.residual);
         walkRel(node.left);
         walkRel(node.right);
         return;
@@ -6451,7 +6462,7 @@ function checkEmptyProbeConstants(
   };
 
   try {
-    for (const key of rel.leftKeys) walkExpr(key);
+    for (const key of rel.leftKeys) foldExpr(key);
     walkRel(rel.left);
     return true;
   } catch (error) {
