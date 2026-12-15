@@ -352,15 +352,26 @@ export interface ParameterBinding {
 
 /** Each private FTS text copy participates in the same sizing, ownership and checkpoint
  * path as every ordinary slot. Numeric uses never rewrite its original query spelling. */
+const ftsSourceCache = new WeakMap<PhysicalPlan, ReadonlyMap<number, number> | null>();
+
+function ftsSourceForSlot(plan: PhysicalPlan, slot: number): number | undefined {
+  let map = ftsSourceCache.get(plan);
+  if (map === undefined) {
+    map =
+      plan.ftsParameters !== undefined && plan.ftsParameters.length > 0
+        ? new Map(plan.ftsParameters.map((mapping) => [mapping.slot, mapping.source]))
+        : null;
+    ftsSourceCache.set(plan, map);
+  }
+  return map?.get(slot);
+}
+
 function inputValue(
   plan: PhysicalPlan,
   values: readonly ParameterValue[],
   slot: number,
 ): ParameterValue | undefined {
-  const source =
-    slot < plan.placeholderCount
-      ? slot
-      : plan.ftsParameters?.find((mapping) => mapping.slot === slot)?.source;
+  const source = slot < plan.placeholderCount ? slot : ftsSourceForSlot(plan, slot);
   return source === undefined ? null : values[source];
 }
 export function validateParameterCount(

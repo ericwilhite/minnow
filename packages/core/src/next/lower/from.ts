@@ -2795,46 +2795,17 @@ function isSinglePointLookupRel(rel: Rel): boolean {
   }
 }
 
-/** Count of top-level selective equality (`=`) conjuncts across a scan/filter/project pipeline. */
-function equalityConjunctCount(rel: Rel): number {
-  const countExpr = (expr: ScalarExpr): number => {
-    if (expr.op === "and") return expr.args.reduce((acc, arg) => acc + countExpr(arg), 0);
-    return expr.op === "compare" && expr.cmp === "=" ? 1 : 0;
-  };
-  let total = 0;
-  let cur: Rel = rel;
-  for (;;) {
-    if (cur.op === "scan") {
-      if (cur.filter !== null) total += countExpr(cur.filter);
-      return total;
-    }
-    if (cur.op === "filter") {
-      total += countExpr(cur.predicate);
-      cur = cur.input;
-      continue;
-    }
-    if (cur.op === "project") {
-      cur = cur.input;
-      continue;
-    }
-    return total;
-  }
-}
-
-function minSourceOf(sources: ReadonlySet<number>): number {
-  let min = Infinity;
-  for (const s of sources) {
-    if (s < min) min = s;
-  }
-  return min;
-}
-
 /**
- * True when `rel` is a scan pipeline with a direct equality conjunct (`col = expr`) on a
- * single-column unique/PK index of its base table (e.g. `b.id = nextval('s')`). PostgreSQL gives
- * that scan the same 1-row estimate as a point lookup, keeping FROM-order outer evaluation.
+ * Estimates whether a scan/filter/project probe produces strictly more than 1 row under
+ * PostgreSQL's unanalyzed default selectivity constants (`selfuncs.h`: 2260 rows, `=` 0.005,
+ * unique `=` 1/2260, single-sided inequality 1/3, two-sided same-column range 0.005, `IN` k*0.005).
+ * When > 1, a single-key point-lookup peer (`rows = 1`) beats this scan in PostgreSQL's NestLoop.
  */
-function hasDirectUniqueEqFilter(rel: Rel, builder: PlanBuilder): boolean {
+function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
+  const PG_DEFAULT_ROWS = 2260;
+  const DEFAULT_EQ_SEL = 0.005;
+  const DEFAULT_INEQ_SEL = 1 / 3;
+  const DEFAULT_RANGE_INEQ_SEL = 0.005;
   const filters: ScalarExpr[] = [];
   let scan: Extract<Rel, { op: "scan" }> | null = null;
   let cur: Rel = rel;
@@ -2850,36 +2821,112 @@ function hasDirectUniqueEqFilter(rel: Rel, builder: PlanBuilder): boolean {
       continue;
     }
     if (cur.op === "project") {
-      // Only follow pass-through projections whose column index matches scan output.
       cur = cur.input;
       continue;
     }
     return false;
   }
-  if (filters.length === 0) return false;
-  const table = builder.catalog.table(scan.tableId);
-  if (table === undefined) return false;
   const uniqueColIds = new Set<number>();
-  for (const idx of table.indexes) {
-    if (idx.unique && idx.columnIds.length === 1) {
-      const colId = idx.columnIds[0];
-      if (colId !== undefined) uniqueColIds.add(colId);
+  const table = builder.catalog.table(scan.tableId);
+  if (table !== undefined) {
+    for (const idx of table.indexes) {
+      if (idx.unique && idx.columnIds.length === 1) {
+        const colId = idx.columnIds[0];
+        if (colId !== undefined) uniqueColIds.add(colId);
+      }
     }
   }
-  if (uniqueColIds.size === 0) return false;
-  const isUniqueColExpr = (expr: ScalarExpr): boolean => {
+  const colIndexOf = (expr: ScalarExpr): number | null => {
     let e = expr;
     while (e.op === "cast") e = e.input;
-    if (e.op !== "column") return false;
-    const colId = scan.columns[e.index];
+    return e.op === "column" ? e.index : null;
+  };
+  const isUniqueCol = (idx: number | null): boolean => {
+    if (idx === null) return false;
+    const colId = scan.columns[idx];
     return colId !== undefined && uniqueColIds.has(colId);
   };
-  const check = (expr: ScalarExpr): boolean => {
-    if (expr.op === "and") return expr.args.some(check);
-    if (expr.op !== "compare" || expr.cmp !== "=") return false;
-    return isUniqueColExpr(expr.left) || isUniqueColExpr(expr.right);
+  const conjuncts: ScalarExpr[] = [];
+  const collect = (expr: ScalarExpr): void => {
+    if (expr.op === "and") {
+      for (const arg of expr.args) collect(arg);
+    } else {
+      conjuncts.push(expr);
+    }
   };
-  return filters.some(check);
+  for (const f of filters) collect(f);
+  // Track per-column lower/upper range bounds to match PostgreSQL's DEFAULT_RANGE_INEQ_SEL (0.005)
+  // for two-sided ranges (`v > a AND v < b` / `BETWEEN`).
+  const lowerBoundCols = new Set<number>();
+  const upperBoundCols = new Set<number>();
+  const rangeExprs = new Map<ScalarExpr, { readonly col: number; readonly dir: "lo" | "hi" }>();
+  for (const expr of conjuncts) {
+    if (expr.op !== "compare") continue;
+    const lc = colIndexOf(expr.left);
+    const rc = colIndexOf(expr.right);
+    if (lc !== null && rc === null) {
+      if (expr.cmp === ">" || expr.cmp === ">=") {
+        lowerBoundCols.add(lc);
+        rangeExprs.set(expr, { col: lc, dir: "lo" });
+      } else if (expr.cmp === "<" || expr.cmp === "<=") {
+        upperBoundCols.add(lc);
+        rangeExprs.set(expr, { col: lc, dir: "hi" });
+      }
+    } else if (rc !== null && lc === null) {
+      if (expr.cmp === "<" || expr.cmp === "<=") {
+        lowerBoundCols.add(rc);
+        rangeExprs.set(expr, { col: rc, dir: "lo" });
+      } else if (expr.cmp === ">" || expr.cmp === ">=") {
+        upperBoundCols.add(rc);
+        rangeExprs.set(expr, { col: rc, dir: "hi" });
+      }
+    }
+  }
+  const pairedRangeCols = new Set<number>();
+  for (const col of lowerBoundCols) {
+    if (upperBoundCols.has(col)) pairedRangeCols.add(col);
+  }
+  const consumedPairedLo = new Set<number>();
+  const consumedPairedHi = new Set<number>();
+  let sel = 1;
+  for (const expr of conjuncts) {
+    const rangeInfo = rangeExprs.get(expr);
+    if (rangeInfo !== undefined && pairedRangeCols.has(rangeInfo.col)) {
+      if (rangeInfo.dir === "lo" && !consumedPairedLo.has(rangeInfo.col)) {
+        consumedPairedLo.add(rangeInfo.col);
+        sel *= DEFAULT_RANGE_INEQ_SEL;
+        continue;
+      }
+      if (rangeInfo.dir === "hi" && !consumedPairedHi.has(rangeInfo.col)) {
+        consumedPairedHi.add(rangeInfo.col);
+        continue;
+      }
+    }
+    if (expr.op === "compare") {
+      if (expr.cmp === "=") {
+        const lc = colIndexOf(expr.left);
+        const rc = colIndexOf(expr.right);
+        sel *= isUniqueCol(lc) || isUniqueCol(rc) ? 1 / PG_DEFAULT_ROWS : DEFAULT_EQ_SEL;
+      } else if (expr.cmp === "<>") {
+        sel *= 1 - DEFAULT_EQ_SEL;
+      } else {
+        sel *= DEFAULT_INEQ_SEL;
+      }
+    } else if (expr.op === "inList") {
+      sel *= Math.min(1, Math.max(1, expr.list.length) * DEFAULT_EQ_SEL);
+    } else {
+      sel *= DEFAULT_INEQ_SEL;
+    }
+  }
+  return Math.round(PG_DEFAULT_ROWS * sel) > 1;
+}
+
+function minSourceOf(sources: ReadonlySet<number>): number {
+  let min = Infinity;
+  for (const s of sources) {
+    if (s < min) min = s;
+  }
+  return min;
 }
 
 function joinUnits(
@@ -2920,7 +2967,7 @@ function joinUnits(
       (isSinglePointLookupRel(right.rel) &&
         isSimpleScanPipeline(left.rel) &&
         (minSourceOf(right.sources) < minSourceOf(left.sources) ||
-          (equalityConjunctCount(left.rel) <= 1 && !hasDirectUniqueEqFilter(left.rel, builder)))));
+          probeExceedsSingleLookupRows(left.rel, builder))));
   return {
     rel: {
       op: "join",

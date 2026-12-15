@@ -7119,13 +7119,11 @@ function runPureConstantValidation(
           collectExprColumns(expr, childUsed);
         }
         // Only keep `inExists` across a column-passthrough projection wrapping this query's own
-        // DISTINCT / GROUP BY / ORDER BY; crossing any other SELECT projection enters the FROM /
-        // derived clause where nested derived OFFSET/DISTINCT/ORDER BY must not inherit `inExists`.
+        // DISTINCT / GROUP BY (`aggregate`/`distinct`); an ORDER BY (`sort`) below a `project`
+        // belongs to a nested derived table (a block's own ORDER BY sits above its `project`).
         const nextInExists =
           inExists &&
-          (node.input.op === "aggregate" ||
-            node.input.op === "distinct" ||
-            node.input.op === "sort") &&
+          (node.input.op === "aggregate" || node.input.op === "distinct") &&
           node.exprs.every((e) => e.op === "column");
         walkRel(node.input, owner, childUsed, nextInExists);
         return;

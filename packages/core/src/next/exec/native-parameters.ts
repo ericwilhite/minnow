@@ -35,6 +35,7 @@ export class NativeParameterBinding implements ParameterBinding {
   readonly slotBytes: readonly number[];
   readonly placeholderCount: number;
   #plan: PhysicalPlan | null;
+  #ftsBySlot: ReadonlyMap<number, { readonly source: number; readonly slot: number }> | null = null;
   #leading: FlatVector[] = [];
   #slots: FlatVector[] | null = null;
   #charge: ByteCharge | null;
@@ -66,10 +67,28 @@ export class NativeParameterBinding implements ParameterBinding {
     this.#plan = plan;
     this.#charge = charge;
     this.placeholderCount = plan.placeholderCount;
+    const ftsBySlot =
+      plan.ftsParameters !== undefined && plan.ftsParameters.length > 0
+        ? new Map<number, { readonly source: number; readonly slot: number }>()
+        : null;
     let bytes = 0,
       largest = 0;
     const sizes: number[] = [];
     try {
+      if (ftsBySlot !== null && plan.ftsParameters !== undefined) {
+        for (const mapping of plan.ftsParameters) {
+          if (
+            !Number.isInteger(mapping.slot) ||
+            mapping.slot < plan.placeholderCount ||
+            mapping.slot >= plan.parameters.length ||
+            mapping.slot === plan.clockSlot ||
+            ftsBySlot.has(mapping.slot)
+          )
+            invalid("FTS copy slot", mapping.slot);
+          ftsBySlot.set(mapping.slot, mapping);
+        }
+      }
+      this.#ftsBySlot = ftsBySlot;
       for (const [i, type] of plan.parameters.entries()) {
         signal.throwIfAborted();
         const value = provided.slots[i];
@@ -81,7 +100,7 @@ export class NativeParameterBinding implements ParameterBinding {
           sizes.push(size);
           largest = Math.max(largest, size);
         } else {
-          const mapping = plan.ftsParameters?.find((mapping) => mapping.slot === i);
+          const mapping = ftsBySlot?.get(i);
           if (mapping) {
             const source = provided.slots[mapping.source];
             if (
@@ -104,20 +123,12 @@ export class NativeParameterBinding implements ParameterBinding {
           }
         }
       }
-      for (const mapping of plan.ftsParameters ?? [])
-        if (
-          !Number.isInteger(mapping.slot) ||
-          mapping.slot < plan.placeholderCount ||
-          mapping.slot >= plan.parameters.length ||
-          mapping.slot === plan.clockSlot ||
-          (plan.ftsParameters?.filter((other) => other.slot === mapping.slot).length ?? 0) !== 1
-        )
-          invalid("FTS copy slot", mapping.slot);
       this.bytes = this.logicalBytes = bytes;
       this.largestSlot = largest;
       this.slotBytes = sizes;
     } catch (error) {
       this.#leading = [];
+      this.#ftsBySlot = null;
       this.#plan = null;
       this.#charge = null;
       charge.free(this.#metadata);
@@ -147,7 +158,7 @@ export class NativeParameterBinding implements ParameterBinding {
           slots.push(leading);
         } else if (i === plan.clockSlot) slots.push(clockParameter(type, statementTime));
         else {
-          const mapping = plan.ftsParameters?.find((mapping) => mapping.slot === i);
+          const mapping = this.#ftsBySlot?.get(i);
           if (mapping) {
             const source = this.#leading[mapping.source];
             if (!source) invalid("missing FTS source", i);
@@ -184,6 +195,7 @@ export class NativeParameterBinding implements ParameterBinding {
     if (this.#slots) this.#slots.length = 0;
     this.#slots = null;
     this.#leading = [];
+    this.#ftsBySlot = null;
     this.#plan = null;
     this.#charge.free(this.#metadata);
     this.#charge = null;

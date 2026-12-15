@@ -2299,6 +2299,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v = 10 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       // R94 cases: range predicates do not count as selective equalities against single-key lookup.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      // R95 cases: PG selfuncs.h range-pair / BETWEEN / IN(k) selectivity vs single-key lookup.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v < 20 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v > 0 AND b.v < 20 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v BETWEEN 0 AND 20 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (10, 11) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2545,6 +2550,39 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [
         true,
         "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT 1 FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE ORDER BY 1) u) RETURNING v",
+      ],
+      // R95 cases: bounded range / BETWEEN / IN(k) selectivity and passthrough derived-table ORDER BY in EXISTS.
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v < 20 AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v > 0 AND b.v < 20 AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v < 20 AND b.v = (SELECT id FROM t) AND c.id = 999) WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v BETWEEN 0 AND 20 AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (10, 11) AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT x FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE ORDER BY 1) u) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT * FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE ORDER BY 1) u) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t WHERE FALSE ORDER BY 1) RETURNING v",
       ],
     ] as const) {
       await pg.exec(
