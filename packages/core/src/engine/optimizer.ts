@@ -11345,10 +11345,12 @@ function tryEvalSafeConstantUncached(expression: Expression, memo: ConstEvalMemo
             (typeof expression.right.value === "number"
               ? String(expression.right.value)
               : undefined);
-          if (raw === "2147483648") {
+          const normalized =
+            raw !== undefined && /^\d+$/.test(raw) ? raw.replace(/^0+(?=\d)/, "") : undefined;
+          if (normalized === "2147483648") {
             return { ok: true, val: { kind: "int", value: INT4_MIN_BIG, sqlType: "int4" } };
           }
-          if (raw === "9223372036854775808") {
+          if (normalized === "9223372036854775808") {
             return { ok: true, val: { kind: "int", value: INT8_MIN_BIG, sqlType: "int8" } };
           }
         }
@@ -13495,10 +13497,16 @@ function isSafeNumericConstantForRewrite(expression: Expression, memo: ConstEval
       expr.operator === "/" ||
       expr.operator === "%")
   ) {
-    result =
-      isSafeNumericConstantForRewrite(expr.left, memo) &&
-      isSafeNumericConstantForRewrite(expr.right, memo) &&
-      tryEvalSafeConstant(expr, memo).ok;
+    if (isUnaryMinusExpression(expr) && expr.right.kind === "literal") {
+      // Negating any valid non-negative SQL numeric literal (including `-1e-3000`, `-1e-16383`,
+      // `-1e131071`, `-2147483648`, `-9223372036854775808`) never overflows in PostgreSQL.
+      result = isSafeNumericConstantForRewrite(expr.right, memo);
+    } else {
+      result =
+        isSafeNumericConstantForRewrite(expr.left, memo) &&
+        isSafeNumericConstantForRewrite(expr.right, memo) &&
+        tryEvalSafeConstant(expr, memo).ok;
+    }
   } else if (
     expr.kind === "call" &&
     expr.name === "CAST" &&
