@@ -4597,6 +4597,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("CREATE VIEW v_ids AS SELECT id FROM t");
       await db.execute("CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)");
       await db.execute("INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10)");
+      await db.execute("CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER)");
+      await db.execute("INSERT INTO qe VALUES (1, 20), (2, 10)");
       // Ordinary correlated scalar subquery and uncorrelated LATERAL over views must still work.
       const scalarViewRes = await db.execute(
         "SELECT (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) AS id FROM v_ids a ORDER BY a.id",
@@ -4678,6 +4680,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [1],
           [1],
         ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY "b.v" LIMIT $1) s',
+          [1],
+          [1],
+        ],
+        ['SELECT id, 42 FROM qe ORDER BY "expression", id LIMIT 1', [], [2]],
+        ['SELECT 1 AS x, 1 AS x ORDER BY "x"', [], [1]],
         [
           'SELECT a.id, 42 AS x FROM t a CROSS JOIN LATERAL (SELECT b.id AS x FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY "x" DESC, a.id',
           [1],

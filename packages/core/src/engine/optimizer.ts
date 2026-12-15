@@ -1,3 +1,4 @@
+import { identifierSource, rememberIdentifierSource } from "./identifier-sources.js";
 import {
   copyJsonCall,
   jsonCallSource,
@@ -1847,12 +1848,15 @@ function rankLateralRows(
   // hidden column of its own.
   const selectAliases = new Set(inner.select.map((item) => item.alias));
   const orderAliases = inner.orderBy.map((order, index) => {
-    if (
-      order.expression.kind === "column" &&
-      !order.expression.reference.includes(".") &&
-      selectAliases.has(order.expression.reference)
-    ) {
-      return order.expression.reference;
+    if (order.expression.kind === "column") {
+      const idSource = identifierSource(order.expression);
+      const isUnqualified =
+        idSource !== undefined
+          ? idSource.parts.length === 1
+          : !order.expression.reference.includes(".");
+      if (isUnqualified && selectAliases.has(order.expression.reference)) {
+        return order.expression.reference;
+      }
     }
     const alias = mint("lateral order", sequence, index + 1);
     inner.select.push({ expression: clonePlanTree(order.expression), alias });
@@ -1889,10 +1893,13 @@ function rankLateralRows(
     sql: "(lateral ranked rows)",
     base: { table: rankedAlias, alias: rankedAlias, windowed: { block: rows, windows } },
     joins: [],
-    select: rows.select.map((item) => ({
-      expression: { kind: "column" as const, reference: `${rankedAlias}.${item.alias}` },
-      alias: item.alias,
-    })),
+    select: rows.select.map((item) => {
+      const expression: Expression = { kind: "column", reference: `${rankedAlias}.${item.alias}` };
+      if (item.alias.includes(".")) {
+        rememberIdentifierSource(expression, [rankedAlias, item.alias], [true, true]);
+      }
+      return { expression, alias: item.alias };
+    }),
     predicates,
     groupBy: [],
     having: [],

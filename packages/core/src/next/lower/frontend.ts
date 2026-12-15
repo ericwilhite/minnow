@@ -157,11 +157,11 @@ function bindQuotedIdentifiers(
     source.union?.blocks[0]?.select.map((item) => item.alias) ??
     source.windowed?.block.select.map((item) => item.alias) ??
     columnsOf(source.table);
-  const outputAliasCounts = new Map<string, number>();
+  const outputAliases = new Set<string>();
   for (const item of plan.select) {
+    if (isAnonymousExpressionItem(item)) continue;
     const sep = item.alias.indexOf(NUL);
-    const base = sep >= 0 ? item.alias.slice(0, sep) : item.alias;
-    outputAliasCounts.set(base, (outputAliasCounts.get(base) ?? 0) + 1);
+    outputAliases.add(sep >= 0 ? item.alias.slice(0, sep) : item.alias);
   }
   const visit = (
     expression: Expression,
@@ -170,10 +170,7 @@ function bindQuotedIdentifiers(
     const source = identifierSource(expression);
     if (expression.kind === "column" && source !== undefined) {
       const name = source.parts.at(-1) ?? "";
-      if (aliasMode === "prefer" && source.parts.length === 1 && outputAliasCounts.has(name)) {
-        if ((outputAliasCounts.get(name) ?? 0) > 1) {
-          throw new PlanningError(`ORDER BY "${name}" is ambiguous`, "42702");
-        }
+      if (aliasMode === "prefer" && source.parts.length === 1 && outputAliases.has(name)) {
         return;
       }
       const candidates =
@@ -201,7 +198,7 @@ function bindQuotedIdentifiers(
         rememberRowField(expression, match.entry.alias, match.ordinal);
         expression.reference = `${match.entry.alias}.${name}`;
       } else if (
-        !(aliasMode === "fallback" && source.parts.length === 1 && outputAliasCounts.has(name)) &&
+        !(aliasMode === "fallback" && source.parts.length === 1 && outputAliases.has(name)) &&
         candidates.every((entry) => names(entry) !== undefined)
       )
         throw new PlanningError(`column "${name}" does not exist`, "42703");
