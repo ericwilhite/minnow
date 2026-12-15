@@ -6308,6 +6308,9 @@ interface ConstEvalMemo {
   readonly simplifiedBool: Map<Expression, Array<Expression | undefined>>;
   /** Memoized syntactic boolean check for O(N) NOT-chain cancellation. */
   readonly syntacticBool: Map<Expression, boolean>;
+  /** Memoized provably type-valid constant booleans & numeric constants for O(N) rewriting. */
+  readonly safeRewriteBool: Map<Expression, boolean | undefined>;
+  readonly safeRewriteNum: Map<Expression, boolean>;
   /** Memoized hash-consed structural keys for O(N) OR-branch deduplication. */
   readonly branchKeys: Map<Expression, string>;
   readonly branchKeyIds: Map<string, string>;
@@ -6346,6 +6349,8 @@ function createConstEvalMemo(): ConstEvalMemo {
     hasColOrParam: new Map(),
     simplifiedBool: new Map(),
     syntacticBool: new Map(),
+    safeRewriteBool: new Map(),
+    safeRewriteNum: new Map(),
     branchKeys: new Map(),
     branchKeyIds: new Map(),
     mathWorkUsed: 0,
@@ -13408,34 +13413,137 @@ function collectAndBranches(expression: Expression, out: Expression[]): void {
   out.push(expression);
 }
 
+function isSafeNumericSqlTypeTarget(target: string): boolean {
+  const norm = target
+    .trim()
+    .toLowerCase()
+    .replace(/\s*\([^)]*\)$/, "");
+  return (
+    norm === "number" ||
+    norm === "number-integer" ||
+    norm === "int2" ||
+    norm === "smallint" ||
+    norm === "int4" ||
+    norm === "int" ||
+    norm === "integer" ||
+    norm === "int8" ||
+    norm === "bigint" ||
+    norm === "numeric" ||
+    norm === "decimal" ||
+    norm === "float4" ||
+    norm === "real" ||
+    norm === "float8" ||
+    norm === "double precision"
+  );
+}
+
+function isSafeNumericConstantForRewrite(expression: Expression, memo: ConstEvalMemo): boolean {
+  const cached = memo.safeRewriteNum.get(expression);
+  if (cached !== undefined) return cached;
+  const expr = unwrapGuardedExpression(expression);
+  let result = false;
+  if (expr.kind === "literal") {
+    result = typeof expr.value === "number" || typeof expr.value === "bigint";
+  } else if (
+    expr.kind === "binary" &&
+    (expr.operator === "+" ||
+      expr.operator === "-" ||
+      expr.operator === "*" ||
+      expr.operator === "/" ||
+      expr.operator === "%")
+  ) {
+    result =
+      isSafeNumericConstantForRewrite(expr.left, memo) &&
+      isSafeNumericConstantForRewrite(expr.right, memo) &&
+      tryEvalSafeConstant(expr, memo).ok;
+  } else if (
+    expr.kind === "call" &&
+    expr.name === "CAST" &&
+    expr.arguments.length === 2 &&
+    expr.arguments[0] !== undefined &&
+    expr.arguments[1]?.kind === "literal" &&
+    typeof expr.arguments[1].value === "string" &&
+    isSafeNumericSqlTypeTarget(expr.arguments[1].declaredTypeName ?? expr.arguments[1].value)
+  ) {
+    result =
+      isSafeNumericConstantForRewrite(expr.arguments[0], memo) &&
+      tryEvalSafeConstant(expr, memo).ok;
+  }
+  memo.safeRewriteNum.set(expression, result);
+  return result;
+}
+
 /**
- * Provably type-valid constant boolean check used by BOTH AST-rewriting `simplifyNegations` /
- * `normalizeBooleanPredicates` and non-mutating `simplifyBooleanExprForPlanCost`. Never accepts
- * untyped/mismatched comparisons or casts (`NULL::integer IS DISTINCT FROM FALSE`, `1 = TRUE`),
- * so dropping the constant side can never suppress a lowering or runtime error.
- */
-/**
- * Provably type-valid constant boolean check used by BOTH AST-rewriting `simplifyNegations` /
- * `normalizeBooleanPredicates` and non-mutating `simplifyBooleanExprForPlanCost`. Relies on
- * `tryEvalConstantBool`'s typed-NULL and branch-type checks so valid constant expressions
- * (`1 + 1 = 2`, `TRUE::boolean`, `1::bigint = 1`) fold while invalid ones
- * (`NULL::integer IS DISTINCT FROM FALSE`, `NULL::date::boolean`) stay untouched for lowering.
+ * Structurally sound, memoized O(N) constant-boolean evaluator used by BOTH AST-rewriting
+ * `simplifyNegations` / `normalizeBooleanPredicates` and non-mutating
+ * `simplifyBooleanExprForPlanCost`. Validates every sub-operand recursively (never short-circuiting
+ * `AND`/`OR`, never accepting `CASE`/`COALESCE`/`IS [NOT] DISTINCT FROM`/typed NULLs/non-boolean
+ * casts), so dropping the constant side can never suppress any lowering (`42804`/`42883`/`42846`)
+ * or runtime (`22012`/`22003`/`22P02`) error.
  */
 function safeConstantBoolForRewrite(
   expression: Expression,
   memo: ConstEvalMemo,
 ): boolean | undefined {
+  if (memo.safeRewriteBool.has(expression)) return memo.safeRewriteBool.get(expression);
   const expr = unwrapGuardedExpression(expression);
-  if (expr.kind === "literal" && typeof expr.value === "boolean") return expr.value;
-  if (
-    !expressionHasColumnOrParam(expr, memo) &&
-    !hasConstantErrorCandidate(expr, memo) &&
-    !expressionHasVolatileOrSequenceCall(expr)
+  let result: boolean | undefined;
+  if (expr.kind === "literal" && typeof expr.value === "boolean") {
+    result = expr.value;
+  } else if (expr.kind === "not") {
+    const inner = safeConstantBoolForRewrite(expr.operand, memo);
+    if (inner !== undefined) result = !inner;
+  } else if (expr.kind === "logical") {
+    // Validate BOTH operands strictly; never short-circuit an unvalidated branch (`TRUE OR 1`).
+    const l = safeConstantBoolForRewrite(expr.left, memo);
+    const r = safeConstantBoolForRewrite(expr.right, memo);
+    if (l !== undefined && r !== undefined) {
+      result = expr.operator === "and" ? l && r : l || r;
+    }
+  } else if (
+    expr.kind === "call" &&
+    expr.name === "CAST" &&
+    expr.arguments.length === 2 &&
+    expr.arguments[0] !== undefined &&
+    expr.arguments[1]?.kind === "literal" &&
+    typeof expr.arguments[1].value === "string"
   ) {
-    const boolVal = tryEvalConstantBool(expr, memo);
-    if (typeof boolVal === "boolean") return boolVal;
+    const target = expr.arguments[1].value.trim().toLowerCase();
+    if (target === "boolean" || target === "bool") {
+      result = safeConstantBoolForRewrite(expr.arguments[0], memo);
+    }
+  } else if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
+    const lb = safeConstantBoolForRewrite(expr.left, memo);
+    const rb = lb !== undefined ? safeConstantBoolForRewrite(expr.right, memo) : undefined;
+    if (lb !== undefined && rb !== undefined) {
+      const cmp = Number(lb) - Number(rb);
+      if (expr.operator === "=") result = cmp === 0;
+      else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
+      else if (expr.operator === "<") result = cmp < 0;
+      else if (expr.operator === "<=") result = cmp <= 0;
+      else if (expr.operator === ">") result = cmp > 0;
+      else if (expr.operator === ">=") result = cmp >= 0;
+    } else if (
+      isSafeNumericConstantForRewrite(expr.left, memo) &&
+      isSafeNumericConstantForRewrite(expr.right, memo)
+    ) {
+      const l = tryEvalSafeConstant(expr.left, memo);
+      const r = tryEvalSafeConstant(expr.right, memo);
+      if (l.ok && r.ok) {
+        const cmp = compareConstantValues(l.val, r.val);
+        if (cmp !== undefined) {
+          if (expr.operator === "=") result = cmp === 0;
+          else if (expr.operator === "<>" || expr.operator === "!=") result = cmp !== 0;
+          else if (expr.operator === "<") result = cmp < 0;
+          else if (expr.operator === "<=") result = cmp <= 0;
+          else if (expr.operator === ">") result = cmp > 0;
+          else if (expr.operator === ">=") result = cmp >= 0;
+        }
+      }
+    }
   }
-  return undefined;
+  memo.safeRewriteBool.set(expression, result);
+  return result;
 }
 
 function constantBoolForPlanCost(expression: Expression, memo: ConstEvalMemo): boolean | undefined {

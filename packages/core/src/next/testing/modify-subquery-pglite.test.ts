@@ -2376,6 +2376,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // `TRUE::boolean`, `1::bigint = 1`), and normalize LIKE ESCAPE per PG `like_escape()`.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (NULL::integer IS DISTINCT FROM FALSE)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (NULL::date::boolean IS DISTINCT FROM FALSE)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (TRUE OR 1)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (FALSE AND (NULL::integer = FALSE))) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (CASE WHEN TRUE THEN TRUE WHEN 1 THEN FALSE END)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (NULL::bigint::boolean IS DISTINCT FROM FALSE)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (COALESCE(NULL, NULL) IS DISTINCT FROM FALSE)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE ((NOT id) = FALSE) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (NOT NOT id) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE ((NOT 'true') = FALSE) = 't') RETURNING v",
