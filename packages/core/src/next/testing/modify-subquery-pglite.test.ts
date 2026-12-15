@@ -2371,6 +2371,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE v + v + v + v = 0 AND (1 / (id - 1) = 1 AND id = 2) = (1 = 1)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE v + v + v + v = 0 AND (1 / (id - 1) <> 1 OR id <> 2) = (1 = 2)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE v + v + v + v = 0 AND (1 / (id - 1) <> 1 OR id <> 2) = (1 = 2)) RETURNING v",
+      // R107/R108 cases: never drop untyped/mismatched constant boolean comparisons (`42883`),
+      // and include LIKE ESCAPE in hash-consed OR-branch keys so distinct escapes stay separate.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (NULL::integer IS DISTINCT FROM FALSE)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND ((lower(v::text) LIKE '1!%' ESCAPE '!' AND id > 0) OR (lower(v::text) LIKE '1!%' ESCAPE '#' AND id > 0))) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
