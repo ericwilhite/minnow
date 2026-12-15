@@ -3277,6 +3277,7 @@ export function blockHasSubqueries(plan: CompiledQuery): boolean {
     ) ||
     block.joins.some(
       (join) =>
+        join.lateral === true ||
         (join.on !== undefined && expressionHas(join.on)) ||
         expressionHas(join.left) ||
         expressionHas(join.right),
@@ -16866,8 +16867,8 @@ function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts)
 export function expressionSignatureWithIdentifiers(expression: Expression): string {
   const id = encodeQueryIdentity(expression);
   if (expression.kind === "column") {
-    const src = identifierSource(expression);
-    return src === undefined ? id : `${id}${NUL}id:${src.parts.join(NUL)}`;
+    const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
+    return `${id}${NUL}id:${parts.join(NUL)}`;
   }
   const children = childExpressions(expression);
   if (children.length === 0) return id;

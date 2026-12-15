@@ -109,7 +109,7 @@ function runOptimizePlan(
   const invalidCast = collectPlanAliases(optimized, aliases, declaredTypesActive());
   optimizeBlock(
     optimized,
-    correlationAliasFactory(aliases, options.resolvedNames === true),
+    correlationAliasFactory(aliases, options.resolvedNames === true, options.tableColumns),
     !invalidCast,
     foldConstants,
     options.nested !== true,
@@ -133,11 +133,14 @@ export interface OptimizeOptions {
    * synthetic DELETE/UPDATE/MERGE target block), so top-level-only rewrites do not run on it.
    */
   readonly nested?: boolean;
+  /** Known table column lists when `resolvedNames` is true, for disambiguating unqualified refs. */
+  readonly tableColumns?: ReadonlyMap<string, readonly string[]>;
 }
 
 /** The correlation alias generator, carrying whether subquery names are resolved. */
 type NextAlias = (() => string) & {
   readonly resolvedNames: boolean;
+  readonly tableColumns?: ReadonlyMap<string, readonly string[]> | undefined;
   probeJoinFloor?: number | undefined;
   inConditional?: boolean | undefined;
   extraProbePredicates?: Predicate[] | undefined;
@@ -1175,7 +1178,7 @@ function optimizeBlock(
   isTopLevel: boolean,
 ): void {
   if (!rewriteProjections) requireTypeAnalysis(block);
-  decorrelateLateralSources(block, isTopLevel);
+  decorrelateLateralSources(block, isTopLevel, nextCorrelationAlias);
   // Decorrelation can drop an EXISTS projection. Let binding diagnose all its expressions.
   if (rewriteProjections) decorrelateBlock(block, nextCorrelationAlias);
   const transparentChild = isTopLevel ? transparentProjectionSource(block)?.inner : undefined;
@@ -1235,7 +1238,11 @@ function optimizeBlock(
  * Range correlations (`o.amount > c.threshold`) cannot be grouped or partitioned on, so those
  * shapes keep the plain set-at-a-time join and are refused with grouping or LIMIT.
  */
-function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): void {
+function decorrelateLateralSources(
+  block: CompiledQuery,
+  isTopLevel: boolean,
+  nextAlias: NextAlias,
+): void {
   if (block.base.lateral === true) {
     throw new TypeError("LATERAL needs a source to its left");
   }
@@ -1246,10 +1253,13 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
       available.add(join.alias);
       continue;
     }
-    delete join.lateral;
     const derived = join.derived;
-    if (derived === undefined) throw new TypeError("LATERAL requires a derived query");
+    if (derived === undefined) {
+      delete join.lateral;
+      throw new TypeError("LATERAL requires a derived query");
+    }
     if (!blockReferencesOutside(derived)) {
+      delete join.lateral;
       available.add(join.alias);
       continue;
     }
@@ -1258,13 +1268,20 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
     // widened afterwards so the join can reach the key columns it adds.
     const wrapper = transparentProjectionSource(derived, { allowMintedRenames: true });
     const inner = wrapper?.inner ?? derived;
-    const keys = extractCorrelation(inner, available, "LATERAL", true);
-    const keyAliases = keys.map((_, index) => mint("lateral key", index + 1));
     const grouped = inner.groupBy.length > 0;
     const globalAggregate =
       !grouped &&
       inner.select.some((item) => containsAggregateCall(item.expression)) &&
       inner.having.length === 0;
+    if (globalAggregate && declaredTypesActive() && !nextAlias.resolvedNames) {
+      // Wait for `bindQuotedIdentifiers` and `tableColumns` so unqualified outer references
+      // (such as `"b.v"` or `cnt`) either resolve to `join.alias` or raise 42702 if ambiguous.
+      available.add(join.alias);
+      continue;
+    }
+    delete join.lateral;
+    const keys = extractCorrelation(inner, available, "LATERAL", true);
+    const keyAliases = keys.map((_, index) => mint("lateral key", index + 1));
     const ranked = blockHasRowWindow(inner);
     const lateralLimitParameter = ranked ? inner.limitParameter : undefined;
     const lateralOffsetParameter = ranked ? inner.offsetParameter : undefined;
@@ -1412,7 +1429,7 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
         });
       }
       if (replacements.size > 0) {
-        replaceOuterReferences(block, join.alias, replacements);
+        replaceOuterReferences(block, join.alias, replacements, nextAlias.tableColumns);
       }
     }
     const original = cross
@@ -1949,11 +1966,44 @@ function replaceOuterReferences(
   block: CompiledQuery,
   alias: string,
   replacements: ReadonlyMap<string, Expression>,
+  tableColumns?: ReadonlyMap<string, readonly string[]>,
 ): void {
+  const otherSources = [block.base, ...block.joins].filter((src) => src.alias !== alias);
+  const otherSourceColumns = (src: TableSource): readonly string[] | undefined => {
+    if (src.columnAliases !== undefined) return src.columnAliases;
+    if (src.derived !== undefined) return src.derived.select.map((item) => item.alias);
+    if (src.union !== undefined) return src.union.blocks[0]?.select.map((item) => item.alias);
+    if (src.windowed !== undefined) {
+      return [
+        ...src.windowed.block.select.map((item) => item.alias),
+        ...src.windowed.windows.map((w) => w.alias),
+      ];
+    }
+    if (src.noFrom === true) return [];
+    if (src.recursive !== undefined) return undefined;
+    return tableColumns?.get(src.table);
+  };
+  const uniqueToJoin = (name: string): boolean => {
+    if (tableColumns === undefined) return false;
+    return otherSources.every((src) => {
+      const cols = otherSourceColumns(src);
+      return cols !== undefined && !cols.includes(name);
+    });
+  };
   const rewrite = (expression: Expression): Expression => {
     if (expression.kind === "column") {
       const replacement = replacements.get(expression.reference);
-      return replacement === undefined ? expression : clonePlanTree(replacement);
+      if (replacement !== undefined) return clonePlanTree(replacement);
+      const idSource = identifierSource(expression);
+      const isUnqualified =
+        idSource !== undefined ? idSource.parts.length === 1 : !expression.reference.includes(".");
+      if (isUnqualified) {
+        const unqualified = replacements.get(`${alias}.${expression.reference}`);
+        if (unqualified !== undefined && uniqueToJoin(expression.reference)) {
+          return clonePlanTree(unqualified);
+        }
+      }
+      return expression;
     }
     if (expression.kind === "subquery" || expression.kind === "exists") {
       replaceOuterReferences(expression.block, alias, replacements);
@@ -3204,7 +3254,11 @@ function rewriteCorrelatedExpression(
   return expression;
 }
 
-function correlationAliasFactory(scope: Set<string>, resolvedNames: boolean): NextAlias {
+function correlationAliasFactory(
+  scope: Set<string>,
+  resolvedNames: boolean,
+  tableColumns?: ReadonlyMap<string, readonly string[]>,
+): NextAlias {
   let sequence = 0;
   return Object.assign(
     () => {
@@ -3217,7 +3271,7 @@ function correlationAliasFactory(scope: Set<string>, resolvedNames: boolean): Ne
         }
       }
     },
-    { resolvedNames },
+    { resolvedNames, tableColumns },
   );
 }
 

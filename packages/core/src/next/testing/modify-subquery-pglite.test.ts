@@ -4601,8 +4601,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50)");
       await db.execute('CREATE TABLE qd (id INTEGER PRIMARY KEY, "b.v" INTEGER, v INTEGER)');
       await db.execute("INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2)");
+      await db.execute("CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, vc VARCHAR(10))");
+      await db.execute("INSERT INTO qt VALUES (1, 'hi', 'yo')");
       await pg.exec(
-        'CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50); CREATE TABLE qd (id INTEGER PRIMARY KEY, "b.v" INTEGER, v INTEGER); INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2);',
+        "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50); CREATE TABLE qd (id INTEGER PRIMARY KEY, \"b.v\" INTEGER, v INTEGER); INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2); CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, vc VARCHAR(10)); INSERT INTO qt VALUES (1, 'hi', 'yo');",
       );
       // Ordinary correlated scalar subquery and uncorrelated LATERAL over views must still work.
       const scalarViewRes = await db.execute(
@@ -4779,6 +4781,46 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           'SELECT a.id, s.* FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY min(b.v)) s ORDER BY a.id',
           [],
         ],
+        [
+          'SELECT a.id, "b.v" FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY min(b.v)) s ORDER BY a.id',
+          [],
+        ],
+        [
+          'SELECT a.id, s."b.v" FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY min(b.v)) s ORDER BY a.id',
+          [],
+        ],
+        [
+          'SELECT a.id FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY min(b.v)) s WHERE "b.v" = 0 ORDER BY a.id',
+          [],
+        ],
+        [
+          "SELECT a.id, cnt FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM qv b WHERE b.k = a.id) s ORDER BY a.id",
+          [],
+        ],
+        [
+          "SELECT a.id, v FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS v FROM qv b WHERE b.k = a.id) s",
+          [],
+        ],
+        [
+          'SELECT a.id, "b.v" FROM qd a CROSS JOIN LATERAL (SELECT count(*) AS "b.v" FROM qv b WHERE b.k = a.id) s',
+          [],
+        ],
+        [
+          'SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY "id") AS x FROM qv ORDER BY x',
+          [],
+        ],
+        [
+          'SELECT row_number() OVER (PARTITION BY id) AS x, row_number() OVER (PARTITION BY "id") AS x FROM qv ORDER BY x',
+          [],
+        ],
+        ["SELECT -1 AS x, -1::integer AS x ORDER BY x", []],
+        ["SELECT -1 AS x, (-1)::integer AS x ORDER BY x", []],
+        ["SELECT -1::integer AS x, -1::integer AS x ORDER BY x", []],
+        ["SELECT v AS x, qv.v::integer AS x FROM qv ORDER BY x", []],
+        ["SELECT v AS x, qv.v::bigint AS x FROM qv ORDER BY x", []],
+        ["SELECT s AS x, s::text AS x FROM qt ORDER BY x", []],
+        ["SELECT vc AS x, vc::text AS x FROM qt ORDER BY x", []],
+        ["SELECT vc AS x, vc::varchar(10) AS x FROM qt ORDER BY x", []],
         [
           "SELECT * FROM (SELECT 42, 1 AS expression UNION ALL SELECT 43, 0) t ORDER BY expression LIMIT 1",
           [],
