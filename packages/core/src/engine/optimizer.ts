@@ -13429,12 +13429,11 @@ function orderFallibleRowPredicates(
     readonly pred: Predicate;
     readonly index: number;
     readonly cost: number;
-    readonly fallible: number;
     readonly hasDivMod: boolean;
   }> = [];
   const flush = (): void => {
     if (run.length > 1 && run.some((item) => item.hasDivMod)) {
-      run.sort((a, b) => a.cost - b.cost || a.fallible - b.fallible || a.index - b.index);
+      run.sort((a, b) => a.cost - b.cost || a.index - b.index);
     }
     for (const item of run) out.push(item.pred);
     run = [];
@@ -13455,10 +13454,8 @@ function orderFallibleRowPredicates(
       out.push(pred);
     } else {
       const cost = predicateEvalCost(pred, memo, false);
-      const fallible =
-        isPredicateSortSafe(pred.left, memo) && isPredicateSortSafe(pred.right, memo) ? 0 : 1;
       const hasDivMod = expressionHasDivOrMod(pred.left) || expressionHasDivOrMod(pred.right);
-      run.push({ pred, index: i, cost, fallible, hasDivMod });
+      run.push({ pred, index: i, cost, hasDivMod });
     }
   }
   flush();
