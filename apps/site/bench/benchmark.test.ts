@@ -7,10 +7,10 @@ import {
   relationalTotalRows,
   type EntityDefinition,
 } from "./benchmark";
-import { createSecondaryIndexes, createTableSql } from "./engines/shared";
+import { createSecondaryIndexes, createTableSql, secondaryIndexSql } from "./engines/shared";
 
 describe("benchmark scenarios", () => {
-  it("scales entity row counts and defines valid non-PK secondary indexes", () => {
+  it("scales entity row counts and executes every non-PK secondary index statement", async () => {
     expect(relationalTotalRows(1)).toBe(95_616);
     expect(relationalRowCount("sales_channels", 100)).toBe(600);
     expect(relationalRowCount("order_events", 100)).toBe(2_500_000);
@@ -24,6 +24,13 @@ describe("benchmark scenarios", () => {
         ),
       ),
     ).toBe(true);
+    const expected = secondaryIndexSql(commerceEntities);
+    const executed: string[] = [];
+    await createSecondaryIndexes(commerceEntities, (sql) => {
+      executed.push(sql);
+    });
+    expect(expected).toHaveLength(81);
+    expect(executed).toEqual(expected);
   });
 
   it("builds the shared workload indexes in Minnow's catalog", async () => {

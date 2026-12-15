@@ -4476,6 +4476,22 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [-1],
       ],
       [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL ORDER BY t.id",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL::boolean",
+        [-1],
+      ],
+      [
+        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (1 = 2) ORDER BY t.id",
+        [-1],
+      ],
+      [
         "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.v = 999",
         [-1],
       ],
@@ -4559,6 +4575,56 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           );
         }
       }
+
+      // Correlated LATERAL global aggregates with LIMIT/OFFSET and multi-join parameterized
+      // LATERAL bounds must refuse cleanly with 0A000 rather than losing rows or mis-ordering
+      // lazy validation.
+      await db.execute("CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER)");
+      await db.execute("INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)");
+      const unsupportedLateral: ReadonlyArray<
+        readonly [string, ReadonlyArray<number | string | null>]
+      > = [
+        [
+          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1) s) RETURNING id",
+          [0],
+        ],
+        [
+          "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id LIMIT 0) s",
+          [],
+        ],
+        [
+          "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id OFFSET 1) s",
+          [],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN w CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id AND u.id = w.id ORDER BY x LIMIT $1) s",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t JOIN w ON t.id = w.id AND w.v = 999 CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s JOIN w ON t.id = w.id AND w.v = 999",
+          [-1],
+        ],
+      ];
+      for (const [sql, params] of unsupportedLateral) {
+        let code: string | null = null;
+        try {
+          await db.execute(sql, [...params]);
+        } catch (error) {
+          code = (error as { sqlState?: string }).sqlState ?? "ERR";
+        }
+        expect(code, `Expected 0A000 for ${sql}`).toBe("0A000");
+      }
+      // Verify the refused DELETE left w completely intact.
+      const wAfter = await executeObjects(db, "SELECT id, v FROM w ORDER BY id");
+      expect(wAfter).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+        { id: 3, v: 30 },
+      ]);
     } finally {
       await db.close();
     }

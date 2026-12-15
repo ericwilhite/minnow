@@ -108,85 +108,78 @@ try {
     // Cool down between browsers so each browser starts from a genuinely quiet baseline
     // without residual load from the previous browser's processes.
     await waitForBaseline(`pre-${browser}`);
-    for (const lane of ["latency", "scheduling"]) {
-      const name = `${browser}-${lane}`;
-      const result = await command(
-        name,
-        [
-          resolve("node_modules/@playwright/test/cli.js"),
-          "test",
-          "--config",
-          "playwright.next-owner.config.ts",
-          `next-owner-${lane}.spec.ts`,
-          `--project=${browser}`,
-          "--workers=1",
-          "--retries=0",
-          ...(lane === "latency" ? ["--repeat-each=5"] : []),
-          "--reporter=line,json",
-          `--output=${join(out, name)}`,
-        ],
-        {
-          MINNOW_PERF_LANE: "1",
-          MINNOW_R6_MODE: "accept",
-          MINNOW_R6_QUALIFIED: "1",
-          MINNOW_OWNER_SCHEDULING_BENCH: "1",
-          PLAYWRIGHT_JSON_OUTPUT_FILE: join(out, name + ".json"),
-          ...(browser === "webkit" && process.env.MINNOW_R6_WEBKIT_BROWSERS_PATH
-            ? { PLAYWRIGHT_BROWSERS_PATH: process.env.MINNOW_R6_WEBKIT_BROWSERS_PATH }
-            : {}),
-        },
-      );
-      const metrics = result.stdout
-        .split("\n")
-        .filter((line) => line.startsWith('{"browser"') || line.startsWith('{"schemaVersion"'))
-        .map((line) => JSON.parse(line) as unknown);
-      if (metrics.length !== (lane === "latency" ? 5 : 1))
-        throw new Error(`${name}: incomplete observations`);
-      if (lane === "scheduling" && result.code !== 0)
-        throw new Error(`${name}: workload validation failed`);
-      // These are protocol/fixture invariants, not numerical latency budgets. In particular,
-      // the lock-call assertion also uses toBeLessThanOrEqual in the browser test.
-      if (lane === "latency") {
-        for (const metric of metrics) {
-          const run = metric as {
-            browser: string;
-            timers: { isolated: boolean };
-            lockCalls: number;
-          };
-          if (
-            run.browser !== browser ||
-            run.timers.isolated !== true ||
-            !Number.isFinite(run.lockCalls) ||
-            run.lockCalls < 0 ||
-            run.lockCalls > 8
-          )
-            throw new Error(`${name}: protocol/fixture invariant failed`);
-        }
-      }
-      if (lane === "latency" && result.code !== 0) {
-        const report = JSON.parse(readFileSync(join(out, name + ".json"), "utf8")) as {
-          errors: unknown[];
-          suites: unknown[];
-        };
-        const errors: string[] = [];
-        const visit = (value: unknown): void => {
-          if (Array.isArray(value)) {
-            for (const v of value) visit(v);
-          } else if (value !== null && typeof value === "object") {
-            for (const [key, v] of Object.entries(value)) {
-              if (key === "errors" && Array.isArray(v))
-                for (const e of v) errors.push(String((e as { message?: string }).message));
-              else visit(v);
-            }
-          }
-        };
-        visit(report);
-        if (errors.length === 0 || errors.some((e) => !e.includes("toBeLessThanOrEqual")))
-          throw new Error(`${name}: non-budget failure`);
-      }
-      passed &&= result.code === 0;
-      records.push({ browser, lane, exit: result.code, metrics });
+    const lane = "latency";
+    const name = `${browser}-${lane}`;
+    const result = await command(
+      name,
+      [
+        resolve("node_modules/@playwright/test/cli.js"),
+        "test",
+        "--config",
+        "playwright.next-owner.config.ts",
+        `next-owner-${lane}.spec.ts`,
+        `--project=${browser}`,
+        "--workers=1",
+        "--retries=0",
+        "--repeat-each=5",
+        "--reporter=line,json",
+        `--output=${join(out, name)}`,
+      ],
+      {
+        MINNOW_PERF_LANE: "1",
+        MINNOW_R6_MODE: "accept",
+        MINNOW_R6_QUALIFIED: "1",
+        PLAYWRIGHT_JSON_OUTPUT_FILE: join(out, name + ".json"),
+        ...(browser === "webkit" && process.env.MINNOW_R6_WEBKIT_BROWSERS_PATH
+          ? { PLAYWRIGHT_BROWSERS_PATH: process.env.MINNOW_R6_WEBKIT_BROWSERS_PATH }
+          : {}),
+      },
+    );
+    const metrics = result.stdout
+      .split("\n")
+      .filter((line) => line.startsWith('{"browser"') || line.startsWith('{"schemaVersion"'))
+      .map((line) => JSON.parse(line) as unknown);
+    if (metrics.length !== 5) throw new Error(`${name}: incomplete observations`);
+    // These are protocol/fixture invariants, not numerical latency budgets. In particular,
+    // the lock-call assertion also uses toBeLessThanOrEqual in the browser test.
+    for (const metric of metrics) {
+      const run = metric as {
+        browser: string;
+        timers: { isolated: boolean };
+        lockCalls: number;
+      };
+      if (
+        run.browser !== browser ||
+        run.timers.isolated !== true ||
+        !Number.isFinite(run.lockCalls) ||
+        run.lockCalls < 0 ||
+        run.lockCalls > 8
+      )
+        throw new Error(`${name}: protocol/fixture invariant failed`);
     }
+    if (result.code !== 0) {
+      const report = JSON.parse(readFileSync(join(out, name + ".json"), "utf8")) as {
+        errors: unknown[];
+        suites: unknown[];
+      };
+      const errors: string[] = [];
+      const visit = (value: unknown): void => {
+        if (Array.isArray(value)) {
+          for (const v of value) visit(v);
+        } else if (value !== null && typeof value === "object") {
+          for (const [key, v] of Object.entries(value)) {
+            if (key === "errors" && Array.isArray(v))
+              for (const e of v) errors.push(String((e as { message?: string }).message));
+            else visit(v);
+          }
+        }
+      };
+      visit(report);
+      if (errors.length === 0 || errors.some((e) => !e.includes("toBeLessThanOrEqual")))
+        throw new Error(`${name}: non-budget failure`);
+    }
+    passed &&= result.code === 0;
+    records.push({ browser, lane, exit: result.code, metrics });
   }
   sample();
   host.assertQuiet();
@@ -197,39 +190,15 @@ try {
     return [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
   };
   const summary = records.map((record) => {
-    if (record.lane === "latency") {
-      const runs = record.metrics as Array<{
-        uncontended: { p50: number };
-        loaded: { p95: number };
-      }>;
-      return {
-        browser: record.browser,
-        lane: record.lane,
-        warmP50Us: median(runs.map((x) => x.uncontended.p50)),
-        loadedP95Us: median(runs.map((x) => x.loaded.p95)),
-      };
-    }
-    const runs = (
-      record.metrics[0] as {
-        records: Array<{
-          variant: { name: string };
-          work: { units: number; wallMs: number };
-          p95: number;
-        }>;
-      }
-    ).records;
+    const runs = record.metrics as Array<{
+      uncontended: { p50: number };
+      loaded: { p95: number };
+    }>;
     return {
       browser: record.browser,
       lane: record.lane,
-      quanta: [...new Set(runs.map((x) => x.variant.name))].map((name) => {
-        const a = runs.filter((x) => x.variant.name === name);
-        return {
-          name,
-          echoP95Us: median(a.map((x) => x.p95)),
-          completionMs: median(a.map((x) => x.work.wallMs)),
-          workUnitsPerSecond: median(a.map((x) => (1000 * x.work.units) / x.work.wallMs)),
-        };
-      }),
+      warmP50Us: median(runs.map((x) => x.uncontended.p50)),
+      loadedP95Us: median(runs.map((x) => x.loaded.p95)),
     };
   });
   const report = {

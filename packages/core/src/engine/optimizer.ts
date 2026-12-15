@@ -1252,6 +1252,20 @@ function decorrelateLateralSources(block: CompiledQuery): void {
         join.on.right.kind === "literal" &&
         join.on.right.value === 1) ||
       (join.on?.kind === "literal" && join.on.value === true);
+    if (globalAggregate && ranked) {
+      throw new TypeError(
+        "Correlated LATERAL aggregates without GROUP BY cannot use LIMIT or OFFSET",
+      );
+    }
+    if (
+      declaredTypesActive() &&
+      (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined) &&
+      block.joins.length > 1
+    ) {
+      throw new TypeError(
+        "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with other joins",
+      );
+    }
     if (grouped || globalAggregate || ranked || inner.having.length > 0) {
       if (!keys.every((key) => key.operator === "=")) {
         throw new TypeError(
@@ -1329,10 +1343,14 @@ function decorrelateLateralSources(block: CompiledQuery): void {
           left: join.left,
           right: join.right,
         });
-    const isConstantFalseOn =
-      original !== undefined &&
-      ((original.kind === "literal" && original.value === false) ||
-        safeConstantBoolOrNullForRewrite(original, createConstEvalMemo()) === false);
+    const originalConstBool =
+      original === undefined
+        ? undefined
+        : original.kind === "literal" &&
+            (typeof original.value === "boolean" || original.value === null)
+          ? original.value
+          : safeConstantBoolOrNullForRewrite(original, createConstEvalMemo());
+    const isConstantNonTrueOn = originalConstBool === false || originalConstBool === null;
     const correlations = keys.map<Expression>((key, index) => ({
       kind: "condition",
       operator: reverseComparison(key.operator),
@@ -1341,7 +1359,7 @@ function decorrelateLateralSources(block: CompiledQuery): void {
     }));
     const boundValidationCondition: Expression | undefined =
       declaredTypesActive() &&
-      !isConstantFalseOn &&
+      !isConstantNonTrueOn &&
       (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined) &&
       keys.length > 0
         ? {
