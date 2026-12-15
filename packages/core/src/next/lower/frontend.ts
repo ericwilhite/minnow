@@ -33,6 +33,7 @@ import {
   expressionColumns,
   extendGroupByWithKeyDependents,
   foldIdentifierCase,
+  isAnonymousExpressionItem,
   mergeJoinColumns,
   blockHasSubqueries,
   prepareColumnarShape,
@@ -156,14 +157,25 @@ function bindQuotedIdentifiers(
     source.union?.blocks[0]?.select.map((item) => item.alias) ??
     source.windowed?.block.select.map((item) => item.alias) ??
     columnsOf(source.table);
-  const outputAliases = new Set(plan.select.map((item) => item.alias));
+  const outputAliasCounts = new Map<string, number>();
+  for (const item of plan.select) {
+    const sep = item.alias.indexOf(NUL);
+    const base = sep >= 0 ? item.alias.slice(0, sep) : item.alias;
+    outputAliasCounts.set(base, (outputAliasCounts.get(base) ?? 0) + 1);
+  }
   const visit = (
-    expression: import("../../plan/model.js").Expression,
-    allowOutputAlias = false,
+    expression: Expression,
+    aliasMode: "none" | "fallback" | "prefer" = "none",
   ): void => {
     const source = identifierSource(expression);
     if (expression.kind === "column" && source !== undefined) {
       const name = source.parts.at(-1) ?? "";
+      if (aliasMode === "prefer" && source.parts.length === 1 && outputAliasCounts.has(name)) {
+        if ((outputAliasCounts.get(name) ?? 0) > 1) {
+          throw new PlanningError(`ORDER BY "${name}" is ambiguous`, "42702");
+        }
+        return;
+      }
       const candidates =
         source.parts.length === 1
           ? sources
@@ -189,27 +201,27 @@ function bindQuotedIdentifiers(
         rememberRowField(expression, match.entry.alias, match.ordinal);
         expression.reference = `${match.entry.alias}.${name}`;
       } else if (
-        !(allowOutputAlias && source.parts.length === 1 && outputAliases.has(name)) &&
+        !(aliasMode === "fallback" && source.parts.length === 1 && outputAliasCounts.has(name)) &&
         candidates.every((entry) => names(entry) !== undefined)
       )
         throw new PlanningError(`column "${name}" does not exist`, "42703");
     }
-    childExpressions(expression).forEach((child) => visit(child, allowOutputAlias));
+    childExpressions(expression).forEach((child) => visit(child, "none"));
   };
-  for (const item of plan.select) visit(item.expression, false);
+  for (const item of plan.select) visit(item.expression, "none");
   for (const predicate of plan.predicates) {
-    visit(predicate.left, false);
-    visit(predicate.right, false);
+    visit(predicate.left, "none");
+    visit(predicate.right, "none");
   }
   for (const join of plan.joins) {
-    if (join.on !== undefined) visit(join.on, false);
+    if (join.on !== undefined) visit(join.on, "none");
   }
-  for (const group of plan.groupBy) visit(group, true);
+  for (const group of plan.groupBy) visit(group, "fallback");
   for (const predicate of plan.having) {
-    visit(predicate.left, false);
-    visit(predicate.right, false);
+    visit(predicate.left, "none");
+    visit(predicate.right, "none");
   }
-  for (const order of plan.orderBy) visit(order.expression, true);
+  for (const order of plan.orderBy) visit(order.expression, "prefer");
 }
 
 function prepareTypedQuery(
@@ -219,6 +231,7 @@ function prepareTypedQuery(
 ): CompiledQuery {
   const front = frontEndCatalog(catalog);
   const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
+  assertNoUnnamedParameterizedLateral(parsed, columnsOf);
   bindQuotedIdentifiers(parsed, columnsOf);
   let plan = foldIdentifierCase(parsed, front.columns);
   plan = expandRowReferences(plan, columnsOf);
@@ -366,6 +379,31 @@ function lateralMayBeCorrelated(
     for (const col of cols) localColumns.add(col);
   }
   return unqualified.some((ref) => !localColumns.has(ref));
+}
+
+function assertNoUnnamedParameterizedLateral(
+  plan: CompiledQuery,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): void {
+  const visitBlock = (block: CompiledQuery): void => {
+    for (const join of block.joins) {
+      if (join.lateral !== true || join.derived === undefined) continue;
+      if (!lateralMayBeCorrelated(join.derived, columnsOf)) continue;
+      const inner = transparentProjectionSource(join.derived)?.inner ?? join.derived;
+      if (inner.limitParameter === undefined && inner.offsetParameter === undefined) continue;
+      if (
+        block.select.some(isAnonymousExpressionItem) ||
+        join.derived.select.some(isAnonymousExpressionItem) ||
+        inner.select.some(isAnonymousExpressionItem)
+      ) {
+        throw new TypeError(
+          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with unnamed output expressions",
+        );
+      }
+    }
+    forEachNestedBlock(block, visitBlock);
+  };
+  visitBlock(plan);
 }
 
 function assertNoRankedLateralOverViews(

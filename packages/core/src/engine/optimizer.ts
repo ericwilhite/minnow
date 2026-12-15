@@ -1325,7 +1325,11 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with unnamed output expressions",
         );
       }
-      if (hasRepeatedOutputAlias(derived) || hasRepeatedOutputAlias(inner)) {
+      if (
+        hasRepeatedOutputAlias(block) ||
+        hasRepeatedOutputAlias(derived) ||
+        hasRepeatedOutputAlias(inner)
+      ) {
         throw new TypeError(
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with duplicate output column names",
         );

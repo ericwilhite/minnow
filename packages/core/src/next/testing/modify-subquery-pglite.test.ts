@@ -4595,6 +4595,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("CREATE VIEW v_seq AS SELECT id, nextval('seq') AS x FROM t");
       await db.execute("CREATE VIEW v_div AS SELECT id, 1 / (id - 1) AS x FROM t");
       await db.execute("CREATE VIEW v_ids AS SELECT id FROM t");
+      await db.execute("CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)");
+      await db.execute("INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10)");
       // Ordinary correlated scalar subquery and uncorrelated LATERAL over views must still work.
       const scalarViewRes = await db.execute(
         "SELECT (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) AS id FROM v_ids a ORDER BY a.id",
@@ -4671,6 +4673,16 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [1],
           [3, 2, 1],
         ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS v FROM qv b WHERE b.k = a.id ORDER BY "v" LIMIT $1) s',
+          [1],
+          [1],
+        ],
+        [
+          'SELECT a.id, 42 AS x FROM t a CROSS JOIN LATERAL (SELECT b.id AS x FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY "x" DESC, a.id',
+          [1],
+          [1, 2, 3],
+        ],
       ] as ReadonlyArray<readonly [string, readonly number[], readonly number[]]>) {
         const res = await db.execute(sql, [...params]);
         expect(
@@ -4730,6 +4742,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ],
         [
           "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.* FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
+          [1],
+        ],
+        [
+          "SELECT a.id, s.id FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY id",
+          [1],
+        ],
+        [
+          'SELECT s.*, 42 FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY "?column?", a.id',
           [1],
         ],
         [
