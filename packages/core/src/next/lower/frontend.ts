@@ -18,6 +18,7 @@ import type { NativeStatement } from "./statements.js";
  */
 import { expandedRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
+import type { PhysicalType } from "../types.js";
 import {
   bindNativePendingSelectShapes,
   childExpressions,
@@ -37,6 +38,7 @@ import {
   isAnonymousExpressionItem,
   isResolvedOrderTarget,
   mergeJoinColumns,
+  type MergedJoinTypeTag,
   orderVisibleOriginalAlias,
   blockHasSubqueries,
   prepareColumnarShape,
@@ -54,8 +56,30 @@ import type { CompiledQuery, Expression } from "../../plan/model.js";
 /** The catalog facts the passes read, derived once per (catalog version) and cached. */
 export interface FrontEndCatalog {
   readonly columns: ReadonlyMap<string, readonly string[]>;
+  readonly columnTypes: ReadonlyMap<string, ReadonlyMap<string, MergedJoinTypeTag>>;
   readonly keys: ReadonlyMap<string, readonly string[]>;
   readonly views: ReadonlyMap<string, string>;
+}
+
+function physicalToMergedJoinType(type: PhysicalType): MergedJoinTypeTag | undefined {
+  switch (type.kind) {
+    case "int32":
+      return type.bits === 16 ? "int2" : "int4";
+    case "int64":
+      return "int8";
+    case "decimal":
+      return "numeric";
+    case "float32":
+      return "float4";
+    case "float64":
+      return "float8";
+    case "date":
+      return "date";
+    case "timestamp":
+      return type.zoned ? "timestamptz" : "timestamp";
+    default:
+      return undefined;
+  }
 }
 
 const facts = new WeakMap<CatalogView, FrontEndCatalog>();
@@ -64,12 +88,19 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
   let cached = facts.get(catalog);
   if (cached !== undefined) return cached;
   const columns = new Map<string, readonly string[]>();
+  const columnTypes = new Map<string, ReadonlyMap<string, MergedJoinTypeTag>>();
   const keys = new Map<string, readonly string[]>();
   for (const table of [...catalog.tables, ...viewSources(catalog).tables.values()]) {
     columns.set(
       table.name,
       table.columns.map((column) => column.name),
     );
+    const types = new Map<string, MergedJoinTypeTag>();
+    for (const column of table.columns) {
+      const tag = physicalToMergedJoinType(column.type);
+      if (tag !== undefined) types.set(column.name, tag);
+    }
+    columnTypes.set(table.name, types);
     const primary = table.indexes.find((index) => index.id === table.primaryKey);
     if (primary !== undefined)
       keys.set(
@@ -79,16 +110,33 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
   }
   const views = new Map(catalog.views.map((view) => [view.name, view.bodySql]));
   for (const view of catalog.views)
-    if (view.outputs !== undefined)
+    if (view.outputs !== undefined) {
       columns.set(
         view.name,
         view.outputs.map((column) => column.name),
       );
+      const types = new Map<string, MergedJoinTypeTag>();
+      for (const column of view.outputs) {
+        const tag = physicalToMergedJoinType(column.type);
+        if (tag !== undefined) types.set(column.name, tag);
+      }
+      columnTypes.set(view.name, types);
+    }
   for (const [name, binding] of viewSources(catalog).views) {
     views.set(name, binding.view.bodySql);
-    columns.set(name, binding.view.outputs?.slice(0, binding.count).map((c) => c.name) ?? []);
+    const outs = binding.view.outputs?.slice(0, binding.count) ?? [];
+    columns.set(
+      name,
+      outs.map((c) => c.name),
+    );
+    const types = new Map<string, MergedJoinTypeTag>();
+    for (const column of outs) {
+      const tag = physicalToMergedJoinType(column.type);
+      if (tag !== undefined) types.set(column.name, tag);
+    }
+    columnTypes.set(name, types);
   }
-  cached = { columns, keys, views };
+  cached = { columns, columnTypes, keys, views };
   facts.set(catalog, cached);
   return cached;
 }
@@ -350,7 +398,9 @@ function prepareTypedQuery(
       if (projection) {
         // Bind before projecting the historical prefix. Alias lists would make later
         // projection pruning look like a schema-width change to the shared front end.
-        body = bindNativePendingSelectShapes(body, columnsOf);
+        body = bindNativePendingSelectShapes(body, columnsOf, undefined, (t, c) =>
+          front.columnTypes.get(t)?.get(c),
+        );
         const wrapper = parseQuery("SELECT 1");
         const alias = mint("view source");
         wrapper.base = {
@@ -384,10 +434,12 @@ function prepareTypedQuery(
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
   if (front.keys.size > 0)
     plan = extendGroupByWithKeyDependents(plan, (name) => front.keys.get(name), columnsOf);
+  const typeOf = (tableName: string, columnName: string): MergedJoinTypeTag | undefined =>
+    front.columnTypes.get(tableName)?.get(columnName);
   const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
-  plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption);
+  plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption, typeOf);
   plan = expandRowReferences(plan, columnsOf);
-  plan = mergeJoinColumns(plan, columnsOf);
+  plan = mergeJoinColumns(plan, columnsOf, typeOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   if (blockHasSubqueries(plan))
@@ -397,7 +449,7 @@ function prepareTypedQuery(
       ...nestedOption,
     });
   checkHavingNames(plan, columnsOf);
-  plan = prepareColumnarShape(plan, columnsOf);
+  plan = prepareColumnarShape(plan, columnsOf, typeOf);
   prepareDecorrelatedOrigins(plan, front, columnsOf, viewBody);
   return plan;
 }
@@ -450,9 +502,11 @@ function prepareDecorrelatedOrigins(
     if (front.keys.size > 0) {
       b = extendGroupByWithKeyDependents(b, (name) => front.keys.get(name), columnsOf);
     }
-    b = bindNativePendingSelectShapes(b, columnsOf, { nested: true });
+    const typeOf = (tableName: string, columnName: string): MergedJoinTypeTag | undefined =>
+      front.columnTypes.get(tableName)?.get(columnName);
+    b = bindNativePendingSelectShapes(b, columnsOf, { nested: true }, typeOf);
     b = expandRowReferences(b, columnsOf);
-    b = mergeJoinColumns(b, columnsOf);
+    b = mergeJoinColumns(b, columnsOf, typeOf);
     b = expandSourceColumnAliases(b, columnsOf);
     b = expandNaturalJoins(b, columnsOf);
     // Do NOT re-run optimizeNativePlan here: `b` may contain inner subqueries correlated to a
@@ -462,7 +516,7 @@ function prepareDecorrelatedOrigins(
     // shape pass on `b` while skipping `assertTopLevelNamesResolve` on outer correlated columns.
     const shell = parseQuery("SELECT 1");
     shell.base = { table: mint("bound view"), alias: mint("view source"), derived: b };
-    const shaped = prepareColumnarShape(shell, columnsOf);
+    const shaped = prepareColumnarShape(shell, columnsOf, typeOf);
     const result = shaped.base.derived ?? b;
     visitBlock(result);
     return result;

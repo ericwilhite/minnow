@@ -29,6 +29,7 @@ import {
   markAnonymousExpressionItem,
   orderVisibleOriginalAlias,
   parseQuantified,
+  renamedOrderTargetsOf,
 } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
@@ -1164,7 +1165,8 @@ function lowerBlockBody(
     for (const { expression } of block.orderBy) {
       const isOutputTarget =
         expression.kind === "column" &&
-        (isResolvedOrderTarget(expression) ||
+        (renamedOrderTargetsOf(expression) !== undefined ||
+          isResolvedOrderTarget(expression) ||
           isMinted(expression.reference) ||
           (!isNonOutputOrderColumn(expression) &&
             select.some(
@@ -1172,6 +1174,35 @@ function lowerBlockBody(
                 !isAnonymousExpressionItem(item) && baseAlias(item) === expression.reference,
             )));
       if (!isOutputTarget) lowerExpression(expression, scope, state);
+    }
+  }
+  if (grouped) {
+    for (const { expression } of block.orderBy) {
+      const renamedTargets = renamedOrderTargetsOf(expression);
+      if (expression.kind !== "column" || renamedTargets?.[0] === undefined) {
+        continue;
+      }
+      const snap = builder.parameters.snapshot();
+      const preScope = new Grouping([], source, builder).scope(true);
+      let allSame: boolean;
+      try {
+        const loweredTargets = renamedTargets.map((idx) => {
+          const item = select[idx];
+          return item === undefined
+            ? undefined
+            : settle(lowerJsonValue(item.expression, preScope, state), builder.parameters);
+        });
+        const first = loweredTargets[0];
+        allSame = loweredTargets.every(
+          (cur) =>
+            first !== undefined && cur !== undefined && sameOrderExpression(first.expr, cur.expr),
+        );
+      } finally {
+        builder.parameters.restore(snap);
+      }
+      if (!allSame) {
+        throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
+      }
     }
   }
   const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
@@ -1381,7 +1412,22 @@ function lowerBlockBody(
     const expression = entry.expression;
     let position = -1;
     if (expression.kind === "column") {
-      if (isResolvedOrderTarget(expression) || isMinted(expression.reference)) {
+      const renamedTargets = renamedOrderTargetsOf(expression);
+      if (renamedTargets?.[0] !== undefined) {
+        const first = ensureSelectLowered(renamedTargets[0]);
+        const allSame = renamedTargets.every((idx) => {
+          const current = ensureSelectLowered(idx);
+          return (
+            first !== undefined &&
+            current !== undefined &&
+            sameOrderExpression(first.expr, current.expr, resolveDecorrelated)
+          );
+        });
+        if (!allSame) {
+          throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
+        }
+        position = renamedTargets[0];
+      } else if (isResolvedOrderTarget(expression) || isMinted(expression.reference)) {
         position = names.indexOf(expression.reference);
         if (position !== -1) ensureSelectLowered(position);
       } else {

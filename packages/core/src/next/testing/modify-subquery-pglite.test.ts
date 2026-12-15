@@ -6150,6 +6150,25 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT o.id FROM qu o JOIN qv s USING (id) GROUP BY ROLLUP(o.id) ORDER BY id + 1",
         "SELECT count(*) FROM (VALUES (1)) o(id) CROSS JOIN (VALUES (1)) s(id) GROUP BY ROLLUP(id) ORDER BY o.id",
         "SELECT count(*) FROM qu o CROSS JOIN qv s GROUP BY ROLLUP(id) ORDER BY o.id",
+        // 28. Renamed compound ROLLUP ORDER BY targets, mixed-type INNER/LEFT/RIGHT USING & NATURAL
+        // join merged-key ownership, and semantically equivalent vs ambiguous renamed duplicate ORDER BY aliases
+        "SELECT * FROM (SELECT id AS x, -id AS y FROM (VALUES (1), (2)) o(id) GROUP BY ROLLUP(id) ORDER BY id + 1 LIMIT 1) z(id, x)",
+        "SELECT * FROM (SELECT id AS x, count(*) AS y FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(id) ORDER BY id + 1 LIMIT 1) z(id, x)",
+        "SELECT * FROM (SELECT id AS x FROM (VALUES (1)) o(id) GROUP BY ROLLUP(id) ORDER BY id + 1) z(id)",
+        "WITH z(id, x) AS (SELECT id AS x, -id AS y FROM (VALUES (1), (2)) o(id) GROUP BY ROLLUP(id) ORDER BY id + 1 LIMIT 1) SELECT * FROM z",
+        "SELECT id, count(*) FROM (VALUES (1)) o(id) JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY ROLLUP(o.id) ORDER BY 1",
+        "SELECT id, count(*) FROM (VALUES (1)) o(id) JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY ROLLUP(s.id) ORDER BY 1",
+        "SELECT s.id FROM (VALUES (1)) o(id) JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY ROLLUP(s.id) ORDER BY id + 1",
+        "SELECT id FROM (VALUES (1)) o(id) NATURAL JOIN (VALUES (1::bigint)) s(id) GROUP BY ROLLUP(o.id)",
+        "SELECT id, count(*) FROM (VALUES (1::int)) o(id) LEFT JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY ROLLUP(o.id) ORDER BY 1",
+        "SELECT id, count(*) FROM (VALUES (1::int)) o(id) RIGHT JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY ROLLUP(s.id) ORDER BY 1",
+        "SELECT id, count(*) FROM (VALUES (1::int)) o(id) JOIN (VALUES (1::numeric)) s(id) USING (id) GROUP BY ROLLUP(s.id) ORDER BY 1",
+        "SELECT id, count(*) FROM (VALUES (1::int)) o(id) JOIN (VALUES (1::numeric)) s(id) USING (id) GROUP BY ROLLUP(o.id) ORDER BY 1",
+        "SELECT * FROM (SELECT id AS x, o.id AS x FROM (VALUES (1)) o(id) ORDER BY x) z(y, x)",
+        "SELECT * FROM (SELECT id AS x, o.id AS x FROM (VALUES (1)) o(id) ORDER BY x LIMIT 1) z(y, x)",
+        "SELECT * FROM (SELECT id AS x, -o.id AS x FROM (VALUES (1)) o(id) ORDER BY x) z(y, x)",
+        "SELECT * FROM (SELECT id AS x, count(*) AS x FROM (VALUES (1, 3), (1, 3), (3, 1)) o(id, v) ORDER BY x LIMIT 1) z(a, b)",
+        "SELECT * FROM (SELECT id AS x, qv.id AS x FROM qv ORDER BY x) z(y, x)",
       ];
       for (const sql of queries) {
         await runPair(sql);
