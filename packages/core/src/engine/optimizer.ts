@@ -1391,6 +1391,10 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
         if (outerAlias === undefined) continue;
         const empty = emptyScalarExpression(clonePlanTree(item.expression));
         if (empty.kind === "literal" && empty.value === null) continue;
+        const otherwise: Expression = { kind: "column", reference: `${join.alias}.${outerAlias}` };
+        if (outerAlias.includes(".")) {
+          rememberIdentifierSource(otherwise, [join.alias, outerAlias], [true, true]);
+        }
         replacements.set(`${join.alias}.${outerAlias}`, {
           kind: "case",
           branches: [
@@ -1404,7 +1408,7 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
               then: empty,
             },
           ],
-          otherwise: { kind: "column", reference: `${join.alias}.${item.alias}` },
+          otherwise,
         });
       }
       if (replacements.size > 0) {

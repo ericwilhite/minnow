@@ -3806,6 +3806,7 @@ function copyMergedJoinColumns(source: object, target: object): void {
 const lateralColumnAliased = new WeakSet();
 const anonymousExpressionItems = new WeakSet();
 const resolvedOrderTargets = new WeakSet();
+const explicitOrderDirections = new WeakSet();
 const orderVisibleAliases = new WeakMap<object, string>();
 
 export function hasLateralColumnAliases(block: CompiledQuery): boolean {
@@ -3828,6 +3829,10 @@ export function markResolvedOrderTarget(expression: Expression): void {
   resolvedOrderTargets.add(expression);
 }
 
+export function hasExplicitOrderDirection(order: object): boolean {
+  return explicitOrderDirections.has(order);
+}
+
 export function orderVisibleOriginalAlias(item: SelectItem): string | undefined {
   return orderVisibleAliases.get(item);
 }
@@ -3836,6 +3841,7 @@ function copyLateralColumnAliases(source: object, target: object): void {
   if (lateralColumnAliased.has(source)) lateralColumnAliased.add(target);
   if (anonymousExpressionItems.has(source)) anonymousExpressionItems.add(target);
   if (resolvedOrderTargets.has(source)) resolvedOrderTargets.add(target);
+  if (explicitOrderDirections.has(source)) explicitOrderDirections.add(target);
   const originalAlias = orderVisibleAliases.get(source);
   if (originalAlias !== undefined) orderVisibleAliases.set(target, originalAlias);
 }
@@ -11571,10 +11577,15 @@ class Parser {
       for (;;) {
         const expression = this.#expression();
         let direction: "asc" | "desc" = "asc";
+        let explicitDirection = false;
         if (this.#isKeyword("DESC")) {
           this.#keyword("DESC");
           direction = "desc";
-        } else if (this.#isKeyword("ASC")) this.#keyword("ASC");
+          explicitDirection = true;
+        } else if (this.#isKeyword("ASC")) {
+          this.#keyword("ASC");
+          explicitDirection = true;
+        }
         let nulls: "first" | "last" | undefined;
         if (this.#isKeyword("NULLS")) {
           this.#keyword("NULLS");
@@ -11586,7 +11597,9 @@ class Parser {
             nulls = "last";
           }
         }
-        orderBy.push({ expression, direction, ...(nulls === undefined ? {} : { nulls }) });
+        const entry = { expression, direction, ...(nulls === undefined ? {} : { nulls }) };
+        if (explicitDirection) explicitOrderDirections.add(entry);
+        orderBy.push(entry);
         if (!this.#punctuation(",")) break;
       }
     }
@@ -16216,8 +16229,10 @@ function rowSelectItem(
   renamed?: string,
 ): SelectItem {
   const mapped = { ...item, ...changes };
-  if (renamed === undefined && anonymousExpressionItems.has(item)) {
-    anonymousExpressionItems.add(mapped);
+  if (renamed === undefined) {
+    if (anonymousExpressionItems.has(item)) anonymousExpressionItems.add(mapped);
+    const originalAlias = orderVisibleAliases.get(item);
+    if (originalAlias !== undefined) orderVisibleAliases.set(mapped, originalAlias);
   }
   if (!recordDeclaredTypes) return mapped;
   const name = renamed ?? rowOutputName(item) ?? rowOutputName(item.expression);
@@ -16268,7 +16283,9 @@ function rowWildcardItem(
     const srcSelect =
       source.union !== undefined
         ? setOutputSelect(source.union.blocks[0])
-        : (source.derived ?? source.windowed?.block)?.select;
+        : source.derived !== undefined
+          ? setOutputSelect(source.derived)
+          : source.windowed?.block.select;
     const srcVisible = srcSelect?.filter((entry) => !isMinted(entry.alias));
     const srcItem = srcVisible?.[ordinal];
     if (srcItem !== undefined && anonymousExpressionItems.has(srcItem)) {
@@ -17276,7 +17293,7 @@ function desugarWindows(
 
   /** A name for one more column the inner block computes for the wrapper to read back. */
   const hide = (expression: Expression): string => {
-    const key = repeatable(expression) ? encodeQueryIdentity(expression) : undefined;
+    const key = repeatable(expression) ? expressionSignatureWithIdentifiers(expression) : undefined;
     const existing = key === undefined ? undefined : hiddenExpressions.get(key);
     if (existing !== undefined) return existing;
     hidden += 1;
@@ -17312,11 +17329,15 @@ function desugarWindows(
           alias,
           name: expression.name,
           partitionAliases: expression.partitionBy.map(hide),
-          orderAliases: expression.orderBy.map((order) => ({
-            alias: hide(order.expression),
-            direction: order.direction,
-            ...(order.nulls === undefined ? {} : { nulls: order.nulls }),
-          })),
+          orderAliases: expression.orderBy.map((order) => {
+            const mapped = {
+              alias: hide(order.expression),
+              direction: order.direction,
+              ...(order.nulls === undefined ? {} : { nulls: order.nulls }),
+            };
+            if (explicitOrderDirections.has(order)) explicitOrderDirections.add(mapped);
+            return mapped;
+          }),
           ...(expression.argument === undefined
             ? {}
             : { argumentAlias: hide(expression.argument) }),
@@ -17392,25 +17413,30 @@ function desugarWindows(
   const windowTail: SelectTail = {
     ...tail,
     orderBy: tail.orderBy.map((order) => {
-      if (order.expression.kind !== "column") return order;
-      const reference = order.expression.reference;
+      const orderExpr = order.expression;
+      if (orderExpr.kind !== "column") return order;
+      if (isResolvedOrderTarget(orderExpr)) return order;
+      const reference = orderExpr.reference;
+      const idSource = identifierSource(orderExpr);
+      const isUnqualified =
+        idSource !== undefined ? idSource.parts.length === 1 : !reference.includes(".");
+      if (isUnqualified) return order;
       const bare = reference.split(".").at(-1) ?? reference;
       const selectedIndex = select.findIndex(
         (item) =>
-          item.alias === reference ||
-          item.alias === bare ||
-          (item.expression.kind === "column" && item.expression.reference === reference),
+          (item.expression.kind === "column" &&
+            identifierSource(item.expression)?.parts.length !== 1 &&
+            item.expression.reference === reference) ||
+          (!isAnonymousExpressionItem(item) && item.alias === bare),
       );
       const selected = selectedIndex < 0 ? undefined : select[selectedIndex];
       const projected = selectedIndex < 0 ? undefined : projections[selectedIndex];
       const internalReference =
         projected?.expression.kind === "column" ? projected.expression.reference : selected?.alias;
-      return selected === undefined || internalReference === undefined
-        ? order
-        : {
-            ...order,
-            expression: { kind: "column" as const, reference: internalReference },
-          };
+      if (selected === undefined || internalReference === undefined) return order;
+      const rewritten: Expression = { kind: "column", reference: internalReference };
+      if (internalReference === selected.alias) resolvedOrderTargets.add(rewritten);
+      return { ...order, expression: rewritten };
     }),
   };
   const inner: CompiledQuery = {
@@ -17848,12 +17874,19 @@ function usingCondition(
  * becomes `c_2`, `c_3`, … — the rule unnamed expressions (`expression`, `expression_2`) follow.
  */
 function numberRepeatedOutputs(items: readonly SelectItem[]): void {
+  const explicitBases = recordDeclaredTypes
+    ? new Set(items.filter((item) => !anonymousExpressionItems.has(item)).map((item) => item.alias))
+    : undefined;
   const aliases = new Set<string>();
   for (const item of items) {
     // Native display labels survive collision numbering; the 0.x binding/output ids stay identical.
     if (recordDeclaredTypes && rowOutputName(item) === undefined)
       rememberRowOutputName(item, item.alias);
-    if (aliases.has(item.alias)) {
+    const mustDeferAnonymous =
+      explicitBases !== undefined &&
+      anonymousExpressionItems.has(item) &&
+      explicitBases.has(item.alias);
+    if (mustDeferAnonymous || aliases.has(item.alias)) {
       const base = item.alias;
       let suffix = 2;
       while (aliases.has(numbered(base, suffix))) suffix++;

@@ -4740,6 +4740,53 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY qv.id) AS x FROM qv ORDER BY x",
           [],
         ],
+        [
+          "SELECT 42, v AS expression, row_number() OVER (ORDER BY id) AS n FROM qv ORDER BY 1, 3 LIMIT 1",
+          [],
+        ],
+        [
+          "SELECT 42, v AS expression, row_number() OVER (ORDER BY id) AS n FROM qv ORDER BY 2, 3 LIMIT 1",
+          [],
+        ],
+        [
+          "SELECT id AS x, v AS x, row_number() OVER (ORDER BY id) AS n FROM qv ORDER BY 1 LIMIT 1",
+          [],
+        ],
+        [
+          'SELECT row_number() OVER (ORDER BY "b.v") AS x, row_number() OVER (ORDER BY b.v) AS x FROM qd b ORDER BY x',
+          [],
+        ],
+        [
+          "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY id ASC) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        [
+          'SELECT row_number() OVER (ORDER BY "b.v") AS x, row_number() OVER (ORDER BY b.v) AS y FROM qd b ORDER BY x',
+          [],
+        ],
+        ["SELECT 1 AS x, 1::integer AS x ORDER BY x", []],
+        ["SELECT 1 AS x, 1::bigint AS x ORDER BY x", []],
+        ["SELECT 1 AS x, 1 AS x, row_number() OVER () AS n ORDER BY x", []],
+        [
+          'SELECT row_number() OVER () AS "a.b", row_number() OVER () AS "a.b" FROM qv ORDER BY "a.b", v + 1',
+          [],
+        ],
+        [
+          'SELECT row_number() OVER () AS "a.b", rank() OVER () AS "a.b" FROM qv ORDER BY "a.b", v + 1',
+          [],
+        ],
+        [
+          'SELECT a.id, s.* FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY min(b.v)) s ORDER BY a.id',
+          [],
+        ],
+        [
+          "SELECT * FROM (SELECT 42, 1 AS expression UNION ALL SELECT 43, 0) t ORDER BY expression LIMIT 1",
+          [],
+        ],
+        [
+          "SELECT * FROM (SELECT 42, 1 AS expression UNION ALL SELECT 43, 0) t ORDER BY t.expression LIMIT 1",
+          [],
+        ],
         ["SELECT 42, 1 AS expression UNION ALL SELECT 43, 0 ORDER BY expression", []],
         ["SELECT 1 AS x, 1 AS x UNION ALL SELECT 3, 4 ORDER BY x", []],
         ["SELECT * FROM (SELECT 42, 1 AS expression) sub ORDER BY expression", []],

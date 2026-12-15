@@ -37,6 +37,7 @@ import {
   extendGroupByWithKeyDependents,
   foldIdentifierCase,
   forEachBlockExpression,
+  hasExplicitOrderDirection,
   isAnonymousExpressionItem,
   isResolvedOrderTarget,
   markResolvedOrderTarget,
@@ -638,6 +639,7 @@ function canonicalizeOrderExpr(
           order: spec.orderAliases.map((o) => ({
             expr: rawWindowInput(o.alias),
             direction: o.direction,
+            explicitDir: hasExplicitOrderDirection(o),
             nulls: o.nulls,
           })),
           arg:
@@ -660,10 +662,74 @@ function canonicalizeOrderExpr(
               : undefined,
         };
       }
+      const inputExpr = windowInputByAlias?.get(colName);
+      if (inputExpr !== undefined) {
+        return canonicalizeOrderExpr(inputExpr, windowed.block, columnsOf);
+      }
     }
     return sourceAlias !== undefined
       ? { __col: sourceAlias, name: colName }
       : { __unqual: colName };
+  };
+  const unwrapRedundantLiteralCast = (obj: Record<string, unknown>): unknown => {
+    if (obj.kind !== "call" || obj.name !== "CAST" || !Array.isArray(obj.arguments)) {
+      return undefined;
+    }
+    const [rawOperand, target] = obj.arguments as [
+      Record<string, unknown> | undefined,
+      Record<string, unknown> | undefined,
+    ];
+    if (
+      target?.kind !== "literal" ||
+      typeof target.value !== "string" ||
+      rawOperand === undefined
+    ) {
+      return undefined;
+    }
+    const operand =
+      rawOperand.kind === "call" && rawOperand.name === "CAST"
+        ? (unwrapRedundantLiteralCast(rawOperand) as Record<string, unknown> | undefined)
+        : rawOperand;
+    if (operand?.kind !== "literal") return undefined;
+    const val = operand.value;
+    const declared =
+      typeof target.declaredTypeName === "string"
+        ? target.declaredTypeName.trim().toLowerCase()
+        : undefined;
+    const targetVal = target.value.trim().toLowerCase();
+    if (
+      typeof val === "number" &&
+      Number.isInteger(val) &&
+      val >= -2147483648 &&
+      val <= 2147483647 &&
+      operand.decimal !== true &&
+      (declared === "integer" ||
+        (declared === undefined &&
+          (targetVal === "integer" || targetVal === "int" || targetVal === "int4")))
+    ) {
+      return operand;
+    }
+    if (
+      (typeof val === "bigint" ||
+        (typeof val === "number" &&
+          Number.isInteger(val) &&
+          (val < -2147483648 || val > 2147483647))) &&
+      operand.decimal !== true &&
+      (declared === "bigint" ||
+        (declared === undefined && (targetVal === "bigint" || targetVal === "int8")))
+    ) {
+      return operand;
+    }
+    if (
+      operand.decimal === true &&
+      (targetVal === "numeric::" || targetVal === "numeric" || targetVal === "decimal")
+    ) {
+      return operand;
+    }
+    if (typeof val === "boolean" && (targetVal === "boolean" || targetVal === "bool")) {
+      return operand;
+    }
+    return undefined;
   };
   const transform = (value: unknown): unknown => {
     if (value === null || typeof value !== "object") return value;
@@ -673,6 +739,8 @@ function canonicalizeOrderExpr(
       return canonicalColumn(obj as unknown as Extract<Expression, { kind: "column" }>);
     }
     if (obj.kind === "literal") return obj;
+    const unwrapped = unwrapRedundantLiteralCast(obj);
+    if (unwrapped !== undefined) return unwrapped;
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(obj)) {
       if (entry !== undefined) out[key] = transform(entry);

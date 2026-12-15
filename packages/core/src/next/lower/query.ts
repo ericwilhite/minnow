@@ -800,7 +800,9 @@ function expandWildcards(
           const srcSelect =
             src.union !== undefined
               ? firstUnionSelect(src.union.blocks[0])
-              : (src.derived ?? src.windowed?.block)?.select;
+              : src.derived !== undefined
+                ? firstUnionSelect(src.derived)
+                : src.windowed?.block.select;
           const srcItem = srcSelect?.find(
             (entry) => !isMinted(entry.alias) && entry.alias === colName,
           );
