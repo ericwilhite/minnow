@@ -611,6 +611,8 @@ class Grouping {
   readonly #keyColumns = new Map<number, number>();
   readonly aggregates: AggregateDraft[] = [];
   readonly #aggregateIdentities = new Map<string, number>();
+  readonly #aggregateExprs: Array<{ readonly expr: ScalarExpr; readonly draft: AggregateDraft }> =
+    [];
 
   constructor(
     groupBy: readonly Expression[],
@@ -633,6 +635,7 @@ class Grouping {
     const draft = this.aggregates[position];
     if (draft === undefined) throw new PlanningError("aggregate vanished", "XX000");
     const expr = column(this.keys.length + position, draft.type);
+    this.#aggregateExprs.push({ expr, draft });
     rememberOrderOrigin(expr, {
       __agg: draft.fn,
       args: draft.args.map((arg) => arg.expr),
@@ -749,6 +752,20 @@ class Grouping {
 
   /** The projection below the aggregate (keys, then every aggregate argument) and the aggregate. */
   build(input: Rel, remap: (expr: ScalarExpr) => ScalarExpr): LoweredRel {
+    for (const { expr, draft } of this.#aggregateExprs) {
+      rememberOrderOrigin(expr, {
+        __agg: draft.fn,
+        args: draft.args.map((arg) => remap(arg.expr)),
+        distinct: draft.distinct,
+        filter: draft.filter === undefined ? undefined : remap(draft.filter.expr),
+        orderBy: draft.orderBy.map((o) => ({
+          expr: remap(o.typed.expr),
+          direction: o.direction,
+          nulls: o.nulls,
+        })),
+        json: draft.json,
+      });
+    }
     const exprs: ScalarExpr[] = this.keys.map((key) => remap(key.expr));
     const projected: RelColumn[] = this.keys.map((key, index) => ({
       name: mint("group", index + 1),
@@ -872,7 +889,7 @@ export function installSubqueries(builder: PlanBuilder): void {
     rememberOrderOrigin(init.expr, {
       __subquery: request.kind,
       rel: canonicalizeRelForOrder(inner.rel, new Map()),
-      orderExprs: canonicalizeRelForOrder(inner.orderExprs, new Map()),
+      orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, new Map()),
       labels: inner.columns.map((c) => c.label ?? c.name),
     });
     return init;
@@ -1168,7 +1185,7 @@ export function lowerBlock(
         canonical = {
           __subquery: "scalar",
           rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
-          orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotToOuter),
+          orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotToOuter),
           labels: inner.columns.map((c) => c.label ?? c.name),
         };
       } else if (origExpr.kind === "exists") {
@@ -1176,7 +1193,7 @@ export function lowerBlock(
         const core = {
           __subquery: "exists",
           rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
-          orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotToOuter),
+          orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotToOuter),
           labels: inner.columns.map((c) => c.label ?? c.name),
         };
         canonical = origExpr.negated ? { __not: core } : core;
@@ -1199,7 +1216,7 @@ export function lowerBlock(
         canonical = {
           __subquery: "quantified",
           rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
-          orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotToOuter),
+          orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotToOuter),
           labels: inner.columns.map((c) => c.label ?? c.name),
           test: left.expr,
           cmp,
@@ -1412,12 +1429,20 @@ export function lowerBlock(
   const rows =
     grouping === null ? base.rows : Math.max(1, Math.min(base.rows, Math.sqrt(base.rows) * 10));
   const limited = block.limit === undefined ? rows : Math.min(rows, block.limit);
+  const orderExprs = exprs.slice(0, finalItems.length);
+  const orderMeta = {
+    exprs: orderExprs,
+    where: conjuncts.map((c) => remap(c.expr)),
+    having: having.map((c) => c.expr),
+    sources: [block.base, ...block.joins].map((s) => (isMinted(s.alias) ? "\0" : s.alias)),
+  };
   return {
     ...current,
     rows: limited,
     pointRead: base.pointRead && grouping === null && order.length === 0,
     ...(pending.some((typed) => typed !== undefined) ? { pending } : {}),
-    orderExprs: exprs.slice(0, finalItems.length),
+    orderExprs,
+    orderMeta,
   };
 }
 

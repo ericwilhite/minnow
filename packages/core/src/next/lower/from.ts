@@ -567,7 +567,7 @@ export function lowerFrom(
       rememberOrderOrigin(init.expr, {
         __subquery: request.kind,
         rel: canonicalizeRelForOrder(inner.rel, new Map()),
-        orderExprs: canonicalizeRelForOrder(inner.orderExprs, new Map()),
+        orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, new Map()),
         labels: inner.columns.map((c) => c.label ?? c.name),
       });
       return init;
@@ -907,7 +907,7 @@ export function lowerFrom(
         ? {
             __subquery: request.kind,
             rel: canonicalizeRelForOrder(inner.rel, slotMap),
-            orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotMap),
+            orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotMap),
             labels: inner.columns.map((c) => c.label ?? c.name),
             test: request.test.expr,
             cmp: request.cmp,
@@ -916,7 +916,7 @@ export function lowerFrom(
         : {
             __subquery: request.kind,
             rel: canonicalizeRelForOrder(inner.rel, slotMap),
-            orderExprs: canonicalizeRelForOrder(inner.orderExprs, slotMap),
+            orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotMap),
             labels: inner.columns.map((c) => c.label ?? c.name),
           },
     );
@@ -1066,6 +1066,8 @@ export function lowerFrom(
       rel: canonicalizeRelForOrder(build.rel, new Map()),
       selected: remapBuild(tested.expr),
       label: selected.alias,
+      where: where.map((w) => remapBuild(w.expr)),
+      sources: [block.base, ...block.joins].map((s) => (isMinted(s.alias) ? "\0" : s.alias)),
       correlated: correlated.map((k) => ({ probe: k.probe, build: remapBuild(k.build) })),
       filter: filter.map(remapBuild),
       test: request.test.expr,

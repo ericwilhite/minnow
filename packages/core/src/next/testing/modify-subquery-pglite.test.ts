@@ -5378,6 +5378,55 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT (SELECT v AS a FROM qv LIMIT 1) AS x, (SELECT v AS b FROM qv LIMIT 1) AS x FROM qv o ORDER BY x",
           [],
         ],
+        // Aggregate subqueries, source-alias distinction, and WHERE operand order inside subqueries
+        ["SELECT (SELECT min(v) FROM qv) AS x, (SELECT min(v) FROM qv) AS x ORDER BY x", []],
+        ["SELECT (SELECT min(v) FROM qv) AS x, (SELECT min(qv.v) FROM qv) AS x ORDER BY x", []],
+        [
+          "SELECT (SELECT max(t) FROM qt) AS x, (SELECT max(t) FROM qt) AS x FROM qv ORDER BY x",
+          [],
+        ],
+        ["SELECT (SELECT count(*) FROM qv) AS x, (SELECT count(*) FROM qv) AS x ORDER BY x", []],
+        ["SELECT (SELECT count(v) FROM qv) AS x, (SELECT count(v) FROM qv) AS x ORDER BY x", []],
+        [
+          "SELECT (SELECT min(v) + 1 FROM qv) AS x, (SELECT min(qv.v) + 1 FROM qv) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT min(v) FROM qv GROUP BY k LIMIT 1) AS x, (SELECT min(qv.v) FROM qv GROUP BY qv.k LIMIT 1) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT min(v) FROM qv HAVING count(*) > 0) AS x, (SELECT min(qv.v) FROM qv HAVING count(*) > 0) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT min(v) FROM qv HAVING min(v) > 0) AS x, (SELECT min(qv.v) FROM qv HAVING min(qv.v) > 0) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT sum(v) FILTER (WHERE id > 0) FROM qv) AS x, (SELECT sum(qv.v) FILTER (WHERE qv.id > 0) FROM qv) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv a LIMIT 1) AS x, (SELECT v FROM qv b LIMIT 1) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv WHERE id = 1) AS x, (SELECT v FROM qv b WHERE id = 1) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv WHERE id = 1) AS x, (SELECT v FROM qv WHERE id = 1) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv WHERE id = 1) AS x, (SELECT qv.v FROM qv WHERE qv.id = 1) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT (SELECT v FROM qv WHERE id = 1) AS x, (SELECT v FROM qv WHERE 1 = id) AS x ORDER BY x",
+          [],
+        ],
       ];
       for (const [sql, params] of orderAliasDiffCases) {
         let pgErr: string | null = null;

@@ -41,6 +41,14 @@ export interface RelColumn {
   readonly collation?: string;
 }
 
+/** Normalized block metadata for PostgreSQL `ORDER BY` duplicate-alias / subquery equivalence. */
+export interface LoweredOrderMeta {
+  readonly exprs: readonly ScalarExpr[];
+  readonly where: readonly ScalarExpr[];
+  readonly having: readonly ScalarExpr[];
+  readonly sources: readonly string[];
+}
+
 export interface LoweredRel {
   readonly rel: Rel;
   readonly columns: readonly RelColumn[];
@@ -52,8 +60,10 @@ export interface LoweredRel {
    * A set operation resolves it against the other side (lower/from.ts `lowerSetOperation`).
    */
   readonly pending?: ReadonlyArray<Typed | undefined>;
-  /** Pre-remap lowered select expressions of a query block (used for windowed ORDER BY matching). */
+  /** 0-based lowered select expressions of a query block (used for windowed ORDER BY matching). */
   readonly orderExprs?: readonly ScalarExpr[];
+  /** Full lowered block metadata (select/WHERE/HAVING/sources) for subquery ORDER BY matching. */
+  readonly orderMeta?: LoweredOrderMeta;
 }
 
 /**
