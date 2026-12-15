@@ -188,12 +188,23 @@ function bindQuotedIdentifiers(
     bindSource(join, inherited);
   }
   const sources = [plan.base, ...plan.joins];
-  const names = (source: typeof plan.base): readonly string[] | undefined =>
-    source.columnAliases ??
-    source.derived?.select.map((item) => item.alias) ??
-    source.union?.blocks[0]?.select.map((item) => item.alias) ??
-    source.windowed?.block.select.map((item) => item.alias) ??
-    columnsOf(source.table);
+  const names = (source: typeof plan.base): readonly string[] | undefined => {
+    if (source.columnAliases !== undefined) return source.columnAliases;
+    if (source.derived !== undefined) return blockOutputColumns(source.derived, columnsOf);
+    if (source.union !== undefined) {
+      const first = source.union.blocks[0];
+      return first === undefined ? undefined : blockOutputColumns(first, columnsOf);
+    }
+    if (source.windowed !== undefined) {
+      const innerCols = blockOutputColumns(source.windowed.block, columnsOf);
+      return innerCols === undefined
+        ? undefined
+        : [...innerCols, ...source.windowed.windows.map((spec) => spec.alias)];
+    }
+    if (source.recursive !== undefined) return undefined;
+    if (source.noFrom === true) return [];
+    return columnsOf(source.table);
+  };
   const outputAliases = new Set<string>();
   for (const item of plan.select) {
     if (isAnonymousExpressionItem(item)) continue;
@@ -625,15 +636,16 @@ function canonicalizeOrderExpr(
   };
   const sourceColumns = (source: CompiledQuery["base"]): readonly string[] | undefined => {
     if (source.columnAliases !== undefined) return source.columnAliases;
-    if (source.derived !== undefined) return source.derived.select.map((item) => item.alias);
+    if (source.derived !== undefined) return blockOutputColumns(source.derived, columnsOf);
     if (source.union !== undefined) {
-      return source.union.blocks[0]?.select.map((item) => item.alias);
+      const first = source.union.blocks[0];
+      return first === undefined ? undefined : blockOutputColumns(first, columnsOf);
     }
     if (source.windowed !== undefined) {
-      return [
-        ...source.windowed.block.select.map((item) => item.alias),
-        ...source.windowed.windows.map((spec) => spec.alias),
-      ];
+      const innerCols = blockOutputColumns(source.windowed.block, columnsOf);
+      return innerCols === undefined
+        ? undefined
+        : [...innerCols, ...source.windowed.windows.map((spec) => spec.alias)];
     }
     if (source.noFrom === true) return [];
     if (source.recursive !== undefined) return undefined;
@@ -794,34 +806,158 @@ function canonicalizeOrderExpr(
     if (!negated && typeof lit.value === "boolean") return "boolean";
     return undefined;
   };
+  const inferAggregateType = (fnName: string, argType: string | undefined): string | undefined => {
+    switch (fnName.toUpperCase()) {
+      case "COUNT":
+      case "ROW_NUMBER":
+      case "RANK":
+      case "DENSE_RANK":
+      case "NTILE":
+        return "bigint";
+      case "PERCENT_RANK":
+      case "CUME_DIST":
+        return "double precision";
+      case "AVG":
+        if (
+          argType === "smallint" ||
+          argType === "integer" ||
+          argType === "bigint" ||
+          argType?.startsWith("numeric:") === true
+        ) {
+          return "numeric::";
+        }
+        if (argType === "real" || argType === "double precision") return "double precision";
+        return argType === "interval" ? "interval" : undefined;
+      case "SUM":
+        if (argType === "smallint" || argType === "integer") return "bigint";
+        if (argType === "bigint" || argType?.startsWith("numeric:") === true) return "numeric::";
+        if (argType === "real" || argType === "double precision" || argType === "interval") {
+          return argType;
+        }
+        return undefined;
+      case "MIN":
+      case "MAX":
+      case "FIRST_VALUE":
+      case "LAST_VALUE":
+      case "NTH_VALUE":
+      case "LAG":
+      case "LEAD":
+        return argType;
+      default:
+        return undefined;
+    }
+  };
+  const inferBinaryType = (
+    operator: string,
+    lt: string | undefined,
+    rt: string | undefined,
+  ): string | undefined => {
+    if (operator === "||") return "text";
+    if (
+      operator === "=" ||
+      operator === "!=" ||
+      operator === "<>" ||
+      operator === "<" ||
+      operator === "<=" ||
+      operator === ">" ||
+      operator === ">="
+    ) {
+      return "boolean";
+    }
+    if (
+      operator !== "+" &&
+      operator !== "-" &&
+      operator !== "*" &&
+      operator !== "/" &&
+      operator !== "%"
+    ) {
+      return undefined;
+    }
+    if (lt === undefined || rt === undefined) return undefined;
+    const normNum = (t: string): string => (t.startsWith("numeric:") ? "numeric::" : t);
+    const a = normNum(lt);
+    const b = normNum(rt);
+    if (a === b) {
+      return a === "smallint" ||
+        a === "integer" ||
+        a === "bigint" ||
+        a === "numeric::" ||
+        a === "real" ||
+        a === "double precision"
+        ? a
+        : undefined;
+    }
+    const isFloat = (t: string): boolean => t === "real" || t === "double precision";
+    const isInt = (t: string): boolean => t === "smallint" || t === "integer" || t === "bigint";
+    if (isFloat(a) || isFloat(b)) {
+      return (isFloat(a) || isInt(a) || a === "numeric::") &&
+        (isFloat(b) || isInt(b) || b === "numeric::")
+        ? "double precision"
+        : undefined;
+    }
+    if (a === "numeric::" || b === "numeric::") {
+      return isInt(a) || isInt(b) ? "numeric::" : undefined;
+    }
+    if (isInt(a) && isInt(b)) {
+      return a === "bigint" || b === "bigint" ? "bigint" : "integer";
+    }
+    return undefined;
+  };
+  const inferUnionColumnType = (
+    union: NonNullable<CompiledQuery["base"]["union"]>,
+    colName: string,
+    ordinal: number,
+  ): string | undefined => {
+    let common: string | undefined;
+    for (const member of union.blocks) {
+      let leaf = member;
+      while (
+        leaf.base.union !== undefined &&
+        leaf.select.length === 1 &&
+        leaf.select[0]?.expression.kind === "wildcard"
+      ) {
+        const first = leaf.base.union.blocks[0];
+        if (first === undefined) return undefined;
+        leaf = first;
+      }
+      const item =
+        ordinal >= 0 ? leaf.select[ordinal] : leaf.select.find((entry) => entry.alias === colName);
+      if (item === undefined) return undefined;
+      const t = inferExprType(item.expression, leaf);
+      if (t === undefined) return undefined;
+      if (common === undefined) common = t;
+      else if (common !== t) return undefined;
+    }
+    return common;
+  };
   const inferExprType = (expr: Expression, curBlock: CompiledQuery): string | undefined => {
     const signed = extractSignedLiteral(expr);
     if (signed !== undefined) return literalTypeTag(signed.lit, signed.negated);
     if (expr.kind === "literal") return literalTypeTag(expr, false);
-    if (expr.kind === "call" && expr.name === "CAST") {
-      const target = expr.arguments[1];
-      return target?.kind === "literal" ? targetTypeTag(target) : undefined;
+    if (expr.kind === "condition" || expr.kind === "logical" || expr.kind === "not") {
+      return "boolean";
+    }
+    if (expr.kind === "call") {
+      if (expr.name === "CAST") {
+        const target = expr.arguments[1];
+        return target?.kind === "literal" ? targetTypeTag(target) : undefined;
+      }
+      const firstArg = expr.arguments[0];
+      const argType =
+        firstArg === undefined || firstArg.kind === "wildcard"
+          ? undefined
+          : inferExprType(firstArg, curBlock);
+      return inferAggregateType(expr.name, argType);
     }
     if (isUnaryMinus(expr) && expr.kind === "binary") {
       return inferExprType(expr.right, curBlock);
     }
     if (expr.kind === "binary") {
-      const lt = inferExprType(expr.left, curBlock);
-      const rt = inferExprType(expr.right, curBlock);
-      if (lt === undefined || rt === undefined) return undefined;
-      if (lt === rt) return lt;
-      const numericRank: Readonly<Record<string, number>> = {
-        smallint: 1,
-        integer: 2,
-        bigint: 3,
-        "numeric::": 4,
-        real: 5,
-        "double precision": 6,
-      };
-      const lr = numericRank[lt];
-      const rr = numericRank[rt];
-      if (lr !== undefined && rr !== undefined) return lr >= rr ? lt : rt;
-      return undefined;
+      return inferBinaryType(
+        expr.operator,
+        inferExprType(expr.left, curBlock),
+        inferExprType(expr.right, curBlock),
+      );
     }
     if (expr.kind === "column") {
       const info = resolveColumnInfo(expr, curBlock);
@@ -830,29 +966,42 @@ function canonicalizeOrderExpr(
       if (src.windowed !== undefined) {
         const spec = src.windowed.windows.find((w) => w.alias === info.colName);
         if (spec !== undefined) {
-          if (
-            spec.name === "ROW_NUMBER" ||
-            spec.name === "RANK" ||
-            spec.name === "DENSE_RANK" ||
-            spec.name === "COUNT"
-          ) {
-            return "bigint";
-          }
-          if (spec.name === "PERCENT_RANK" || spec.name === "CUME_DIST") {
-            return "double precision";
-          }
-          if (spec.argumentAlias !== undefined) {
-            const argItem = src.windowed.block.select.find((i) => i.alias === spec.argumentAlias);
-            if (argItem !== undefined) return inferExprType(argItem.expression, src.windowed.block);
-          }
-          return undefined;
+          const argItem =
+            spec.argumentAlias === undefined
+              ? undefined
+              : src.windowed.block.select.find((i) => i.alias === spec.argumentAlias);
+          const argType =
+            argItem === undefined
+              ? undefined
+              : inferExprType(argItem.expression, src.windowed.block);
+          return inferAggregateType(spec.name, argType);
         }
         const passItem = src.windowed.block.select.find((i) => i.alias === info.colName);
         return passItem === undefined
           ? undefined
           : inferExprType(passItem.expression, src.windowed.block);
       }
+      if (src.union !== undefined) {
+        const ordinal =
+          src.columnAliases !== undefined
+            ? src.columnAliases.indexOf(info.colName)
+            : (src.union.blocks[0]?.select.findIndex((i) => i.alias === info.colName) ?? -1);
+        return inferUnionColumnType(src.union, info.colName, ordinal);
+      }
       if (src.derived !== undefined) {
+        if (
+          src.derived.base.union !== undefined &&
+          src.derived.select.length === 1 &&
+          src.derived.select[0]?.expression.kind === "wildcard"
+        ) {
+          const ordinal =
+            src.columnAliases !== undefined
+              ? src.columnAliases.indexOf(info.colName)
+              : (src.derived.base.union.blocks[0]?.select.findIndex(
+                  (i) => i.alias === info.colName,
+                ) ?? -1);
+          return inferUnionColumnType(src.derived.base.union, info.colName, ordinal);
+        }
         const idx =
           src.columnAliases !== undefined
             ? src.columnAliases.indexOf(info.colName)
@@ -860,7 +1009,7 @@ function canonicalizeOrderExpr(
         const item = idx >= 0 ? src.derived.select[idx] : undefined;
         return item === undefined ? undefined : inferExprType(item.expression, src.derived);
       }
-      if (src.union === undefined && src.recursive === undefined && src.noFrom !== true) {
+      if (src.recursive === undefined && src.noFrom !== true) {
         const table = tableDefOf(src.table);
         if (table === undefined) return undefined;
         const colDef =
@@ -962,6 +1111,15 @@ function canonicalizeOrderExpr(
     }
     const unwrapped = unwrapRedundantCast(expr);
     if (unwrapped !== undefined) return transform(unwrapped);
+    if (expr.kind === "call" && expr.name === "CAST") {
+      const [operand, target] = expr.arguments;
+      if (operand !== undefined && target?.kind === "literal") {
+        const tag = targetTypeTag(target);
+        if (tag !== undefined) {
+          return { __cast: tag, arg: transform(operand) };
+        }
+      }
+    }
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(obj)) {
       if (entry !== undefined) out[key] = transform(entry);

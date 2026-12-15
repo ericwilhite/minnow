@@ -4859,6 +4859,52 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ["SELECT -(-(-1)) AS x, -1 AS x ORDER BY x", []],
         ["SELECT -(-1::integer) AS x, 1 AS x ORDER BY x", []],
         [
+          'SELECT a.id, (SELECT count(*) FROM qv b WHERE b.k = a."id") FROM (SELECT * FROM qv) a ORDER BY a.id',
+          [],
+        ],
+        [
+          'SELECT a.id FROM (SELECT * FROM qv) a WHERE EXISTS (SELECT 1 FROM qv b WHERE b.k = a."id") ORDER BY a.id',
+          [],
+        ],
+        [
+          'SELECT a.id, (SELECT count(*) FROM (SELECT * FROM qv) b WHERE b."k" = a.id) FROM qv a ORDER BY a.id',
+          [],
+        ],
+        [
+          'SELECT a.id FROM qv a WHERE EXISTS (SELECT 1 FROM (SELECT * FROM qv) b WHERE b."k" = a.id) ORDER BY a.id',
+          [],
+        ],
+        [
+          "SELECT 'abc'::varchar(3) || 'abc'::varchar(3) AS x, ('abc'::varchar(3) || 'abc'::varchar(3))::varchar(3) AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT 'abc'::varchar(3) || 'abc'::varchar(3) AS x, ('abc'::varchar(3) || 'abc'::varchar(3))::text AS x ORDER BY x",
+          [],
+        ],
+        ["SELECT 16777216::real + 1 AS x, (16777216::real + 1)::real AS x ORDER BY x", []],
+        [
+          "SELECT 16777216::real + 1 AS x, (16777216::real + 1)::double precision AS x ORDER BY x",
+          [],
+        ],
+        [
+          "SELECT 16777216::real + 1::real AS x, (16777216::real + 1::real)::real AS x ORDER BY x",
+          [],
+        ],
+        ["SELECT avg(id) OVER () AS x, (avg(id) OVER ())::integer AS x FROM qv ORDER BY x", []],
+        ["SELECT sum(v) OVER () AS x, (sum(v) OVER ())::integer AS x FROM qv ORDER BY x", []],
+        ["SELECT sum(v) OVER () AS x, (sum(v) OVER ())::bigint AS x FROM qv ORDER BY x", []],
+        ["SELECT count(*) AS x, count(*)::bigint AS x FROM qv ORDER BY x", []],
+        ["SELECT sum(v) AS x, sum(v)::bigint AS x FROM qv ORDER BY x", []],
+        [
+          "SELECT v AS x, v::integer AS x FROM (SELECT v FROM qv UNION ALL SELECT v FROM qv) q ORDER BY x",
+          [],
+        ],
+        ["SELECT id::text AS x, id::varchar AS x FROM qt ORDER BY x", []],
+        ["SELECT 1::text AS x, 1::character varying AS x ORDER BY x", []],
+        ["SELECT 1::varchar AS x, 1::character varying AS x ORDER BY x", []],
+        ["SELECT (1 = 1) AS x, (1 = 1)::boolean AS x ORDER BY x", []],
+        [
           "SELECT * FROM (SELECT 42, 1 AS expression UNION ALL SELECT 43, 0) t ORDER BY expression LIMIT 1",
           [],
         ],
