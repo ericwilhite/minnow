@@ -1,5 +1,5 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
-import { hasExplicitSourceAlias } from "../../engine/query.js";
+import { hasExplicitSourceAlias, syntheticProbeBlockKind } from "../../engine/query.js";
 import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
@@ -614,7 +614,7 @@ export function lowerFrom(
       {
         knowsQualifier: (qualifier: string) => activeScope.knowsQualifier?.(qualifier) ?? false,
         columnParts: (parts: readonly string[]): Typed | undefined => {
-          const key = `${String(parts.length)}\0${parts.join("\0")}`;
+          const key = `${String(parts.length)}${NUL}${parts.join(NUL)}`;
           const cached = byRef.get(key);
           if (cached !== undefined) {
             return {
@@ -656,7 +656,7 @@ export function lowerFrom(
           };
         },
         peekParts: (parts: readonly string[]): Typed | undefined => {
-          const key = `${String(parts.length)}\0${parts.join("\0")}`;
+          const key = `${String(parts.length)}${NUL}${parts.join(NUL)}`;
           const cached = byRef.get(key) ?? extraByRef.get(key);
           if (cached !== undefined) {
             return {
@@ -1251,7 +1251,7 @@ export function lowerFrom(
       label: selected.alias,
       where: where.map((w) => markOrderExpr(w.expr)),
       sources: [block.base, ...block.joins].map((s, i) => ({
-        alias: isMinted(s.alias) ? "\0" : s.alias,
+        alias: isMinted(s.alias) ? NUL : s.alias,
         ...(hasExplicitSourceAlias(s) ? { explicitAlias: true as const } : {}),
         ...(s.columnAliases === undefined ? {} : { columnAliases: s.columnAliases }),
         ...(inner.sourceOrderMeta[i] === undefined ? {} : { inner: inner.sourceOrderMeta[i] }),
@@ -1402,7 +1402,7 @@ export function lowerFrom(
         entries.filter((entry) => entry.nullSupplied).map((entry) => entry.source),
       );
       const deferred: Array<{ readonly typed: Typed; readonly order: number }> = [];
-      const isCorrelatedProbeBlock = base.derived?.sql === "(correlation probes)";
+      const isCorrelatedProbeBlock = syntheticProbeBlockKind(base.derived) === "correlation-probes";
       const isGuardedConstFalse = (expr: ScalarExpr): boolean => {
         if (!isCorrelatedProbeBlock || expr.op !== "distinctFrom" || !expr.negated) return false;
         const isTrueLit = (e: ScalarExpr): boolean =>

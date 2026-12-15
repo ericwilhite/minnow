@@ -3876,6 +3876,28 @@ const explicitOrderDirections = new WeakSet();
 const unboundedVarcharNodes = new WeakSet();
 const orderVisibleAliases = new WeakMap<object, string>();
 
+export type SyntheticProbeBlockKind =
+  | "correlation-probes"
+  | "correlation-probes-filtered"
+  | "correlation-probe-filter"
+  | "correlated-scalar-input-rows";
+
+const syntheticProbeBlockKinds = new WeakMap<object, SyntheticProbeBlockKind>();
+
+export function markSyntheticProbeBlock<T extends CompiledQuery>(
+  block: T,
+  kind: SyntheticProbeBlockKind,
+): T {
+  syntheticProbeBlockKinds.set(block, kind);
+  return block;
+}
+
+export function syntheticProbeBlockKind(
+  block: CompiledQuery | undefined,
+): SyntheticProbeBlockKind | undefined {
+  return block === undefined ? undefined : syntheticProbeBlockKinds.get(block);
+}
+
 export function hasLateralColumnAliases(block: CompiledQuery): boolean {
   return lateralColumnAliased.has(block);
 }
@@ -3917,6 +3939,8 @@ export function orderVisibleOriginalAlias(item: SelectItem): string | undefined 
 }
 
 function copyLateralColumnAliases(source: object, target: object): void {
+  const probeKind = syntheticProbeBlockKinds.get(source);
+  if (probeKind !== undefined) syntheticProbeBlockKinds.set(target, probeKind);
   if (lateralColumnAliased.has(source)) lateralColumnAliased.add(target);
   if (anonymousExpressionItems.has(source)) anonymousExpressionItems.add(target);
   if (resolvedOrderTargets.has(source)) resolvedOrderTargets.add(target);
@@ -5490,6 +5514,164 @@ export function childExpressions(expression: Expression): Expression[] {
   return [];
 }
 
+/* eslint-disable @typescript-eslint/prefer-for-of -- Hot AST walkers: indexed loops avoid V8 Ignition ArrayIterator allocations (native-preparation-scaling.test.ts). */
+/** Zero-allocation traversal over an expression's direct children (same set as `childExpressions`). */
+export function forEachChildExpression(
+  expression: Expression,
+  visit: (child: Expression) => void,
+): void {
+  switch (expression.kind) {
+    case "binary":
+    case "condition":
+    case "logical":
+      visit(expression.left);
+      visit(expression.right);
+      return;
+    case "call": {
+      const args = expression.arguments;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg !== undefined) visit(arg);
+      }
+      const orderBy = expression.aggregateOrderBy;
+      if (orderBy !== undefined) {
+        for (let i = 0; i < orderBy.length; i++) {
+          const order = orderBy[i];
+          if (order !== undefined) visit(order.expression);
+        }
+      }
+      return;
+    }
+    case "list": {
+      const items = expression.items;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item !== undefined) visit(item);
+      }
+      return;
+    }
+    case "not":
+      visit(expression.operand);
+      return;
+    case "case": {
+      const branches = expression.branches;
+      for (let i = 0; i < branches.length; i++) {
+        const branch = branches[i];
+        if (branch !== undefined) {
+          visit(branch.when);
+          visit(branch.then);
+        }
+      }
+      if (expression.otherwise !== undefined) visit(expression.otherwise);
+      return;
+    }
+    case "fts": {
+      const cols = expression.columns;
+      if (cols !== "*") {
+        for (let i = 0; i < cols.length; i++) {
+          const col = cols[i];
+          if (col !== undefined) visit(col);
+        }
+      }
+      return;
+    }
+    case "window": {
+      const inputs = windowInputsOf(expression);
+      const part = expression.partitionBy;
+      for (let i = 0; i < part.length; i++) {
+        const p = part[i];
+        if (p !== undefined) visit(p);
+      }
+      const orderBy = expression.orderBy;
+      for (let i = 0; i < orderBy.length; i++) {
+        const order = orderBy[i];
+        if (order !== undefined) visit(order.expression);
+      }
+      if (expression.argument !== undefined) visit(expression.argument);
+      if (inputs.offsetExpression !== undefined) visit(inputs.offsetExpression);
+      if (inputs.fallbackExpression !== undefined) visit(inputs.fallbackExpression);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+/** Zero-allocation short-circuiting predicate over an expression's direct children. */
+export function someChildExpression(
+  expression: Expression,
+  test: (child: Expression) => boolean,
+): boolean {
+  switch (expression.kind) {
+    case "binary":
+    case "condition":
+    case "logical":
+      return test(expression.left) || test(expression.right);
+    case "call": {
+      const args = expression.arguments;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg !== undefined && test(arg)) return true;
+      }
+      const orderBy = expression.aggregateOrderBy;
+      if (orderBy !== undefined) {
+        for (let i = 0; i < orderBy.length; i++) {
+          const order = orderBy[i];
+          if (order !== undefined && test(order.expression)) return true;
+        }
+      }
+      return false;
+    }
+    case "list": {
+      const items = expression.items;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item !== undefined && test(item)) return true;
+      }
+      return false;
+    }
+    case "not":
+      return test(expression.operand);
+    case "case": {
+      const branches = expression.branches;
+      for (let i = 0; i < branches.length; i++) {
+        const branch = branches[i];
+        if (branch !== undefined && (test(branch.when) || test(branch.then))) return true;
+      }
+      return expression.otherwise !== undefined && test(expression.otherwise);
+    }
+    case "fts": {
+      const cols = expression.columns;
+      if (cols !== "*") {
+        for (let i = 0; i < cols.length; i++) {
+          const col = cols[i];
+          if (col !== undefined && test(col)) return true;
+        }
+      }
+      return false;
+    }
+    case "window": {
+      const inputs = windowInputsOf(expression);
+      const part = expression.partitionBy;
+      for (let i = 0; i < part.length; i++) {
+        const p = part[i];
+        if (p !== undefined && test(p)) return true;
+      }
+      const orderBy = expression.orderBy;
+      for (let i = 0; i < orderBy.length; i++) {
+        const order = orderBy[i];
+        if (order !== undefined && test(order.expression)) return true;
+      }
+      if (expression.argument !== undefined && test(expression.argument)) return true;
+      if (inputs.offsetExpression !== undefined && test(inputs.offsetExpression)) return true;
+      if (inputs.fallbackExpression !== undefined && test(inputs.fallbackExpression)) return true;
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
 /**
  * `childExpressions` in reverse: the same node with each child replaced by `map(child)`. A node
  * with no children — or one whose children are positions this cannot rebuild, like a window's
@@ -5554,17 +5736,64 @@ export function forEachBlockExpression(
   block: CompiledQuery,
   visit: (expression: Expression) => void,
 ): void {
-  for (const item of block.select) visit(item.expression);
-  for (const predicate of [...block.predicates, ...block.having]) {
-    visit(predicate.left);
-    visit(predicate.right);
+  const select = block.select;
+  for (let i = 0; i < select.length; i++) {
+    const item = select[i];
+    if (item !== undefined) visit(item.expression);
   }
-  block.groupBy.forEach(visit);
-  for (const order of block.orderBy) visit(order.expression);
-  for (const join of block.joins) {
-    visit(join.left);
-    visit(join.right);
-    if (join.on !== undefined) visit(join.on);
+  const predicates = block.predicates;
+  for (let i = 0; i < predicates.length; i++) {
+    const predicate = predicates[i];
+    if (predicate !== undefined) {
+      visit(predicate.left);
+      visit(predicate.right);
+    }
+  }
+  const having = block.having;
+  for (let i = 0; i < having.length; i++) {
+    const predicate = having[i];
+    if (predicate !== undefined) {
+      visit(predicate.left);
+      visit(predicate.right);
+    }
+  }
+  const groupBy = block.groupBy;
+  for (let i = 0; i < groupBy.length; i++) {
+    const group = groupBy[i];
+    if (group !== undefined) visit(group);
+  }
+  const orderBy = block.orderBy;
+  for (let i = 0; i < orderBy.length; i++) {
+    const order = orderBy[i];
+    if (order !== undefined) visit(order.expression);
+  }
+  const joins = block.joins;
+  for (let i = 0; i < joins.length; i++) {
+    const join = joins[i];
+    if (join !== undefined) {
+      visit(join.left);
+      visit(join.right);
+      if (join.on !== undefined) visit(join.on);
+    }
+  }
+}
+
+function visitNestedSourceBlocks(
+  source: TableSource,
+  visit: (nested: CompiledQuery) => void,
+): void {
+  if (source.derived !== undefined) visit(source.derived);
+  if (source.union !== undefined) {
+    const blocks = source.union.blocks;
+    for (let i = 0; i < blocks.length; i++) {
+      const member = blocks[i];
+      if (member !== undefined) visit(member);
+    }
+  }
+  if (source.windowed !== undefined) visit(source.windowed.block);
+  if (source.recursive !== undefined) {
+    visit(source.recursive.base);
+    visit(source.recursive.step);
   }
 }
 
@@ -5573,16 +5802,14 @@ export function forEachNestedBlock(
   block: CompiledQuery,
   visit: (nested: CompiledQuery) => void,
 ): void {
-  for (const source of [block.base, ...block.joins]) {
-    if (source.derived !== undefined) visit(source.derived);
-    if (source.union !== undefined) source.union.blocks.forEach(visit);
-    if (source.windowed !== undefined) visit(source.windowed.block);
-    if (source.recursive !== undefined) {
-      visit(source.recursive.base);
-      visit(source.recursive.step);
-    }
+  visitNestedSourceBlocks(block.base, visit);
+  const joins = block.joins;
+  for (let i = 0; i < joins.length; i++) {
+    const join = joins[i];
+    if (join !== undefined) visitNestedSourceBlocks(join, visit);
   }
 }
+/* eslint-enable @typescript-eslint/prefer-for-of */
 
 /** Whether any nested block of one block's sources passes `test`, in visiting order. */
 function someNestedBlock(block: CompiledQuery, test: (nested: CompiledQuery) => boolean): boolean {
@@ -19026,10 +19253,12 @@ export function expandSourceColumnAliases(
       sql: "(column aliases)",
       base: inner,
       joins: [],
-      select: names.map((name, index) => ({
-        expression: { kind: "column" as const, reference: columns[index] ?? name },
-        alias: name,
-      })),
+      select: names.map((name, index) => {
+        const col = columns[index] ?? name;
+        const expression: Expression = { kind: "column", reference: col };
+        if (col.includes(".")) rememberIdentifierSource(expression, [col], [true]);
+        return { expression, alias: name };
+      }),
       predicates: [],
       groupBy: [],
       having: [],

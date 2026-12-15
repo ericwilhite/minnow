@@ -1026,7 +1026,7 @@ export function validateDiscardedExists(
           outerScope.knowsQualifier?.(qualifier) === true ||
           parentOuter?.knowsQualifier?.(qualifier) === true,
         columnParts: (parts: readonly string[]) => {
-          const key = `${String(parts.length)}\0${parts.join("\0")}`;
+          const key = `${String(parts.length)}${NUL}${parts.join(NUL)}`;
           const cached = boundOuter.get(key);
           if (cached !== undefined) return cached;
           const outerTyped =
@@ -1088,9 +1088,9 @@ function lowerBlockBody(
   for (const parameter of block.offsetValidationParameters ?? []) {
     builder.parameters.fix(parameter, INT8);
   }
-  // If `assembleOrderByExpressionBlock` wrapped a block only to hide `\0order N\0` columns,
+  // If `assembleOrderByExpressionBlock` wrapped a block only to hide minted `order` columns,
   // lower its inner derived block once: collapse the wrapper completely if deduplication pruned
-  // every `\0order N\0` column, otherwise project the visible columns directly without re-lowering.
+  // every minted `order` column, otherwise project the visible columns directly without re-lowering.
   if (
     block.base.alias === `${NUL}ordered${NUL}` &&
     block.base.derived !== undefined &&
@@ -1157,7 +1157,7 @@ function lowerBlockBody(
           having: [],
           sources: [
             {
-              alias: "\0",
+              alias: NUL,
               ...(inner.orderMeta !== undefined || inner.orderExprs !== undefined
                 ? { inner: inner.orderMeta ?? inner.orderExprs }
                 : {}),
@@ -1470,7 +1470,7 @@ function lowerBlockBody(
     }
     return lowerJsonValue(item.expression, outputScope, state);
   };
-  // Hidden ORDER BY items appended by `assembleOrderByExpressionBlock` (`\0order N\0`) are
+  // Hidden ORDER BY items appended by `assembleOrderByExpressionBlock` (minted `order` items) are
   // lowered in left-to-right `block.orderBy` order so an earlier ambiguous ORDER BY alias
   // raises 42702 before a later missing ORDER BY column raises 42703 (matching PostgreSQL).
   const isDeferredOrderSelect = (item: (typeof select)[number]): boolean =>
@@ -1555,7 +1555,7 @@ function lowerBlockBody(
       };
     };
     const resolveOuterParts = (parts: readonly string[]): Typed | undefined => {
-      const key = `${String(parts.length)}\0${parts.join("\0")}`;
+      const key = `${String(parts.length)}${NUL}${parts.join(NUL)}`;
       const existing = boundOuter.get(key);
       if (existing !== undefined) {
         return {
@@ -1768,9 +1768,9 @@ function lowerBlockBody(
       }
     } else {
       collation = items[position]?.collation ?? null;
-      // If this ORDER BY entry targets a synthetic `\0order N\0` hidden item whose lowered
+      // If this ORDER BY entry targets a synthetic minted `order` hidden item whose lowered
       // expression matches an earlier visible select item (e.g. `SELECT id ... ORDER BY id::int`),
-      // reuse the visible select item so the redundant `\0order N\0` column can be pruned.
+      // reuse the visible select item so the redundant minted `order` column can be pruned.
       const targetItem = select[position];
       const curExpr = orderExprAt(position);
       if (targetItem !== undefined && isDeferredOrderSelect(targetItem) && curExpr !== undefined) {
@@ -1810,8 +1810,8 @@ function lowerBlockBody(
       collation,
     });
   }
-  // Prune any synthetic `\0order N\0` select items left unreferenced after ORDER BY deduplication
-  // (only when this block owns the ORDER BY — a windowed inner block passes `\0order N\0` up to
+  // Prune any synthetic minted `order` select items left unreferenced after ORDER BY deduplication
+  // (only when this block owns the ORDER BY — a windowed inner block passes minted `order` items up to
   // its outer wrapper which holds the ORDER BY).
   const usedOrderPositions = new Set(order.map((entry) => entry.position));
   const keptIndices: number[] = [];
@@ -2041,7 +2041,7 @@ function lowerBlockBody(
     where: conjuncts.map((c) => remap(c.expr)),
     having: boundHaving.map((c) => c.expr),
     sources: [block.base, ...block.joins].map((s, i) => ({
-      alias: isMinted(s.alias) ? "\0" : s.alias,
+      alias: isMinted(s.alias) ? NUL : s.alias,
       ...(hasExplicitSourceAlias(s) ? { explicitAlias: true as const } : {}),
       ...(s.columnAliases === undefined ? {} : { columnAliases: s.columnAliases }),
       ...(from.sourceOrderMeta[i] === undefined ? {} : { inner: from.sourceOrderMeta[i] }),
