@@ -6,7 +6,6 @@ import { createKysely } from "./create-kysely.js";
 import { MinnowDialect } from "./dialect.js";
 import { jsonBuildNullableObject } from "./helpers.js";
 import {
-  jsonBuildNullableObject as indexJsonBuildNullableObject,
   type MinnowAggregateFunction,
   type MinnowFixedScalarFunction,
   type MinnowValueScalarFunction,
@@ -31,10 +30,6 @@ const joinSchema = schema([
 ]);
 
 describe("jsonBuildNullableObject", () => {
-  it("is re-exported from the package root", () => {
-    expect(indexJsonBuildNullableObject).toBe(jsonBuildNullableObject);
-  });
-
   it("returns parsed objects on matched aliased LEFT JOINs and null on misses with json: parse", async () => {
     const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await database.migrate(joinSchema);

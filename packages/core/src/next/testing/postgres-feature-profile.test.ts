@@ -246,11 +246,20 @@ describe("PostgreSQL feature profile", () => {
   it("accepts the one nondeterministic compatible read in both engines", async () => {
     const feature = features.find(({ id }) => id === "aggregate.any-value");
     expect(feature).toBeDefined();
+    const sql = feature?.example ?? "";
     const database = await PGlite.create();
+    const minnow = await createMinnowMutationFixture();
     try {
       await createFixture(database, "acceptance_only");
-      await expect(database.query(feature?.example ?? "")).resolves.toBeDefined();
+      const [pgResult, minnowResult] = await Promise.all([
+        database.query(sql),
+        minnow.database.query(sql),
+      ]);
+      expect(minnowResult.rows().length).toBe(pgResult.rows.length);
+      expect(minnowResult.rows().length).toBeGreaterThan(0);
+      expect(returnedColumns(minnowResult)).toEqual(pgResult.fields.map(({ name }) => name));
     } finally {
+      await minnow.database.close();
       await database.close();
     }
   });

@@ -298,12 +298,10 @@ describe("a schema-typed database", () => {
       { id: 1, name: "ada!", tier: 1 },
       { id: 3, name: "cy", tier: 1 },
     ]);
+    expectTypeOf<OrderInsert>().toExtend<{ order_id: number; customer: string }>();
     const untyped: MinnowDatabaseClient = client;
     await untyped.close();
   });
-
-  it("keeps the never-called negative cases referenced", () => {
-    expect(typeof rejectedAtCompileTime).toBe("function");
-    expectTypeOf<OrderInsert>().toExtend<{ order_id: number; customer: string }>();
-  });
 });
+
+void rejectedAtCompileTime;

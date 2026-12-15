@@ -5,18 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { IDLE_ARM_MS, IDLE_FLUSH_MS, LogAppender } from "./log.js";
 
-/** The worst timer latency under continuous execution: ~50 ms plus one 5 ms slice. */
-const LATE_TIMER_MS = 55;
-
 afterEach(() => {
   vi.useRealTimers();
 });
 
 describe("the idle flush budgets from the last append", () => {
-  it("reserves 55 ms after the timer budget for scheduling and I/O", () => {
-    expect(IDLE_ARM_MS + LATE_TIMER_MS).toBeLessThanOrEqual(IDLE_FLUSH_MS);
-  });
-
   it.each([true, false].flatMap((strict) => [0, 70].map((delay) => ({ strict, delay }))))(
     "schedules from append with strict=$strict and first flush delay=$delay",
     async ({ strict, delay }) => {

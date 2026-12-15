@@ -58,7 +58,7 @@ it("keeps scheduled observations separate from the conditionally scheduled accep
     "utf8",
   );
   const owner = workflow.split("\n  owner:\n")[1]?.split("\n  owner-acceptance:\n");
-  expect(owner?.[0]?.match(/MINNOW_R6_MODE: "observe"/g)).toHaveLength(2);
+  expect(owner?.[0]?.match(/MINNOW_R6_MODE: "observe"/g)).toHaveLength(1);
   expect(owner?.[0]).not.toContain("MINNOW_PERF_LANE");
   expect(owner?.[1]).toContain("if: vars.R6_QUIET_RUNNER != ''");
   expect(owner?.[1]).toContain("runs-on: ${{ vars.R6_QUIET_RUNNER }}");

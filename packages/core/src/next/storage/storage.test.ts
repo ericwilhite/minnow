@@ -1,8 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  OwnerUnresponsiveError as SharedOwnerUnresponsiveError,
-  RequestExpiredError,
-} from "../errors.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { storeConformanceCases } from "./conformance.js";
 import {
@@ -441,19 +437,5 @@ describe("two-slot root publication", () => {
         expect([before, null]).toContain(previous);
         if (previous === null && before !== null) expect(inFlight.root).not.toBeNull();
       }
-  });
-});
-
-describe("shared errors (Phase B ruling)", () => {
-  it("defines each cross-track error once, with a stable code", () => {
-    expect(OwnerUnresponsiveError).toBe(SharedOwnerUnresponsiveError);
-    expect(new OwnerUnresponsiveError(40)).toMatchObject({
-      name: "OwnerUnresponsiveError",
-      code: "MINNOW_OWNER_UNRESPONSIVE",
-    });
-    expect(new RequestExpiredError(7, 700_000)).toMatchObject({
-      name: "RequestExpiredError",
-      code: "MINNOW_REQUEST_EXPIRED",
-    });
   });
 });

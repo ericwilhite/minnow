@@ -1,6 +1,7 @@
-import type { MinnowDatabase } from "@minnowdb/core";
+import { MinnowDatabase } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import type { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { isLiveTarget } from "./live.js";
 import {
   isCursorTarget,
@@ -78,13 +79,16 @@ describe("isSnapshotTarget", () => {
     ).toBe(false);
   });
 
-  it("is satisfied by the real 1.0 database and the worker client", () => {
-    // Type-level only: both classes satisfy NativeDevtoolsAttachable and resolve to a SnapshotTarget.
-    const fromDatabase: (database: MinnowDatabase) => NativeDevtoolsAttachable = (database) =>
-      database;
-    const fromClient: (client: MinnowDatabaseClient) => NativeDevtoolsAttachable = (client) =>
-      client;
-    expect([fromDatabase, fromClient].every((narrow) => typeof narrow === "function")).toBe(true);
+  it("is satisfied by a real 1.0 database and type-checked for the worker client", async () => {
+    expectTypeOf<MinnowDatabase>().toExtend<NativeDevtoolsAttachable>();
+    expectTypeOf<MinnowDatabaseClient>().toExtend<NativeDevtoolsAttachable>();
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const target = resolveTarget(db);
+      expect(isSnapshotTarget(target)).toBe(true);
+    } finally {
+      await db.close();
+    }
   });
 });
 

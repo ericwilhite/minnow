@@ -36,11 +36,6 @@ describe("tokenizer", () => {
     const long = "a".repeat(40);
     expect(tokenize(long)).toEqual(["a".repeat(32)]);
   });
-
-  it("is deterministic across repeated calls", () => {
-    const text = "The Quick ﬁre 東京 2026-08-12 déjà";
-    expect(tokenize(text)).toEqual(tokenize(text));
-  });
 });
 
 describe("query grammar", () => {

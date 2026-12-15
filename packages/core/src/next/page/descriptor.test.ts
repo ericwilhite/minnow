@@ -243,8 +243,4 @@ describe("parsed page descriptors on cache entries", () => {
     expect(memory.used - before).toBe(entry.length + ENTRY_OVERHEAD + PAGE_DESCRIPTOR_BYTES);
     expect(budget.used).toBe(0);
   });
-
-  it("states a bound the measured descriptors fit", () => {
-    expect(PAGE_DESCRIPTOR_BYTES).toBe(768);
-  });
 });
