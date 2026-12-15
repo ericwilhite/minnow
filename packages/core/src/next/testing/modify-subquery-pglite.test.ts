@@ -4852,6 +4852,34 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON COALESCE($2::boolean, t.id = 1) ORDER BY t.id",
           [-1, null],
         ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (t.id + $2::int)::int = 1 AND 1 / 0 = 0 ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON (t.id + $2::int)::int = 1 AND 1 / 0 = 0 ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON abs(t.id + $2::int) = 1 AND 1 / 0 = 0 ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL AND 1 / 0 = 0 ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (t.id + $2::int)::int IS NOT NULL ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON (t.id + $2::int)::int IS NOT NULL ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON abs(t.id + $2::int) IS NOT NULL ORDER BY t.id",
+          [-1, null],
+        ],
       ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -5006,6 +5034,17 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         divZeroOnCode = (error as { sqlState?: string }).sqlState ?? "ERR";
       }
       expect(divZeroOnCode).toBe("22012");
+      // NULL left sibling must NOT short-circuit 1/0 = 0 -> raises 22012 and preserves w.
+      let nullDivZeroCode: string | null = null;
+      try {
+        await db.execute(
+          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (t.id + $2::int)::int = 1 AND 1 / 0 = 0) RETURNING id",
+          [-1, null],
+        );
+      } catch (error) {
+        nullDivZeroCode = (error as { sqlState?: string }).sqlState ?? "ERR";
+      }
+      expect(nullDivZeroCode).toBe("22012");
       // NULL-refuted OR, strict NULL comparison, and IS NULL on FALSE AND col delete all 3 rows.
       for (const [tbl, sql, params] of [
         [
@@ -5057,6 +5096,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "w15",
           "DELETE FROM w15 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON COALESCE($2::boolean, t.id = 1)) RETURNING id",
           [-1, false],
+        ],
+        [
+          "w16",
+          "DELETE FROM w16 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (t.id + $2::int)::int IS NOT NULL) RETURNING id",
+          [-1, null],
         ],
       ] as ReadonlyArray<
         readonly [string, string, ReadonlyArray<number | string | boolean | null>]

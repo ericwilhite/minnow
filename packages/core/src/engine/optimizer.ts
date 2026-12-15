@@ -1619,11 +1619,13 @@ function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalG
   }
   if (expression.kind === "condition" && expression.operator === "IS NULL") {
     const inner = constEvalGates(expression.left, memo);
-    return { t: inner.n, f: gateOr(inner.t, inner.f), n: GATE_FALSE };
+    const nullGate = gateOr(inner.n, constNullGate(expression.left, memo));
+    return { t: nullGate, f: gateOr(inner.t, inner.f), n: GATE_FALSE };
   }
   if (expression.kind === "condition" && expression.operator === "IS NOT NULL") {
     const inner = constEvalGates(expression.left, memo);
-    return { t: gateOr(inner.t, inner.f), f: inner.n, n: GATE_FALSE };
+    const nullGate = gateOr(inner.n, constNullGate(expression.left, memo));
+    return { t: gateOr(inner.t, inner.f), f: nullGate, n: GATE_FALSE };
   }
   const truthTest = unwrapBooleanTruthTest(expression);
   if (truthTest !== null) {
@@ -1872,10 +1874,17 @@ function qualRefutesGate(
     (!negated && expression.kind === "logical" && expression.operator === "and") ||
     (negated && expression.kind === "logical" && expression.operator === "or")
   ) {
-    return gateOr(
-      qualRefutesGate(expression.left, negated, memo),
-      qualRefutesGate(expression.right, negated, memo),
-    );
+    const leftRefute = qualRefutesGate(expression.left, negated, memo);
+    const rightRefute = qualRefutesGate(expression.right, negated, memo);
+    if (!isPureSafeGateExpr(rightRefute)) {
+      // PostgreSQL's simplify_and_arguments / simplify_or_arguments only short-circuit a
+      // subsequent throwing sibling on definite FALSE (for AND) or definite TRUE (for OR),
+      // never on NULL (`NULL AND 1/0 = 0` and `(t.id + NULL) = 1 AND 1/0 = 0` raise 22012).
+      const leftConst = constEvalGates(expression.left, memo);
+      const leftDefiniteShortCircuit = negated ? leftConst.t : leftConst.f;
+      return gateOr(leftDefiniteShortCircuit, gateOr(rightRefute, leftRefute));
+    }
+    return gateOr(leftRefute, rightRefute);
   }
   if (
     (!negated && expression.kind === "logical" && expression.operator === "or") ||
