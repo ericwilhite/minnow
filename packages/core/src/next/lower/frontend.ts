@@ -38,11 +38,12 @@ import {
   isAnonymousExpressionItem,
   isResolvedOrderTarget,
   mergeJoinColumns,
-  type MergedJoinTypeTag,
+  type MergedJoinType,
   orderVisibleOriginalAlias,
   blockHasSubqueries,
   prepareColumnarShape,
   rememberDecorrelatedOrigin,
+  renamedOrderTargetsOf,
   transparentProjectionSource,
 } from "../../engine/query.js";
 import {
@@ -56,27 +57,32 @@ import type { CompiledQuery, Expression } from "../../plan/model.js";
 /** The catalog facts the passes read, derived once per (catalog version) and cached. */
 export interface FrontEndCatalog {
   readonly columns: ReadonlyMap<string, readonly string[]>;
-  readonly columnTypes: ReadonlyMap<string, ReadonlyMap<string, MergedJoinTypeTag>>;
+  readonly columnTypes: ReadonlyMap<string, ReadonlyMap<string, MergedJoinType>>;
   readonly keys: ReadonlyMap<string, readonly string[]>;
   readonly views: ReadonlyMap<string, string>;
 }
 
-function physicalToMergedJoinType(type: PhysicalType): MergedJoinTypeTag | undefined {
+function physicalToMergedJoinType(type: PhysicalType): MergedJoinType | undefined {
   switch (type.kind) {
     case "int32":
-      return type.bits === 16 ? "int2" : "int4";
+      return { tag: type.bits === 16 ? "int2" : "int4" };
     case "int64":
-      return "int8";
+      return { tag: "int8" };
     case "decimal":
-      return "numeric";
+      return type.precision !== null || type.scale !== null
+        ? {
+            tag: "numeric",
+            typmod: `${String(type.precision ?? "")}:${String(type.scale ?? "")}`,
+          }
+        : { tag: "numeric" };
     case "float32":
-      return "float4";
+      return { tag: "float4" };
     case "float64":
-      return "float8";
+      return { tag: "float8" };
     case "date":
-      return "date";
+      return { tag: "date" };
     case "timestamp":
-      return type.zoned ? "timestamptz" : "timestamp";
+      return { tag: type.zoned ? "timestamptz" : "timestamp" };
     default:
       return undefined;
   }
@@ -88,14 +94,14 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
   let cached = facts.get(catalog);
   if (cached !== undefined) return cached;
   const columns = new Map<string, readonly string[]>();
-  const columnTypes = new Map<string, ReadonlyMap<string, MergedJoinTypeTag>>();
+  const columnTypes = new Map<string, ReadonlyMap<string, MergedJoinType>>();
   const keys = new Map<string, readonly string[]>();
   for (const table of [...catalog.tables, ...viewSources(catalog).tables.values()]) {
     columns.set(
       table.name,
       table.columns.map((column) => column.name),
     );
-    const types = new Map<string, MergedJoinTypeTag>();
+    const types = new Map<string, MergedJoinType>();
     for (const column of table.columns) {
       const tag = physicalToMergedJoinType(column.type);
       if (tag !== undefined) types.set(column.name, tag);
@@ -115,7 +121,7 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
         view.name,
         view.outputs.map((column) => column.name),
       );
-      const types = new Map<string, MergedJoinTypeTag>();
+      const types = new Map<string, MergedJoinType>();
       for (const column of view.outputs) {
         const tag = physicalToMergedJoinType(column.type);
         if (tag !== undefined) types.set(column.name, tag);
@@ -129,7 +135,7 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
       name,
       outs.map((c) => c.name),
     );
-    const types = new Map<string, MergedJoinTypeTag>();
+    const types = new Map<string, MergedJoinType>();
     for (const column of outs) {
       const tag = physicalToMergedJoinType(column.type);
       if (tag !== undefined) types.set(column.name, tag);
@@ -268,7 +274,9 @@ function bindQuotedIdentifiers(
     }
     const source = identifierSource(expression);
     if (expression.kind === "column" && source !== undefined) {
-      if (isResolvedOrderTarget(expression)) return;
+      if (isResolvedOrderTarget(expression) || renamedOrderTargetsOf(expression) !== undefined) {
+        return;
+      }
       const name = source.parts.at(-1) ?? "";
       if (aliasMode === "prefer" && source.parts.length === 1 && outputAliases.has(name)) {
         return;
@@ -434,7 +442,7 @@ function prepareTypedQuery(
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
   if (front.keys.size > 0)
     plan = extendGroupByWithKeyDependents(plan, (name) => front.keys.get(name), columnsOf);
-  const typeOf = (tableName: string, columnName: string): MergedJoinTypeTag | undefined =>
+  const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);
   const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
   plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption, typeOf);
@@ -502,7 +510,7 @@ function prepareDecorrelatedOrigins(
     if (front.keys.size > 0) {
       b = extendGroupByWithKeyDependents(b, (name) => front.keys.get(name), columnsOf);
     }
-    const typeOf = (tableName: string, columnName: string): MergedJoinTypeTag | undefined =>
+    const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
       front.columnTypes.get(tableName)?.get(columnName);
     b = bindNativePendingSelectShapes(b, columnsOf, { nested: true }, typeOf);
     b = expandRowReferences(b, columnsOf);

@@ -1177,17 +1177,19 @@ function lowerBlockBody(
     }
   }
   if (grouped) {
+    const selectAliasIndex = new Map(select.map((item, idx) => [item.alias, idx] as const));
     for (const { expression } of block.orderBy) {
       const renamedTargets = renamedOrderTargetsOf(expression);
       if (expression.kind !== "column" || renamedTargets?.[0] === undefined) {
         continue;
       }
+      const targetIndices = renamedTargets.map((alias) => selectAliasIndex.get(alias));
       const snap = builder.parameters.snapshot();
       const preScope = new Grouping([], source, builder).scope(true);
       let allSame: boolean;
       try {
-        const loweredTargets = renamedTargets.map((idx) => {
-          const item = select[idx];
+        const loweredTargets = targetIndices.map((idx) => {
+          const item = idx === undefined ? undefined : select[idx];
           return item === undefined
             ? undefined
             : settle(lowerJsonValue(item.expression, preScope, state), builder.parameters);
@@ -1414,19 +1416,22 @@ function lowerBlockBody(
     if (expression.kind === "column") {
       const renamedTargets = renamedOrderTargetsOf(expression);
       if (renamedTargets?.[0] !== undefined) {
-        const first = ensureSelectLowered(renamedTargets[0]);
-        const allSame = renamedTargets.every((idx) => {
-          const current = ensureSelectLowered(idx);
+        const targetIndices = renamedTargets.map((alias) => names.indexOf(alias));
+        const firstIdx = targetIndices[0];
+        const first =
+          firstIdx !== undefined && firstIdx !== -1 ? ensureSelectLowered(firstIdx) : undefined;
+        const allSame = targetIndices.every((idx) => {
+          const current = idx !== -1 ? ensureSelectLowered(idx) : undefined;
           return (
             first !== undefined &&
             current !== undefined &&
             sameOrderExpression(first.expr, current.expr, resolveDecorrelated)
           );
         });
-        if (!allSame) {
+        if (!allSame || firstIdx === undefined || firstIdx === -1) {
           throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
         }
-        position = renamedTargets[0];
+        position = firstIdx;
       } else if (isResolvedOrderTarget(expression) || isMinted(expression.reference)) {
         position = names.indexOf(expression.reference);
         if (position !== -1) ensureSelectLowered(position);

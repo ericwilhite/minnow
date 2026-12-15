@@ -54,6 +54,7 @@ import {
   isAnonymousExpressionItem,
   isCommaJoinBoundary,
   isResolvedOrderTarget,
+  renamedOrderTargetsOf,
   joinLeftAliasesOf,
   mapChildExpressions,
   mergedJoinColumnsOf,
@@ -17152,8 +17153,20 @@ function pruneDerivedProjections(block: CompiledQuery): void {
     // "(order N)" items the ORDER-BY-expression desugar adds), so those outputs are
     // load-bearing even when the outer block never reads them.
     const orderReferences = new Set<string>();
+    const collectOrderRefs = (expr: Expression): void => {
+      if (expr.kind === "column") {
+        orderReferences.add(expr.reference);
+        const renamed = renamedOrderTargetsOf(expr);
+        if (renamed !== undefined) {
+          for (const alias of renamed) orderReferences.add(alias);
+        }
+        return;
+      }
+      if (expr.kind === "subquery" || expr.kind === "exists") return;
+      for (const child of childExpressions(expr)) collectOrderRefs(child);
+    };
     for (const order of derived.orderBy) {
-      if (order.expression.kind === "column") orderReferences.add(order.expression.reference);
+      collectOrderRefs(order.expression);
     }
     // An ORDER BY column can name either a select alias or the projected source column
     // itself (`SELECT b AS y ... ORDER BY b`), so both spellings pin the item.
@@ -17162,6 +17175,7 @@ function pruneDerivedProjections(block: CompiledQuery): void {
         referenced.has(item.alias) ||
         referenced.has(derivedOutputLabel(item.alias)) ||
         orderReferences.has(item.alias) ||
+        orderReferences.has(derivedOutputLabel(item.alias)) ||
         (item.expression.kind === "column" && orderReferences.has(item.expression.reference)),
     );
     if (kept.length === derived.select.length) continue;
