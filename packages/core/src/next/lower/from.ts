@@ -1148,7 +1148,8 @@ export function lowerFrom(
         );
         const pushed: Typed[] = [...(derivedEquivalences.get(entry.source) ?? []), ...extra];
         if (!entry.nullSupplied) {
-          let priorZeroSource = false;
+          let priorNonVolatileZeroSource = false;
+          let priorVolatileNonZero = false;
           let priorZeroBarrier = false;
           let priorZeroFalse = false;
           let priorZeroMayBeFalse = false;
@@ -1159,13 +1160,15 @@ export function lowerFrom(
           for (const conjunct of pool) {
             if (conjunct.used) continue;
             if (conjunct.sources.size === 0) {
-              priorZeroSource = true;
               const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
               const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
               const isVolatile = exprMayBeVolatile(conjunct.typed.expr);
               const isHardBarrier =
                 analysis.value === false ||
                 (analysis.mayError && (!isVolatile || analysis.hasConstError));
+              if (!isVolatile || analysis.hasConstError) {
+                priorNonVolatileZeroSource = true;
+              }
               if (analysis.value === false) {
                 priorZeroFalse = true;
                 priorZeroBarrier = true;
@@ -1186,17 +1189,34 @@ export function lowerFrom(
               }
               continue;
             }
-            if (conjunct.sources.size !== 1 || !conjunct.sources.has(entry.source)) continue;
-            const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
-            if (
-              (priorZeroSource || hasConstantFalse || builder.state.volatile) &&
-              exprUsesInitPlan(conjunct.typed.expr, initSlots)
-            ) {
+            if (conjunct.sources.size !== 1 || !conjunct.sources.has(entry.source)) {
+              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
               continue;
             }
-            if (hasProvenFalse && analysis.mayError && !analysis.hasConstError) continue;
-            if (priorZeroFalse) continue;
-            if (priorZeroNull && analysis.mayError && !analysis.hasConstError) continue;
+            const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+            const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
+            if (
+              usesInit &&
+              (priorNonVolatileZeroSource ||
+                hasConstantFalse ||
+                priorVolatileNonZero ||
+                pushed.some((p) => exprMayBeVolatile(p.expr)))
+            ) {
+              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              continue;
+            }
+            if (hasProvenFalse && analysis.mayError && !analysis.hasConstError) {
+              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              continue;
+            }
+            if (priorZeroFalse) {
+              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              continue;
+            }
+            if (priorZeroNull && analysis.mayError && !analysis.hasConstError) {
+              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              continue;
+            }
             const blockedByInitPlan =
               priorZeroInitPlan && analysis.mayError && !analysis.hasConstError;
             if (
@@ -1218,7 +1238,7 @@ export function lowerFrom(
                 leadingZeroGuards.length > 0 &&
                 !leadingZeroGuards.some((g) => exprMayBeVolatile(g.expr)) &&
                 (!hasInitGuard ||
-                  (!builder.state.volatile && !pushed.some((p) => exprMayBeVolatile(p.expr))))
+                  (!priorVolatileNonZero && !pushed.some((p) => exprMayBeVolatile(p.expr))))
               ) {
                 if (guardsPrepended < leadingZeroGuards.length) {
                   for (let i = guardsPrepended; i < leadingZeroGuards.length; i++) {
@@ -1229,10 +1249,12 @@ export function lowerFrom(
                 conjunct.used = true;
                 pushed.push(conjunct.typed);
               }
+              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
               continue;
             }
             conjunct.used = true;
             pushed.push(conjunct.typed);
+            if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
           }
         }
         const local = pushed.map((typed) => ({
@@ -2771,7 +2793,8 @@ function orderInner(
     (c) => !c.used && c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false,
   );
   const coveredBy: Typed[][] = units.map(() => []);
-  let priorZeroSource = false;
+  let priorNonVolatileZeroSource = false;
+  let priorVolatileNonZero = false;
   let priorZeroBarrier = false;
   let priorUnattachedZeroBarrier = false;
   let priorZeroMayBeFalse = false;
@@ -2784,16 +2807,21 @@ function orderInner(
   const initGuardsPrepended = units.map(() => 0);
   for (const conjunct of pool) {
     if (conjunct.used) {
-      if (conjunct.sources.size > 0) seenNonZero = true;
+      if (conjunct.sources.size > 0) {
+        seenNonZero = true;
+        if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+      }
       continue;
     }
     if (conjunct.sources.size === 0) {
-      priorZeroSource = true;
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
       const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
       const isVolatile = exprMayBeVolatile(conjunct.typed.expr);
       const isHardBarrier =
         analysis.value === false || (analysis.mayError && (!isVolatile || analysis.hasConstError));
+      if (!isVolatile || analysis.hasConstError) {
+        priorNonVolatileZeroSource = true;
+      }
       const attach =
         allowZeroAttach &&
         units.length > 1 &&
@@ -2826,14 +2854,18 @@ function orderInner(
       }
       continue;
     }
+    const unit = unitIndexCovering(conjunct.sources);
     if (
-      (priorZeroSource || hasConstantFalse || builder.state.volatile) &&
+      (priorNonVolatileZeroSource ||
+        hasConstantFalse ||
+        priorVolatileNonZero ||
+        (unit !== undefined && at(coveredBy, unit).some((p) => exprMayBeVolatile(p.expr)))) &&
       exprUsesInitPlan(conjunct.typed.expr, initSlots)
     ) {
       seenNonZero = true;
+      if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
       continue;
     }
-    const unit = unitIndexCovering(conjunct.sources);
     const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
     const blockedByProvenFalse = hasProvenFalse && analysis.mayError && !analysis.hasConstError;
     const blockedByBarrier =
@@ -2853,13 +2885,14 @@ function orderInner(
       blockedByUncertainOrNull
     ) {
       seenNonZero = true;
+      if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
       continue;
     }
     if (priorUnattachedInitPlanZero && analysis.mayError && !analysis.hasConstError) {
       if (
         units.length > 1 &&
         unattachedInitGuards.length > 0 &&
-        !builder.state.volatile &&
+        !priorVolatileNonZero &&
         !at(coveredBy, unit).some((p) => exprMayBeVolatile(p.expr))
       ) {
         const already = at(initGuardsPrepended, unit);
@@ -2875,10 +2908,12 @@ function orderInner(
       } else {
         seenNonZero = true;
       }
+      if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
       continue;
     }
     conjunct.used = true;
     at(coveredBy, unit).push(conjunct.typed);
+    if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
   }
   const ready = units.map((unit, index) => filterUnit(unit, at(coveredBy, index), builder));
   if (ready.length === 1) return at(ready, 0);

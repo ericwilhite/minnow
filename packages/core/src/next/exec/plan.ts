@@ -2775,8 +2775,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               samePhysicalType(expr.type, after.type)
             );
           });
+        const validateVolatileFilterConst =
+          rel.op === "filter" && exprContainsVolatile(rel.predicate);
         return (runtime, downstream, stops, rowsNeeded) => {
           if (rel.op === "limit" && runtime.bounds(rel).limit === 0) return downstream.finish();
+          if (validateVolatileFilterConst && rel.op === "filter") {
+            validatePureConstants(rel.predicate, runtime, resolveCall);
+          }
           const owner =
             runtime.request.outputBuffers && identity
               ? downstream instanceof ResultSink
@@ -3974,9 +3979,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     rel.skipEmptyProbe === true &&
                     (rel.kind === "inner" || rel.kind === "semi") &&
                     join.buildComplete &&
-                    join.profile.buildRows === 0 &&
-                    checkEmptyProbeConstants(rel, runtime, resolveCall)
+                    join.profile.buildRows === 0
                   ) {
+                    checkEmptyProbeConstants(rel, runtime, resolveCall);
                     await probe.finish();
                   } else {
                     await left(runtime, probe, stops);
@@ -6236,21 +6241,48 @@ function boolConstExpr(value: boolean | null): Extract<ScalarExpr, { op: "litera
   };
 }
 
+function exprContainsVolatile(expr: ScalarExpr): boolean {
+  switch (expr.op) {
+    case "call":
+      return VOLATILE_PROBE_CONST_FNS.has(expr.fn) || expr.args.some(exprContainsVolatile);
+    case "cast":
+      return exprContainsVolatile(expr.input);
+    case "not":
+    case "isNull":
+      return exprContainsVolatile(expr.arg);
+    case "compare":
+    case "distinctFrom":
+      return exprContainsVolatile(expr.left) || exprContainsVolatile(expr.right);
+    case "like":
+      return exprContainsVolatile(expr.arg) || exprContainsVolatile(expr.pattern);
+    case "and":
+    case "or":
+      return expr.args.some(exprContainsVolatile);
+    case "inList":
+      return exprContainsVolatile(expr.arg) || expr.list.some(exprContainsVolatile);
+    case "case":
+      return (
+        expr.branches.some((b) => exprContainsVolatile(b.when) || exprContainsVolatile(b.then)) ||
+        (expr.otherwise !== null && exprContainsVolatile(expr.otherwise))
+      );
+    default:
+      return false;
+  }
+}
+
 /**
- * Partially evaluates reachable pure-constant subexpressions across a skipped empty-build hash
- * join's `leftKeys`, probe `left` pipeline, and any initPlans referenced by `leftKeys`, matching
- * PostgreSQL's `eval_const_expressions` before empty-inner probe skip (including short-circuiting
- * `AND`/`OR`/`CASE`/`COALESCE` and propagating folded constants into enclosing operators).
+ * Partially evaluates reachable pure-constant subexpressions of `rootExprs` / `rootRels`
+ * (matching PostgreSQL's `eval_const_expressions`), propagating short-circuited constants into
+ * enclosing operators and raising any SQL constant-folding error before volatile calls or skipped
+ * empty-build hash-join probes run.
  */
-function checkEmptyProbeConstants(
-  rel: Extract<Rel, { op: "join" }>,
+function runPureConstantValidation(
+  rootExprs: readonly ScalarExpr[],
+  rootRel: Rel | null,
   runtime: QueryRuntime,
   resolveCall: CallResolver,
-): boolean {
-  const scratchLimit = Math.max(
-    4 * 1024 * 1024,
-    Math.min(32 * 1024 * 1024, runtime.request.governor.capBytes),
-  );
+): void {
+  const scratchLimit = Math.max(4 * 1024 * 1024, runtime.request.governor.capBytes);
   let scratchBytes = 0;
   const charge: ByteCharge = {
     allocate: (n) => {
@@ -6462,13 +6494,30 @@ function checkEmptyProbeConstants(
   };
 
   try {
-    for (const key of rel.leftKeys) foldExpr(key);
-    walkRel(rel.left);
-    return true;
+    for (const expr of rootExprs) foldExpr(expr);
+    if (rootRel !== null) walkRel(rootRel);
   } catch (error) {
-    if (error instanceof ExpressionMemoryError) return false;
+    if (error instanceof ExpressionMemoryError) {
+      throw new ExecutionError(error.message, "MINNOW_MEMORY_EXCEEDED", "53200");
+    }
     throw error;
   } finally {
     arena.close();
   }
+}
+
+function checkEmptyProbeConstants(
+  rel: Extract<Rel, { op: "join" }>,
+  runtime: QueryRuntime,
+  resolveCall: CallResolver,
+): void {
+  runPureConstantValidation(rel.leftKeys, rel.left, runtime, resolveCall);
+}
+
+function validatePureConstants(
+  expr: ScalarExpr,
+  runtime: QueryRuntime,
+  resolveCall: CallResolver,
+): void {
+  runPureConstantValidation([expr], null, runtime, resolveCall);
 }

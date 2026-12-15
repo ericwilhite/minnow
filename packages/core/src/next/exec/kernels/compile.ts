@@ -523,32 +523,10 @@ export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled
     case "cast":
       if (expr.jsonCanonical) return new RetypeNode(expr.type, sub(expr.input));
       return compileCast(expr.type, sub(expr.input), arena, expr.assignment === true);
-    case "compare": {
-      const l = sub(expr.left);
-      const r = sub(expr.right);
-      if (hasNextvalCall(expr.left) && !hasNextvalCall(expr.right)) {
-        const flipped =
-          expr.cmp === "<"
-            ? ">"
-            : expr.cmp === "<="
-              ? ">="
-              : expr.cmp === ">"
-                ? "<"
-                : expr.cmp === ">="
-                  ? "<="
-                  : expr.cmp;
-        return compileCompare(flipped, r, l, expr.collation, arena);
-      }
-      return compileCompare(expr.cmp, l, r, expr.collation, arena);
-    }
-    case "distinctFrom": {
-      const l = sub(expr.left);
-      const r = sub(expr.right);
-      if (hasNextvalCall(expr.left) && !hasNextvalCall(expr.right)) {
-        return compileDistinctFrom(expr.negated, r, l, arena);
-      }
-      return compileDistinctFrom(expr.negated, l, r, arena);
-    }
+    case "compare":
+      return compileCompare(expr.cmp, sub(expr.left), sub(expr.right), expr.collation, arena);
+    case "distinctFrom":
+      return compileDistinctFrom(expr.negated, sub(expr.left), sub(expr.right), arena);
     case "and":
     case "or":
       return compileJunction(expr.op === "and", expr.args.map(sub), arena);

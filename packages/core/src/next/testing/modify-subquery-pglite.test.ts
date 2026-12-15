@@ -2272,6 +2272,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON CASE WHEN b.id = 2 AND FALSE THEN 1 / 0 ELSE b.id END = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b WHERE b.id = (SELECT 1)) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - length(repeat('x', 1048577)) + 1048576) = c.id WHERE c.v = 999) RETURNING v",
+      // R87 cases: >32 MiB pure-constant probe keys must not fall back to scanning the probe.
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - length(repeat('x', 33554433)) + 33554432) = c.id WHERE c.v = 999) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2358,6 +2360,25 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [
         false,
         "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + length(repeat('x', 1048577)) + nextval('s') = c.id WHERE c.v = 999) RETURNING v",
+      ],
+      // R87 cases: preserve left-to-right volatile operand order, selective initPlan pushdown
+      // before/beside volatile predicates, and >32 MiB constant probe key without sequence advance.
+      [false, "SELECT nextval('s') = currval('s') AS eq"],
+      [false, "SELECT nextval('s') < (SELECT nextval('s')) AS lt"],
+      [false, "SELECT nextval('s') = 1 / (id - 1) AS eq FROM t"],
+      [false, "SELECT nextval('s') IS DISTINCT FROM 1 / (id - 1) AS neq FROM t"],
+      [true, "SELECT COUNT(*) AS c FROM t WHERE id = (SELECT 2) AND id = nextval('s')"],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b WHERE b.id = (SELECT 2) AND b.id = nextval('s')) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE nextval('s') <= 2 AND c.id = (SELECT 1)) RETURNING v",
+      ],
+      [
+        false,
+        "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + length(repeat('x', 33554433)) + nextval('s') = c.id WHERE c.v = 999) RETURNING v",
       ],
     ] as const) {
       await pg.exec(
