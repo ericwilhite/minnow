@@ -12750,6 +12750,51 @@ function tryEvalConstantBool(
         }
       }
     }
+  } else if (expr.kind === "call" && expr.name === "COALESCE") {
+    let sawUnknown = false;
+    for (const arg of expr.arguments) {
+      if (hasConstantErrorCandidate(arg, memo)) {
+        sawUnknown = true;
+        break;
+      }
+      const b = tryEvalConstantBool(arg, memo);
+      if (b === null) continue;
+      if (b === true || b === false) {
+        result = b;
+        break;
+      }
+      sawUnknown = true;
+      break;
+    }
+    if (result === undefined && !sawUnknown) {
+      result = null;
+    }
+  } else if (expr.kind === "case") {
+    let resolved = false;
+    for (const branch of expr.branches) {
+      if (hasConstantErrorCandidate(branch.when, memo)) {
+        resolved = true;
+        break;
+      }
+      const cond = tryEvalConstantBool(branch.when, memo);
+      if (cond === false || cond === null) continue;
+      if (cond === true) {
+        if (!hasConstantErrorCandidate(branch.then, memo)) {
+          result = tryEvalConstantBool(branch.then, memo);
+        }
+        resolved = true;
+        break;
+      }
+      resolved = true;
+      break;
+    }
+    if (!resolved) {
+      if (expr.otherwise === undefined) {
+        result = null;
+      } else if (!hasConstantErrorCandidate(expr.otherwise, memo)) {
+        result = tryEvalConstantBool(expr.otherwise, memo);
+      }
+    }
   } else if (expr.kind === "condition") {
     if (expr.operator === "IS TRUE") {
       const inner = tryEvalConstantBool(expr.left, memo);
@@ -12836,12 +12881,6 @@ function tryEvalConstantBool(
       result = false;
     } else if ((l === null && r !== undefined) || (r === null && l !== undefined)) {
       result = null;
-    }
-  } else if (expr.kind === "case") {
-    const ev = tryEvalSafeConstant(expr, memo);
-    if (ev.ok) {
-      if (ev.val.kind === "null") result = null;
-      else if (ev.val.kind === "bool") result = ev.val.value;
     }
   }
   memo.bools.set(expression, result);
@@ -13184,15 +13223,18 @@ function expressionEvalCostUncached(expression: Expression, memo: ConstEvalMemo)
   }
 }
 
-function isConstantFalsePredicate(predicate: Predicate, memo: ConstEvalMemo): boolean {
+function predicateConstantBool(
+  predicate: Predicate,
+  memo: ConstEvalMemo,
+): boolean | null | undefined {
   if (
     hasConstantErrorCandidate(predicate.left, memo) ||
     hasConstantErrorCandidate(predicate.right, memo)
   ) {
-    return false;
+    return undefined;
   }
   if (predicate.operator === "IS TRUE") {
-    return tryEvalConstantBool(predicate.left, memo) === false;
+    return tryEvalConstantBool(predicate.left, memo);
   }
   if (
     predicate.operator === "IS NULL" ||
@@ -13201,19 +13243,46 @@ function isConstantFalsePredicate(predicate: Predicate, memo: ConstEvalMemo): bo
     predicate.operator === "IS NOT DISTINCT FROM" ||
     STRICT_NULL_COMPARE_OPS.has(predicate.operator)
   ) {
-    return (
-      tryEvalConstantBool(
-        {
-          kind: "condition",
-          operator: predicate.operator,
-          left: predicate.left,
-          right: predicate.right,
-        },
-        memo,
-      ) === false
+    return tryEvalConstantBool(
+      {
+        kind: "condition",
+        operator: predicate.operator,
+        left: predicate.left,
+        right: predicate.right,
+      },
+      memo,
     );
   }
-  return false;
+  return undefined;
+}
+
+function isConstantFalsePredicate(predicate: Predicate, memo: ConstEvalMemo): boolean {
+  return predicateConstantBool(predicate, memo) === false;
+}
+
+function expressionHasColumnOrParam(expression: Expression): boolean {
+  if (expression.kind === "column" || expression.kind === "parameter") return true;
+  if (expression.kind === "subquery" || expression.kind === "exists") return true;
+  return childExpressions(expression).some(expressionHasColumnOrParam);
+}
+
+/**
+ * True when a predicate contains only constant expressions (no column, parameter, or subquery)
+ * whose boolean result could not be proven non-false at plan time (e.g. `'x' LIKE 'y'`,
+ * `2 IN (1, 3)`). Promoting a later constant error ahead of such a predicate could raise an error
+ * that PostgreSQL's left-to-right `eval_const_expressions` short-circuits.
+ */
+function isZeroColumnUncertainPredicate(predicate: Predicate, memo: ConstEvalMemo): boolean {
+  if (
+    hasConstantErrorCandidate(predicate.left, memo) ||
+    hasConstantErrorCandidate(predicate.right, memo)
+  ) {
+    return false;
+  }
+  if (expressionHasColumnOrParam(predicate.left) || expressionHasColumnOrParam(predicate.right)) {
+    return false;
+  }
+  return predicateConstantBool(predicate, memo) === undefined;
 }
 
 function predicateEvalCost(
@@ -13282,11 +13351,14 @@ function isPredicateSortSafeUncached(expression: Expression, memo: ConstEvalMemo
  */
 function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predicate[] {
   const memo = createConstEvalMemo();
-  let firstFalseIndex = -1;
+  let barrierIndex = -1;
   for (let i = 0; i < predicates.length; i++) {
     const pred = predicates[i];
-    if (pred !== undefined && isConstantFalsePredicate(pred, memo)) {
-      firstFalseIndex = i;
+    if (
+      pred !== undefined &&
+      (isConstantFalsePredicate(pred, memo) || isZeroColumnUncertainPredicate(pred, memo))
+    ) {
+      barrierIndex = i;
       break;
     }
   }
@@ -13295,9 +13367,9 @@ function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predi
   for (let i = 0; i < predicates.length; i++) {
     const pred = predicates[i];
     if (pred === undefined) continue;
-    const beforeFalse = firstFalseIndex === -1 || i < firstFalseIndex;
+    const beforeBarrier = barrierIndex === -1 || i < barrierIndex;
     if (
-      beforeFalse &&
+      beforeBarrier &&
       (hasConstantErrorCandidate(pred.left, memo) || hasConstantErrorCandidate(pred.right, memo))
     ) {
       promoted.push(pred);
@@ -13312,14 +13384,20 @@ function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[]
   if (predicates.length <= 1) return [...predicates];
   const memo = createConstEvalMemo();
   // Match PostgreSQL `eval_const_expressions` left-to-right `AND` short-circuiting: a
-  // constant-FALSE predicate short-circuits any constant error to its right, while constant
-  // errors to its left still raise before FALSE is reached.
+  // constant-FALSE (or unknown zero-column constant) predicate blocks promoting later constant
+  // errors ahead of it, while constant errors to its left still raise before it is reached.
   let firstFalseIndex = -1;
+  let barrierIndex = -1;
   for (let i = 0; i < predicates.length; i++) {
     const pred = predicates[i];
-    if (pred !== undefined && isConstantFalsePredicate(pred, memo)) {
+    if (pred === undefined) continue;
+    if (isConstantFalsePredicate(pred, memo)) {
       firstFalseIndex = i;
+      if (barrierIndex === -1) barrierIndex = i;
       break;
+    }
+    if (barrierIndex === -1 && isZeroColumnUncertainPredicate(pred, memo)) {
+      barrierIndex = i;
     }
   }
   return predicates
@@ -13329,7 +13407,7 @@ function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[]
       cost:
         index === firstFalseIndex
           ? -0.5
-          : predicateEvalCost(pred, memo, firstFalseIndex === -1 || index < firstFalseIndex),
+          : predicateEvalCost(pred, memo, barrierIndex === -1 || index < barrierIndex),
       fallible:
         isPredicateSortSafe(pred.left, memo) && isPredicateSortSafe(pred.right, memo) ? 0 : 1,
     }))

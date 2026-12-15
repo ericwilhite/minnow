@@ -2132,6 +2132,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT v FROM t WHERE 1e-1002 < 0.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT v FROM t WHERE (1 / 0 = 0 OR TRUE) AND v = 4) WHERE id = 1 RETURNING id, v",
       "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 1 / 0 = 0 AND b.v + c.v = 4) WHERE id = 1 RETURNING id, v",
+      // R79: zero-column uncertain/CASE/COALESCE constant-FALSE short-circuiting before later
+      // constant errors, plus equijoin hash-join preservation under zero-source predicates.
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 'x' LIKE 'y' AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 2 IN (1, 3) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE COALESCE(FALSE, TRUE) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN TRUE THEN FALSE ELSE ABS(1) = 1 END) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN FALSE THEN 1 / 0 = 0 ELSE FALSE END) AND b.v + c.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
     ]) {
       await runParameterizedDiff(sql, []);
     }
