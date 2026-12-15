@@ -1529,16 +1529,95 @@ function evalLateralOnTruthMask(expression: Expression, memo: ConstEvalMemo): nu
     if ((inner & LATERAL_ON_MAY_FALSE) !== 0) mask |= LATERAL_ON_MAY_TRUE;
     return mask;
   }
+  const truthTest = unwrapBooleanTruthTest(expression);
+  if (truthTest !== null) {
+    const inner = evalLateralOnTruthMask(truthTest.operand, memo);
+    const matchesBit = truthTest.target ? LATERAL_ON_MAY_TRUE : LATERAL_ON_MAY_FALSE;
+    const otherBits = LATERAL_ON_ANY ^ matchesBit;
+    let mask = 0;
+    if (truthTest.negated) {
+      if ((inner & otherBits) !== 0) mask |= LATERAL_ON_MAY_TRUE;
+      if ((inner & matchesBit) !== 0) mask |= LATERAL_ON_MAY_FALSE;
+    } else {
+      if ((inner & matchesBit) !== 0) mask |= LATERAL_ON_MAY_TRUE;
+      if ((inner & otherBits) !== 0) mask |= LATERAL_ON_MAY_FALSE;
+    }
+    return mask;
+  }
   return LATERAL_ON_ANY;
 }
 
 /**
- * Returns a zero-column boolean expression `P` that MUST evaluate to TRUE whenever `expression`
- * evaluates to TRUE (if `!negated`) or FALSE (if `negated`), or `null` if no zero-column
- * necessary condition exists. Sound over arbitrary 3-valued `AND`, `OR`, `NOT`, and `IS TRUE`
- * nesting (including dead branches like `($2 AND t.id = 1) OR FALSE`, De Morgan forms like
- * `NOT ($2 OR s.x = 1)`, shared-branch ORs like `($2 AND t.id = 1) OR ($3 AND t.id = 2)`, and
- * pure zero-column casts/expressions like `$2::boolean`).
+ * Recognises explicit SQL boolean truth tests (`IS [NOT] TRUE` / `IS [NOT] FALSE`) in both
+ * direct predicate form and the parser's `IS [NOT] DISTINCT FROM TRUE/FALSE` form.
+ */
+function unwrapBooleanTruthTest(
+  expression: Expression,
+): { operand: Expression; target: boolean; negated: boolean } | null {
+  if (expression.kind !== "condition") return null;
+  if (expression.operator === "IS TRUE") {
+    return { operand: expression.left, target: true, negated: false };
+  }
+  if (
+    (expression.operator === "IS NOT DISTINCT FROM" ||
+      expression.operator === "IS DISTINCT FROM") &&
+    expression.right.kind === "literal" &&
+    typeof expression.right.value === "boolean"
+  ) {
+    return {
+      operand: expression.left,
+      target: expression.right.value,
+      negated: expression.operator === "IS DISTINCT FROM",
+    };
+  }
+  return null;
+}
+
+const NON_IMMUTABLE_GATE_CALLS = new Set<string>([
+  "SETVAL",
+  "LASTVAL",
+  "NOW",
+  "CLOCK_TIMESTAMP",
+  "STATEMENT_TIMESTAMP",
+  "TRANSACTION_TIMESTAMP",
+  "TIMEOFDAY",
+  "CURRENT_TIME",
+  "LOCALTIMESTAMP",
+  "CURRENT_USER",
+  "SESSION_USER",
+  "USER",
+  "CURRENT_SCHEMA",
+  "CURRENT_DATABASE",
+  "CURRENT_CATALOG",
+  "VERSION",
+  "AGE",
+  "TO_CHAR",
+  "TO_DATE",
+  "TO_TIMESTAMP",
+  "MAKE_TIMESTAMPTZ",
+]);
+
+function expressionHasNonImmutableCall(expression: Expression): boolean {
+  if (
+    expression.kind === "call" &&
+    (isStatementScopedCall(expression.name) || NON_IMMUTABLE_GATE_CALLS.has(expression.name))
+  ) {
+    return true;
+  }
+  if (expression.kind === "subquery" || expression.kind === "exists") {
+    return true;
+  }
+  return childExpressions(expression).some(expressionHasNonImmutableCall);
+}
+
+/**
+ * Returns a zero-column immutable boolean expression `P` that MUST evaluate to TRUE whenever
+ * `expression` evaluates to TRUE (if `!negated`) or FALSE (if `negated`), or `null` if no
+ * zero-column necessary condition exists. Sound over arbitrary 3-valued `AND`, `OR`, `NOT`, and
+ * `IS [NOT] TRUE/FALSE` nesting (including dead branches like `($2 AND t.id = 1) OR FALSE`, De
+ * Morgan forms like `NOT ($2 OR s.x = 1)`, shared-branch ORs, and immutable zero-column casts like
+ * `$2::boolean`), while leaving STABLE/VOLATILE calls (`CURRENT_DATE`, `NOW()`, `nextval()`, ...)
+ * ungated to match PostgreSQL's `eval_const_expressions`.
  */
 function zeroColNecessaryCondition(
   expression: Expression,
@@ -1547,7 +1626,7 @@ function zeroColNecessaryCondition(
 ): Expression | null {
   if (
     !expressionHasColumnReference(expression) &&
-    !expressionHasVolatileOrSequenceCall(expression) &&
+    !expressionHasNonImmutableCall(expression) &&
     !expressionHasSubqueryOrExists(expression)
   ) {
     return negated
@@ -1557,8 +1636,16 @@ function zeroColNecessaryCondition(
   if (expression.kind === "not") {
     return zeroColNecessaryCondition(expression.operand, !negated, memo);
   }
-  if (!negated && expression.kind === "condition" && expression.operator === "IS TRUE") {
-    return zeroColNecessaryCondition(expression.left, false, memo);
+  const truthTest = unwrapBooleanTruthTest(expression);
+  if (truthTest !== null) {
+    // `(x IS TRUE) === true`  <=> `x === true`
+    // `(x IS FALSE) === true` <=> `x === false`
+    // `(x IS NOT TRUE) === false`  <=> `x === true`
+    // `(x IS NOT FALSE) === false` <=> `x === false`
+    if (negated === truthTest.negated) {
+      return zeroColNecessaryCondition(truthTest.operand, !truthTest.target, memo);
+    }
+    return null;
   }
   if (
     (!negated && expression.kind === "logical" && expression.operator === "and") ||

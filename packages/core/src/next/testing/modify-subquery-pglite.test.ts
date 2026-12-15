@@ -4652,6 +4652,38 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE COALESCE($2, FALSE)",
           [-1, null],
         ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON CURRENT_DATE < DATE '1999-01-01' ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON CURRENT_DATE < DATE '1999-01-01' ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON CURRENT_TIMESTAMP < TIMESTAMP '1999-01-01 00:00:00' ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS TRUE ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON ($2 AND t.id = 1) IS TRUE ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 OR t.id = 1) IS FALSE ORDER BY t.id",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (($2 AND t.id = 1) IS NOT TRUE) ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (($2 OR t.id = 1) IS NOT FALSE) ORDER BY t.id",
+          [-1, true],
+        ],
       ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -4736,6 +4768,26 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       );
       expect(delRes.rowCount).toBe(3);
       expect(await executeObjects(db, "SELECT id FROM w2")).toEqual([]);
+      // Stable ON (CURRENT_DATE < DATE '1999-01-01') must NOT skip validation -> raises 2201W and preserves w.
+      let stableOnCode: string | null = null;
+      try {
+        await db.execute(
+          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON CURRENT_DATE < DATE '1999-01-01') RETURNING id",
+          [-1],
+        );
+      } catch (error) {
+        stableOnCode = (error as { sqlState?: string }).sqlState ?? "ERR";
+      }
+      expect(stableOnCode).toBe("2201W");
+      // Explicit `IS TRUE` (`IS NOT DISTINCT FROM TRUE`) must skip validation on [-1, false] and delete all 3 rows.
+      await db.execute("CREATE TABLE w3 (id INTEGER PRIMARY KEY, v INTEGER)");
+      await db.execute("INSERT INTO w3 VALUES (1, 10), (2, 20), (3, 30)");
+      const delIsTrue = await db.execute(
+        "DELETE FROM w3 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS TRUE) RETURNING id",
+        [-1, false],
+      );
+      expect(delIsTrue.rowCount).toBe(3);
+      expect(await executeObjects(db, "SELECT id FROM w3")).toEqual([]);
       const unsupportedLateral: ReadonlyArray<
         readonly [string, ReadonlyArray<number | string | null>]
       > = [
