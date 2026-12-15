@@ -536,13 +536,10 @@ export function lowerFrom(
           const qualified = subsetByQualifier(parts[0] ?? "");
           const name = parts.slice(1).join(".");
           if (qualified.length > 0) {
-            const matches = qualified.flatMap((entry) => {
+            for (const entry of qualified) {
               const found = entry.resolve(name);
-              return found === undefined ? [] : [typedOf(entry, found)];
-            });
-            if (matches.length > 1)
-              throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
-            if (matches[0] !== undefined) return matches[0];
+              if (found !== undefined) return typedOf(entry, found);
+            }
           }
           return outerParts();
         }

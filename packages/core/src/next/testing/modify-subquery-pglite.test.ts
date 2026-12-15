@@ -5948,13 +5948,39 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT "o.id" FROM (SELECT 7 AS "o.id" UNION ALL SELECT 5) o ORDER BY "o.id"',
         'SELECT * FROM (SELECT 7 AS "o.id" UNION ALL SELECT 5) o ORDER BY "o.id"',
         'SELECT * FROM (SELECT 7 AS "o.id") AS "a.b"',
+        // 18. Inner vs outer single-part quoted dotted columns, shadowed alias, cached resolver nullability, missing qualifier, and DISTINCT missing column
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 10 AS "o.id") i WHERE "o.id" < o.id) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT (SELECT count(*) FROM (SELECT 10 AS "o.id") i WHERE "o.id" < o.id) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 10 AS "o.id") i WHERE "o.id" = o.id) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 7 AS "o.id") i WHERE "o.id" = o.id) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 2 AS id) o WHERE "o.id" = 7) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 2 AS id) o WHERE "o.id" = 2) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 9 AS id) o WHERE "o.id" = 2) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 2 AS id) o WHERE "o.id" = 7) FROM (SELECT 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 2 AS id) o WHERE "o.id" = 2) FROM (SELECT 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 2 AS id) o WHERE "o.id" = 2) FROM (SELECT 2 AS "o.id") t',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 2 AS id) o WHERE o.id = "o.id") FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 9 AS id) o WHERE o.id = "o.id") FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT (SELECT "o.id" FROM (SELECT 2 AS id) o LIMIT 1) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM (SELECT 2 AS id) o WHERE "o.id" = 7) FROM (SELECT 7 AS id) o',
+        'SELECT (SELECT o.id FROM (SELECT 1 AS n) i) AS x, (SELECT "o"."id" FROM (SELECT 1 AS n) i) AS x FROM (SELECT 7 AS id) o ORDER BY x',
+        'SELECT (SELECT "o"."id" FROM (SELECT 1 AS n) i) AS x, (SELECT o.id FROM (SELECT 1 AS n) i) AS x FROM (SELECT 7 AS id) o ORDER BY x',
+        'SELECT (SELECT o."id" FROM (SELECT 1 AS n) i) AS x, (SELECT o.id FROM (SELECT 1 AS n) i) AS x FROM (SELECT 7 AS id) o ORDER BY x',
+        'SELECT (SELECT o.id FROM (SELECT 1 AS n) i) AS x, (SELECT "o"."id" FROM (SELECT 1 AS n) i) AS x FROM (SELECT 7 AS id, 2 AS "o.id") o ORDER BY x',
+        'SELECT (SELECT "o.id" FROM (SELECT 1 AS n) i) AS x, (SELECT "o"."id" FROM (SELECT 1 AS n) i) AS x FROM (SELECT 7 AS id, 2 AS "o.id") o ORDER BY x',
+        'SELECT o.id FROM (SELECT 7 AS id, 2 AS "o.id") t ORDER BY "o.id"',
+        'SELECT o.id FROM (SELECT 7 AS id, 2 AS "o.id") t',
+        'SELECT x.id FROM (SELECT 7 AS "x.id") o',
+        'SELECT DISTINCT "o.id" FROM (SELECT 7 AS id) o ORDER BY o.id',
+        "SELECT DISTINCT missing FROM (SELECT 7 AS id) o ORDER BY o.id",
+        // Local quoted single-part "o.id" in windowed ORDER BY resolves to inner b("o.id") (not outer o.id)
+        'SELECT (SELECT row_number() OVER (ORDER BY id) FROM (VALUES (1,2),(2,1)) b(id,"o.id") ORDER BY "o.id" LIMIT 1) FROM (SELECT 1 AS id) o',
       ];
       for (const sql of queries) {
         await runPair(sql);
       }
-      // Quoted single-part "o.id" in windowed ORDER BY must NOT be hoisted as qualified outer o.id
+      // Quoted single-part "o.id" in windowed ORDER BY without a local column must NOT be hoisted as qualified outer o.id
       for (const refusedSql of [
-        'SELECT (SELECT row_number() OVER (ORDER BY id) FROM (VALUES (1,2),(2,1)) b(id,"o.id") ORDER BY "o.id" LIMIT 1) FROM (SELECT 1 AS id) o',
         'SELECT (SELECT row_number() OVER () ORDER BY "o.id") FROM (SELECT 1 AS id) o',
       ]) {
         await expect(

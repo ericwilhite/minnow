@@ -3953,6 +3953,7 @@ function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unkn
     copyDiscardedExists(value, copy);
     copyDecorrelatedOrigin(value, copy, memo);
     copyExplicitSourceAlias(value, copy);
+    if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
   }
   copyMutationBaseExcludedJoins(value, copy);
   copyCommaJoinBoundary(value, copy);
@@ -16924,6 +16925,12 @@ export function compoundSelectBlock(
  * its source that it does not return, and hiding it is how this engine keeps the value
  * available to the sort without returning it.
  */
+const deferredDistinctOrderErrors = new WeakSet();
+
+export function hasDeferredDistinctOrderError(block: CompiledQuery): boolean {
+  return deferredDistinctOrderErrors.has(block);
+}
+
 function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts): boolean {
   if (expression.kind !== "column") return true;
   if (parts.select.some((item) => item.expression.kind === "wildcard")) return false;
@@ -17020,7 +17027,12 @@ function assembleOrderByExpressionBlock(
     return assembleSelectBlock({ ...parts, orderBy: rewrittenOrder }, nextSequence);
   }
   if (parts.distinct) {
-    throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
+    if (!recordDeclaredTypes) {
+      throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
+    }
+    const block = assembleSelectBlock({ ...parts, orderBy: [] }, nextSequence);
+    deferredDistinctOrderErrors.add(block);
+    return block;
   }
   // Once hidden columns exist, the visible projection is wrapped in a derived table. Visible
   // output names such as `people.id` are legal result labels but are not legal internal column

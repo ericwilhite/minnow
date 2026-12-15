@@ -22,6 +22,7 @@ import {
   discardedExistsOf,
   hasExplicitSourceAlias,
   isAggregateCall,
+  hasDeferredDistinctOrderError,
   isAnonymousExpressionItem,
   isResolvedOrderTarget,
   markAnonymousExpressionItem,
@@ -1205,6 +1206,12 @@ function lowerBlockBody(
   // execution path's inference order; this order only arbitrates a deferred type error.
   const conjuncts = where ?? lowerWhere();
   const having = earlyHaving ?? lowerHaving(outputScope);
+  if (hasDeferredDistinctOrderError(block)) {
+    throw new PlanningError(
+      "SELECT DISTINCT orders by selected columns or output aliases only",
+      "42601",
+    );
+  }
   const settleItem = (typed: Collated): { readonly unknown: boolean; readonly item: Collated } => {
     const isUnknown =
       options?.setOperand === true &&
@@ -1251,21 +1258,20 @@ function lowerBlockBody(
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
     for (const [name, wt] of builder.workTables) child.workTables.set(name, wt);
-    const boundOuter = new Map<string, { readonly slot: number; readonly expr: ScalarExpr }>();
+    const boundOuter = new Map<string, { readonly slot: number; readonly typed: Typed }>();
     const slotToOuter = new Map<number, ScalarExpr>();
     const resolveOuterRef = (reference: string): Typed | undefined => {
       const existing = boundOuter.get(reference);
       if (existing !== undefined) {
         return {
-          expr: { op: "param", slot: existing.slot, type: existing.expr.type },
-          nullable: true,
-          big: existing.expr.type.kind === "int64",
+          ...existing.typed,
+          expr: { op: "param", slot: existing.slot, type: existing.typed.expr.type },
         };
       }
       const outerTyped = source.column(reference) ?? outer?.peek?.(reference) ?? outer?.(reference);
       if (outerTyped === undefined) return undefined;
       const slot = child.slot(outerTyped.expr.type);
-      boundOuter.set(reference, { slot, expr: outerTyped.expr });
+      boundOuter.set(reference, { slot, typed: outerTyped });
       slotToOuter.set(slot, outerTyped.expr);
       return {
         ...outerTyped,
@@ -1277,9 +1283,8 @@ function lowerBlockBody(
       const existing = boundOuter.get(key);
       if (existing !== undefined) {
         return {
-          expr: { op: "param", slot: existing.slot, type: existing.expr.type },
-          nullable: true,
-          big: existing.expr.type.kind === "int64",
+          ...existing.typed,
+          expr: { op: "param", slot: existing.slot, type: existing.typed.expr.type },
         };
       }
       const outerTyped =
@@ -1292,7 +1297,7 @@ function lowerBlockBody(
           : (outer?.peek?.(parts.join(".")) ?? outer?.(parts.join("."))));
       if (outerTyped === undefined) return undefined;
       const slot = child.slot(outerTyped.expr.type);
-      boundOuter.set(key, { slot, expr: outerTyped.expr });
+      boundOuter.set(key, { slot, typed: outerTyped });
       slotToOuter.set(slot, outerTyped.expr);
       return {
         ...outerTyped,

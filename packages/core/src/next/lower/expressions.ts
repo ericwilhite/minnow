@@ -1628,15 +1628,22 @@ function lowerExpressionBody(
     case "column": {
       const field = rowFieldSource(expression);
       const source = identifierSource(expression);
+      const dot = expression.reference.indexOf(".");
       const resolved =
         (field === undefined ? undefined : scope.rowField?.(field.qualifier, field.ordinal)) ??
-        (source !== undefined && scope.columnParts !== undefined
-          ? scope.columnParts(source.parts)
+        (scope.columnParts !== undefined
+          ? source !== undefined
+            ? scope.columnParts(source.parts)
+            : dot !== -1
+              ? scope.columnParts([
+                  expression.reference.slice(0, dot),
+                  expression.reference.slice(dot + 1),
+                ])
+              : scope.column(expression.reference)
           : scope.column(expression.reference));
       if (resolved?.record)
         throw unsupported("function", "composite value outside a JSON consumer");
       if (resolved !== undefined) return resolved;
-      const dot = expression.reference.indexOf(".");
       const qualifier =
         source === undefined
           ? dot === -1
