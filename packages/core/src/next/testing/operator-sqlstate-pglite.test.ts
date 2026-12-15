@@ -684,7 +684,9 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
     "SELECT 1 FROM t WHERE NOT (i = s AND b)",
     "SELECT 1 FROM t WHERE NOT (i <> s) AND EXISTS (SELECT 1)",
     "SELECT 1 FROM t WHERE NOT (i IS NOT DISTINCT FROM s) AND EXISTS (SELECT 1)",
+    "SELECT 1 FROM t WHERE NOT NOT (i = s)",
     "SELECT 1 FROM t WHERE NOT NOT NOT (i = s)",
+    "SELECT 1 FROM t WHERE ((i = s) = FALSE) = FALSE",
     // Perf (round 6): the written form is lowered only when the rewritten one fails, from the
     // parameter types as they were before it: `$1` is still unknown on the left.
     "SELECT 1 FROM t WHERE NOT ($1 = ($1 = 1))",

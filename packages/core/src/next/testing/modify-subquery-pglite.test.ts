@@ -2365,6 +2365,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND (id + id + 1 = 0) IS NOT DISTINCT FROM TRUE) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND NOT (v = 10 AND NULL)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND NOT (id + id + 1 = 0 OR NULL)) RETURNING v",
+      // R106/R107 cases: constant-boolean equality/inequality expansion (`= (1 = 1)`, `= (1 = 2)`)
+      // must split inner AND / De Morgan OR before eval-cost ordering (direct & derived).
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE v + v + v + v = 0 AND (1 / (id - 1) = 1 AND id = 2) = (1 = 1)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE v + v + v + v = 0 AND (1 / (id - 1) = 1 AND id = 2) = (1 = 1)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE v + v + v + v = 0 AND (1 / (id - 1) <> 1 OR id <> 2) = (1 = 2)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE v + v + v + v = 0 AND (1 / (id - 1) <> 1 OR id <> 2) = (1 = 2)) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
