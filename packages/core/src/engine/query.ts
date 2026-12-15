@@ -9284,11 +9284,22 @@ export function expressionColumns(expression: Expression): string[] {
 }
 
 export function expressionAliases(expression: Expression): Set<string> {
-  return new Set(
-    expressionColumns(expression).flatMap((reference) =>
-      reference.includes(".") ? [reference.split(".")[0] ?? ""] : [],
-    ),
-  );
+  const aliases = new Set<string>();
+  const visit = (node: Expression): void => {
+    if (node.kind === "column") {
+      const idSrc = identifierSource(node);
+      if (idSrc !== undefined) {
+        if (idSrc.parts.length >= 2 && idSrc.parts[0] !== undefined) aliases.add(idSrc.parts[0]);
+      } else {
+        const dot = node.reference.indexOf(".");
+        if (dot !== -1) aliases.add(node.reference.slice(0, dot));
+      }
+      return;
+    }
+    for (const child of childExpressions(node)) visit(child);
+  };
+  visit(expression);
+  return aliases;
 }
 
 export function comparable(value: unknown): unknown {

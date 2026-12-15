@@ -1,5 +1,6 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
 import { hasExplicitSourceAlias } from "../../engine/query.js";
+import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
 import { viewSources } from "./view-sources.js";
@@ -113,6 +114,8 @@ export type OuterResolver = ((reference: string) => Typed | undefined) & {
   columnParts?: (parts: readonly string[]) => Typed | undefined;
   /** Read-only resolution for order-origin canonicalization without mutating `apply` bindings. */
   peek?: (reference: string) => Typed | undefined;
+  /** Read-only structured identifier resolution without mutating `apply` bindings. */
+  peekParts?: (parts: readonly string[]) => Typed | undefined;
 };
 
 /** Lowers a whole block (query.ts), passed in so this module needs no import of it. */
@@ -525,6 +528,10 @@ export function lowerFrom(
         };
       },
       columnParts: (parts) => {
+        const outerParts = (): Typed | undefined =>
+          options.outer?.columnParts !== undefined
+            ? options.outer.columnParts(parts)
+            : options.outer?.(parts.join("."));
         if (parts.length > 1) {
           const qualified = subsetByQualifier(parts[0] ?? "");
           const name = parts.slice(1).join(".");
@@ -537,7 +544,7 @@ export function lowerFrom(
               throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
             if (matches[0] !== undefined) return matches[0];
           }
-          return options.outer?.columnParts?.(parts) ?? options.outer?.(parts.join("."));
+          return outerParts();
         }
         const name = parts[0] ?? "";
         const matches = subset.flatMap((entry) => {
@@ -546,7 +553,7 @@ export function lowerFrom(
         });
         if (matches.length > 1)
           throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
-        return matches[0] ?? options.outer?.columnParts?.(parts) ?? options.outer?.(name);
+        return matches[0] ?? outerParts();
       },
       column: (reference) => {
         const dot = reference.indexOf(".");
@@ -645,6 +652,27 @@ export function lowerFrom(
           const slot = -(extraSlots.size + 1);
           extraSlots.set(slot, outer.expr);
           extraByRef.set(reference, { slot, typed: outer });
+          return {
+            expr: { op: "param", slot, type: outer.expr.type },
+            nullable: outer.nullable,
+            big: outer.big,
+          };
+        },
+        peekParts: (parts: readonly string[]): Typed | undefined => {
+          const key = `${String(parts.length)}\0${parts.join("\0")}`;
+          const cached = byRef.get(key) ?? extraByRef.get(key);
+          if (cached !== undefined) {
+            return {
+              expr: { op: "param", slot: cached.slot, type: cached.typed.expr.type },
+              nullable: cached.typed.nullable,
+              big: cached.typed.big,
+            };
+          }
+          const outer = activeScope.columnParts?.(parts);
+          if (outer === undefined) return undefined;
+          const slot = -(extraSlots.size + 1);
+          extraSlots.set(slot, outer.expr);
+          extraByRef.set(key, { slot, typed: outer });
           return {
             expr: { op: "param", slot, type: outer.expr.type },
             nullable: outer.nullable,
@@ -1048,7 +1076,10 @@ export function lowerFrom(
     if (!simple) return null;
     // Outer references are typed directly (virtual ids are statement-wide): conditions over both.
     const inner = lowerFrom(block.base, block.joins, builder, {
-      outer: (reference) => scope.column(reference),
+      outer: Object.assign((reference: string) => scope.column(reference), {
+        knowsQualifier: (qualifier: string) => scope.knowsQualifier?.(qualifier) ?? false,
+        columnParts: (parts: readonly string[]) => scope.columnParts?.(parts),
+      }),
       lowerBlock: lowerInner,
     });
     const state = builder.state;
@@ -1344,10 +1375,12 @@ export function lowerFrom(
         )
         .flatMap((entry) =>
           entry.names().map((name): Expression => {
+            const qualifierName = entry.qualifiers[0] ?? "";
             const expression: Expression = {
               kind: "column",
-              reference: `${entry.qualifiers[0] ?? ""}.${name}`,
+              reference: `${qualifierName}.${name}`,
             };
+            rememberIdentifierSource(expression, [qualifierName, name], [true, true]);
             rememberRowOutputName(expression, entry.resolve(name)?.label ?? name);
             return expression;
           }),

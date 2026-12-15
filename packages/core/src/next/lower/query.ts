@@ -828,14 +828,30 @@ function boundOf(
  */
 export function installSubqueries(builder: PlanBuilder): void {
   builder.state.subquery = (request, scope) => {
-    const uncorrelated: OuterResolver = (reference) => {
-      if (scope.column(reference) !== undefined)
-        throw unsupported(
-          "correlatedSubquery",
-          "a correlated subquery outside FROM-level expressions",
-        );
-      return undefined;
-    };
+    const uncorrelated: OuterResolver = Object.assign(
+      (reference: string) => {
+        if (scope.column(reference) !== undefined)
+          throw unsupported(
+            "correlatedSubquery",
+            "a correlated subquery outside FROM-level expressions",
+          );
+        return undefined;
+      },
+      {
+        columnParts: (parts: readonly string[]) => {
+          const found =
+            scope.columnParts !== undefined
+              ? scope.columnParts(parts)
+              : scope.column(parts.join("."));
+          if (found !== undefined)
+            throw unsupported(
+              "correlatedSubquery",
+              "a correlated subquery outside FROM-level expressions",
+            );
+          return undefined;
+        },
+      },
+    );
     if (request.kind === "quantified")
       throw unsupported("correlatedSubquery", "IN / ANY / ALL over a subquery here");
     const inner = lowerBlock(request.block, builder, uncorrelated);
@@ -877,15 +893,27 @@ function expandWildcards(
     if (expression.table !== undefined && from.scope.knowsQualifier?.(expression.table) === false)
       throw new PlanningError(`missing FROM-clause entry for table "${expression.table}"`, "42P01");
     return from.wildcard(expression.table).map((reference) => {
-      const alias =
+      const idSrc = reference.kind === "column" ? identifierSource(reference) : undefined;
+      const dot = reference.kind === "column" ? reference.reference.indexOf(".") : -1;
+      const qualifier =
         reference.kind === "column"
-          ? (reference.reference.split(".").at(-1) ?? reference.reference)
+          ? idSrc !== undefined && idSrc.parts.length >= 2
+            ? idSrc.parts[0]
+            : dot > 0
+              ? reference.reference.slice(0, dot)
+              : undefined
+          : undefined;
+      const colName =
+        reference.kind === "column"
+          ? idSrc !== undefined && idSrc.parts.length >= 2
+            ? idSrc.parts.slice(1).join(".")
+            : dot > 0
+              ? reference.reference.slice(dot + 1)
+              : reference.reference
           : item.alias;
+      const alias = reference.kind === "column" ? colName : item.alias;
       const expanded = { expression: reference, alias };
       if (reference.kind === "column") {
-        const dot = reference.reference.indexOf(".");
-        const qualifier = dot > 0 ? reference.reference.slice(0, dot) : undefined;
-        const colName = dot > 0 ? reference.reference.slice(dot + 1) : reference.reference;
         const src =
           qualifier !== undefined
             ? sources.find((entry) => entry.alias === qualifier)
@@ -960,6 +988,27 @@ export function validateDiscardedExists(
         knowsQualifier: (qualifier: string) =>
           outerScope.knowsQualifier?.(qualifier) === true ||
           parentOuter?.knowsQualifier?.(qualifier) === true,
+        columnParts: (parts: readonly string[]) => {
+          const key = `${String(parts.length)}\0${parts.join("\0")}`;
+          const cached = boundOuter.get(key);
+          if (cached !== undefined) return cached;
+          const outerTyped =
+            (outerScope.columnParts !== undefined
+              ? outerScope.columnParts(parts)
+              : outerScope.column(parts.join("."))) ??
+            (parentOuter?.columnParts !== undefined
+              ? parentOuter.columnParts(parts)
+              : parentOuter?.(parts.join(".")));
+          if (outerTyped === undefined) return undefined;
+          const slot = child.slot(outerTyped.expr.type);
+          outerSlots.add(slot);
+          const bound: Typed = {
+            ...outerTyped,
+            expr: { op: "param", slot, type: outerTyped.expr.type },
+          };
+          boundOuter.set(key, bound);
+          return bound;
+        },
       },
     );
     lowerBlock(existsBlock, child, resolver);
@@ -1223,10 +1272,39 @@ function lowerBlockBody(
         expr: { op: "param", slot, type: outerTyped.expr.type },
       };
     };
+    const resolveOuterParts = (parts: readonly string[]): Typed | undefined => {
+      const key = `${String(parts.length)}\0${parts.join("\0")}`;
+      const existing = boundOuter.get(key);
+      if (existing !== undefined) {
+        return {
+          expr: { op: "param", slot: existing.slot, type: existing.expr.type },
+          nullable: true,
+          big: existing.expr.type.kind === "int64",
+        };
+      }
+      const outerTyped =
+        (source.columnParts !== undefined
+          ? source.columnParts(parts)
+          : source.column(parts.join("."))) ??
+        outer?.peekParts?.(parts) ??
+        (outer?.columnParts !== undefined
+          ? outer.columnParts(parts)
+          : (outer?.peek?.(parts.join(".")) ?? outer?.(parts.join("."))));
+      if (outerTyped === undefined) return undefined;
+      const slot = child.slot(outerTyped.expr.type);
+      boundOuter.set(key, { slot, expr: outerTyped.expr });
+      slotToOuter.set(slot, outerTyped.expr);
+      return {
+        ...outerTyped,
+        expr: { op: "param", slot, type: outerTyped.expr.type },
+      };
+    };
     const resolver: OuterResolver = Object.assign(resolveOuterRef, {
       knowsQualifier: (qualifier: string) =>
         source.knowsQualifier?.(qualifier) === true || outer?.knowsQualifier?.(qualifier) === true,
+      columnParts: resolveOuterParts,
       peek: resolveOuterRef,
+      peekParts: resolveOuterParts,
     });
     let canonical: unknown;
     try {
