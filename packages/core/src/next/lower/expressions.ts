@@ -1136,7 +1136,7 @@ export function lowerJsonValue(
     const field = rowFieldSource(expression);
     if (field !== undefined) {
       const value = scope.rowField?.(field.qualifier, field.ordinal);
-      if (value !== undefined) return value;
+      if (value?.record) return value;
     }
     const value = scope.column(expression.reference);
     if (value?.record) return value;

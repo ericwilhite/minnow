@@ -1268,6 +1268,10 @@ function decorrelateLateralSources(
       delete join.lateral;
       throw new TypeError("LATERAL requires a derived query");
     }
+    if (deferUnresolvedQuotedDotted(derived, nextAlias)) {
+      available.add(join.alias);
+      continue;
+    }
     if (!blockReferencesOutside(derived)) {
       delete join.lateral;
       available.add(join.alias);
@@ -3126,7 +3130,11 @@ function rewriteCorrelatedExpression(
       active.delete(subqueryBlock);
     }
   };
-  if (expression.kind === "exists" && blockReferencesOutside(expression.block)) {
+  if (
+    expression.kind === "exists" &&
+    !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
+    blockReferencesOutside(expression.block)
+  ) {
     const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
     const rewritten = withActiveSubquery(expression.block, () =>
       decorrelateExistsExpression(block, expression, scope, nextAlias),
@@ -3138,7 +3146,11 @@ function rewriteCorrelatedExpression(
   }
   if (expression.kind === "condition") {
     expression.left = rewriteCorrelatedExpression(block, expression.left, scope, nextAlias);
-    if (expression.right.kind === "subquery" && blockReferencesOutside(expression.right.block)) {
+    if (
+      expression.right.kind === "subquery" &&
+      !deferUnresolvedQuotedDotted(expression.right.block, nextAlias) &&
+      blockReferencesOutside(expression.right.block)
+    ) {
       const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
       const rightBlock = expression.right.block;
       if (expression.operator === "IN" || expression.operator === "NOT IN") {
@@ -3180,7 +3192,11 @@ function rewriteCorrelatedExpression(
     expression.right = rewriteCorrelatedExpression(block, expression.right, scope, nextAlias);
     return expression;
   }
-  if (expression.kind === "subquery" && blockReferencesOutside(expression.block)) {
+  if (
+    expression.kind === "subquery" &&
+    !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
+    blockReferencesOutside(expression.block)
+  ) {
     const origin = declaredTypesActive() ? clonePlanTree(expression) : undefined;
     const rewritten = withActiveSubquery(expression.block, () =>
       decorrelateScalarSubquery(block, expression, scope, nextAlias),
@@ -3340,7 +3356,8 @@ function decorrelatePredicate(
     if (node.kind !== "exists") return undefined;
     if (node.negated) negated = !negated;
     const rawInner = node.block;
-    if (!blockReferencesOutside(rawInner)) return undefined;
+    if (deferUnresolvedQuotedDotted(rawInner, nextAlias) || !blockReferencesOutside(rawInner))
+      return undefined;
     if (declaredTypesActive() && blockHasVolatileOrSequenceCall(rawInner)) {
       throw new TypeError(
         "Correlated subqueries with volatile or sequence expressions are not supported",
@@ -3420,6 +3437,7 @@ function decorrelatePredicate(
     predicate.right.kind === "subquery"
   ) {
     const inner = predicate.right.block;
+    if (deferUnresolvedQuotedDotted(inner, nextAlias)) return undefined;
     if (!blockReferencesOutside(inner)) {
       // Only once names are resolved: an unqualified outer reference inside the subquery would
       // otherwise be sealed into a derived block where resolution never reaches it.
@@ -3504,7 +3522,8 @@ function decorrelatePredicate(
   const quantified = parseQuantified(predicate.operator);
   if (quantified !== undefined && predicate.right.kind === "subquery") {
     const inner = predicate.right.block;
-    if (!blockReferencesOutside(inner)) return undefined;
+    if (deferUnresolvedQuotedDotted(inner, nextAlias) || !blockReferencesOutside(inner))
+      return undefined;
     if (declaredTypesActive() && blockHasVolatileOrSequenceCall(inner)) {
       throw new TypeError(
         "Correlated subqueries with volatile or sequence expressions are not supported",
@@ -3586,9 +3605,13 @@ function decorrelatePredicate(
   // comparison against a correlated scalar aggregate
   if (!comparisonOperators.has(predicate.operator)) return undefined;
   const scalarSide =
-    predicate.left.kind === "subquery" && blockReferencesOutside(predicate.left.block)
+    predicate.left.kind === "subquery" &&
+    !deferUnresolvedQuotedDotted(predicate.left.block, nextAlias) &&
+    blockReferencesOutside(predicate.left.block)
       ? "left"
-      : predicate.right.kind === "subquery" && blockReferencesOutside(predicate.right.block)
+      : predicate.right.kind === "subquery" &&
+          !deferUnresolvedQuotedDotted(predicate.right.block, nextAlias) &&
+          blockReferencesOutside(predicate.right.block)
         ? "right"
         : undefined;
   if (scalarSide === undefined) return undefined;
@@ -4257,7 +4280,9 @@ function inlineDerivedProjection(
 ): Expression {
   const rewrite = (node: Expression): Expression => {
     if (node.kind === "column") {
-      const parts = node.reference.split(".");
+      const idSrc = identifierSource(node);
+      const parts = idSrc !== undefined ? idSrc.parts : node.reference.split(".");
+      if (parts.length > 2) return node;
       if (parts.length === 2 && parts[0] !== alias) return node;
       const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
       const matches = derived.select.filter((item) => derivedOutputLabel(item.alias) === name);
@@ -4284,7 +4309,10 @@ function inlineDerivedProjection(
 
 /** ORDER BY may name a hidden or visible select alias; recover its row-level expression. */
 function scalarOrderExpression(expression: Expression, rows: CompiledQuery): Expression {
-  if (expression.kind !== "column" || expression.reference.includes(".")) {
+  if (
+    expression.kind !== "column" ||
+    (expression.reference.includes(".") && identifierSource(expression)?.parts.length !== 1)
+  ) {
     return clonePlanTree(expression);
   }
   const matches = rows.select.filter((item) => item.alias === expression.reference);
@@ -15284,6 +15312,8 @@ function probeSafeExpression(
     case "parameter":
       return true;
     case "column": {
+      const idSrc = identifierSource(expression);
+      if (idSrc?.parts.length === 1) return retainsAll;
       const dot = expression.reference.indexOf(".");
       return dot < 0 ? retainsAll : retained.has(expression.reference.slice(0, dot));
     }
@@ -15292,6 +15322,7 @@ function probeSafeExpression(
       return (
         declaredTypesActive() &&
         activeSubqueries?.has(expression.block) !== true &&
+        !blockHasUnresolvedQuotedDottedRef(expression.block) &&
         !blockReferencesOutside(expression.block) &&
         !blockHasStatementScopedCall(expression.block)
       );
@@ -15491,6 +15522,80 @@ function pushCorrelationJoin(
     right: { kind: "literal", value: null },
     ...(on === undefined ? {} : { on }),
   });
+}
+
+function blockHasUnresolvedQuotedDottedRef(block: CompiledQuery): boolean {
+  if (activeTableColumns !== undefined) return false;
+  const checkBlock = (query: CompiledQuery, outerAllKnown: boolean): boolean => {
+    const allSources = [query.base, ...query.joins];
+    let allKnown = outerAllKnown;
+    if (allKnown) {
+      for (const source of allSources) {
+        if (knownSourceColumns(source) === undefined) {
+          allKnown = false;
+          break;
+        }
+      }
+    }
+    const visitExpr = (expr: Expression): boolean => {
+      if (expr.kind === "column") {
+        if (!allKnown && rowFieldSource(expr) === undefined) {
+          const idSrc = identifierSource(expr);
+          if (idSrc?.parts.length === 1 && (idSrc.parts[0] ?? expr.reference).includes(".")) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (expr.kind === "subquery" || expr.kind === "exists") {
+        return checkBlock(expr.block, allKnown);
+      }
+      for (const child of childExpressions(expr)) {
+        if (visitExpr(child)) return true;
+      }
+      return false;
+    };
+    for (const item of query.select) if (visitExpr(item.expression)) return true;
+    for (const p of query.predicates) {
+      if (visitExpr(p.left) || visitExpr(p.right)) return true;
+    }
+    for (const p of query.having) {
+      if (visitExpr(p.left) || visitExpr(p.right)) return true;
+    }
+    for (const g of query.groupBy) if (visitExpr(g)) return true;
+    for (const o of query.orderBy) if (visitExpr(o.expression)) return true;
+    for (const j of query.joins) {
+      if (visitExpr(j.left) || visitExpr(j.right)) return true;
+      if (j.on !== undefined && visitExpr(j.on)) return true;
+    }
+    for (const source of allSources) {
+      const sourceOuterAllKnown = source.lateral === true ? allKnown : outerAllKnown;
+      if (source.derived !== undefined && checkBlock(source.derived, sourceOuterAllKnown)) {
+        return true;
+      }
+      if (source.union?.blocks.some((member) => checkBlock(member, sourceOuterAllKnown))) {
+        return true;
+      }
+      if (source.windowed !== undefined && checkBlock(source.windowed.block, sourceOuterAllKnown)) {
+        return true;
+      }
+      if (
+        source.recursive !== undefined &&
+        (checkBlock(source.recursive.base, sourceOuterAllKnown) ||
+          checkBlock(source.recursive.step, sourceOuterAllKnown))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkBlock(block, true);
+}
+
+function deferUnresolvedQuotedDotted(block: CompiledQuery, nextAlias: NextAlias): boolean {
+  return (
+    declaredTypesActive() && !nextAlias.resolvedNames && blockHasUnresolvedQuotedDottedRef(block)
+  );
 }
 
 export function blockReferencesOutside(block: CompiledQuery): boolean {
@@ -16166,6 +16271,13 @@ function assertNoCorrelation(block: CompiledQuery, deferScopedJoinOn = false): v
   const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
   const visit = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
+      if (
+        deferScopedJoinOn &&
+        declaredTypesActive() &&
+        blockHasUnresolvedQuotedDottedRef(expression.block)
+      ) {
+        return;
+      }
       const refs: string[] = [];
       collectOutsideReferences(expression.block, new Set(), refs);
       if (refs.length > 0) {
@@ -16311,7 +16423,12 @@ function rewriteForInner(
   singleSource: boolean,
 ): Expression | undefined {
   if (expression.kind === "literal") return expression;
-  if (expression.kind === "subquery") return expression;
+  if (expression.kind === "subquery") {
+    return blockHasUnresolvedQuotedDottedRef(expression.block) ||
+      blockReferencesOutside(expression.block)
+      ? undefined
+      : expression;
+  }
   if (expression.kind === "wildcard" || expression.kind === "window") return undefined;
   if (expression.kind === "column") {
     const idSrc = identifierSource(expression);
@@ -16398,8 +16515,13 @@ function rewriteForInner(
   }
   // A full-text document is defined against its own scan source; never push it inward.
   if (expression.kind === "fts") return undefined;
-  // An EXISTS block (the only remaining kind) is self-contained, so it moves unchanged.
-  return expression;
+  // An EXISTS block (the only remaining kind) is self-contained unless it still carries a
+  // deferred or correlated outer reference.
+  return expression.kind === "exists" &&
+    (blockHasUnresolvedQuotedDottedRef(expression.block) ||
+      blockReferencesOutside(expression.block))
+    ? undefined
+    : expression;
 }
 
 function containsAggregateOrWindow(expression: Expression): boolean {
@@ -16528,6 +16650,8 @@ function referencedOutputAliases(
       // MATCH(*) references every source column, so pruning is unprovable.
       if (expression.columns === "*") state.provable = false;
       else expression.columns.forEach(visit);
+    } else if (expression.kind === "subquery" || expression.kind === "exists") {
+      state.provable = false;
     } else if (expression.kind === "window") {
       expression.partitionBy.forEach(visit);
       expression.orderBy.forEach((order) => {

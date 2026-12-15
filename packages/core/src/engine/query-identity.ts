@@ -1,3 +1,4 @@
+import { identifierSource } from "./identifier-sources.js";
 import { jsonCallSource } from "./json-call-sources.js";
 import { isDatePart } from "./date-part-sources.js";
 import { seriesArgumentCount } from "./series-sources.js";
@@ -54,6 +55,10 @@ export function encodeQueryIdentity(value: unknown, ancestors = new Set<object>(
   if (count !== undefined) encoded = `g${String(count)};${encoded}`;
   const frame = frameOffsetMetadata(value);
   if (frame !== undefined) encoded = `f${encodeQueryIdentity(frame, ancestors)}${encoded}`;
+  const idSrc = identifierSource(value);
+  if (idSrc?.parts.some((part) => part.includes("."))) {
+    encoded = `q${encodeQueryIdentity(idSrc.parts, ancestors)}${encoded}`;
+  }
   ancestors.delete(value);
   return encoded;
 }

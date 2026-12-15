@@ -5975,6 +5975,26 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT DISTINCT missing FROM (SELECT 7 AS id) o ORDER BY o.id",
         // Local quoted single-part "o.id" in windowed ORDER BY resolves to inner b("o.id") (not outer o.id)
         'SELECT (SELECT row_number() OVER (ORDER BY id) FROM (VALUES (1,2),(2,1)) b(id,"o.id") ORDER BY "o.id" LIMIT 1) FROM (SELECT 1 AS id) o',
+        // 19. Derived aggregate inlineDerivedProjection, catalog-backed outer "o.id", GROUP BY dotted identity, and FROM-less duplicate ORDER BY aliases
+        'SELECT (SELECT max("o.id") + o.id FROM (SELECT 10 AS "o.id") i) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY o.id',
+        'SELECT (SELECT min("o.id") + o.id FROM (SELECT 10 AS "o.id") i) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY o.id',
+        'SELECT (SELECT max("o.id") + o.id FROM (SELECT 10 AS "o.id" UNION ALL SELECT 20) i) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY o.id',
+        'SELECT (SELECT count(*) + max("o.id") + o.id FROM (SELECT 10 AS "o.id") i WHERE "o.id" > 0) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY o.id',
+        'SELECT (SELECT o.id FROM qv ORDER BY "o.id" LIMIT 1) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM qv WHERE "o.id" = 2) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM qv WHERE "o.id" = 9) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT o.id FROM (SELECT 7 AS id, 2 AS "o.id") o WHERE EXISTS (SELECT 1 FROM qv WHERE "o.id" = 2)',
+        'SELECT o.id FROM (SELECT 7 AS id, 2 AS "o.id") o WHERE EXISTS (SELECT 1 FROM qv WHERE "o.id" = 9)',
+        'SELECT (SELECT qv.id FROM qv WHERE qv.id = "o.id" LIMIT 1) FROM (SELECT 7 AS id, 2 AS "o.id") o',
+        'SELECT (SELECT qv.id FROM qv WHERE qv.id = o.id ORDER BY "o.id" LIMIT 1) FROM (SELECT 2 AS id, 9 AS "o.id") o',
+        'SELECT (SELECT o.id) AS z, (SELECT "o"."id") AS z FROM (SELECT 7 AS id) o ORDER BY z',
+        'SELECT (SELECT "o"."id") AS z, (SELECT o.id) AS z FROM (SELECT 7 AS id) o ORDER BY z',
+        'SELECT (SELECT o."id") AS z, (SELECT o.id) AS z FROM (SELECT 7 AS id) o ORDER BY z',
+        'SELECT (SELECT "o.id") AS z, (SELECT "o.id") AS z FROM (SELECT 7 AS "o.id") o ORDER BY z',
+        'SELECT (SELECT "o.id") AS z, (SELECT o.id) AS z FROM (SELECT 7 AS id, 2 AS "o.id") o ORDER BY z',
+        'SELECT "o"."id" + 1 FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY o.id + 1',
+        'SELECT o.id, "o.id" FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY o.id, "o.id"',
+        'SELECT "o.id" FROM (SELECT 7 AS id, 2 AS "o.id") o GROUP BY o.id',
       ];
       for (const sql of queries) {
         await runPair(sql);
