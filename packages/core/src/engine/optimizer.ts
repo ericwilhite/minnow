@@ -4319,6 +4319,58 @@ function decorrelateGeneralScalar(
 ): Expression {
   const shape = scalarShape(inner, nextAlias.resolvedNames);
   const rows = shape.rows;
+  // A synthetic `\0ordered\0` wrapper (already unwrapped by `scalarShape`) around a `windowed`
+  // source may have pushed an outer-only `ORDER BY` expression (e.g.
+  // `SELECT row_number() OVER () AS "o.id" ORDER BY o.id`) into `windowed.block.select` as
+  // `\0order N\0`. Hoist such unused-by-window outer-only `\0order N\0` expressions out of
+  // `windowed.block` to `rows.orderBy` so normal probe decorrelation handles them cleanly.
+  if (declaredTypesActive() && rows.joins.length === 0 && rows.base.windowed !== undefined) {
+    const windowed = rows.base.windowed;
+    const winUsed = new Set<string>();
+    for (const spec of windowed.windows) {
+      for (const a of spec.partitionAliases) winUsed.add(a);
+      for (const o of spec.orderAliases) winUsed.add(o.alias);
+      if (spec.argumentAlias !== undefined) winUsed.add(spec.argumentAlias);
+    }
+    const shapeCols = new Set<string>();
+    const collectShapeCols = (e: Expression): void => {
+      if (e.kind === "column") shapeCols.add(e.reference);
+      else for (const child of childExpressions(e)) collectShapeCols(child);
+    };
+    collectShapeCols(shape.expression);
+    const winInputScope = new Set([
+      windowed.block.base.alias,
+      ...windowed.block.joins.map((j) => j.alias),
+    ]);
+    const hoistMap = new Map<string, Expression>();
+    for (const item of windowed.block.select) {
+      if (!/^\0order \d+\0$/.test(item.alias)) continue;
+      if (item.expression.kind !== "column") continue;
+      if (winUsed.has(item.alias) || shapeCols.has(item.alias)) continue;
+      const outRefs: string[] = [];
+      collectExpressionOutsideReferences(item.expression, winInputScope, outRefs);
+      if (!outRefs.some((r) => scope.has(r.split(".")[0] ?? ""))) continue;
+      const innerUsed = [...expressionAliases(item.expression)].some((a) => winInputScope.has(a));
+      if (innerUsed) continue;
+      hoistMap.set(item.alias, item.expression);
+    }
+    if (hoistMap.size > 0) {
+      windowed.block.select = windowed.block.select.filter((item) => !hoistMap.has(item.alias));
+      if (windowed.block.select.length === 0) {
+        windowed.block.select = [
+          { expression: { kind: "literal", value: 1 }, alias: mint("window", 0) },
+        ];
+      }
+      rows.select = rows.select.filter((item) => !hoistMap.has(item.alias));
+      rows.orderBy = rows.orderBy.map((o) => {
+        if (o.expression.kind === "column") {
+          const hoisted = hoistMap.get(o.expression.reference);
+          if (hoisted !== undefined) return { ...o, expression: clonePlanTree(hoisted) };
+        }
+        return o;
+      });
+    }
+  }
   if (rows.joins.some((join) => join.full === true)) {
     throw new TypeError(
       "Correlated scalar or aggregate subqueries with FULL JOIN are not supported",

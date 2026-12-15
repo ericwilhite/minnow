@@ -16967,9 +16967,6 @@ function assembleOrderByExpressionBlock(
       "ORDER BY expressions require a named select list; SELECT * orders by column names only",
     );
   }
-  if (parts.distinct) {
-    throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
-  }
   for (const order of parts.orderBy) {
     if (!orderNeedsHiddenColumn(order.expression, parts)) continue;
     // A bare literal is almost always a SQL ordinal (ORDER BY 2); sorting by a constant would
@@ -17010,6 +17007,9 @@ function assembleOrderByExpressionBlock(
   // Every ordering expression matched a visible select item — no hidden columns, no wrap.
   if (hiddenItems.length === 0) {
     return assembleSelectBlock({ ...parts, orderBy: rewrittenOrder }, nextSequence);
+  }
+  if (parts.distinct) {
+    throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
   }
   // Once hidden columns exist, the visible projection is wrapped in a derived table. Visible
   // output names such as `people.id` are legal result labels but are not legal internal column

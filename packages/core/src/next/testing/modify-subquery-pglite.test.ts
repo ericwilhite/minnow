@@ -5897,6 +5897,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT (SELECT id AS "a.b" FROM qv ORDER BY id LIMIT 1)',
         'SELECT (SELECT id AS "a.b" FROM qv ORDER BY "a.b" LIMIT 1)',
         'SELECT (SELECT id AS "a.b" FROM qv ORDER BY id LIMIT 1) AS x, (SELECT id AS "a.b" FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x',
+        // 15. Aliased DISTINCT ORDER BY & correlated outer ORDER BY on dotted window alias
+        "SELECT DISTINCT id AS x FROM (SELECT 1 AS id) t ORDER BY id",
+        "SELECT DISTINCT id AS x FROM qv ORDER BY id",
+        "SELECT DISTINCT id + 1 AS x FROM qv ORDER BY id + 1",
+        'SELECT (SELECT row_number() OVER () AS "o.id" ORDER BY o.id) FROM (SELECT 1 AS id) o',
+        'SELECT (SELECT row_number() OVER () AS "o.id" ORDER BY o.id) AS x, (SELECT row_number() OVER () AS "o.id" ORDER BY o.id) AS x FROM (SELECT 1 AS id) o ORDER BY x',
+        'SELECT (SELECT row_number() OVER () AS "o.id" ORDER BY "o.id") FROM (SELECT 1 AS id) o',
+        'SELECT (SELECT row_number() OVER () AS "o.id" FROM qv ORDER BY o.id, v LIMIT 1) FROM (SELECT 1 AS id) o',
+        'SELECT (SELECT row_number() OVER () AS "o.id" ORDER BY o.missing) FROM (SELECT 1 AS id) o',
       ];
       for (const sql of queries) {
         await runPair(sql);
