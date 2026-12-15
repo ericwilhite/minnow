@@ -13389,10 +13389,86 @@ function isPredicateSortSafeUncached(expression: Expression, memo: ConstEvalMemo
   }
 }
 
+function expressionHasDivOrMod(expression: Expression): boolean {
+  switch (expression.kind) {
+    case "binary":
+      return (
+        expression.operator === "/" ||
+        expression.operator === "%" ||
+        expressionHasDivOrMod(expression.left) ||
+        expressionHasDivOrMod(expression.right)
+      );
+    case "not":
+      return expressionHasDivOrMod(expression.operand);
+    case "call":
+      return expression.arguments.some(expressionHasDivOrMod);
+    case "condition":
+    case "logical":
+      return expressionHasDivOrMod(expression.left) || expressionHasDivOrMod(expression.right);
+    case "list":
+      return expression.items.some(expressionHasDivOrMod);
+    case "case":
+      return (
+        expression.branches.some(
+          (b) => expressionHasDivOrMod(b.when) || expressionHasDivOrMod(b.then),
+        ) ||
+        (expression.otherwise !== undefined && expressionHasDivOrMod(expression.otherwise))
+      );
+    default:
+      return false;
+  }
+}
+
+function orderFallibleRowPredicates(
+  predicates: readonly Predicate[],
+  memo: ConstEvalMemo,
+): Predicate[] {
+  if (predicates.length <= 1) return [...predicates];
+  const out: Predicate[] = [];
+  let run: Array<{
+    readonly pred: Predicate;
+    readonly index: number;
+    readonly cost: number;
+    readonly fallible: number;
+    readonly hasDivMod: boolean;
+  }> = [];
+  const flush = (): void => {
+    if (run.length > 1 && run.some((item) => item.hasDivMod)) {
+      run.sort((a, b) => a.cost - b.cost || a.fallible - b.fallible || a.index - b.index);
+    }
+    for (const item of run) out.push(item.pred);
+    run = [];
+  };
+  for (let i = 0; i < predicates.length; i++) {
+    const pred = predicates[i];
+    if (pred === undefined) continue;
+    const isBarrier =
+      (!expressionHasColumnOrParam(pred.left) && !expressionHasColumnOrParam(pred.right)) ||
+      expressionHasAnySubquery(pred.left) ||
+      expressionHasAnySubquery(pred.right) ||
+      expressionHasVolatileOrSequenceCall(pred.left) ||
+      expressionHasVolatileOrSequenceCall(pred.right) ||
+      hasConstantErrorCandidate(pred.left, memo) ||
+      hasConstantErrorCandidate(pred.right, memo);
+    if (isBarrier) {
+      flush();
+      out.push(pred);
+    } else {
+      const cost = predicateEvalCost(pred, memo, false);
+      const fallible =
+        isPredicateSortSafe(pred.left, memo) && isPredicateSortSafe(pred.right, memo) ? 0 : 1;
+      const hasDivMod = expressionHasDivOrMod(pred.left) || expressionHasDivOrMod(pred.right);
+      run.push({ pred, index: i, cost, fallible, hasDivMod });
+    }
+  }
+  flush();
+  return out;
+}
+
 /**
  * Promotes predicates with constant errors (`22003`, `22012`, etc.) ahead of row-dependent filters
  * while respecting PostgreSQL's left-to-right `FALSE AND ...` short-circuiting and preserving the
- * relative order of all non-error predicates.
+ * relative order of all non-error predicates (and ordering fallible row runs by PG eval cost).
  */
 function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predicate[] {
   const memo = createConstEvalMemo();
@@ -13409,7 +13485,7 @@ function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predi
       lastErrIndex = i;
     }
   }
-  if (lastErrIndex === -1) return [...predicates];
+  if (lastErrIndex === -1) return orderFallibleRowPredicates(predicates, memo);
   // Promote constant errors together with any preceding zero-column uncertain constants
   // (e.g. `'x' LIKE 'x'`, `2 IN (1, 2)`) in their exact left-to-right SQL order ahead of
   // row-dependent filters, so true constants still reach the error while false ones short-circuit.
@@ -13430,7 +13506,8 @@ function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predi
       rest.push(pred);
     }
   }
-  return promoted.length === 0 ? [...predicates] : [...promoted, ...rest];
+  const orderedRest = orderFallibleRowPredicates(rest, memo);
+  return promoted.length === 0 ? orderedRest : [...promoted, ...orderedRest];
 }
 
 function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[] {
