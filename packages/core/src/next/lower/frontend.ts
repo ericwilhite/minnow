@@ -292,40 +292,54 @@ function lateralMayBeCorrelated(
 ): boolean {
   if (blockReferencesOutside(derived)) return true;
   const inner = transparentProjectionSource(derived)?.inner ?? derived;
-  const localColumns = new Set<string>(inner.select.map((item) => item.alias));
-  for (const src of [inner.base, ...inner.joins]) {
-    const cols =
-      src.derived === undefined &&
-      src.union === undefined &&
-      src.recursive === undefined &&
-      src.windowed === undefined
-        ? columnsOf(src.table)
-        : undefined;
-    if (cols === undefined) return true;
-    for (const col of cols) localColumns.add(col);
-  }
-  const hasUnqualifiedOutside = (expr: Expression): boolean => {
+  const unqualified: string[] = [];
+  const collectUnqualified = (expr: Expression): boolean => {
     if (expr.kind === "column" && !expr.reference.includes(".")) {
-      return !localColumns.has(expr.reference);
+      unqualified.push(expr.reference);
+      return false;
     }
     if (expr.kind === "subquery" || expr.kind === "exists") {
       return blockReferencesOutside(expr.block);
     }
-    return childExpressions(expr).some(hasUnqualifiedOutside);
+    return childExpressions(expr).some(collectUnqualified);
   };
-  return (
-    inner.select.some((item) => hasUnqualifiedOutside(item.expression)) ||
-    inner.predicates.some((p) => hasUnqualifiedOutside(p.left) || hasUnqualifiedOutside(p.right)) ||
+  const hasCorrelatedSubquery =
+    inner.select.some((item) => collectUnqualified(item.expression)) ||
+    inner.predicates.some((p) => collectUnqualified(p.left) || collectUnqualified(p.right)) ||
     inner.joins.some(
       (j) =>
-        (j.on !== undefined && hasUnqualifiedOutside(j.on)) ||
-        hasUnqualifiedOutside(j.left) ||
-        hasUnqualifiedOutside(j.right),
+        (j.on !== undefined && collectUnqualified(j.on)) ||
+        collectUnqualified(j.left) ||
+        collectUnqualified(j.right),
     ) ||
-    inner.groupBy.some(hasUnqualifiedOutside) ||
-    inner.having.some((p) => hasUnqualifiedOutside(p.left) || hasUnqualifiedOutside(p.right)) ||
-    inner.orderBy.some((o) => hasUnqualifiedOutside(o.expression))
-  );
+    inner.groupBy.some(collectUnqualified) ||
+    inner.having.some((p) => collectUnqualified(p.left) || collectUnqualified(p.right)) ||
+    inner.orderBy.some((o) => collectUnqualified(o.expression));
+  if (hasCorrelatedSubquery) return true;
+  if (unqualified.length === 0) return false;
+  const localColumns = new Set<string>(inner.select.map((item) => item.alias));
+  for (const src of [inner.base, ...inner.joins]) {
+    if (src.noFrom === true) continue;
+    let cols: readonly string[] | undefined;
+    if (src.derived !== undefined) {
+      if (!src.derived.select.some((item) => item.expression.kind === "wildcard")) {
+        cols = src.derived.select.map((item) => item.alias);
+      }
+    } else if (src.union !== undefined) {
+      const first = src.union.blocks[0];
+      if (
+        first !== undefined &&
+        !first.select.some((item) => item.expression.kind === "wildcard")
+      ) {
+        cols = first.select.map((item) => item.alias);
+      }
+    } else if (src.recursive === undefined && src.windowed === undefined) {
+      cols = columnsOf(src.table);
+    }
+    if (cols === undefined) return true;
+    for (const col of cols) localColumns.add(col);
+  }
+  return unqualified.some((ref) => !localColumns.has(ref));
 }
 
 function assertNoRankedLateralOverViews(

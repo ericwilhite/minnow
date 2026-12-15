@@ -1293,15 +1293,6 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
       );
     }
     if (
-      ranked &&
-      declaredTypesActive() &&
-      (hasRepeatedOutputAlias(derived) || hasRepeatedOutputAlias(inner))
-    ) {
-      throw new TypeError(
-        "Correlated LATERAL queries with LIMIT or OFFSET are not supported with duplicate output column names",
-      );
-    }
-    if (
       declaredTypesActive() &&
       (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined)
     ) {
@@ -1313,6 +1304,11 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
       if (!isSafeParameterizedLateralBlock(derived, inner)) {
         throw new TypeError(
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
+        );
+      }
+      if (hasRepeatedOutputAlias(derived) || hasRepeatedOutputAlias(inner)) {
+        throw new TypeError(
+          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with duplicate output column names",
         );
       }
     }
@@ -1471,12 +1467,19 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
 
 function hasRepeatedOutputAlias(block: CompiledQuery): boolean {
   const seen = new Set<string>();
+  const pgSeen = new Set<string>();
   for (const item of block.select) {
     if (isMinted(item.alias)) continue;
     const sep = item.alias.indexOf(NUL);
     const base = sep >= 0 ? item.alias.slice(0, sep) : item.alias;
     if (seen.has(base)) return true;
     seen.add(base);
+    // Minnow assigns the internal alias `"expression"` to anonymous non-column items (such as
+    // literals), whereas PostgreSQL names them `"?column?"`. Check both so `AS "?column?", 42`
+    // and `AS expression, 42` are both refused under parameterized LATERAL.
+    const pgName = base === "expression" && item.expression.kind !== "column" ? "?column?" : base;
+    if (pgSeen.has(pgName)) return true;
+    pgSeen.add(pgName);
   }
   return false;
 }
