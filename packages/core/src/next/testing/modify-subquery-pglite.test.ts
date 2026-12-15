@@ -6222,6 +6222,25 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT * FROM (VALUES (1)) p(id) JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY p.id",
         "SELECT * FROM (VALUES (1)) p(id) JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY s.id",
         "SELECT * FROM (VALUES (1)) p(id) LEFT JOIN (VALUES (1::bigint)) s(id) USING (id) GROUP BY p.id",
+        // 31. NULLIF unknown-arg safety & integer functions, C11 AVG(int) numeric cast in merged joins,
+        // duplicate wildcard ORDER BY ambiguity, quoted dotted USING/NATURAL keys, and temporal arithmetic
+        "SELECT * FROM (VALUES (1)) a(id) NATURAL JOIN (SELECT NULLIF(gcd(1, 2), 2::bigint) AS id) b GROUP BY a.id",
+        "SELECT id FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF(ascii(chr(1)), 2::bigint) AS id) b USING (id) GROUP BY a.id",
+        "SELECT id FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF(width_bucket(1, 0, 10, 5), 2::bigint) AS id) b USING (id) GROUP BY a.id",
+        "SELECT (id / 3) * 3 = 1 FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT avg(1) OVER () AS id) b USING (id)",
+        "SELECT (id / 3)::text FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT avg(1::int) OVER (ORDER BY 1) AS id) b USING (id)",
+        "SELECT (id / 3)::text FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT avg(1::int) OVER (ORDER BY 1) + 0 AS id) b USING (id)",
+        "SELECT id / 2 FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT avg(1::bigint) OVER () AS id) b USING (id)",
+        "SELECT (id / 3) * 3 = 1 FROM (VALUES (1::int)) a(id) JOIN (SELECT avg(1::int) OVER () AS id) b USING (id)",
+        'SELECT *, a.* FROM (VALUES (1)) a(id) JOIN (VALUES (1::bigint)) b(id) USING (id) ORDER BY "id"',
+        'SELECT *, a.* FROM (VALUES (1)) a("id") JOIN (VALUES (1::numeric(4,2))) b("id") USING ("id") ORDER BY "id"',
+        'SELECT *, "a.id" FROM (VALUES (1)) a("a.id") LEFT JOIN (VALUES (1::bigint)) b("a.id") USING ("a.id") GROUP BY a."a.id"',
+        'SELECT *, "a.id" FROM (VALUES (1)) a("a.id") LEFT JOIN (VALUES (1::numeric(4,2))) b("a.id") USING ("a.id") GROUP BY a."a.id"',
+        "SELECT id, count(*) FROM (VALUES (DATE '2000-01-01')) a(id) JOIN (SELECT DATE '2000-01-01' + INTERVAL '0 days' AS id) b USING (id) GROUP BY ROLLUP(a.id)",
+        "SELECT (id / 3)::text FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF(DATE '2000-01-02' - DATE '2000-01-01', 2::numeric(4,2)) AS id) b USING (id)",
+        "SELECT id FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF(DATE '2000-01-02' - DATE '2000-01-01', 2::numeric(4,2)) AS id) b USING (id) GROUP BY a.id",
+        "SELECT id FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF('1', 2::bigint) AS id) b USING (id) GROUP BY b.id",
+        "SELECT id FROM (VALUES (1::int)) a(id) JOIN (SELECT NULLIF('1', 2::numeric(4,2)) AS id) b USING (id) GROUP BY b.id",
       ];
       for (const sql of queries) {
         await runPair(sql);
