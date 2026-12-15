@@ -6338,6 +6338,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT length(to_json(1)) AS id) b USING (id) GROUP BY id",
         "SELECT (SELECT id) FROM (VALUES (1)) a(id) JOIN (VALUES (1::bigint)) b(id) USING (id) GROUP BY id",
         "SELECT (SELECT id / 2) FROM (VALUES (1)) a(id) JOIN (VALUES (1.00)) b(id) USING (id)",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT length((SELECT 'a', 'b')) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT length((SELECT CASE WHEN true THEN 'a' ELSE 'b' END)) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT length((SELECT 'a' || 'b')) AS id) b USING (id) GROUP BY id",
       ];
       for (const sql of queries) {
         await runPair(sql);

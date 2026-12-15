@@ -9869,35 +9869,41 @@ function inferMergedExpressionType(
       (t.tag === "int2" || t.tag === "int4" || t.tag === "int8" || t.tag === "numeric");
     const isInt2OrInt4Type = (t: MergedJoinType | undefined): t is MergedJoinType =>
       t !== undefined && (t.tag === "int2" || t.tag === "int4");
-    const isTextOrUnknownExpr = (expr: Expression | undefined, subDepth = 0): boolean => {
+    const isTextOrUnknownExpr = (
+      expr: Expression | undefined,
+      subDepth = 0,
+      ctxBlock: CompiledQuery | undefined = block,
+    ): boolean => {
       if (expr === undefined || subDepth > 8) return false;
       if (isUntypedNullLiteral(expr)) return true;
-      const inferred = inferMergedExpressionType(expr, block, lookupCols, columnTypeOf, depth + 1);
+      const inferred = inferMergedExpressionType(
+        expr,
+        ctxBlock,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
       if (inferred !== undefined) return inferred.tag === "text";
       if (expr.kind === "case") {
-        const branchesOk = expr.branches.every((b) => isTextOrUnknownExpr(b.then, subDepth + 1));
+        const branchesOk = expr.branches.every((b) =>
+          isTextOrUnknownExpr(b.then, subDepth + 1, ctxBlock),
+        );
         const elseOk =
-          expr.otherwise === undefined || isTextOrUnknownExpr(expr.otherwise, subDepth + 1);
+          expr.otherwise === undefined ||
+          isTextOrUnknownExpr(expr.otherwise, subDepth + 1, ctxBlock);
         return branchesOk && elseOk;
       }
       if (expr.kind === "binary" && expr.operator === "||") {
         return (
-          isTextOrUnknownExpr(expr.left, subDepth + 1) ||
-          isTextOrUnknownExpr(expr.right, subDepth + 1)
+          isTextOrUnknownExpr(expr.left, subDepth + 1, ctxBlock) ||
+          isTextOrUnknownExpr(expr.right, subDepth + 1, ctxBlock)
         );
       }
       if (expr.kind === "subquery") {
+        if (expr.block.select.length !== 1) return false;
         const first = expr.block.select[0];
-        if (first === undefined) return false;
-        if (isUntypedNullLiteral(first.expression)) return true;
         return (
-          inferMergedExpressionType(
-            first.expression,
-            expr.block,
-            lookupCols,
-            columnTypeOf,
-            depth + 1,
-          )?.tag === "text"
+          first !== undefined && isTextOrUnknownExpr(first.expression, subDepth + 1, expr.block)
         );
       }
       if (expr.kind === "call") {
@@ -9912,7 +9918,7 @@ function inferMergedExpressionType(
         ) {
           return (
             expr.arguments.length > 0 &&
-            expr.arguments.every((a) => isTextOrUnknownExpr(a, subDepth + 1))
+            expr.arguments.every((a) => isTextOrUnknownExpr(a, subDepth + 1, ctxBlock))
           );
         }
       }
