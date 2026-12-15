@@ -2349,6 +2349,22 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 2) = (v = 10) AND 1 / (id - 1) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE 1 / (id - 1) = 1 AND (id = 2) = (v = 10)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE (id = 2) = (v = 10) AND 1 / (id - 1) = 1) RETURNING v",
+      // R105/R106 cases: PG boolean simplification (OR FALSE/NULL, = TRUE/FALSE, <> FALSE/TRUE,
+      // IS TRUE vs IS NOT DISTINCT FROM, De Morgan) before eval-cost & EC tiebreak (direct & derived).
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND (id + id + 1 = 0 OR FALSE)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id + id + 1 = 0 OR FALSE) AND 1 / (id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE 1 / (id - 1) = 1 AND (id + id + 1 = 0 OR FALSE)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE (id + id + 1 = 0 OR FALSE) AND 1 / (id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND (v = 11 OR id = 2) = TRUE) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (v = 11 OR id = 2) = TRUE AND 1 / (id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE 1 / (id - 1) = 1 AND (v = 11 OR id = 2) = TRUE) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE (v = 11 OR id = 2) = TRUE AND 1 / (id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND (v = 11 OR id = 2) = (1 = 1)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND (id + id + 1 = 3 OR v = 10) = FALSE) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND (id + id + 1 = 0) IS TRUE) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND (id + id + 1 = 0) IS NOT DISTINCT FROM TRUE) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND NOT (v = 10 AND NULL)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND NOT (id + id + 1 = 0 OR NULL)) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(

@@ -947,9 +947,15 @@ function runJoinScopeAndCorrelation(
             if (qualifySingleOwner && localOwners.length === 1) {
               changedReferences.push(expression.reference);
               const expr = currentScope.byColumnExpr.get(expression.reference)?.[0];
-              return expr !== undefined
-                ? clonePlanTree(expr)
-                : { kind: "column", reference: `${localOwners[0] ?? ""}.${expression.reference}` };
+              const replacement: Expression =
+                expr !== undefined
+                  ? clonePlanTree(expr)
+                  : {
+                      kind: "column",
+                      reference: `${localOwners[0] ?? ""}.${expression.reference}`,
+                    };
+              copyJsonCall(expression, replacement);
+              return replacement;
             }
             return expression;
           }
@@ -971,6 +977,7 @@ function runJoinScopeAndCorrelation(
               ...outerScopes.slice(0, index),
             ]);
             changedReferences.push(expression.reference);
+            copyJsonCall(expression, replacement);
             return replacement;
           }
           return expression;
@@ -1970,14 +1977,15 @@ const complementaryOperators = new Map<PredicateOperator, PredicateOperator>([
   ["IS NOT DISTINCT FROM", "IS DISTINCT FROM"],
 ]);
 
-/** Rewrites `NOT x` into an equivalent form without the NOT, or undefined when x has none. */
+/** Rewrites `NOT x` (for an already-normalized `x`) without the NOT, or undefined when none. */
 function negated(expression: Expression): Expression | undefined {
-  if (expression.kind === "not") return simplifyNegations(expression.operand);
+  if (expression.kind === "not") return expression.operand;
   if (expression.kind === "logical") {
     // De Morgan. Both branches must lose their NOT too, or the rewrite trades one for two.
     const left = negated(expression.left);
+    if (left === undefined) return undefined;
     const right = negated(expression.right);
-    if (left === undefined || right === undefined) return undefined;
+    if (right === undefined) return undefined;
     return { kind: "logical", operator: expression.operator === "and" ? "or" : "and", left, right };
   }
   if (expression.kind !== "condition") return undefined;
@@ -1986,8 +1994,6 @@ function negated(expression: Expression): Expression | undefined {
   const rewritten = {
     ...expression,
     operator: complement,
-    left: simplifyNegations(expression.left),
-    right: simplifyNegations(expression.right),
   };
   // next/ names the operator as written in its errors, as PostgreSQL does: side-table marks on
   // the condition and on its left operand, one of which every later rebuild keeps (only under
@@ -1998,16 +2004,16 @@ function negated(expression: Expression): Expression | undefined {
 
 function simplifyNegations(expression: Expression): Expression {
   if (expression.kind === "not") {
-    return (
-      negated(expression.operand) ?? { kind: "not", operand: simplifyNegations(expression.operand) }
-    );
+    const operand = simplifyNegations(expression.operand);
+    return negated(operand) ?? { kind: "not", operand };
   }
   if (expression.kind === "logical" || expression.kind === "condition") {
-    return {
-      ...expression,
-      left: simplifyNegations(expression.left),
-      right: simplifyNegations(expression.right),
-    };
+    const left = simplifyNegations(expression.left);
+    const right = simplifyNegations(expression.right);
+    if (left === expression.left && right === expression.right) return expression;
+    const rewritten = { ...expression, left, right };
+    copyJsonCall(expression, rewritten);
+    return rewritten;
   }
   if (expression.kind === "list") {
     const list: Expression = { kind: "list", items: expression.items.map(simplifyNegations) };
@@ -2037,7 +2043,45 @@ function simplifyNegations(expression: Expression): Expression {
  * WHERE filter applies -- so a comparison inside the wrapper becomes the predicate itself, and an
  * AND inside it becomes separate predicates that each compile their own kernel.
  */
+function isSyntacticallyBooleanConditionOrLogical(expression: Expression): boolean {
+  const inner = unwrapGuardedExpression(expression);
+  return inner.kind === "logical" || inner.kind === "condition" || inner.kind === "not";
+}
+
 function expandPredicate(predicate: Predicate, output: Predicate[]): void {
+  if (predicate.operator === "=" || predicate.operator === "<>" || predicate.operator === "!=") {
+    const rightBool =
+      predicate.right.kind === "literal" && typeof predicate.right.value === "boolean"
+        ? predicate.right.value
+        : undefined;
+    const leftBool =
+      rightBool === undefined &&
+      predicate.left.kind === "literal" &&
+      typeof predicate.left.value === "boolean"
+        ? predicate.left.value
+        : undefined;
+    const boolLiteral = rightBool ?? leftBool;
+    if (boolLiteral !== undefined) {
+      const other = rightBool !== undefined ? predicate.left : predicate.right;
+      const unwrappedOther = unwrapGuardedExpression(other);
+      const isTruthTest =
+        unwrappedOther.kind === "condition" &&
+        (unwrappedOther.operator === "IS NOT DISTINCT FROM" ||
+          unwrappedOther.operator === "IS DISTINCT FROM") &&
+        rewriteSource(unwrappedOther.right) === 1;
+      if (isSyntacticallyBooleanConditionOrLogical(other) && !isTruthTest) {
+        const keepPositive = predicate.operator === "=" ? boolLiteral : !boolLiteral;
+        const simplified = keepPositive
+          ? other
+          : (negated(other) ?? { kind: "not", operand: other });
+        expandPredicate(
+          { left: simplified, operator: "IS TRUE", right: { kind: "literal", value: true } },
+          output,
+        );
+        return;
+      }
+    }
+  }
   if (predicate.operator !== "IS TRUE") {
     output.push(predicate);
     return;
@@ -2065,14 +2109,13 @@ function expandPredicate(predicate: Predicate, output: Predicate[]): void {
 function normalizeBooleanPredicates(block: CompiledQuery): void {
   const expanded: Predicate[] = [];
   for (const predicate of block.predicates) {
-    expandPredicate(
-      {
-        ...predicate,
-        left: simplifyNegations(predicate.left),
-        right: simplifyNegations(predicate.right),
-      },
-      expanded,
-    );
+    const normalized: Predicate = {
+      ...predicate,
+      left: simplifyNegations(predicate.left),
+      right: simplifyNegations(predicate.right),
+    };
+    copyJsonCall(predicate, normalized);
+    expandPredicate(normalized, expanded);
   }
   block.predicates = expanded;
 }
@@ -2405,11 +2448,15 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
       if (replacement === "consumed") continue;
       rewritten.push(replacement ?? predicate);
     }
-    block.predicates = rewritten.map((predicate) => ({
-      ...predicate,
-      left: rewriteCorrelatedExpression(block, predicate.left, scope, nextAlias),
-      right: rewriteCorrelatedExpression(block, predicate.right, scope, nextAlias),
-    }));
+    block.predicates = rewritten.map((predicate) => {
+      const next: Predicate = {
+        ...predicate,
+        left: rewriteCorrelatedExpression(block, predicate.left, scope, nextAlias),
+        right: rewriteCorrelatedExpression(block, predicate.right, scope, nextAlias),
+      };
+      copyJsonCall(predicate, next);
+      return next;
+    });
     const grouped =
       block.groupBy.length > 0 ||
       block.select.some((item) => containsAggregateCall(item.expression));
@@ -6125,6 +6172,10 @@ interface ConstEvalMemo {
   readonly magnitudes: Map<Expression, UnfoldedNumericMagnitude | undefined>;
   /** Memoized unfolded zero-constant detection (division underflow to 0, finite * 0). */
   readonly unfoldedZero: Map<Expression, boolean>;
+  /** Memoized column/parameter/subquery presence for linear-time predicate simplification. */
+  readonly hasColOrParam: Map<Expression, boolean>;
+  /** Memoized boolean-simplified plan-cost expressions indexed by `(atRoot ? 2 : 0) | (negate ? 1 : 0)`. */
+  readonly simplifiedBool: Map<Expression, Array<Expression | undefined>>;
   /** Cumulative estimated digit-work spent folding numeric transcendentals in this pass. */
   mathWorkUsed: number;
 }
@@ -6157,6 +6208,8 @@ function createConstEvalMemo(): ConstEvalMemo {
     mathCache: new Map(),
     magnitudes: new Map(),
     unfoldedZero: new Map(),
+    hasColOrParam: new Map(),
+    simplifiedBool: new Map(),
     mathWorkUsed: 0,
   };
 }
@@ -13066,25 +13119,31 @@ function isConstantNull(expression: Expression, memo?: ConstEvalMemo): boolean {
 }
 
 function isAlwaysFalseOrNullOrBranch(expression: Expression, memo: ConstEvalMemo): boolean {
-  if (expression.kind === "literal") {
-    return expression.value === false || expression.value === null;
+  const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "literal") {
+    return expr.value === false || expr.value === null;
   }
-  if (expression.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expression.operator)) {
-    if (isConstantNull(expression.left, memo) || isConstantNull(expression.right, memo)) {
+  if (!expressionHasColumnOrParam(expr, memo) && !hasConstantErrorCandidate(expr, memo)) {
+    const boolVal = tryEvalConstantBool(expr, memo);
+    if (boolVal === false || boolVal === null) {
       return true;
     }
-    const l = tryEvalSafeConstant(expression.left, memo);
-    const r = tryEvalSafeConstant(expression.right, memo);
+  }
+  if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
+    if (isConstantNull(expr.left, memo) || isConstantNull(expr.right, memo)) {
+      return true;
+    }
+    const l = tryEvalSafeConstant(expr.left, memo);
+    const r = tryEvalSafeConstant(expr.right, memo);
     if (l.ok && r.ok) {
       const cmp = compareConstantValues(l.val, r.val);
       if (cmp !== undefined) {
-        if (expression.operator === "=" && cmp !== 0) return true;
-        if ((expression.operator === "<>" || expression.operator === "!=") && cmp === 0)
-          return true;
-        if (expression.operator === "<" && !(cmp < 0)) return true;
-        if (expression.operator === "<=" && !(cmp <= 0)) return true;
-        if (expression.operator === ">" && !(cmp > 0)) return true;
-        if (expression.operator === ">=" && !(cmp >= 0)) return true;
+        if (expr.operator === "=" && cmp !== 0) return true;
+        if ((expr.operator === "<>" || expr.operator === "!=") && cmp === 0) return true;
+        if (expr.operator === "<" && !(cmp < 0)) return true;
+        if (expr.operator === "<=" && !(cmp <= 0)) return true;
+        if (expr.operator === ">" && !(cmp > 0)) return true;
+        if (expr.operator === ">=" && !(cmp >= 0)) return true;
       }
     }
   }
@@ -13098,6 +13157,152 @@ function collectOrBranches(expression: Expression, out: Expression[]): void {
     return;
   }
   out.push(expression);
+}
+
+function collectAndBranches(expression: Expression, out: Expression[]): void {
+  if (expression.kind === "logical" && expression.operator === "and") {
+    collectAndBranches(expression.left, out);
+    collectAndBranches(expression.right, out);
+    return;
+  }
+  out.push(expression);
+}
+
+function constantBoolForPlanCost(expression: Expression, memo: ConstEvalMemo): boolean | undefined {
+  const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "literal" && typeof expr.value === "boolean") return expr.value;
+  if (!expressionHasColumnOrParam(expr, memo) && !hasConstantErrorCandidate(expr, memo)) {
+    const boolVal = tryEvalConstantBool(expr, memo);
+    if (typeof boolVal === "boolean") return boolVal;
+  }
+  return undefined;
+}
+
+/**
+ * Mirrors PostgreSQL's `eval_const_expressions` boolean simplification (`simplify_boolean_equality`,
+ * `OR FALSE`/`OR NULL`/`AND TRUE` elimination, duplicate OR-branch folding, and `NOT` pushdown)
+ * without mutating the AST, so both `predicateEvalCost` and `predicateEcTieOrder` inspect the exact
+ * same simplified clause shape in linear O(N) time.
+ */
+function simplifyBooleanExprForPlanCost(
+  expression: Expression,
+  memo: ConstEvalMemo,
+  atRoot: boolean,
+  negate = false,
+): Expression {
+  const slot = (atRoot ? 2 : 0) | (negate ? 1 : 0);
+  const bucket = memo.simplifiedBool.get(expression);
+  const cached = bucket?.[slot];
+  if (cached !== undefined) return cached;
+  const computed = simplifyBooleanExprForPlanCostUncached(expression, memo, atRoot, negate);
+  if (bucket !== undefined) {
+    bucket[slot] = computed;
+  } else {
+    const next: Array<Expression | undefined> = [undefined, undefined, undefined, undefined];
+    next[slot] = computed;
+    memo.simplifiedBool.set(expression, next);
+  }
+  return computed;
+}
+
+function simplifyBooleanExprForPlanCostUncached(
+  expression: Expression,
+  memo: ConstEvalMemo,
+  atRoot: boolean,
+  negate: boolean,
+): Expression {
+  const expr = unwrapGuardedExpression(expression);
+  if (expr.kind === "not") {
+    return simplifyBooleanExprForPlanCost(expr.operand, memo, atRoot, !negate);
+  }
+  if (expr.kind === "condition") {
+    if (expr.operator === "=" || expr.operator === "<>" || expr.operator === "!=") {
+      const rightBool = constantBoolForPlanCost(expr.right, memo);
+      const leftBool =
+        rightBool === undefined ? constantBoolForPlanCost(expr.left, memo) : undefined;
+      const boolVal = rightBool ?? leftBool;
+      if (boolVal !== undefined) {
+        const other = rightBool !== undefined ? expr.left : expr.right;
+        const flip = (expr.operator === "=" ? !boolVal : boolVal) !== negate;
+        return simplifyBooleanExprForPlanCost(other, memo, atRoot, flip);
+      }
+    }
+    const left = simplifyBooleanExprForPlanCost(expr.left, memo, false, false);
+    const right = simplifyBooleanExprForPlanCost(expr.right, memo, false, false);
+    const base = left === expr.left && right === expr.right ? expr : { ...expr, left, right };
+    if (!negate) return base;
+    const complement = complementaryOperators.get(base.operator);
+    if (complement !== undefined) return { ...base, operator: complement };
+    return { kind: "not", operand: base };
+  }
+  if (expr.kind === "logical") {
+    // Under negation De Morgan flips OR <-> AND; inside a negated OR, NULL cannot be dropped
+    // (`NOT (x OR NULL)` differs from `NOT x`), whereas the resulting AND preserves `atRoot`.
+    const effectiveOp = negate ? (expr.operator === "or" ? "and" : "or") : expr.operator;
+    const branches: Expression[] = [];
+    if (expr.operator === "or") collectOrBranches(expr, branches);
+    else collectAndBranches(expr, branches);
+    const simplifiedBranches = branches.map((branch) =>
+      simplifyBooleanExprForPlanCost(branch, memo, atRoot, negate),
+    );
+    if (effectiveOp === "or") {
+      const kept = simplifiedBranches.filter((branch) =>
+        atRoot
+          ? !isAlwaysFalseOrNullOrBranch(branch, memo)
+          : constantBoolForPlanCost(branch, memo) !== false,
+      );
+      const firstKept = kept[0];
+      if (firstKept === undefined) return { kind: "literal", value: false };
+      const uniqueKeys = new Set(kept.map((branch) => foldedOrBranchKey(branch, memo)));
+      if (uniqueKeys.size === 1) return firstKept;
+      if (!negate && kept.length === branches.length && kept.every((b, i) => b === branches[i])) {
+        return expr;
+      }
+      let combined = firstKept;
+      for (let i = 1; i < kept.length; i++) {
+        const next = kept[i];
+        if (next !== undefined) {
+          combined = { kind: "logical", operator: "or", left: combined, right: next };
+        }
+      }
+      return combined;
+    }
+    const kept = simplifiedBranches.filter(
+      (branch) => constantBoolForPlanCost(branch, memo) !== true,
+    );
+    const firstKept = kept[0];
+    if (firstKept === undefined) return { kind: "literal", value: true };
+    if (kept.length === 1) return firstKept;
+    if (!negate && kept.length === branches.length && kept.every((b, i) => b === branches[i])) {
+      return expr;
+    }
+    let combined = firstKept;
+    for (let i = 1; i < kept.length; i++) {
+      const next = kept[i];
+      if (next !== undefined) {
+        combined = { kind: "logical", operator: "and", left: combined, right: next };
+      }
+    }
+    return combined;
+  }
+  return negate ? { kind: "not", operand: expr } : expr;
+}
+
+function simplifyPredicateForPlanCost(predicate: Predicate, memo: ConstEvalMemo): Expression {
+  if (predicate.operator === "IS TRUE") {
+    return simplifyBooleanExprForPlanCost(predicate.left, memo, true, false);
+  }
+  return simplifyBooleanExprForPlanCost(
+    {
+      kind: "condition",
+      operator: predicate.operator,
+      left: predicate.left,
+      right: predicate.right,
+    },
+    memo,
+    true,
+    false,
+  );
 }
 
 function foldedConstantKey(val: ConstantValue): string {
@@ -13177,12 +13382,18 @@ function expressionEvalCostUncached(expression: Expression, memo: ConstEvalMemo)
     case "binary":
       return 1 + expressionEvalCost(expr.left, memo) + expressionEvalCost(expr.right, memo);
     case "not":
-      return 1 + expressionEvalCost(expr.operand, memo);
+      return expressionEvalCost(expr.operand, memo);
     case "call":
       return (
         1 + expr.arguments.reduce((sum, argument) => sum + expressionEvalCost(argument, memo), 0)
       );
     case "condition":
+      if (
+        (expr.operator === "IS NOT DISTINCT FROM" || expr.operator === "IS DISTINCT FROM") &&
+        rewriteSource(expr.right) === 1
+      ) {
+        return expressionEvalCost(expr.left, memo);
+      }
       if ((expr.operator === "IN" || expr.operator === "NOT IN") && expr.right.kind === "list") {
         return inListEvalCost(expr.left, expr.right, memo);
       }
@@ -13190,21 +13401,8 @@ function expressionEvalCostUncached(expression: Expression, memo: ConstEvalMemo)
         return 0.5 + expressionEvalCost(expr.left, memo);
       }
       return 1 + expressionEvalCost(expr.left, memo) + expressionEvalCost(expr.right, memo);
-    case "logical": {
-      if (expr.operator === "or") {
-        const branches: Expression[] = [];
-        collectOrBranches(expr, branches);
-        const kept = branches.filter((branch) => !isAlwaysFalseOrNullOrBranch(branch, memo));
-        if (kept.length === 0) return 0;
-        const unique = new Set(kept.map((branch) => foldedOrBranchKey(branch, memo)));
-        if (unique.size === 1) {
-          const only = kept[0];
-          return only === undefined ? 0 : expressionEvalCost(only, memo);
-        }
-        return kept.reduce((sum, branch) => sum + expressionEvalCost(branch, memo), 0);
-      }
+    case "logical":
       return expressionEvalCost(expr.left, memo) + expressionEvalCost(expr.right, memo);
-    }
     case "case":
       return (
         expr.branches.reduce(
@@ -13299,11 +13497,18 @@ function isNeverFalseInPredicate(predicate: Predicate, memo: ConstEvalMemo): boo
   return false;
 }
 
-function expressionHasColumnOrParam(expression: Expression): boolean {
+function expressionHasColumnOrParam(expression: Expression, memo?: ConstEvalMemo): boolean {
+  const cached = memo?.hasColOrParam.get(expression);
+  if (cached !== undefined) return cached;
   const expr = unwrapGuardedExpression(expression);
-  if (expr.kind === "column" || expr.kind === "parameter") return true;
-  if (expr.kind === "subquery" || expr.kind === "exists") return true;
-  return childExpressions(expr).some(expressionHasColumnOrParam);
+  const result =
+    expr.kind === "column" ||
+    expr.kind === "parameter" ||
+    expr.kind === "subquery" ||
+    expr.kind === "exists" ||
+    childExpressions(expr).some((child) => expressionHasColumnOrParam(child, memo));
+  memo?.hasColOrParam.set(expression, result);
+  return result;
 }
 
 /**
@@ -13340,17 +13545,7 @@ function predicateEvalCost(
   ) {
     return -1;
   }
-  if (predicate.operator === "IS TRUE") return expressionEvalCost(predicate.left, memo);
-  if (
-    (predicate.operator === "IN" || predicate.operator === "NOT IN") &&
-    predicate.right.kind === "list"
-  ) {
-    return inListEvalCost(predicate.left, predicate.right, memo);
-  }
-  if (predicate.operator === "IS NULL" || predicate.operator === "IS NOT NULL") {
-    return 0.5 + expressionEvalCost(predicate.left, memo);
-  }
-  return 1 + expressionEvalCost(predicate.left, memo) + expressionEvalCost(predicate.right, memo);
+  return expressionEvalCost(simplifyPredicateForPlanCost(predicate, memo), memo);
 }
 
 function expressionHasDivOrMod(expression: Expression): boolean {
@@ -13387,15 +13582,12 @@ function expressionHasDivOrMod(expression: Expression): boolean {
  * PostgreSQL's `generate_base_implied_equalities` (`equivclass.c`) appends top-level equality
  * (`=`) clauses to `baserestrictinfo` after non-EC clauses (`OR`, `IN`, `>`, `LIKE`, etc.),
  * so on equal `order_qual_clauses` eval-cost ties non-EC clauses precede `=` clauses while
- * ties within the same group preserve original written order.
+ * ties within the same group preserve original written order. Uses the exact same simplified
+ * clause shape as `predicateEvalCost`.
  */
-function predicateEcTieOrder(pred: Predicate): number {
-  if (pred.operator === "=") return 1;
-  if (pred.operator === "IS TRUE") {
-    const inner = unwrapGuardedExpression(pred.left);
-    if (inner.kind === "condition" && inner.operator === "=") return 1;
-  }
-  return 0;
+function predicateEcTieOrder(pred: Predicate, memo: ConstEvalMemo): number {
+  const simplified = simplifyPredicateForPlanCost(pred, memo);
+  return simplified.kind === "condition" && simplified.operator === "=" ? 1 : 0;
 }
 
 function orderFallibleRowPredicates(
@@ -13434,7 +13626,7 @@ function orderFallibleRowPredicates(
       out.push(pred);
     } else {
       const cost = predicateEvalCost(pred, memo, false);
-      const ecTie = predicateEcTieOrder(pred);
+      const ecTie = predicateEcTieOrder(pred, memo);
       const hasDivMod = expressionHasDivOrMod(pred.left) || expressionHasDivOrMod(pred.right);
       run.push({ pred, index: i, cost, ecTie, hasDivMod });
     }
@@ -13526,7 +13718,7 @@ function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[]
         pred,
         index,
         cost,
-        ecTie: cost === -1 ? 0 : predicateEcTieOrder(pred),
+        ecTie: cost === -1 ? 0 : predicateEcTieOrder(pred, memo),
       };
     })
     .sort((a, b) => a.cost - b.cost || a.ecTie - b.ecTie || a.index - b.index)
