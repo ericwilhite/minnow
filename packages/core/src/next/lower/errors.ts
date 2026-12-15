@@ -114,7 +114,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^IDENTITY requires ALWAYS or BY DEFAULT$/u, "42601"],
   [/^Conflicting identity declarations for column /u, "42601"],
   [/column names must be unique/u, "42701"],
-  [/must appear in GROUP BY/u, "42803"],
+  [/must appear in (?:the )?GROUP BY/u, "42803"],
   [/^HAVING conditions must use aggregates, literals, or GROUP BY expressions$/u, "42803"],
   [/^column \S+ does not exist$/u, "42703"],
   [/^column reference \S+ is ambiguous$/u, "42702"],
