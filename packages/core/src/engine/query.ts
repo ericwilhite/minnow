@@ -3808,6 +3808,7 @@ const lateralColumnAliased = new WeakSet();
 const anonymousExpressionItems = new WeakSet();
 const resolvedOrderTargets = new WeakSet();
 const explicitOrderDirections = new WeakSet();
+const unboundedVarcharNodes = new WeakSet();
 const orderVisibleAliases = new WeakMap<object, string>();
 
 export function hasLateralColumnAliases(block: CompiledQuery): boolean {
@@ -3834,6 +3835,10 @@ export function hasExplicitOrderDirection(order: object): boolean {
   return explicitOrderDirections.has(order);
 }
 
+export function isUnboundedVarcharNode(node: object): boolean {
+  return unboundedVarcharNodes.has(node);
+}
+
 export function orderVisibleOriginalAlias(item: SelectItem): string | undefined {
   return orderVisibleAliases.get(item);
 }
@@ -3843,6 +3848,7 @@ function copyLateralColumnAliases(source: object, target: object): void {
   if (anonymousExpressionItems.has(source)) anonymousExpressionItems.add(target);
   if (resolvedOrderTargets.has(source)) resolvedOrderTargets.add(target);
   if (explicitOrderDirections.has(source)) explicitOrderDirections.add(target);
+  if (unboundedVarcharNodes.has(source)) unboundedVarcharNodes.add(target);
   const originalAlias = orderVisibleAliases.get(source);
   if (originalAlias !== undefined) orderVisibleAliases.set(target, originalAlias);
 }
@@ -9919,7 +9925,9 @@ class Parser {
       const colToken = this.#peek();
       const name = this.#identifier();
       columnQuoted.push(colToken.quoted === true);
-      const { serial, ...columnType } = this.#columnType();
+      const parsedColumnType = this.#columnType();
+      const { serial, ...columnType } = parsedColumnType;
+      const columnIsUnboundedVarchar = unboundedVarcharNodes.has(parsedColumnType);
       let nullable = serial !== true;
       let defaultValue: ColumnDefault | undefined =
         serial === true ? { kind: "autoincrement" } : undefined;
@@ -10041,13 +10049,15 @@ class Parser {
         }
         break;
       }
-      columns.push({
+      const colEntry = {
         name,
         ...columnType,
         ...(nullable ? { nullable: true } : {}),
         ...(defaultValue === undefined ? {} : { defaultValue }),
         ...(generatedValue === undefined ? {} : { generatedValue }),
-      });
+      };
+      if (columnIsUnboundedVarchar) unboundedVarcharNodes.add(colEntry);
+      columns.push(colEntry);
       if (!this.#punctuation(",")) break;
     }
     this.#expectPunctuation(")");
@@ -10122,11 +10132,14 @@ class Parser {
     const created: CompiledStatement = {
       kind: "create-table",
       table,
-      columns: columns.map((column) =>
-        column.name === uniqueKey || primaryNames.has(column.name)
-          ? { ...column, nullable: false }
-          : column,
-      ),
+      columns: columns.map((column) => {
+        if (column.name === uniqueKey || primaryNames.has(column.name)) {
+          const updated = { ...column, nullable: false };
+          if (unboundedVarcharNodes.has(column)) unboundedVarcharNodes.add(updated);
+          return updated;
+        }
+        return column;
+      }),
       ...(uniqueKey === undefined ? {} : { uniqueKey }),
       ...(primaryKey === undefined || primaryKey.length < 2
         ? {}
@@ -10548,17 +10561,19 @@ class Parser {
     // also what lets the column be NOT NULL. An expression default (NOW(), nextval) is evaluated
     // per write, so it fills only the rows written afterwards.
     const backfill = defaultValue?.kind === "literal" ? defaultValue.value : undefined;
+    const addedColumn = {
+      name,
+      ...columnType,
+      ...(nullable ? { nullable: true } : {}),
+      ...(defaultValue === undefined ? {} : { defaultValue }),
+      ...(generatedValue === undefined ? {} : { generatedValue }),
+      ...(backfill === undefined ? {} : { backfill }),
+    };
+    if (unboundedVarcharNodes.has(parsedType)) unboundedVarcharNodes.add(addedColumn);
     const added: CompiledStatement = {
       kind: "add-column",
       table,
-      column: {
-        name,
-        ...columnType,
-        ...(nullable ? { nullable: true } : {}),
-        ...(defaultValue === undefined ? {} : { defaultValue }),
-        ...(generatedValue === undefined ? {} : { generatedValue }),
-        ...(backfill === undefined ? {} : { backfill }),
-      },
+      column: addedColumn,
       ...(backfill === undefined ? {} : { allowNonNullableWithBackfill: true }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
@@ -10658,6 +10673,17 @@ class Parser {
     const { value, ...declared } = this.#castTarget();
     if (declared.declaredTypeName !== undefined || declared.declaredLength !== undefined)
       return { kind: "literal", value, ...declared };
+    if (value === "string") {
+      const lit: Extract<Expression, { kind: "literal" }> = { kind: "literal", value };
+      if (recordDeclaredTypes) {
+        const head = this.tokens[start]?.text.toUpperCase();
+        const second = this.tokens[start + 1]?.text.toUpperCase();
+        if (head === "VARCHAR" || (head === "CHARACTER" && second === "VARYING")) {
+          unboundedVarcharNodes.add(lit);
+        }
+      }
+      return lit;
+    }
     if (value !== "datetime") return { kind: "literal", value };
     const words = this.tokens
       .slice(start, this.#index)
@@ -10899,11 +10925,20 @@ class Parser {
       const zoned = word === "TIMESTAMPTZ" || zone === "with";
       return zoned ? { type: mapped } : { type: mapped, withoutTimeZone: true };
     }
-    return {
+    const result = {
       type: mapped,
-      ...(integerTypeNames.has(word) ? { integer: true } : {}),
+      ...(integerTypeNames.has(word) ? { integer: true as const } : {}),
       ...declaredType(word, width, multiWord),
     };
+    if (
+      recordDeclaredTypes &&
+      mapped === "string" &&
+      width === undefined &&
+      (word === "VARCHAR" || (word === "CHARACTER" && multiWord))
+    ) {
+      unboundedVarcharNodes.add(result);
+    }
+    return result;
   }
 
   parseMutation(

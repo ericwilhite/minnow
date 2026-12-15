@@ -2023,7 +2023,10 @@ function replaceOuterReferences(
     predicate.right = rewrite(predicate.right);
   }
   block.groupBy = block.groupBy.map(rewrite);
-  for (const order of block.orderBy) order.expression = rewrite(order.expression);
+  for (const order of block.orderBy) {
+    if (isResolvedOrderTarget(order.expression)) continue;
+    order.expression = rewrite(order.expression);
+  }
   for (const join of block.joins) {
     if (join.alias === alias) continue;
     if (join.on !== undefined) join.on = rewrite(join.on);

@@ -4601,10 +4601,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50)");
       await db.execute('CREATE TABLE qd (id INTEGER PRIMARY KEY, "b.v" INTEGER, v INTEGER)');
       await db.execute("INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2)");
-      await db.execute("CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, vc VARCHAR(10))");
-      await db.execute("INSERT INTO qt VALUES (1, 'hi', 'yo')");
+      await db.execute(
+        "CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, t VARCHAR, vc VARCHAR(10))",
+      );
+      await db.execute("INSERT INTO qt VALUES (1, 'hi', 'abc', 'yo')");
       await pg.exec(
-        "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50); CREATE TABLE qd (id INTEGER PRIMARY KEY, \"b.v\" INTEGER, v INTEGER); INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2); CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, vc VARCHAR(10)); INSERT INTO qt VALUES (1, 'hi', 'yo');",
+        "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50); CREATE TABLE qd (id INTEGER PRIMARY KEY, \"b.v\" INTEGER, v INTEGER); INSERT INTO qd VALUES (1, 20, 1), (2, 10, 2); CREATE TABLE qt (id INTEGER PRIMARY KEY, s TEXT, t VARCHAR, vc VARCHAR(10)); INSERT INTO qt VALUES (1, 'hi', 'abc', 'yo');",
       );
       // Ordinary correlated scalar subquery and uncorrelated LATERAL over views must still work.
       const scalarViewRes = await db.execute(
@@ -4822,6 +4824,41 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         ["SELECT vc AS x, vc::text AS x FROM qt ORDER BY x", []],
         ["SELECT vc AS x, vc::varchar(10) AS x FROM qt ORDER BY x", []],
         [
+          "SELECT a.id AS cnt FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM qv b WHERE b.k = a.id) s ORDER BY cnt LIMIT 1",
+          [],
+        ],
+        [
+          "SELECT a.id AS cnt FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM qv b WHERE b.k = a.id) s ORDER BY 1 LIMIT 1",
+          [],
+        ],
+        [
+          'SELECT a.id AS "b.v" FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS "b.v" FROM qv b WHERE b.k = a.id) s ORDER BY "b.v" LIMIT 1',
+          [],
+        ],
+        [
+          "SELECT a.id AS cnt FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM qv b WHERE b.k = a.id) s ORDER BY s.cnt LIMIT 1",
+          [],
+        ],
+        [
+          'SELECT a.id, s.cnt FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM qv b WHERE b.k = a."id") s ORDER BY a.id',
+          [],
+        ],
+        [
+          'SELECT a.id, s.cnt FROM qv a CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM qv b WHERE b.k = "a".id) s ORDER BY a.id',
+          [],
+        ],
+        ["SELECT s AS x, s::varchar AS x FROM qt ORDER BY x", []],
+        ["SELECT t AS x, t::text AS x FROM qt ORDER BY x", []],
+        ["SELECT t AS x, t::varchar AS x FROM qt ORDER BY x", []],
+        ["SELECT v AS x, v::integer AS x FROM (SELECT v FROM qv) q ORDER BY x", []],
+        ["SELECT v AS x, v::integer AS x FROM qv a(id, k, v) ORDER BY x", []],
+        ["SELECT v + 1 AS x, (v + 1)::integer AS x FROM qv ORDER BY x", []],
+        ["SELECT v::bigint AS x, v::bigint::bigint AS x FROM qv ORDER BY x", []],
+        ["SELECT -0 AS x, 0 AS x ORDER BY x", []],
+        ["SELECT -(-1) AS x, 1 AS x ORDER BY x", []],
+        ["SELECT -(-(-1)) AS x, -1 AS x ORDER BY x", []],
+        ["SELECT -(-1::integer) AS x, 1 AS x ORDER BY x", []],
+        [
           "SELECT * FROM (SELECT 42, 1 AS expression UNION ALL SELECT 43, 0) t ORDER BY expression LIMIT 1",
           [],
         ],
@@ -4886,7 +4923,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         try {
           const r = await db.execute(sql, [...params]);
           minnowTuples = Array.from({ length: r.rowCount }, (_, row) =>
-            Array.from({ length: r.columns.length }, (_, col) => resultCell(r, row, col)),
+            Array.from({ length: r.columns.length }, (_, col) => {
+              const cell = resultCell(r, row, col);
+              return typeof cell === "bigint" ? Number(cell) : cell;
+            }),
           );
         } catch (error) {
           minnowErr = (error as { sqlState?: string }).sqlState ?? "ERR";
