@@ -410,6 +410,12 @@ export function lowerWindowed(
           explicitDir: hasExplicitOrderDirection(o),
           nulls: o.nulls,
         })),
+        analyzedPartition: spec.partitionAliases.map((a) => innerExprs?.[position(a)] ?? a),
+        analyzedOrder: spec.orderAliases.map((o) => ({
+          expr: innerExprs?.[position(o.alias)] ?? o.alias,
+          direction: o.direction,
+          nulls: o.nulls ?? (o.direction === "desc" ? "first" : "last"),
+        })),
         arg: argumentIndex === null ? undefined : (innerExprs?.[argumentIndex] ?? argumentIndex),
         extraArgs: args.slice(argument === null ? 0 : 1),
         frame: spec.frame,

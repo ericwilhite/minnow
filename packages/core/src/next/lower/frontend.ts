@@ -455,13 +455,9 @@ function prepareDecorrelatedOrigins(
     b = mergeJoinColumns(b, columnsOf);
     b = expandSourceColumnAliases(b, columnsOf);
     b = expandNaturalJoins(b, columnsOf);
-    if (blockHasSubqueries(b)) {
-      b = optimizeNativePlan(qualifyCorrelatedReferences(b, front.columns), {
-        resolvedNames: true,
-        tableColumns: front.columns,
-        nested: true,
-      });
-    }
+    // Do NOT re-run optimizeNativePlan here: `b` may contain inner subqueries correlated to a
+    // grandparent scope that is not visible in `b`'s FROM list; `from.ts:applySubquery` already
+    // lowers any remaining correlated subqueries with the full outer scope chain.
     // Wrap `b` as a derived source of a trivial shell so `prepareColumnarShape` runs every
     // shape pass on `b` while skipping `assertTopLevelNamesResolve` on outer correlated columns.
     const shell = parseQuery("SELECT 1");

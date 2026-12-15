@@ -126,9 +126,14 @@ export function canonicalizeRelForOrder(
     return out;
   }
   const out: Record<string, unknown> = {};
+  const isWinOrigin = "__win" in obj;
   for (const [key, entry] of Object.entries(obj)) {
     if (key === "id" && typeof obj.op === "string") continue;
     if (key === "name" && typeof entry === "string" && isMinted(entry)) continue;
+    // Inside separate subqueries, PostgreSQL equal() compares analyzed WindowClauses rather than
+    // raw WindowDef syntax (so `ORDER BY id`, `qv.id`, `"id"`, `id::int`, `id ASC`, `NULLS LAST`
+    // match across subqueries while still remaining distinct within the same query block).
+    if (isWinOrigin && (key === "partition" || key === "order")) continue;
     out[key] = canonicalizeRelForOrder(entry, slotToOuter);
   }
   if (typeof obj.op === "string") {

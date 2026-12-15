@@ -5826,6 +5826,27 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT (SELECT v FROM (SELECT v FROM qv a) d ORDER BY v LIMIT 1) AS x, (SELECT v FROM (SELECT v FROM qv b) d ORDER BY v LIMIT 1) AS x ORDER BY x",
         "SELECT (SELECT v FROM qv ORDER BY v LIMIT 1) AS x, (SELECT v FROM qv qv ORDER BY v LIMIT 1) AS x ORDER BY x",
         "SELECT (SELECT v FROM qv qv ORDER BY v LIMIT 1) AS x, (SELECT v FROM qv qv ORDER BY v LIMIT 1) AS x ORDER BY x",
+        // 8. Grandparent correlations (with and without duplicate aliases and over views)
+        "SELECT (SELECT (SELECT c.id FROM qv c WHERE c.id=o.id) FROM qv b LIMIT 1) FROM qv o ORDER BY o.id",
+        "SELECT (SELECT (SELECT c.id FROM qv c WHERE c.id=o.id) FROM qv b LIMIT 1) AS x, (SELECT (SELECT c.id FROM qv c WHERE c.id=o.id) FROM qv b LIMIT 1) AS x FROM qv o ORDER BY x",
+        "SELECT (SELECT (SELECT c.id FROM vv c WHERE c.id=o.id) FROM vv b LIMIT 1) FROM qv o ORDER BY o.id",
+        "SELECT (SELECT (SELECT c.id FROM vv c WHERE c.id=o.id) FROM vv b LIMIT 1) AS x, (SELECT (SELECT c.id FROM vv c WHERE c.id=o.id) FROM vv b LIMIT 1) AS x FROM qv o ORDER BY x",
+        // 9. Window specs inside separate scalar subqueries (analyzed WindowClause) vs same-block (raw WindowDef)
+        "SELECT (SELECT row_number() OVER (ORDER BY id) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY qv.id) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        'SELECT (SELECT row_number() OVER (ORDER BY id) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY "id") FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x',
+        "SELECT (SELECT row_number() OVER (ORDER BY id) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY id::int) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (ORDER BY id) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY id ASC) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (ORDER BY id) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY id NULLS LAST) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (PARTITION BY id ORDER BY v) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (PARTITION BY qv.id ORDER BY qv.v) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (ORDER BY id) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY id DESC) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (ORDER BY id) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY v) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (ORDER BY id::int) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY id::bigint) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (ORDER BY id) FROM qv ORDER BY id LIMIT 1) AS x, (SELECT row_number() OVER (ORDER BY id + 0) FROM qv ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY qv.id) AS x FROM qv ORDER BY x",
+        'SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY "id") AS x FROM qv ORDER BY x',
+        "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY id::int) AS x FROM qv ORDER BY x",
+        "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY id ASC) AS x FROM qv ORDER BY x",
+        "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY id NULLS LAST) AS x FROM qv ORDER BY x",
       ];
       for (const sql of queries) {
         await runPair(sql);
