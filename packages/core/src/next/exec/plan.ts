@@ -7118,13 +7118,25 @@ function runPureConstantValidation(
           foldExpr(expr, owner);
           collectExprColumns(expr, childUsed);
         }
-        // Only keep `inExists` across a column-passthrough projection wrapping this query's own
-        // DISTINCT / GROUP BY (`aggregate`/`distinct`); an ORDER BY (`sort`) below a `project`
-        // belongs to a nested derived table (a block's own ORDER BY sits above its `project`).
+        // Only keep `inExists` across a synthetic hidden-sort-column trimmer wrapping this block's
+        // own `sort` (emitted by engine/query.ts `mint("order", ...)` or lower/query.ts `hiddenTrim`),
+        // or a column-passthrough projection wrapping this block's own DISTINCT / GROUP BY.
+        // A regular `project` above `sort` belongs to an outer SELECT over a nested derived table.
+        const isHiddenSortTrim =
+          node.input.op === "sort" &&
+          (node.hiddenTrim === true ||
+            (node.exprs.length < node.input.output.length &&
+              node.exprs.every((e, i) => e.op === "column" && e.index === i) &&
+              node.input.output
+                .slice(node.exprs.length)
+                .every(
+                  (col) => col.name.startsWith("\0order ") || col.name.startsWith("\0sort "),
+                )));
         const nextInExists =
           inExists &&
-          (node.input.op === "aggregate" || node.input.op === "distinct") &&
-          node.exprs.every((e) => e.op === "column");
+          (isHiddenSortTrim ||
+            ((node.input.op === "aggregate" || node.input.op === "distinct") &&
+              node.exprs.every((e) => e.op === "column")));
         walkRel(node.input, owner, childUsed, nextInExists);
         return;
       }
@@ -7163,7 +7175,11 @@ function runPureConstantValidation(
         walkRel(node.input, owner, null, false);
         return;
       case "sort": {
-        if (inExists && node.offset !== null) {
+        if (
+          inExists &&
+          (node.offset !== null ||
+            (node.limit !== null && node.limit.kind === "const" && node.limit.value === 0))
+        ) {
           for (const k of node.keys) foldExpr(k.expr, owner);
           walkRel(node.input, owner, null, false);
           return;
@@ -7227,7 +7243,11 @@ function runPureConstantValidation(
         }
         return;
       case "limit":
-        if (inExists && node.offset !== null) {
+        if (
+          inExists &&
+          (node.offset !== null ||
+            (node.limit !== null && node.limit.kind === "const" && node.limit.value === 0))
+        ) {
           walkRel(node.input, owner, null, false);
           return;
         }

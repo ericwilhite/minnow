@@ -1051,6 +1051,7 @@ export function lowerBlock(
         id: builder.id(),
         input: current.rel,
         exprs: visible.map((col, index) => column(index, col.type)),
+        hiddenTrim: true,
         output: outputColumns(visible),
       },
       columns: visible,

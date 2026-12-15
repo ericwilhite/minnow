@@ -2846,79 +2846,188 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
     const colId = scan.columns[idx];
     return colId !== undefined && uniqueColIds.has(colId);
   };
-  const conjuncts: ScalarExpr[] = [];
-  const collect = (expr: ScalarExpr): void => {
-    if (expr.op === "and") {
-      for (const arg of expr.args) collect(arg);
-    } else {
-      conjuncts.push(expr);
+  const negateCompare = (
+    cmp: "=" | "<>" | "<" | "<=" | ">" | ">=",
+  ): "=" | "<>" | "<" | "<=" | ">" | ">=" => {
+    switch (cmp) {
+      case "=":
+        return "<>";
+      case "<>":
+        return "=";
+      case "<":
+        return ">=";
+      case "<=":
+        return ">";
+      case ">":
+        return "<=";
+      case ">=":
+        return "<";
     }
   };
-  for (const f of filters) collect(f);
-  // Track per-column lower/upper range bounds to match PostgreSQL's DEFAULT_RANGE_INEQ_SEL (0.005)
-  // for two-sided ranges (`v > a AND v < b` / `BETWEEN`).
-  const lowerBoundCols = new Set<number>();
-  const upperBoundCols = new Set<number>();
-  const rangeExprs = new Map<ScalarExpr, { readonly col: number; readonly dir: "lo" | "hi" }>();
-  for (const expr of conjuncts) {
-    if (expr.op !== "compare") continue;
-    const lc = colIndexOf(expr.left);
-    const rc = colIndexOf(expr.right);
-    if (lc !== null && rc === null) {
-      if (expr.cmp === ">" || expr.cmp === ">=") {
-        lowerBoundCols.add(lc);
-        rangeExprs.set(expr, { col: lc, dir: "lo" });
-      } else if (expr.cmp === "<" || expr.cmp === "<=") {
-        upperBoundCols.add(lc);
-        rangeExprs.set(expr, { col: lc, dir: "hi" });
-      }
-    } else if (rc !== null && lc === null) {
-      if (expr.cmp === "<" || expr.cmp === "<=") {
-        lowerBoundCols.add(rc);
-        rangeExprs.set(expr, { col: rc, dir: "lo" });
-      } else if (expr.cmp === ">" || expr.cmp === ">=") {
-        upperBoundCols.add(rc);
-        rangeExprs.set(expr, { col: rc, dir: "hi" });
-      }
+  const boolLiteralValue = (expr: ScalarExpr): boolean | null => {
+    if (
+      expr.op === "literal" &&
+      expr.value.validity === null &&
+      expr.value.data.layout === "bool"
+    ) {
+      return expr.value.data.values[0] !== 0;
     }
-  }
-  const pairedRangeCols = new Set<number>();
-  for (const col of lowerBoundCols) {
-    if (upperBoundCols.has(col)) pairedRangeCols.add(col);
-  }
-  const consumedPairedLo = new Set<number>();
-  const consumedPairedHi = new Set<number>();
-  let sel = 1;
-  for (const expr of conjuncts) {
-    const rangeInfo = rangeExprs.get(expr);
-    if (rangeInfo !== undefined && pairedRangeCols.has(rangeInfo.col)) {
-      if (rangeInfo.dir === "lo" && !consumedPairedLo.has(rangeInfo.col)) {
-        consumedPairedLo.add(rangeInfo.col);
-        sel *= DEFAULT_RANGE_INEQ_SEL;
+    return null;
+  };
+  const normalizeExpr = (expr: ScalarExpr): ScalarExpr => {
+    let cur = expr;
+    let negated = false;
+    for (;;) {
+      if (cur.op === "not") {
+        negated = !negated;
+        cur = cur.arg;
         continue;
       }
-      if (rangeInfo.dir === "hi" && !consumedPairedHi.has(rangeInfo.col)) {
-        consumedPairedHi.add(rangeInfo.col);
-        continue;
+      // Unwrap `IS [NOT] DISTINCT FROM TRUE/FALSE` wrappers emitted by `asBool` for OR/CASE/etc.
+      if (
+        cur.op === "distinctFrom" &&
+        cur.left.type.kind === "bool" &&
+        cur.right.type.kind === "bool"
+      ) {
+        const rb = boolLiteralValue(cur.right);
+        const lb = rb === null ? boolLiteralValue(cur.left) : null;
+        const boolVal = rb ?? lb;
+        if (boolVal !== null) {
+          const inner = rb !== null ? cur.left : cur.right;
+          if (cur.negated !== boolVal) negated = !negated;
+          cur = inner;
+          continue;
+        }
       }
+      break;
     }
-    if (expr.op === "compare") {
-      if (expr.cmp === "=") {
-        const lc = colIndexOf(expr.left);
-        const rc = colIndexOf(expr.right);
-        sel *= isUniqueCol(lc) || isUniqueCol(rc) ? 1 / PG_DEFAULT_ROWS : DEFAULT_EQ_SEL;
-      } else if (expr.cmp === "<>") {
-        sel *= 1 - DEFAULT_EQ_SEL;
+    if (!negated) return cur;
+    if (cur.op === "compare") return { ...cur, cmp: negateCompare(cur.cmp) };
+    if (
+      cur.op === "isNull" ||
+      cur.op === "inList" ||
+      cur.op === "distinctFrom" ||
+      cur.op === "like"
+    )
+      return { ...cur, negated: !cur.negated };
+    return { op: "not", arg: cur, type: expr.type };
+  };
+  const DEFAULT_UNK_SEL = 0.005;
+  const DEFAULT_MATCH_SEL = 0.005;
+  const DEFAULT_BOOL_SEL = 0.5;
+  const estimateClauseSel = (raw: ScalarExpr): number => {
+    const expr = normalizeExpr(raw);
+    switch (expr.op) {
+      case "and":
+        return estimateAndSel(expr.args);
+      case "or": {
+        let complement = 1;
+        for (const arg of expr.args) complement *= 1 - estimateClauseSel(arg);
+        return 1 - complement;
+      }
+      case "not":
+        return 1 - estimateClauseSel(expr.arg);
+      case "compare": {
+        const eqSel =
+          isUniqueCol(colIndexOf(expr.left)) || isUniqueCol(colIndexOf(expr.right))
+            ? 1 / PG_DEFAULT_ROWS
+            : DEFAULT_EQ_SEL;
+        if (expr.cmp === "=") return eqSel;
+        if (expr.cmp === "<>") return 1 - eqSel;
+        return DEFAULT_INEQ_SEL;
+      }
+      case "distinctFrom": {
+        const eqSel =
+          isUniqueCol(colIndexOf(expr.left)) || isUniqueCol(colIndexOf(expr.right))
+            ? 1 / PG_DEFAULT_ROWS
+            : DEFAULT_EQ_SEL;
+        return expr.negated ? eqSel : 1 - eqSel;
+      }
+      case "isNull":
+        return expr.negated ? 1 - DEFAULT_UNK_SEL : DEFAULT_UNK_SEL;
+      case "inList": {
+        const eqSel = isUniqueCol(colIndexOf(expr.arg)) ? 1 / PG_DEFAULT_ROWS : DEFAULT_EQ_SEL;
+        const noneMatch = Math.pow(1 - eqSel, expr.list.length);
+        return expr.negated ? noneMatch : 1 - noneMatch;
+      }
+      case "like": {
+        let leadingWildcard = false;
+        if (
+          expr.pattern.op === "literal" &&
+          expr.pattern.value.validity === null &&
+          expr.pattern.value.data.layout === "varlen"
+        ) {
+          const start = expr.pattern.value.data.offsets[0] ?? 0;
+          const end = expr.pattern.value.data.offsets[1] ?? start;
+          leadingWildcard = end > start && expr.pattern.value.data.bytes[start] === 0x25;
+        }
+        const matchSel = leadingWildcard ? 1 : DEFAULT_MATCH_SEL;
+        return expr.negated ? 1 - matchSel : matchSel;
+      }
+      case "literal":
+        return expr.value.validity === null &&
+          expr.value.data.layout === "bool" &&
+          expr.value.data.values[0] !== 0
+          ? 1
+          : 0;
+      default:
+        return DEFAULT_BOOL_SEL;
+    }
+  };
+  const estimateAndSel = (roots: readonly ScalarExpr[]): number => {
+    const conjuncts: ScalarExpr[] = [];
+    const collect = (raw: ScalarExpr): void => {
+      const expr = normalizeExpr(raw);
+      if (expr.op === "and") {
+        for (const arg of expr.args) collect(arg);
       } else {
-        sel *= DEFAULT_INEQ_SEL;
+        conjuncts.push(expr);
       }
-    } else if (expr.op === "inList") {
-      sel *= Math.min(1, Math.max(1, expr.list.length) * DEFAULT_EQ_SEL);
-    } else {
-      sel *= DEFAULT_INEQ_SEL;
+    };
+    for (const root of roots) collect(root);
+    // Match PostgreSQL's `clauselist_selectivity_ext` RangeQuery grouping: all lower/upper bounds
+    // on the same column combine into one range selectivity (`DEFAULT_RANGE_INEQ_SEL` when both
+    // sides are bounded, `DEFAULT_INEQ_SEL` when only one direction is bounded).
+    const lowerBoundCols = new Set<number>();
+    const upperBoundCols = new Set<number>();
+    const rangeExprs = new Set<ScalarExpr>();
+    for (const expr of conjuncts) {
+      if (expr.op !== "compare") continue;
+      const lc = colIndexOf(expr.left);
+      const rc = colIndexOf(expr.right);
+      if (lc !== null && rc === null) {
+        if (expr.cmp === ">" || expr.cmp === ">=") {
+          lowerBoundCols.add(lc);
+          rangeExprs.add(expr);
+        } else if (expr.cmp === "<" || expr.cmp === "<=") {
+          upperBoundCols.add(lc);
+          rangeExprs.add(expr);
+        }
+      } else if (rc !== null && lc === null) {
+        if (expr.cmp === "<" || expr.cmp === "<=") {
+          lowerBoundCols.add(rc);
+          rangeExprs.add(expr);
+        } else if (expr.cmp === ">" || expr.cmp === ">=") {
+          upperBoundCols.add(rc);
+          rangeExprs.add(expr);
+        }
+      }
     }
-  }
-  return Math.round(PG_DEFAULT_ROWS * sel) > 1;
+    let sel = 1;
+    const boundedCols = new Set<number>([...lowerBoundCols, ...upperBoundCols]);
+    for (const col of boundedCols) {
+      sel *=
+        lowerBoundCols.has(col) && upperBoundCols.has(col)
+          ? DEFAULT_RANGE_INEQ_SEL
+          : DEFAULT_INEQ_SEL;
+    }
+    for (const expr of conjuncts) {
+      if (rangeExprs.has(expr)) continue;
+      sel *= estimateClauseSel(expr);
+    }
+    return sel;
+  };
+  return Math.round(PG_DEFAULT_ROWS * estimateAndSel(filters)) > 1;
 }
 
 function minSourceOf(sources: ReadonlySet<number>): number {

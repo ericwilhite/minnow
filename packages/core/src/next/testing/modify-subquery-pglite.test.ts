@@ -2304,6 +2304,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v > 0 AND b.v < 20 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v BETWEEN 0 AND 20 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (10, 11) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      // R96 cases: redundant same-direction bounds, NOT IN, IS NOT NULL, and negated ranges.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v < 20 AND b.v < 30 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v NOT IN (3, 4) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v IS NOT NULL AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND NOT (b.v < 1) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND NOT (b.v >= 20) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v > 0 OR b.v < 0) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND (CASE WHEN b.v > 0 THEN TRUE ELSE FALSE END) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2583,6 +2592,35 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [
         true,
         "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t WHERE FALSE ORDER BY 1) RETURNING v",
+      ],
+      // R96 cases: direct EXISTS hidden ORDER BY expression, derived hidden ORDER BY, and LIMIT 0.
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT 1 FROM t WHERE FALSE ORDER BY 1 / 0) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT 1 FROM t WHERE FALSE ORDER BY 1 / 0 LIMIT 1) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT x FROM (SELECT 1 AS x FROM t WHERE FALSE ORDER BY 1 / 0) u) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t WHERE FALSE LIMIT 0) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > 1 AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v NOT IN (3, 4) AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v IS NOT NULL AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
       ],
     ] as const) {
       await pg.exec(

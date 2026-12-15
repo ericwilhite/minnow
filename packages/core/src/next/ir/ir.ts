@@ -321,6 +321,8 @@ export type Rel =
       readonly op: "project";
       readonly input: Rel;
       readonly exprs: readonly ScalarExpr[];
+      /** Internal: synthetic projection trimming hidden ORDER BY columns for this query block. */
+      readonly hiddenTrim?: true;
     })
   | (RelBase & {
       readonly op: "join";
