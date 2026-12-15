@@ -53,6 +53,7 @@ import {
   isAggregateCall,
   isAnonymousExpressionItem,
   isCommaJoinBoundary,
+  isResolvedOrderTarget,
   joinLeftAliasesOf,
   mapChildExpressions,
   mergedJoinColumnsOf,
@@ -1847,15 +1848,37 @@ function rankLateralRows(
   // "(order n)" projections included) ranks on that column; any other term projects as a
   // hidden column of its own.
   const selectAliases = new Set(inner.select.map((item) => item.alias));
+  const baseAlias = (alias: string): string => {
+    const sep = alias.indexOf(NUL);
+    return sep > 0 ? alias.slice(0, sep) : alias;
+  };
   const orderAliases = inner.orderBy.map((order, index) => {
-    if (order.expression.kind === "column") {
-      const idSource = identifierSource(order.expression);
-      const isUnqualified =
-        idSource !== undefined
-          ? idSource.parts.length === 1
-          : !order.expression.reference.includes(".");
-      if (isUnqualified && selectAliases.has(order.expression.reference)) {
-        return order.expression.reference;
+    const orderExpr = order.expression;
+    if (orderExpr.kind === "column") {
+      if (isResolvedOrderTarget(orderExpr) || isMinted(orderExpr.reference)) {
+        if (selectAliases.has(orderExpr.reference)) {
+          return orderExpr.reference;
+        }
+      } else {
+        const idSource = identifierSource(orderExpr);
+        const isUnqualified =
+          idSource !== undefined ? idSource.parts.length === 1 : !orderExpr.reference.includes(".");
+        if (isUnqualified) {
+          const matches = inner.select.filter(
+            (item) =>
+              !isAnonymousExpressionItem(item) && baseAlias(item.alias) === orderExpr.reference,
+          );
+          if (matches.length === 1 && matches[0] !== undefined) {
+            return matches[0].alias;
+          }
+          if (matches.length > 1 && matches[0] !== undefined) {
+            const firstIdentity = encodeQueryIdentity(matches[0].expression);
+            if (matches.every((item) => encodeQueryIdentity(item.expression) === firstIdentity)) {
+              return matches[0].alias;
+            }
+            throw new TypeError(`ORDER BY "${orderExpr.reference}" is ambiguous`);
+          }
+        }
       }
     }
     const alias = mint("lateral order", sequence, index + 1);

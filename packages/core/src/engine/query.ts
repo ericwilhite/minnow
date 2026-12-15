@@ -3805,6 +3805,7 @@ function copyMergedJoinColumns(source: object, target: object): void {
 
 const lateralColumnAliased = new WeakSet();
 const anonymousExpressionItems = new WeakSet();
+const resolvedOrderTargets = new WeakSet();
 
 export function hasLateralColumnAliases(block: CompiledQuery): boolean {
   return lateralColumnAliased.has(block);
@@ -3814,9 +3815,14 @@ export function isAnonymousExpressionItem(item: SelectItem): boolean {
   return anonymousExpressionItems.has(item);
 }
 
+export function isResolvedOrderTarget(expression: Expression): boolean {
+  return resolvedOrderTargets.has(expression);
+}
+
 function copyLateralColumnAliases(source: object, target: object): void {
   if (lateralColumnAliased.has(source)) lateralColumnAliased.add(target);
   if (anonymousExpressionItems.has(source)) anonymousExpressionItems.add(target);
+  if (resolvedOrderTargets.has(source)) resolvedOrderTargets.add(target);
 }
 
 export function clonePlanRoot<T>(value: T): T {
@@ -6625,11 +6631,22 @@ export function foldIdentifierCase(
     };
     // An ORDER BY name that is an output alias keeps that meaning, as it does in PostgreSQL:
     // `LOWER(name) AS NAME … ORDER BY NAME` orders by the alias, not the folded column.
-    const aliases = new Set(block.select.map((item) => item.alias));
+    const aliases = new Set(
+      block.select
+        .filter((item) => !isAnonymousExpressionItem(item))
+        .map((item) => {
+          const sep = item.alias.indexOf(NUL);
+          return sep > 0 ? item.alias.slice(0, sep) : item.alias;
+        }),
+    );
     const orderByAliases = new Set(
       block.orderBy
         .map((order) => order.expression)
-        .filter((expression) => expression.kind === "column" && aliases.has(expression.reference)),
+        .filter(
+          (expression) =>
+            expression.kind === "column" &&
+            (isResolvedOrderTarget(expression) || aliases.has(expression.reference)),
+        ),
     );
     // A bare column's written spelling, so an implicit output name can follow the fold.
     const writtenNames = block.select.map((item) =>
@@ -15038,7 +15055,12 @@ function resolveOrderByOrdinals(
     if (item === undefined) {
       throw new TypeError(`ORDER BY ordinal is out of range: ${String(ordinal)}`);
     }
-    return { ...order, expression: { kind: "column" as const, reference: item.alias } };
+    const expression: Expression = { kind: "column", reference: item.alias };
+    resolvedOrderTargets.add(expression);
+    if (item.alias.includes(".")) {
+      rememberIdentifierSource(expression, [item.alias], [true]);
+    }
+    return { ...order, expression };
   });
 }
 
@@ -15077,18 +15099,26 @@ function resolveOrderQualifiers(
   return orderBy.map((order) => {
     const expression = order.expression;
     if (expression.kind !== "column") return order;
+    if (isResolvedOrderTarget(expression)) return order;
+    if (identifierSource(expression)?.parts.length === 1) return order;
     const separator = expression.reference.indexOf(".");
     if (separator === -1) return order;
     // A selected column referenced exactly as written orders by that output column: a wildcard
     // expansion reads `p.name` but names the output `name`.
     const exact = select.find(
       (item) =>
-        item.expression.kind === "column" && item.expression.reference === expression.reference,
+        item.expression.kind === "column" &&
+        identifierSource(item.expression)?.parts.length !== 1 &&
+        item.expression.reference === expression.reference,
     );
     if (exact !== undefined) {
-      return exact.alias === expression.reference
-        ? order
-        : { ...order, expression: { kind: "column", reference: exact.alias } };
+      if (exact.alias === expression.reference) return order;
+      const rewritten: Expression = { kind: "column", reference: exact.alias };
+      resolvedOrderTargets.add(rewritten);
+      if (exact.alias.includes(".")) {
+        rememberIdentifierSource(rewritten, [exact.alias], [true]);
+      }
+      return { ...order, expression: rewritten };
     }
     const qualifier = expression.reference.slice(0, separator);
     const column = expression.reference.slice(separator + 1);
@@ -15102,7 +15132,12 @@ function resolveOrderQualifiers(
     );
     const match = matches.length === 1 ? matches[0] : undefined;
     if (match === undefined) return order;
-    return { ...order, expression: { kind: "column", reference: match.alias } };
+    const rewritten: Expression = { kind: "column", reference: match.alias };
+    resolvedOrderTargets.add(rewritten);
+    if (match.alias.includes(".")) {
+      rememberIdentifierSource(rewritten, [match.alias], [true]);
+    }
+    return { ...order, expression: rewritten };
   });
 }
 
@@ -16754,14 +16789,29 @@ export function compoundSelectBlock(
 function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts): boolean {
   if (expression.kind !== "column") return true;
   if (parts.select.some((item) => item.expression.kind === "wildcard")) return false;
+  if (isResolvedOrderTarget(expression)) return false;
   const reference = expression.reference;
+  if (isMinted(reference)) {
+    return !parts.select.some((item) => item.alias === reference);
+  }
+  const idSource = identifierSource(expression);
+  const isUnqualified =
+    idSource !== undefined ? idSource.parts.length === 1 : !reference.includes(".");
   // An output alias answers only an unqualified name: `ORDER BY c.id` under
   // `SELECT o.id, c.name` sorts by c's column, not by the output named `id` (PostgreSQL).
-  return !parts.select.some(
-    (item) =>
-      item.alias === reference ||
-      (item.expression.kind === "column" && item.expression.reference === reference),
-  );
+  return !parts.select.some((item) => {
+    if (isUnqualified) {
+      if (isAnonymousExpressionItem(item)) return false;
+      const sep = item.alias.indexOf(NUL);
+      const base = sep > 0 ? item.alias.slice(0, sep) : item.alias;
+      return base === reference;
+    }
+    return (
+      item.expression.kind === "column" &&
+      identifierSource(item.expression)?.parts.length !== 1 &&
+      item.expression.reference === reference
+    );
+  });
 }
 
 function assembleOrderByExpressionBlock(
@@ -16792,9 +16842,14 @@ function assembleOrderByExpressionBlock(
     if (!orderNeedsHiddenColumn(order.expression, parts)) return order;
     const existingAlias = selectSignatures.get(encodeQueryIdentity(order.expression));
     if (existingAlias !== undefined) {
+      const rewritten: Expression = { kind: "column", reference: existingAlias };
+      resolvedOrderTargets.add(rewritten);
+      if (existingAlias.includes(".")) {
+        rememberIdentifierSource(rewritten, [existingAlias], [true]);
+      }
       return {
         ...order,
-        expression: { kind: "column", reference: existingAlias } satisfies Expression,
+        expression: rewritten,
       };
     }
     const alias = mint("order", hiddenItems.length + 1);
@@ -16823,13 +16878,54 @@ function assembleOrderByExpressionBlock(
     ),
   );
   const innerOrder = rewrittenOrder.map((order) => {
-    if (order.expression.kind !== "column" || order.expression.reference.includes(".")) {
-      return order;
+    const orderExpr = order.expression;
+    if (orderExpr.kind !== "column") return order;
+    if (isResolvedOrderTarget(orderExpr) || isMinted(orderExpr.reference)) {
+      const alias = visibleAlias.get(orderExpr.reference);
+      if (alias === undefined || alias === orderExpr.reference) return order;
+      const rewritten: Expression = { kind: "column", reference: alias };
+      resolvedOrderTargets.add(rewritten);
+      return { ...order, expression: rewritten };
     }
-    const alias = visibleAlias.get(order.expression.reference);
-    return alias === undefined
-      ? order
-      : { ...order, expression: { kind: "column" as const, reference: alias } };
+    const idSource = identifierSource(orderExpr);
+    const isUnqualified =
+      idSource !== undefined ? idSource.parts.length === 1 : !orderExpr.reference.includes(".");
+    if (!isUnqualified) return order;
+    const matchIndices: number[] = [];
+    for (let i = 0; i < parts.select.length; i++) {
+      const item = parts.select[i];
+      if (item === undefined || isAnonymousExpressionItem(item)) continue;
+      const sep = item.alias.indexOf(NUL);
+      const base = sep > 0 ? item.alias.slice(0, sep) : item.alias;
+      if (base === orderExpr.reference) matchIndices.push(i);
+    }
+    if (matchIndices.length === 1 && matchIndices[0] !== undefined) {
+      const alias = visibleInner[matchIndices[0]]?.alias;
+      if (alias === undefined || alias === orderExpr.reference) return order;
+      const rewritten: Expression = { kind: "column", reference: alias };
+      resolvedOrderTargets.add(rewritten);
+      return { ...order, expression: rewritten };
+    }
+    if (
+      matchIndices.length > 1 &&
+      matchIndices[0] !== undefined &&
+      matchIndices.some((i) => parts.select[i]?.alias.includes(".") === true)
+    ) {
+      const firstExpr = parts.select[matchIndices[0]]?.expression;
+      const firstId = encodeQueryIdentity(firstExpr);
+      const allSame = matchIndices.every(
+        (i) => encodeQueryIdentity(parts.select[i]?.expression) === firstId,
+      );
+      if (!allSame) {
+        throw new TypeError(`ORDER BY "${orderExpr.reference}" is ambiguous`);
+      }
+      const alias = visibleInner[matchIndices[0]]?.alias;
+      if (alias === undefined) return order;
+      const rewritten: Expression = { kind: "column", reference: alias };
+      resolvedOrderTargets.add(rewritten);
+      return { ...order, expression: rewritten };
+    }
+    return order;
   });
   const inner = assembleSelectBlock(
     { ...parts, select: [...visibleInner, ...hiddenItems], orderBy: innerOrder },

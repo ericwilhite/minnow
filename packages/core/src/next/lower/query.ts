@@ -5,14 +5,25 @@
  *
  * The FROM clause (sources, joins and their order, subqueries) is lower/from.ts.
  */
-import { mint } from "../../engine/minted-names.js";
+import { isMinted, mint, NUL } from "../../engine/minted-names.js";
+import { identifierSource } from "../../engine/identifier-sources.js";
 import { strongestRowLock } from "../../engine/row-locking.js";
-import { rowOutputName, jsonCallSource, rewriteSource } from "../../engine/json-call-sources.js";
+import {
+  rowFieldSource,
+  rowOutputName,
+  jsonCallSource,
+  rewriteSource,
+} from "../../engine/json-call-sources.js";
 import { needsTypeAnalysis } from "../../engine/catalog-ddl-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
-import { discardedExistsOf, isAggregateCall } from "../../engine/query.js";
+import {
+  discardedExistsOf,
+  isAggregateCall,
+  isAnonymousExpressionItem,
+  isResolvedOrderTarget,
+} from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import { canImplicitlyCast, coerce, settle, type Typed } from "./coerce.js";
@@ -860,12 +871,19 @@ export function lowerBlock(
     for (const item of select) lowerJsonValue(item.expression, scope, state);
     where = lowerWhere();
     lowerHaving(scope);
-    for (const { expression } of block.orderBy)
-      if (
-        expression.kind !== "column" ||
-        !select.some((item) => item.alias === expression.reference)
-      )
-        lowerExpression(expression, scope, state);
+    for (const { expression } of block.orderBy) {
+      const isOutputTarget =
+        expression.kind === "column" &&
+        (isResolvedOrderTarget(expression) ||
+          isMinted(expression.reference) ||
+          select.some((item) => {
+            if (isAnonymousExpressionItem(item)) return false;
+            const sep = item.alias.indexOf(NUL);
+            const base = sep > 0 ? item.alias.slice(0, sep) : item.alias;
+            return base === expression.reference;
+          }));
+      if (!isOutputTarget) lowerExpression(expression, scope, state);
+    }
   }
   const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
   const outputScope = grouping?.scope() ?? source;
@@ -915,11 +933,49 @@ export function lowerBlock(
       : undefined,
   );
   const names = select.map((item) => item.alias);
+  const baseAlias = (alias: string): string => {
+    const sep = alias.indexOf(NUL);
+    return sep > 0 ? alias.slice(0, sep) : alias;
+  };
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
   const hidden: Collated[] = [];
   const order = block.orderBy.map((entry) => {
     const expression = entry.expression;
-    let position = expression.kind === "column" ? names.indexOf(expression.reference) : -1;
+    let position = -1;
+    if (expression.kind === "column") {
+      if (isResolvedOrderTarget(expression) || isMinted(expression.reference)) {
+        position = names.indexOf(expression.reference);
+      } else {
+        const idSource = identifierSource(expression);
+        const isUnqualified =
+          idSource !== undefined
+            ? idSource.parts.length === 1
+            : !expression.reference.includes(".");
+        if (isUnqualified && rowFieldSource(expression) === undefined) {
+          const matches: number[] = [];
+          for (let i = 0; i < select.length; i++) {
+            const item = select[i];
+            if (item === undefined || isAnonymousExpressionItem(item)) continue;
+            if (baseAlias(item.alias) === expression.reference) matches.push(i);
+          }
+          if (matches.length === 1 && matches[0] !== undefined) {
+            position = matches[0];
+          } else if (matches.length > 1 && matches[0] !== undefined) {
+            const first = items[matches[0]];
+            const allSame = matches.every(
+              (idx) =>
+                first !== undefined &&
+                items[idx] !== undefined &&
+                sameExpression(first.expr, items[idx].expr),
+            );
+            if (!allSame) {
+              throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
+            }
+            position = matches[0];
+          }
+        }
+      }
+    }
     let collation: string | null;
     if (position === -1) {
       const typed = settle(

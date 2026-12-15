@@ -4597,8 +4597,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("CREATE VIEW v_ids AS SELECT id FROM t");
       await db.execute("CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)");
       await db.execute("INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10)");
-      await db.execute("CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER)");
-      await db.execute("INSERT INTO qe VALUES (1, 20), (2, 10)");
+      await db.execute("CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER)");
+      await db.execute("INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50)");
+      await pg.exec(
+        "CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER); INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10); CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER); INSERT INTO qe VALUES (1, 20, 100), (2, 10, 50);",
+      );
       // Ordinary correlated scalar subquery and uncorrelated LATERAL over views must still work.
       const scalarViewRes = await db.execute(
         "SELECT (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) AS id FROM v_ids a ORDER BY a.id",
@@ -4681,13 +4684,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [1],
         ],
         [
-          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY "b.v" LIMIT $1) s',
-          [1],
-          [1],
-        ],
-        ['SELECT id, 42 FROM qe ORDER BY "expression", id LIMIT 1', [], [2]],
-        ['SELECT 1 AS x, 1 AS x ORDER BY "x"', [], [1]],
-        [
           'SELECT a.id, 42 AS x FROM t a CROSS JOIN LATERAL (SELECT b.id AS x FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY "x" DESC, a.id',
           [1],
           [1, 2, 3],
@@ -4698,6 +4694,90 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           Array.from({ length: res.rowCount }, (_, r) => resultCell(res, r, 0)),
           sql,
         ).toEqual(expected);
+      }
+
+      // Direct PostgreSQL differential check (full rows + exact SQLSTATE) for quoted/dotted
+      // ORDER BY aliases, ordinal ORDER BY, duplicate aliases, and anonymous expressions.
+      const orderAliasDiffCases: ReadonlyArray<readonly [string, readonly number[]]> = [
+        ['SELECT 1 AS x, 2 AS x ORDER BY "x"', []],
+        ["SELECT 1 AS x, 2 AS x ORDER BY x", []],
+        ['SELECT 1 AS x, 1 AS x ORDER BY "x"', []],
+        ["SELECT 1 AS x, 1 AS x ORDER BY x", []],
+        ["SELECT 1 AS x, 2 AS x ORDER BY 1", []],
+        ["SELECT 1 AS x, 2 AS x ORDER BY 2", []],
+        ["SELECT 1 AS x, 2 AS x FROM qe ORDER BY x", []],
+        ['SELECT 1 AS x, 2 AS x FROM qe ORDER BY "x"', []],
+        ["SELECT id AS x, qv.id AS x FROM qv ORDER BY x", []],
+        ["SELECT id, v AS id FROM qv ORDER BY id", []],
+        ["SELECT id, v AS id FROM qv ORDER BY qv.id", []],
+        ["SELECT id, v AS id FROM qv ORDER BY 1", []],
+        ["SELECT id, v AS id FROM qv ORDER BY 2", []],
+        ['SELECT 42, id AS expression FROM qv ORDER BY "expression" DESC, id LIMIT 1', []],
+        ["SELECT 42, id AS expression FROM qv ORDER BY expression DESC, id LIMIT 1", []],
+        ['SELECT 42, id AS expression FROM qe ORDER BY "expression" DESC, id LIMIT 1', []],
+        ["SELECT 42, id AS expression FROM qe ORDER BY expression DESC, id LIMIT 1", []],
+        ['SELECT id, 42 FROM qe ORDER BY "expression", id LIMIT 1', []],
+        ["SELECT id, 42 FROM qe ORDER BY expression, id LIMIT 1", []],
+        ['SELECT 42 FROM qv ORDER BY "expression"', []],
+        ["SELECT 42 FROM qv ORDER BY expression", []],
+        ["SELECT 42, 43 FROM qv ORDER BY 1", []],
+        ['SELECT 42, id AS expression FROM qv ORDER BY "expression" DESC, v + 1', []],
+        ['SELECT 1 AS "a.b", 2 AS "a.b" FROM qv ORDER BY "a.b", v + 1', []],
+        ['SELECT b.id AS "b.v", b.v AS other FROM qv b ORDER BY "b.v"', []],
+        ['SELECT b.id AS "b.v", b.v AS other FROM qv b ORDER BY b.v', []],
+        ['SELECT b.id AS "b.v" FROM qv b ORDER BY 1', []],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY "b.v" LIMIT $1) s',
+          [1],
+        ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v" FROM qv b WHERE b.k = a.id ORDER BY 1 LIMIT $1) s',
+          [1],
+        ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v", b.v AS other FROM qv b WHERE b.k = a.id ORDER BY "b.v" LIMIT $1) s',
+          [1],
+        ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v", b.v AS other FROM qv b WHERE b.k = a.id ORDER BY 1 LIMIT $1) s',
+          [1],
+        ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v", b.v AS other FROM qv b WHERE b.k = a.id ORDER BY b.v LIMIT $1) s',
+          [1],
+        ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS "b.v", b.v AS other FROM qv b WHERE b.k = a.id ORDER BY "b.v" LIMIT 1) s',
+          [],
+        ],
+        [
+          'SELECT s.* FROM qv a CROSS JOIN LATERAL (SELECT b.id AS expression, 42 FROM qv b WHERE b.k = a.id ORDER BY "expression" DESC LIMIT 1) s',
+          [],
+        ],
+      ];
+      for (const [sql, params] of orderAliasDiffCases) {
+        let pgErr: string | null = null;
+        let pgTuples: unknown[][] = [];
+        try {
+          const r = await pg.query(sql, [...params], { rowMode: "array" });
+          pgTuples = r.rows as unknown[][];
+        } catch (error) {
+          pgErr = (error as { code?: string }).code ?? "ERR";
+        }
+        let minnowErr: string | null = null;
+        let minnowTuples: unknown[][] = [];
+        try {
+          const r = await db.execute(sql, [...params]);
+          minnowTuples = Array.from({ length: r.rowCount }, (_, row) =>
+            Array.from({ length: r.columns.length }, (_, col) => resultCell(r, row, col)),
+          );
+        } catch (error) {
+          minnowErr = (error as { sqlState?: string }).sqlState ?? "ERR";
+        }
+        expect(minnowErr, `SQLSTATE mismatch for ${sql}`).toBe(pgErr);
+        if (pgErr === null) {
+          expect(minnowTuples, `Rows mismatch for ${sql}`).toEqual(pgTuples);
+        }
       }
       expect(await executeObjects(db, "SELECT length(pat)::int AS n FROM pat_u")).toEqual([
         { n: 2 },

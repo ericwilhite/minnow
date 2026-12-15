@@ -34,6 +34,7 @@ import {
   extendGroupByWithKeyDependents,
   foldIdentifierCase,
   isAnonymousExpressionItem,
+  isResolvedOrderTarget,
   mergeJoinColumns,
   blockHasSubqueries,
   prepareColumnarShape,
@@ -161,7 +162,7 @@ function bindQuotedIdentifiers(
   for (const item of plan.select) {
     if (isAnonymousExpressionItem(item)) continue;
     const sep = item.alias.indexOf(NUL);
-    outputAliases.add(sep >= 0 ? item.alias.slice(0, sep) : item.alias);
+    outputAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
   }
   const visit = (
     expression: Expression,
@@ -169,6 +170,7 @@ function bindQuotedIdentifiers(
   ): void => {
     const source = identifierSource(expression);
     if (expression.kind === "column" && source !== undefined) {
+      if (isResolvedOrderTarget(expression)) return;
       const name = source.parts.at(-1) ?? "";
       if (aliasMode === "prefer" && source.parts.length === 1 && outputAliases.has(name)) {
         return;

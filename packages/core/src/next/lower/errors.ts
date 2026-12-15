@@ -118,6 +118,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^HAVING conditions must use aggregates, literals, or GROUP BY expressions$/u, "42803"],
   [/^column \S+ does not exist$/u, "42703"],
   [/^column reference \S+ is ambiguous$/u, "42702"],
+  [/^ORDER BY .+ is ambiguous$/u, "42702"],
   [/^missing FROM-clause entry for table /u, "42P01"],
   [/^argument of (ROWS|GROUPS) must be type bigint, not type \S+$/u, "42804"],
   [/^frame (starting|ending) offset must not be negative$/u, "22013"],
