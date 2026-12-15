@@ -1738,6 +1738,12 @@ const IMMUTABLE_GATE_CAST_TARGETS = new Set<string>([
   "character varying",
   "character",
   "bytea",
+  // Normalized parser CAST targets (query.ts)
+  "number",
+  "number-integer",
+  "string",
+  "blob",
+  "uuid",
 ]);
 
 function expressionIsImmutableZeroCol(expression: Expression): boolean {
@@ -1764,6 +1770,12 @@ function expressionIsImmutableZeroCol(expression: Expression): boolean {
         }
         const baseTarget = target.value.toLowerCase().split(/[:(]/)[0]?.trim() ?? "";
         return IMMUTABLE_GATE_CAST_TARGETS.has(baseTarget) && expressionIsImmutableZeroCol(operand);
+      }
+      if (expression.name === "LENGTH") {
+        return (
+          expression.arguments.length === 1 &&
+          expression.arguments.every(expressionIsImmutableZeroCol)
+        );
       }
       return (
         IMMUTABLE_GATE_CALLS.has(expression.name) &&
@@ -1798,26 +1810,14 @@ function qualRefutesGate(
       qualRefutesGate(expression.right, negated, memo),
     );
   }
-  if (!negated && expression.kind === "logical" && expression.operator === "or") {
+  if (
+    (!negated && expression.kind === "logical" && expression.operator === "or") ||
+    (negated && expression.kind === "logical" && expression.operator === "and")
+  ) {
     return gateAnd(
-      qualRefutesGate(expression.left, false, memo),
-      qualRefutesGate(expression.right, false, memo),
+      qualRefutesGate(expression.left, negated, memo),
+      qualRefutesGate(expression.right, negated, memo),
     );
-  }
-  if (negated && expression.kind === "logical" && expression.operator === "and") {
-    const selfConst = constEvalGates(expression, memo);
-    const base = gateOr(selfConst.t, selfConst.n);
-    const leftConst = constEvalGates(expression.left, memo);
-    const rightConst = constEvalGates(expression.right, memo);
-    const viaRight =
-      leftConst.t.kind === "literal" && leftConst.t.value === false
-        ? GATE_FALSE
-        : gateAnd(leftConst.t, qualRefutesGate(expression.right, true, memo));
-    const viaLeft =
-      rightConst.t.kind === "literal" && rightConst.t.value === false
-        ? GATE_FALSE
-        : gateAnd(rightConst.t, qualRefutesGate(expression.left, true, memo));
-    return gateOr(base, gateOr(viaRight, viaLeft));
   }
   const c = constEvalGates(expression, memo);
   return negated ? gateOr(c.t, c.n) : gateOr(c.f, c.n);

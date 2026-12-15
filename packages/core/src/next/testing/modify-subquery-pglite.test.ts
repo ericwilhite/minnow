@@ -4780,6 +4780,46 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS NULL ORDER BY t.id",
           [-1, null],
         ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2::int = 2 ORDER BY t.id",
+          [-1, 1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON $2::int = 2 ORDER BY t.id",
+          [-1, 1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2::text = 'c' ORDER BY t.id",
+          [-1, "a"],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON $2::text = 'c' ORDER BY t.id",
+          [-1, "a"],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON length('a') = 2 ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON length('a') = 2 ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.id = $2::int ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON t.id = $2::int ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (($2 OR t.id = 1) AND ($3 OR t.id = 2)) ORDER BY t.id",
+          [-1, null, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON NOT (($2 OR t.id = 1) AND ($3 OR t.id = 2)) ORDER BY t.id",
+          [-1, null, null],
+        ],
       ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -4940,7 +4980,34 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "DELETE FROM w8 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS NULL) RETURNING id",
           [-1, false],
         ],
-      ] as ReadonlyArray<readonly [string, string, ReadonlyArray<number | boolean | null>]>) {
+        [
+          "w9",
+          "DELETE FROM w9 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2::int = 2) RETURNING id",
+          [-1, 1],
+        ],
+        [
+          "w10",
+          "DELETE FROM w10 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2::text = 'c') RETURNING id",
+          [-1, "a"],
+        ],
+        [
+          "w11",
+          "DELETE FROM w11 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON length('a') = 2) RETURNING id",
+          [-1],
+        ],
+        [
+          "w12",
+          "DELETE FROM w12 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.id = $2::int) RETURNING id",
+          [-1, null],
+        ],
+        [
+          "w13",
+          "DELETE FROM w13 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (($2 OR t.id = 1) AND ($3 OR t.id = 2))) RETURNING id",
+          [-1, null, null],
+        ],
+      ] as ReadonlyArray<
+        readonly [string, string, ReadonlyArray<number | string | boolean | null>]
+      >) {
         await db.execute(`CREATE TABLE ${tbl} (id INTEGER PRIMARY KEY, v INTEGER)`);
         await db.execute(`INSERT INTO ${tbl} VALUES (1, 10), (2, 20), (3, 30)`);
         const r = await db.execute(sql, [...params]);
