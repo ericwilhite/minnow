@@ -2313,6 +2313,14 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND NOT (b.v >= 20) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v > 0 OR b.v < 0) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND (CASE WHEN b.v > 0 THEN TRUE ELSE FALSE END) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      // R97 cases: PG additive IN selectivity (26 vs 27 elems), PG like_selectivity (%33),
+      // and RangeQuery pseudoconstant/cast separation.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26) AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::text NOT LIKE '%33' AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > b.id + 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v::bigint > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::bigint > 0 AND b.v::bigint > 1 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2621,6 +2629,19 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [
         true,
         "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v IS NOT NULL AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      // R97 cases: HAVING prevents EXISTS simplification over hidden ORDER BY, volatile non-constant range bound, and 27-element IN.
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE NOT EXISTS (SELECT 1 FROM t GROUP BY id HAVING FALSE ORDER BY 1 / 0) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > nextval('s') AND 1 / (b.id - 1) = 1 AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27) AND b.v = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
       ],
     ] as const) {
       await pg.exec(

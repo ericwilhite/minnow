@@ -2912,6 +2912,96 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
       return { ...cur, negated: !cur.negated };
     return { op: "not", arg: cur, type: expr.type };
   };
+  const hasColumnRef = (expr: ScalarExpr): boolean => {
+    switch (expr.op) {
+      case "column":
+        return true;
+      case "literal":
+      case "param":
+        return false;
+      case "not":
+      case "isNull":
+        return hasColumnRef(expr.arg);
+      case "cast":
+        return hasColumnRef(expr.input);
+      case "compare":
+      case "distinctFrom":
+        return hasColumnRef(expr.left) || hasColumnRef(expr.right);
+      case "and":
+      case "or":
+      case "call":
+        return expr.args.some(hasColumnRef);
+      case "inList":
+        return hasColumnRef(expr.arg) || expr.list.some(hasColumnRef);
+      case "like":
+        return hasColumnRef(expr.arg) || hasColumnRef(expr.pattern);
+      case "case":
+        return (
+          expr.branches.some((b) => hasColumnRef(b.when) || hasColumnRef(b.then)) ||
+          (expr.otherwise !== null && hasColumnRef(expr.otherwise))
+        );
+    }
+  };
+  const isPseudoConstant = (expr: ScalarExpr): boolean =>
+    !hasColumnRef(expr) && !exprMayBeVolatile(expr);
+  const rangeKeyOf = (expr: ScalarExpr): string | null => {
+    if (expr.op === "column") return `c:${String(expr.index)}`;
+    if (expr.op === "cast") {
+      const inner = rangeKeyOf(expr.input);
+      if (inner === null) return null;
+      const tag =
+        expr.type.kind === "int32"
+          ? `int${String(expr.type.bits)}`
+          : expr.type.kind === "decimal"
+            ? `dec(${String(expr.type.precision)},${String(expr.type.scale)})`
+            : expr.type.kind === "text" && expr.type.maxLength !== undefined
+              ? `text(${String(expr.type.maxLength)})`
+              : expr.type.kind;
+      return `cast:${tag}(${inner})`;
+    }
+    return null;
+  };
+  const likeSelectivity = (pattern: string, escape: string | null, usePrefix: boolean): number => {
+    const esc = escape ?? "\\";
+    let sel = 1;
+    let pos = 0;
+    if (usePrefix) {
+      let hasPrefix = false;
+      while (pos < pattern.length) {
+        const ch = pattern[pos];
+        if (ch === esc && pos + 1 < pattern.length) {
+          hasPrefix = true;
+          pos += 2;
+          continue;
+        }
+        if (ch === "%" || ch === "_") break;
+        hasPrefix = true;
+        pos += 1;
+      }
+      if (hasPrefix) sel *= DEFAULT_MATCH_SEL;
+    }
+    while (pos < pattern.length && (pattern[pos] === "%" || pattern[pos] === "_")) {
+      pos += 1;
+    }
+    let tail = 1;
+    while (pos < pattern.length) {
+      const ch = pattern[pos];
+      if (ch === esc && pos + 1 < pattern.length) {
+        tail *= 0.2;
+        pos += 2;
+      } else if (ch === "%") {
+        tail *= 5.0;
+        pos += 1;
+      } else if (ch === "_") {
+        tail *= 0.9;
+        pos += 1;
+      } else {
+        tail *= 0.2;
+        pos += 1;
+      }
+    }
+    return Math.min(1, sel * Math.min(1, tail));
+  };
   const DEFAULT_UNK_SEL = 0.005;
   const DEFAULT_MATCH_SEL = 0.005;
   const DEFAULT_BOOL_SEL = 0.5;
@@ -2947,21 +3037,24 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
         return expr.negated ? 1 - DEFAULT_UNK_SEL : DEFAULT_UNK_SEL;
       case "inList": {
         const eqSel = isUniqueCol(colIndexOf(expr.arg)) ? 1 / PG_DEFAULT_ROWS : DEFAULT_EQ_SEL;
-        const noneMatch = Math.pow(1 - eqSel, expr.list.length);
-        return expr.negated ? noneMatch : 1 - noneMatch;
+        const matchSel = Math.min(1, expr.list.length * eqSel);
+        return expr.negated ? 1 - matchSel : matchSel;
       }
       case "like": {
-        let leadingWildcard = false;
+        let matchSel = DEFAULT_MATCH_SEL;
         if (
+          expr.mode !== "similar" &&
           expr.pattern.op === "literal" &&
           expr.pattern.value.validity === null &&
           expr.pattern.value.data.layout === "varlen"
         ) {
           const start = expr.pattern.value.data.offsets[0] ?? 0;
           const end = expr.pattern.value.data.offsets[1] ?? start;
-          leadingWildcard = end > start && expr.pattern.value.data.bytes[start] === 0x25;
+          const pattern = new TextDecoder().decode(
+            expr.pattern.value.data.bytes.subarray(start, end),
+          );
+          matchSel = likeSelectivity(pattern, expr.escape, expr.mode === "like");
         }
-        const matchSel = leadingWildcard ? 1 : DEFAULT_MATCH_SEL;
         return expr.negated ? 1 - matchSel : matchSel;
       }
       case "literal":
@@ -2985,39 +3078,39 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
       }
     };
     for (const root of roots) collect(root);
-    // Match PostgreSQL's `clauselist_selectivity_ext` RangeQuery grouping: all lower/upper bounds
-    // on the same column combine into one range selectivity (`DEFAULT_RANGE_INEQ_SEL` when both
-    // sides are bounded, `DEFAULT_INEQ_SEL` when only one direction is bounded).
-    const lowerBoundCols = new Set<number>();
-    const upperBoundCols = new Set<number>();
+    // Match PostgreSQL's `clauselist_selectivity_ext` RangeQuery grouping: only pseudoconstant
+    // bounds (no column refs, no volatile calls) on the exact same LHS expression (including casts)
+    // combine into one RangeQuery (`DEFAULT_RANGE_INEQ_SEL` when both sides bounded, else `1/3`).
+    const lowerBoundKeys = new Set<string>();
+    const upperBoundKeys = new Set<string>();
     const rangeExprs = new Set<ScalarExpr>();
     for (const expr of conjuncts) {
       if (expr.op !== "compare") continue;
-      const lc = colIndexOf(expr.left);
-      const rc = colIndexOf(expr.right);
-      if (lc !== null && rc === null) {
+      const lk = rangeKeyOf(expr.left);
+      const rk = rangeKeyOf(expr.right);
+      if (lk !== null && isPseudoConstant(expr.right)) {
         if (expr.cmp === ">" || expr.cmp === ">=") {
-          lowerBoundCols.add(lc);
+          lowerBoundKeys.add(lk);
           rangeExprs.add(expr);
         } else if (expr.cmp === "<" || expr.cmp === "<=") {
-          upperBoundCols.add(lc);
+          upperBoundKeys.add(lk);
           rangeExprs.add(expr);
         }
-      } else if (rc !== null && lc === null) {
+      } else if (rk !== null && isPseudoConstant(expr.left)) {
         if (expr.cmp === "<" || expr.cmp === "<=") {
-          lowerBoundCols.add(rc);
+          lowerBoundKeys.add(rk);
           rangeExprs.add(expr);
         } else if (expr.cmp === ">" || expr.cmp === ">=") {
-          upperBoundCols.add(rc);
+          upperBoundKeys.add(rk);
           rangeExprs.add(expr);
         }
       }
     }
     let sel = 1;
-    const boundedCols = new Set<number>([...lowerBoundCols, ...upperBoundCols]);
-    for (const col of boundedCols) {
+    const boundedKeys = new Set<string>([...lowerBoundKeys, ...upperBoundKeys]);
+    for (const key of boundedKeys) {
       sel *=
-        lowerBoundCols.has(col) && upperBoundCols.has(col)
+        lowerBoundKeys.has(key) && upperBoundKeys.has(key)
           ? DEFAULT_RANGE_INEQ_SEL
           : DEFAULT_INEQ_SEL;
     }

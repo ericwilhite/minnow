@@ -7075,6 +7075,69 @@ function runPureConstantValidation(
     return only?.op === "literal";
   };
 
+  const isHiddenSortTrimProject = (node: Extract<Rel, { op: "project" }>): boolean =>
+    node.input.op === "sort" &&
+    (node.hiddenTrim === true ||
+      (node.exprs.length < node.input.output.length &&
+        node.exprs.every((e, i) => e.op === "column" && e.index === i) &&
+        node.input.output
+          .slice(node.exprs.length)
+          .every((col) => col.name.startsWith("\0order ") || col.name.startsWith("\0sort "))));
+
+  /**
+   * Mirrors PostgreSQL `simplify_EXISTS_query` eligibility: a direct EXISTS block with HAVING,
+   * aggregates, window functions, set operations, OFFSET, or LIMIT 0 cannot discard its target
+   * list or ORDER BY expressions.
+   */
+  const directExistsPreventsSimplify = (root: Rel): boolean => {
+    let cur: Rel = root;
+    let crossedTargetProject = false;
+    for (;;) {
+      switch (cur.op) {
+        case "limit":
+          if (
+            cur.offset !== null ||
+            (cur.limit !== null && cur.limit.kind === "const" && cur.limit.value === 0)
+          ) {
+            return true;
+          }
+          cur = cur.input;
+          continue;
+        case "sort":
+          if (
+            cur.offset !== null ||
+            (cur.limit !== null && cur.limit.kind === "const" && cur.limit.value === 0)
+          ) {
+            return true;
+          }
+          cur = cur.input;
+          continue;
+        case "project":
+          if (!crossedTargetProject && isHiddenSortTrimProject(cur)) {
+            cur = cur.input;
+            continue;
+          }
+          if (crossedTargetProject) return false;
+          crossedTargetProject = true;
+          cur = cur.input;
+          continue;
+        case "filter":
+          if (crossedTargetProject && cur.input.op === "aggregate") return true;
+          return false;
+        case "aggregate":
+          return cur.aggregates.length > 0;
+        case "window":
+        case "setOp":
+          return true;
+        case "distinct":
+          cur = cur.input;
+          continue;
+        default:
+          return false;
+      }
+    }
+  };
+
   const walkRel = (
     node: Rel,
     owner: QueryRuntime,
@@ -7122,19 +7185,9 @@ function runPureConstantValidation(
         // own `sort` (emitted by engine/query.ts `mint("order", ...)` or lower/query.ts `hiddenTrim`),
         // or a column-passthrough projection wrapping this block's own DISTINCT / GROUP BY.
         // A regular `project` above `sort` belongs to an outer SELECT over a nested derived table.
-        const isHiddenSortTrim =
-          node.input.op === "sort" &&
-          (node.hiddenTrim === true ||
-            (node.exprs.length < node.input.output.length &&
-              node.exprs.every((e, i) => e.op === "column" && e.index === i) &&
-              node.input.output
-                .slice(node.exprs.length)
-                .every(
-                  (col) => col.name.startsWith("\0order ") || col.name.startsWith("\0sort "),
-                )));
         const nextInExists =
           inExists &&
-          (isHiddenSortTrim ||
+          (isHiddenSortTrimProject(node) ||
             ((node.input.op === "aggregate" || node.input.op === "distinct") &&
               node.exprs.every((e) => e.op === "column")));
         walkRel(node.input, owner, childUsed, nextInExists);
@@ -7156,8 +7209,9 @@ function runPureConstantValidation(
         walkRel(node.left, owner, null, false);
         if (isExistsMarkRight(node) && node.right.op === "project") {
           // Skip the synthetic `[literal(true)]` mark-probe wrapper so `inExists` starts at the
-          // EXISTS subquery itself and clears once its own target-list projection is crossed.
-          walkRel(node.right.input, owner, new Set<number>(), true);
+          // EXISTS subquery itself when PostgreSQL's `simplify_EXISTS_query` is eligible.
+          const simplify = !directExistsPreventsSimplify(node.right.input);
+          walkRel(node.right.input, owner, simplify ? new Set<number>() : null, simplify);
         } else {
           walkRel(node.right, owner, null, false);
         }
@@ -7209,17 +7263,20 @@ function runPureConstantValidation(
         }
         walkRel(node.input, owner, null, false);
         return;
-      case "apply":
+      case "apply": {
         for (const b of node.bindings) foldExpr(b.expr, owner);
         if (node.quantified !== null) foldExpr(node.quantified.test, owner);
         walkRel(node.outer, owner, null, false);
+        const simplifyApplyExists =
+          node.mode === "exists" && !directExistsPreventsSimplify(node.inner);
         walkRel(
           node.inner,
           owner,
-          node.mode === "exists" ? new Set<number>() : null,
-          node.mode === "exists",
+          simplifyApplyExists ? new Set<number>() : null,
+          simplifyApplyExists,
         );
         return;
+      }
       case "recursive":
         walkRel(node.base, owner, null, false);
         walkRel(node.step, owner, null, false);
