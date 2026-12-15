@@ -189,7 +189,12 @@ import {
   parseJsonPath,
   jsonDocumentOf,
 } from "./sql-json.js";
-import { optimizeNativePlan, optimizePlan, rewriteBoundCalendarEqualities } from "./optimizer.js";
+import {
+  optimizeNativePlan,
+  optimizePlan,
+  rewriteBoundCalendarEqualities,
+  type OptimizeOptions,
+} from "./optimizer.js";
 import {
   compareSqlValues as compareValues,
   compileLikePattern,
@@ -16224,8 +16229,11 @@ export function bindPendingSelectShapes(
 export function bindNativePendingSelectShapes(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
+  options?: OptimizeOptions,
 ): CompiledQuery {
-  return bindPendingSelectShapesInternal(plan, columnsOf, optimizeNativePlan);
+  return bindPendingSelectShapesInternal(plan, columnsOf, (next) =>
+    optimizeNativePlan(next, options),
+  );
 }
 
 function bindPendingSelectShapesInternal(

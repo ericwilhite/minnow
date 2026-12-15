@@ -1,5 +1,5 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
-import { isMinted, mint } from "../../engine/minted-names.js";
+import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
 import { viewSources } from "./view-sources.js";
 /**
@@ -3285,6 +3285,97 @@ function minSourceOf(sources: ReadonlySet<number>): number {
   return min;
 }
 
+const LATERAL_KEY_PREFIX = `${NUL}lateral key `;
+
+function relHasWindowOrAggregate(rel: Rel): boolean {
+  switch (rel.op) {
+    case "window":
+    case "aggregate":
+      return true;
+    case "filter":
+    case "project":
+    case "sort":
+    case "limit":
+    case "distinct":
+    case "fetch":
+    case "series":
+      return relHasWindowOrAggregate(rel.input);
+    case "join":
+      return relHasWindowOrAggregate(rel.left) || relHasWindowOrAggregate(rel.right);
+    case "setOp":
+      return rel.inputs.some(relHasWindowOrAggregate);
+    case "apply":
+      return relHasWindowOrAggregate(rel.outer) || relHasWindowOrAggregate(rel.inner);
+    case "recursive":
+      return relHasWindowOrAggregate(rel.base) || relHasWindowOrAggregate(rel.step);
+    default:
+      return false;
+  }
+}
+
+function sameLateralPartitionKeyType(a: PhysicalType, b: PhysicalType): boolean {
+  if ((a.kind === "int32" || a.kind === "int64") && (b.kind === "int32" || b.kind === "int64")) {
+    return true;
+  }
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "text" && b.kind === "text") return a.fixed === b.fixed;
+  if (a.kind === "timestamp" && b.kind === "timestamp") return a.zoned === b.zoned;
+  if (a.kind === "enum" && b.kind === "enum") return a.name === b.name;
+  if (a.kind === "json" && b.kind === "json") return a.binary === b.binary;
+  if (a.kind === "array" && b.kind === "array") {
+    return sameLateralPartitionKeyType(a.element, b.element);
+  }
+  return true;
+}
+
+function unwrapScalarCast(expr: ScalarExpr): ScalarExpr {
+  return expr.op === "cast" ? unwrapScalarCast(expr.input) : expr;
+}
+
+function assertSafeLateralCorrelationKeys(
+  left: Unit,
+  right: Unit,
+  conditions: readonly Typed[],
+): void {
+  const partitionedKeys = new Set<number>();
+  for (const unit of [left, right]) {
+    if (!relHasWindowOrAggregate(unit.rel)) continue;
+    for (let i = 0; i < unit.columns.length; i += 1) {
+      const col = unit.columns[i];
+      const v = unit.layout[i];
+      if (col !== undefined && v !== undefined && col.name.startsWith(LATERAL_KEY_PREFIX)) {
+        partitionedKeys.add(v);
+      }
+    }
+  }
+  if (partitionedKeys.size === 0) return;
+  for (const typed of conditions) {
+    let touchesKey = false;
+    for (const v of columnsIn(typed.expr)) {
+      if (partitionedKeys.has(v)) {
+        touchesKey = true;
+        break;
+      }
+    }
+    if (!touchesKey) continue;
+    const expr = typed.expr;
+    if (
+      expr.op !== "compare" ||
+      expr.cmp !== "=" ||
+      !byteCollation(expr.collation) ||
+      !sameLateralPartitionKeyType(
+        unwrapScalarCast(expr.left).type,
+        unwrapScalarCast(expr.right).type,
+      )
+    ) {
+      throw unsupported(
+        "lateral",
+        "Correlated LATERAL queries with grouping, ORDER BY, or LIMIT across mixed correlation key types or non-byte collations",
+      );
+    }
+  }
+}
+
 function joinUnits(
   left: Unit,
   right: Unit,
@@ -3293,6 +3384,7 @@ function joinUnits(
   rows: number,
   builder: PlanBuilder,
 ): Unit {
+  assertSafeLateralCorrelationKeys(left, right, conditions);
   // Every join node lists every column of its inputs (layouts, position maps, output schema),
   // so a left-deep chain's plan grows with joins x columns. Under a preparation meter
   // (engine/copy-meter.ts) charge this join's per-column share before building it.

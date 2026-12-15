@@ -4583,13 +4583,15 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         }
       }
 
-      // Mutation persistence: supported DELETE ... WHERE id IN (... LATERAL ... LIMIT $1)
-      // rejects negative bounds (preserving w) and deletes matching rows on valid bounds.
       await db.execute("CREATE SEQUENCE seq");
       await db.execute("CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER)");
       await db.execute("INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)");
       await db.execute("CREATE TABLE pat_u (id INTEGER PRIMARY KEY, k INTEGER, v TEXT, pat TEXT)");
       await db.execute("INSERT INTO pat_u VALUES (1, 1, 'abc', 'a\\')");
+      await db.execute("CREATE TABLE mix_t (id INTEGER PRIMARY KEY, k DOUBLE PRECISION)");
+      await db.execute("CREATE TABLE mix_u (id INTEGER PRIMARY KEY, k BIGINT)");
+      await db.execute("INSERT INTO mix_t VALUES (1, 9007199254740992)");
+      await db.execute("INSERT INTO mix_u VALUES (1, 9007199254740992), (2, 9007199254740993)");
       expect(await executeObjects(db, "SELECT length(pat)::int AS n FROM pat_u")).toEqual([
         { n: 2 },
       ]);
@@ -4601,65 +4603,95 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
       expect(directLikeCode).toBe("22025");
 
-      let negDeleteCode: string | null = null;
-      try {
-        await db.execute(
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s) RETURNING id",
-          [-1],
-        );
-      } catch (error) {
-        negDeleteCode = (error as { sqlState?: string }).sqlState ?? "ERR";
-      }
-      expect(negDeleteCode).toBe("2201W");
-
-      // Non-trivial ON/WHERE predicates, outer LIMIT/GROUP BY/multi-join, volatile/arithmetic/
-      // complex inner blocks, and global aggregates with LIMIT/OFFSET must refuse cleanly with
-      // 0A000 and leave w and seq completely intact.
+      // Nested subqueries (DELETE/UPDATE/IN/NOT IN/EXISTS/derived), mixed correlation key types
+      // (float8 vs int8), non-trivial ON/WHERE predicates, outer LIMIT/GROUP BY/multi-join,
+      // volatile/arithmetic/complex inner blocks, and global aggregates with LIMIT/OFFSET must
+      // refuse cleanly with 0A000 and leave w, mix_u, and seq completely intact.
       const unsupportedLateral: ReadonlyArray<
         readonly [string, ReadonlyArray<number | string | boolean | null>]
       > = [
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE) RETURNING id",
-          [-1],
-        ],
-        [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL) RETURNING id",
-          [-1],
-        ],
-        [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (t.id IS NULL) IS NULL) RETURNING id",
-          [-1],
-        ],
-        [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON CASE WHEN t.id = 1 AND FALSE THEN 1 / 0 = 0 ELSE FALSE END) RETURNING id",
+          "SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT $1) s",
           [1],
         ],
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (1 / COALESCE(0, t.id)) IS NULL AND FALSE) RETURNING id",
+          "SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT 1) s",
+          [],
+        ],
+        [
+          "DELETE FROM mix_u WHERE id IN (SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT $1) s) RETURNING id",
           [1],
         ],
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (t.id = 1 OR 1 / 0 = 0) AND FALSE) RETURNING id",
+          "DELETE FROM mix_u WHERE id IN (SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT 1) s) RETURNING id",
+          [],
+        ],
+        [
+          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s) RETURNING id",
+          [-1],
+        ],
+        [
+          "DELETE FROM w WHERE FALSE AND id IN (SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) s) RETURNING id",
+          [-1],
+        ],
+        [
+          "DELETE FROM w WHERE FALSE AND id IN (SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id OFFSET $1) s) RETURNING id",
+          [-1],
+        ],
+        [
+          "DELETE FROM w WHERE id = 999 AND id NOT IN (SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) s) RETURNING id",
+          [-1],
+        ],
+        [
+          "SELECT * FROM (SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s) d WHERE FALSE",
+          [-1],
+        ],
+        [
+          "SELECT id FROM w WHERE FALSE AND EXISTS (SELECT 1 FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) s)",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (t.id IS NULL) IS NULL",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON CASE WHEN t.id = 1 AND FALSE THEN 1 / 0 = 0 ELSE FALSE END",
           [1],
         ],
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON COALESCE(t.id + NULL, 1) = 2) RETURNING id",
-          [-1],
-        ],
-        [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE WHERE FALSE AND 1 / 0 = 0) RETURNING id",
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (1 / COALESCE(0, t.id)) IS NULL AND FALSE",
           [1],
         ],
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = 1 AND t.id = 2) RETURNING id",
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (t.id = 1 OR 1 / 0 = 0) AND FALSE",
+          [1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON COALESCE(t.id + NULL, 1) = 2",
           [-1],
         ],
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE s.x = 100) RETURNING id",
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE WHERE FALSE AND 1 / 0 = 0",
+          [1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = 1 AND t.id = 2",
           [-1],
         ],
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = $2) RETURNING id",
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE s.x = 100",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = $2",
           [-1, null],
         ],
         [
@@ -4667,11 +4699,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [-1],
         ],
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1) s) RETURNING id",
+          "SELECT t.id FROM t CROSS JOIN LATERAL (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1) s",
           [0],
         ],
         [
-          "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT nextval('seq') AS n FROM u WHERE u.k = t.id ORDER BY u.x LIMIT $1) s WHERE s.n = 3) RETURNING id",
+          "SELECT t.id, s.n FROM t CROSS JOIN LATERAL (SELECT nextval('seq') AS n FROM u WHERE u.k = t.id ORDER BY u.x LIMIT $1) s",
           [1],
         ],
         [
@@ -4720,20 +4752,17 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         }
         expect(code, `Expected 0A000 for ${sql}`).toBe("0A000");
       }
-      // Verify the refused DELETEs left w and seq completely intact.
+      // Verify the refused statements left w, mix_u, and seq completely intact.
       expect(await executeObjects(db, "SELECT id, v FROM w ORDER BY id")).toEqual([
         { id: 1, v: 10 },
         { id: 2, v: 20 },
         { id: 3, v: 30 },
       ]);
+      expect(await executeObjects(db, "SELECT id FROM mix_u ORDER BY id")).toEqual([
+        { id: 1 },
+        { id: 2 },
+      ]);
       expect(await executeObjects(db, "SELECT nextval('seq')::int AS n")).toEqual([{ n: 1 }]);
-      // And verify valid parameterized LATERAL DELETE removes only matching ids (1, 2).
-      const delOk = await db.execute(
-        "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s) RETURNING id",
-        [1],
-      );
-      expect(delOk.rowCount).toBe(2);
-      expect(await executeObjects(db, "SELECT id FROM w ORDER BY id")).toEqual([{ id: 3 }]);
     } finally {
       await db.close();
     }

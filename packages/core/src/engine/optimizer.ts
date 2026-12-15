@@ -108,6 +108,7 @@ function runOptimizePlan(
     correlationAliasFactory(aliases, options.resolvedNames === true),
     !invalidCast,
     foldConstants,
+    options.nested !== true,
   );
   optimized.optimized = true;
   return optimized;
@@ -123,6 +124,11 @@ export interface OptimizeOptions {
    * correlation probe. The database applies them after `qualifyCorrelatedReferences`.
    */
   readonly resolvedNames?: boolean;
+  /**
+   * True when the optimized block is itself nested inside an enclosing statement (for example a
+   * synthetic DELETE/UPDATE/MERGE target block), so top-level-only rewrites do not run on it.
+   */
+  readonly nested?: boolean;
 }
 
 /** The correlation alias generator, carrying whether subquery names are resolved. */
@@ -1162,17 +1168,31 @@ function optimizeBlock(
   nextCorrelationAlias: NextAlias,
   rewriteProjections: boolean,
   foldConstants: ((block: CompiledQuery) => void) | undefined,
+  isTopLevel: boolean,
 ): void {
   if (!rewriteProjections) requireTypeAnalysis(block);
-  decorrelateLateralSources(block);
+  decorrelateLateralSources(block, isTopLevel);
   // Decorrelation can drop an EXISTS projection. Let binding diagnose all its expressions.
   if (rewriteProjections) decorrelateBlock(block, nextCorrelationAlias);
+  const transparentChild = isTopLevel ? transparentProjectionSource(block)?.inner : undefined;
   forEachNestedBlock(block, (nested) =>
-    optimizeBlock(nested, nextCorrelationAlias, rewriteProjections, foldConstants),
+    optimizeBlock(
+      nested,
+      nextCorrelationAlias,
+      rewriteProjections,
+      foldConstants,
+      isTopLevel && nested === transparentChild,
+    ),
   );
   const optimizeExpressionBlock = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      optimizeBlock(expression.block, nextCorrelationAlias, rewriteProjections, foldConstants);
+      optimizeBlock(
+        expression.block,
+        nextCorrelationAlias,
+        rewriteProjections,
+        foldConstants,
+        false,
+      );
       return;
     }
     for (const child of childExpressions(expression)) optimizeExpressionBlock(child);
@@ -1211,7 +1231,7 @@ function optimizeBlock(
  * Range correlations (`o.amount > c.threshold`) cannot be grouped or partitioned on, so those
  * shapes keep the plain set-at-a-time join and are refused with grouping or LIMIT.
  */
-function decorrelateLateralSources(block: CompiledQuery): void {
+function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): void {
   if (block.base.lateral === true) {
     throw new TypeError("LATERAL needs a source to its left");
   }
@@ -1266,9 +1286,9 @@ function decorrelateLateralSources(block: CompiledQuery): void {
       declaredTypesActive() &&
       (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined)
     ) {
-      if (!isSafeParameterizedLateralOuter(block, join, cross)) {
+      if (!isTopLevel || !isSafeParameterizedLateralOuter(block, join, cross)) {
         throw new TypeError(
-          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are supported only for simple single-table queries with CROSS JOIN or ON TRUE",
+          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are supported only for simple top-level single-table queries with CROSS JOIN or ON TRUE",
         );
       }
       if (!isSafeParameterizedLateralBlock(derived, inner)) {

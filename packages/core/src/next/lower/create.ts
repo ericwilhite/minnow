@@ -222,7 +222,11 @@ function bindCatalogDeclarations(
       probe.base = source as TableSource;
       const child = planning(plan.placeholders, context, undefined, plan.state.parameters);
       child.builder.catalogDeclarations = bind;
-      const block = lowerBlock(prepareQuery(probe, context.catalog), child.builder, outer);
+      const block = lowerBlock(
+        prepareQuery(probe, context.catalog, { nested: true }),
+        child.builder,
+        outer,
+      );
       onBound?.(probe, block, child.builder);
     }
   };

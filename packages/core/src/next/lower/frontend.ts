@@ -123,8 +123,12 @@ export function parseQuery(text: string): CompiledQuery {
  * Runs the catalog and shape passes over a parsed query, in the current engine's order; the
  * shape passes repeat the wildcard binding as `createPreparedColumnarQuery` does (a no-op then).
  */
-export function prepareQuery(parsed: CompiledQuery, catalog: CatalogView): CompiledQuery {
-  return compileWithDeclaredTypes(() => prepareTypedQuery(parsed, catalog));
+export function prepareQuery(
+  parsed: CompiledQuery,
+  catalog: CatalogView,
+  options?: { readonly nested?: boolean },
+): CompiledQuery {
+  return compileWithDeclaredTypes(() => prepareTypedQuery(parsed, catalog, options));
 }
 
 /** Bind quoted names by their original parts before legacy string-based qualification. */
@@ -196,7 +200,11 @@ function bindQuotedIdentifiers(
   for (const order of plan.orderBy) visit(order.expression, true);
 }
 
-function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): CompiledQuery {
+function prepareTypedQuery(
+  parsed: CompiledQuery,
+  catalog: CatalogView,
+  options?: { readonly nested?: boolean },
+): CompiledQuery {
   const front = frontEndCatalog(catalog);
   const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
   bindQuotedIdentifiers(parsed, columnsOf);
@@ -246,7 +254,8 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
   if (front.keys.size > 0)
     plan = extendGroupByWithKeyDependents(plan, (name) => front.keys.get(name), columnsOf);
-  plan = bindNativePendingSelectShapes(plan, columnsOf);
+  const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
+  plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption);
   plan = expandRowReferences(plan, columnsOf);
   plan = mergeJoinColumns(plan, columnsOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
@@ -254,6 +263,7 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
   if (blockHasSubqueries(plan))
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
       resolvedNames: true,
+      ...nestedOption,
     });
   checkHavingNames(plan, columnsOf);
   return prepareColumnarShape(plan, columnsOf);

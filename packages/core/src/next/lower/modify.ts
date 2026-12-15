@@ -703,7 +703,7 @@ function prepareMutationSubqueries(
         discardedExists: [],
       };
     }
-    const prepared = prepareQuery(scoped, builder.catalog);
+    const prepared = prepareQuery(scoped, builder.catalog, { nested: true });
     return {
       predicates: prepared.predicates,
       sources: undefined,
@@ -724,7 +724,7 @@ function prepareMutationSubqueries(
     return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
   }
   markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
-  const prepared = prepareQuery(synthetic, builder.catalog);
+  const prepared = prepareQuery(synthetic, builder.catalog, { nested: true });
   return {
     predicates: prepared.predicates,
     sources: undefined,
