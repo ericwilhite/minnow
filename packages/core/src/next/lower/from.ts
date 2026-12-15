@@ -36,7 +36,7 @@ import { viewSources } from "./view-sources.js";
  * - An uncorrelated scalar subquery is an init plan (query.ts `installSubqueries`).
  */
 import { FullTextScope } from "./fts.js";
-import { coefficientAt, scaleAt } from "../vector/vector.js";
+import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
 import { seriesArgumentCount } from "../../engine/series-sources.js";
 import { constantRows } from "./constant-rows.js";
 import type { TableDef } from "../access/catalog.js";
@@ -2944,14 +2944,38 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
   };
   const isPseudoConstant = (expr: ScalarExpr): boolean =>
     !hasColumnRef(expr) && !exprMayBeVolatile(expr);
-  const typeTag = (t: ScalarExpr["type"]): string =>
-    t.kind === "int32"
-      ? `int${String(t.bits)}`
-      : t.kind === "decimal"
-        ? `dec(${String(t.precision)},${String(t.scale)})`
-        : t.kind === "text" && t.maxLength !== undefined
-          ? `text(${String(t.maxLength)})`
-          : t.kind;
+  const typeTag = (t: PhysicalType): string => {
+    switch (t.kind) {
+      case "int32":
+        return `int${String(t.bits)}`;
+      case "decimal":
+        return `dec(${String(t.precision)},${String(t.scale)})`;
+      case "timestamp":
+        return t.zoned ? "timestamptz" : "timestamp";
+      case "text":
+        return t.maxLength === undefined
+          ? "text"
+          : `${t.fixed === true ? "char" : "varchar"}(${String(t.maxLength)})`;
+      case "json":
+        return t.binary ? "jsonb" : "json";
+      case "enum":
+        return `enum:${JSON.stringify(t.name)}`;
+      case "array":
+        return `array(${typeTag(t.element)})`;
+      case "locator":
+        return `locator:${String(t.tableId)}`;
+      case "bool":
+      case "int64":
+      case "float64":
+      case "float32":
+      case "date":
+      case "time":
+      case "interval":
+      case "bytes":
+      case "uuid":
+        return t.kind;
+    }
+  };
   const isCrossTypeImplicitCast = (from: ScalarExpr["type"], to: ScalarExpr["type"]): boolean => {
     const isInt = (k: string) => k === "int32" || k === "int64";
     const isFlt = (k: string) => k === "float32" || k === "float64";
@@ -2965,24 +2989,39 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
     expr.op === "literal" &&
     expr.value.validity !== null &&
     ((expr.value.validity[0] ?? 0) & 1) === 0;
+  const bytesHex = (bytes: Uint8Array, start: number, end: number): string => {
+    let hex = "";
+    for (let i = start; i < end; i++) {
+      hex += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+    }
+    return hex;
+  };
   const literalKey = (expr: Extract<ScalarExpr, { op: "literal" }>): string => {
-    if (isNullLiteralExpr(expr)) return `null:${typeTag(expr.type)}`;
+    const tag = typeTag(expr.type);
+    if (isNullLiteralExpr(expr)) return `null:${tag}`;
     const d = expr.value.data;
     switch (d.layout) {
-      case "i32":
-      case "f32":
-      case "f64":
       case "bool":
-        return `lit:${typeTag(expr.type)}:${String(d.values[0])}`;
+      case "i32":
+        return `lit:${tag}:${String(d.values[0])}`;
+      case "f32":
+      case "f64": {
+        const n = d.values[0] ?? 0;
+        return `lit:${tag}:${Object.is(n, -0) ? "-0" : String(n)}`;
+      }
       case "int64":
-        return `lit:${typeTag(expr.type)}:${String(d.values.values[0])}`;
+        return `lit:${tag}:${String(d.values.values[0])}`;
+      case "decimal":
+        return `lit:${tag}:${String(specialAt(d, 0))}:${String(scaleAt(d, 0))}:${String(coefficientAt(d, 0))}`;
       case "varlen": {
         const s = d.offsets[0] ?? 0;
         const e = d.offsets[1] ?? s;
-        return `lit:${typeTag(expr.type)}:${JSON.stringify(new TextDecoder().decode(d.bytes.subarray(s, e)))}`;
+        return `lit:${tag}:${bytesHex(d.bytes, s, e)}`;
       }
-      default:
-        return `lit:${typeTag(expr.type)}`;
+      case "fixed16":
+        return `lit:${tag}:${bytesHex(d.bytes, 0, Math.min(16, d.bytes.length))}`;
+      case "interval":
+        return `lit:${tag}:${String(d.months[0])}:${String(d.days[0])}:${String(d.micros.values[0])}`;
     }
   };
   const exprKey = (expr: ScalarExpr): string => {
@@ -2997,24 +3036,24 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
         if (expr.implicit === true && isCrossTypeImplicitCast(expr.input.type, expr.type)) {
           return exprKey(expr.input);
         }
-        return `cast:${typeTag(expr.type)}(${exprKey(expr.input)})`;
+        return `cast:${typeTag(expr.type)}:${expr.assignment === true ? "1" : "0"}(${exprKey(expr.input)})`;
       case "call":
-        return `call:${expr.fn}(${expr.args.map(exprKey).join(",")})`;
+        return `call:${expr.fn}:${typeTag(expr.type)}(${expr.args.map(exprKey).join(",")})`;
       case "not":
         return `not(${exprKey(expr.arg)})`;
       case "isNull":
         return `isNull:${expr.negated ? "1" : "0"}(${exprKey(expr.arg)})`;
       case "compare":
-        return `cmp:${expr.cmp}(${exprKey(expr.left)},${exprKey(expr.right)})`;
+        return `cmp:${expr.cmp}:${JSON.stringify(expr.collation)}(${exprKey(expr.left)},${exprKey(expr.right)})`;
       case "distinctFrom":
         return `df:${expr.negated ? "1" : "0"}(${exprKey(expr.left)},${exprKey(expr.right)})`;
       case "and":
       case "or":
         return `${expr.op}(${expr.args.map(exprKey).join(",")})`;
       case "inList":
-        return `in:${expr.negated ? "1" : "0"}(${exprKey(expr.arg)};${expr.list.map(exprKey).join(",")})`;
+        return `in:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation)}(${exprKey(expr.arg)};${expr.list.map(exprKey).join(",")})`;
       case "like":
-        return `like:${expr.mode}:${expr.negated ? "1" : "0"}(${exprKey(expr.arg)},${exprKey(expr.pattern)})`;
+        return `like:${expr.mode}:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation ?? null)}:${JSON.stringify(expr.escape)}(${exprKey(expr.arg)},${exprKey(expr.pattern)})`;
       case "case":
         return `case(${expr.branches.map((b) => `${exprKey(b.when)}=>${exprKey(b.then)}`).join(",")};${expr.otherwise === null ? "" : exprKey(expr.otherwise)})`;
     }

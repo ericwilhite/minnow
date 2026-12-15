@@ -2332,6 +2332,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v > 0 AND b.v > 1.5 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::text ILIKE '1%' AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v::text ILIKE 'a%' AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      // R99 cases: decimal literal keys (b.v + 1.1 vs b.v + 2.2) and LIKE ESCAPE keys must not collide.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v + 1.1 > 0 AND b.v + 2.2 < 20 AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (b.v::text LIKE '1!%' ESCAPE '!') >= FALSE AND (b.v::text LIKE '1!%' ESCAPE '#') <= TRUE AND 1 / (b.id - 1) IN (1, 2) AND c.id = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
