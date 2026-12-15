@@ -473,9 +473,10 @@ export function accessPath(
   conjuncts: readonly Typed[],
   builder: PlanBuilder,
   locator: boolean,
+  indexLimit?: number,
 ): AccessPath {
   const table = read.table;
-  const facts = factsOf(conjuncts);
+  const facts = factsOf(indexLimit === undefined ? conjuncts : conjuncts.slice(0, indexLimit));
   const positionOf = (columnId: number): number | undefined => {
     const position = read.columns.indexOf(columnId);
     return position === -1 ? undefined : position;

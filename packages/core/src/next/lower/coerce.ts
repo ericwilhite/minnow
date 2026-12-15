@@ -705,6 +705,19 @@ export function comparisonType(
   }
   // A parameter this very comparison fixed to another type (`b IN ($1, ($1 = 1))`).
   inconsistentParameter([...values, typedAs(common)], parameters);
+  // PostgreSQL has no int/numeric = float4 operator: comparing real with another numeric type
+  // resolves float48/float84 (widening both operands to float64 rather than rounding to float32).
+  if (
+    common.kind === "float32" &&
+    values.some(
+      (value) =>
+        value.pending === undefined &&
+        value.expr.type.kind !== "float32" &&
+        NUMERIC_KINDS.has(value.expr.type.kind),
+    )
+  ) {
+    return { kind: "float64" };
+  }
   // An operator takes numeric, never numeric(5,2): `n52 = g` must not cast the bigint into the
   // column's modifier (22003 where PostgreSQL compares). CHAR keeps its blank-padded type.
   return withoutNumericModifier(common);

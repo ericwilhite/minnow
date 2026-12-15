@@ -2207,6 +2207,27 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM (SELECT * FROM t) b JOIN t c ON b.id = c.id WHERE 1 / (b.id - 1) = 1 AND 2 IN (1, 3)) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM (SELECT * FROM t) b JOIN t c ON b.id = c.id WHERE FALSE AND 1 / (c.id - 1) = 1) RETURNING v",
       "UPDATE t SET v = (SELECT c.id FROM t b JOIN t c ON NULL::boolean WHERE (SELECT 1 / (id - 1) FROM t) = 1) RETURNING v",
+      // R82: derived join error preservation, mixed-type NOT IN, init-plan/zero-source ordering,
+      // and trailing LIKE escape error preservation.
+      "UPDATE t SET v = (SELECT b.id FROM (SELECT * FROM t) b JOIN t c ON c.id = 1 / 0 WHERE 2 IN (3, 4)) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM (SELECT * FROM t) b FULL JOIN t c ON b.id = c.id WHERE c.id = 1 / 0 AND 2 IN (3, 4)) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM (SELECT * FROM t) b LEFT JOIN t c ON b.id = 1 / 0 WHERE FALSE) RETURNING v",
+      "UPDATE t SET v = (SELECT id FROM t WHERE '01' NOT IN ('1', 2) AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT id FROM t WHERE 9007199254740993 NOT IN (9007199254740992, 0::float8) AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT id FROM t WHERE (SELECT FALSE) AND 1 / (id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT id FROM t WHERE 1 / (id - 1) = 1 AND ABS(1) = 2) RETURNING v",
+      "UPDATE t SET v = (SELECT id FROM t WHERE id = 8 AND ABS(1) = 1 AND v = 1 / 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.v WHERE 'a' LIKE 'a' AND b.v = 1 / 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.v WHERE 'a' LIKE '\\') RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b CROSS JOIN t c FULL JOIN t d ON c.id = d.id WHERE b.id = 1 / 0 AND FALSE) RETURNING v",
+      "UPDATE t SET v = (SELECT c.id FROM t b JOIN t c ON b.v = 1 / 0 WHERE (SELECT FALSE)) RETURNING v",
+      "UPDATE t SET v = (SELECT c.id FROM t b JOIN t c ON b.id = c.v AND (SELECT TRUE) AND 1 / (b.id - 1) = 1 WHERE TRUE) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.v WHERE b.id = c.id AND (SELECT TRUE) AND 1 / (c.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.v WHERE 16777217 IN (16777216, 0::real) AND 1 / (c.id - 1) = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.v WHERE 1.1 IN (1.1::real, 0) AND 1 / (c.id - 1) = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b WHERE FALSE NOT IN (NULL, TRUE) AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b WHERE 1 NOT IN (2, NULL) AND 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b WHERE 1 NOT IN (1, NULL) AND 1 / 0 = 0) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(

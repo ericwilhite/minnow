@@ -42,7 +42,7 @@ import { constantRows } from "./constant-rows.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
 import { accessPath, selectivityOf } from "./access-path.js";
@@ -149,6 +149,7 @@ interface Entry {
 interface Conjunct {
   readonly typed: Typed;
   readonly sources: ReadonlySet<number>;
+  readonly order: number;
   used: boolean;
 }
 
@@ -275,7 +276,14 @@ function tableEntry(
     names: () => table.columns.map((def) => def.name),
     build: (pushed, locator) => {
       builder.read(table);
-      const access = accessPath(read, pushed, builder, locator);
+      const firstConstErr = pushed.findIndex((c) => analyzeZeroSourceBool(c.expr).hasConstError);
+      const access = accessPath(
+        read,
+        pushed,
+        builder,
+        locator,
+        firstConstErr === -1 ? undefined : firstConstErr + 1,
+      );
       const output = read.output(locator);
       return {
         rel: access.rel,
@@ -1097,74 +1105,112 @@ export function lowerFrom(
       const fullTextWhere = fullText.used ? where : [];
       if (fullText.used) where = [];
       const pool: Conjunct[] = [];
+      let nextOrder = 0;
       const add = (typed: Typed) => {
         for (const part of conjunctsOf(typed))
-          pool.push({ typed: part, sources: sourcesOf(part.expr), used: false });
+          pool.push({
+            typed: part,
+            sources: sourcesOf(part.expr),
+            order: nextOrder++,
+            used: false,
+          });
       };
       // WHERE sees the completed outer-join tree. Any conjunct reading a null-supplied
       // source stays above every barrier, even if an earlier inner group already covers it.
       const nullableSources = new Set(
         entries.filter((entry) => entry.nullSupplied).map((entry) => entry.source),
       );
-      const deferred: Typed[] = [];
+      const deferred: Array<{ readonly typed: Typed; readonly order: number }> = [];
       for (const typed of where)
         for (const part of conjunctsOf(typed)) {
           if ([...sourcesOf(part.expr)].some((source) => nullableSources.has(source)))
-            deferred.push(part);
+            deferred.push({ typed: part, order: nextOrder++ });
           else add(part);
         }
       const initialInitSlots =
         builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
       promoteZeroSourceErrors(pool, initialInitSlots);
+      const derivedEquivalences = deriveSameSourceEquivalences(entries, pool, joinConditions);
       const unitOf = (entry: Entry, extra: readonly Typed[]): Unit => {
         const initSlots =
           builder.initPlans.length === 0
             ? null
             : new Set(builder.initPlans.map((item) => item.slot));
-        const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
-        const pushed: Typed[] = [...extra];
+        const hasConstantFalse = pool.some(
+          (c) =>
+            !c.used &&
+            (isConstantFalseExpr(c.typed.expr) ||
+              (c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false)),
+        );
+        const hasProvenFalse = pool.some(
+          (c) =>
+            !c.used && c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false,
+        );
+        const pushed: Typed[] = [...(derivedEquivalences.get(entry.source) ?? []), ...extra];
         if (!entry.nullSupplied) {
           let priorZeroSource = false;
           let priorZeroBarrier = false;
+          let priorZeroFalse = false;
           let priorZeroMayBeFalse = false;
           let priorZeroNull = false;
+          const leadingZeroGuards: Typed[] = [];
+          let guardsPrepended = false;
           for (const conjunct of pool) {
-            if (!conjunct.used && conjunct.sources.size === 0) {
+            if (conjunct.used) continue;
+            if (conjunct.sources.size === 0) {
               priorZeroSource = true;
               const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
-              if (analysis.mayError || analysis.value === false) {
+              if (analysis.value === false) {
+                priorZeroFalse = true;
+                priorZeroBarrier = true;
+                priorZeroMayBeFalse = true;
+              } else if (analysis.mayError) {
                 priorZeroBarrier = true;
               }
               if (analysis.value === null) {
                 priorZeroNull = true;
-              } else if (
-                analysis.value === false ||
-                (analysis.value === undefined &&
-                  conjunct.typed.expr.op !== "param" &&
-                  !exprUsesInitPlan(conjunct.typed.expr, initSlots))
-              ) {
+              } else if (analysis.value === undefined) {
                 priorZeroMayBeFalse = true;
+              }
+              if (!priorZeroFalse && analysis.value !== true && analysis.value !== null) {
+                leadingZeroGuards.push(conjunct.typed);
               }
               continue;
             }
+            if (conjunct.sources.size !== 1 || !conjunct.sources.has(entry.source)) continue;
+            const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
             if (
-              !conjunct.used &&
-              !priorZeroBarrier &&
-              conjunct.sources.size === 1 &&
-              conjunct.sources.has(entry.source) &&
-              !(
-                (priorZeroMayBeFalse ||
-                  (priorZeroNull && !exprHasZeroSourceError(conjunct.typed.expr))) &&
-                analyzeZeroSourceBool(conjunct.typed.expr).mayError
-              ) &&
-              !(
-                (priorZeroSource || hasConstantFalse) &&
-                exprUsesInitPlan(conjunct.typed.expr, initSlots)
-              )
+              (priorZeroSource || hasConstantFalse) &&
+              exprUsesInitPlan(conjunct.typed.expr, initSlots)
             ) {
-              conjunct.used = true;
-              pushed.push(conjunct.typed);
+              continue;
             }
+            if (hasProvenFalse && analysis.mayError && !analysis.hasConstError) continue;
+            if (priorZeroFalse) continue;
+            if (priorZeroNull && analysis.mayError && !analysis.hasConstError) continue;
+            if (priorZeroBarrier || (priorZeroMayBeFalse && analysis.mayError)) {
+              // On multi-table queries where leading zero-source predicates (e.g. `(SELECT TRUE)`,
+              // `(SELECT FALSE)`, `ABS(1)=1`, `'a' LIKE 'a'`, `2 IN (1,2)`) precede a fallible
+              // single-source predicate, prepend those zero-source guards to this unit's filter so
+              // FALSE short-circuits at runtime while TRUE still evaluates the fallible filter
+              // before nonmatching joins.
+              if (
+                entries.length > 1 &&
+                analysis.mayError &&
+                leadingZeroGuards.length > 0 &&
+                !leadingZeroGuards.some((g) => exprMayBeVolatile(g.expr))
+              ) {
+                if (!guardsPrepended) {
+                  pushed.push(...leadingZeroGuards);
+                  guardsPrepended = true;
+                }
+                conjunct.used = true;
+                pushed.push(conjunct.typed);
+              }
+              continue;
+            }
+            conjunct.used = true;
+            pushed.push(conjunct.typed);
           }
         }
         const local = pushed.map((typed) => ({
@@ -1234,11 +1280,22 @@ export function lowerFrom(
       }
       const remaining = pool.filter((conjunct) => !conjunct.used);
       for (const conjunct of remaining) conjunct.used = true;
-      const result = filterUnit(
-        acc,
-        [...remaining.map((conjunct) => conjunct.typed), ...deferred],
-        builder,
-      );
+      const deferredConstErr: Array<{ readonly typed: Typed; readonly order: number }> = [];
+      const deferredRowOnly: Typed[] = [];
+      for (const item of deferred) {
+        if (analyzeZeroSourceBool(item.typed.expr).hasConstError) {
+          deferredConstErr.push(item);
+        } else {
+          deferredRowOnly.push(item.typed);
+        }
+      }
+      const orderedPrefix = [
+        ...remaining.map((conjunct) => ({ typed: conjunct.typed, order: conjunct.order })),
+        ...deferredConstErr,
+      ]
+        .sort((a, b) => a.order - b.order)
+        .map((entry) => entry.typed);
+      const result = filterUnit(acc, [...orderedPrefix, ...deferredRowOnly], builder);
       return fullText.used ? fullText.finish(result, fullTextWhere) : result;
     },
   };
@@ -1330,6 +1387,36 @@ function readScalarLiteral(
   | { readonly kind: "decimal"; readonly coeff: bigint; readonly scale: number }
   | { readonly kind: "text"; readonly bytes: Uint8Array }
   | undefined {
+  if (expr.op === "call") {
+    if (expr.fn === "abs" && expr.args.length === 1 && expr.args[0] !== undefined) {
+      const a = readScalarLiteral(expr.args[0]);
+      if (a?.kind === "null") return { kind: "null" };
+      if (a?.kind === "int") {
+        const minInt = expr.type.kind === "int64" ? -9223372036854775808n : -2147483648n;
+        if (a.value !== minInt) return { kind: "int", value: a.value < 0n ? -a.value : a.value };
+      }
+      return undefined;
+    }
+    if (
+      expr.fn === "div" &&
+      expr.args.length === 2 &&
+      expr.args[0] !== undefined &&
+      expr.args[1] !== undefined
+    ) {
+      const a = readScalarLiteral(expr.args[0]);
+      const b = readScalarLiteral(expr.args[1]);
+      if (a === undefined || b === undefined) return undefined;
+      if (a.kind === "null" || b.kind === "null") return { kind: "null" };
+      if (a.kind === "int" && b.kind === "int" && b.value !== 0n) {
+        const minInt = expr.type.kind === "int64" ? -9223372036854775808n : -2147483648n;
+        if (!(a.value === minInt && b.value === -1n)) {
+          return { kind: "int", value: a.value / b.value };
+        }
+      }
+      return undefined;
+    }
+    return undefined;
+  }
   if (expr.op !== "literal") return undefined;
   const { validity, data } = expr.value;
   if (validity !== null) return { kind: "null" };
@@ -1424,113 +1511,315 @@ function compareConstantLiterals(
 interface ZeroSourceBoolAnalysis {
   readonly value: boolean | null | undefined;
   readonly mayError: boolean;
+  readonly hasCol: boolean;
+  readonly hasConstError: boolean;
+}
+
+function hasTrailingLikeEscape(pattern: ScalarExpr): boolean {
+  const lit = readScalarLiteral(pattern);
+  if (lit?.kind !== "text") return false;
+  let slashes = 0;
+  for (let i = lit.bytes.length - 1; i >= 0 && lit.bytes[i] === 0x5c; i--) {
+    slashes++;
+  }
+  return slashes % 2 === 1;
 }
 
 /**
- * Single-pass O(N) analyzer returning both the constant SQL 3-valued boolean result (when
- * provably error-free) and whether evaluating `expr` left-to-right may raise an error.
+ * Single-pass O(N) analyzer returning the constant SQL 3-valued boolean result (when provably
+ * error-free), whether evaluating `expr` left-to-right may raise an error, whether `expr` reads
+ * any column, and whether `expr` contains a column-free subexpression that may error.
  */
 function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
   switch (expr.op) {
     case "literal": {
-      if (expr.value.validity !== null) return { value: null, mayError: false };
-      if (expr.value.data.layout === "bool") {
-        return { value: expr.value.data.values[0] !== 0, mayError: false };
+      if (expr.value.validity !== null) {
+        return { value: null, mayError: false, hasCol: false, hasConstError: false };
       }
-      return { value: undefined, mayError: false };
+      if (expr.value.data.layout === "bool") {
+        return {
+          value: expr.value.data.values[0] !== 0,
+          mayError: false,
+          hasCol: false,
+          hasConstError: false,
+        };
+      }
+      return { value: undefined, mayError: false, hasCol: false, hasConstError: false };
     }
     case "param":
+      return { value: undefined, mayError: false, hasCol: true, hasConstError: false };
     case "column":
-      return { value: undefined, mayError: false };
+      return { value: undefined, mayError: false, hasCol: true, hasConstError: false };
     case "call": {
       if (expr.fn === "coalesce") {
         let sawUnknown = false;
+        let hasCol = false;
+        let hasConstError = false;
         for (const arg of expr.args) {
           const a = analyzeZeroSourceBool(arg);
-          if (a.mayError) return { value: undefined, mayError: true };
+          hasCol ||= a.hasCol;
+          hasConstError ||= a.hasConstError;
+          if (a.mayError) {
+            return {
+              value: undefined,
+              mayError: true,
+              hasCol,
+              hasConstError: hasConstError || !hasCol,
+            };
+          }
           if (a.value === null) continue;
           if (a.value === true || a.value === false) {
-            return { value: a.value, mayError: false };
+            return { value: a.value, mayError: false, hasCol, hasConstError };
           }
           sawUnknown = true;
           break;
         }
-        return { value: sawUnknown ? undefined : null, mayError: false };
+        return { value: sawUnknown ? undefined : null, mayError: false, hasCol, hasConstError };
       }
-      return { value: undefined, mayError: true };
+      if (expr.fn === "abs" || expr.fn === "div") {
+        const folded = readScalarLiteral(expr);
+        if (folded !== undefined) {
+          return {
+            value: folded.kind === "null" ? null : undefined,
+            mayError: false,
+            hasCol: false,
+            hasConstError: false,
+          };
+        }
+      }
+      let hasCol = false;
+      let hasConstError = false;
+      for (const arg of expr.args) {
+        const a = analyzeZeroSourceBool(arg);
+        hasCol ||= a.hasCol;
+        hasConstError ||= a.hasConstError;
+      }
+      return {
+        value: undefined,
+        mayError: true,
+        hasCol,
+        hasConstError: hasConstError || !hasCol,
+      };
     }
     case "not": {
       const inner = analyzeZeroSourceBool(expr.arg);
-      if (inner.mayError) return { value: undefined, mayError: true };
+      if (inner.mayError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+        };
+      }
       return {
         value: inner.value === undefined ? undefined : inner.value === null ? null : !inner.value,
         mayError: false,
+        hasCol: inner.hasCol,
+        hasConstError: inner.hasConstError,
       };
     }
     case "and": {
       let sawNull = false;
       let sawUnknown = false;
+      let hasCol = false;
+      let hasConstError = false;
       for (const arg of expr.args) {
         const a = analyzeZeroSourceBool(arg);
-        if (a.mayError) return { value: undefined, mayError: true };
-        if (a.value === false) return { value: false, mayError: false };
+        hasCol ||= a.hasCol;
+        hasConstError ||= a.hasConstError;
+        if (a.mayError) {
+          return {
+            value: undefined,
+            mayError: true,
+            hasCol,
+            hasConstError: hasConstError || !hasCol,
+          };
+        }
+        if (a.value === false) return { value: false, mayError: false, hasCol, hasConstError };
         if (a.value === undefined) sawUnknown = true;
         else if (a.value === null) sawNull = true;
       }
-      return { value: sawUnknown ? undefined : sawNull ? null : true, mayError: false };
+      return {
+        value: sawUnknown ? undefined : sawNull ? null : true,
+        mayError: false,
+        hasCol,
+        hasConstError,
+      };
     }
     case "or": {
       let sawNull = false;
       let sawUnknown = false;
+      let hasCol = false;
+      let hasConstError = false;
       for (const arg of expr.args) {
         const a = analyzeZeroSourceBool(arg);
-        if (a.mayError) return { value: undefined, mayError: true };
-        if (a.value === true) return { value: true, mayError: false };
+        hasCol ||= a.hasCol;
+        hasConstError ||= a.hasConstError;
+        if (a.mayError) {
+          return {
+            value: undefined,
+            mayError: true,
+            hasCol,
+            hasConstError: hasConstError || !hasCol,
+          };
+        }
+        if (a.value === true) return { value: true, mayError: false, hasCol, hasConstError };
         if (a.value === undefined) sawUnknown = true;
         else if (a.value === null) sawNull = true;
       }
-      return { value: sawUnknown ? undefined : sawNull ? null : false, mayError: false };
+      return {
+        value: sawUnknown ? undefined : sawNull ? null : false,
+        mayError: false,
+        hasCol,
+        hasConstError,
+      };
     }
     case "cast": {
       const inner = analyzeZeroSourceBool(expr.input);
-      if (inner.mayError) return { value: undefined, mayError: true };
-      if (expr.type.kind !== "bool") return { value: undefined, mayError: true };
-      if (inner.value !== undefined) return { value: inner.value, mayError: false };
+      if (inner.mayError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError || !inner.hasCol,
+        };
+      }
+      if (expr.type.kind !== "bool") {
+        const lit = readScalarLiteral(expr.input);
+        if (lit !== undefined) {
+          if (lit.kind === "null") {
+            return { value: null, mayError: false, hasCol: false, hasConstError: false };
+          }
+          if (
+            (lit.kind === "int" &&
+              (expr.type.kind === "int64" ||
+                expr.type.kind === "float64" ||
+                expr.type.kind === "decimal" ||
+                expr.type.kind === "text")) ||
+            (lit.kind === "float" && (expr.type.kind === "float64" || expr.type.kind === "text")) ||
+            (lit.kind === "bool" && expr.type.kind === "text")
+          ) {
+            return { value: undefined, mayError: false, hasCol: false, hasConstError: false };
+          }
+          if (
+            lit.kind === "text" &&
+            (expr.type.kind === "date" || expr.type.kind === "timestamp")
+          ) {
+            const text = trimAsciiSpaceLinear(UTF8_DECODER_KEEP_BOM.decode(lit.bytes));
+            const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?$/.exec(text);
+            if (match !== null) {
+              const year = Number(match[1]);
+              const month = Number(match[2]);
+              const day = Number(match[3]);
+              const d = new Date(Date.UTC(year, month - 1, day));
+              const validDate =
+                year >= 1 &&
+                month >= 1 &&
+                month <= 12 &&
+                day >= 1 &&
+                day <= 31 &&
+                d.getUTCFullYear() === year &&
+                d.getUTCMonth() === month - 1 &&
+                d.getUTCDate() === day;
+              const validTime =
+                match[4] === undefined ||
+                (Number(match[4]) <= 23 && Number(match[5]) <= 59 && Number(match[6]) <= 59);
+              if (validDate && validTime) {
+                return { value: undefined, mayError: false, hasCol: false, hasConstError: false };
+              }
+            }
+          }
+        }
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError || !inner.hasCol,
+        };
+      }
+      if (inner.value !== undefined) {
+        return {
+          value: inner.value,
+          mayError: false,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+        };
+      }
       const lit = readScalarLiteral(expr.input);
-      if (lit === undefined) return { value: undefined, mayError: true };
-      if (lit.kind === "null") return { value: null, mayError: false };
+      if (lit === undefined) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError || !inner.hasCol,
+        };
+      }
+      if (lit.kind === "null") {
+        return { value: null, mayError: false, hasCol: false, hasConstError: false };
+      }
       if (lit.kind === "text") {
         const text = UTF8_DECODER_KEEP_BOM.decode(lit.bytes);
         const s = trimAsciiSpaceLinear(text).toLowerCase();
-        if (LOWER_BOOL_TRUE.has(s)) return { value: true, mayError: false };
-        if (LOWER_BOOL_FALSE.has(s)) return { value: false, mayError: false };
+        if (LOWER_BOOL_TRUE.has(s)) {
+          return { value: true, mayError: false, hasCol: false, hasConstError: false };
+        }
+        if (LOWER_BOOL_FALSE.has(s)) {
+          return { value: false, mayError: false, hasCol: false, hasConstError: false };
+        }
       }
-      return { value: undefined, mayError: true };
+      return { value: undefined, mayError: true, hasCol: false, hasConstError: true };
     }
     case "isNull": {
       const inner = analyzeZeroSourceBool(expr.arg);
-      if (inner.mayError) return { value: undefined, mayError: true };
+      if (inner.mayError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+        };
+      }
       if (inner.value !== undefined) {
         return {
           value: expr.negated ? inner.value !== null : inner.value === null,
           mayError: false,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
         };
       }
       const lit = readScalarLiteral(expr.arg);
-      if (lit === undefined) return { value: undefined, mayError: false };
-      return { value: expr.negated ? lit.kind !== "null" : lit.kind === "null", mayError: false };
+      if (lit === undefined) {
+        return {
+          value: undefined,
+          mayError: false,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+        };
+      }
+      return {
+        value: expr.negated ? lit.kind !== "null" : lit.kind === "null",
+        mayError: false,
+        hasCol: false,
+        hasConstError: false,
+      };
     }
     case "distinctFrom": {
       const l = analyzeZeroSourceBool(expr.left);
       const r = analyzeZeroSourceBool(expr.right);
-      if (l.mayError || r.mayError) return { value: undefined, mayError: true };
+      const hasCol = l.hasCol || r.hasCol;
+      const hasConstError = l.hasConstError || r.hasConstError;
+      if (l.mayError || r.mayError) {
+        return { value: undefined, mayError: true, hasCol, hasConstError };
+      }
       if (l.value !== undefined && r.value !== undefined) {
         const eq = l.value === r.value;
-        return { value: expr.negated ? eq : !eq, mayError: false };
+        return { value: expr.negated ? eq : !eq, mayError: false, hasCol, hasConstError };
       }
       const lLit = readScalarLiteral(expr.left);
       const rLit = readScalarLiteral(expr.right);
-      if (lLit === undefined || rLit === undefined) return { value: undefined, mayError: false };
+      if (lLit === undefined || rLit === undefined) {
+        return { value: undefined, mayError: false, hasCol, hasConstError };
+      }
       let eq: boolean | undefined;
       if (lLit.kind === "null" && rLit.kind === "null") eq = true;
       else if (lLit.kind === "null" || rLit.kind === "null") eq = false;
@@ -1538,82 +1827,147 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
         const cmp = compareConstantLiterals(lLit, rLit);
         if (cmp !== undefined) eq = cmp === 0;
       }
-      if (eq === undefined) return { value: undefined, mayError: false };
-      return { value: expr.negated ? eq : !eq, mayError: false };
+      if (eq === undefined) return { value: undefined, mayError: false, hasCol, hasConstError };
+      return { value: expr.negated ? eq : !eq, mayError: false, hasCol, hasConstError };
     }
     case "compare": {
       const l = analyzeZeroSourceBool(expr.left);
       const r = analyzeZeroSourceBool(expr.right);
-      if (l.mayError || r.mayError) return { value: undefined, mayError: true };
+      const hasCol = l.hasCol || r.hasCol;
+      const hasConstError = l.hasConstError || r.hasConstError;
+      if (l.mayError || r.mayError) {
+        return { value: undefined, mayError: true, hasCol, hasConstError };
+      }
       let cmp: number | undefined;
       if (l.value !== undefined && r.value !== undefined) {
-        if (l.value === null || r.value === null) return { value: null, mayError: false };
+        if (l.value === null || r.value === null) {
+          return { value: null, mayError: false, hasCol, hasConstError };
+        }
         cmp = Number(l.value) - Number(r.value);
       } else {
         const lLit = readScalarLiteral(expr.left);
         const rLit = readScalarLiteral(expr.right);
-        if (lLit === undefined || rLit === undefined) return { value: undefined, mayError: false };
-        if (lLit.kind === "null" || rLit.kind === "null") return { value: null, mayError: false };
+        if (lLit === undefined || rLit === undefined) {
+          return { value: undefined, mayError: false, hasCol, hasConstError };
+        }
+        if (lLit.kind === "null" || rLit.kind === "null") {
+          return { value: null, mayError: false, hasCol, hasConstError };
+        }
         if (
           lLit.kind === "text" &&
           expr.collation !== null &&
           expr.collation !== "C" &&
           expr.collation !== "default"
         ) {
-          return { value: undefined, mayError: false };
+          return { value: undefined, mayError: false, hasCol, hasConstError };
         }
         cmp = compareConstantLiterals(lLit, rLit);
       }
-      if (cmp === undefined) return { value: undefined, mayError: false };
+      if (cmp === undefined) return { value: undefined, mayError: false, hasCol, hasConstError };
       switch (expr.cmp) {
         case "=":
-          return { value: cmp === 0, mayError: false };
+          return { value: cmp === 0, mayError: false, hasCol, hasConstError };
         case "<>":
-          return { value: cmp !== 0, mayError: false };
+          return { value: cmp !== 0, mayError: false, hasCol, hasConstError };
         case "<":
-          return { value: cmp < 0, mayError: false };
+          return { value: cmp < 0, mayError: false, hasCol, hasConstError };
         case "<=":
-          return { value: cmp <= 0, mayError: false };
+          return { value: cmp <= 0, mayError: false, hasCol, hasConstError };
         case ">":
-          return { value: cmp > 0, mayError: false };
+          return { value: cmp > 0, mayError: false, hasCol, hasConstError };
         case ">=":
-          return { value: cmp >= 0, mayError: false };
+          return { value: cmp >= 0, mayError: false, hasCol, hasConstError };
         default:
-          return { value: undefined, mayError: false };
+          return { value: undefined, mayError: false, hasCol, hasConstError };
       }
     }
     case "case": {
       let sawUnknownWhen = false;
+      let hasCol = false;
+      let hasConstError = false;
       for (const branch of expr.branches) {
         const w = analyzeZeroSourceBool(branch.when);
-        if (w.mayError) return { value: undefined, mayError: true };
+        hasCol ||= w.hasCol;
+        hasConstError ||= w.hasConstError;
+        if (w.mayError) {
+          return {
+            value: undefined,
+            mayError: true,
+            hasCol,
+            hasConstError: hasConstError || !hasCol,
+          };
+        }
         if (w.value === false || w.value === null) continue;
         const t = analyzeZeroSourceBool(branch.then);
-        if (w.value === true && !sawUnknownWhen) return t;
-        if (t.mayError) return { value: undefined, mayError: true };
+        hasCol ||= t.hasCol;
+        hasConstError ||= t.hasConstError;
+        if (w.value === true && !sawUnknownWhen) {
+          return {
+            value: t.value,
+            mayError: t.mayError,
+            hasCol,
+            hasConstError: hasConstError || (!hasCol && t.mayError),
+          };
+        }
+        if (t.mayError) {
+          return {
+            value: undefined,
+            mayError: true,
+            hasCol,
+            hasConstError: hasConstError || !hasCol,
+          };
+        }
         sawUnknownWhen = true;
       }
       if (expr.otherwise !== null) {
         const o = analyzeZeroSourceBool(expr.otherwise);
-        if (!sawUnknownWhen) return o;
-        return { value: undefined, mayError: o.mayError };
+        hasCol ||= o.hasCol;
+        hasConstError ||= o.hasConstError;
+        if (!sawUnknownWhen) {
+          return {
+            value: o.value,
+            mayError: o.mayError,
+            hasCol,
+            hasConstError: hasConstError || (!hasCol && o.mayError),
+          };
+        }
+        return {
+          value: undefined,
+          mayError: o.mayError,
+          hasCol,
+          hasConstError: hasConstError || (!hasCol && o.mayError),
+        };
       }
-      return { value: sawUnknownWhen ? undefined : null, mayError: false };
+      return { value: sawUnknownWhen ? undefined : null, mayError: false, hasCol, hasConstError };
     }
     case "like": {
       const a = analyzeZeroSourceBool(expr.arg);
       const p = analyzeZeroSourceBool(expr.pattern);
-      return { value: undefined, mayError: a.mayError || p.mayError };
+      const trailingEscape = hasTrailingLikeEscape(expr.pattern);
+      const hasCol = a.hasCol || p.hasCol;
+      const mayError = a.mayError || p.mayError || trailingEscape;
+      return {
+        value: undefined,
+        mayError,
+        hasCol,
+        hasConstError: a.hasConstError || p.hasConstError || (!hasCol && trailingEscape),
+      };
     }
     case "inList": {
-      if (analyzeZeroSourceBool(expr.arg).mayError) return { value: undefined, mayError: true };
+      const a = analyzeZeroSourceBool(expr.arg);
+      let hasCol = a.hasCol;
+      let hasConstError = a.hasConstError;
+      let mayError = a.mayError;
       for (const item of expr.list) {
-        if (analyzeZeroSourceBool(item).mayError) return { value: undefined, mayError: true };
+        const r = analyzeZeroSourceBool(item);
+        hasCol ||= r.hasCol;
+        hasConstError ||= r.hasConstError;
+        mayError ||= r.mayError;
       }
-      return { value: undefined, mayError: false };
+      return { value: undefined, mayError, hasCol, hasConstError };
     }
     default:
-      return { value: undefined, mayError: true };
+      return { value: undefined, mayError: true, hasCol: false, hasConstError: true };
   }
 }
 
@@ -1626,104 +1980,128 @@ function isConstantFalseExpr(expr: ScalarExpr): boolean {
 }
 
 /**
- * Single-pass O(N) check for whether `expr` contains any column-free subexpression that may error
- * (e.g. `1/0` inside `b.v = 1/0`), distinguishing constant errors from row-dependent errors like
- * `1/(b.id - 1) = 1`.
+ * Derives same-source implied column equalities (`c.v = c.id` from `b.id = c.v AND b.id = c.id`)
+ * across non-null-supplied inner/base sources via byte-collated equivalence classes, matching
+ * PostgreSQL's EquivalenceClass closure. Skipped if any conjunct in the group has a constant error
+ * so derived row filters cannot suppress plan-time constant errors.
  */
-function exprHasZeroSourceError(expr: ScalarExpr): boolean {
-  const walk = (node: ScalarExpr): { hasCol: boolean; hasConstError: boolean } => {
-    switch (node.op) {
-      case "literal":
-      case "param":
-        return { hasCol: false, hasConstError: false };
-      case "column":
-        return { hasCol: true, hasConstError: false };
-      case "not":
-      case "isNull":
-        return walk(node.arg);
-      case "cast": {
-        const inner = walk(node.input);
-        return {
-          hasCol: inner.hasCol,
-          hasConstError:
-            inner.hasConstError || (!inner.hasCol && analyzeZeroSourceBool(node).mayError),
-        };
-      }
-      case "compare":
-      case "distinctFrom": {
-        const l = walk(node.left);
-        const r = walk(node.right);
-        return { hasCol: l.hasCol || r.hasCol, hasConstError: l.hasConstError || r.hasConstError };
-      }
-      case "and":
-      case "or": {
-        let hasCol = false;
-        let hasConstError = false;
-        for (const arg of node.args) {
-          const a = walk(arg);
-          hasCol ||= a.hasCol;
-          hasConstError ||= a.hasConstError;
-        }
-        return { hasCol, hasConstError };
-      }
-      case "call": {
-        let hasCol = false;
-        let hasConstError = false;
-        for (const arg of node.args) {
-          const a = walk(arg);
-          hasCol ||= a.hasCol;
-          hasConstError ||= a.hasConstError;
-        }
-        return {
-          hasCol,
-          hasConstError: hasConstError || (!hasCol && analyzeZeroSourceBool(node).mayError),
-        };
-      }
-      case "case": {
-        let hasCol = false;
-        let hasConstError = false;
-        for (const branch of node.branches) {
-          const w = walk(branch.when);
-          const t = walk(branch.then);
-          hasCol ||= w.hasCol || t.hasCol;
-          hasConstError ||= w.hasConstError || t.hasConstError;
-        }
-        if (node.otherwise !== null) {
-          const o = walk(node.otherwise);
-          hasCol ||= o.hasCol;
-          hasConstError ||= o.hasConstError;
-        }
-        return {
-          hasCol,
-          hasConstError: hasConstError || (!hasCol && analyzeZeroSourceBool(node).mayError),
-        };
-      }
-      case "inList": {
-        const a = walk(node.arg);
-        let hasCol = a.hasCol;
-        let hasConstError = a.hasConstError;
-        for (const item of node.list) {
-          const r = walk(item);
-          hasCol ||= r.hasCol;
-          hasConstError ||= r.hasConstError;
-        }
-        return { hasCol, hasConstError };
-      }
-      case "like": {
-        const a = walk(node.arg);
-        const p = walk(node.pattern);
-        return { hasCol: a.hasCol || p.hasCol, hasConstError: a.hasConstError || p.hasConstError };
-      }
+function deriveSameSourceEquivalences(
+  entries: readonly Entry[],
+  pool: readonly Conjunct[],
+  joinConditions: ReadonlyMap<number, readonly Typed[]>,
+): Map<number, Typed[]> {
+  const result = new Map<number, Typed[]>();
+  const nonNullSources = new Set(
+    entries
+      .filter((e) => !e.nullSupplied && (e.kind === "base" || e.kind === "inner"))
+      .map((e) => e.source),
+  );
+  if (nonNullSources.size < 2) return result;
+  const all: Typed[] = [];
+  for (const c of pool) {
+    if (!c.used) all.push(c.typed);
+  }
+  for (const source of nonNullSources) {
+    for (const c of joinConditions.get(source) ?? []) all.push(c);
+  }
+  if (all.some((c) => analyzeZeroSourceBool(c.expr).hasConstError)) return result;
+
+  const parent = new Map<number, number>();
+  const colExpr = new Map<number, Extract<ScalarExpr, { op: "column" }>>();
+  const existingPairs = new Set<string>();
+  const find = (x: number): number => {
+    let r = x;
+    while (parent.get(r) !== r) r = parent.get(r) ?? r;
+    let cur = x;
+    while (cur !== r) {
+      const next = parent.get(cur) ?? r;
+      parent.set(cur, r);
+      cur = next;
     }
+    return r;
   };
-  return walk(expr).hasConstError;
+  for (const c of all) {
+    const e = c.expr;
+    if (
+      e.op === "compare" &&
+      e.cmp === "=" &&
+      byteCollation(e.collation) &&
+      e.left.op === "column" &&
+      e.right.op === "column" &&
+      e.left.index !== e.right.index &&
+      samePhysicalType(e.left.type, e.right.type) &&
+      nonNullSources.has(sourceOf(e.left.index)) &&
+      nonNullSources.has(sourceOf(e.right.index))
+    ) {
+      const lo = Math.min(e.left.index, e.right.index);
+      const hi = Math.max(e.left.index, e.right.index);
+      existingPairs.add(`${String(lo)}:${String(hi)}`);
+      if (!parent.has(e.left.index)) {
+        parent.set(e.left.index, e.left.index);
+        colExpr.set(e.left.index, e.left);
+      }
+      if (!parent.has(e.right.index)) {
+        parent.set(e.right.index, e.right.index);
+        colExpr.set(e.right.index, e.right);
+      }
+      const ra = find(e.left.index);
+      const rb = find(e.right.index);
+      if (ra !== rb) parent.set(ra, rb);
+    }
+  }
+  if (parent.size === 0) return result;
+
+  const classes = new Map<number, number[]>();
+  for (const idx of parent.keys()) {
+    const root = find(idx);
+    const list = classes.get(root);
+    if (list === undefined) classes.set(root, [idx]);
+    else list.push(idx);
+  }
+  for (const members of classes.values()) {
+    const bySource = new Map<number, number[]>();
+    for (const idx of members) {
+      const src = sourceOf(idx);
+      const list = bySource.get(src);
+      if (list === undefined) bySource.set(src, [idx]);
+      else list.push(idx);
+    }
+    for (const [src, cols] of bySource) {
+      if (cols.length < 2) continue;
+      cols.sort((a, b) => a - b);
+      const firstIdx = at(cols, 0);
+      const first = colExpr.get(firstIdx);
+      if (first === undefined) continue;
+      const derived = result.get(src) ?? [];
+      for (let i = 1; i < cols.length; i++) {
+        const otherIdx = at(cols, i);
+        if (existingPairs.has(`${String(firstIdx)}:${String(otherIdx)}`)) continue;
+        const other = colExpr.get(otherIdx);
+        if (other === undefined || !samePhysicalType(first.type, other.type)) continue;
+        derived.push({
+          expr: {
+            op: "compare",
+            cmp: "=",
+            left: first,
+            right: other,
+            collation: null,
+            type: { kind: "bool" },
+          },
+          nullable: true,
+          big: false,
+        });
+      }
+      if (derived.length > 0) result.set(src, derived);
+    }
+  }
+  return result;
 }
 
 /**
  * Promotes unused zero-source conjuncts up through the last zero-source error candidate before any
- * constant-FALSE, init-plan, or fallible column-bearing barrier to the front of `pool`, preserving
- * their exact left-to-right SQL order. Skips known TRUE and NULL constants so `FilterOperator`
- * never drops rows on NULL before a promoted error executes.
+ * constant-FALSE, init-plan, or column-bearing constant-error barrier to the front of `pool`,
+ * preserving their exact left-to-right SQL order. Skips known TRUE and NULL constants so
+ * `FilterOperator` never drops rows on NULL before a promoted error executes.
  */
 function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number> | null): void {
   let firstBarrierIdx = -1;
@@ -1733,7 +2111,7 @@ function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number
     if (c === undefined || c.used) continue;
     if (c.sources.size > 0) {
       if (
-        analyzeZeroSourceBool(c.typed.expr).mayError ||
+        analyzeZeroSourceBool(c.typed.expr).hasConstError ||
         exprUsesInitPlan(c.typed.expr, initSlots)
       ) {
         firstBarrierIdx = i;
@@ -1780,6 +2158,48 @@ function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number
   pool.push(...promoted, ...rest);
 }
 
+const VOLATILE_LOWER_FNS = new Set([
+  "nextval",
+  "currval",
+  "lastval",
+  "setval",
+  "random",
+  "gen_random_uuid",
+  "clock_timestamp",
+  "timeofday",
+]);
+
+function exprMayBeVolatile(expr: ScalarExpr): boolean {
+  switch (expr.op) {
+    case "literal":
+    case "param":
+    case "column":
+      return false;
+    case "not":
+    case "isNull":
+      return exprMayBeVolatile(expr.arg);
+    case "cast":
+      return exprMayBeVolatile(expr.input);
+    case "compare":
+    case "distinctFrom":
+      return exprMayBeVolatile(expr.left) || exprMayBeVolatile(expr.right);
+    case "and":
+    case "or":
+      return expr.args.some(exprMayBeVolatile);
+    case "call":
+      return VOLATILE_LOWER_FNS.has(expr.fn) || expr.args.some(exprMayBeVolatile);
+    case "case":
+      return (
+        expr.branches.some((b) => exprMayBeVolatile(b.when) || exprMayBeVolatile(b.then)) ||
+        (expr.otherwise !== null && exprMayBeVolatile(expr.otherwise))
+      );
+    case "inList":
+      return exprMayBeVolatile(expr.arg) || expr.list.some(exprMayBeVolatile);
+    case "like":
+      return exprMayBeVolatile(expr.arg) || exprMayBeVolatile(expr.pattern);
+  }
+}
+
 function exprUsesInitPlan(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
   if (initSlots === null) return false;
   switch (expr.op) {
@@ -1822,15 +2242,20 @@ function filterUnit(unit: Unit, conjuncts: readonly Typed[], builder: PlanBuilde
   const position = positionIn(unit.layout);
   const front: Typed[] = [];
   const rest: Typed[] = [];
+  let hasPriorConstError = false;
   let hasPriorMayError = false;
   for (const c of conjuncts) {
+    const analysis = analyzeZeroSourceBool(c.expr);
+    if (!hasPriorConstError && !analysis.hasCol && analysis.value === false) {
+      front.push(c);
+      continue;
+    }
     if (!hasPriorMayError && isConstantFalseExpr(c.expr)) {
       front.push(c);
       continue;
     }
-    if (analyzeZeroSourceBool(c.expr).mayError) {
-      hasPriorMayError = true;
-    }
+    if (analysis.hasConstError) hasPriorConstError = true;
+    if (analysis.mayError) hasPriorMayError = true;
     rest.push(c);
   }
   const ordered = front.length > 0 ? [...front, ...rest] : conjuncts;
@@ -2019,32 +2444,28 @@ function orderInner(
   const initSlots =
     builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
   promoteZeroSourceErrors(pool, initSlots);
-  let lastLeadingZeroErrIdx = -1;
-  if (allowZeroAttach && units.length > 1) {
-    for (let i = 0; i < pool.length; i++) {
-      const c = pool[i];
-      if (c === undefined) continue;
-      if (c.sources.size > 0) break;
-      if (c.used) continue;
-      if (exprUsesInitPlan(c.typed.expr, initSlots)) break;
-      const analysis = analyzeZeroSourceBool(c.typed.expr);
-      if (analysis.value === false) break;
-      if (analysis.mayError) lastLeadingZeroErrIdx = i;
-    }
-  }
-  const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
+  const hasConstantFalse = pool.some(
+    (c) =>
+      !c.used &&
+      (isConstantFalseExpr(c.typed.expr) ||
+        (c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false)),
+  );
+  const hasProvenFalse = pool.some(
+    (c) => !c.used && c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false,
+  );
   const coveredBy: Typed[][] = units.map(() => []);
   let priorZeroSource = false;
   let priorZeroBarrier = false;
   let priorUnattachedZeroBarrier = false;
   let priorZeroMayBeFalse = false;
   let priorUnattachedZeroMayBeFalse = false;
+  let priorUnattachedInitPlanZero = false;
   let priorZeroNull = false;
   let priorUnattachedZeroNull = false;
   let seenNonZero = false;
-  for (let i = 0; i < pool.length; i++) {
-    const conjunct = pool[i];
-    if (conjunct === undefined) continue;
+  const unattachedInitGuards: Typed[] = [];
+  const initGuardsPrepended = units.map(() => false);
+  for (const conjunct of pool) {
     if (conjunct.used) {
       if (conjunct.sources.size > 0) seenNonZero = true;
       continue;
@@ -2054,13 +2475,7 @@ function orderInner(
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
       const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
       const attach =
-        allowZeroAttach &&
-        units.length > 1 &&
-        !seenNonZero &&
-        lastLeadingZeroErrIdx !== -1 &&
-        i <= lastLeadingZeroErrIdx &&
-        analysis.value !== null &&
-        !usesInit;
+        allowZeroAttach && units.length > 1 && !seenNonZero && analysis.value !== null && !usesInit;
       if (attach) {
         conjunct.used = true;
         at(coveredBy, 0).push(conjunct.typed);
@@ -2072,12 +2487,16 @@ function orderInner(
       if (analysis.value === null) {
         priorZeroNull = true;
         if (!attach) priorUnattachedZeroNull = true;
-      } else if (
-        analysis.value === false ||
-        (analysis.value === undefined && conjunct.typed.expr.op !== "param" && !usesInit)
-      ) {
-        priorZeroMayBeFalse = true;
-        if (!attach) priorUnattachedZeroMayBeFalse = true;
+      } else if (analysis.value === false || analysis.value === undefined) {
+        if (usesInit) {
+          priorUnattachedInitPlanZero = true;
+          if (!exprMayBeVolatile(conjunct.typed.expr)) {
+            unattachedInitGuards.push(conjunct.typed);
+          }
+        } else {
+          priorZeroMayBeFalse = true;
+          if (!attach) priorUnattachedZeroMayBeFalse = true;
+        }
       }
       continue;
     }
@@ -2086,18 +2505,38 @@ function orderInner(
       continue;
     }
     const unit = unitIndexCovering(conjunct.sources);
-    const exprMayError = analyzeZeroSourceBool(conjunct.typed.expr).mayError;
+    const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+    const blockedByProvenFalse = hasProvenFalse && analysis.mayError && !analysis.hasConstError;
     const blockedByBarrier =
       priorUnattachedZeroBarrier ||
-      (priorZeroBarrier && (units.length === 1 || unit !== 0 || exprMayError));
+      (priorZeroBarrier &&
+        (units.length === 1 || unit !== 0 || (seenNonZero && analysis.mayError)));
     const blockedByUncertainOrNull =
-      exprMayError &&
+      analysis.mayError &&
       (priorUnattachedZeroMayBeFalse ||
-        priorZeroMayBeFalse ||
-        (!exprHasZeroSourceError(conjunct.typed.expr) &&
+        (priorZeroMayBeFalse && (units.length === 1 || unit !== 0 || seenNonZero)) ||
+        (!analysis.hasConstError &&
           (priorUnattachedZeroNull || (priorZeroNull && (units.length === 1 || unit !== 0)))));
-    if (unit === undefined || blockedByBarrier || blockedByUncertainOrNull) {
+    if (
+      unit === undefined ||
+      blockedByProvenFalse ||
+      blockedByBarrier ||
+      blockedByUncertainOrNull
+    ) {
       seenNonZero = true;
+      continue;
+    }
+    if (priorUnattachedInitPlanZero && analysis.mayError && !analysis.hasConstError) {
+      if (units.length > 1 && unattachedInitGuards.length > 0) {
+        if (!at(initGuardsPrepended, unit)) {
+          at(coveredBy, unit).push(...unattachedInitGuards);
+          initGuardsPrepended[unit] = true;
+        }
+        conjunct.used = true;
+        at(coveredBy, unit).push(conjunct.typed);
+      } else {
+        seenNonZero = true;
+      }
       continue;
     }
     conjunct.used = true;
@@ -2138,6 +2577,10 @@ function orderInner(
         priorZeroBarrierOpen = true;
       }
       continue;
+    }
+    if (hasProvenFalse) {
+      const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+      if (analysis.mayError && !analysis.hasConstError) continue;
     }
     if (priorZeroBarrierOpen) {
       const expr = conjunct.typed.expr;
