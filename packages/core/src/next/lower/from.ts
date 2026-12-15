@@ -109,6 +109,8 @@ export const sourceOf = (index: number): number => Math.floor(index / SOURCE_STR
 export type OuterResolver = ((reference: string) => Typed | undefined) & {
   /** Whether an enclosing query has a FROM entry of this name (Scope.knowsQualifier). */
   knowsQualifier?: (qualifier: string) => boolean;
+  /** Structured identifier resolution preserving quoted vs qualified parts. */
+  columnParts?: (parts: readonly string[]) => Typed | undefined;
   /** Read-only resolution for order-origin canonicalization without mutating `apply` bindings. */
   peek?: (reference: string) => Typed | undefined;
 };
@@ -522,13 +524,40 @@ export function lowerFrom(
           big: false,
         };
       },
+      columnParts: (parts) => {
+        if (parts.length > 1) {
+          const qualified = subsetByQualifier(parts[0] ?? "");
+          const name = parts.slice(1).join(".");
+          if (qualified.length > 0) {
+            const matches = qualified.flatMap((entry) => {
+              const found = entry.resolve(name);
+              return found === undefined ? [] : [typedOf(entry, found)];
+            });
+            if (matches.length > 1)
+              throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
+            if (matches[0] !== undefined) return matches[0];
+          }
+          return options.outer?.columnParts?.(parts) ?? options.outer?.(parts.join("."));
+        }
+        const name = parts[0] ?? "";
+        const matches = subset.flatMap((entry) => {
+          const found = entry.resolve(name);
+          return found === undefined ? [] : [typedOf(entry, found)];
+        });
+        if (matches.length > 1)
+          throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
+        return matches[0] ?? options.outer?.columnParts?.(parts) ?? options.outer?.(name);
+      },
       column: (reference) => {
         const dot = reference.indexOf(".");
         if (dot !== -1) {
           const qualified = subsetByQualifier(reference.slice(0, dot));
-          for (const entry of qualified) {
-            const found = entry.resolve(reference.slice(dot + 1));
-            if (found !== undefined) return typedOf(entry, found);
+          if (qualified.length > 0) {
+            for (const entry of qualified) {
+              const found = entry.resolve(reference.slice(dot + 1));
+              if (found !== undefined) return typedOf(entry, found);
+            }
+            return options.outer?.(reference);
           }
         }
         const matches = subset.flatMap((entry) => {
@@ -580,6 +609,28 @@ export function lowerFrom(
       },
       {
         knowsQualifier: (qualifier: string) => activeScope.knowsQualifier?.(qualifier) ?? false,
+        columnParts: (parts: readonly string[]): Typed | undefined => {
+          const key = `${String(parts.length)}\0${parts.join("\0")}`;
+          const cached = byRef.get(key);
+          if (cached !== undefined) {
+            return {
+              expr: { op: "param", slot: cached.slot, type: cached.typed.expr.type },
+              nullable: cached.typed.nullable,
+              big: cached.typed.big,
+            };
+          }
+          const outer = activeScope.columnParts?.(parts);
+          if (outer === undefined) return undefined;
+          const slot = builder.slot(outer.expr.type);
+          const entry = { slot, typed: outer };
+          byRef.set(key, entry);
+          bindings.push(entry);
+          return {
+            expr: { op: "param", slot, type: outer.expr.type },
+            nullable: outer.nullable,
+            big: outer.big,
+          };
+        },
         peek: (reference: string): Typed | undefined => {
           const cached = byRef.get(reference) ?? extraByRef.get(reference);
           if (cached !== undefined) {

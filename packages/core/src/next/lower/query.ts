@@ -668,6 +668,25 @@ class Grouping {
       ...(this.source.knowsQualifier === undefined
         ? {}
         : { knowsQualifier: this.source.knowsQualifier.bind(this.source) }),
+      ...(this.source.columnParts === undefined
+        ? {}
+        : {
+            columnParts: (parts: readonly string[]): Typed | undefined => {
+              const resolved = this.source.columnParts?.(parts);
+              if (resolved === undefined) return undefined;
+              if (resolved.expr.op === "param") return resolved;
+              const key =
+                resolved.expr.op === "column"
+                  ? this.#keyColumns.get(resolved.expr.index)
+                  : undefined;
+              if (key === undefined)
+                throw new PlanningError(
+                  `column "${parts.join(".")}" must appear in the GROUP BY clause or be used in an aggregate function`,
+                  "42803",
+                );
+              return this.#keyColumn(key);
+            },
+          }),
       column: (reference) => {
         const resolved = this.source.column(reference);
         if (resolved === undefined) return undefined;

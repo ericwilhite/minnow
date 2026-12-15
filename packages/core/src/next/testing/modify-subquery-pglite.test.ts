@@ -5908,6 +5908,21 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT (SELECT row_number() OVER () AS "o.id" ORDER BY o.missing) FROM (SELECT 1 AS id) o',
         // Genuine outer reference to a quoted dotted column name must stay supported
         'SELECT (SELECT "o.id") FROM (SELECT 7 AS "o.id") o',
+        // 16. Qualified o.id must not match literal dotted column "o.id" (columnParts + probe idSource)
+        'SELECT (SELECT row_number() OVER () ORDER BY o.id) FROM (SELECT 7 AS "o.id") o',
+        'SELECT (SELECT row_number() OVER () ORDER BY o.id) FROM (SELECT 7 AS "o.id", 1 AS id) o',
+        'SELECT (SELECT row_number() OVER () AS "o.id" ORDER BY o.id) FROM (SELECT 7 AS "o.id") o',
+        'SELECT (SELECT row_number() OVER () ORDER BY "o"."id") FROM (SELECT 7 AS "o.id") o',
+        'SELECT (SELECT row_number() OVER () ORDER BY o."id") FROM (SELECT 7 AS "o.id") o',
+        'SELECT o.id FROM (SELECT 7 AS "o.id") o',
+        'SELECT "o.id" FROM (SELECT 7 AS "o.id") o',
+        'SELECT o."o.id" FROM (SELECT 7 AS "o.id") o',
+        'SELECT (SELECT o.id) FROM (SELECT 7 AS "o.id") o',
+        'SELECT (SELECT "o.id" FROM qv LIMIT 1) FROM (SELECT 7 AS "o.id") o',
+        'SELECT (SELECT o.id FROM qv LIMIT 1) FROM (SELECT 7 AS "o.id") o',
+        'SELECT EXISTS (SELECT 1 FROM qv WHERE qv.id = o.id) FROM (SELECT 7 AS "o.id") o',
+        'SELECT "a.b"."c.d" FROM (SELECT 7 AS "c.d") AS "a.b" ORDER BY "a.b"."c.d"',
+        'SELECT o.id FROM (SELECT 7 AS "o.id") o GROUP BY 1',
       ];
       for (const sql of queries) {
         await runPair(sql);

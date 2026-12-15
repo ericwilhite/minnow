@@ -4610,8 +4610,16 @@ function decorrelateGeneralScalar(
   const keys = probeLifted
     ? takeCorrelationPredicates(rows, scope, true)
     : extractCorrelation(rows, scope, "scalar", true);
+  const refSources = probeLifted
+    ? collectColumnIdentifierSources(rows, shape.expression)
+    : undefined;
   const outerExpressions = probeLifted
-    ? references.map<Expression>((reference) => ({ kind: "column", reference }))
+    ? references.map<Expression>((reference) => {
+        const expr: Expression = { kind: "column", reference };
+        const src = refSources?.get(reference);
+        if (src !== undefined) rememberIdentifierSource(expr, src.parts, src.quoted);
+        return expr;
+      })
     : keys.map((key) => clonePlanTree(key.outer));
   const originalExpression = clonePlanTree(inlinedShapeExpression);
   const { probes, skippedVolatileFilter } = outerProbeBlockWithMeta(
@@ -6399,10 +6407,13 @@ function decorrelateExistsWithProbes(
   const inner = exists.block;
   const references = probeOuterReferences(inner, [], scope, "EXISTS");
 
-  const outerExpressions = references.map<Expression>((reference) => ({
-    kind: "column",
-    reference,
-  }));
+  const refSources = collectColumnIdentifierSources(inner);
+  const outerExpressions = references.map<Expression>((reference) => {
+    const expr: Expression = { kind: "column", reference };
+    const src = refSources.get(reference);
+    if (src !== undefined) rememberIdentifierSource(expr, src.parts, src.quoted);
+    return expr;
+  });
   const probes = outerProbeBlockForExpressions(
     block,
     outerExpressions,
@@ -15454,6 +15465,63 @@ export function blockReferencesOutside(block: CompiledQuery): boolean {
   const refs: string[] = [];
   collectOutsideReferences(block, new Set(), refs);
   return refs.length > 0;
+}
+
+/** Collects recorded quoted identifier sources for column references inside `block` (and optional `extra`). */
+function collectColumnIdentifierSources(
+  block: CompiledQuery,
+  extra?: Expression,
+): Map<string, { readonly parts: readonly string[]; readonly quoted: readonly boolean[] }> {
+  const sources = new Map<
+    string,
+    { readonly parts: readonly string[]; readonly quoted: readonly boolean[] }
+  >();
+  const visitExpr = (expr: Expression): void => {
+    if (expr.kind === "column") {
+      if (!sources.has(expr.reference)) {
+        const src = identifierSource(expr);
+        if (src !== undefined) sources.set(expr.reference, src);
+      }
+      return;
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") {
+      visitBlock(expr.block);
+      return;
+    }
+    for (const child of childExpressions(expr)) visitExpr(child);
+  };
+  const visitSource = (source: TableSource): void => {
+    if (source.derived !== undefined) visitBlock(source.derived);
+    source.union?.blocks.forEach(visitBlock);
+    if (source.windowed !== undefined) visitBlock(source.windowed.block);
+    if (source.recursive !== undefined) {
+      visitBlock(source.recursive.base);
+      visitBlock(source.recursive.step);
+    }
+  };
+  const visitBlock = (query: CompiledQuery): void => {
+    for (const item of query.select) visitExpr(item.expression);
+    for (const predicate of query.predicates) {
+      visitExpr(predicate.left);
+      visitExpr(predicate.right);
+    }
+    for (const predicate of query.having) {
+      visitExpr(predicate.left);
+      visitExpr(predicate.right);
+    }
+    for (const group of query.groupBy) visitExpr(group);
+    for (const order of query.orderBy) visitExpr(order.expression);
+    for (const join of query.joins) {
+      visitExpr(join.left);
+      visitExpr(join.right);
+      if (join.on !== undefined) visitExpr(join.on);
+    }
+    visitSource(query.base);
+    for (const join of query.joins) visitSource(join);
+  };
+  visitBlock(block);
+  if (extra !== undefined) visitExpr(extra);
+  return sources;
 }
 
 /** Collects qualified references in one expression whose alias no available scope defines. */
