@@ -6119,7 +6119,6 @@ interface ConstEvalMemo {
   readonly types: Map<Expression, InferredSqlType>;
   readonly foldable: Map<Expression, boolean>;
   readonly costs: Map<Expression, number>;
-  readonly safe: Map<Expression, boolean>;
   /** Value-keyed cache for expensive numeric transcendental folds across identical AST nodes. */
   readonly mathCache: Map<string, NumericMathOutcome>;
   /** Memoized magnitude estimates for unfolded numeric EXP/POWER/product trees (prevents O(N^2) re-walks). */
@@ -6155,7 +6154,6 @@ function createConstEvalMemo(): ConstEvalMemo {
     types: new Map(),
     foldable: new Map(),
     costs: new Map(),
-    safe: new Map(),
     mathCache: new Map(),
     magnitudes: new Map(),
     unfoldedZero: new Map(),
@@ -13355,40 +13353,6 @@ function predicateEvalCost(
   return 1 + expressionEvalCost(predicate.left, memo) + expressionEvalCost(predicate.right, memo);
 }
 
-function isPredicateSortSafe(expression: Expression, memo: ConstEvalMemo): boolean {
-  const cached = memo.safe.get(expression);
-  if (cached !== undefined) return cached;
-  const computed = isPredicateSortSafeUncached(expression, memo);
-  memo.safe.set(expression, computed);
-  return computed;
-}
-
-function isPredicateSortSafeUncached(expression: Expression, memo: ConstEvalMemo): boolean {
-  const expr = unwrapGuardedExpression(expression);
-  if (isFoldableConstant(expr, memo)) return true;
-  switch (expr.kind) {
-    case "column":
-      return true;
-    case "list":
-      return expr.items.every((item) => isPredicateSortSafe(item, memo));
-    case "not":
-      return isPredicateSortSafe(expr.operand, memo);
-    case "condition":
-    case "logical":
-      return isPredicateSortSafe(expr.left, memo) && isPredicateSortSafe(expr.right, memo);
-    case "case":
-      return (
-        expr.branches.every(
-          (branch) =>
-            isPredicateSortSafe(branch.when, memo) && isPredicateSortSafe(branch.then, memo),
-        ) &&
-        (expr.otherwise === undefined || isPredicateSortSafe(expr.otherwise, memo))
-      );
-    default:
-      return false;
-  }
-}
-
 function expressionHasDivOrMod(expression: Expression): boolean {
   switch (expression.kind) {
     case "binary":
@@ -13419,6 +13383,21 @@ function expressionHasDivOrMod(expression: Expression): boolean {
   }
 }
 
+/**
+ * PostgreSQL's `generate_base_implied_equalities` (`equivclass.c`) appends top-level equality
+ * (`=`) clauses to `baserestrictinfo` after non-EC clauses (`OR`, `IN`, `>`, `LIKE`, etc.),
+ * so on equal `order_qual_clauses` eval-cost ties non-EC clauses precede `=` clauses while
+ * ties within the same group preserve original written order.
+ */
+function predicateEcTieOrder(pred: Predicate): number {
+  if (pred.operator === "=") return 1;
+  if (pred.operator === "IS TRUE") {
+    const inner = unwrapGuardedExpression(pred.left);
+    if (inner.kind === "condition" && inner.operator === "=") return 1;
+  }
+  return 0;
+}
+
 function orderFallibleRowPredicates(
   predicates: readonly Predicate[],
   memo: ConstEvalMemo,
@@ -13429,11 +13408,12 @@ function orderFallibleRowPredicates(
     readonly pred: Predicate;
     readonly index: number;
     readonly cost: number;
+    readonly ecTie: number;
     readonly hasDivMod: boolean;
   }> = [];
   const flush = (): void => {
     if (run.length > 1 && run.some((item) => item.hasDivMod)) {
-      run.sort((a, b) => a.cost - b.cost || a.index - b.index);
+      run.sort((a, b) => a.cost - b.cost || a.ecTie - b.ecTie || a.index - b.index);
     }
     for (const item of run) out.push(item.pred);
     run = [];
@@ -13454,8 +13434,9 @@ function orderFallibleRowPredicates(
       out.push(pred);
     } else {
       const cost = predicateEvalCost(pred, memo, false);
+      const ecTie = predicateEcTieOrder(pred);
       const hasDivMod = expressionHasDivOrMod(pred.left) || expressionHasDivOrMod(pred.right);
-      run.push({ pred, index: i, cost, hasDivMod });
+      run.push({ pred, index: i, cost, ecTie, hasDivMod });
     }
   }
   flush();
@@ -13545,14 +13526,10 @@ function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[]
         pred,
         index,
         cost,
-        fallible:
-          cost === -1 ||
-          (isPredicateSortSafe(pred.left, memo) && isPredicateSortSafe(pred.right, memo))
-            ? 0
-            : 1,
+        ecTie: cost === -1 ? 0 : predicateEcTieOrder(pred),
       };
     })
-    .sort((a, b) => a.cost - b.cost || a.fallible - b.fallible || a.index - b.index)
+    .sort((a, b) => a.cost - b.cost || a.ecTie - b.ecTie || a.index - b.index)
     .map((entry) => entry.pred);
 }
 

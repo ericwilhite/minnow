@@ -2344,9 +2344,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND b.v::text LIKE '\uFEFF%' AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND b.v::text ILIKE '\uFEFF%' AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND b.v::text LIKE 'a%' AND c.id = 999) WHERE id = 1 RETURNING v",
-      // R103 cases: break equal-cost ties strictly by original written order (both directions).
+      // R103/R104 cases: break equal-cost ties strictly by original written order (direct & derived).
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND (id = 2) = (v = 10)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 2) = (v = 10) AND 1 / (id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE 1 / (id - 1) = 1 AND (id = 2) = (v = 10)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE (id = 2) = (v = 10) AND 1 / (id - 1) = 1) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
