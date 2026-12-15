@@ -35,6 +35,7 @@ import {
   canonicalizeRelForOrder,
   coerce,
   rememberWindowWrapperInfo,
+  sameOrderExpression,
   type Typed,
 } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
@@ -263,59 +264,26 @@ export function lowerWindowed(
     return index;
   };
   const innerExprs = inner.orderExprs;
-  const isVolatileScalar = (e: ScalarExpr): boolean => {
-    switch (e.op) {
-      case "call":
-        return (
-          e.fn === "random" ||
-          e.fn === "nextval" ||
-          e.fn === "currval" ||
-          e.fn === "lastval" ||
-          e.fn === "setval" ||
-          e.args.some(isVolatileScalar)
-        );
-      case "cast":
-        return isVolatileScalar(e.input);
-      case "and":
-      case "or":
-        return e.args.some(isVolatileScalar);
-      case "compare":
-      case "distinctFrom":
-        return isVolatileScalar(e.left) || isVolatileScalar(e.right);
-      case "not":
-      case "isNull":
-        return isVolatileScalar(e.arg);
-      case "case":
-        return (
-          e.branches.some((b) => isVolatileScalar(b.when) || isVolatileScalar(b.then)) ||
-          (e.otherwise !== null && isVolatileScalar(e.otherwise))
-        );
-      case "inList":
-        return isVolatileScalar(e.arg) || e.list.some(isVolatileScalar);
-      case "like":
-        return isVolatileScalar(e.arg) || isVolatileScalar(e.pattern);
-      default:
-        return false;
+  const sameWindowKeyIndex = (aIndex: number, bIndex: number): boolean => {
+    if ((inner.columns[aIndex]?.collation ?? null) !== (inner.columns[bIndex]?.collation ?? null)) {
+      return false;
     }
+    if (aIndex === bIndex) return true;
+    const exprA = innerExprs?.[aIndex];
+    const exprB = innerExprs?.[bIndex];
+    if (exprA === undefined || exprB === undefined) return false;
+    return sameOrderExpression(
+      canonicalizeRelForOrder(exprA, new Map()),
+      canonicalizeRelForOrder(exprB, new Map()),
+    );
   };
-  const exprDedupKey = (index: number): string | null => {
-    const expr = innerExprs?.[index];
-    if (expr === undefined || isVolatileScalar(expr)) return null;
-    return JSON.stringify([
-      canonicalizeRelForOrder(expr, new Map()),
-      inner.columns[index]?.collation ?? null,
-    ]);
-  };
+  // PostgreSQL addTargetToSortList / addTargetToGroupList deduplicates redundant keys
+  // unconditionally (including volatile expressions like `random()` and `nextval()`).
   const dedupAliases = (aliases: readonly string[]): number[] => {
-    const seen = new Set<string>();
     const out: number[] = [];
     for (const alias of aliases) {
       const index = position(alias);
-      const key = exprDedupKey(index);
-      if (key !== null) {
-        if (seen.has(key)) continue;
-        seen.add(key);
-      }
+      if (out.some((prev) => sameWindowKeyIndex(prev, index))) continue;
       out.push(index);
     }
     return out;
@@ -323,18 +291,13 @@ export function lowerWindowed(
   const dedupOrders = (
     orders: WindowSpec["orderAliases"],
   ): Array<{ readonly index: number; readonly order: WindowSpec["orderAliases"][number] }> => {
-    const seen = new Set<string>();
     const out: Array<{
       readonly index: number;
       readonly order: WindowSpec["orderAliases"][number];
     }> = [];
     for (const order of orders) {
       const index = position(order.alias);
-      const key = exprDedupKey(index);
-      if (key !== null) {
-        if (seen.has(key)) continue;
-        seen.add(key);
-      }
+      if (out.some((prev) => sameWindowKeyIndex(prev.index, index))) continue;
       out.push({ index, order });
     }
     return out;

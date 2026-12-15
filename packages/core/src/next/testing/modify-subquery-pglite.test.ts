@@ -5749,6 +5749,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10)",
       "CREATE VIEW vv AS SELECT id, k, v FROM qv",
       "CREATE VIEW vv2 AS SELECT id, v FROM vv",
+      "CREATE SEQUENCE order_dedup_seq",
     ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -5865,6 +5866,30 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT (SELECT id FROM qv GROUP BY id ORDER BY id LIMIT 1) AS x, (SELECT id FROM qv GROUP BY id, id::int ORDER BY id LIMIT 1) AS x ORDER BY x",
         "SELECT row_number() OVER (ORDER BY id) AS x, row_number() OVER (ORDER BY id, id) AS x FROM qv ORDER BY x",
         "SELECT row_number() OVER (PARTITION BY id) AS x, row_number() OVER (PARTITION BY id, id) AS x FROM qv ORDER BY x",
+        // 11. Hidden ORDER BY keys pruned & empty ordered wrapper collapsed
+        "SELECT (SELECT v FROM qv ORDER BY id LIMIT 1) AS x, (SELECT v FROM qv ORDER BY id, id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv ORDER BY id LIMIT 1) AS x, (SELECT v FROM qv ORDER BY id, id DESC LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv ORDER BY id LIMIT 1) AS x, (SELECT v FROM qv ORDER BY id, qv.id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv ORDER BY id LIMIT 1) AS x, (SELECT v FROM qv ORDER BY id, id::int LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT id FROM qv ORDER BY id LIMIT 1) AS x, (SELECT id FROM qv ORDER BY id, id::int LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT id FROM qv ORDER BY id LIMIT 1) AS x, (SELECT id FROM qv ORDER BY qv.id LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT id FROM qv ORDER BY id LIMIT 1) AS x, (SELECT id FROM qv ORDER BY id::int LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv ORDER BY id LIMIT 1) AS x, (SELECT v FROM qv ORDER BY id DESC LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv ORDER BY id LIMIT 1) AS x, (SELECT v FROM qv ORDER BY id, v LIMIT 1) AS x ORDER BY x",
+        // 12. Duplicate volatile keys deduplicated across subqueries (PG addTargetToSortList/GroupList) + same-block controls
+        "SELECT (SELECT row_number() OVER (ORDER BY random())) AS x, (SELECT row_number() OVER (ORDER BY random(), random())) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (PARTITION BY random())) AS x, (SELECT row_number() OVER (PARTITION BY random(), random())) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (ORDER BY nextval('order_dedup_seq'))) AS x, (SELECT row_number() OVER (ORDER BY nextval('order_dedup_seq'), nextval('order_dedup_seq'))) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv ORDER BY random() LIMIT 1) AS x, (SELECT v FROM qv ORDER BY random(), random() LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT v FROM qv ORDER BY nextval('order_dedup_seq') LIMIT 1) AS x, (SELECT v FROM qv ORDER BY nextval('order_dedup_seq'), nextval('order_dedup_seq') LIMIT 1) AS x ORDER BY x",
+        "SELECT (SELECT id FROM qv GROUP BY id, random() ORDER BY id LIMIT 1) AS x, (SELECT id FROM qv GROUP BY id, random(), random() ORDER BY id LIMIT 1) AS x ORDER BY x",
+        "SELECT row_number() OVER (ORDER BY random()) AS x, row_number() OVER (ORDER BY random(), random()) AS x ORDER BY x",
+        "SELECT row_number() OVER (PARTITION BY random()) AS x, row_number() OVER (PARTITION BY random(), random()) AS x ORDER BY x",
+        // 13. BigInt window keys (no JSON.stringify crash)
+        "SELECT row_number() OVER (ORDER BY 9007199254740992)",
+        "SELECT row_number() OVER (PARTITION BY 9007199254740992)",
+        "SELECT (SELECT row_number() OVER (ORDER BY 9007199254740992)) AS x, (SELECT row_number() OVER (ORDER BY 9007199254740992, 9007199254740992)) AS x ORDER BY x",
+        "SELECT (SELECT row_number() OVER (ORDER BY 9007199254740992)) AS x, (SELECT row_number() OVER (ORDER BY 9007199254740993)) AS x ORDER BY x",
       ];
       for (const sql of queries) {
         await runPair(sql);

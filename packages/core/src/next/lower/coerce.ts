@@ -4,6 +4,7 @@
  * common types (CASE, COALESCE, comparison operands) and overload choice.
  */
 import { isMinted } from "../../engine/minted-names.js";
+import type { Expression } from "../../plan/model.js";
 import {
   explicitCastAllowed,
   FUNCTIONS,
@@ -180,6 +181,82 @@ export function canonicalizeRelForOrder(
     }
   }
   return out;
+}
+
+/**
+ * PostgreSQL `findTargetlistEntrySQL92` / `addTargetToSortList` equivalence:
+ * preserves `text` ↔ `varchar` relabel tags, untyped literal tags, pre-fold expressions
+ * (`1 + 0` ≠ `1`, `-1::int` ≠ `(-1)::int`), and underlying window / aggregate / subquery origins.
+ * Handles BigInt and TypedArrays directly without JSON serialization.
+ */
+export function sameOrderExpression(
+  a: unknown,
+  b: unknown,
+  resolveDecorrelated?: (expr: Expression) => unknown,
+): boolean {
+  if (a !== null && typeof a === "object" && b !== null && typeof b === "object") {
+    const sa = a as ScalarExpr;
+    const sb = b as ScalarExpr;
+    const tagA = orderCastTagOf(sa);
+    const tagB = orderCastTagOf(sb);
+    if (tagA !== undefined || tagB !== undefined) {
+      if (tagA?.tag !== tagB?.tag) return false;
+      if (
+        tagA !== undefined &&
+        tagB !== undefined &&
+        (tagA.inner !== undefined || tagB.inner !== undefined)
+      ) {
+        if (tagA.inner === undefined || tagB.inner === undefined) return false;
+        return sameOrderExpression(tagA.inner, tagB.inner, resolveDecorrelated);
+      }
+    }
+    const ua = unfoldedScalarExpr(sa);
+    const ub = unfoldedScalarExpr(sb);
+    if (ua !== sa || ub !== sb) return sameOrderExpression(ua, ub, resolveDecorrelated);
+    const unwrapOrigin = (raw: unknown): unknown => {
+      if (raw !== null && typeof raw === "object") {
+        if ("__decorrelatedThunk" in raw && typeof raw.__decorrelatedThunk === "function") {
+          return (raw.__decorrelatedThunk as () => unknown)();
+        }
+        if (resolveDecorrelated !== undefined && "__decorrelatedExpr" in raw) {
+          return resolveDecorrelated(
+            (raw as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr,
+          );
+        }
+      }
+      return raw;
+    };
+    const oa = unwrapOrigin(orderOriginOf(sa));
+    const ob = unwrapOrigin(orderOriginOf(sb));
+    if (oa !== undefined || ob !== undefined) {
+      return sameOrderExpression(oa ?? sa, ob ?? sb, resolveDecorrelated);
+    }
+  }
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (
+      !ArrayBuffer.isView(a) ||
+      !ArrayBuffer.isView(b) ||
+      a.constructor !== b.constructor ||
+      a.byteLength !== b.byteLength
+    )
+      return false;
+    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
+      y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+    return true;
+  }
+  const x = Object.entries(a),
+    y = Object.entries(b);
+  return (
+    x.length === y.length &&
+    x.every(
+      ([key, value]) =>
+        Object.hasOwn(b, key) &&
+        sameOrderExpression(value, (b as Record<string, unknown>)[key], resolveDecorrelated),
+    )
+  );
 }
 
 /**

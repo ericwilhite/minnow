@@ -38,6 +38,7 @@ import {
   orderOriginOf,
   rememberOrderCastTag,
   rememberOrderOrigin,
+  sameOrderExpression,
   settle,
   unfoldedScalarExpr,
   type Typed,
@@ -55,6 +56,7 @@ import {
 import { lowerFrom, type FromClause, type OuterResolver } from "./from.js";
 import {
   andOf,
+  at,
   column,
   mapColumns,
   mapOrderOrigin,
@@ -120,81 +122,6 @@ function sameExpression(a: unknown, b: unknown): boolean {
     x.every(
       ([key, value]) =>
         Object.hasOwn(b, key) && sameExpression(value, (b as Record<string, unknown>)[key]),
-    )
-  );
-}
-
-/**
- * PostgreSQL `findTargetlistEntrySQL92` equivalence for duplicate `ORDER BY` output aliases:
- * preserves `text` ↔ `varchar` relabel tags, untyped literal tags, pre-fold expressions
- * (`1 + 0` ≠ `1`, `-1::int` ≠ `(-1)::int`), and underlying window / aggregate / subquery origins.
- */
-function sameOrderExpression(
-  a: unknown,
-  b: unknown,
-  resolveDecorrelated?: (expr: Expression) => unknown,
-): boolean {
-  if (a !== null && typeof a === "object" && b !== null && typeof b === "object") {
-    const sa = a as ScalarExpr;
-    const sb = b as ScalarExpr;
-    const tagA = orderCastTagOf(sa);
-    const tagB = orderCastTagOf(sb);
-    if (tagA !== undefined || tagB !== undefined) {
-      if (tagA?.tag !== tagB?.tag) return false;
-      if (
-        tagA !== undefined &&
-        tagB !== undefined &&
-        (tagA.inner !== undefined || tagB.inner !== undefined)
-      ) {
-        if (tagA.inner === undefined || tagB.inner === undefined) return false;
-        return sameOrderExpression(tagA.inner, tagB.inner, resolveDecorrelated);
-      }
-    }
-    const ua = unfoldedScalarExpr(sa);
-    const ub = unfoldedScalarExpr(sb);
-    if (ua !== sa || ub !== sb) return sameOrderExpression(ua, ub, resolveDecorrelated);
-    const unwrapOrigin = (raw: unknown): unknown => {
-      if (raw !== null && typeof raw === "object") {
-        if ("__decorrelatedThunk" in raw && typeof raw.__decorrelatedThunk === "function") {
-          return (raw.__decorrelatedThunk as () => unknown)();
-        }
-        if (resolveDecorrelated !== undefined && "__decorrelatedExpr" in raw) {
-          return resolveDecorrelated(
-            (raw as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr,
-          );
-        }
-      }
-      return raw;
-    };
-    const oa = unwrapOrigin(orderOriginOf(sa));
-    const ob = unwrapOrigin(orderOriginOf(sb));
-    if (oa !== undefined || ob !== undefined) {
-      return sameOrderExpression(oa ?? sa, ob ?? sb, resolveDecorrelated);
-    }
-  }
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    if (
-      !ArrayBuffer.isView(a) ||
-      !ArrayBuffer.isView(b) ||
-      a.constructor !== b.constructor ||
-      a.byteLength !== b.byteLength
-    )
-      return false;
-    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
-      y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-    return true;
-  }
-  const x = Object.entries(a),
-    y = Object.entries(b);
-  return (
-    x.length === y.length &&
-    x.every(
-      ([key, value]) =>
-        Object.hasOwn(b, key) &&
-        sameOrderExpression(value, (b as Record<string, unknown>)[key], resolveDecorrelated),
     )
   );
 }
@@ -624,14 +551,10 @@ class Grouping {
     for (const expression of groupBy) {
       const identity = encodeQueryIdentity(expression);
       if (this.#keyIdentities.has(identity)) continue;
-      const wasVolatile = builder.state.volatile;
-      builder.state.volatile = false;
       const typed = settle(lowerExpression(expression, source, builder.state), builder.parameters);
-      const keyVolatile: boolean = ((): boolean => builder.state.volatile)();
-      builder.state.volatile = wasVolatile || keyVolatile;
-      const existingPosition = keyVolatile
-        ? -1
-        : this.keys.findIndex((prev) => sameOrderExpression(prev.expr, typed.expr));
+      const existingPosition = this.keys.findIndex((prev) =>
+        sameOrderExpression(prev.expr, typed.expr),
+      );
       if (existingPosition !== -1) {
         this.#keyIdentities.set(identity, existingPosition);
         continue;
@@ -1060,6 +983,85 @@ function lowerBlockBody(
   for (const parameter of block.offsetValidationParameters ?? []) {
     builder.parameters.fix(parameter, INT8);
   }
+  // If `assembleOrderByExpressionBlock` wrapped a block only to hide `\0order N\0` columns,
+  // lower its inner derived block once: collapse the wrapper completely if deduplication pruned
+  // every `\0order N\0` column, otherwise project the visible columns directly without re-lowering.
+  if (
+    block.base.alias === `${NUL}ordered${NUL}` &&
+    block.base.derived !== undefined &&
+    block.joins.length === 0 &&
+    block.predicates.length === 0 &&
+    block.groupBy.length === 0 &&
+    block.having.length === 0 &&
+    block.orderBy.length === 0 &&
+    block.limit === undefined &&
+    block.limitParameter === undefined &&
+    block.offset === undefined &&
+    block.offsetParameter === undefined &&
+    discardedExistsOf(block).length === 0 &&
+    block.select.every((item) => item.expression.kind === "column")
+  ) {
+    const inner = lowerBlock(block.base.derived, builder, outer, options);
+    const prefix = `${block.base.alias}.`;
+    const matches = block.select.map((item) => {
+      const expr = item.expression;
+      if (expr.kind !== "column") return -1;
+      const colName = expr.reference.startsWith(prefix)
+        ? expr.reference.slice(prefix.length)
+        : expr.reference;
+      return inner.columns.findIndex((col) => col.name === colName);
+    });
+    if (matches.every((idx) => idx >= 0)) {
+      const columns: RelColumn[] = matches.map((idx, i) => {
+        const col = at(inner.columns, idx);
+        const item = at(block.select, i);
+        return {
+          ...col,
+          name: item.alias,
+          label: rowOutputName(item) ?? rowOutputName(item.expression) ?? item.alias,
+        };
+      });
+      if (inner.columns.length === block.select.length && matches.every((idx, i) => idx === i)) {
+        return { ...inner, columns };
+      }
+      const projExprs = matches.map((idx) => {
+        const col = at(inner.columns, idx);
+        const expr = column(idx, col.type);
+        const orig = col.orderOrigin;
+        if (orig !== undefined) rememberOrderOrigin(expr, orig);
+        return expr;
+      });
+      return {
+        rel: {
+          op: "project",
+          id: builder.id(),
+          input: inner.rel,
+          exprs: projExprs,
+          output: outputColumns(columns),
+        },
+        columns,
+        ...(inner.rows === undefined ? {} : { rows: inner.rows }),
+        pointRead: false,
+        ...(inner.pending !== undefined
+          ? { pending: matches.map((idx) => inner.pending?.[idx]) }
+          : {}),
+        orderExprs: projExprs,
+        orderMeta: {
+          exprs: projExprs,
+          where: [],
+          having: [],
+          sources: [
+            {
+              alias: "\0",
+              ...(inner.orderMeta !== undefined || inner.orderExprs !== undefined
+                ? { inner: inner.orderMeta ?? inner.orderExprs }
+                : {}),
+            },
+          ],
+        },
+      };
+    }
+  }
   const from = lowerFrom(block.base, block.joins, builder, {
     ...(outer === undefined ? {} : { outer }),
     lowerBlock,
@@ -1127,7 +1129,7 @@ function lowerBlockBody(
   // lowered in left-to-right `block.orderBy` order so an earlier ambiguous ORDER BY alias
   // raises 42702 before a later missing ORDER BY column raises 42703 (matching PostgreSQL).
   const isDeferredOrderSelect = (item: (typeof select)[number]): boolean =>
-    isMinted(item.alias) && item.alias.startsWith(`${NUL}order `);
+    isMinted(item.alias) && /^\0order \d+\0$/.test(item.alias);
   const raw: Array<Collated | undefined> = select.map((item) =>
     isDeferredOrderSelect(item) ? undefined : lowerSelectItem(item),
   );
@@ -1263,7 +1265,7 @@ function lowerBlockBody(
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
   const hidden: Collated[] = [];
   const order: Array<{
-    readonly position: number;
+    position: number;
     readonly direction: "asc" | "desc";
     readonly nulls: "first" | "last";
     readonly collation: string | null;
@@ -1273,7 +1275,6 @@ function lowerBlockBody(
   for (const entry of block.orderBy) {
     const expression = entry.expression;
     let position = -1;
-    let entryVolatile = false;
     if (expression.kind === "column") {
       if (isResolvedOrderTarget(expression) || isMinted(expression.reference)) {
         position = names.indexOf(expression.reference);
@@ -1314,14 +1315,10 @@ function lowerBlockBody(
     }
     let collation: string | null;
     if (position === -1) {
-      const wasVolatile = state.volatile;
-      state.volatile = false;
       const typed = settle(
         lowerExpression(expression, outputScope, state),
         builder.parameters,
       ) as Collated;
-      entryVolatile = ((): boolean => state.volatile)();
-      state.volatile = wasVolatile || entryVolatile;
       collation = typed.collation ?? null;
       const identity = encodeQueryIdentity(expression);
       const existing = select.findIndex(
@@ -1331,39 +1328,55 @@ function lowerBlockBody(
         position = existing;
         ensureSelectLowered(position);
       } else {
-        // PostgreSQL addTargetToSortList deduplicates redundant non-volatile ORDER BY keys
-        // (keeping the first occurrence so `ORDER BY id, id` and `ORDER BY id, id DESC`
-        // match `ORDER BY id`).
-        const dupOrder = entryVolatile
-          ? undefined
-          : order.find((prev) => {
-              if (prev.collation !== collation) return false;
-              const prevExpr = orderExprAt(prev.position);
-              return (
-                prevExpr !== undefined &&
-                sameOrderExpression(prevExpr, typed.expr, resolveDecorrelated)
-              );
-            });
+        // PostgreSQL addTargetToSortList deduplicates redundant ORDER BY keys unconditionally
+        // (keeping the first occurrence, including volatile expressions like `random()`).
+        const dupOrder = order.find((prev) => {
+          if (prev.collation !== collation) return false;
+          const prevExpr = orderExprAt(prev.position);
+          return (
+            prevExpr !== undefined && sameOrderExpression(prevExpr, typed.expr, resolveDecorrelated)
+          );
+        });
         if (dupOrder !== undefined) continue;
         position = items.length + hidden.length;
         hidden.push(typed);
       }
-    } else collation = items[position]?.collation ?? null;
-    if (!entryVolatile) {
+    } else {
+      collation = items[position]?.collation ?? null;
+      // If this ORDER BY entry targets a synthetic `\0order N\0` hidden item whose lowered
+      // expression matches an earlier visible select item (e.g. `SELECT id ... ORDER BY id::int`),
+      // reuse the visible select item so the redundant `\0order N\0` column can be pruned.
+      const targetItem = select[position];
       const curExpr = orderExprAt(position);
-      if (
-        curExpr !== undefined &&
-        order.some((prev) => {
-          if (prev.collation !== collation) return false;
-          if (prev.position === position) return true;
-          const prevExpr = orderExprAt(prev.position);
-          return (
-            prevExpr !== undefined && sameOrderExpression(prevExpr, curExpr, resolveDecorrelated)
-          );
-        })
-      ) {
-        continue;
+      if (targetItem !== undefined && isDeferredOrderSelect(targetItem) && curExpr !== undefined) {
+        for (let i = 0; i < select.length; i++) {
+          const candidate = select[i];
+          if (candidate === undefined || isDeferredOrderSelect(candidate)) continue;
+          const lowered = items[i];
+          if (
+            lowered !== undefined &&
+            (lowered.collation ?? null) === collation &&
+            sameOrderExpression(lowered.expr, curExpr, resolveDecorrelated)
+          ) {
+            position = i;
+            break;
+          }
+        }
       }
+    }
+    const curExpr = orderExprAt(position);
+    if (
+      curExpr !== undefined &&
+      order.some((prev) => {
+        if (prev.collation !== collation) return false;
+        if (prev.position === position) return true;
+        const prevExpr = orderExprAt(prev.position);
+        return (
+          prevExpr !== undefined && sameOrderExpression(prevExpr, curExpr, resolveDecorrelated)
+        );
+      })
+    ) {
+      continue;
     }
     order.push({
       position,
@@ -1372,18 +1385,49 @@ function lowerBlockBody(
       collation,
     });
   }
-  const finalItems: Collated[] = select.map((_, index) => {
+  // Prune any synthetic `\0order N\0` select items left unreferenced after ORDER BY deduplication
+  // (only when this block owns the ORDER BY — a windowed inner block passes `\0order N\0` up to
+  // its outer wrapper which holds the ORDER BY).
+  const usedOrderPositions = new Set(order.map((entry) => entry.position));
+  const keptIndices: number[] = [];
+  const indexRemap = new Map<number, number>();
+  for (let i = 0; i < select.length; i++) {
+    const item = select[i];
+    if (
+      block.orderBy.length > 0 &&
+      item !== undefined &&
+      isDeferredOrderSelect(item) &&
+      !usedOrderPositions.has(i)
+    )
+      continue;
+    indexRemap.set(i, keptIndices.length);
+    keptIndices.push(i);
+  }
+  const keptSelect =
+    keptIndices.length === select.length ? select : keptIndices.map((i) => at(select, i));
+  const keptNames = keptSelect.map((item) => item.alias);
+  if (keptIndices.length !== select.length) {
+    for (const entry of order) {
+      if (entry.position < select.length) {
+        entry.position = indexRemap.get(entry.position) ?? entry.position;
+      } else {
+        entry.position = keptIndices.length + (entry.position - select.length);
+      }
+    }
+  }
+  const finalItems: Collated[] = keptIndices.map((index) => {
     const resolved = ensureSelectLowered(index);
     if (resolved === undefined) throw new PlanningError("select item vanished", "XX000");
     return resolved;
   });
   // Unknown-typed constants and parameters a set operation still resolves.
-  const pending = raw.map((typed, index) =>
-    typed !== undefined &&
-    (typed.pending?.kind === "null" || typed.pending?.kind === "text" || unknown[index] === true)
+  const pending = keptIndices.map((index) => {
+    const typed = raw[index];
+    return typed !== undefined &&
+      (typed.pending?.kind === "null" || typed.pending?.kind === "text" || unknown[index] === true)
       ? typed
-      : undefined,
-  );
+      : undefined;
+  });
 
   // Assemble bottom-up: every expression is typed, so the FROM clause can be built and its
   // virtual columns mapped to positions.
@@ -1486,14 +1530,14 @@ function lowerBlockBody(
           };
   }
   const columns: RelColumn[] = projected.map((item, index) => ({
-    name: names[index] ?? mint("sort", index - names.length + 1),
-    ...(select[index] === undefined
+    name: keptNames[index] ?? mint("sort", index - keptNames.length + 1),
+    ...(keptSelect[index] === undefined
       ? {}
       : {
           label:
-            rowOutputName(select[index]) ??
-            rowOutputName(select[index].expression) ??
-            select[index].alias,
+            rowOutputName(keptSelect[index]) ??
+            rowOutputName(keptSelect[index].expression) ??
+            keptSelect[index].alias,
         }),
     type: item.expr.type,
     nullable: item.nullable,
