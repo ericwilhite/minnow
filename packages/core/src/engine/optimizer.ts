@@ -1355,33 +1355,31 @@ function decorrelateLateralSources(block: CompiledQuery): void {
           right: join.right,
         });
     const memo = createConstEvalMemo();
-    const isConstantNonTrueOn =
-      original !== undefined &&
-      (evalLateralOnTruthMask(original, memo) & LATERAL_ON_MAY_TRUE) === 0;
-    const predicateExpressions: Expression[] = block.predicates.map((predicate) => ({
-      kind: "condition",
-      operator: predicate.operator,
-      left: predicate.left,
-      right: predicate.right,
-    }));
-    const zeroColGates: Expression[] = [];
+    const skipPredicates: Expression[] = [];
     if (original !== undefined) {
-      const onGate = zeroColNecessaryCondition(original, false, memo);
-      if (onGate !== null) zeroColGates.push(onGate);
+      skipPredicates.push(qualRefutesGate(original, false, memo));
     }
-    for (const expr of predicateExpressions) {
-      const predGate = zeroColNecessaryCondition(expr, false, memo);
-      if (predGate !== null) zeroColGates.push(predGate);
+    for (const predicate of block.predicates) {
+      const expr: Expression =
+        predicate.operator === "IS TRUE"
+          ? predicate.left
+          : {
+              kind: "condition",
+              operator: predicate.operator,
+              left: predicate.left,
+              right: predicate.right,
+            };
+      skipPredicates.push(qualRefutesGate(expr, false, memo));
     }
+    const skipValidation = skipPredicates.reduce<Expression>(
+      (acc, next) => gateOr(acc, next),
+      GATE_FALSE,
+    );
+    const isConstantNonTrueOn = skipValidation.kind === "literal" && skipValidation.value === true;
     const zeroColOnGate: Expression | undefined =
-      zeroColGates.length === 0
+      isConstantNonTrueOn || (skipValidation.kind === "literal" && skipValidation.value === false)
         ? undefined
-        : zeroColGates.reduce((left, right) => ({
-            kind: "logical",
-            operator: "and",
-            left: clonePlanTree(left),
-            right: clonePlanTree(right),
-          }));
+        : { kind: "not", operand: skipValidation };
     const correlations = keys.map<Expression>((key, index) => ({
       kind: "condition",
       operator: reverseComparison(key.operator),
@@ -1466,85 +1464,125 @@ function decorrelateLateralSources(block: CompiledQuery): void {
   }
 }
 
-const LATERAL_ON_MAY_TRUE = 1;
-const LATERAL_ON_MAY_FALSE = 2;
-const LATERAL_ON_MAY_NULL = 4;
-const LATERAL_ON_ANY = LATERAL_ON_MAY_TRUE | LATERAL_ON_MAY_FALSE | LATERAL_ON_MAY_NULL;
+const GATE_TRUE: Expression = { kind: "literal", value: true };
+const GATE_FALSE: Expression = { kind: "literal", value: false };
+
+function gateAnd(left: Expression, right: Expression): Expression {
+  if (
+    (left.kind === "literal" && left.value === false) ||
+    (right.kind === "literal" && right.value === false)
+  ) {
+    return GATE_FALSE;
+  }
+  if (left.kind === "literal" && left.value === true) return right;
+  if (right.kind === "literal" && right.value === true) return left;
+  return { kind: "logical", operator: "and", left, right };
+}
+
+function gateOr(left: Expression, right: Expression): Expression {
+  if (
+    (left.kind === "literal" && left.value === true) ||
+    (right.kind === "literal" && right.value === true)
+  ) {
+    return GATE_TRUE;
+  }
+  if (left.kind === "literal" && left.value === false) return right;
+  if (right.kind === "literal" && right.value === false) return left;
+  return { kind: "logical", operator: "or", left, right };
+}
 
 /**
- * Exact 3-valued Kleene possibility mask over `{true, false, null}` for a JOIN ON predicate.
- * Sound under arbitrary nesting of `AND`, `OR`, and `NOT`: for example, `NULL AND unknown` has
- * mask `MAY_FALSE | MAY_NULL` (never true on its own), so `NOT (NULL AND unknown)` has mask
- * `MAY_TRUE | MAY_NULL` (can be true!).
+ * Exact PostgreSQL `clauses.c:eval_const_expressions` constant-folding conditions for a boolean
+ * expression: returns zero-column boolean predicates `{ t, f, n }` describing when `expression`
+ * folds at plan time to constant `TRUE`, constant `FALSE`, or constant `NULL` (leaving STABLE /
+ * VOLATILE calls and column expressions unfolded).
  */
-function evalLateralOnTruthMask(expression: Expression, memo: ConstEvalMemo): number {
+interface ConstEvalGates {
+  readonly t: Expression;
+  readonly f: Expression;
+  readonly n: Expression;
+}
+
+const NEVER_CONST: ConstEvalGates = { t: GATE_FALSE, f: GATE_FALSE, n: GATE_FALSE };
+
+function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalGates {
   const exact = safeConstantBoolOrNullForRewrite(expression, memo);
-  if (exact === true) return LATERAL_ON_MAY_TRUE;
-  if (exact === false) return LATERAL_ON_MAY_FALSE;
-  if (exact === null) return LATERAL_ON_MAY_NULL;
-  if (expression.kind === "logical" && expression.operator === "and") {
-    const left = evalLateralOnTruthMask(expression.left, memo);
-    const right = evalLateralOnTruthMask(expression.right, memo);
-    let mask = 0;
-    if ((left & LATERAL_ON_MAY_TRUE) !== 0 && (right & LATERAL_ON_MAY_TRUE) !== 0) {
-      mask |= LATERAL_ON_MAY_TRUE;
-    }
-    if ((left & LATERAL_ON_MAY_FALSE) !== 0 || (right & LATERAL_ON_MAY_FALSE) !== 0) {
-      mask |= LATERAL_ON_MAY_FALSE;
-    }
-    if (
-      ((left & LATERAL_ON_MAY_NULL) !== 0 &&
-        (right & (LATERAL_ON_MAY_TRUE | LATERAL_ON_MAY_NULL)) !== 0) ||
-      ((right & LATERAL_ON_MAY_NULL) !== 0 &&
-        (left & (LATERAL_ON_MAY_TRUE | LATERAL_ON_MAY_NULL)) !== 0)
-    ) {
-      mask |= LATERAL_ON_MAY_NULL;
-    }
-    return mask;
-  }
-  if (expression.kind === "logical" && expression.operator === "or") {
-    const left = evalLateralOnTruthMask(expression.left, memo);
-    const right = evalLateralOnTruthMask(expression.right, memo);
-    let mask = 0;
-    if ((left & LATERAL_ON_MAY_TRUE) !== 0 || (right & LATERAL_ON_MAY_TRUE) !== 0) {
-      mask |= LATERAL_ON_MAY_TRUE;
-    }
-    if ((left & LATERAL_ON_MAY_FALSE) !== 0 && (right & LATERAL_ON_MAY_FALSE) !== 0) {
-      mask |= LATERAL_ON_MAY_FALSE;
-    }
-    if (
-      ((left & LATERAL_ON_MAY_NULL) !== 0 &&
-        (right & (LATERAL_ON_MAY_FALSE | LATERAL_ON_MAY_NULL)) !== 0) ||
-      ((right & LATERAL_ON_MAY_NULL) !== 0 &&
-        (left & (LATERAL_ON_MAY_FALSE | LATERAL_ON_MAY_NULL)) !== 0)
-    ) {
-      mask |= LATERAL_ON_MAY_NULL;
-    }
-    return mask;
+  if (exact === true) return { t: GATE_TRUE, f: GATE_FALSE, n: GATE_FALSE };
+  if (exact === false) return { t: GATE_FALSE, f: GATE_TRUE, n: GATE_FALSE };
+  if (exact === null) return { t: GATE_FALSE, f: GATE_FALSE, n: GATE_TRUE };
+  if (
+    !expressionHasColumnReference(expression) &&
+    !expressionHasNonImmutableCall(expression) &&
+    !expressionHasSubqueryOrExists(expression)
+  ) {
+    return {
+      t: {
+        kind: "condition",
+        operator: "IS NOT DISTINCT FROM",
+        left: clonePlanTree(expression),
+        right: GATE_TRUE,
+      },
+      f: {
+        kind: "condition",
+        operator: "IS NOT DISTINCT FROM",
+        left: clonePlanTree(expression),
+        right: GATE_FALSE,
+      },
+      n: {
+        kind: "condition",
+        operator: "IS NULL",
+        left: clonePlanTree(expression),
+        right: { kind: "literal", value: null },
+      },
+    };
   }
   if (expression.kind === "not") {
-    const inner = evalLateralOnTruthMask(expression.operand, memo);
-    let mask = inner & LATERAL_ON_MAY_NULL;
-    if ((inner & LATERAL_ON_MAY_TRUE) !== 0) mask |= LATERAL_ON_MAY_FALSE;
-    if ((inner & LATERAL_ON_MAY_FALSE) !== 0) mask |= LATERAL_ON_MAY_TRUE;
-    return mask;
+    const inner = constEvalGates(expression.operand, memo);
+    return { t: inner.f, f: inner.t, n: inner.n };
   }
   const truthTest = unwrapBooleanTruthTest(expression);
   if (truthTest !== null) {
-    const inner = evalLateralOnTruthMask(truthTest.operand, memo);
-    const matchesBit = truthTest.target ? LATERAL_ON_MAY_TRUE : LATERAL_ON_MAY_FALSE;
-    const otherBits = LATERAL_ON_ANY ^ matchesBit;
-    let mask = 0;
-    if (truthTest.negated) {
-      if ((inner & otherBits) !== 0) mask |= LATERAL_ON_MAY_TRUE;
-      if ((inner & matchesBit) !== 0) mask |= LATERAL_ON_MAY_FALSE;
-    } else {
-      if ((inner & matchesBit) !== 0) mask |= LATERAL_ON_MAY_TRUE;
-      if ((inner & otherBits) !== 0) mask |= LATERAL_ON_MAY_FALSE;
+    const inner = constEvalGates(truthTest.operand, memo);
+    if (truthTest.target && !truthTest.negated) {
+      // A IS TRUE
+      return { t: inner.t, f: gateOr(inner.f, inner.n), n: GATE_FALSE };
     }
-    return mask;
+    if (!truthTest.target && !truthTest.negated) {
+      // A IS FALSE
+      return { t: inner.f, f: gateOr(inner.t, inner.n), n: GATE_FALSE };
+    }
+    if (truthTest.target && truthTest.negated) {
+      // A IS NOT TRUE
+      return { t: gateOr(inner.f, inner.n), f: inner.t, n: GATE_FALSE };
+    }
+    // A IS NOT FALSE
+    return { t: gateOr(inner.t, inner.n), f: inner.f, n: GATE_FALSE };
   }
-  return LATERAL_ON_ANY;
+  if (expression.kind === "logical" && expression.operator === "and") {
+    const left = constEvalGates(expression.left, memo);
+    const right = constEvalGates(expression.right, memo);
+    return {
+      t: gateAnd(left.t, right.t),
+      f: gateOr(left.f, right.f),
+      n: gateOr(
+        gateAnd(left.n, gateOr(right.t, right.n)),
+        gateAnd(right.n, gateOr(left.t, left.n)),
+      ),
+    };
+  }
+  if (expression.kind === "logical" && expression.operator === "or") {
+    const left = constEvalGates(expression.left, memo);
+    const right = constEvalGates(expression.right, memo);
+    return {
+      t: gateOr(left.t, right.t),
+      f: gateAnd(left.f, right.f),
+      n: gateOr(
+        gateAnd(left.n, gateOr(right.f, right.n)),
+        gateAnd(right.n, gateOr(left.f, left.n)),
+      ),
+    };
+  }
+  return NEVER_CONST;
 }
 
 /**
@@ -1611,73 +1649,50 @@ function expressionHasNonImmutableCall(expression: Expression): boolean {
 }
 
 /**
- * Returns a zero-column immutable boolean expression `P` that MUST evaluate to TRUE whenever
- * `expression` evaluates to TRUE (if `!negated`) or FALSE (if `negated`), or `null` if no
- * zero-column necessary condition exists. Sound over arbitrary 3-valued `AND`, `OR`, `NOT`, and
- * `IS [NOT] TRUE/FALSE` nesting (including dead branches like `($2 AND t.id = 1) OR FALSE`, De
- * Morgan forms like `NOT ($2 OR s.x = 1)`, shared-branch ORs, and immutable zero-column casts like
- * `$2::boolean`), while leaving STABLE/VOLATILE calls (`CURRENT_DATE`, `NOW()`, `nextval()`, ...)
- * ungated to match PostgreSQL's `eval_const_expressions`.
+ * Exact PostgreSQL top-level qual refutation condition (`eval_const_expressions` +
+ * `canonicalize_qual` + `make_ands_implicit`): returns a zero-column boolean predicate that is
+ * TRUE iff `expression` (or `NOT expression` when `negated`) becomes a constant FALSE/NULL
+ * one-time filter that skips correlated LATERAL bound validation.
  */
-function zeroColNecessaryCondition(
+function qualRefutesGate(
   expression: Expression,
   negated: boolean,
   memo: ConstEvalMemo,
-): Expression | null {
-  if (
-    !expressionHasColumnReference(expression) &&
-    !expressionHasNonImmutableCall(expression) &&
-    !expressionHasSubqueryOrExists(expression)
-  ) {
-    return negated
-      ? { kind: "not", operand: clonePlanTree(expression) }
-      : clonePlanTree(expression);
-  }
+): Expression {
   if (expression.kind === "not") {
-    return zeroColNecessaryCondition(expression.operand, !negated, memo);
-  }
-  const truthTest = unwrapBooleanTruthTest(expression);
-  if (truthTest !== null) {
-    // `(x IS TRUE) === true`  <=> `x === true`
-    // `(x IS FALSE) === true` <=> `x === false`
-    // `(x IS NOT TRUE) === false`  <=> `x === true`
-    // `(x IS NOT FALSE) === false` <=> `x === false`
-    if (negated === truthTest.negated) {
-      return zeroColNecessaryCondition(truthTest.operand, !truthTest.target, memo);
-    }
-    return null;
+    return qualRefutesGate(expression.operand, !negated, memo);
   }
   if (
     (!negated && expression.kind === "logical" && expression.operator === "and") ||
     (negated && expression.kind === "logical" && expression.operator === "or")
   ) {
-    const left = zeroColNecessaryCondition(expression.left, negated, memo);
-    const right = zeroColNecessaryCondition(expression.right, negated, memo);
-    if (left !== null && right !== null) {
-      return { kind: "logical", operator: "and", left, right };
-    }
-    return left ?? right;
+    return gateOr(
+      qualRefutesGate(expression.left, negated, memo),
+      qualRefutesGate(expression.right, negated, memo),
+    );
   }
   if (
     (!negated && expression.kind === "logical" && expression.operator === "or") ||
     (negated && expression.kind === "logical" && expression.operator === "and")
   ) {
-    const requiredBit = negated ? LATERAL_ON_MAY_FALSE : LATERAL_ON_MAY_TRUE;
-    const leftPossible = (evalLateralOnTruthMask(expression.left, memo) & requiredBit) !== 0;
-    const rightPossible = (evalLateralOnTruthMask(expression.right, memo) & requiredBit) !== 0;
-    if (!leftPossible && !rightPossible) {
-      return { kind: "literal", value: false };
-    }
-    if (!leftPossible) return zeroColNecessaryCondition(expression.right, negated, memo);
-    if (!rightPossible) return zeroColNecessaryCondition(expression.left, negated, memo);
-    const left = zeroColNecessaryCondition(expression.left, negated, memo);
-    const right = zeroColNecessaryCondition(expression.right, negated, memo);
-    if (left !== null && right !== null) {
-      return { kind: "logical", operator: "or", left, right };
-    }
-    return null;
+    const selfConst = constEvalGates(expression, memo);
+    const base = negated ? gateOr(selfConst.t, selfConst.n) : gateOr(selfConst.f, selfConst.n);
+    const leftConst = constEvalGates(expression.left, memo);
+    const rightConst = constEvalGates(expression.right, memo);
+    const leftDead = negated ? leftConst.t : leftConst.f;
+    const rightDead = negated ? rightConst.t : rightConst.f;
+    const viaRight =
+      leftDead.kind === "literal" && leftDead.value === false
+        ? GATE_FALSE
+        : gateAnd(leftDead, qualRefutesGate(expression.right, negated, memo));
+    const viaLeft =
+      rightDead.kind === "literal" && rightDead.value === false
+        ? GATE_FALSE
+        : gateAnd(rightDead, qualRefutesGate(expression.left, negated, memo));
+    return gateOr(base, gateOr(viaRight, viaLeft));
   }
-  return null;
+  const c = constEvalGates(expression, memo);
+  return negated ? gateOr(c.t, c.n) : gateOr(c.f, c.n);
 }
 
 function expressionHasColumnReference(expression: Expression): boolean {

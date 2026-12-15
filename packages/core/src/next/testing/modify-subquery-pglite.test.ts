@@ -4684,6 +4684,58 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (($2 OR t.id = 1) IS NOT FALSE) ORDER BY t.id",
           [-1, true],
         ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS TRUE ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON ($2 AND t.id = 1) IS TRUE ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (NULL AND t.id = 1) IS TRUE ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 OR t.id = 1) IS FALSE ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON ($2 OR t.id = 1) IS FALSE ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 OR t.id = 1) IS NOT TRUE ORDER BY t.id",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON ($2 OR t.id = 1) IS NOT TRUE ORDER BY t.id",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 OR t.id = 1) IS NOT TRUE ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS NOT FALSE ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON ($2 AND t.id = 1) IS NOT FALSE ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS NOT FALSE ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR FALSE ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR ($3 AND t.id = 2) ORDER BY t.id",
+          [-1, null, false],
+        ],
       ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -4788,6 +4840,34 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       );
       expect(delIsTrue.rowCount).toBe(3);
       expect(await executeObjects(db, "SELECT id FROM w3")).toEqual([]);
+      // NULL parameter in `($2 AND t.id = 1) IS TRUE` must NOT skip validation -> raises 2201W and preserves w.
+      let nullIsTrueCode: string | null = null;
+      try {
+        await db.execute(
+          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS TRUE) RETURNING id",
+          [-1, null],
+        );
+      } catch (error) {
+        nullIsTrueCode = (error as { sqlState?: string }).sqlState ?? "ERR";
+      }
+      expect(nullIsTrueCode).toBe("2201W");
+      // Direct `IS NOT TRUE` and `IS NOT FALSE` delete all 3 rows when folded to constant FALSE.
+      await db.execute("CREATE TABLE w4 (id INTEGER PRIMARY KEY, v INTEGER)");
+      await db.execute("INSERT INTO w4 VALUES (1, 10), (2, 20), (3, 30)");
+      const delIsNotTrue = await db.execute(
+        "DELETE FROM w4 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 OR t.id = 1) IS NOT TRUE) RETURNING id",
+        [-1, true],
+      );
+      expect(delIsNotTrue.rowCount).toBe(3);
+      expect(await executeObjects(db, "SELECT id FROM w4")).toEqual([]);
+      await db.execute("CREATE TABLE w5 (id INTEGER PRIMARY KEY, v INTEGER)");
+      await db.execute("INSERT INTO w5 VALUES (1, 10), (2, 20), (3, 30)");
+      const delIsNotFalse = await db.execute(
+        "DELETE FROM w5 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS NOT FALSE) RETURNING id",
+        [-1, false],
+      );
+      expect(delIsNotFalse.rowCount).toBe(3);
+      expect(await executeObjects(db, "SELECT id FROM w5")).toEqual([]);
       const unsupportedLateral: ReadonlyArray<
         readonly [string, ReadonlyArray<number | string | null>]
       > = [
