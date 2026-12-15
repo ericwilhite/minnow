@@ -657,17 +657,17 @@ function blockOutputColumns(
               ...joinCols.filter((c) => !mergedSet.has(c)),
             ];
           } else {
-            starCols.push(...joinCols);
+            for (const c of joinCols) starCols.push(c);
           }
         }
-        cols.push(...starCols);
+        for (const c of starCols) cols.push(c);
       } else {
         const sources = [block.base, ...block.joins].filter((s) => s.alias === target);
         if (sources.length === 0) return undefined;
         for (const s of sources) {
           const sCols = sourceOutputColumns(s, columnsOf);
           if (sCols === undefined) return undefined;
-          cols.push(...sCols);
+          for (const c of sCols) cols.push(c);
         }
       }
     } else {
