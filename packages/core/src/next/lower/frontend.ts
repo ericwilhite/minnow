@@ -16,7 +16,7 @@ import type { NativeStatement } from "./statements.js";
  * integer-division annotations (types decide both), statement-clock substitution and WITH TIES
  * expansion (the IR has `clockSlot` and `sort.withTies`).
  */
-import { expandedRowLock } from "../../engine/row-locking.js";
+import { expandedRowLock, strongestRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { PhysicalType } from "../types.js";
 import {
@@ -430,17 +430,31 @@ function prepareTypedQuery(
     }
     return body;
   };
+  const lockBodies = new Map<string, CompiledQuery>();
+  const lockViewBody = (name: string): CompiledQuery | undefined => {
+    const body = viewBody(name);
+    if (body !== undefined) lockBodies.set(name, body);
+    return body;
+  };
+  const preExpandPlan = plan;
   if (front.views.size > 0) {
     assertNoRankedLateralOverViews(plan, front.views, columnsOf);
     plan = expandViewSources(plan, viewBody);
   }
   bindQuotedIdentifiers(plan, columnsOf);
   validateRecordedJoinScopes(plan, front.columns, true);
-  const rowLocking = expandedRowLock(
-    parsed,
-    bodies.values(),
-    front.views.size === 0 ? undefined : (body) => expandRowLockCteViews(body, viewBody),
-  );
+  // Compute row-locking intent only from live (non-dead-CASE / non-shadowed-COALESCE) view
+  // references; dead expression arms still expand above for binding, but never acquire locks.
+  const livePlanLock =
+    front.views.size === 0 ? undefined : expandRowLockCteViews(preExpandPlan, lockViewBody);
+  const rowLocking = strongestRowLock([
+    livePlanLock,
+    expandedRowLock(
+      parsed,
+      lockBodies.values(),
+      front.views.size === 0 ? undefined : (body) => expandRowLockCteViews(body, lockViewBody),
+    ),
+  ]);
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
   if (front.keys.size > 0)
     plan = extendGroupByWithKeyDependents(plan, (name) => front.keys.get(name), columnsOf);

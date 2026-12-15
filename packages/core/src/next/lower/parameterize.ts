@@ -461,10 +461,10 @@ export function liftedSlotsAreEquivalent(
     allowed.add(expr);
     if (expr.op === "cast") permit(expr.input);
   };
-  const visit = (value: unknown): void => {
+  const visit = (value: unknown, inCondition = true): void => {
     if (!safe || value === null || typeof value !== "object") return;
     if (Array.isArray(value)) {
-      for (const item of value) visit(item);
+      for (const item of value) visit(item, inCondition);
       return;
     }
     const node = value as Record<string, unknown>;
@@ -508,7 +508,7 @@ export function liftedSlotsAreEquivalent(
           compare.cmp === "=" &&
           liftedOperand(side) &&
           !liftedOperand(other) &&
-          exprHasRuntimeInput(other) &&
+          (!inCondition || exprHasRuntimeInput(other)) &&
           sameBase(side.type, other.type)
         )
           permit(side);
@@ -548,7 +548,13 @@ export function liftedSlotsAreEquivalent(
       safe = false;
       return;
     }
-    for (const child of Object.values(node)) visit(child);
+    // Only top-level scalar equalities directly inside `project.exprs` (e.g. `SELECT 1 = 1 AS a`)
+    // are outside filter/boolean-condition contexts; everywhere else (`scan.filter`,
+    // `filter.predicate`, `join.residual`, `and`/`or`/`case`, nested `compare`) a constant
+    // equality controls plan-time short-circuiting and requires a runtime input on `other`.
+    for (const [key, child] of Object.entries(node)) {
+      visit(child, !(node.op === "project" && key === "exprs"));
+    }
   };
   visit(plan.root);
   for (const init of plan.initPlans) visit(init.plan);

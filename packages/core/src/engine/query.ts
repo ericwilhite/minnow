@@ -18562,7 +18562,11 @@ function expandDistinctWildcard(
  * the parser records the names and this pass — one per execution entry — applies them.
  */
 /** Whether any block of the plan reads a table accepted by the supplied catalog predicate. */
-export function planReadsTable(plan: CompiledQuery, matches: (name: string) => boolean): boolean {
+export function planReadsTable(
+  plan: CompiledQuery,
+  matches: (name: string) => boolean,
+  includeExpressions = true,
+): boolean {
   if (
     [plan.base, ...plan.joins].some(
       (source) =>
@@ -18572,11 +18576,22 @@ export function planReadsTable(plan: CompiledQuery, matches: (name: string) => b
     )
   )
     return true;
-  let nested = false;
+  const state = { nested: false };
   forEachNestedBlock(plan, (inner) => {
-    nested ||= planReadsTable(inner, matches);
+    if (!state.nested && planReadsTable(inner, matches, includeExpressions)) state.nested = true;
   });
-  return nested;
+  if (includeExpressions && !state.nested) {
+    const visitExpr = (expr: Expression): void => {
+      if (state.nested) return;
+      if (expr.kind === "subquery" || expr.kind === "exists") {
+        if (planReadsTable(expr.block, matches, true)) state.nested = true;
+        return;
+      }
+      forEachChildExpression(expr, visitExpr);
+    };
+    forEachBlockExpression(plan, visitExpr);
+  }
+  return state.nested;
 }
 
 function catalogSource(source: TableSource): boolean {
@@ -18591,8 +18606,12 @@ function catalogSource(source: TableSource): boolean {
 }
 
 /** Whether any block of the plan reads a table name the catalog answers with a view. */
-export function planReadsViews(plan: CompiledQuery, isView: (name: string) => boolean): boolean {
-  return planReadsTable(plan, isView);
+export function planReadsViews(
+  plan: CompiledQuery,
+  isView: (name: string) => boolean,
+  includeExpressions = true,
+): boolean {
+  return planReadsTable(plan, isView, includeExpressions);
 }
 
 /**
@@ -18605,9 +18624,10 @@ export function expandViewSources(
   plan: CompiledQuery,
   viewFor: (tableName: string) => CompiledQuery | undefined,
   maxDepth = 16,
+  expandExpressions = true,
 ): CompiledQuery {
   const isView = (name: string): boolean => viewFor(name) !== undefined;
-  if (!planReadsViews(plan, isView)) return plan;
+  if (!planReadsViews(plan, isView, expandExpressions)) return plan;
   let sequence = 0;
   const nextSequence = (): number => {
     sequence += 1;
@@ -18629,6 +18649,16 @@ export function expandViewSources(
     forEachNestedBlock(block, (inner) => {
       expandBlock(inner, depth);
     });
+    if (expandExpressions) {
+      const visitExpr = (expr: Expression): void => {
+        if (expr.kind === "subquery" || expr.kind === "exists") {
+          expandBlock(expr.block, depth);
+          return;
+        }
+        forEachChildExpression(expr, visitExpr);
+      };
+      forEachBlockExpression(block, visitExpr);
+    }
   };
   const resolved = clonePlanRoot(plan);
   expandBlock(resolved, 0);
@@ -18718,7 +18748,7 @@ export function expandRowLockCteViews(
   };
   const block = (query: CompiledQuery): void => {
     lock = strongestRowLock([lock, query.rowLocking]);
-    if (viewFor !== undefined) expandViewSources(query, viewFor);
+    if (viewFor !== undefined) expandViewSources(query, viewFor, 16, false);
     forEachNestedBlock(query, block);
     forEachBlockExpression(query, expression);
   };
