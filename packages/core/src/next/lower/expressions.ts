@@ -21,6 +21,7 @@ import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/mo
 import {
   decorrelatedOriginOf,
   isAggregateCall,
+  isC11NumericCast,
   isUnaryMinus,
   isUnboundedVarcharNode,
 } from "../../engine/query.js";
@@ -60,6 +61,12 @@ import {
   textLiteral,
   timestampLiteral,
 } from "./literals.js";
+
+const c11LoweredCasts = new WeakSet<ScalarExpr>();
+
+export function isC11LoweredCast(expr: ScalarExpr): boolean {
+  return c11LoweredCasts.has(expr);
+}
 
 /** A subquery an expression needs (scalar, EXISTS, or `test cmp ANY|ALL (subquery)`). */
 export type SubqueryRequest =
@@ -1323,6 +1330,9 @@ function lowerCall(
         input.expr.type.fixed !== true &&
         (input.varchar === true || input.expr.type.maxLength !== undefined);
       const result = coerce(input, type, "explicit", state.parameters);
+      if (isC11NumericCast(target) && result.expr.op === "cast") {
+        c11LoweredCasts.add(result.expr);
+      }
       if (targetIsVarchar) {
         if (type.maxLength === undefined) {
           if (inputIsVarchar && input.expr.type.maxLength === undefined) {

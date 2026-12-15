@@ -20,6 +20,7 @@ import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import {
   discardedExistsOf,
+  hasC11NumericCast,
   hasExplicitSourceAlias,
   isAggregateCall,
   hasDeferredDistinctOrderError,
@@ -27,10 +28,12 @@ import {
   isC11NumericCast,
   isNonOutputOrderColumn,
   isResolvedOrderTarget,
+  isSyntheticDistinctSource,
   markAnonymousExpressionItem,
   orderVisibleOriginalAlias,
   parseQuantified,
   renamedOrderTargetsOf,
+  stripC11NumericCasts,
 } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
@@ -51,6 +54,7 @@ import { PlanningError, unsupported } from "./errors.js";
 import { nullLiteral } from "./literals.js";
 import {
   asBool,
+  isC11LoweredCast,
   lowerPredicate,
   lowerExpression,
   lowerJsonValue,
@@ -540,6 +544,8 @@ function rejectOuterOnlyAggregate(draft: AggregateDraft, builder: PlanBuilder): 
 class Grouping {
   readonly keys: Typed[] = [];
   readonly #keyIdentities = new Map<string, number>();
+  /** Stripped identities (with synthetic C11 AVG(int)->numeric casts removed) to group key index. */
+  readonly #strippedKeyIdentities = new Map<string, number>();
   /** Source column positions of keys that are plain columns. */
   readonly #keyColumns = new Map<number, number>();
   readonly aggregates: AggregateDraft[] = [];
@@ -555,19 +561,35 @@ class Grouping {
     for (const expression of groupBy) {
       const identity = encodeQueryIdentity(expression);
       if (this.#keyIdentities.has(identity)) continue;
+      const stripped = stripC11NumericCasts(expression);
+      const strippedIdentity = stripped === expression ? identity : encodeQueryIdentity(stripped);
       const typed = settle(lowerExpression(expression, source, builder.state), builder.parameters);
       const existingPosition = this.keys.findIndex((prev) =>
         sameOrderExpression(prev.expr, typed.expr),
       );
       if (existingPosition !== -1) {
         this.#keyIdentities.set(identity, existingPosition);
+        if (!this.#strippedKeyIdentities.has(strippedIdentity)) {
+          this.#strippedKeyIdentities.set(strippedIdentity, existingPosition);
+        }
         continue;
       }
       const position = this.keys.length;
       this.keys.push(typed);
       this.#keyIdentities.set(identity, position);
-      if (typed.expr.op === "column" && !this.#keyColumns.has(typed.expr.index))
+      if (!this.#strippedKeyIdentities.has(strippedIdentity)) {
+        this.#strippedKeyIdentities.set(strippedIdentity, position);
+      }
+      if (typed.expr.op === "column" && !this.#keyColumns.has(typed.expr.index)) {
         this.#keyColumns.set(typed.expr.index, position);
+      } else if (
+        typed.expr.op === "cast" &&
+        isC11NumericCast(expression) &&
+        typed.expr.input.op === "column" &&
+        !this.#keyColumns.has(typed.expr.input.index)
+      ) {
+        this.#keyColumns.set(typed.expr.input.index, position);
+      }
     }
   }
 
@@ -613,6 +635,17 @@ class Grouping {
       const identity = encodeQueryIdentity(expression);
       const key = this.#keyIdentities.get(identity);
       if (key !== undefined) return this.#keyColumn(key);
+      // Match expressions differing only by a synthetic C11 AVG(int)->numeric cast (e.g.
+      // `SELECT a.id ... GROUP BY id`, `SELECT id + 1 ... GROUP BY a.id + 1`, `FULL JOIN COALESCE`).
+      // Skip bare top-level C11 casts so `SELECT id / 2 ... GROUP BY a.id` still recurses to
+      // `a.id` and preserves the numeric cast.
+      if (!isC11NumericCast(expression)) {
+        const stripped = stripC11NumericCasts(expression);
+        const strippedKey = this.#strippedKeyIdentities.get(
+          stripped === expression ? identity : encodeQueryIdentity(stripped),
+        );
+        if (strippedKey !== undefined) return this.#keyColumn(strippedKey);
+      }
       const array = arrayAggregate(expression);
       if (!isAggregateCall(expression) && array === null) return undefined;
       let position = this.#aggregateIdentities.get(identity);
@@ -1177,6 +1210,61 @@ function lowerBlockBody(
       if (!isOutputTarget) lowerExpression(expression, scope, state);
     }
   }
+  const stripC11ScalarCasts = (expr: ScalarExpr): ScalarExpr => {
+    if (expr.op === "cast" && isC11LoweredCast(expr)) return stripC11ScalarCasts(expr.input);
+    switch (expr.op) {
+      case "cast": {
+        const input = stripC11ScalarCasts(expr.input);
+        return input === expr.input ? expr : { ...expr, input };
+      }
+      case "call":
+      case "and":
+      case "or": {
+        const args = expr.args.map(stripC11ScalarCasts);
+        return args.every((arg, i) => arg === expr.args[i]) ? expr : { ...expr, args };
+      }
+      case "not":
+      case "isNull": {
+        const arg = stripC11ScalarCasts(expr.arg);
+        return arg === expr.arg ? expr : { ...expr, arg };
+      }
+      case "compare":
+      case "distinctFrom": {
+        const left = stripC11ScalarCasts(expr.left);
+        const right = stripC11ScalarCasts(expr.right);
+        return left === expr.left && right === expr.right ? expr : { ...expr, left, right };
+      }
+      case "inList": {
+        const arg = stripC11ScalarCasts(expr.arg);
+        const list = expr.list.map(stripC11ScalarCasts);
+        return arg === expr.arg && list.every((item, i) => item === expr.list[i])
+          ? expr
+          : { ...expr, arg, list };
+      }
+      case "like": {
+        const arg = stripC11ScalarCasts(expr.arg);
+        const pattern = stripC11ScalarCasts(expr.pattern);
+        return arg === expr.arg && pattern === expr.pattern ? expr : { ...expr, arg, pattern };
+      }
+      case "case": {
+        let changed = false;
+        const branches = expr.branches.map((b) => {
+          const when = stripC11ScalarCasts(b.when);
+          const then = stripC11ScalarCasts(b.then);
+          if (when !== b.when || then !== b.then) changed = true;
+          return when === b.when && then === b.then ? b : { when, then };
+        });
+        const otherwise = expr.otherwise === null ? null : stripC11ScalarCasts(expr.otherwise);
+        if (otherwise !== expr.otherwise) changed = true;
+        return changed ? { ...expr, branches, otherwise } : expr;
+      }
+      default:
+        return expr;
+    }
+  };
+  const syntheticDistinctOrderExprs = isSyntheticDistinctSource(block.base)
+    ? (from.sourceOrderMeta[0] as { readonly exprs?: readonly ScalarExpr[] } | undefined)?.exprs
+    : undefined;
   if (grouped) {
     const selectAliasIndex = new Map(select.map((item, idx) => [item.alias, idx] as const));
     for (const { expression } of block.orderBy) {
@@ -1185,20 +1273,37 @@ function lowerBlockBody(
         continue;
       }
       const targetIndices = renamedTargets.map((alias) => selectAliasIndex.get(alias));
+      if (syntheticDistinctOrderExprs !== undefined) {
+        const firstIdx = targetIndices[0];
+        const firstInner =
+          firstIdx === undefined ? undefined : syntheticDistinctOrderExprs[firstIdx];
+        const firstCmp = firstInner === undefined ? undefined : stripC11ScalarCasts(firstInner);
+        const allSame = targetIndices.every((idx) => {
+          const cur = idx === undefined ? undefined : syntheticDistinctOrderExprs[idx];
+          return (
+            firstCmp !== undefined &&
+            cur !== undefined &&
+            sameOrderExpression(firstCmp, stripC11ScalarCasts(cur))
+          );
+        });
+        if (!allSame) {
+          throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
+        }
+        continue;
+      }
       const snap = builder.parameters.snapshot();
       const preScope = new Grouping([], source, builder).scope(true);
+      const anyC11 = targetIndices.some((idx) => {
+        const item = idx === undefined ? undefined : select[idx];
+        return item !== undefined && hasC11NumericCast(item.expression);
+      });
       let allSame: boolean;
       try {
         const loweredTargets = targetIndices.map((idx) => {
           const item = idx === undefined ? undefined : select[idx];
           if (item === undefined) return undefined;
-          const lowered = settle(
-            lowerJsonValue(item.expression, preScope, state),
-            builder.parameters,
-          );
-          return isC11NumericCast(item.expression) && lowered.expr.op === "cast"
-            ? { ...lowered, expr: lowered.expr.input }
-            : lowered;
+          const exprToLower = anyC11 ? stripC11NumericCasts(item.expression) : item.expression;
+          return settle(lowerJsonValue(exprToLower, preScope, state), builder.parameters);
         });
         const first = loweredTargets[0];
         allSame = loweredTargets.every(
@@ -1416,14 +1521,62 @@ function lowerBlockBody(
   }> = [];
   const orderExprAt = (pos: number): ScalarExpr | undefined =>
     pos < items.length ? items[pos]?.expr : hidden[pos - items.length]?.expr;
-  const orderCompareExpr = (idx: number): ScalarExpr | undefined => {
-    const lowered = ensureSelectLowered(idx);
-    if (lowered === undefined) return undefined;
-    const raw = select[idx]?.expression;
-    if (raw !== undefined && isC11NumericCast(raw) && lowered.expr.op === "cast") {
-      return lowered.expr.input;
+  const duplicateOrderTargetsEqual = (targetIndices: readonly number[]): boolean => {
+    const firstIdx = targetIndices[0];
+    if (firstIdx === undefined || firstIdx === -1) return false;
+    if (syntheticDistinctOrderExprs !== undefined) {
+      const firstInner = syntheticDistinctOrderExprs[firstIdx];
+      if (firstInner === undefined) return false;
+      const firstCmp = stripC11ScalarCasts(firstInner);
+      const ok = targetIndices.every((idx) => {
+        const cur = idx !== -1 ? syntheticDistinctOrderExprs[idx] : undefined;
+        return (
+          cur !== undefined &&
+          sameOrderExpression(firstCmp, stripC11ScalarCasts(cur), resolveDecorrelated)
+        );
+      });
+      if (ok) ensureSelectLowered(firstIdx);
+      return ok;
     }
-    return lowered.expr;
+    const anyC11 = targetIndices.some((idx) => {
+      const item = idx !== -1 ? select[idx] : undefined;
+      return item !== undefined && hasC11NumericCast(item.expression);
+    });
+    if (anyC11) {
+      const snap = builder.parameters.snapshot();
+      const preScope = grouped ? new Grouping([], source, builder).scope(true) : source;
+      let ok: boolean;
+      try {
+        const loweredTargets = targetIndices.map((idx) => {
+          const item = idx !== -1 ? select[idx] : undefined;
+          if (item === undefined) return undefined;
+          return settle(
+            lowerJsonValue(stripC11NumericCasts(item.expression), preScope, state),
+            builder.parameters,
+          ).expr;
+        });
+        const first = loweredTargets[0];
+        ok = loweredTargets.every(
+          (cur) =>
+            first !== undefined &&
+            cur !== undefined &&
+            sameOrderExpression(first, cur, resolveDecorrelated),
+        );
+      } finally {
+        builder.parameters.restore(snap);
+      }
+      if (ok) ensureSelectLowered(firstIdx);
+      return ok;
+    }
+    const first = ensureSelectLowered(firstIdx)?.expr;
+    return targetIndices.every((idx) => {
+      const current = idx !== -1 ? ensureSelectLowered(idx)?.expr : undefined;
+      return (
+        first !== undefined &&
+        current !== undefined &&
+        sameOrderExpression(first, current, resolveDecorrelated)
+      );
+    });
   };
   for (const entry of block.orderBy) {
     const expression = entry.expression;
@@ -1433,17 +1586,11 @@ function lowerBlockBody(
       if (renamedTargets?.[0] !== undefined) {
         const targetIndices = renamedTargets.map((alias) => names.indexOf(alias));
         const firstIdx = targetIndices[0];
-        const first =
-          firstIdx !== undefined && firstIdx !== -1 ? orderCompareExpr(firstIdx) : undefined;
-        const allSame = targetIndices.every((idx) => {
-          const current = idx !== -1 ? orderCompareExpr(idx) : undefined;
-          return (
-            first !== undefined &&
-            current !== undefined &&
-            sameOrderExpression(first, current, resolveDecorrelated)
-          );
-        });
-        if (!allSame || firstIdx === undefined || firstIdx === -1) {
+        if (
+          !duplicateOrderTargetsEqual(targetIndices) ||
+          firstIdx === undefined ||
+          firstIdx === -1
+        ) {
           throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
         }
         position = firstIdx;
@@ -1471,16 +1618,7 @@ function lowerBlockBody(
             position = matches[0];
             ensureSelectLowered(position);
           } else if (matches.length > 1 && matches[0] !== undefined) {
-            const first = orderCompareExpr(matches[0]);
-            const allSame = matches.every((idx) => {
-              const current = orderCompareExpr(idx);
-              return (
-                first !== undefined &&
-                current !== undefined &&
-                sameOrderExpression(first, current, resolveDecorrelated)
-              );
-            });
-            if (!allSame) {
+            if (!duplicateOrderTargetsEqual(matches)) {
               throw new PlanningError(`ORDER BY "${expression.reference}" is ambiguous`, "42702");
             }
             position = matches[0];

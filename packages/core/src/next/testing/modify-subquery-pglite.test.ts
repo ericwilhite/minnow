@@ -5755,6 +5755,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO qu VALUES (1, 2, 3), (1, 7, 3)",
       "CREATE TABLE qk (k INTEGER)",
       "INSERT INTO qk VALUES (1), (2)",
+      "CREATE TABLE qn (id INTEGER, v NUMERIC(4,2), b BIGINT)",
+      "INSERT INTO qn VALUES (1, 1.00, 1)",
       "CREATE VIEW vv AS SELECT id, k, v FROM qv",
       "CREATE VIEW vv2 AS SELECT id, v FROM vv",
       "CREATE SEQUENCE order_dedup_seq",
@@ -6258,10 +6260,69 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT *, "a.a".* FROM (VALUES (1)) "a.a"("a.id") JOIN (VALUES (1::bigint)) b("a.id") USING ("a.id") ORDER BY "a.id"',
         "SELECT id / 2 FROM (VALUES (1)) a(id) JOIN (SELECT avg(1) AS id) b USING (id) GROUP BY b.id",
         "SELECT (id / 3) * 3 = 1 FROM (SELECT avg(1) AS id) a JOIN (SELECT avg(1) AS id) b USING (id) GROUP BY a.id",
+        // 33. Transparent C11 AVG(int) compound GROUP BY/HAVING/ROLLUP/CUBE/GROUPING SETS/FULL JOIN
+        // COALESCE, DISTINCT & compound duplicate ORDER BY equivalence, strict overload validation
+        // in inferMergedExpressionType (preserving 42883/42804), and deferred catalog-table USING ownership
+        "SELECT count(*) FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id + 1 HAVING id + 1 > 0",
+        "SELECT count(*) FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY a.id + 1 HAVING id + 1 > 0",
+        "SELECT id + 1 = 2 FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id + 1",
+        "SELECT a.id + 1 = 2 FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id + 1",
+        "SELECT id + 1 = 2, count(*) FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY ROLLUP(id + 1) ORDER BY 1",
+        "SELECT id + 1 = 2, count(*) FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY CUBE(id + 1) ORDER BY 1",
+        "SELECT id + 1 = 2, count(*) FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY GROUPING SETS ((id + 1), ()) ORDER BY 1",
+        "SELECT count(*) FROM (SELECT avg(1) AS id) a FULL JOIN (VALUES (1)) b(id) USING (id) GROUP BY id HAVING COALESCE(a.id, b.id) > 0",
+        "SELECT id + 1 = 2, sum(count(*)) OVER () FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id + 1",
+        "SELECT DISTINCT id, a.id FROM (VALUES (1)) a(id) JOIN (VALUES (1)) b(id) USING (id) GROUP BY id ORDER BY id",
+        "SELECT DISTINCT id = 1 AS x, a.id = 1 AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id ORDER BY x",
+        "SELECT a.id FROM (VALUES (1::numeric(2))) a(id) JOIN (SELECT div(1::float8, 2::float8) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(2))) a(id) JOIN (SELECT round(1::float8, 1) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(2))) a(id) JOIN (SELECT trunc(1::float8, 1) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(2))) a(id) JOIN (SELECT log(2::float8, 8::float8) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(2))) a(id) JOIN (SELECT 1::float8 % 2::float8 AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT NULLIF(1::int, DATE '2000-01-01') AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT COALESCE(1::int, DATE '2000-01-01') AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT CASE WHEN true THEN 1::int ELSE DATE '2000-01-01' END AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(2))) a(id) JOIN (SELECT acos('a'::text) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT width_bucket('a'::text, 0, 10, 5) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (DATE '2000-01-01')) a(id) JOIN (SELECT make_timestamp('a'::text, 1, 1, 0, 0, 0) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(2))) a(id) JOIN (SELECT EXTRACT(day FROM 1) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::smallint)) a(id) JOIN (SELECT length(1) AS id) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT v AS id FROM qn) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(5,2))) a(id) JOIN (SELECT v AS id FROM qn) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT min(v) AS id FROM qn) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT abs(v) AS id FROM qn) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::numeric(4,2))) a(id) JOIN (SELECT -v AS id FROM qn) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::int)) a(id) JOIN (SELECT b AS id FROM qn) b USING (id) GROUP BY id",
+        "SELECT a.id FROM (VALUES (1::bigint)) a(id) JOIN (SELECT b AS id FROM qn) b USING (id) GROUP BY id",
       ];
       for (const sql of queries) {
         await runPair(sql);
       }
+      // C11 AVG(int) DISTINCT/compound ORDER BY equivalence (Minnow formats avg(int) as compact "1"/"2" vs PG's 20-decimal string):
+      expect(
+        await executeObjects(
+          db,
+          "SELECT DISTINCT *, a.* FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY id",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT DISTINCT id, a.id FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) GROUP BY id ORDER BY id",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT id + 1 AS x, a.id + 1 AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        ),
+      ).toHaveLength(1);
+      expect(
+        await executeObjects(
+          db,
+          "SELECT -id AS x, -a.id AS x FROM (SELECT avg(1) AS id) a JOIN (VALUES (1)) b(id) USING (id) ORDER BY x",
+        ),
+      ).toHaveLength(1);
       // Quoted single-part "o.id" in windowed ORDER BY without a local column must NOT be hoisted,
       // outer-only aggregates inside correlated scalar subqueries (including nested catalog-backed
       // subquery arguments with shadowed column names), correlated subqueries over rolled-up
