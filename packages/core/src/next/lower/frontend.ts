@@ -114,8 +114,18 @@ export function parseAny(
 }
 
 /** Parses a SELECT with declared widths. */
-export function parseQuery(text: string): CompiledQuery {
+export function parseQuery(text: string, options?: { readonly nested?: boolean }): CompiledQuery {
   installWindowInputs();
+  if (options?.nested === true) {
+    return compileWithDeclaredTypes(() => {
+      const parsed = compileNativeQuery(text, { optimize: false });
+      if (parsed.preserveUnoptimizedShape === true) {
+        delete parsed.preserveUnoptimizedShape;
+        return parsed;
+      }
+      return optimizeNativePlan(parsed, { nested: true });
+    });
+  }
   return compileWithDeclaredTypes(() => compileNativeQuery(text));
 }
 

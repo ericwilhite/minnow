@@ -10923,7 +10923,7 @@ class Parser {
         ? insertSource
         : this.legacy !== undefined
           ? this.legacy.optimizePlan(insertSource)
-          : optimizeNativePlan(insertSource);
+          : optimizeNativePlan(insertSource, { nested: true });
       if (recordDeclaredTypes) copyCatalogDeclarations(insertSource, query);
       // A set operation or VALUES source projects `*` over its members until execution; the
       // materialized result is checked against the column list then, like every other source.

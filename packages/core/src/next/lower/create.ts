@@ -615,7 +615,10 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       const plan = planning(placeholderCount(statement.query), context, text);
       if (catalogDeclarations(statement.query) !== undefined)
         bindCatalogDeclarations(plan, context);
-      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
+      const block = lowerBlock(
+        prepareQuery(statement.query, context.catalog, { nested: true }),
+        plan.builder,
+      );
       if (relationExists(context.catalog, statement.table)) {
         if (statement.ifNotExists === true)
           return { ...base, kind: "ddl", parameters: [], change: null, followUp: null };

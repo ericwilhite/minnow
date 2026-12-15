@@ -1296,6 +1296,14 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
         );
       }
+      const boundParams = new Set<number>();
+      if (lateralLimitParameter !== undefined) boundParams.add(lateralLimitParameter);
+      if (lateralOffsetParameter !== undefined) boundParams.add(lateralOffsetParameter);
+      if (blockReferencesAnyParameter(block, boundParams)) {
+        throw new TypeError(
+          "Correlated LATERAL queries are not supported when reusing LIMIT or OFFSET parameters in expressions",
+        );
+      }
     }
     if (grouped || globalAggregate || ranked || inner.having.length > 0) {
       if (!keys.every((key) => key.operator === "=")) {
@@ -1448,6 +1456,29 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
     }
     available.add(join.alias);
   }
+}
+
+function blockReferencesAnyParameter(root: CompiledQuery, params: ReadonlySet<number>): boolean {
+  const state = { found: false };
+  const visitExpr = (expression: Expression): void => {
+    if (state.found) return;
+    if (expression.kind === "parameter" && params.has(expression.index)) {
+      state.found = true;
+      return;
+    }
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      visitBlock(expression.block);
+      return;
+    }
+    for (const child of childExpressions(expression)) visitExpr(child);
+  };
+  const visitBlock = (block: CompiledQuery): void => {
+    if (state.found) return;
+    forEachBlockExpression(block, visitExpr);
+    forEachNestedBlock(block, visitBlock);
+  };
+  visitBlock(root);
+  return state.found;
 }
 
 function isPlainTableSource(source: TableSource): boolean {

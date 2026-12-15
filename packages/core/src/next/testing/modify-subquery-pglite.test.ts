@@ -4627,6 +4627,26 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [],
         ],
         [
+          "SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT $1 AS x FROM t b WHERE b.id = a.id LIMIT $1) s",
+          [1],
+        ],
+        [
+          "SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id AND b.id <> $1 LIMIT $1) s",
+          [2147483648],
+        ],
+        [
+          "INSERT INTO w (id) SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT $1 AS x FROM t b WHERE b.id = a.id LIMIT $1) s RETURNING id",
+          [1],
+        ],
+        [
+          "INSERT INTO w (id) SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) s RETURNING id",
+          [1],
+        ],
+        [
+          "CREATE TABLE ctas_out AS SELECT a.id FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) s",
+          [1],
+        ],
+        [
           "DELETE FROM w WHERE id IN (SELECT t.id FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s) RETURNING id",
           [-1],
         ],

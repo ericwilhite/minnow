@@ -289,7 +289,10 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
   let supplied: (def: ColumnDef) => Typed | undefined;
   let activeTargets: readonly ColumnDef[] = targets;
   if (statement.query !== undefined) {
-    const query = lowerBlock(prepareQuery(statement.query, builder.catalog), builder);
+    const query = lowerBlock(
+      prepareQuery(statement.query, builder.catalog, { nested: true }),
+      builder,
+    );
     if (query.columns.length > targets.length)
       throw new PlanningError("INSERT has more expressions than target columns", "42601");
     if (query.columns.length < targets.length && explicitColumns)
@@ -982,7 +985,11 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
       ? {
           table: mint("merge source"),
           alias: statement.source.alias,
-          derived: prepareQuery(parseQuery(statement.source.sql), builder.catalog),
+          derived: prepareQuery(
+            parseQuery(statement.source.sql, { nested: true }),
+            builder.catalog,
+            { nested: true },
+          ),
         }
       : builder.catalog.tableByName(statement.source.table ?? "") !== undefined
         ? { table: statement.source.table ?? "", alias: statement.source.alias }
@@ -990,8 +997,14 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
             table: mint("merge source"),
             alias: statement.source.alias,
             derived: prepareQuery(
-              parseQuery(`SELECT * FROM "${(statement.source.table ?? "").replaceAll('"', '""')}"`),
+              parseQuery(
+                `SELECT * FROM "${(statement.source.table ?? "").replaceAll('"', '""')}"`,
+                {
+                  nested: true,
+                },
+              ),
               builder.catalog,
+              { nested: true },
             ),
           };
   const targetJoin: JoinPlan = {
