@@ -1316,6 +1316,14 @@ function decorrelateLateralSources(block: CompiledQuery, isTopLevel: boolean): v
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
         );
       }
+      if (
+        derived.select.some(isAnonymousExpressionItem) ||
+        inner.select.some(isAnonymousExpressionItem)
+      ) {
+        throw new TypeError(
+          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with unnamed output expressions",
+        );
+      }
       if (hasRepeatedOutputAlias(derived) || hasRepeatedOutputAlias(inner)) {
         throw new TypeError(
           "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with duplicate output column names",

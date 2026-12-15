@@ -4728,6 +4728,18 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [1],
         ],
         [
+          "SELECT s.id FROM t a CROSS JOIN LATERAL (SELECT b.id, 42 FROM t b WHERE b.id = a.id ORDER BY expression, b.id LIMIT $1) s",
+          [1],
+        ],
+        [
+          "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT 42 FROM t b WHERE b.id = a.id LIMIT $1) s",
+          [1],
+        ],
+        [
+          'SELECT s."?column?" FROM t a CROSS JOIN LATERAL (SELECT 42 FROM t b WHERE b.id = a.id LIMIT $1) s',
+          [1],
+        ],
+        [
           "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT 42, b.v AS expression FROM t b WHERE b.id = a.id LIMIT 1) s",
           [],
         ],
