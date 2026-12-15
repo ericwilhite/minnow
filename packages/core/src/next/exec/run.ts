@@ -395,11 +395,15 @@ export class QueryRuntime {
   inheritInitPlans(parent: QueryRuntime, referencedSlots: readonly number[] = []): void {
     this.#parentInitRuntime = parent;
     this.#inheritedSlotMap = referencedSlots;
+    const ftsSlots =
+      parent.plan.ftsParameters === undefined
+        ? null
+        : new Set(parent.plan.ftsParameters.map((m) => m.slot));
     const initLocals: number[] = [];
     for (let localSlot = 0; localSlot < referencedSlots.length; localSlot++) {
       const parentSlot = referencedSlots[localSlot];
       if (parentSlot === undefined || parentSlot < parent.plan.placeholderCount) continue;
-      if (parentSlot === parent.plan.clockSlot) continue;
+      if (parentSlot === parent.plan.clockSlot || ftsSlots?.has(parentSlot) === true) continue;
       initLocals.push(localSlot);
       if (parent.isPendingInitPlan(parentSlot)) {
         this.#pendingInitSlotSet.add(localSlot);

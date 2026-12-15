@@ -2293,6 +2293,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // R92 cases: indexed point-lookup build side skips non-unique-key CROSS JOIN probes.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = (SELECT id FROM t) AND c.id = 999) WHERE id = 1 RETURNING v",
+      // R93 cases: multi-key IN lookup and multi-conjunct scan do not suppress runtime errors.
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND c.id IN (998, 999)) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = (SELECT id FROM t) AND c.id IN (998, 999)) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = 10 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v = 10 AND 1 / (b.id - 1) = 1 AND c.id = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2484,6 +2489,36 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         true,
         "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t t2 WHERE FALSE ORDER BY 1) RETURNING v",
       ],
+      // R93 cases: COUNT(*) over DISTINCT/ORDER BY/GROUP BY/OFFSET, EXISTS with OFFSET/GROUP BY,
+      // and reversed FROM order with point lookup.
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT DISTINCT 1 / 0 AS x FROM t WHERE FALSE) u) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE ORDER BY 1) u) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE GROUP BY 1) u) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT 1 / 0 AS x FROM t WHERE FALSE OFFSET 1) u) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t t2 WHERE FALSE GROUP BY 1) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t t2 WHERE FALSE OFFSET 1) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t c CROSS JOIN t b WHERE b.v = (SELECT 10) AND b.id = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
     ] as const) {
       await pg.exec(
         `DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE SEQUENCE s; INSERT INTO t VALUES (1, 10)${twoRows ? ", (2, 1)" : ""};`,
@@ -2574,6 +2609,21 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         expect(minnowAfter, `${paramSql} (persisted)`).toEqual(pgAfter);
       } finally {
         await db.close();
+      }
+    }
+    // R93: parameterized FTS initPlan preserves remapped ftsParameters.
+    {
+      const ftsDb = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        await ftsDb.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, a TEXT)");
+        await ftsDb.execute("INSERT INTO docs VALUES (1, 'alpha'), (2, 'beta')");
+        const res = await ftsDb.execute(
+          "SELECT (SELECT id FROM docs ORDER BY BM25(a) AGAINST $1 DESC LIMIT 1) AS id",
+          ["beta"],
+        );
+        expect(resultCell(res, 0, 0)).toBe(2);
+      } finally {
+        await ftsDb.close();
       }
     }
   }, 60_000);

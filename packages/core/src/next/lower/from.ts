@@ -2778,13 +2778,13 @@ function isSimpleScanPipeline(rel: Rel): boolean {
   }
 }
 
-/** True when `rel` is an indexed point-lookup (`keyLookup`), optionally wrapped in filter/project. */
-function isKeyLookupRel(rel: Rel): boolean {
+/** True when `rel` is a single-key indexed point-lookup (`keyLookup` with 1 key and no arrayKeys). */
+function isSinglePointLookupRel(rel: Rel): boolean {
   let cur: Rel = rel;
   for (;;) {
     switch (cur.op) {
       case "keyLookup":
-        return true;
+        return cur.keys.length === 1 && cur.arrayKeys === undefined;
       case "filter":
       case "project":
         cur = cur.input;
@@ -2793,6 +2793,38 @@ function isKeyLookupRel(rel: Rel): boolean {
         return false;
     }
   }
+}
+
+/** Count of top-level AND conjuncts across a scan/filter/project pipeline. */
+function filterConjunctCount(rel: Rel): number {
+  const countExpr = (expr: ScalarExpr): number =>
+    expr.op === "and" ? expr.args.reduce((acc, arg) => acc + countExpr(arg), 0) : 1;
+  let total = 0;
+  let cur: Rel = rel;
+  for (;;) {
+    if (cur.op === "scan") {
+      if (cur.filter !== null) total += countExpr(cur.filter);
+      return total;
+    }
+    if (cur.op === "filter") {
+      total += countExpr(cur.predicate);
+      cur = cur.input;
+      continue;
+    }
+    if (cur.op === "project") {
+      cur = cur.input;
+      continue;
+    }
+    return total;
+  }
+}
+
+function minSourceOf(sources: ReadonlySet<number>): number {
+  let min = Infinity;
+  for (const s of sources) {
+    if (s < min) min = s;
+  }
+  return min;
 }
 
 /**
@@ -2883,9 +2915,10 @@ function joinUnits(
     (kind === "inner" || kind === "semi") &&
     ((keys.length > 0 && isSimpleSafeProbeRel(left.rel, initSlots)) ||
       hasSameConjunctVolatileInit(left.rel, initSlots) ||
-      (isKeyLookupRel(right.rel) &&
+      (isSinglePointLookupRel(right.rel) &&
         isSimpleScanPipeline(left.rel) &&
-        !hasDirectUniqueEqFilter(left.rel, builder)));
+        (minSourceOf(right.sources) < minSourceOf(left.sources) ||
+          (filterConjunctCount(left.rel) <= 1 && !hasDirectUniqueEqFilter(left.rel, builder)))));
   return {
     rel: {
       op: "join",
@@ -3225,10 +3258,10 @@ function orderInner(
     }
     covered.sort((a, b) => a.position - b.position);
     const conditions = covered.map((item) => item.conjunct.typed);
-    // Prefer placing an indexed point-lookup or non-volatile peer on build (IR `right`) when
-    // paired with a scan/volatile+initPlan probe so an empty peer skips probing; else smaller rows.
-    const accLookup = isKeyLookupRel(acc.rel);
-    const unitLookup = isKeyLookupRel(unit.rel);
+    // Prefer placing a single-key indexed point-lookup or non-volatile peer on build (IR `right`)
+    // when paired with a scan/volatile+initPlan probe so an empty peer skips probing; else smaller.
+    const accLookup = isSinglePointLookupRel(acc.rel);
+    const unitLookup = isSinglePointLookupRel(unit.rel);
     const accVolInit = hasSameConjunctVolatileInit(acc.rel, initSlots);
     const unitVolInit = hasSameConjunctVolatileInit(unit.rel, initSlots);
     const rightIsUnit =

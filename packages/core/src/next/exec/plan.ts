@@ -1093,7 +1093,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const compilation = { parameters: plan.parameters, resolveCall };
 
   const compiledInitPlans = plan.initPlans.map((entry) => {
-    const referencedSlots = collectRelParamSlots(entry.plan).sort((a, b) => a - b);
+    const referencedSet = new Set(collectRelParamSlots(entry.plan));
+    if (plan.ftsParameters !== undefined) {
+      for (const mapping of plan.ftsParameters) {
+        if (referencedSet.has(mapping.slot)) referencedSet.add(mapping.source);
+      }
+    }
+    const referencedSlots = [...referencedSet].sort((a, b) => a - b);
     const slotMap = new Map<number, number>();
     for (let i = 0; i < referencedSlots.length; i++) {
       const parentSlot = at(referencedSlots, i);
@@ -1107,12 +1113,21 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       if (parentSlot < plan.placeholderCount) subPlaceholderCount++;
     }
     const subClockSlot = plan.clockSlot !== null ? (slotMap.get(plan.clockSlot) ?? null) : null;
+    const subFtsParameters = plan.ftsParameters
+      ?.filter((mapping) => slotMap.has(mapping.slot))
+      .map((mapping) => ({
+        source: slotMap.get(mapping.source) ?? mapping.source,
+        slot: slotMap.get(mapping.slot) ?? mapping.slot,
+      }));
     const subPlan: PhysicalPlan = {
       root: remappedRoot,
       columns: entry.plan.output,
       parameters: subParameters,
       placeholderCount: subPlaceholderCount,
       clockSlot: subClockSlot,
+      ...(subFtsParameters && subFtsParameters.length > 0
+        ? { ftsParameters: subFtsParameters }
+        : {}),
       initPlans: [],
       catalogVersion: plan.catalogVersion,
       volatile: plan.volatile,
@@ -7045,10 +7060,18 @@ function runPureConstantValidation(
     }
   };
 
+  const isExistsMarkRight = (node: Extract<Rel, { op: "join" }>): boolean => {
+    if (node.kind !== "mark" || node.residual !== null) return false;
+    if (node.right.op !== "project" || node.right.exprs.length !== 1) return false;
+    const only = node.right.exprs[0];
+    return only?.op === "literal";
+  };
+
   const walkRel = (
     node: Rel,
     owner: QueryRuntime,
     usedCols: ReadonlySet<number> | null = null,
+    inExists = false,
   ): void => {
     switch (node.op) {
       case "scan":
@@ -7071,11 +7094,11 @@ function runPureConstantValidation(
       case "filter": {
         foldExpr(node.predicate, owner);
         if (usedCols === null) {
-          walkRel(node.input, owner, null);
+          walkRel(node.input, owner, null, inExists);
         } else {
           const childUsed = new Set(usedCols);
           collectExprColumns(node.predicate, childUsed);
-          walkRel(node.input, owner, childUsed);
+          walkRel(node.input, owner, childUsed, inExists);
         }
         return;
       }
@@ -7087,7 +7110,7 @@ function runPureConstantValidation(
           foldExpr(expr, owner);
           collectExprColumns(expr, childUsed);
         }
-        walkRel(node.input, owner, childUsed);
+        walkRel(node.input, owner, childUsed, inExists);
         return;
       }
       case "values":
@@ -7103,12 +7126,12 @@ function runPureConstantValidation(
         for (const k of node.rightKeys) foldExpr(k, owner);
         if (node.filter !== undefined && node.filter !== null) foldExpr(node.filter, owner);
         if (node.residual !== null) foldExpr(node.residual, owner);
-        walkRel(node.left, owner, null);
-        walkRel(node.right, owner, null);
+        walkRel(node.left, owner, null, false);
+        walkRel(node.right, owner, null, isExistsMarkRight(node));
         return;
       case "aggregate":
-        if (usedCols !== null && usedCols.size === 0 && node.aggregates.length === 0) {
-          walkRel(node.input, owner, usedCols);
+        if (inExists && usedCols !== null && usedCols.size === 0 && node.aggregates.length === 0) {
+          walkRel(node.input, owner, usedCols, true);
           return;
         }
         for (const agg of node.aggregates) {
@@ -7116,20 +7139,25 @@ function runPureConstantValidation(
           if (agg.filter !== null) foldExpr(agg.filter, owner);
           for (const s of agg.orderBy) foldExpr(s.expr, owner);
         }
-        walkRel(node.input, owner, null);
+        walkRel(node.input, owner, null, false);
         return;
       case "sort": {
-        if (usedCols !== null && usedCols.size === 0) {
-          walkRel(node.input, owner, usedCols);
+        if (inExists && node.offset !== null) {
+          for (const k of node.keys) foldExpr(k.expr, owner);
+          walkRel(node.input, owner, null, false);
+          return;
+        }
+        if (inExists && usedCols !== null && usedCols.size === 0) {
+          walkRel(node.input, owner, usedCols, true);
           return;
         }
         for (const k of node.keys) foldExpr(k.expr, owner);
         if (usedCols === null) {
-          walkRel(node.input, owner, null);
+          walkRel(node.input, owner, null, false);
         } else {
           const childUsed = new Set(usedCols);
           for (const k of node.keys) collectExprColumns(k.expr, childUsed);
-          walkRel(node.input, owner, childUsed);
+          walkRel(node.input, owner, childUsed, false);
         }
         return;
       }
@@ -7142,20 +7170,25 @@ function runPureConstantValidation(
             if (w.frame.end.offset !== null) foldExpr(w.frame.end.offset, owner);
           }
         }
-        walkRel(node.input, owner, null);
+        walkRel(node.input, owner, null, false);
         return;
       case "apply":
         for (const b of node.bindings) foldExpr(b.expr, owner);
         if (node.quantified !== null) foldExpr(node.quantified.test, owner);
-        walkRel(node.outer, owner, null);
-        walkRel(node.inner, owner, node.mode === "exists" ? new Set<number>() : null);
+        walkRel(node.outer, owner, null, false);
+        walkRel(
+          node.inner,
+          owner,
+          node.mode === "exists" ? new Set<number>() : null,
+          node.mode === "exists",
+        );
         return;
       case "recursive":
-        walkRel(node.base, owner, null);
-        walkRel(node.step, owner, null);
+        walkRel(node.base, owner, null, false);
+        walkRel(node.step, owner, null, false);
         return;
       case "modify":
-        walkRel(node.input, owner, null);
+        walkRel(node.input, owner, null, false);
         if (node.returning !== null) {
           for (const e of node.returning) foldExpr(e, owner);
         }
@@ -7173,22 +7206,32 @@ function runPureConstantValidation(
         }
         return;
       case "limit":
-        walkRel(node.input, owner, usedCols);
+        if (inExists && node.offset !== null) {
+          walkRel(node.input, owner, null, false);
+          return;
+        }
+        walkRel(node.input, owner, usedCols, inExists);
         return;
       case "distinct":
-        walkRel(node.input, owner, usedCols !== null && usedCols.size === 0 ? usedCols : null);
+        walkRel(
+          node.input,
+          owner,
+          inExists && usedCols !== null && usedCols.size === 0 ? usedCols : null,
+          inExists,
+        );
         return;
       case "fts":
         for (const call of node.calls) foldExpr(call.query, owner);
-        walkRel(node.input, owner, null);
+        walkRel(node.input, owner, null, false);
         return;
       case "series":
       case "fetch":
-        walkRel(node.input, owner, null);
+        walkRel(node.input, owner, null, false);
         return;
       case "setOp": {
-        const childUsed = node.kind === "union" && node.all ? usedCols : null;
-        for (const inp of node.inputs) walkRel(inp, owner, childUsed);
+        const isUnionAll = node.kind === "union" && node.all;
+        const childUsed = isUnionAll ? usedCols : null;
+        for (const inp of node.inputs) walkRel(inp, owner, childUsed, isUnionAll && inExists);
         return;
       }
       default:

@@ -408,14 +408,31 @@ export class ProjectOperator implements Operator {
     }
     if (this.progress?.host) this.#context.arena.retireVarlen();
     if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
+    let evalStart = 0;
+    const canResumeFrom = (from: number, to: number): boolean => {
+      if (this.#sequenceAttempt !== null || this.progress?.host !== undefined) return false;
+      for (let k = from; k < to; k++) {
+        const col = this.#columns[k];
+        if (col === undefined) return false;
+        if (col.form !== "constant" && (col.form !== "flat" || col.data.layout === "varlen")) {
+          return false;
+        }
+      }
+      return true;
+    };
     try {
-      this.#evaluate(batch);
+      this.#evaluate(batch, 0);
     } catch (error) {
       if (
         (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) ||
         error instanceof PendingSequenceError
       ) {
-        this.#context.arena.retireVarlen();
+        if (error instanceof DeferredInitPlanError && canResumeFrom(evalStart, this.#evalIndex)) {
+          evalStart = this.#evalIndex;
+        } else {
+          evalStart = 0;
+          this.#context.arena.retireVarlen();
+        }
         const resolve = this.#context.resolveInitPlan;
         this.#pending = (async () => {
           let next: DeferredInitPlanError | PendingSequenceError = error;
@@ -428,7 +445,7 @@ export class ProjectOperator implements Operator {
             }
             this.#check();
             try {
-              this.#evaluate(batch);
+              this.#evaluate(batch, evalStart);
               const delivered = this.#deliver(batch, transfer);
               if (delivered === "blocked") await this.#hold.ready(this.downstream);
               return;
@@ -437,7 +454,15 @@ export class ProjectOperator implements Operator {
                 (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
                 retryError instanceof PendingSequenceError
               ) {
-                this.#context.arena.retireVarlen();
+                if (
+                  retryError instanceof DeferredInitPlanError &&
+                  canResumeFrom(evalStart, this.#evalIndex)
+                ) {
+                  evalStart = this.#evalIndex;
+                } else {
+                  evalStart = 0;
+                  this.#context.arena.retireVarlen();
+                }
                 next = retryError;
                 continue;
               }
@@ -488,8 +513,10 @@ export class ProjectOperator implements Operator {
     }
     return this.#deliver(batch, transfer);
   }
-  #evaluate(batch: Batch): void {
-    for (let c = 0; c < this.#exprs.length; c++) {
+  #evalIndex = 0;
+  #evaluate(batch: Batch, start = 0): void {
+    for (let c = start; c < this.#exprs.length; c++) {
+      this.#evalIndex = c;
       const expr = this.#exprs[c];
       if (expr !== undefined) this.#columns[c] = expr.evaluate(batch, batch.selection);
     }
