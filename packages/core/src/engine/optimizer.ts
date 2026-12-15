@@ -1040,7 +1040,20 @@ function runJoinScopeAndCorrelation(
       predicate.right = rewriteLocal(predicate.right);
     }
     block.groupBy = block.groupBy.map(rewriteLocal);
-    for (const order of block.orderBy) order.expression = rewriteLocal(order.expression);
+    const orderOutputAliases = new Set(block.select.map((item) => item.alias));
+    for (const order of block.orderBy) {
+      const expr = order.expression;
+      if (
+        isResolvedOrderTarget(expr) ||
+        (expr.kind === "column" &&
+          (identifierSource(expr)?.parts.length === 1 ||
+            (identifierSource(expr) === undefined && !expr.reference.includes("."))) &&
+          orderOutputAliases.has(expr.reference))
+      ) {
+        continue;
+      }
+      order.expression = rewriteLocal(expr);
+    }
     let commaWindowStart = -1;
     for (let i = 0; i < block.joins.length; i++) {
       const join = block.joins[i];
@@ -1204,6 +1217,7 @@ function optimizeBlock(
   );
   const optimizeExpressionBlock = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
+      if (deferUnresolvedQuotedDotted(expression.block, nextCorrelationAlias)) return;
       optimizeBlock(
         expression.block,
         nextCorrelationAlias,
@@ -3057,6 +3071,7 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           (join.derived === undefined || !blockHasStatementScopedCall(join.derived)),
       );
     if (canFloorProbes) nextAlias.probeJoinFloor = block.joins.length;
+    let deferredGroupedSelect = false;
     for (const item of block.select) {
       if (!expressionHasActiveCorrelatedSubquery(item.expression, nextAlias)) continue;
       if (grouped) {
@@ -3092,6 +3107,34 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           }
           return owner;
         };
+        const normalizeGroupExpr = (expr: Expression): Expression => {
+          if (singleAlias === undefined) return expr;
+          if (expr.kind === "column") {
+            const idSrc = identifierSource(expr);
+            let colName: string | undefined;
+            if (idSrc !== undefined) {
+              const [first, second] = idSrc.parts;
+              if (idSrc.parts.length === 1 && first !== undefined) colName = first;
+              else if (idSrc.parts.length === 2 && first === singleAlias && second !== undefined) {
+                colName = second;
+              }
+            } else if (rowFieldSource(expr) === undefined) {
+              const dot = expr.reference.indexOf(".");
+              if (dot === -1) colName = expr.reference;
+              else if (expr.reference.slice(0, dot) === singleAlias) {
+                colName = expr.reference.slice(dot + 1);
+              }
+            }
+            if (colName !== undefined) {
+              const normalized: Expression = { kind: "column", reference: colName };
+              if (colName.includes(".")) rememberIdentifierSource(normalized, [colName], [true]);
+              return normalized;
+            }
+            return expr;
+          }
+          return mapChildExpressions(expr, normalizeGroupExpr);
+        };
+        const groupedExprIdentities = new Set<string>();
         const groupedKeys = new Set<string>();
         const addGroupKey = (qualifier: string | undefined, colName: string): void => {
           if (qualifier === undefined) {
@@ -3104,6 +3147,10 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           }
         };
         for (const group of block.groupBy) {
+          groupedExprIdentities.add(encodeQueryIdentity(group));
+          if (singleAlias !== undefined) {
+            groupedExprIdentities.add(encodeQueryIdentity(normalizeGroupExpr(group)));
+          }
           if (group.kind !== "column") continue;
           const field = rowFieldSource(group);
           if (field !== undefined) {
@@ -3127,7 +3174,17 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           if (dot === -1) addGroupKey(undefined, group.reference);
           else addGroupKey(group.reference.slice(0, dot), group.reference.slice(dot + 1));
         }
-        const outerReferences = correlatedOuterReferencesStructured(item.expression, nextAlias);
+        const isGroupedExpr = (expr: Expression): boolean =>
+          groupedExprIdentities.has(encodeQueryIdentity(expr)) ||
+          (singleAlias !== undefined &&
+            groupedExprIdentities.has(encodeQueryIdentity(normalizeGroupExpr(expr))));
+        const outerReferences = correlatedOuterReferencesStructured(
+          item.expression,
+          nextAlias,
+          [],
+          isGroupedExpr,
+        );
+        let deferredForCatalogPk = false;
         for (const ref of outerReferences) {
           let qualifier: string | undefined;
           let colName: string;
@@ -3156,6 +3213,10 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           }
           const refKey = qualifier === undefined ? `1\0${colName}` : `2\0${qualifier}\0${colName}`;
           if (groupedKeys.has(refKey)) continue;
+          if (!allSourcesKnown && declaredTypesActive() && !nextAlias.resolvedNames) {
+            deferredForCatalogPk = true;
+            break;
+          }
           if (qualifier !== undefined) {
             if (sourceByAlias.has(qualifier)) {
               const cols = sourceColsMap.get(qualifier);
@@ -3173,6 +3234,10 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           }
           throw new TypeError(`Correlated subquery column must appear in GROUP BY: ${colName}`);
         }
+        if (deferredForCatalogPk) {
+          deferredGroupedSelect = true;
+          continue;
+        }
       }
       const prevLeaves = nextAlias.rewrittenGroupedLeaves;
       const rewrittenLeaves: Expression[] = [];
@@ -3189,7 +3254,7 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
         for (const leaf of rewrittenLeaves) block.groupBy.push(clonePlanTree(leaf));
       }
     }
-    assertNoCorrelation(block, deferScopedJoinOn);
+    assertNoCorrelation(block, deferScopedJoinOn, deferredGroupedSelect);
   } finally {
     nextAlias.probeJoinFloor = outerFloor;
   }
@@ -3262,6 +3327,7 @@ function correlatedOuterReferencesStructured(
   expression: Expression,
   nextAlias: NextAlias,
   references: StructuredOuterRef[] = [],
+  isGroupedExpr?: (expr: Expression) => boolean,
 ): StructuredOuterRef[] {
   if (
     (expression.kind === "subquery" || expression.kind === "exists") &&
@@ -3281,6 +3347,7 @@ function correlatedOuterReferencesStructured(
     blockReferencesOutside(expression.right.block)
   ) {
     const collectProbeColumns = (node: Expression): void => {
+      if (isGroupedExpr?.(node) === true) return;
       if (node.kind === "column") {
         references.push(structuredRefOf(node));
         return;
@@ -3291,7 +3358,7 @@ function correlatedOuterReferencesStructured(
     collectProbeColumns(expression.left);
   }
   for (const child of childExpressions(expression)) {
-    correlatedOuterReferencesStructured(child, nextAlias, references);
+    correlatedOuterReferencesStructured(child, nextAlias, references, isGroupedExpr);
   }
   return references;
 }
@@ -15549,7 +15616,7 @@ function probeSafeExpression(
       return (
         declaredTypesActive() &&
         activeSubqueries?.has(expression.block) !== true &&
-        !blockHasUnresolvedQuotedDottedRef(expression.block) &&
+        !blockNeedsCatalogDeferral(expression.block) &&
         !blockReferencesOutside(expression.block) &&
         !blockHasStatementScopedCall(expression.block)
       );
@@ -15875,12 +15942,12 @@ function blockHasUnresolvedNestedAggSubquery(block: CompiledQuery): boolean {
   return checkBlock(block);
 }
 
+function blockNeedsCatalogDeferral(block: CompiledQuery): boolean {
+  return blockHasUnresolvedQuotedDottedRef(block) || blockHasUnresolvedNestedAggSubquery(block);
+}
+
 function deferUnresolvedQuotedDotted(block: CompiledQuery, nextAlias: NextAlias): boolean {
-  return (
-    declaredTypesActive() &&
-    !nextAlias.resolvedNames &&
-    (blockHasUnresolvedQuotedDottedRef(block) || blockHasUnresolvedNestedAggSubquery(block))
-  );
+  return declaredTypesActive() && !nextAlias.resolvedNames && blockNeedsCatalogDeferral(block);
 }
 
 export function blockReferencesOutside(block: CompiledQuery): boolean {
@@ -16308,7 +16375,8 @@ function collectOutsideReferences(
     if (isResolvedOrderTarget(expr)) continue;
     if (
       expr.kind === "column" &&
-      identifierSource(expr)?.parts.length === 1 &&
+      (identifierSource(expr)?.parts.length === 1 ||
+        (identifierSource(expr) === undefined && !expr.reference.includes("."))) &&
       block.select.some((item) => item.alias === expr.reference)
     ) {
       continue;
@@ -16775,14 +16843,18 @@ function rejectCorrelatedLimitOffset(
   }
 }
 
-function assertNoCorrelation(block: CompiledQuery, deferScopedJoinOn = false): void {
+function assertNoCorrelation(
+  block: CompiledQuery,
+  deferScopedJoinOn = false,
+  deferGroupedSelect = false,
+): void {
   const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
-  const visit = (expression: Expression): void => {
+  const visit = (expression: Expression, inSelect = false): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
       if (
-        deferScopedJoinOn &&
         declaredTypesActive() &&
-        blockHasUnresolvedQuotedDottedRef(expression.block)
+        ((deferScopedJoinOn && blockNeedsCatalogDeferral(expression.block)) ||
+          (inSelect && deferGroupedSelect))
       ) {
         return;
       }
@@ -16795,9 +16867,9 @@ function assertNoCorrelation(block: CompiledQuery, deferScopedJoinOn = false): v
       }
       return;
     }
-    for (const child of childExpressions(expression)) visit(child);
+    for (const child of childExpressions(expression)) visit(child, inSelect);
   };
-  for (const item of block.select) visit(item.expression);
+  for (const item of block.select) visit(item.expression, true);
   for (const predicate of [...block.predicates, ...block.having]) {
     visit(predicate.left);
     visit(predicate.right);
@@ -16932,8 +17004,7 @@ function rewriteForInner(
 ): Expression | undefined {
   if (expression.kind === "literal") return expression;
   if (expression.kind === "subquery") {
-    return blockHasUnresolvedQuotedDottedRef(expression.block) ||
-      blockReferencesOutside(expression.block)
+    return blockNeedsCatalogDeferral(expression.block) || blockReferencesOutside(expression.block)
       ? undefined
       : expression;
   }
@@ -17026,8 +17097,7 @@ function rewriteForInner(
   // An EXISTS block (the only remaining kind) is self-contained unless it still carries a
   // deferred or correlated outer reference.
   return expression.kind === "exists" &&
-    (blockHasUnresolvedQuotedDottedRef(expression.block) ||
-      blockReferencesOutside(expression.block))
+    (blockNeedsCatalogDeferral(expression.block) || blockReferencesOutside(expression.block))
     ? undefined
     : expression;
 }

@@ -6070,6 +6070,24 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT id IN (SELECT i.x FROM (VALUES (1), (2)) i(x) WHERE i.x = o.id), count(*) FROM (VALUES (1, 1), (1, 2)) o(id, n) GROUP BY id ORDER BY 1",
         "SELECT (SELECT id FROM (SELECT 42 AS id) i), count(*) FROM (VALUES (1), (1)) o(id) GROUP BY ROLLUP(id)",
         "SELECT (SELECT max(id) FROM qv), count(*) FROM (VALUES (1), (1)) o(id) GROUP BY ROLLUP(id)",
+        // 25. Deferred nested-agg subqueries, grouped quantified expr/PK probes, normalized hidden ROLLUP
+        // sort expressions, dotted aliases with hidden ROLLUP sorts, qualified ORDER BY alias collision,
+        // single-set GROUPING SETS ORDER BY/LIMIT, and independent subqueries with ORDER BY output alias
+        "SELECT (SELECT max((SELECT count(*) FROM qk j WHERE j.k = o.id) + i.k) FROM (VALUES (1), (2)) i(k)) FROM (VALUES (1), (7)) o(id) ORDER BY 1",
+        'SELECT (SELECT max((SELECT min(v) FROM qv WHERE k = o.id)) FILTER (WHERE x > 0) FROM (SELECT 1 AS x) i) FROM (VALUES (2, 7), (7, 2)) o(id, "o.id") ORDER BY 1',
+        "SELECT n + 1 IN (SELECT i.x FROM (VALUES (1), (2)) i(x) WHERE i.x = o.id), count(*) FROM (VALUES (1, 0), (1, 0), (1, 2)) o(id, n) GROUP BY id, n + 1 ORDER BY 1, 2",
+        "SELECT k IN (SELECT j.k FROM qv j WHERE j.k = o.id), count(*) FROM qv o GROUP BY id ORDER BY 1, 2",
+        "SELECT count(*) AS id FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(o.id + 1) ORDER BY id + 1 DESC LIMIT 1",
+        "SELECT count(*) FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(id + 1) ORDER BY o.id + 1",
+        "SELECT count(*) AS id FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(id) ORDER BY o.id LIMIT 1",
+        "SELECT count(*) AS id FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(id) ORDER BY id LIMIT 1",
+        'SELECT count(*) AS "x.y" FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(id) ORDER BY id',
+        'SELECT count(*) AS "o.id" FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(id) ORDER BY o.id DESC LIMIT 1',
+        'SELECT count(*) AS "a.b" FROM (VALUES (1, 5), (1, 7), (3, 1)) o(id, n) GROUP BY ROLLUP(id) ORDER BY sum(n)',
+        'SELECT id AS "a.b", count(*) AS "a.b" FROM (VALUES (1, 5), (1, 7), (3, 1)) o(id, n) GROUP BY ROLLUP(id) ORDER BY sum(n), "a.b"',
+        "SELECT o.id, EXISTS (SELECT 2 AS id ORDER BY id), count(*) FROM (VALUES (1), (1), (3)) o(id) GROUP BY ROLLUP(o.id) ORDER BY 1",
+        "SELECT o.id, (SELECT 2 AS id ORDER BY id), count(*) FROM qu o GROUP BY CUBE(o.id) ORDER BY 1",
+        "SELECT id, count(*) FROM (VALUES (1), (1), (3)) o(id) GROUP BY GROUPING SETS ((id)) ORDER BY id DESC LIMIT 1",
       ];
       for (const sql of queries) {
         await runPair(sql);

@@ -15187,6 +15187,15 @@ function desugarGroupingSets(
     signatureOf(normalizeGroupingExpr(expression, singleAlias));
   const universe = new Set(sets.flat().map(signatureOf));
   const universeNormalized = new Set(sets.flat().map(sigOfNormalized));
+  const universeExprBySig = new Map<string, Expression>();
+  for (const expr of sets.flat()) {
+    const raw = signatureOf(expr);
+    if (!universeExprBySig.has(raw)) universeExprBySig.set(raw, expr);
+    if (singleAlias !== undefined) {
+      const norm = sigOfNormalized(expr);
+      if (!universeExprBySig.has(norm)) universeExprBySig.set(norm, expr);
+    }
+  }
   const lookupCols = columnsOf ?? ((): undefined => undefined);
   const subqueryReferencesRolledUp = (
     expression: Expression,
@@ -15206,13 +15215,16 @@ function desugarGroupingSets(
           for (const c of cols) localCols.add(c);
         }
       }
-      const checkExpr = (node: Expression): boolean => {
+      const subOutputAliases = new Set(sub.select.map((item) => item.alias));
+      const checkExpr = (node: Expression, allowOutputAlias = false): boolean => {
         if (node.kind === "column") {
+          if (allowOutputAlias && isResolvedOrderTarget(node)) return false;
           const colParts = columnExprParts(node);
           if (colParts?.qualifier !== undefined) {
             if (localAliases.has(colParts.qualifier)) return false;
-          } else if (colParts !== undefined && localCols.has(colParts.column)) {
-            return false;
+          } else if (colParts !== undefined) {
+            if (localCols.has(colParts.column)) return false;
+            if (allowOutputAlias && subOutputAliases.has(colParts.column)) return false;
           }
           const sig = sigOfNormalized(node);
           return universeNormalized.has(sig) && !setNorm.has(sig);
@@ -15220,13 +15232,13 @@ function desugarGroupingSets(
         if (node.kind === "subquery" || node.kind === "exists") {
           return checkBlock(node.block, localAliases, localCols);
         }
-        return childExpressions(node).some(checkExpr);
+        return childExpressions(node).some((child) => checkExpr(child, false));
       };
       for (const item of sub.select) if (checkExpr(item.expression)) return true;
       for (const p of sub.predicates) if (checkExpr(p.left) || checkExpr(p.right)) return true;
       for (const p of sub.having) if (checkExpr(p.left) || checkExpr(p.right)) return true;
       for (const g of sub.groupBy) if (checkExpr(g)) return true;
-      for (const o of sub.orderBy) if (checkExpr(o.expression)) return true;
+      for (const o of sub.orderBy) if (checkExpr(o.expression, true)) return true;
       for (const j of sub.joins) {
         if (checkExpr(j.left) || checkExpr(j.right) || (j.on !== undefined && checkExpr(j.on)))
           return true;
@@ -15296,8 +15308,12 @@ function desugarGroupingSets(
         (normSig !== undefined && universeNormalized.has(normSig)) ||
         isAggregateCall(expr))
     ) {
+      const canonical =
+        universeExprBySig.get(rawSig) ??
+        (normSig !== undefined ? universeExprBySig.get(normSig) : undefined) ??
+        expr;
       const alias = mint("order", hiddenOrderItems.length + 1);
-      hiddenOrderItems.push({ alias, expression: copyLowered(expr) });
+      hiddenOrderItems.push({ alias, expression: copyLowered(canonical) });
       selectByExpr.set(rawSig, alias);
       if (normSig !== undefined) selectByExpr.set(normSig, alias);
       const rewritten: Expression = { kind: "column", reference: alias };
@@ -15318,9 +15334,10 @@ function desugarGroupingSets(
   const visibleInner = hasHiddenOrder
     ? blockParts.select.map((item, index) => {
         const renamed = item.alias.includes(".");
-        const mapped = rowSelectItem(item, {
-          alias: renamed ? mint("order visible", index + 1) : item.alias,
-        });
+        const innerAlias = renamed ? mint("order visible", index + 1) : item.alias;
+        const mapped = renamed
+          ? rowSelectItem(item, { alias: innerAlias }, innerAlias)
+          : rowSelectItem(item, { alias: innerAlias });
         if (renamed) {
           const sep = item.alias.indexOf(NUL);
           orderVisibleAliases.set(mapped, sep > 0 ? item.alias.slice(0, sep) : item.alias);
@@ -15328,6 +15345,14 @@ function desugarGroupingSets(
         return mapped;
       })
     : blockParts.select;
+  const aliasIndices = new Map<string, number[]>();
+  blockParts.select.forEach((item, index) => {
+    const sep = item.alias.indexOf(NUL);
+    const baseName = sep > 0 ? item.alias.slice(0, sep) : item.alias;
+    const list = aliasIndices.get(baseName);
+    if (list !== undefined) list.push(index);
+    else aliasIndices.set(baseName, [index]);
+  });
   const visibleAliasMap = hasHiddenOrder
     ? new Map(
         blockParts.select.map(
@@ -15335,9 +15360,30 @@ function desugarGroupingSets(
         ),
       )
     : undefined;
-  const remapVisibleOrderExpr = (expr: Expression): Expression => {
+  const remapVisibleOrderExpr = (expr: Expression, isTopLevel: boolean): Expression => {
     if (visibleAliasMap === undefined) return expr;
     if (expr.kind === "column") {
+      if (isTopLevel && !isResolvedOrderTarget(expr)) {
+        const colParts = columnExprParts(expr);
+        if (colParts !== undefined && colParts.qualifier === undefined) {
+          const indices = aliasIndices.get(colParts.column);
+          if (indices !== undefined && indices.length > 1) {
+            const firstItem = blockParts.select[indices[0] ?? 0];
+            if (firstItem !== undefined) {
+              const firstSig = signatureOf(firstItem.expression);
+              const allSame = indices.every((idx) => {
+                const candidateItem = blockParts.select[idx];
+                return (
+                  candidateItem !== undefined && signatureOf(candidateItem.expression) === firstSig
+                );
+              });
+              if (!allSame) {
+                throw new TypeError(`ORDER BY "${colParts.column}" is ambiguous`);
+              }
+            }
+          }
+        }
+      }
       const mapped = visibleAliasMap.get(expr.reference);
       if (mapped !== undefined && mapped !== expr.reference) {
         const rewritten: Expression = { kind: "column", reference: mapped };
@@ -15347,13 +15393,13 @@ function desugarGroupingSets(
       return expr;
     }
     if (expr.kind === "subquery" || expr.kind === "exists") return expr;
-    return mapChildExpressions(expr, remapVisibleOrderExpr);
+    return mapChildExpressions(expr, (child) => remapVisibleOrderExpr(child, false));
   };
   const unionOrderBy =
     visibleAliasMap !== undefined
       ? rewrittenOrderBy.map((order) => ({
           ...order,
-          expression: remapVisibleOrderExpr(order.expression),
+          expression: remapVisibleOrderExpr(order.expression, true),
         }))
       : rewrittenOrderBy;
   const memberSelectTemplate = [...visibleInner, ...hiddenOrderItems];
@@ -15443,11 +15489,19 @@ function desugarGroupingSets(
     return assembleSelectBlock(
       {
         ...blockParts,
-        sql: "(grouping set)",
+        sql: sets.length === 1 ? parts.sql : "(grouping set)",
         select,
         having: copyLowered(blockParts.having),
         groupBy: copyLowered(set),
-        orderBy: [],
+        orderBy: sets.length === 1 ? parts.orderBy : [],
+        ...(sets.length === 1
+          ? {
+              ...(limit === undefined ? {} : { limit }),
+              ...(offset === undefined ? {} : { offset }),
+              ...(limitParameter === undefined ? {} : { limitParameter }),
+              ...(offsetParameter === undefined ? {} : { offsetParameter }),
+            }
+          : {}),
       },
       nextSequence,
     );
@@ -15468,11 +15522,8 @@ function desugarGroupingSets(
     nextSequence,
   );
   if (!hasHiddenOrder) return compound;
-  const source = derivedTableSource(compound, mint("ordered"), nextSequence);
   return {
-    sql: parts.sql,
-    base: source,
-    joins: [],
+    ...compound,
     select: blockParts.select.map((item, index) =>
       rowSelectItem(item, {
         expression: {
@@ -15481,10 +15532,6 @@ function desugarGroupingSets(
         } satisfies Expression,
       }),
     ),
-    predicates: [],
-    groupBy: [],
-    having: [],
-    orderBy: [],
   };
 }
 
@@ -15805,9 +15852,23 @@ function unifyGroupedReferences<
       left: respell(predicate.left),
       right: respell(predicate.right),
     })),
-    orderBy: block.orderBy.map((order) =>
-      isOrderAlias(order.expression) ? order : { ...order, expression: respell(order.expression) },
-    ),
+    orderBy: block.orderBy.map((order) => {
+      if (isOrderAlias(order.expression)) return order;
+      if (order.expression.kind === "column") {
+        const origParts = columnExprParts(order.expression);
+        if (origParts?.qualifier !== undefined) {
+          const column = resolve(order.expression);
+          const spelling = column === undefined ? undefined : spellings.get(column);
+          if (spelling !== undefined) {
+            const spellParts = columnExprParts(spelling);
+            if (spellParts?.qualifier === undefined && aliases.has(spellParts?.column ?? "")) {
+              return order;
+            }
+          }
+        }
+      }
+      return { ...order, expression: respell(order.expression) };
+    }),
     ...(block.groupingSets === undefined
       ? {}
       : { groupingSets: chargedSets(block.groupingSets).map((set) => set.map(respell)) }),
