@@ -2284,6 +2284,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.nope = 1) RETURNING v",
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.v = TRUE) RETURNING v",
       "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.v = 'oops') RETURNING v",
+      // R91 cases: foldable FALSE predicates in decorrelated subqueries and runtime errors in
+      // empty CROSS JOIN probes.
+      "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND 1 = 2 AND b.v = 1 / 0) RETURNING v",
+      "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND NOT TRUE AND b.v = 1 / 0) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.v = (SELECT id FROM t) AND c.v = 999) WHERE id = 1 RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE 1 / (b.id - 1) = 1 AND c.v = 999) WHERE id = 1 RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2442,6 +2448,17 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       ],
       [true, "SELECT 1 / 0 AS x FROM t WHERE id = (SELECT nextval('s')::int) LIMIT 0"],
       [false, "VALUES ((SELECT nextval('s'))), (1 / 0)"],
+      // R91 cases: empty CROSS JOIN without initPlan preserves sequence calls, unused EXISTS
+      // projection is not folded, and variable text casts work during volatile constant check.
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.id = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = nextval('s') WHERE EXISTS (SELECT 1 / 0 FROM t t2 WHERE FALSE) RETURNING v",
+      ],
+      [true, "SELECT nextval('s') AS n FROM t WHERE id::text = (SELECT 2::text)"],
     ] as const) {
       await pg.exec(
         `DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE SEQUENCE s; INSERT INTO t VALUES (1, 10)${twoRows ? ", (2, 1)" : ""};`,
@@ -2480,7 +2497,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           expect(minnowErr?.sqlState, volatileSql).toBe(pgErr.code);
         } else {
           expect(minnowErr, volatileSql).toBeUndefined();
-          expect(minnowRows, volatileSql).toEqual(pgRows);
+          const norm = (rows: ReadonlyArray<Record<string, unknown>> | undefined) =>
+            rows?.map((r) =>
+              Object.fromEntries(
+                Object.entries(r).map(([k, v]) => [k, typeof v === "bigint" ? Number(v) : v]),
+              ),
+            );
+          expect(norm(minnowRows), volatileSql).toEqual(norm(pgRows));
         }
         expect(Number(minnowNext[0]?.n), `${volatileSql} (nextval)`).toBe(Number(pgNext[0]?.n));
         expect(minnowAfter, `${volatileSql} (persisted)`).toEqual(pgAfter);

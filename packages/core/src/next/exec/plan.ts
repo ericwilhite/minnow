@@ -1093,26 +1093,41 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const compilation = { parameters: plan.parameters, resolveCall };
 
   const compiledInitPlans = plan.initPlans.map((entry) => {
+    const referencedSlots = collectRelParamSlots(entry.plan).sort((a, b) => a - b);
+    const slotMap = new Map<number, number>();
+    for (let i = 0; i < referencedSlots.length; i++) {
+      const parentSlot = at(referencedSlots, i);
+      slotMap.set(parentSlot, i);
+    }
+    const remappedRoot =
+      referencedSlots.length === 0 ? entry.plan : remapRelParamSlots(entry.plan, slotMap);
+    const subParameters = referencedSlots.map((parentSlot) => at(plan.parameters, parentSlot));
+    let subPlaceholderCount = 0;
+    for (const parentSlot of referencedSlots) {
+      if (parentSlot < plan.placeholderCount) subPlaceholderCount++;
+    }
+    const subClockSlot = plan.clockSlot !== null ? (slotMap.get(plan.clockSlot) ?? null) : null;
     const subPlan: PhysicalPlan = {
-      root: entry.plan,
+      root: remappedRoot,
       columns: entry.plan.output,
-      parameters: plan.parameters,
-      placeholderCount: plan.placeholderCount,
-      clockSlot: plan.clockSlot,
+      parameters: subParameters,
+      placeholderCount: subPlaceholderCount,
+      clockSlot: subClockSlot,
       initPlans: [],
       catalogVersion: plan.catalogVersion,
       volatile: plan.volatile,
     };
     return {
       slot: entry.slot,
+      originalRoot: entry.plan,
       plan: subPlan,
       program: compilePlan(subPlan, options),
-      referencedSlots: collectRelParamSlots(entry.plan),
+      referencedSlots,
     };
   });
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
-    if (relContainsVolatile(init.plan.root, volatileInitSlots)) {
+    if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
       volatileInitSlots.add(init.slot);
     }
   }
@@ -6198,7 +6213,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             runtime.registerPendingInitPlan(
               init.slot,
               () => runInitPlan(runtime, init.plan, init.program, init.slot, init.referencedSlots),
-              init.plan.root,
+              init.originalRoot,
             );
           }
           if (planHasVolatile) {
@@ -6295,6 +6310,268 @@ function exprContainsVolatile(expr: ScalarExpr, volatileInitSlots?: ReadonlySet<
       );
     default:
       return false;
+  }
+}
+
+function remapExprParamSlots(expr: ScalarExpr, slotMap: ReadonlyMap<number, number>): ScalarExpr {
+  switch (expr.op) {
+    case "param": {
+      const mapped = slotMap.get(expr.slot);
+      return mapped === undefined || mapped === expr.slot ? expr : { ...expr, slot: mapped };
+    }
+    case "call":
+      return { ...expr, args: expr.args.map((arg) => remapExprParamSlots(arg, slotMap)) };
+    case "cast":
+      return { ...expr, input: remapExprParamSlots(expr.input, slotMap) };
+    case "not":
+    case "isNull":
+      return { ...expr, arg: remapExprParamSlots(expr.arg, slotMap) };
+    case "compare":
+    case "distinctFrom":
+      return {
+        ...expr,
+        left: remapExprParamSlots(expr.left, slotMap),
+        right: remapExprParamSlots(expr.right, slotMap),
+      };
+    case "like":
+      return {
+        ...expr,
+        arg: remapExprParamSlots(expr.arg, slotMap),
+        pattern: remapExprParamSlots(expr.pattern, slotMap),
+      };
+    case "and":
+    case "or":
+      return { ...expr, args: expr.args.map((arg) => remapExprParamSlots(arg, slotMap)) };
+    case "inList":
+      return {
+        ...expr,
+        arg: remapExprParamSlots(expr.arg, slotMap),
+        list: expr.list.map((item) => remapExprParamSlots(item, slotMap)),
+      };
+    case "case":
+      return {
+        ...expr,
+        branches: expr.branches.map((b) => ({
+          when: remapExprParamSlots(b.when, slotMap),
+          then: remapExprParamSlots(b.then, slotMap),
+        })),
+        otherwise: expr.otherwise === null ? null : remapExprParamSlots(expr.otherwise, slotMap),
+      };
+    default:
+      return expr;
+  }
+}
+
+function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Rel {
+  const mapE = (expr: ScalarExpr) => remapExprParamSlots(expr, slotMap);
+  switch (node.op) {
+    case "scan":
+      return node.filter === null ? node : { ...node, filter: mapE(node.filter) };
+    case "keyLookup":
+      return {
+        ...node,
+        keys: node.keys.map((tuple) => tuple.map(mapE)),
+        ...(node.arrayKeys === undefined ? {} : { arrayKeys: mapE(node.arrayKeys) }),
+      };
+    case "indexRange":
+      return {
+        ...node,
+        lower: node.lower === null ? null : { ...node.lower, keys: node.lower.keys.map(mapE) },
+        upper: node.upper === null ? null : { ...node.upper, keys: node.upper.keys.map(mapE) },
+      };
+    case "filter":
+      return {
+        ...node,
+        predicate: mapE(node.predicate),
+        input: remapRelParamSlots(node.input, slotMap),
+      };
+    case "project":
+      return {
+        ...node,
+        exprs: node.exprs.map(mapE),
+        input: remapRelParamSlots(node.input, slotMap),
+      };
+    case "values":
+      return { ...node, rows: node.rows.map((row) => row.map(mapE)) };
+    case "join":
+      return {
+        ...node,
+        leftKeys: node.leftKeys.map(mapE),
+        rightKeys: node.rightKeys.map(mapE),
+        ...(node.filter === undefined
+          ? {}
+          : { filter: node.filter === null ? null : mapE(node.filter) }),
+        residual: node.residual === null ? null : mapE(node.residual),
+        left: remapRelParamSlots(node.left, slotMap),
+        right: remapRelParamSlots(node.right, slotMap),
+      };
+    case "aggregate":
+      return {
+        ...node,
+        aggregates: node.aggregates.map((agg) => ({
+          ...agg,
+          args: agg.args.map(mapE),
+          filter: agg.filter === null ? null : mapE(agg.filter),
+          orderBy: agg.orderBy.map((s) => ({ ...s, expr: mapE(s.expr) })),
+        })),
+        input: remapRelParamSlots(node.input, slotMap),
+      };
+    case "sort":
+      return {
+        ...node,
+        keys: node.keys.map((k) => ({ ...k, expr: mapE(k.expr) })),
+        input: remapRelParamSlots(node.input, slotMap),
+      };
+    case "window":
+      return {
+        ...node,
+        orderBy: node.orderBy.map((k) => ({ ...k, expr: mapE(k.expr) })),
+        functions: node.functions.map((w) => ({
+          ...w,
+          args: w.args.map(mapE),
+          frame:
+            w.frame === null
+              ? null
+              : {
+                  ...w.frame,
+                  start: {
+                    ...w.frame.start,
+                    offset: w.frame.start.offset === null ? null : mapE(w.frame.start.offset),
+                  },
+                  end: {
+                    ...w.frame.end,
+                    offset: w.frame.end.offset === null ? null : mapE(w.frame.end.offset),
+                  },
+                },
+        })),
+        input: remapRelParamSlots(node.input, slotMap),
+      };
+    case "apply":
+      return {
+        ...node,
+        bindings: node.bindings.map((b) => ({ ...b, expr: mapE(b.expr) })),
+        quantified:
+          node.quantified === null
+            ? null
+            : { ...node.quantified, test: mapE(node.quantified.test) },
+        outer: remapRelParamSlots(node.outer, slotMap),
+        inner: remapRelParamSlots(node.inner, slotMap),
+      };
+    case "recursive":
+      return {
+        ...node,
+        base: remapRelParamSlots(node.base, slotMap),
+        step: remapRelParamSlots(node.step, slotMap),
+      };
+    case "limit":
+      return {
+        ...node,
+        limit:
+          node.limit !== null && node.limit.kind === "param"
+            ? { kind: "param", slot: slotMap.get(node.limit.slot) ?? node.limit.slot }
+            : node.limit,
+        offset:
+          node.offset !== null && node.offset.kind === "param"
+            ? { kind: "param", slot: slotMap.get(node.offset.slot) ?? node.offset.slot }
+            : node.offset,
+        input: remapRelParamSlots(node.input, slotMap),
+      };
+    case "modify":
+      return {
+        ...node,
+        input: remapRelParamSlots(node.input, slotMap),
+        returning: node.returning === null ? null : node.returning.map(mapE),
+        onConflict:
+          node.onConflict === null
+            ? null
+            : {
+                ...node.onConflict,
+                assignments: node.onConflict.assignments.map((a) => ({
+                  ...a,
+                  expr: mapE(a.expr),
+                })),
+                where: node.onConflict.where === null ? null : mapE(node.onConflict.where),
+              },
+        ...(node.merge === undefined
+          ? {}
+          : {
+              merge: {
+                ...node.merge,
+                actions: node.merge.actions.map((entry) =>
+                  entry.when === "matched"
+                    ? {
+                        ...entry,
+                        condition: entry.condition === null ? null : mapE(entry.condition),
+                        action:
+                          entry.action.kind === "update"
+                            ? { ...entry.action, values: entry.action.values.map(mapE) }
+                            : entry.action,
+                      }
+                    : {
+                        ...entry,
+                        condition: entry.condition === null ? null : mapE(entry.condition),
+                        action:
+                          entry.action.kind === "insert"
+                            ? { ...entry.action, values: entry.action.values.map(mapE) }
+                            : entry.action,
+                      },
+                ),
+              },
+            }),
+      };
+    case "series":
+    case "fetch":
+    case "distinct":
+    case "fts":
+      return { ...node, input: remapRelParamSlots(node.input, slotMap) };
+    case "setOp":
+      return { ...node, inputs: node.inputs.map((inp) => remapRelParamSlots(inp, slotMap)) };
+    default:
+      return node;
+  }
+}
+
+function collectExprColumns(expr: ScalarExpr, out: Set<number>): void {
+  switch (expr.op) {
+    case "column":
+      out.add(expr.index);
+      return;
+    case "call":
+      for (const arg of expr.args) collectExprColumns(arg, out);
+      return;
+    case "cast":
+      collectExprColumns(expr.input, out);
+      return;
+    case "not":
+    case "isNull":
+      collectExprColumns(expr.arg, out);
+      return;
+    case "compare":
+    case "distinctFrom":
+      collectExprColumns(expr.left, out);
+      collectExprColumns(expr.right, out);
+      return;
+    case "like":
+      collectExprColumns(expr.arg, out);
+      collectExprColumns(expr.pattern, out);
+      return;
+    case "and":
+    case "or":
+      for (const arg of expr.args) collectExprColumns(arg, out);
+      return;
+    case "inList":
+      collectExprColumns(expr.arg, out);
+      for (const item of expr.list) collectExprColumns(item, out);
+      return;
+    case "case":
+      for (const b of expr.branches) {
+        collectExprColumns(b.when, out);
+        collectExprColumns(b.then, out);
+      }
+      if (expr.otherwise !== null) collectExprColumns(expr.otherwise, out);
+      return;
+    default:
+      return;
   }
 }
 
@@ -6583,6 +6860,7 @@ function runPureConstantValidation(
     },
   };
   const arena = new OutputArena(charge, 1);
+  const rowHost = ensureRowExpressionHost(arena, { signal: runtime.signal });
   const ctx: CompileContext = {
     arena,
     params: runtime.params,
@@ -6611,18 +6889,18 @@ function runPureConstantValidation(
     return null;
   };
 
-  const visitedInitSlots = new Set<number>();
-  const foldExpr = (expr: ScalarExpr): LitExpr | null => {
+  const visitedInitRels = new Set<Rel>();
+  const foldExpr = (expr: ScalarExpr, owner: QueryRuntime): LitExpr | null => {
     switch (expr.op) {
       case "literal":
         return expr;
       case "column":
         return null;
       case "param": {
-        const initRel = runtime.initPlanRel(expr.slot);
-        if (initRel !== undefined && !visitedInitSlots.has(expr.slot)) {
-          visitedInitSlots.add(expr.slot);
-          walkRel(initRel);
+        const entry = owner.initPlanRelEntry(expr.slot);
+        if (entry !== undefined && !visitedInitRels.has(entry.rel)) {
+          visitedInitRels.add(entry.rel);
+          walkRel(entry.rel, entry.owner, null);
         }
         return null;
       }
@@ -6630,7 +6908,7 @@ function runPureConstantValidation(
         let allConst = true;
         let sawNull = false;
         for (const arg of expr.args) {
-          const folded = foldExpr(arg);
+          const folded = foldExpr(arg, owner);
           if (folded !== null) {
             const info = readLit(folded);
             if (info.boolValue === false) return boolConstExpr(false);
@@ -6645,7 +6923,7 @@ function runPureConstantValidation(
         let allConst = true;
         let sawNull = false;
         for (const arg of expr.args) {
-          const folded = foldExpr(arg);
+          const folded = foldExpr(arg, owner);
           if (folded !== null) {
             const info = readLit(folded);
             if (info.boolValue === true) return boolConstExpr(true);
@@ -6659,20 +6937,20 @@ function runPureConstantValidation(
       case "case": {
         let sawUnknownWhen = false;
         for (const branch of expr.branches) {
-          const w = foldExpr(branch.when);
+          const w = foldExpr(branch.when, owner);
           if (w !== null) {
             const info = readLit(w);
             if (info.isNull || info.boolValue === false) continue;
             if (info.boolValue === true) {
-              const t = foldExpr(branch.then);
+              const t = foldExpr(branch.then, owner);
               return !sawUnknownWhen ? t : null;
             }
           }
-          foldExpr(branch.then);
+          foldExpr(branch.then, owner);
           sawUnknownWhen = true;
         }
         if (expr.otherwise !== null) {
-          const o = foldExpr(expr.otherwise);
+          const o = foldExpr(expr.otherwise, owner);
           return !sawUnknownWhen ? o : null;
         }
         return !sawUnknownWhen
@@ -6683,7 +6961,7 @@ function runPureConstantValidation(
         if (expr.fn === "coalesce") {
           let sawUnknown = false;
           for (const arg of expr.args) {
-            const folded = foldExpr(arg);
+            const folded = foldExpr(arg, owner);
             if (folded !== null) {
               if (!readLit(folded).isNull) {
                 return !sawUnknown ? folded : null;
@@ -6699,38 +6977,38 @@ function runPureConstantValidation(
         const foldedArgs: LitExpr[] = [];
         let allConst = !VOLATILE_PROBE_CONST_FNS.has(expr.fn);
         for (const arg of expr.args) {
-          const f = foldExpr(arg);
+          const f = foldExpr(arg, owner);
           if (f !== null) foldedArgs.push(f);
           else allConst = false;
         }
         return allConst ? evalNode({ ...expr, args: foldedArgs }) : null;
       }
       case "cast": {
-        const inner = foldExpr(expr.input);
+        const inner = foldExpr(expr.input, owner);
         return inner !== null ? evalNode({ ...expr, input: inner }) : null;
       }
       case "not":
       case "isNull": {
-        const inner = foldExpr(expr.arg);
+        const inner = foldExpr(expr.arg, owner);
         return inner !== null ? evalNode({ ...expr, arg: inner }) : null;
       }
       case "compare":
       case "distinctFrom": {
-        const l = foldExpr(expr.left);
-        const r = foldExpr(expr.right);
+        const l = foldExpr(expr.left, owner);
+        const r = foldExpr(expr.right, owner);
         return l !== null && r !== null ? evalNode({ ...expr, left: l, right: r }) : null;
       }
       case "like": {
-        const a = foldExpr(expr.arg);
-        const p = foldExpr(expr.pattern);
+        const a = foldExpr(expr.arg, owner);
+        const p = foldExpr(expr.pattern, owner);
         return a !== null && p !== null ? evalNode({ ...expr, arg: a, pattern: p }) : null;
       }
       case "inList": {
-        const a = foldExpr(expr.arg);
+        const a = foldExpr(expr.arg, owner);
         const foldedList: LitExpr[] = [];
         let allConst = a !== null;
         for (const item of expr.list) {
-          const f = foldExpr(item);
+          const f = foldExpr(item, owner);
           if (f !== null) foldedList.push(f);
           else allConst = false;
         }
@@ -6739,106 +7017,136 @@ function runPureConstantValidation(
     }
   };
 
-  const walkRel = (node: Rel): void => {
+  const walkRel = (
+    node: Rel,
+    owner: QueryRuntime,
+    usedCols: ReadonlySet<number> | null = null,
+  ): void => {
     switch (node.op) {
       case "scan":
-        if (node.filter !== null) foldExpr(node.filter);
+        if (node.filter !== null) foldExpr(node.filter, owner);
         return;
       case "keyLookup":
         for (const tuple of node.keys) {
-          for (const k of tuple) foldExpr(k);
+          for (const k of tuple) foldExpr(k, owner);
         }
-        if (node.arrayKeys !== undefined) foldExpr(node.arrayKeys);
+        if (node.arrayKeys !== undefined) foldExpr(node.arrayKeys, owner);
         return;
       case "indexRange":
         if (node.lower !== null) {
-          for (const k of node.lower.keys) foldExpr(k);
+          for (const k of node.lower.keys) foldExpr(k, owner);
         }
         if (node.upper !== null) {
-          for (const k of node.upper.keys) foldExpr(k);
+          for (const k of node.upper.keys) foldExpr(k, owner);
         }
         return;
-      case "filter":
-        foldExpr(node.predicate);
-        walkRel(node.input);
+      case "filter": {
+        foldExpr(node.predicate, owner);
+        if (usedCols === null) {
+          walkRel(node.input, owner, null);
+        } else {
+          const childUsed = new Set(usedCols);
+          collectExprColumns(node.predicate, childUsed);
+          walkRel(node.input, owner, childUsed);
+        }
         return;
-      case "project":
-        for (const e of node.exprs) foldExpr(e);
-        walkRel(node.input);
+      }
+      case "project": {
+        const childUsed = new Set<number>();
+        for (let i = 0; i < node.exprs.length; i++) {
+          if (usedCols !== null && !usedCols.has(i)) continue;
+          const expr = at(node.exprs, i);
+          foldExpr(expr, owner);
+          collectExprColumns(expr, childUsed);
+        }
+        walkRel(node.input, owner, childUsed);
         return;
+      }
       case "values":
         for (const row of node.rows) {
-          for (const e of row) foldExpr(e);
+          for (let i = 0; i < row.length; i++) {
+            if (usedCols !== null && !usedCols.has(i)) continue;
+            foldExpr(at(row, i), owner);
+          }
         }
         return;
       case "join":
-        for (const k of node.leftKeys) foldExpr(k);
-        for (const k of node.rightKeys) foldExpr(k);
-        if (node.filter !== undefined && node.filter !== null) foldExpr(node.filter);
-        if (node.residual !== null) foldExpr(node.residual);
-        walkRel(node.left);
-        walkRel(node.right);
+        for (const k of node.leftKeys) foldExpr(k, owner);
+        for (const k of node.rightKeys) foldExpr(k, owner);
+        if (node.filter !== undefined && node.filter !== null) foldExpr(node.filter, owner);
+        if (node.residual !== null) foldExpr(node.residual, owner);
+        walkRel(node.left, owner, null);
+        walkRel(node.right, owner, null);
         return;
       case "aggregate":
         for (const agg of node.aggregates) {
-          for (const a of agg.args) foldExpr(a);
-          if (agg.filter !== null) foldExpr(agg.filter);
-          for (const s of agg.orderBy) foldExpr(s.expr);
+          for (const a of agg.args) foldExpr(a, owner);
+          if (agg.filter !== null) foldExpr(agg.filter, owner);
+          for (const s of agg.orderBy) foldExpr(s.expr, owner);
         }
-        walkRel(node.input);
+        walkRel(node.input, owner, null);
         return;
-      case "sort":
-        for (const k of node.keys) foldExpr(k.expr);
-        walkRel(node.input);
+      case "sort": {
+        for (const k of node.keys) foldExpr(k.expr, owner);
+        if (usedCols === null) {
+          walkRel(node.input, owner, null);
+        } else {
+          const childUsed = new Set(usedCols);
+          for (const k of node.keys) collectExprColumns(k.expr, childUsed);
+          walkRel(node.input, owner, childUsed);
+        }
         return;
+      }
       case "window":
-        for (const k of node.orderBy) foldExpr(k.expr);
+        for (const k of node.orderBy) foldExpr(k.expr, owner);
         for (const w of node.functions) {
-          for (const a of w.args) foldExpr(a);
+          for (const a of w.args) foldExpr(a, owner);
           if (w.frame !== null) {
-            if (w.frame.start.offset !== null) foldExpr(w.frame.start.offset);
-            if (w.frame.end.offset !== null) foldExpr(w.frame.end.offset);
+            if (w.frame.start.offset !== null) foldExpr(w.frame.start.offset, owner);
+            if (w.frame.end.offset !== null) foldExpr(w.frame.end.offset, owner);
           }
         }
-        walkRel(node.input);
+        walkRel(node.input, owner, null);
         return;
       case "apply":
-        for (const b of node.bindings) foldExpr(b.expr);
-        if (node.quantified !== null) foldExpr(node.quantified.test);
-        walkRel(node.outer);
-        walkRel(node.inner);
+        for (const b of node.bindings) foldExpr(b.expr, owner);
+        if (node.quantified !== null) foldExpr(node.quantified.test, owner);
+        walkRel(node.outer, owner, null);
+        walkRel(node.inner, owner, null);
         return;
       case "recursive":
-        walkRel(node.base);
-        walkRel(node.step);
+        walkRel(node.base, owner, null);
+        walkRel(node.step, owner, null);
         return;
       case "modify":
-        walkRel(node.input);
+        walkRel(node.input, owner, null);
         if (node.returning !== null) {
-          for (const e of node.returning) foldExpr(e);
+          for (const e of node.returning) foldExpr(e, owner);
         }
         if (node.onConflict !== null) {
-          for (const a of node.onConflict.assignments) foldExpr(a.expr);
-          if (node.onConflict.where !== null) foldExpr(node.onConflict.where);
+          for (const a of node.onConflict.assignments) foldExpr(a.expr, owner);
+          if (node.onConflict.where !== null) foldExpr(node.onConflict.where, owner);
         }
         if (node.merge !== undefined) {
           for (const entry of node.merge.actions) {
-            if (entry.condition !== null) foldExpr(entry.condition);
+            if (entry.condition !== null) foldExpr(entry.condition, owner);
             if (entry.action.kind === "update" || entry.action.kind === "insert") {
-              for (const v of entry.action.values) foldExpr(v);
+              for (const v of entry.action.values) foldExpr(v, owner);
             }
           }
         }
         return;
+      case "limit":
+        walkRel(node.input, owner, usedCols);
+        return;
       case "series":
       case "fetch":
-      case "limit":
       case "distinct":
       case "fts":
-        walkRel(node.input);
+        walkRel(node.input, owner, null);
         return;
       case "setOp":
-        for (const inp of node.inputs) walkRel(inp);
+        for (const inp of node.inputs) walkRel(inp, owner, usedCols);
         return;
       default:
         return;
@@ -6846,14 +7154,15 @@ function runPureConstantValidation(
   };
 
   try {
-    for (const expr of rootExprs) foldExpr(expr);
-    if (rootRel !== null) walkRel(rootRel);
+    for (const expr of rootExprs) foldExpr(expr, runtime);
+    if (rootRel !== null) walkRel(rootRel, runtime);
   } catch (error) {
     if (error instanceof ExpressionMemoryError) {
       throw new ExecutionError(error.message, "MINNOW_MEMORY_EXCEEDED", "53200");
     }
     throw error;
   } finally {
+    rowHost.retire();
     arena.close();
   }
 }
