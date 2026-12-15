@@ -1354,17 +1354,38 @@ function decorrelateLateralSources(block: CompiledQuery): void {
           left: join.left,
           right: join.right,
         });
-    const originalConstBool =
+    const isConstantNonTrueOn =
+      original !== undefined &&
+      (evalLateralOnTruthMask(original, createConstEvalMemo()) & LATERAL_ON_MAY_TRUE) === 0;
+    const zeroColOnConjuncts =
       original === undefined
+        ? []
+        : splitLogicalAnd(original).filter(
+            (conjunct) =>
+              !expressionHasColumnReference(conjunct) &&
+              !expressionHasVolatileOrSequenceCall(conjunct) &&
+              !expressionHasSubqueryOrExists(conjunct),
+          );
+    const zeroColOnGate: Expression | undefined =
+      zeroColOnConjuncts.length === 0
         ? undefined
-        : evalStaticLateralOnTruth(original, createConstEvalMemo());
-    const isConstantNonTrueOn = originalConstBool === false || originalConstBool === null;
+        : zeroColOnConjuncts.reduce((left, right) => ({
+            kind: "logical",
+            operator: "and",
+            left: clonePlanTree(left),
+            right: clonePlanTree(right),
+          }));
     const correlations = keys.map<Expression>((key, index) => ({
       kind: "condition",
       operator: reverseComparison(key.operator),
       left: key.outer,
       right: { kind: "column", reference: `${join.alias}.${keyAliases[index] ?? ""}` },
     }));
+    const guardedBoundOne = guardParameterizedScalarBounds(
+      { kind: "literal", value: 1 },
+      lateralLimitParameter,
+      lateralOffsetParameter,
+    );
     const boundValidationCondition: Expression | undefined =
       declaredTypesActive() &&
       !isConstantNonTrueOn &&
@@ -1390,11 +1411,14 @@ function decorrelateLateralSources(block: CompiledQuery): void {
               ],
               otherwise: { kind: "literal", value: 1 },
             },
-            right: guardParameterizedScalarBounds(
-              { kind: "literal", value: 1 },
-              lateralLimitParameter,
-              lateralOffsetParameter,
-            ),
+            right:
+              zeroColOnGate === undefined
+                ? guardedBoundOne
+                : {
+                    kind: "case",
+                    branches: [{ when: clonePlanTree(zeroColOnGate), then: guardedBoundOne }],
+                    otherwise: { kind: "literal", value: 1 },
+                  },
           }
         : undefined;
     if (boundValidationCondition !== undefined && join.kind !== "inner") {
@@ -1435,33 +1459,88 @@ function decorrelateLateralSources(block: CompiledQuery): void {
   }
 }
 
-function evalStaticLateralOnTruth(
-  expression: Expression,
-  memo: ConstEvalMemo,
-): boolean | null | undefined {
+const LATERAL_ON_MAY_TRUE = 1;
+const LATERAL_ON_MAY_FALSE = 2;
+const LATERAL_ON_MAY_NULL = 4;
+const LATERAL_ON_ANY = LATERAL_ON_MAY_TRUE | LATERAL_ON_MAY_FALSE | LATERAL_ON_MAY_NULL;
+
+/**
+ * Exact 3-valued Kleene possibility mask over `{true, false, null}` for a JOIN ON predicate.
+ * Sound under arbitrary nesting of `AND`, `OR`, and `NOT`: for example, `NULL AND unknown` has
+ * mask `MAY_FALSE | MAY_NULL` (never true on its own), so `NOT (NULL AND unknown)` has mask
+ * `MAY_TRUE | MAY_NULL` (can be true!).
+ */
+function evalLateralOnTruthMask(expression: Expression, memo: ConstEvalMemo): number {
   const exact = safeConstantBoolOrNullForRewrite(expression, memo);
-  if (exact !== undefined) return exact;
+  if (exact === true) return LATERAL_ON_MAY_TRUE;
+  if (exact === false) return LATERAL_ON_MAY_FALSE;
+  if (exact === null) return LATERAL_ON_MAY_NULL;
   if (expression.kind === "logical" && expression.operator === "and") {
-    const left = evalStaticLateralOnTruth(expression.left, memo);
-    const right = evalStaticLateralOnTruth(expression.right, memo);
-    if (left === false || right === false) return false;
-    if (left === null || right === null) return null;
-    if (left === true && right === true) return true;
-    return undefined;
+    const left = evalLateralOnTruthMask(expression.left, memo);
+    const right = evalLateralOnTruthMask(expression.right, memo);
+    let mask = 0;
+    if ((left & LATERAL_ON_MAY_TRUE) !== 0 && (right & LATERAL_ON_MAY_TRUE) !== 0) {
+      mask |= LATERAL_ON_MAY_TRUE;
+    }
+    if ((left & LATERAL_ON_MAY_FALSE) !== 0 || (right & LATERAL_ON_MAY_FALSE) !== 0) {
+      mask |= LATERAL_ON_MAY_FALSE;
+    }
+    if (
+      ((left & LATERAL_ON_MAY_NULL) !== 0 &&
+        (right & (LATERAL_ON_MAY_TRUE | LATERAL_ON_MAY_NULL)) !== 0) ||
+      ((right & LATERAL_ON_MAY_NULL) !== 0 &&
+        (left & (LATERAL_ON_MAY_TRUE | LATERAL_ON_MAY_NULL)) !== 0)
+    ) {
+      mask |= LATERAL_ON_MAY_NULL;
+    }
+    return mask;
   }
   if (expression.kind === "logical" && expression.operator === "or") {
-    const left = evalStaticLateralOnTruth(expression.left, memo);
-    const right = evalStaticLateralOnTruth(expression.right, memo);
-    if (left === true || right === true) return true;
-    if (left === false && right === false) return false;
-    if ((left === false || left === null) && (right === false || right === null)) return null;
-    return undefined;
+    const left = evalLateralOnTruthMask(expression.left, memo);
+    const right = evalLateralOnTruthMask(expression.right, memo);
+    let mask = 0;
+    if ((left & LATERAL_ON_MAY_TRUE) !== 0 || (right & LATERAL_ON_MAY_TRUE) !== 0) {
+      mask |= LATERAL_ON_MAY_TRUE;
+    }
+    if ((left & LATERAL_ON_MAY_FALSE) !== 0 && (right & LATERAL_ON_MAY_FALSE) !== 0) {
+      mask |= LATERAL_ON_MAY_FALSE;
+    }
+    if (
+      ((left & LATERAL_ON_MAY_NULL) !== 0 &&
+        (right & (LATERAL_ON_MAY_FALSE | LATERAL_ON_MAY_NULL)) !== 0) ||
+      ((right & LATERAL_ON_MAY_NULL) !== 0 &&
+        (left & (LATERAL_ON_MAY_FALSE | LATERAL_ON_MAY_NULL)) !== 0)
+    ) {
+      mask |= LATERAL_ON_MAY_NULL;
+    }
+    return mask;
   }
   if (expression.kind === "not") {
-    const inner = evalStaticLateralOnTruth(expression.operand, memo);
-    return inner === undefined ? undefined : inner === null ? null : !inner;
+    const inner = evalLateralOnTruthMask(expression.operand, memo);
+    let mask = inner & LATERAL_ON_MAY_NULL;
+    if ((inner & LATERAL_ON_MAY_TRUE) !== 0) mask |= LATERAL_ON_MAY_FALSE;
+    if ((inner & LATERAL_ON_MAY_FALSE) !== 0) mask |= LATERAL_ON_MAY_TRUE;
+    return mask;
   }
-  return undefined;
+  return LATERAL_ON_ANY;
+}
+
+function splitLogicalAnd(expression: Expression): Expression[] {
+  if (expression.kind === "logical" && expression.operator === "and") {
+    return [...splitLogicalAnd(expression.left), ...splitLogicalAnd(expression.right)];
+  }
+  return [expression];
+}
+
+function expressionHasColumnReference(expression: Expression): boolean {
+  if (expression.kind === "column") return true;
+  if (expression.kind === "subquery" || expression.kind === "exists") return true;
+  return childExpressions(expression).some(expressionHasColumnReference);
+}
+
+function expressionHasSubqueryOrExists(expression: Expression): boolean {
+  if (expression.kind === "subquery" || expression.kind === "exists") return true;
+  return childExpressions(expression).some(expressionHasSubqueryOrExists);
 }
 
 const SAFE_LATERAL_CONDITION_OPERATORS = new Set<string>([
@@ -1513,6 +1592,12 @@ function isSafeParameterizedLateralExpr(expression: Expression): boolean {
 }
 
 function isSafeParameterizedLateralBlock(block: CompiledQuery): boolean {
+  for (const predicate of block.predicates) {
+    if (!SAFE_LATERAL_CONDITION_OPERATORS.has(predicate.operator)) return false;
+  }
+  for (const predicate of block.having) {
+    if (!SAFE_LATERAL_CONDITION_OPERATORS.has(predicate.operator)) return false;
+  }
   const state = { safe: true };
   forEachBlockExpression(block, (expression) => {
     if (state.safe && !isSafeParameterizedLateralExpr(expression)) state.safe = false;

@@ -4438,116 +4438,153 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
       "INSERT INTO u VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300)",
     ];
-    const cases: ReadonlyArray<readonly [string, ReadonlyArray<number | string | null>]> = [
+    const cases: ReadonlyArray<readonly [string, ReadonlyArray<number | string | boolean | null>]> =
       [
-        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s",
-        [-1, -1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = 3",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE WHERE t.id = 3",
-        [-1],
-      ],
-      [
-        "SELECT e.id, s.x FROM empty_t e CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = e.id ORDER BY x LIMIT $1) s",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = 999",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE ORDER BY t.id",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL ORDER BY t.id",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL::boolean",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (1 = 2) ORDER BY t.id",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE AND t.id = 1 ORDER BY t.id",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL AND t.id = 1 ORDER BY t.id",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.id = 1 AND FALSE",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (TRUE OR t.id = 1) ORDER BY t.id",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.v = 999",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.v = 999",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id AND u.x = 999 ORDER BY x LIMIT $1) s ON TRUE",
-        [-1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s ORDER BY t.id, s.x",
-        [null, null],
-      ],
-      [
-        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s ORDER BY t.id, s.x",
-        [1, 1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
-        [0],
-      ],
-      [
-        "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s ON TRUE ORDER BY t.id",
-        [1],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE ORDER BY t.id, s.x",
-        ["9223372036854775807"],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON TRUE",
-        ["9223372036854775807"],
-      ],
-      [
-        "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE",
-        ["-9223372036854775808"],
-      ],
-    ];
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s",
+          [-1, -1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = 3",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE WHERE t.id = 3",
+          [-1],
+        ],
+        [
+          "SELECT e.id, s.x FROM empty_t e CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = e.id ORDER BY x LIMIT $1) s",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s WHERE t.id = 999",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL::boolean",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON (1 = 2) ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON FALSE AND t.id = 1 ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NULL AND t.id = 1 ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.id = 1 AND FALSE",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (TRUE OR t.id = 1) ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (NULL AND t.id = 1) ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON NOT (NULL AND t.id = 1) ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2 ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2 ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2 ORDER BY t.id",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2 ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2 AND t.id = 1 ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2 AND t.id = 1 ORDER BY t.id",
+          [-1, true],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON $2 OR t.v = 999 ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.v = 999",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.v = 999",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id AND u.x = 999 ORDER BY x LIMIT $1) s ON TRUE",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s ORDER BY t.id, s.x",
+          [null, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s ORDER BY t.id, s.x",
+          [1, 1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s",
+          [0],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s ON TRUE ORDER BY t.id",
+          [1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE ORDER BY t.id, s.x",
+          ["9223372036854775807"],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON TRUE",
+          ["9223372036854775807"],
+        ],
+        [
+          "SELECT t.id, s.x FROM t INNER JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON TRUE",
+          ["-9223372036854775808"],
+        ],
+      ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
     try {
@@ -4595,9 +4632,22 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // Correlated LATERAL global aggregates with LIMIT/OFFSET and multi-join parameterized
       // LATERAL bounds must refuse cleanly with 0A000 rather than losing rows or mis-ordering
       // lazy validation.
+      // Verify DELETE with NOT (NULL AND t.id = 1) and negative LIMIT raises 2201W and preserves w.
       await db.execute("CREATE SEQUENCE seq");
       await db.execute("CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER)");
       await db.execute("INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)");
+      await db.execute("CREATE TABLE pat_u (id INTEGER PRIMARY KEY, k INTEGER, v TEXT, pat TEXT)");
+      await db.execute("INSERT INTO pat_u VALUES (1, 1, 'abc', 'a\\\\')");
+      let negNotNullCode: string | null = null;
+      try {
+        await db.execute(
+          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON NOT (NULL AND t.id = 1)) RETURNING id",
+          [-1],
+        );
+      } catch (error) {
+        negNotNullCode = (error as { sqlState?: string }).sqlState ?? "ERR";
+      }
+      expect(negNotNullCode).toBe("2201W");
       const unsupportedLateral: ReadonlyArray<
         readonly [string, ReadonlyArray<number | string | null>]
       > = [
@@ -4616,6 +4666,10 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "SELECT t.id, s.r FROM t CROSS JOIN LATERAL (SELECT 1 / (u.x - 200) AS r FROM u WHERE u.k = t.id ORDER BY u.x LIMIT $1) s",
           [1],
+        ],
+        [
+          "SELECT t.id, s.v FROM t CROSS JOIN LATERAL (SELECT a.v FROM pat_u a WHERE a.k = t.id AND a.v LIKE a.pat ORDER BY a.id LIMIT $1) s",
+          [0],
         ],
         [
           "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id LIMIT 0) s",
