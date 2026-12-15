@@ -1003,7 +1003,7 @@ export class TableScan implements BatchSource {
         this.#options.columns,
         out,
         selection,
-        this.#options.filter === null
+        this.#options.filter === null || this.#sequenceAttempt !== null
           ? undefined
           : (batch) => this.#memoryPredicate().select(batch),
         this.#options.boundedMemory === true
@@ -1021,37 +1021,53 @@ export class TableScan implements BatchSource {
       );
     }
     const scan = this.#memoryScan;
-    let retrying = false;
     for (;;) {
       const needed = this.#rowsNeeded();
       if (needed === 0) {
         this.abort();
         return null;
       }
-      if (!retrying && this.#sequenceAttempt !== null) {
-        this.#sequenceAttempt.value += 1;
-      }
-      retrying = false;
+      const stepRows = this.#sequenceAttempt !== null ? 1 : needed;
       let item: SourceItem | null;
       try {
-        item = yield* this.#wait(scan.next(needed));
+        item = yield* this.#wait(scan.next(stepRows));
       } catch (error) {
         const resolve = this.#options.context.resolveInitPlan;
         if (error instanceof DeferredInitPlanError && resolve !== undefined) {
           yield resolve(error.slot);
-          retrying = true;
-          continue;
-        }
-        if (error instanceof PendingSequenceError) {
-          yield error.wait;
-          retrying = true;
           continue;
         }
         throw error;
       }
       if (item === null) return null;
       let batch = this.#normalizeMemoryBatch(item.batch);
-      if (this.#options.filter !== null && batch.selection?.count === 0) {
+      if (this.#sequenceAttempt !== null && this.#options.filter !== null) {
+        this.#sequenceAttempt.value += 1;
+        let sel: Selection;
+        for (;;) {
+          try {
+            sel = this.#memoryPredicate().select(batch);
+            break;
+          } catch (error) {
+            const resolve = this.#options.context.resolveInitPlan;
+            if (error instanceof DeferredInitPlanError && resolve !== undefined) {
+              yield resolve(error.slot);
+              continue;
+            }
+            if (error instanceof PendingSequenceError) {
+              yield error.wait;
+              continue;
+            }
+            throw error;
+          }
+        }
+        if (sel.count === 0) {
+          item.transfer?.release();
+          yield* this.#pace();
+          continue;
+        }
+        batch = { ...batch, selection: sel };
+      } else if (this.#options.filter !== null && batch.selection?.count === 0) {
         yield* this.#pace();
         continue;
       }
@@ -1460,7 +1476,11 @@ export class TableScan implements BatchSource {
       // Vectorize predicates independently of LIMIT selectivity. Bound survivors below,
       // rather than repeatedly opening one-row intervals for a sparse predicate.
       const rangeRows =
-        this.#options.filter === null && group.deletions === null ? this.#rowsNeeded() : BATCH_ROWS;
+        this.#sequenceAttempt !== null
+          ? 1
+          : this.#options.filter === null && group.deletions === null
+            ? this.#rowsNeeded()
+            : BATCH_ROWS;
       let to = Math.min(from + rangeRows, end);
       if (this.#options.locatorRun !== undefined && to - from > 1) {
         // Selected-row sizing funds at most one data page per column. Stay within the single page

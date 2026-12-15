@@ -1058,8 +1058,11 @@ export function lowerFrom(
         }
         for (const condition of conjunctsOf(
           asBool(lowerExpression(join.on, onScope, builder.state), builder.state),
-        ))
+        )) {
           conditions.push(condition);
+          const info = analyzeZeroSourceBool(condition.expr);
+          if (!info.hasCol && info.hasVolatile !== true && info.value === false) break;
+        }
       }
     }
     joinConditions.set(entry.source, conditions);
@@ -1171,12 +1174,22 @@ export function lowerFrom(
             if (expr.op !== "compare" || expr.cmp !== "=" || entry.indexedColumn === undefined) {
               return false;
             }
-            const check = (colSide: ScalarExpr, valSide: ScalarExpr): boolean =>
-              colSide.op === "column" &&
-              sourceOf(colSide.index) === entry.source &&
-              entry.indexedColumn?.(colSide.index % SOURCE_STRIDE) === true &&
-              valSide.op === "param" &&
-              initSlots?.has(valSide.slot) === true;
+            const unwrapCast = (e: ScalarExpr): ScalarExpr => {
+              let cur = e;
+              while (cur.op === "cast") cur = cur.input;
+              return cur;
+            };
+            const check = (colSide: ScalarExpr, valSide: ScalarExpr): boolean => {
+              if (
+                colSide.op !== "column" ||
+                sourceOf(colSide.index) !== entry.source ||
+                entry.indexedColumn?.(colSide.index % SOURCE_STRIDE) !== true
+              ) {
+                return false;
+              }
+              const target = unwrapCast(valSide);
+              return target.op === "param" && initSlots?.has(target.slot) === true;
+            };
             return check(expr.left, expr.right) || check(expr.right, expr.left);
           };
           for (const conjunct of pool) {
@@ -1224,7 +1237,7 @@ export function lowerFrom(
               (priorNonVolatileZeroSource ||
                 hasConstantFalse ||
                 (entries.length > 1 &&
-                  (priorVolatileNonZero || pushedHasVolatile || conjunctVolatile) &&
+                  (priorVolatileNonZero || pushedHasVolatile) &&
                   !isIndexedColInitEq(conjunct.typed.expr)))
             ) {
               if (conjunctVolatile) priorVolatileNonZero = true;
@@ -1259,8 +1272,7 @@ export function lowerFrom(
                 analysis.mayError &&
                 leadingZeroGuards.length > 0 &&
                 !leadingZeroHasVolatile &&
-                (!leadingZeroHasInitPlan ||
-                  (!priorVolatileNonZero && !pushedHasVolatile && !conjunctVolatile))
+                (!leadingZeroHasInitPlan || (!priorVolatileNonZero && !pushedHasVolatile))
               ) {
                 if (guardsPrepended < leadingZeroGuards.length) {
                   for (let i = guardsPrepended; i < leadingZeroGuards.length; i++) {
@@ -2885,9 +2897,7 @@ function orderInner(
       (priorNonVolatileZeroSource ||
         hasConstantFalse ||
         (units.length > 1 &&
-          (priorVolatileNonZero ||
-            conjunctVolatile ||
-            (unit !== undefined && at(unitHasVolatile, unit))))) &&
+          (priorVolatileNonZero || (unit !== undefined && at(unitHasVolatile, unit))))) &&
       exprUsesInitPlan(conjunct.typed.expr, initSlots)
     ) {
       seenNonZero = true;
@@ -2921,7 +2931,6 @@ function orderInner(
         units.length > 1 &&
         unattachedInitGuards.length > 0 &&
         !priorVolatileNonZero &&
-        !conjunctVolatile &&
         !at(unitHasVolatile, unit)
       ) {
         const already = at(initGuardsPrepended, unit);

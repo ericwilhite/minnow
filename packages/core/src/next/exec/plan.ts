@@ -1105,6 +1105,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     };
     return { slot: entry.slot, plan: subPlan, program: compilePlan(subPlan, options) };
   });
+  const volatileInitSlots = new Set<number>();
+  for (const init of compiledInitPlans) {
+    if (relContainsVolatile(init.plan.root, volatileInitSlots)) {
+      volatileInitSlots.add(init.slot);
+    }
+  }
   const admissions: Array<{
     rel: OperatorIdentity;
     minimum: number | ((cap: number, runtime: QueryRuntime) => number);
@@ -2124,7 +2130,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           0,
           arrayCacheParamExtra(rowCache),
         );
-        const validateVolatileValues = rel.rows.some((row) => row.some(exprContainsVolatile));
+        const validateVolatileValues = rel.rows.some((row) =>
+          row.some((expr) => exprContainsVolatile(expr, volatileInitSlots)),
+        );
         return (runtime, downstream, stops) => {
           if (validateVolatileValues) {
             const flatExprs: ScalarExpr[] = [];
@@ -2312,7 +2320,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           0,
           arrayCacheParamExtra(filterCache, 2),
         );
-        const volatileScanFilter = filter !== null && exprContainsVolatile(filter) ? filter : null;
+        const volatileScanFilter =
+          filter !== null && exprContainsVolatile(filter, volatileInitSlots) ? filter : null;
         const scanRecipe: Recipe = (runtime, downstream, stops, rowsNeeded) => {
           if (stops.some((stop) => stop())) return downstream.finish();
           if (volatileScanFilter !== null) {
@@ -2789,11 +2798,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             );
           });
         const validateVolatileFilterConst =
-          rel.op === "filter" && exprContainsVolatile(rel.predicate);
+          rel.op === "filter" && exprContainsVolatile(rel.predicate, volatileInitSlots);
         const validateVolatileProjectConst =
-          rel.op === "project" && rel.exprs.some(exprContainsVolatile);
+          rel.op === "project" &&
+          rel.exprs.some((expr) => exprContainsVolatile(expr, volatileInitSlots));
+        const validateVolatileLimitInput =
+          rel.op === "limit" && relContainsVolatile(rel.input, volatileInitSlots);
         return (runtime, downstream, stops, rowsNeeded) => {
-          if (rel.op === "limit" && runtime.bounds(rel).limit === 0) return downstream.finish();
+          if (rel.op === "limit" && runtime.bounds(rel).limit === 0) {
+            if (validateVolatileLimitInput) {
+              runPureConstantValidation([], rel.input, runtime, resolveCall);
+            }
+            return downstream.finish();
+          }
           if (validateVolatileFilterConst && rel.op === "filter") {
             validatePureConstants(rel.predicate, runtime, resolveCall);
           } else if (validateVolatileProjectConst && rel.op === "project") {
@@ -6258,30 +6275,118 @@ function boolConstExpr(value: boolean | null): Extract<ScalarExpr, { op: "litera
   };
 }
 
-function exprContainsVolatile(expr: ScalarExpr): boolean {
+function exprContainsVolatile(expr: ScalarExpr, volatileInitSlots?: ReadonlySet<number>): boolean {
   switch (expr.op) {
+    case "param":
+      return volatileInitSlots?.has(expr.slot) === true;
     case "call":
-      return VOLATILE_PROBE_CONST_FNS.has(expr.fn) || expr.args.some(exprContainsVolatile);
+      return (
+        VOLATILE_PROBE_CONST_FNS.has(expr.fn) ||
+        expr.args.some((arg) => exprContainsVolatile(arg, volatileInitSlots))
+      );
     case "cast":
-      return exprContainsVolatile(expr.input);
+      return exprContainsVolatile(expr.input, volatileInitSlots);
     case "not":
     case "isNull":
-      return exprContainsVolatile(expr.arg);
+      return exprContainsVolatile(expr.arg, volatileInitSlots);
     case "compare":
     case "distinctFrom":
-      return exprContainsVolatile(expr.left) || exprContainsVolatile(expr.right);
+      return (
+        exprContainsVolatile(expr.left, volatileInitSlots) ||
+        exprContainsVolatile(expr.right, volatileInitSlots)
+      );
     case "like":
-      return exprContainsVolatile(expr.arg) || exprContainsVolatile(expr.pattern);
+      return (
+        exprContainsVolatile(expr.arg, volatileInitSlots) ||
+        exprContainsVolatile(expr.pattern, volatileInitSlots)
+      );
     case "and":
     case "or":
-      return expr.args.some(exprContainsVolatile);
+      return expr.args.some((arg) => exprContainsVolatile(arg, volatileInitSlots));
     case "inList":
-      return exprContainsVolatile(expr.arg) || expr.list.some(exprContainsVolatile);
+      return (
+        exprContainsVolatile(expr.arg, volatileInitSlots) ||
+        expr.list.some((item) => exprContainsVolatile(item, volatileInitSlots))
+      );
     case "case":
       return (
-        expr.branches.some((b) => exprContainsVolatile(b.when) || exprContainsVolatile(b.then)) ||
-        (expr.otherwise !== null && exprContainsVolatile(expr.otherwise))
+        expr.branches.some(
+          (b) =>
+            exprContainsVolatile(b.when, volatileInitSlots) ||
+            exprContainsVolatile(b.then, volatileInitSlots),
+        ) ||
+        (expr.otherwise !== null && exprContainsVolatile(expr.otherwise, volatileInitSlots))
       );
+    default:
+      return false;
+  }
+}
+
+function relContainsVolatile(node: Rel, volatileInitSlots?: ReadonlySet<number>): boolean {
+  switch (node.op) {
+    case "scan":
+      return node.filter !== null && exprContainsVolatile(node.filter, volatileInitSlots);
+    case "filter":
+      return (
+        exprContainsVolatile(node.predicate, volatileInitSlots) ||
+        relContainsVolatile(node.input, volatileInitSlots)
+      );
+    case "project":
+      return (
+        node.exprs.some((e) => exprContainsVolatile(e, volatileInitSlots)) ||
+        relContainsVolatile(node.input, volatileInitSlots)
+      );
+    case "values":
+      return node.rows.some((row) => row.some((e) => exprContainsVolatile(e, volatileInitSlots)));
+    case "join":
+      return (
+        node.leftKeys.some((k) => exprContainsVolatile(k, volatileInitSlots)) ||
+        node.rightKeys.some((k) => exprContainsVolatile(k, volatileInitSlots)) ||
+        (node.filter !== undefined &&
+          node.filter !== null &&
+          exprContainsVolatile(node.filter, volatileInitSlots)) ||
+        (node.residual !== null && exprContainsVolatile(node.residual, volatileInitSlots)) ||
+        relContainsVolatile(node.left, volatileInitSlots) ||
+        relContainsVolatile(node.right, volatileInitSlots)
+      );
+    case "aggregate":
+      return (
+        node.aggregates.some(
+          (agg) =>
+            agg.args.some((a) => exprContainsVolatile(a, volatileInitSlots)) ||
+            (agg.filter !== null && exprContainsVolatile(agg.filter, volatileInitSlots)),
+        ) || relContainsVolatile(node.input, volatileInitSlots)
+      );
+    case "sort":
+      return (
+        node.keys.some((k) => exprContainsVolatile(k.expr, volatileInitSlots)) ||
+        relContainsVolatile(node.input, volatileInitSlots)
+      );
+    case "window":
+      return (
+        node.functions.some((w) =>
+          w.args.some((a) => exprContainsVolatile(a, volatileInitSlots)),
+        ) || relContainsVolatile(node.input, volatileInitSlots)
+      );
+    case "apply":
+      return (
+        node.bindings.some((b) => exprContainsVolatile(b.expr, volatileInitSlots)) ||
+        relContainsVolatile(node.outer, volatileInitSlots) ||
+        relContainsVolatile(node.inner, volatileInitSlots)
+      );
+    case "recursive":
+      return (
+        relContainsVolatile(node.base, volatileInitSlots) ||
+        relContainsVolatile(node.step, volatileInitSlots)
+      );
+    case "series":
+    case "fetch":
+    case "limit":
+    case "distinct":
+    case "fts":
+      return relContainsVolatile(node.input, volatileInitSlots);
+    case "setOp":
+      return node.inputs.some((inp) => relContainsVolatile(inp, volatileInitSlots));
     default:
       return false;
   }
@@ -6574,7 +6679,11 @@ function checkEmptyProbeConstants(
   runtime: QueryRuntime,
   resolveCall: CallResolver,
 ): void {
-  runPureConstantValidation(rel.leftKeys, rel.left, runtime, resolveCall);
+  const exprs: ScalarExpr[] = [];
+  for (const k of rel.leftKeys) exprs.push(k);
+  if (rel.filter !== undefined && rel.filter !== null) exprs.push(rel.filter);
+  if (rel.residual !== null) exprs.push(rel.residual);
+  runPureConstantValidation(exprs, rel.left, runtime, resolveCall);
 }
 
 function validatePureConstants(
