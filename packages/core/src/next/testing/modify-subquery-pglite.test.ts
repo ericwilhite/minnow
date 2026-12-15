@@ -2228,6 +2228,21 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.id FROM t b WHERE FALSE NOT IN (NULL, TRUE) AND 1 / 0 = 0) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b WHERE 1 NOT IN (2, NULL) AND 1 / 0 = 0) RETURNING v",
       "UPDATE t SET v = (SELECT b.id FROM t b WHERE 1 NOT IN (1, NULL) AND 1 / 0 = 0) RETURNING v",
+      // R83 cases: 3-table initPlan nested memory admission, numeric(p,s) / OR constant errors,
+      // multi-guard accumulation, right-side ON constant error with initPlan, and build-side equivalence.
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id JOIN t d ON c.id = d.id WHERE (SELECT TRUE) AND b.id + 0 = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id JOIN t d ON c.id = d.v WHERE (SELECT TRUE) AND 1 / (b.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE c.v = 100::numeric(1, 0)) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE 1 / (c.id - 1) = 1 OR 1 / 0 = 0) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE 'a' LIKE 'a' AND 1 / (b.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id WHERE (SELECT TRUE) AND b.id + 0 = 1 AND 'a' LIKE 'b' AND 1 / (b.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id WHERE 'a' LIKE 'a' AND b.id + 0 = 1 AND 'a' LIKE 'b' AND 1 / (b.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON c.v = 1 / 0 WHERE (SELECT FALSE)) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON c.v = 1 / 0 WHERE (SELECT NULL::bool)) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE ABS(1) = 1 AND 1 / (b.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE 2 IN (1, 2) AND 1 / (b.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE 1 / 2 = 0 AND 1 / (b.id - 1) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id AND b.id = c.v WHERE div(4, 2) = 2 AND 1 / (b.id - 1) = 1) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2266,6 +2281,34 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           expect(minnowRows, sql).toEqual(pgRows);
         }
         expect(minnowAfter, `${sql} (persisted)`).toEqual(pgAfter);
+      } finally {
+        await db.close();
+      }
+    }
+
+    // Volatile zero-source predicate must not attach to one side of a CROSS JOIN (R83 Case 3).
+    {
+      const volatileSql =
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (SELECT TRUE) AND nextval('s') = 1) RETURNING v";
+      await pg.exec(
+        "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE SEQUENCE s; INSERT INTO t VALUES (1, 10), (2, 1);",
+      );
+      const pgRows = (await pg.query(volatileSql)).rows as Array<Record<string, unknown>>;
+      const pgAfter = (await pg.query("SELECT id, v FROM t ORDER BY id")).rows as Array<
+        Record<string, unknown>
+      >;
+      const backend = new MemoryBackend();
+      let db = await MinnowDatabase.open({ backend });
+      try {
+        await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+        await db.execute("CREATE SEQUENCE s");
+        await db.execute("INSERT INTO t VALUES (1, 10), (2, 1)");
+        const minnowRows = await executeObjects(db, volatileSql);
+        await db.close();
+        db = await MinnowDatabase.open({ backend });
+        const minnowAfter = await executeObjects(db, "SELECT id, v FROM t ORDER BY id");
+        expect(minnowRows).toEqual(pgRows);
+        expect(minnowAfter).toEqual(pgAfter);
       } finally {
         await db.close();
       }

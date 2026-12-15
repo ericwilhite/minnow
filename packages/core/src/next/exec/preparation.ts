@@ -93,11 +93,16 @@ export class PreparationGovernor implements MemoryGovernor {
   #progress = false;
   #need = 0;
   #attempts = 1;
+  readonly #outerHoldsMemory: (() => boolean) | undefined;
   constructor(
     readonly governor: Governor,
     /** The owning query's label prefix (`query#<id>`), for the credit's admission label. */
     readonly label = "query",
-  ) {}
+    /** True while an outer active initPlan already holds memory waiting on this preparation. */
+    outerHoldsMemory?: () => boolean,
+  ) {
+    this.#outerHoldsMemory = outerHoldsMemory;
+  }
 
   get capBytes(): number {
     return this.governor.capBytes;
@@ -225,6 +230,7 @@ export class PreparationGovernor implements MemoryGovernor {
    * credit, so the wait holds nothing.
    */
   #holdsNothing(): boolean {
+    if (this.#outerHoldsMemory?.() === true) return false;
     if (this.#live() !== 0) return false;
     const idle = this.#room();
     if (idle > 0) this.#credit?.release(idle);
@@ -515,6 +521,9 @@ export function holdsAcrossAdmission(governor: MemoryGovernor): boolean {
 export function preparationGovernor(
   governor: MemoryGovernor,
   label?: string,
+  outerHoldsMemory?: () => boolean,
 ): PreparationGovernor | null {
-  return governor instanceof Governor ? new PreparationGovernor(governor, label) : null;
+  return governor instanceof Governor
+    ? new PreparationGovernor(governor, label, outerHoldsMemory)
+    : null;
 }

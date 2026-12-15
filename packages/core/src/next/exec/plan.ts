@@ -3970,7 +3970,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   }
                   if (!join.buildComplete) await right(runtime, build, []);
                   if (runtime.handingOff) return;
-                  await left(runtime, probe, stops);
+                  if (
+                    rel.skipEmptyProbe === true &&
+                    join.buildComplete &&
+                    join.profile.buildRows === 0
+                  ) {
+                    await probe.finish();
+                  } else {
+                    await left(runtime, probe, stops);
+                  }
                   const p = join.profile,
                     out = runtime.profile(rel);
                   out.spilledBytes = p.spilledBytes;

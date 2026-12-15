@@ -26,7 +26,14 @@ import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js
 import { arrayValueCount } from "../vector/array-value.js";
 import type { Typed } from "./coerce.js";
 import { integerLiteralValue, textLiteral } from "./literals.js";
-import { andOf, DEFAULT_TABLE_ROWS, required, type PlanBuilder, type TableRead } from "./plan.js";
+import {
+  andOf,
+  columnsIn,
+  DEFAULT_TABLE_ROWS,
+  required,
+  type PlanBuilder,
+  type TableRead,
+} from "./plan.js";
 
 /** Index ranges are chosen only when they keep at most this fraction of the table's rows. */
 export const INDEX_RANGE_MAX_FRACTION = 0.05;
@@ -823,8 +830,17 @@ export function selectivityOf(conjuncts: readonly Typed[]): number {
   let fraction = 1;
   for (const conjunct of conjuncts) {
     const expr = conjunct.expr;
-    if (expr.op === "compare") fraction *= expr.cmp === "=" ? DEFAULT_EQ_SEL : DEFAULT_INEQ_SEL;
-    else if (expr.op === "inList") fraction *= Math.min(1, DEFAULT_EQ_SEL * expr.list.length);
+    // Zero-source predicates (e.g. `ABS(1)=1`, `'a' LIKE 'a'`, `(SELECT TRUE)`) filter either
+    // every row or no row; shrinking one side's row estimate for them distorts join build order.
+    if (columnsIn(expr).size === 0) continue;
+    if (expr.op === "compare") {
+      if (expr.cmp === "=") {
+        const bareCol = expr.left.op === "column" || expr.right.op === "column";
+        fraction *= bareCol ? DEFAULT_EQ_SEL : DEFAULT_EQ_SEL * 2;
+      } else {
+        fraction *= DEFAULT_INEQ_SEL;
+      }
+    } else if (expr.op === "inList") fraction *= Math.min(1, DEFAULT_EQ_SEL * expr.list.length);
     else if (
       expr.op === "call" &&
       expr.fn === "array_any" &&

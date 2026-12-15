@@ -335,6 +335,12 @@ export type Rel =
       /** Per key: `IS NOT DISTINCT FROM` instead of `=`. */
       readonly nullSafe: readonly boolean[];
       /**
+       * When true on an inner/semi hash join whose probe side has no constant-error or volatile
+       * expressions, an empty build side skips scanning `left` (matching PostgreSQL's
+       * `ExecHashJoinImpl` empty-inner shortcut).
+       */
+      readonly skipEmptyProbe?: true;
+      /**
        * Mark joins: how many leading keys are correlation keys (R20.1); absent is 0. Never set on
        * other kinds.
        */

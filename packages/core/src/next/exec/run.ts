@@ -283,6 +283,16 @@ export class QueryRuntime {
   get hasPendingInitPlans(): boolean {
     return this.#pendingInitSlotSet.size > 0;
   }
+  #activeInitPlans = 0;
+  enterInitPlan(): void {
+    this.#activeInitPlans++;
+  }
+  leaveInitPlan(): void {
+    if (this.#activeInitPlans > 0) this.#activeInitPlans--;
+  }
+  hasActiveInitPlans(): boolean {
+    return this.#activeInitPlans > 0;
+  }
   registerPendingInitPlan(slot: number, runner: () => Promise<void>): void {
     this.#pendingInitPlans.set(slot, runner);
     this.#pendingInitSlotSet.add(slot);
@@ -2489,6 +2499,18 @@ function scopedProgress(ordinary: number, scoped: number | { complete: number })
  * enforcing PostgreSQL cardinality (0 rows -> NULL, 1 row -> value, >= 2 rows -> 21000)
  * and charging the buffered scalar value to the memory governor with zero leaked bytes.
  */
+/**
+ * Signals that a nested initPlan could not immediately admit its preparation buffers while an
+ * outer initPlan holds memory. The outer `runInitPlan` releases its buffers, resolves `slot`
+ * while holding nothing, and restarts cleanly without deadlocking the governor.
+ */
+class NestedInitPlanWouldWait extends Error {
+  constructor(readonly slot: number) {
+    super(`Nested initPlan slot ${String(slot)} requires outer initPlan memory release`);
+    this.name = "NestedInitPlanWouldWait";
+  }
+}
+
 export async function runInitPlan(
   parent: QueryRuntime,
   subPlan: PhysicalPlan,
@@ -2516,12 +2538,18 @@ export async function runInitPlan(
     signal: parent.signal,
   };
   const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;
-  const preparation = preparationGovernor(parent.request.governor, label);
-  const deferred = new DeferredGrant(`${label}/result`);
-  preparation?.besides(() => {
-    const outer = parent.waitingHoldings();
-    return { ...outer, grants: [...outer.grants, deferred] };
-  });
+  let deferred = new DeferredGrant(`${label}/result`);
+  const makePreparation = () => {
+    const prep = preparationGovernor(parent.request.governor, label, () =>
+      parent.hasActiveInitPlans(),
+    );
+    prep?.besides(() => {
+      const outer = parent.waitingHoldings();
+      return { ...outer, grants: [...outer.grants, deferred] };
+    });
+    return prep;
+  };
+  let preparation = makePreparation();
 
   const capture: {
     count: number;
@@ -2596,6 +2624,7 @@ export async function runInitPlan(
   let restartEpoch = macrotaskEpoch();
   let restarts = 0;
   let keepDeferred = false;
+  const resolvedNested = new Set<number>();
   try {
     for (;;) {
       parent.signal.throwIfAborted();
@@ -2611,10 +2640,39 @@ export async function runInitPlan(
       subRuntime.atomicResult(deferred, 0);
       subRuntime.resultGrant(deferred);
       try {
-        await subProgram(subRuntime, sink);
-        await pending;
+        parent.enterInitPlan();
+        try {
+          await subProgram(subRuntime, sink);
+          await pending;
+        } finally {
+          parent.leaveInitPlan();
+        }
         break;
       } catch (error) {
+        if (
+          error instanceof NestedInitPlanWouldWait &&
+          capture.count === 0 &&
+          !resolvedNested.has(error.slot)
+        ) {
+          resolvedNested.add(error.slot);
+          subRuntime.abort(error);
+          await subRuntime.close();
+          subRuntime = null;
+          preparation?.close();
+          deferred.close();
+          await sizingSettled(parent.signal);
+          await parent.resolveInitPlan(error.slot);
+          deferred = new DeferredGrant(`${label}/result`);
+          preparation = makePreparation();
+          continue;
+        }
+        if (
+          error instanceof PreparationWouldWait &&
+          parent.hasActiveInitPlans() &&
+          capture.count === 0
+        ) {
+          throw new NestedInitPlanWouldWait(slot);
+        }
         if (
           !(error instanceof PreparationWouldWait) ||
           preparation === null ||
@@ -2647,13 +2705,24 @@ export async function runInitPlan(
     if (capture.count === 0) {
       closeCaptured();
       deferred.close();
-      const [nullGrant] = await admitWorkingSet(parent.request.governor, {
-        label: `${label}/scalar`,
-        includesProgress: true,
-        signal: parent.signal,
-        holdings: () => parent.waitingHoldings(),
-        grants: [{ label: `${label}/scalar`, minimumBytes: 512, spillable: false }],
-      });
+      let nullGrant: Grant | null = null;
+      if (parent.hasActiveInitPlans()) {
+        nullGrant = parent.request.governor.tryAdmit({
+          label: `${label}/scalar`,
+          minimumBytes: 512,
+          spillable: false,
+        });
+        if (nullGrant === null) throw new NestedInitPlanWouldWait(slot);
+      } else {
+        const [admitted] = await admitWorkingSet(parent.request.governor, {
+          label: `${label}/scalar`,
+          includesProgress: true,
+          signal: parent.signal,
+          holdings: () => parent.waitingHoldings(),
+          grants: [{ label: `${label}/scalar`, minimumBytes: 512, spillable: false }],
+        });
+        nullGrant = admitted ?? null;
+      }
       if (!nullGrant?.allocate(512)) {
         nullGrant?.close();
         throw new ExecutionError(
