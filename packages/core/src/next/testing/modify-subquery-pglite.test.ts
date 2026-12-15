@@ -2371,10 +2371,23 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE v + v + v + v = 0 AND (1 / (id - 1) = 1 AND id = 2) = (1 = 1)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE v + v + v + v = 0 AND (1 / (id - 1) <> 1 OR id <> 2) = (1 = 2)) RETURNING v",
       "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE v + v + v + v = 0 AND (1 / (id - 1) <> 1 OR id <> 2) = (1 = 2)) RETURNING v",
-      // R107/R108 cases: never drop untyped/mismatched constant boolean comparisons (`42883`),
-      // and include LIKE ESCAPE in hash-consed OR-branch keys so distinct escapes stay separate.
+      // R107/R108/R109 cases: never drop untyped/mismatched constant boolean comparisons (`42883`)
+      // or non-boolean NOT operands (`42804`), keep valid constant-bool expansions (`1 + 1 = 2`,
+      // `TRUE::boolean`, `1::bigint = 1`), and normalize LIKE ESCAPE per PG `like_escape()`.
       "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (NULL::integer IS DISTINCT FROM FALSE)) RETURNING v",
-      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND ((lower(v::text) LIKE '1!%' ESCAPE '!' AND id > 0) OR (lower(v::text) LIKE '1!%' ESCAPE '#' AND id > 0))) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (id = 1) = (NULL::date::boolean IS DISTINCT FROM FALSE)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE ((NOT id) = FALSE) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (NOT NOT id) = 1) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE ((NOT 'true') = FALSE) = 't') RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (NOT NOT 'true') = 't') RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (1 / (id - 1) = 1 AND id = 2) = (1 + 1 = 2)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE (1 / (id - 1) = 1 AND id = 2) = (1 + 1 = 2)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (1 / (id - 1) = 1 AND id = 2) = TRUE::boolean) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE (1 / (id - 1) = 1 AND id = 2) = (1::bigint = 1)) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND ((v::text LIKE '9%' ESCAPE '!' AND id > 0) OR (v::text LIKE '9%' ESCAPE '#' AND id > 0))) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT * FROM t) d WHERE 1 / (id - 1) = 1 AND ((v::text LIKE '9%' ESCAPE '!' AND id > 0) OR (v::text LIKE '9%' ESCAPE '#' AND id > 0))) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND ((v::text LIKE '1!%' ESCAPE '!' AND id > 0) OR (v::text LIKE '1!%' ESCAPE '#' AND id > 0))) RETURNING v",
+      "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE 1 / (id - 1) = 1 AND ((v::text LIKE '1\\\\%' AND id > 0) OR (v::text LIKE '1\\\\%' ESCAPE '!' AND id > 0))) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(

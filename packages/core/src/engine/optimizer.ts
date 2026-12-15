@@ -1977,10 +1977,29 @@ const complementaryOperators = new Map<PredicateOperator, PredicateOperator>([
   ["IS NOT DISTINCT FROM", "IS DISTINCT FROM"],
 ]);
 
-function isSyntacticallyBooleanConditionOrLogical(expression: Expression): boolean {
-  return (
-    expression.kind === "logical" || expression.kind === "condition" || expression.kind === "not"
-  );
+function isSyntacticallyBooleanConditionOrLogical(
+  expression: Expression,
+  memo?: ConstEvalMemo,
+): boolean {
+  const cached = memo?.syntacticBool.get(expression);
+  if (cached !== undefined) return cached;
+  let current = expression;
+  const chain: Expression[] = [];
+  while (current.kind === "not") {
+    const hit = memo?.syntacticBool.get(current);
+    if (hit !== undefined) {
+      for (const node of chain) memo?.syntacticBool.set(node, hit);
+      return hit;
+    }
+    chain.push(current);
+    current = current.operand;
+  }
+  const result = current.kind === "logical" || current.kind === "condition";
+  if (memo !== undefined) {
+    memo.syntacticBool.set(current, result);
+    for (const node of chain) memo.syntacticBool.set(node, result);
+  }
+  return result;
 }
 
 function isTruthTestCondition(expression: Expression): boolean {
@@ -2009,7 +2028,7 @@ function matchSimplifiableBoolEquality(
   const boolVal = rightBool ?? leftBool;
   if (boolVal === undefined) return undefined;
   const other = rightBool !== undefined ? left : right;
-  if (!isSyntacticallyBooleanConditionOrLogical(other) || isTruthTestCondition(other)) {
+  if (!isSyntacticallyBooleanConditionOrLogical(other, memo) || isTruthTestCondition(other)) {
     return undefined;
   }
   const keepPositive = operator === "=" ? boolVal : !boolVal;
@@ -2028,7 +2047,7 @@ function canPushNegation(
   if (cached !== undefined) return cached;
   let result = false;
   if (expression.kind === "not") {
-    result = true;
+    result = isSyntacticallyBooleanConditionOrLogical(expression.operand, memo);
   } else if (expression.kind === "logical") {
     result =
       canPushNegation(expression.left, canNegateMemo, memo) &&
@@ -2063,6 +2082,18 @@ function simplifyNegations(
   memo = createConstEvalMemo(),
 ): Expression {
   if (expression.kind === "not") {
+    // Only cancel a double-NOT when the operand is syntactically boolean; otherwise keep both
+    // NOT nodes so lowering still enforces boolean operand typing (e.g. `NOT NOT id` -> 42804
+    // and `(NOT NOT 'true') = 't'` -> boolean comparison).
+    if (negate && !isSyntacticallyBooleanConditionOrLogical(expression.operand, memo)) {
+      return {
+        kind: "not",
+        operand: {
+          kind: "not",
+          operand: simplifyNegations(expression.operand, false, canNegateMemo, memo),
+        },
+      };
+    }
     return simplifyNegations(expression.operand, !negate, canNegateMemo, memo);
   }
   if (expression.kind === "logical") {
@@ -6275,6 +6306,8 @@ interface ConstEvalMemo {
   readonly hasColOrParam: Map<Expression, boolean>;
   /** Memoized boolean-simplified plan-cost expressions indexed by `(atRoot ? 2 : 0) | (negate ? 1 : 0)`. */
   readonly simplifiedBool: Map<Expression, Array<Expression | undefined>>;
+  /** Memoized syntactic boolean check for O(N) NOT-chain cancellation. */
+  readonly syntacticBool: Map<Expression, boolean>;
   /** Memoized hash-consed structural keys for O(N) OR-branch deduplication. */
   readonly branchKeys: Map<Expression, string>;
   readonly branchKeyIds: Map<string, string>;
@@ -6312,6 +6345,7 @@ function createConstEvalMemo(): ConstEvalMemo {
     unfoldedZero: new Map(),
     hasColOrParam: new Map(),
     simplifiedBool: new Map(),
+    syntacticBool: new Map(),
     branchKeys: new Map(),
     branchKeyIds: new Map(),
     mathWorkUsed: 0,
@@ -12863,6 +12897,99 @@ const PG_BOOL_FALSE_SPELLING = new Set([
   "0",
 ]);
 
+function isBooleanCastableNullSqlType(sqlType: string | undefined): boolean {
+  if (sqlType === undefined) return true;
+  const norm = sqlType
+    .trim()
+    .toLowerCase()
+    .replace(/\s*\([^)]*\)$/, "");
+  return (
+    norm === "bool" ||
+    norm === "boolean" ||
+    norm === "int4" ||
+    norm === "int" ||
+    norm === "integer" ||
+    norm === "text" ||
+    norm === "varchar" ||
+    norm === "character varying" ||
+    norm === "char" ||
+    norm === "character" ||
+    norm === "bpchar"
+  );
+}
+
+function constantValueCompareCategory(val: ConstantValue): string {
+  switch (val.kind) {
+    case "bool":
+      return "bool";
+    case "int":
+    case "numeric":
+    case "float":
+      return "num";
+    case "text":
+      return "text";
+    case "null": {
+      if (val.sqlType === undefined) return "unknown";
+      const norm = val.sqlType
+        .trim()
+        .toLowerCase()
+        .replace(/\s*\([^)]*\)$/, "");
+      if (norm === "bool" || norm === "boolean") return "bool";
+      if (
+        norm === "int2" ||
+        norm === "smallint" ||
+        norm === "int4" ||
+        norm === "int" ||
+        norm === "integer" ||
+        norm === "int8" ||
+        norm === "bigint" ||
+        norm === "numeric" ||
+        norm === "decimal" ||
+        norm === "float4" ||
+        norm === "real" ||
+        norm === "float8" ||
+        norm === "double precision"
+      ) {
+        return "num";
+      }
+      if (
+        norm === "text" ||
+        norm === "varchar" ||
+        norm === "character varying" ||
+        norm === "char" ||
+        norm === "character" ||
+        norm === "bpchar"
+      ) {
+        return "text";
+      }
+      return `other:${norm}`;
+    }
+  }
+}
+
+function areConstantOperandsCompatible(l: ConstantValue, r: ConstantValue): boolean {
+  const lc = constantValueCompareCategory(l);
+  const rc = constantValueCompareCategory(r);
+  if (lc === "unknown" || rc === "unknown") return true;
+  return lc === rc;
+}
+
+function isBooleanCompatibleBranch(expr: Expression, memo: ConstEvalMemo): boolean {
+  if (hasConstantErrorCandidate(expr, memo)) return false;
+  const b = tryEvalConstantBool(expr, memo);
+  if (b !== undefined) {
+    if (b === null) {
+      const ev = tryEvalSafeConstant(expr, memo);
+      if (ev.ok && ev.val.kind === "null" && ev.val.sqlType !== undefined) {
+        const cat = constantValueCompareCategory(ev.val);
+        return cat === "bool" || cat === "unknown";
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 function tryEvalConstantBool(
   expression: Expression,
   memo: ConstEvalMemo,
@@ -12893,7 +13020,9 @@ function tryEvalConstantBool(
         const ev = tryEvalSafeConstant(arg, memo);
         if (ev.ok) {
           if (ev.val.kind === "null") {
-            result = null;
+            if (isBooleanCastableNullSqlType(ev.val.sqlType)) {
+              result = null;
+            }
           } else if (ev.val.kind === "text") {
             const s = trimAsciiSpace(ev.val.value).toLowerCase();
             if (PG_BOOL_TRUE_SPELLING.has(s)) {
@@ -12907,47 +13036,54 @@ function tryEvalConstantBool(
     }
   } else if (expr.kind === "call" && expr.name === "COALESCE") {
     let sawUnknown = false;
+    let firstNonNull: boolean | undefined;
     for (const arg of expr.arguments) {
-      if (hasConstantErrorCandidate(arg, memo)) {
+      if (!isBooleanCompatibleBranch(arg, memo)) {
         sawUnknown = true;
         break;
       }
-      const b = tryEvalConstantBool(arg, memo);
-      if (b === null) continue;
-      if (b === true || b === false) {
-        result = b;
-        break;
+      if (firstNonNull === undefined) {
+        const b = tryEvalConstantBool(arg, memo);
+        if (b === true || b === false) firstNonNull = b;
       }
-      sawUnknown = true;
-      break;
     }
-    if (result === undefined && !sawUnknown) {
-      result = null;
+    if (!sawUnknown) {
+      result = firstNonNull ?? null;
     }
   } else if (expr.kind === "case") {
-    let resolved = false;
+    let allResultBranchesValid = true;
     for (const branch of expr.branches) {
-      if (hasConstantErrorCandidate(branch.when, memo)) {
-        resolved = true;
+      if (!isBooleanCompatibleBranch(branch.then, memo)) {
+        allResultBranchesValid = false;
         break;
       }
-      const cond = tryEvalConstantBool(branch.when, memo);
-      if (cond === false || cond === null) continue;
-      if (cond === true) {
-        if (!hasConstantErrorCandidate(branch.then, memo)) {
+    }
+    if (
+      allResultBranchesValid &&
+      expr.otherwise !== undefined &&
+      !isBooleanCompatibleBranch(expr.otherwise, memo)
+    ) {
+      allResultBranchesValid = false;
+    }
+    if (allResultBranchesValid) {
+      let resolved = false;
+      for (const branch of expr.branches) {
+        if (hasConstantErrorCandidate(branch.when, memo)) {
+          resolved = true;
+          break;
+        }
+        const cond = tryEvalConstantBool(branch.when, memo);
+        if (cond === false || cond === null) continue;
+        if (cond === true) {
           result = tryEvalConstantBool(branch.then, memo);
+          resolved = true;
+          break;
         }
         resolved = true;
         break;
       }
-      resolved = true;
-      break;
-    }
-    if (!resolved) {
-      if (expr.otherwise === undefined) {
-        result = null;
-      } else if (!hasConstantErrorCandidate(expr.otherwise, memo)) {
-        result = tryEvalConstantBool(expr.otherwise, memo);
+      if (!resolved) {
+        result = expr.otherwise === undefined ? null : tryEvalConstantBool(expr.otherwise, memo);
       }
     }
   } else if (expr.kind === "condition") {
@@ -12973,7 +13109,7 @@ function tryEvalConstantBool(
       } else {
         const l = tryEvalSafeConstant(expr.left, memo);
         const r = tryEvalSafeConstant(expr.right, memo);
-        if (l.ok && r.ok) {
+        if (l.ok && r.ok && areConstantOperandsCompatible(l.val, r.val)) {
           let eq: boolean | undefined;
           if (l.val.kind === "null" && r.val.kind === "null") {
             eq = true;
@@ -13006,7 +13142,7 @@ function tryEvalConstantBool(
       } else {
         const l = tryEvalSafeConstant(expr.left, memo);
         const r = tryEvalSafeConstant(expr.right, memo);
-        if (l.ok && r.ok) {
+        if (l.ok && r.ok && areConstantOperandsCompatible(l.val, r.val)) {
           if (l.val.kind === "null" || r.val.kind === "null") {
             result = null;
           } else {
@@ -13278,46 +13414,61 @@ function collectAndBranches(expression: Expression, out: Expression[]): void {
  * untyped/mismatched comparisons or casts (`NULL::integer IS DISTINCT FROM FALSE`, `1 = TRUE`),
  * so dropping the constant side can never suppress a lowering or runtime error.
  */
+/**
+ * Provably type-valid constant boolean check used by BOTH AST-rewriting `simplifyNegations` /
+ * `normalizeBooleanPredicates` and non-mutating `simplifyBooleanExprForPlanCost`. Relies on
+ * `tryEvalConstantBool`'s typed-NULL and branch-type checks so valid constant expressions
+ * (`1 + 1 = 2`, `TRUE::boolean`, `1::bigint = 1`) fold while invalid ones
+ * (`NULL::integer IS DISTINCT FROM FALSE`, `NULL::date::boolean`) stay untouched for lowering.
+ */
 function safeConstantBoolForRewrite(
   expression: Expression,
   memo: ConstEvalMemo,
 ): boolean | undefined {
   const expr = unwrapGuardedExpression(expression);
   if (expr.kind === "literal" && typeof expr.value === "boolean") return expr.value;
-  if (expr.kind === "not") {
-    const inner = safeConstantBoolForRewrite(expr.operand, memo);
-    return inner === undefined ? undefined : !inner;
-  }
-  if (expr.kind === "logical") {
-    const l = safeConstantBoolForRewrite(expr.left, memo);
-    const r = safeConstantBoolForRewrite(expr.right, memo);
-    if (l === undefined || r === undefined) return undefined;
-    return expr.operator === "and" ? l && r : l || r;
-  }
-  if (expr.kind === "condition" && STRICT_NULL_COMPARE_OPS.has(expr.operator)) {
-    const l = unwrapGuardedExpression(expr.left);
-    const r = unwrapGuardedExpression(expr.right);
-    if (l.kind === "literal" && r.kind === "literal" && l.value !== null && r.value !== null) {
-      const lt = typeof l.value;
-      const rt = typeof r.value;
-      const bothNum = (lt === "number" || lt === "bigint") && (rt === "number" || rt === "bigint");
-      if (bothNum || (lt === "boolean" && rt === "boolean")) {
-        const b = tryEvalConstantBool(expr, memo);
-        if (typeof b === "boolean") return b;
-      }
-    }
+  if (
+    !expressionHasColumnOrParam(expr, memo) &&
+    !hasConstantErrorCandidate(expr, memo) &&
+    !expressionHasVolatileOrSequenceCall(expr)
+  ) {
+    const boolVal = tryEvalConstantBool(expr, memo);
+    if (typeof boolVal === "boolean") return boolVal;
   }
   return undefined;
 }
 
 function constantBoolForPlanCost(expression: Expression, memo: ConstEvalMemo): boolean | undefined {
-  const expr = unwrapGuardedExpression(expression);
-  if (expr.kind === "literal" && typeof expr.value === "boolean") return expr.value;
-  if (!expressionHasColumnOrParam(expr, memo) && !hasConstantErrorCandidate(expr, memo)) {
-    const boolVal = tryEvalConstantBool(expr, memo);
-    if (typeof boolVal === "boolean") return boolVal;
+  return safeConstantBoolForRewrite(expression, memo);
+}
+
+/**
+ * Mirrors PostgreSQL's `like_escape()` normalization onto the default `\` escape character so
+ * equivalent LIKE patterns (`'9%' ESCAPE '!'`, `'9%' ESCAPE '#'`, `'9%'`) receive the same
+ * OR-branch key while distinct patterns (`'1!%' ESCAPE '!'` vs `'1!%' ESCAPE '#'`, `'1\\%'` vs
+ * `'1\\%' ESCAPE '!'`, or invalid trailing escapes) stay distinct.
+ */
+function normalizeLikePatternForOrKey(pattern: string, escape: string): string | undefined {
+  if (escape === "\\") return pattern;
+  if (escape === "") return pattern.replace(/\\/g, "\\\\");
+  const escChars = Array.from(escape);
+  if (escChars.length !== 1) return undefined;
+  const esc = escChars[0];
+  let out = "";
+  let afterEscape = false;
+  for (const ch of pattern) {
+    if (afterEscape) {
+      out += "\\" + ch;
+      afterEscape = false;
+    } else if (ch === esc) {
+      afterEscape = true;
+    } else if (ch === "\\") {
+      out += "\\\\";
+    } else {
+      out += ch;
+    }
   }
-  return undefined;
+  return afterEscape ? undefined : out;
 }
 
 /**
@@ -13475,9 +13626,25 @@ function foldedOrBranchKey(expression: Expression, memo: ConstEvalMemo): string 
   } else {
     const rw = rewriteSource(expression) ?? "";
     switch (expression.kind) {
-      case "condition":
+      case "condition": {
+        if (
+          expression.operator === "LIKE" ||
+          expression.operator === "NOT LIKE" ||
+          expression.operator === "ILIKE" ||
+          expression.operator === "NOT ILIKE"
+        ) {
+          const rightEv = tryEvalSafeConstant(expression.right, memo);
+          if (rightEv.ok && rightEv.val.kind === "text") {
+            const norm = normalizeLikePatternForOrKey(rightEv.val.value, expression.escape ?? "\\");
+            if (norm !== undefined) {
+              rawKey = `cond:${expression.operator}:\\:${String(rw)}:${foldedOrBranchKey(expression.left, memo)}:pat:${JSON.stringify(norm)}`;
+              break;
+            }
+          }
+        }
         rawKey = `cond:${expression.operator}:${expression.escape === undefined ? "" : JSON.stringify(expression.escape)}:${String(rw)}:${foldedOrBranchKey(expression.left, memo)}:${foldedOrBranchKey(expression.right, memo)}`;
         break;
+      }
       case "logical":
         rawKey = `log:${expression.operator}:${String(rw)}:${foldedOrBranchKey(expression.left, memo)}:${foldedOrBranchKey(expression.right, memo)}`;
         break;
