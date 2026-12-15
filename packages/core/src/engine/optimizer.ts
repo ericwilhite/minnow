@@ -4346,6 +4346,7 @@ function decorrelateGeneralScalar(
     for (const item of windowed.block.select) {
       if (!/^\0order \d+\0$/.test(item.alias)) continue;
       if (item.expression.kind !== "column") continue;
+      if (identifierSource(item.expression)?.parts.length === 1) continue;
       if (winUsed.has(item.alias) || shapeCols.has(item.alias)) continue;
       const outRefs: string[] = [];
       collectExpressionOutsideReferences(item.expression, winInputScope, outRefs);
@@ -15463,6 +15464,7 @@ function collectExpressionOutsideReferences(
 ): void {
   const visit = (expression: Expression): void => {
     if (expression.kind === "column") {
+      if (identifierSource(expression)?.parts.length === 1) return;
       const parts = expression.reference.split(".");
       const alias = parts[0];
       if (parts.length === 2 && alias !== undefined && !scope.has(alias)) {
