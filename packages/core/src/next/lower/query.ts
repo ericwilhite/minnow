@@ -624,7 +624,18 @@ class Grouping {
     for (const expression of groupBy) {
       const identity = encodeQueryIdentity(expression);
       if (this.#keyIdentities.has(identity)) continue;
+      const wasVolatile = builder.state.volatile;
+      builder.state.volatile = false;
       const typed = settle(lowerExpression(expression, source, builder.state), builder.parameters);
+      const keyVolatile: boolean = ((): boolean => builder.state.volatile)();
+      builder.state.volatile = wasVolatile || keyVolatile;
+      const existingPosition = keyVolatile
+        ? -1
+        : this.keys.findIndex((prev) => sameOrderExpression(prev.expr, typed.expr));
+      if (existingPosition !== -1) {
+        this.#keyIdentities.set(identity, existingPosition);
+        continue;
+      }
       const position = this.keys.length;
       this.keys.push(typed);
       this.#keyIdentities.set(identity, position);
@@ -1251,9 +1262,18 @@ function lowerBlockBody(
   };
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
   const hidden: Collated[] = [];
-  const order = block.orderBy.map((entry) => {
+  const order: Array<{
+    readonly position: number;
+    readonly direction: "asc" | "desc";
+    readonly nulls: "first" | "last";
+    readonly collation: string | null;
+  }> = [];
+  const orderExprAt = (pos: number): ScalarExpr | undefined =>
+    pos < items.length ? items[pos]?.expr : hidden[pos - items.length]?.expr;
+  for (const entry of block.orderBy) {
     const expression = entry.expression;
     let position = -1;
+    let entryVolatile = false;
     if (expression.kind === "column") {
       if (isResolvedOrderTarget(expression) || isMinted(expression.reference)) {
         position = names.indexOf(expression.reference);
@@ -1294,10 +1314,14 @@ function lowerBlockBody(
     }
     let collation: string | null;
     if (position === -1) {
+      const wasVolatile = state.volatile;
+      state.volatile = false;
       const typed = settle(
         lowerExpression(expression, outputScope, state),
         builder.parameters,
       ) as Collated;
+      entryVolatile = ((): boolean => state.volatile)();
+      state.volatile = wasVolatile || entryVolatile;
       collation = typed.collation ?? null;
       const identity = encodeQueryIdentity(expression);
       const existing = select.findIndex(
@@ -1307,17 +1331,47 @@ function lowerBlockBody(
         position = existing;
         ensureSelectLowered(position);
       } else {
+        // PostgreSQL addTargetToSortList deduplicates redundant non-volatile ORDER BY keys
+        // (keeping the first occurrence so `ORDER BY id, id` and `ORDER BY id, id DESC`
+        // match `ORDER BY id`).
+        const dupOrder = entryVolatile
+          ? undefined
+          : order.find((prev) => {
+              if (prev.collation !== collation) return false;
+              const prevExpr = orderExprAt(prev.position);
+              return (
+                prevExpr !== undefined &&
+                sameOrderExpression(prevExpr, typed.expr, resolveDecorrelated)
+              );
+            });
+        if (dupOrder !== undefined) continue;
         position = items.length + hidden.length;
         hidden.push(typed);
       }
     } else collation = items[position]?.collation ?? null;
-    return {
+    if (!entryVolatile) {
+      const curExpr = orderExprAt(position);
+      if (
+        curExpr !== undefined &&
+        order.some((prev) => {
+          if (prev.collation !== collation) return false;
+          if (prev.position === position) return true;
+          const prevExpr = orderExprAt(prev.position);
+          return (
+            prevExpr !== undefined && sameOrderExpression(prevExpr, curExpr, resolveDecorrelated)
+          );
+        })
+      ) {
+        continue;
+      }
+    }
+    order.push({
       position,
       direction: entry.direction,
       nulls: entry.nulls ?? (entry.direction === "desc" ? ("first" as const) : ("last" as const)),
       collation,
-    };
-  });
+    });
+  }
   const finalItems: Collated[] = select.map((_, index) => {
     const resolved = ensureSelectLowered(index);
     if (resolved === undefined) throw new PlanningError("select item vanished", "XX000");

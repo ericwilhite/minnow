@@ -43,6 +43,19 @@ export interface OrderCastTag {
 const unfoldedExprByFolded = new WeakMap<ScalarExpr, ScalarExpr>();
 const orderCastTagByExpr = new WeakMap<ScalarExpr, OrderCastTag>();
 const orderOriginByExpr = new WeakMap<ScalarExpr, unknown>();
+const windowWrapperInfoByRel = new WeakMap<
+  object,
+  { readonly base: unknown; readonly windows: readonly unknown[] }
+>();
+
+/** Records the underlying base relation and analyzed window specs of a synthetic `lowerWindowed` wrapper. */
+export function rememberWindowWrapperInfo(
+  rel: object,
+  base: unknown,
+  windows: readonly unknown[],
+): void {
+  windowWrapperInfoByRel.set(rel, { base, windows });
+}
 
 /** Records the pre-constant-folding ScalarExpr so ORDER BY alias matching sees `1 + 0` != `1`. */
 export function rememberUnfoldedExpr(folded: ScalarExpr, original: ScalarExpr): void {
@@ -91,6 +104,14 @@ export function canonicalizeRelForOrder(
     return value.map((item) => canonicalizeRelForOrder(item, slotToOuter));
   }
   const obj = value as Record<string, unknown>;
+  const winWrap = windowWrapperInfoByRel.get(obj);
+  if (winWrap !== undefined) {
+    return {
+      __windowWrapper: true,
+      base: canonicalizeRelForOrder(winWrap.base, slotToOuter),
+      windows: canonicalizeRelForOrder(winWrap.windows, slotToOuter),
+    };
+  }
   if ("__decorrelatedThunk" in obj && typeof obj.__decorrelatedThunk === "function") {
     return canonicalizeRelForOrder((obj.__decorrelatedThunk as () => unknown)(), slotToOuter);
   }
