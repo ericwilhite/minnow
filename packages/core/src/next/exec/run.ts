@@ -279,11 +279,17 @@ export class QueryRuntime {
   readonly #initPlanCleanups: Array<() => void> = [];
   readonly #pendingInitPlans = new Map<number, () => Promise<void>>();
   readonly #pendingInitSlotSet = new Set<number>();
+  #parentInitRuntime: QueryRuntime | null = null;
+  #inheritedParamSlots: readonly number[] = [];
+  #sharedPendingInitSlots = false;
+  #ownedParamSlots = false;
   #initPlanRels: Map<number, Rel> | null = null;
   #sharedInitPlanRels = false;
   readonly #initPlanInFlight = new Map<number, Promise<void>>();
   get hasPendingInitPlans(): boolean {
-    return this.#pendingInitSlotSet.size > 0;
+    return (
+      this.#pendingInitSlotSet.size > 0 || (this.#parentInitRuntime?.hasPendingInitPlans ?? false)
+    );
   }
   #activeInitPlans = 0;
   enterInitPlan(): void {
@@ -295,7 +301,24 @@ export class QueryRuntime {
   hasActiveInitPlans(): boolean {
     return this.#activeInitPlans > 0;
   }
+  #writeParamSlot(slot: number, vector: FlatVector): void {
+    if (this.params.slots.length > 0 || slot >= 0) {
+      if (!this.#ownedParamSlots) {
+        this.params.slots = [...this.params.slots];
+        this.#ownedParamSlots = true;
+      }
+      (this.params.slots as FlatVector[])[slot] = vector;
+    }
+  }
   registerPendingInitPlan(slot: number, runner: () => Promise<void>, rel?: Rel): void {
+    if (this.#sharedPendingInitSlots) {
+      if (this.params.pendingInitSlots !== undefined) {
+        for (const inherited of this.params.pendingInitSlots) {
+          this.#pendingInitSlotSet.add(inherited);
+        }
+      }
+      this.#sharedPendingInitSlots = false;
+    }
     this.#pendingInitPlans.set(slot, runner);
     this.#pendingInitSlotSet.add(slot);
     if (rel !== undefined) {
@@ -308,15 +331,26 @@ export class QueryRuntime {
     this.params.pendingInitSlots = this.#pendingInitSlotSet;
   }
   initPlanRel(slot: number): Rel | undefined {
-    return this.#initPlanRels?.get(slot);
+    return this.#initPlanRels?.get(slot) ?? this.#parentInitRuntime?.initPlanRel(slot);
+  }
+  initPlanValue(slot: number): InitPlanSlot | undefined {
+    return this.#initPlanSlots.get(slot) ?? this.#parentInitRuntime?.initPlanValue(slot);
   }
   resolveInitPlan(slot: number): Promise<void> {
     if (this.#initPlanSlots.has(slot)) return Promise.resolve();
     const existing = this.#initPlanInFlight.get(slot);
     if (existing !== undefined) return existing;
     const runner = this.#pendingInitPlans.get(slot);
-    if (runner === undefined)
+    if (runner === undefined) {
+      const parent = this.#parentInitRuntime;
+      if (parent !== null) {
+        return parent.resolveInitPlan(slot).then(() => {
+          const resolved = parent.initPlanValue(slot);
+          if (resolved !== undefined) this.#writeParamSlot(slot, resolved.vector);
+        });
+      }
       return Promise.reject(new RangeError(`InitPlan slot ${String(slot)} is not registered`));
+    }
     const work = runner().finally(() => {
       this.#initPlanInFlight.delete(slot);
       if (this.#initPlanSlots.has(slot)) {
@@ -334,11 +368,7 @@ export class QueryRuntime {
     this.#initPlanSlots.set(slot, value);
     this.#pendingInitPlans.delete(slot);
     this.#pendingInitSlotSet.delete(slot);
-    if (this.params.slots.length > 0 || slot >= 0) {
-      const next = [...this.params.slots];
-      next[slot] = value.vector;
-      this.params.slots = next;
-    }
+    this.#writeParamSlot(slot, value.vector);
     if (grant !== undefined) {
       this.#initPlanGrants.push(grant);
       this.#grants.push(grant);
@@ -348,18 +378,13 @@ export class QueryRuntime {
   copyInitPlanValues(source: ReadonlyMap<number, InitPlanSlot>): void {
     for (const [slot, value] of source) this.#initPlanSlots.set(slot, value);
   }
-  inheritInitPlans(parent: QueryRuntime): void {
-    this.copyInitPlanValues(parent.#initPlanSlots);
+  inheritInitPlans(parent: QueryRuntime, referencedSlots: readonly number[] = []): void {
+    this.#parentInitRuntime = parent;
+    this.#inheritedParamSlots = referencedSlots;
     this.#initPlanRels = parent.#initPlanRels;
     this.#sharedInitPlanRels = parent.#initPlanRels !== null;
-    for (const slot of parent.#pendingInitPlans.keys()) {
-      if (this.#initPlanSlots.has(slot)) continue;
-      this.registerPendingInitPlan(slot, async () => {
-        await parent.resolveInitPlan(slot);
-        const resolved = parent.#initPlanSlots.get(slot);
-        if (resolved !== undefined) this.setInitPlanValue(slot, resolved);
-      });
-    }
+    this.params.pendingInitSlots = parent.params.pendingInitSlots ?? parent.#pendingInitSlotSet;
+    this.#sharedPendingInitSlots = true;
   }
   #allocateResult: ResultAllocator | null = null;
   resultAllocator(allocate: ResultAllocator): void {
@@ -1210,18 +1235,36 @@ export class QueryRuntime {
     let effectiveSlotBytes = binding.slotBytes;
     let effectiveLargest = binding.largestSlot;
     let effectiveLogical = binding.logicalBytes ?? binding.bytes;
-    if (this.#initPlanSlots.size > 0) {
+    if (
+      this.#initPlanSlots.size > 0 ||
+      (this.#parentInitRuntime !== null && this.#inheritedParamSlots.length > 0)
+    ) {
       const slots = effectiveSlotBytes
         ? [...effectiveSlotBytes]
         : Array.from({ length: this.plan.parameters.length }, () => 512);
-      for (const [slot, entry] of this.#initPlanSlots) {
+      const applySlot = (slot: number, entry: InitPlanSlot) => {
         const prior = slots[slot] ?? 0;
         const next = Math.max(prior, entry.bytes);
         slots[slot] = next;
         effectiveLogical += next - prior;
         if (next > effectiveLargest) effectiveLargest = next;
+      };
+      let touched = false;
+      for (const [slot, entry] of this.#initPlanSlots) {
+        touched = true;
+        applySlot(slot, entry);
       }
-      effectiveSlotBytes = slots;
+      if (this.#parentInitRuntime !== null) {
+        for (const slot of this.#inheritedParamSlots) {
+          if (this.#initPlanSlots.has(slot)) continue;
+          const entry = this.#parentInitRuntime.initPlanValue(slot);
+          if (entry !== undefined) {
+            touched = true;
+            applySlot(slot, entry);
+          }
+        }
+      }
+      if (touched) effectiveSlotBytes = slots;
     }
     this.#parameterSlotBytes = effectiveSlotBytes;
     const jsonSizing = this.#jsonDocumentSizing;
@@ -1427,11 +1470,27 @@ export class QueryRuntime {
       const bound = binding.bind(parameterGrant, this.request.statementTime);
       this.dispose(() => parameterGrant.close());
       const attach = (slots: ParameterSlots) => {
+        this.#ownedParamSlots = false;
+        let merged: FlatVector[] | undefined;
         if (this.#initPlanSlots.size > 0) {
-          const merged = [...slots.slots];
+          merged = [...slots.slots];
+          this.#ownedParamSlots = true;
           for (const [slot, entry] of this.#initPlanSlots) merged[slot] = entry.vector;
-          this.params.slots = merged;
-        } else this.params.slots = slots.slots;
+        }
+        if (this.#parentInitRuntime !== null && this.#inheritedParamSlots.length > 0) {
+          for (const slot of this.#inheritedParamSlots) {
+            if (this.#initPlanSlots.has(slot)) continue;
+            const entry = this.#parentInitRuntime.initPlanValue(slot);
+            if (entry !== undefined) {
+              if (merged === undefined) {
+                merged = [...slots.slots];
+                this.#ownedParamSlots = true;
+              }
+              merged[slot] = entry.vector;
+            }
+          }
+        }
+        this.params.slots = merged ?? slots.slots;
         for (const { entry, base, progress: lane, extra, capacity } of operators) {
           const sharedIndex = sharedParts.get(entry.rel.id);
           const share = phase(
@@ -1534,7 +1593,7 @@ export class QueryRuntime {
   /** Reservation pruning needs integer bounds before materializing any vectors. */
   boundParameter(slot: number): number | bigint | null {
     if (this.nativeParameters) return this.nativeParameters.boundParameter(slot);
-    const init = this.#initPlanSlots.get(slot);
+    const init = this.initPlanValue(slot);
     if (init !== undefined) {
       if (!isValidSlot(init.vector, 0)) return null;
       const data = init.vector.data;
@@ -1728,6 +1787,7 @@ export class QueryRuntime {
       if (!lane) throw new Error("Missing native phase result parts");
       target.parkIdle(this.governor, idleCredit, lane);
       this.params.slots = [];
+      this.#ownedParamSlots = false;
       await this.#releaseResources();
       this.#readStep = null;
       this.#readBytes = 0;
@@ -1795,6 +1855,7 @@ export class QueryRuntime {
     this.#bounds.clear();
     this.nativeInputTargets = null;
     this.params.slots = [];
+    this.#ownedParamSlots = false;
     const closeInitPlans = () => {
       for (const cleanup of this.#initPlanCleanups.splice(0).reverse()) cleanup();
       for (const grant of this.#initPlanGrants.splice(0).reverse()) grant.close();
@@ -1802,6 +1863,10 @@ export class QueryRuntime {
       this.#pendingInitPlans.clear();
       this.#pendingInitSlotSet.clear();
       this.#initPlanInFlight.clear();
+      this.#parentInitRuntime = null;
+      this.#inheritedParamSlots = [];
+      this.#sharedPendingInitSlots = false;
+      delete this.params.pendingInitSlots;
     };
     const closeSources = () => {
       let first: unknown,
@@ -2530,6 +2595,7 @@ export async function runInitPlan(
   subPlan: PhysicalPlan,
   subProgram: Program,
   slot: number,
+  referencedSlots: readonly number[] = [],
 ): Promise<void> {
   parent.signal.throwIfAborted();
   const type = parent.plan.parameters[slot];
@@ -2650,7 +2716,7 @@ export async function runInitPlan(
         null,
         preparation ?? parent.request.governor,
       );
-      subRuntime.inheritInitPlans(parent);
+      subRuntime.inheritInitPlans(parent, referencedSlots);
       subRuntime.atomicResult(deferred, 0);
       subRuntime.resultGrant(deferred);
       try {

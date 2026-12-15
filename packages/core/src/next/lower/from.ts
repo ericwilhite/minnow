@@ -1131,12 +1131,50 @@ export function lowerFrom(
         entries.filter((entry) => entry.nullSupplied).map((entry) => entry.source),
       );
       const deferred: Array<{ readonly typed: Typed; readonly order: number }> = [];
-      for (const typed of where)
+      const isCorrelatedProbeBlock = base.derived?.sql === "(correlation probes)";
+      const isGuardedConstFalse = (expr: ScalarExpr): boolean => {
+        if (!isCorrelatedProbeBlock || expr.op !== "distinctFrom" || !expr.negated) return false;
+        const isTrueLit = (e: ScalarExpr): boolean =>
+          e.op === "literal" &&
+          e.value.validity === null &&
+          e.value.data.layout === "bool" &&
+          e.value.data.values[0] !== 0;
+        const caseSide = isTrueLit(expr.right)
+          ? expr.left
+          : isTrueLit(expr.left)
+            ? expr.right
+            : null;
+        if (caseSide?.op !== "case" || caseSide.branches.length !== 1) return false;
+        const branch = at(caseSide.branches, 0);
+        const isSelfAnchor =
+          branch.when.op === "distinctFrom" &&
+          branch.when.negated &&
+          branch.when.left.op === "column" &&
+          branch.when.right.op === "column" &&
+          branch.when.left.index === branch.when.right.index;
+        if (!isSelfAnchor) return false;
+        const isFalseOrNullLit = (e: ScalarExpr): boolean =>
+          e.op === "literal" &&
+          (e.value.validity !== null ||
+            (e.value.data.layout === "bool" && e.value.data.values[0] === 0));
+        return (
+          isFalseOrNullLit(branch.then) &&
+          (caseSide.otherwise === null || isFalseOrNullLit(caseSide.otherwise))
+        );
+      };
+      for (const typed of where) {
+        let shortCircuited = false;
         for (const part of conjunctsOf(typed)) {
           if ([...sourcesOf(part.expr)].some((source) => nullableSources.has(source)))
             deferred.push({ typed: part, order: nextOrder++ });
           else add(part);
+          if (isGuardedConstFalse(part.expr)) {
+            shortCircuited = true;
+            break;
+          }
         }
+        if (shortCircuited) break;
+      }
       const initialInitSlots =
         builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
       promoteZeroSourceErrors(pool, initialInitSlots);
@@ -1180,10 +1218,11 @@ export function lowerFrom(
               return cur;
             };
             const check = (colSide: ScalarExpr, valSide: ScalarExpr): boolean => {
+              const col = unwrapCast(colSide);
               if (
-                colSide.op !== "column" ||
-                sourceOf(colSide.index) !== entry.source ||
-                entry.indexedColumn?.(colSide.index % SOURCE_STRIDE) !== true
+                col.op !== "column" ||
+                sourceOf(col.index) !== entry.source ||
+                entry.indexedColumn?.(col.index % SOURCE_STRIDE) !== true
               ) {
                 return false;
               }
@@ -2651,25 +2690,85 @@ const JOIN_KINDS = {
 /** Per input column of one join: position-map entries, layout slots, column and output records. */
 const JOIN_COLUMN_BYTES = 512;
 
-function isSafeSkipProbeExpr(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
-  return !exprMayBeVolatile(expr) && !exprUsesInitPlan(expr, initSlots);
-}
-
 /**
- * True when `rel` is a simple scan/filter/project pipeline with no volatile expressions or
- * initPlans, so an inner/semi hash join with an empty build side can skip probing `rel` after
- * validating reachable pure-constant subexpressions (matching PostgreSQL's `ExecHashJoinImpl`
- * empty-inner shortcut without hiding plan-time constant errors).
+ * True when `rel` is a simple scan/filter/project pipeline, so an inner/cross/semi join with an
+ * empty build side can skip probing `rel` after validating reachable pure-constant subexpressions
+ * (matching PostgreSQL's empty-inner shortcut without executing volatile probe filters or hiding
+ * plan-time constant errors; `keyLookup` stays excluded so indexed initPlan cardinality errors
+ * remain observable).
  */
-function isSimpleSafeProbeRel(rel: Rel, initSlots: ReadonlySet<number> | null): boolean {
-  const safeExpr = (expr: ScalarExpr) => isSafeSkipProbeExpr(expr, initSlots);
+function isSimpleSafeProbeRel(rel: Rel): boolean {
   switch (rel.op) {
     case "scan":
-      return rel.filter === null || safeExpr(rel.filter);
+      return true;
     case "filter":
-      return safeExpr(rel.predicate) && isSimpleSafeProbeRel(rel.input, initSlots);
     case "project":
-      return rel.exprs.every(safeExpr) && isSimpleSafeProbeRel(rel.input, initSlots);
+      return isSimpleSafeProbeRel(rel.input);
+    default:
+      return false;
+  }
+}
+
+function relContainsVolatileExpr(rel: Rel): boolean {
+  switch (rel.op) {
+    case "scan":
+      return rel.filter !== null && exprMayBeVolatile(rel.filter);
+    case "keyLookup":
+      return (
+        rel.keys.some((tuple) => tuple.some(exprMayBeVolatile)) ||
+        (rel.arrayKeys !== undefined && exprMayBeVolatile(rel.arrayKeys))
+      );
+    case "indexRange":
+      return (
+        rel.lower?.keys.some(exprMayBeVolatile) === true ||
+        rel.upper?.keys.some(exprMayBeVolatile) === true
+      );
+    case "filter":
+      return exprMayBeVolatile(rel.predicate) || relContainsVolatileExpr(rel.input);
+    case "project":
+      return rel.exprs.some(exprMayBeVolatile) || relContainsVolatileExpr(rel.input);
+    case "values":
+      return rel.rows.some((row) => row.some(exprMayBeVolatile));
+    case "join":
+      return (
+        rel.leftKeys.some(exprMayBeVolatile) ||
+        rel.rightKeys.some(exprMayBeVolatile) ||
+        (rel.filter !== undefined && rel.filter !== null && exprMayBeVolatile(rel.filter)) ||
+        (rel.residual !== null && exprMayBeVolatile(rel.residual)) ||
+        relContainsVolatileExpr(rel.left) ||
+        relContainsVolatileExpr(rel.right)
+      );
+    case "aggregate":
+      return (
+        rel.aggregates.some(
+          (agg) =>
+            agg.args.some(exprMayBeVolatile) ||
+            (agg.filter !== null && exprMayBeVolatile(agg.filter)),
+        ) || relContainsVolatileExpr(rel.input)
+      );
+    case "sort":
+      return rel.keys.some((k) => exprMayBeVolatile(k.expr)) || relContainsVolatileExpr(rel.input);
+    case "window":
+      return (
+        rel.functions.some((w) => w.args.some(exprMayBeVolatile)) ||
+        relContainsVolatileExpr(rel.input)
+      );
+    case "apply":
+      return (
+        rel.bindings.some((b) => exprMayBeVolatile(b.expr)) ||
+        relContainsVolatileExpr(rel.outer) ||
+        relContainsVolatileExpr(rel.inner)
+      );
+    case "recursive":
+      return relContainsVolatileExpr(rel.base) || relContainsVolatileExpr(rel.step);
+    case "series":
+    case "fetch":
+    case "limit":
+    case "distinct":
+    case "fts":
+      return relContainsVolatileExpr(rel.input);
+    case "setOp":
+      return rel.inputs.some(relContainsVolatileExpr);
     default:
       return false;
   }
@@ -2702,14 +2801,9 @@ function joinUnits(
         ...nullable(left.columns, kind === "full"),
         ...nullable(right.columns, kind === "left" || kind === "full"),
       ];
-  const initSlots =
-    builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
   const leftKeys = keys.map((key) => mapColumns(key.left, leftPosition));
   const rightKeys = keys.map((key) => mapColumns(key.right, rightPosition));
-  const skipEmptyProbe =
-    keys.length > 0 &&
-    (kind === "inner" || kind === "semi") &&
-    isSimpleSafeProbeRel(left.rel, initSlots);
+  const skipEmptyProbe = (kind === "inner" || kind === "semi") && isSimpleSafeProbeRel(left.rel);
   return {
     rel: {
       op: "join",
@@ -3049,11 +3143,14 @@ function orderInner(
     }
     covered.sort((a, b) => a.position - b.position);
     const conditions = covered.map((item) => item.conjunct.typed);
-    // The smaller estimate is the build side (IR `right`).
-    acc =
-      unit.rows <= acc.rows
-        ? joinUnits(acc, unit, "inner", conditions, step.rows, builder)
-        : joinUnits(unit, acc, "inner", conditions, step.rows, builder);
+    // Prefer putting a non-volatile side on build (IR `right`) so an empty non-volatile side
+    // skips probing a volatile side; otherwise the smaller estimate is the build side.
+    const accVolatile = relContainsVolatileExpr(acc.rel);
+    const unitVolatile = relContainsVolatileExpr(unit.rel);
+    const rightIsUnit = accVolatile !== unitVolatile ? !unitVolatile : unit.rows <= acc.rows;
+    acc = rightIsUnit
+      ? joinUnits(acc, unit, "inner", conditions, step.rows, builder)
+      : joinUnits(unit, acc, "inner", conditions, step.rows, builder);
   }
   return acc;
 }

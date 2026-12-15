@@ -4888,12 +4888,9 @@ function decorrelateGeneralScalar(
     for (let i = 0; i < orderedRowsPreds.length; i++) {
       const pred = orderedRowsPreds[i];
       if (pred === undefined) continue;
-      if (firstFalseIdx !== -1 && i > firstFalseIdx) {
-        // Everything after a proven constant FALSE in the same WHERE clause is dead code under
-        // PostgreSQL's `eval_const_expressions` AND short-circuiting.
-        break;
-      }
-      const blockedByEarlier = firstDeferredConstErrorIdx !== -1 && i > firstDeferredConstErrorIdx;
+      const blockedByEarlier =
+        (firstFalseIdx !== -1 && i > firstFalseIdx) ||
+        (firstDeferredConstErrorIdx !== -1 && i > firstDeferredConstErrorIdx);
       if (keepBasePredsInRaw && !blockedByEarlier && predOnlyReadsBase(pred)) {
         rawBasePreds.push(pred);
       } else {

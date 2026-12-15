@@ -2279,6 +2279,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + (SELECT 1 FROM generate_series(1, 1 / 0)) = c.id WHERE c.v = 999) RETURNING v",
       // R89 case: join residual constant error on skipped empty-build hash join.
       "SELECT COUNT(*) AS c FROM t b JOIN t c ON b.id = c.id AND b.id + c.id = 1 / 0 WHERE c.v = 999",
+      // R90 cases: preserve name resolution, type checking, and literal parsing after FALSE in
+      // decorrelated subqueries.
+      "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.nope = 1) RETURNING v",
+      "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.v = TRUE) RETURNING v",
+      "UPDATE t a SET v = (SELECT b.v FROM t b WHERE b.id = a.id AND FALSE AND b.v = 'oops') RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2421,6 +2426,22 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [true, "SELECT id FROM t WHERE id + nextval('s') = (SELECT 2) LIMIT 1"],
       [false, "SELECT (SELECT nextval('s')) AS n, 1 / 0 AS x"],
       [false, "SELECT nextval('s') = 1 / 0 AS x FROM t LIMIT 0"],
+      // R90 cases: non-volatile empty build side skips probing volatile side (CROSS & INNER JOIN),
+      // whole-plan pure-constant validation precedes volatile scans/setOps/keyLookup LIMIT 0.
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE b.id + (SELECT 0) = nextval('s') AND c.id = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b JOIN t c ON b.id = c.id WHERE b.id + (SELECT 0) = nextval('s') AND c.v = 999) + nextval('s') WHERE id = 1 RETURNING v",
+      ],
+      [
+        true,
+        "SELECT COUNT(*) AS c FROM t b CROSS JOIN t c WHERE b.id + (SELECT 0) = nextval('s') AND c.id + b.id = 1 / 0",
+      ],
+      [true, "SELECT 1 / 0 AS x FROM t WHERE id = (SELECT nextval('s')::int) LIMIT 0"],
+      [false, "VALUES ((SELECT nextval('s'))), (1 / 0)"],
     ] as const) {
       await pg.exec(
         `DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE SEQUENCE s; INSERT INTO t VALUES (1, 10)${twoRows ? ", (2, 1)" : ""};`,
