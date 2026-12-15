@@ -1505,16 +1505,38 @@ interface ConstEvalGates {
 
 const NEVER_CONST: ConstEvalGates = { t: GATE_FALSE, f: GATE_FALSE, n: GATE_FALSE };
 
+const STRICT_COMPARISON_OPERATORS = new Set<string>(["=", "!=", "<>", "<", "<=", ">", ">="]);
+
+function constNullGate(expression: Expression, memo: ConstEvalMemo): Expression {
+  const exact = safeConstantBoolOrNullForRewrite(expression, memo);
+  if (exact === null) return GATE_TRUE;
+  if (exact === true || exact === false) return GATE_FALSE;
+  if (expression.kind === "literal") {
+    return expression.value === null ? GATE_TRUE : GATE_FALSE;
+  }
+  if (expressionIsImmutableZeroCol(expression)) {
+    return {
+      kind: "condition",
+      operator: "IS NULL",
+      left: clonePlanTree(expression),
+      right: { kind: "literal", value: null },
+    };
+  }
+  if (expression.kind === "binary") {
+    return gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo));
+  }
+  if (expression.kind === "condition" && STRICT_COMPARISON_OPERATORS.has(expression.operator)) {
+    return gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo));
+  }
+  return GATE_FALSE;
+}
+
 function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalGates {
   const exact = safeConstantBoolOrNullForRewrite(expression, memo);
   if (exact === true) return { t: GATE_TRUE, f: GATE_FALSE, n: GATE_FALSE };
   if (exact === false) return { t: GATE_FALSE, f: GATE_TRUE, n: GATE_FALSE };
   if (exact === null) return { t: GATE_FALSE, f: GATE_FALSE, n: GATE_TRUE };
-  if (
-    !expressionHasColumnReference(expression) &&
-    !expressionHasNonImmutableCall(expression) &&
-    !expressionHasSubqueryOrExists(expression)
-  ) {
+  if (expressionIsImmutableZeroCol(expression)) {
     return {
       t: {
         kind: "condition",
@@ -1540,6 +1562,14 @@ function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalG
     const inner = constEvalGates(expression.operand, memo);
     return { t: inner.f, f: inner.t, n: inner.n };
   }
+  if (expression.kind === "condition" && expression.operator === "IS NULL") {
+    const inner = constEvalGates(expression.left, memo);
+    return { t: inner.n, f: gateOr(inner.t, inner.f), n: GATE_FALSE };
+  }
+  if (expression.kind === "condition" && expression.operator === "IS NOT NULL") {
+    const inner = constEvalGates(expression.left, memo);
+    return { t: gateOr(inner.t, inner.f), f: inner.n, n: GATE_FALSE };
+  }
   const truthTest = unwrapBooleanTruthTest(expression);
   if (truthTest !== null) {
     const inner = constEvalGates(truthTest.operand, memo);
@@ -1557,6 +1587,13 @@ function constEvalGates(expression: Expression, memo: ConstEvalMemo): ConstEvalG
     }
     // A IS NOT FALSE
     return { t: gateOr(inner.t, inner.n), f: inner.f, n: GATE_FALSE };
+  }
+  if (expression.kind === "condition" && STRICT_COMPARISON_OPERATORS.has(expression.operator)) {
+    return {
+      t: GATE_FALSE,
+      f: GATE_FALSE,
+      n: gateOr(constNullGate(expression.left, memo), constNullGate(expression.right, memo)),
+    };
   }
   if (expression.kind === "logical" && expression.operator === "and") {
     const left = constEvalGates(expression.left, memo);
@@ -1611,41 +1648,131 @@ function unwrapBooleanTruthTest(
   return null;
 }
 
-const NON_IMMUTABLE_GATE_CALLS = new Set<string>([
-  "SETVAL",
-  "LASTVAL",
-  "NOW",
-  "CLOCK_TIMESTAMP",
-  "STATEMENT_TIMESTAMP",
-  "TRANSACTION_TIMESTAMP",
-  "TIMEOFDAY",
-  "CURRENT_TIME",
-  "LOCALTIMESTAMP",
-  "CURRENT_USER",
-  "SESSION_USER",
-  "USER",
-  "CURRENT_SCHEMA",
-  "CURRENT_DATABASE",
-  "CURRENT_CATALOG",
-  "VERSION",
-  "AGE",
-  "TO_CHAR",
-  "TO_DATE",
-  "TO_TIMESTAMP",
-  "MAKE_TIMESTAMPTZ",
+/**
+ * Scalar functions and SQL special forms verified strictly IMMUTABLE across every PostgreSQL 18.3
+ * `pg_proc` overload (`provolatile = 'i'`). Any function outside this allowlist (such as STABLE
+ * `CONCAT`, `CONCAT_WS`, `FORMAT`, `CURRENT_DATE`, `TO_CHAR`, `JSON_BUILD_OBJECT`, or VOLATILE
+ * `RANDOM`, `NEXTVAL`) is left unfolded, matching PostgreSQL's `eval_const_expressions`.
+ */
+const IMMUTABLE_GATE_CALLS = new Set<string>([
+  "COALESCE",
+  "NULLIF",
+  "GREATEST",
+  "LEAST",
+  "LOWER",
+  "UPPER",
+  "INITCAP",
+  "BTRIM",
+  "LTRIM",
+  "RTRIM",
+  "TRIM",
+  "SUBSTR",
+  "SUBSTRING",
+  "LEFT",
+  "RIGHT",
+  "REPLACE",
+  "STRPOS",
+  "POSITION",
+  "CHAR_LENGTH",
+  "CHARACTER_LENGTH",
+  "OCTET_LENGTH",
+  "BIT_LENGTH",
+  "LPAD",
+  "RPAD",
+  "REPEAT",
+  "REVERSE",
+  "SPLIT_PART",
+  "ASCII",
+  "CHR",
+  "MD5",
+  "SHA256",
+  "ENCODE",
+  "DECODE",
+  "ABS",
+  "CEIL",
+  "CEILING",
+  "FLOOR",
+  "ROUND",
+  "TRUNC",
+  "SIGN",
+  "MOD",
+  "DIV",
+  "POWER",
+  "POW",
+  "SQRT",
+  "LN",
+  "LOG",
+  "LOG10",
+  "EXP",
+  "PI",
+  "DEGREES",
+  "RADIANS",
+  "SIN",
+  "COS",
+  "TAN",
+  "ASIN",
+  "ACOS",
+  "ATAN",
+  "ATAN2",
 ]);
 
-function expressionHasNonImmutableCall(expression: Expression): boolean {
-  if (
-    expression.kind === "call" &&
-    (isStatementScopedCall(expression.name) || NON_IMMUTABLE_GATE_CALLS.has(expression.name))
-  ) {
-    return true;
+const IMMUTABLE_GATE_CAST_TARGETS = new Set<string>([
+  "boolean",
+  "bool",
+  "int2",
+  "int4",
+  "int8",
+  "smallint",
+  "integer",
+  "int",
+  "bigint",
+  "float4",
+  "float8",
+  "real",
+  "double precision",
+  "numeric",
+  "decimal",
+  "text",
+  "varchar",
+  "char",
+  "character varying",
+  "character",
+  "bytea",
+]);
+
+function expressionIsImmutableZeroCol(expression: Expression): boolean {
+  switch (expression.kind) {
+    case "literal":
+    case "parameter":
+      return true;
+    case "column":
+    case "wildcard":
+    case "subquery":
+    case "exists":
+    case "window":
+    case "fts":
+      return false;
+    case "call": {
+      if (expression.name === "CAST") {
+        const [operand, target] = expression.arguments;
+        if (
+          operand === undefined ||
+          target?.kind !== "literal" ||
+          typeof target.value !== "string"
+        ) {
+          return false;
+        }
+        const baseTarget = target.value.toLowerCase().split(/[:(]/)[0]?.trim() ?? "";
+        return IMMUTABLE_GATE_CAST_TARGETS.has(baseTarget) && expressionIsImmutableZeroCol(operand);
+      }
+      return (
+        IMMUTABLE_GATE_CALLS.has(expression.name) &&
+        expression.arguments.every(expressionIsImmutableZeroCol)
+      );
+    }
+    default:
+      return childExpressions(expression).every(expressionIsImmutableZeroCol);
   }
-  if (expression.kind === "subquery" || expression.kind === "exists") {
-    return true;
-  }
-  return childExpressions(expression).some(expressionHasNonImmutableCall);
 }
 
 /**
@@ -1671,39 +1798,29 @@ function qualRefutesGate(
       qualRefutesGate(expression.right, negated, memo),
     );
   }
-  if (
-    (!negated && expression.kind === "logical" && expression.operator === "or") ||
-    (negated && expression.kind === "logical" && expression.operator === "and")
-  ) {
+  if (!negated && expression.kind === "logical" && expression.operator === "or") {
+    return gateAnd(
+      qualRefutesGate(expression.left, false, memo),
+      qualRefutesGate(expression.right, false, memo),
+    );
+  }
+  if (negated && expression.kind === "logical" && expression.operator === "and") {
     const selfConst = constEvalGates(expression, memo);
-    const base = negated ? gateOr(selfConst.t, selfConst.n) : gateOr(selfConst.f, selfConst.n);
+    const base = gateOr(selfConst.t, selfConst.n);
     const leftConst = constEvalGates(expression.left, memo);
     const rightConst = constEvalGates(expression.right, memo);
-    const leftDead = negated ? leftConst.t : leftConst.f;
-    const rightDead = negated ? rightConst.t : rightConst.f;
     const viaRight =
-      leftDead.kind === "literal" && leftDead.value === false
+      leftConst.t.kind === "literal" && leftConst.t.value === false
         ? GATE_FALSE
-        : gateAnd(leftDead, qualRefutesGate(expression.right, negated, memo));
+        : gateAnd(leftConst.t, qualRefutesGate(expression.right, true, memo));
     const viaLeft =
-      rightDead.kind === "literal" && rightDead.value === false
+      rightConst.t.kind === "literal" && rightConst.t.value === false
         ? GATE_FALSE
-        : gateAnd(rightDead, qualRefutesGate(expression.left, negated, memo));
+        : gateAnd(rightConst.t, qualRefutesGate(expression.left, true, memo));
     return gateOr(base, gateOr(viaRight, viaLeft));
   }
   const c = constEvalGates(expression, memo);
   return negated ? gateOr(c.t, c.n) : gateOr(c.f, c.n);
-}
-
-function expressionHasColumnReference(expression: Expression): boolean {
-  if (expression.kind === "column") return true;
-  if (expression.kind === "subquery" || expression.kind === "exists") return true;
-  return childExpressions(expression).some(expressionHasColumnReference);
-}
-
-function expressionHasSubqueryOrExists(expression: Expression): boolean {
-  if (expression.kind === "subquery" || expression.kind === "exists") return true;
-  return childExpressions(expression).some(expressionHasSubqueryOrExists);
 }
 
 const SAFE_LATERAL_CONDITION_OPERATORS = new Set<string>([

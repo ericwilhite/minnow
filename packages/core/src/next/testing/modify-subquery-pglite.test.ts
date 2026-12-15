@@ -4736,6 +4736,50 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR ($3 AND t.id = 2) ORDER BY t.id",
           [-1, null, false],
         ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR ($3 AND t.id = 2) ORDER BY t.id",
+          [-1, null, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON ($2 AND t.id = 1) OR ($3 AND t.id = 2) ORDER BY t.id",
+          [-1, null, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR NULL ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON concat('a', 'b') = 'c' ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON concat_ws(',', 'a', 'b') = 'c' ORDER BY t.id",
+          [-1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.id = $2 ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON t.id = $2 ORDER BY t.id",
+          [-1, null],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.id = $2 ORDER BY t.id",
+          [-1, 1],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS NULL ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) s ON ($2 AND t.id = 1) IS NULL ORDER BY t.id",
+          [-1, false],
+        ],
+        [
+          "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS NULL ORDER BY t.id",
+          [-1, null],
+        ],
       ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -4868,6 +4912,41 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       );
       expect(delIsNotFalse.rowCount).toBe(3);
       expect(await executeObjects(db, "SELECT id FROM w5")).toEqual([]);
+      // STABLE concat/concat_ws must NOT skip validation -> raises 2201W and preserves w.
+      let concatCode: string | null = null;
+      try {
+        await db.execute(
+          "DELETE FROM w WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON concat('a', 'b') = 'c') RETURNING id",
+          [-1],
+        );
+      } catch (error) {
+        concatCode = (error as { sqlState?: string }).sqlState ?? "ERR";
+      }
+      expect(concatCode).toBe("2201W");
+      // NULL-refuted OR, strict NULL comparison, and IS NULL on FALSE AND col delete all 3 rows.
+      for (const [tbl, sql, params] of [
+        [
+          "w6",
+          "DELETE FROM w6 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) OR ($3 AND t.id = 2)) RETURNING id",
+          [-1, null, null],
+        ],
+        [
+          "w7",
+          "DELETE FROM w7 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON t.id = $2) RETURNING id",
+          [-1, null],
+        ],
+        [
+          "w8",
+          "DELETE FROM w8 WHERE id IN (SELECT t.id FROM t LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) s ON ($2 AND t.id = 1) IS NULL) RETURNING id",
+          [-1, false],
+        ],
+      ] as ReadonlyArray<readonly [string, string, ReadonlyArray<number | boolean | null>]>) {
+        await db.execute(`CREATE TABLE ${tbl} (id INTEGER PRIMARY KEY, v INTEGER)`);
+        await db.execute(`INSERT INTO ${tbl} VALUES (1, 10), (2, 20), (3, 30)`);
+        const r = await db.execute(sql, [...params]);
+        expect(r.rowCount, sql).toBe(3);
+        expect(await executeObjects(db, `SELECT id FROM ${tbl}`)).toEqual([]);
+      }
       const unsupportedLateral: ReadonlyArray<
         readonly [string, ReadonlyArray<number | string | null>]
       > = [
