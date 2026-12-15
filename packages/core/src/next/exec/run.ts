@@ -279,6 +279,7 @@ export class QueryRuntime {
   readonly #initPlanCleanups: Array<() => void> = [];
   readonly #pendingInitPlans = new Map<number, () => Promise<void>>();
   readonly #pendingInitSlotSet = new Set<number>();
+  readonly #initPlanRels = new Map<number, Rel>();
   readonly #initPlanInFlight = new Map<number, Promise<void>>();
   get hasPendingInitPlans(): boolean {
     return this.#pendingInitSlotSet.size > 0;
@@ -293,10 +294,14 @@ export class QueryRuntime {
   hasActiveInitPlans(): boolean {
     return this.#activeInitPlans > 0;
   }
-  registerPendingInitPlan(slot: number, runner: () => Promise<void>): void {
+  registerPendingInitPlan(slot: number, runner: () => Promise<void>, rel?: Rel): void {
     this.#pendingInitPlans.set(slot, runner);
     this.#pendingInitSlotSet.add(slot);
+    if (rel !== undefined) this.#initPlanRels.set(slot, rel);
     this.params.pendingInitSlots = this.#pendingInitSlotSet;
+  }
+  initPlanRel(slot: number): Rel | undefined {
+    return this.#initPlanRels.get(slot);
   }
   resolveInitPlan(slot: number): Promise<void> {
     if (this.#initPlanSlots.has(slot)) return Promise.resolve();
@@ -338,13 +343,18 @@ export class QueryRuntime {
   }
   inheritInitPlans(parent: QueryRuntime): void {
     this.copyInitPlanValues(parent.#initPlanSlots);
+    for (const [slot, rel] of parent.#initPlanRels) this.#initPlanRels.set(slot, rel);
     for (const slot of parent.#pendingInitPlans.keys()) {
       if (this.#initPlanSlots.has(slot)) continue;
-      this.registerPendingInitPlan(slot, async () => {
-        await parent.resolveInitPlan(slot);
-        const resolved = parent.#initPlanSlots.get(slot);
-        if (resolved !== undefined) this.setInitPlanValue(slot, resolved);
-      });
+      this.registerPendingInitPlan(
+        slot,
+        async () => {
+          await parent.resolveInitPlan(slot);
+          const resolved = parent.#initPlanSlots.get(slot);
+          if (resolved !== undefined) this.setInitPlanValue(slot, resolved);
+        },
+        parent.#initPlanRels.get(slot),
+      );
     }
   }
   #allocateResult: ResultAllocator | null = null;

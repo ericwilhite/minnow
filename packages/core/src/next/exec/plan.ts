@@ -3974,7 +3974,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     rel.skipEmptyProbe === true &&
                     (rel.kind === "inner" || rel.kind === "semi") &&
                     join.buildComplete &&
-                    join.profile.buildRows === 0
+                    join.profile.buildRows === 0 &&
+                    checkEmptyProbeConstants(rel, runtime, resolveCall)
                   ) {
                     await probe.finish();
                   } else {
@@ -6180,8 +6181,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       ? runOuter
       : (runtime, sink) => {
           for (const init of compiledInitPlans) {
-            runtime.registerPendingInitPlan(init.slot, () =>
-              runInitPlan(runtime, init.plan, init.program, init.slot),
+            runtime.registerPendingInitPlan(
+              init.slot,
+              () => runInitPlan(runtime, init.plan, init.program, init.slot),
+              init.plan.root,
             );
           }
           return runOuter(runtime, sink);
@@ -6199,4 +6202,262 @@ function oneChunk(locators: Float64Array): boolean {
     Math.floor(locatorPosition(first) / BATCH_ROWS) ===
       Math.floor(locatorPosition(last) / BATCH_ROWS)
   );
+}
+
+const VOLATILE_PROBE_CONST_FNS = new Set([
+  "nextval",
+  "currval",
+  "lastval",
+  "setval",
+  "random",
+  "gen_random_uuid",
+  "clock_timestamp",
+  "timeofday",
+]);
+
+const EMPTY_CONST_BATCH: Batch = { length: 1, columns: [], selection: null };
+const MAX_EMPTY_PROBE_CONST_BYTES = 1024 * 1024;
+
+/**
+ * Evaluates maximal reachable pure-constant subexpressions across a skipped empty-build hash join's
+ * `leftKeys`, probe `left` pipeline, and any initPlans referenced by `leftKeys`, propagating any
+ * SQL constant-folding error (matching PostgreSQL's `eval_const_expressions` before empty-inner
+ * probe skip). Returns false only if an internal scratch memory limit is hit, signaling the caller
+ * to fall back to scanning `left`.
+ */
+function checkEmptyProbeConstants(
+  rel: Extract<Rel, { op: "join" }>,
+  runtime: QueryRuntime,
+  resolveCall: CallResolver,
+): boolean {
+  const pureCache = new Map<ScalarExpr, boolean>();
+  const isPureConst = (expr: ScalarExpr): boolean => {
+    const cached = pureCache.get(expr);
+    if (cached !== undefined) return cached;
+    let pure: boolean;
+    switch (expr.op) {
+      case "literal":
+        pure = true;
+        break;
+      case "column":
+      case "param":
+        pure = false;
+        break;
+      case "call":
+        pure = !VOLATILE_PROBE_CONST_FNS.has(expr.fn) && expr.args.every(isPureConst);
+        break;
+      case "cast":
+        pure = isPureConst(expr.input);
+        break;
+      case "not":
+      case "isNull":
+        pure = isPureConst(expr.arg);
+        break;
+      case "compare":
+      case "distinctFrom":
+        pure = isPureConst(expr.left) && isPureConst(expr.right);
+        break;
+      case "like":
+        pure = isPureConst(expr.arg) && isPureConst(expr.pattern);
+        break;
+      case "and":
+      case "or":
+        pure = expr.args.every(isPureConst);
+        break;
+      case "inList":
+        pure = isPureConst(expr.arg) && expr.list.every(isPureConst);
+        break;
+      case "case":
+        pure =
+          expr.branches.every((b) => isPureConst(b.when) && isPureConst(b.then)) &&
+          (expr.otherwise === null || isPureConst(expr.otherwise));
+        break;
+      default:
+        pure = false;
+        break;
+    }
+    pureCache.set(expr, pure);
+    return pure;
+  };
+
+  let scratchBytes = 0;
+  const charge: ByteCharge = {
+    allocate: (n) => {
+      if (scratchBytes + n > MAX_EMPTY_PROBE_CONST_BYTES) return false;
+      scratchBytes += n;
+      return true;
+    },
+    free: (n) => {
+      scratchBytes = Math.max(0, scratchBytes - n);
+    },
+  };
+  const arena = new OutputArena(charge, 1);
+  const ctx: CompileContext = {
+    arena,
+    params: runtime.params,
+    input: [],
+    resolveCall,
+  };
+  const evalConst = (expr: ScalarExpr): { isNull: boolean; boolValue: boolean | null } => {
+    let vec: Vector;
+    if (expr.op === "literal") {
+      vec = expr.value;
+    } else {
+      arena.retireVarlen();
+      vec = compileExpr(expr, ctx).evaluate(EMPTY_CONST_BATCH, null);
+    }
+    const [flat, idx] = slotOf(vec, 0);
+    const valid = isValidSlot(flat, idx);
+    if (!valid) return { isNull: true, boolValue: null };
+    if (flat.data.layout === "bool") {
+      return { isNull: false, boolValue: flat.data.values[idx] !== 0 };
+    }
+    return { isNull: false, boolValue: null };
+  };
+
+  const visitedInitSlots = new Set<number>();
+  const walkExpr = (expr: ScalarExpr): void => {
+    if (isPureConst(expr)) {
+      evalConst(expr);
+      return;
+    }
+    switch (expr.op) {
+      case "column":
+      case "literal":
+        return;
+      case "param": {
+        const initRel = runtime.initPlanRel(expr.slot);
+        if (initRel !== undefined && !visitedInitSlots.has(expr.slot)) {
+          visitedInitSlots.add(expr.slot);
+          walkRel(initRel);
+        }
+        return;
+      }
+      case "and":
+        for (const arg of expr.args) {
+          if (isPureConst(arg)) {
+            if (evalConst(arg).boolValue === false) return;
+          } else {
+            walkExpr(arg);
+          }
+        }
+        return;
+      case "or":
+        for (const arg of expr.args) {
+          if (isPureConst(arg)) {
+            if (evalConst(arg).boolValue === true) return;
+          } else {
+            walkExpr(arg);
+          }
+        }
+        return;
+      case "case": {
+        let sawUnknownWhen = false;
+        for (const branch of expr.branches) {
+          if (isPureConst(branch.when)) {
+            const w = evalConst(branch.when);
+            if (w.isNull || w.boolValue === false) continue;
+            if (w.boolValue === true && !sawUnknownWhen) {
+              walkExpr(branch.then);
+              return;
+            }
+            walkExpr(branch.then);
+            sawUnknownWhen = true;
+          } else {
+            walkExpr(branch.when);
+            walkExpr(branch.then);
+            sawUnknownWhen = true;
+          }
+        }
+        if (expr.otherwise !== null) walkExpr(expr.otherwise);
+        return;
+      }
+      case "call":
+        if (expr.fn === "coalesce") {
+          for (const arg of expr.args) {
+            if (isPureConst(arg)) {
+              if (!evalConst(arg).isNull) return;
+            } else {
+              walkExpr(arg);
+            }
+          }
+          return;
+        }
+        for (const arg of expr.args) walkExpr(arg);
+        return;
+      case "cast":
+        walkExpr(expr.input);
+        return;
+      case "not":
+      case "isNull":
+        walkExpr(expr.arg);
+        return;
+      case "compare":
+      case "distinctFrom":
+        walkExpr(expr.left);
+        walkExpr(expr.right);
+        return;
+      case "like":
+        walkExpr(expr.arg);
+        walkExpr(expr.pattern);
+        return;
+      case "inList":
+        walkExpr(expr.arg);
+        for (const item of expr.list) walkExpr(item);
+        return;
+    }
+  };
+
+  const walkRel = (node: Rel): void => {
+    switch (node.op) {
+      case "scan":
+        if (node.filter !== null) walkExpr(node.filter);
+        return;
+      case "filter":
+        walkExpr(node.predicate);
+        walkRel(node.input);
+        return;
+      case "project":
+        for (const e of node.exprs) walkExpr(e);
+        walkRel(node.input);
+        return;
+      case "values":
+        for (const row of node.rows) {
+          for (const e of row) walkExpr(e);
+        }
+        return;
+      case "join":
+        for (const k of node.leftKeys) walkExpr(k);
+        for (const k of node.rightKeys) walkExpr(k);
+        if (node.residual !== null) walkExpr(node.residual);
+        walkRel(node.left);
+        walkRel(node.right);
+        return;
+      case "fetch":
+      case "sort":
+      case "limit":
+      case "distinct":
+      case "aggregate":
+      case "window":
+      case "fts":
+        walkRel(node.input);
+        return;
+      case "setOp":
+        for (const inp of node.inputs) walkRel(inp);
+        return;
+      default:
+        return;
+    }
+  };
+
+  try {
+    for (const key of rel.leftKeys) walkExpr(key);
+    walkRel(rel.left);
+    return true;
+  } catch (error) {
+    if (error instanceof ExpressionMemoryError) return false;
+    throw error;
+  } finally {
+    arena.close();
+  }
 }

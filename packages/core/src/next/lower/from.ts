@@ -1162,17 +1162,23 @@ export function lowerFrom(
               priorZeroSource = true;
               const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
               const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
+              const isVolatile = exprMayBeVolatile(conjunct.typed.expr);
+              const isHardBarrier =
+                analysis.value === false ||
+                (analysis.mayError && (!isVolatile || analysis.hasConstError));
               if (analysis.value === false) {
                 priorZeroFalse = true;
                 priorZeroBarrier = true;
                 priorZeroMayBeFalse = true;
-              } else if (analysis.mayError) {
+              } else if (isHardBarrier) {
                 priorZeroBarrier = true;
+              } else if (isVolatile) {
+                priorZeroMayBeFalse = true;
               }
               if (analysis.value === null) {
                 priorZeroNull = true;
               } else if (analysis.value === undefined) {
-                if (usesInit) priorZeroInitPlan = true;
+                if (usesInit && !isVolatile) priorZeroInitPlan = true;
                 else priorZeroMayBeFalse = true;
               }
               if (!priorZeroFalse && analysis.value !== true && analysis.value !== null) {
@@ -1203,11 +1209,16 @@ export function lowerFrom(
               // single-source predicate, prepend any newly accumulated zero-source guards to this
               // unit's filter so FALSE short-circuits at runtime while TRUE still evaluates the
               // fallible filter before nonmatching joins.
+              const hasInitGuard = leadingZeroGuards.some((g) =>
+                exprUsesInitPlan(g.expr, initSlots),
+              );
               if (
                 entries.length > 1 &&
                 analysis.mayError &&
                 leadingZeroGuards.length > 0 &&
-                !leadingZeroGuards.some((g) => exprMayBeVolatile(g.expr))
+                !leadingZeroGuards.some((g) => exprMayBeVolatile(g.expr)) &&
+                (!hasInitGuard ||
+                  (!builder.state.volatile && !pushed.some((p) => exprMayBeVolatile(p.expr))))
               ) {
                 if (guardsPrepended < leadingZeroGuards.length) {
                   for (let i = guardsPrepended; i < leadingZeroGuards.length; i++) {
@@ -1581,7 +1592,9 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
               expr.type.kind === "int64"
                 ? -9223372036854775808n
                 : expr.type.kind === "int32"
-                  ? -2147483648n
+                  ? expr.type.bits === 16
+                    ? -32768n
+                    : -2147483648n
                   : null;
             if (minInt !== null && a.literal.value !== minInt) {
               return {
@@ -1595,6 +1608,26 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
                 },
               };
             }
+          } else if (a.literal.kind === "decimal") {
+            return {
+              value: undefined,
+              mayError: false,
+              hasCol: false,
+              hasConstError: false,
+              literal: {
+                kind: "decimal",
+                coeff: a.literal.coeff < 0n ? -a.literal.coeff : a.literal.coeff,
+                scale: a.literal.scale,
+              },
+            };
+          } else if (a.literal.kind === "float") {
+            return {
+              value: undefined,
+              mayError: false,
+              hasCol: false,
+              hasConstError: false,
+              literal: { kind: "float", value: Math.abs(a.literal.value) },
+            };
           }
         }
         return {
@@ -1629,7 +1662,9 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
               expr.type.kind === "int64"
                 ? -9223372036854775808n
                 : expr.type.kind === "int32"
-                  ? -2147483648n
+                  ? expr.type.bits === 16
+                    ? -32768n
+                    : -2147483648n
                   : null;
             if (minInt !== null && !(a.literal.value === minInt && b.literal.value === -1n)) {
               return {
@@ -1694,6 +1729,16 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
           hasCol,
           hasConstError: hasConstError || !hasCol,
         };
+      }
+      if (VOLATILE_LOWER_FNS.has(expr.fn)) {
+        let hasCol = false;
+        let hasConstError = false;
+        for (const arg of expr.args) {
+          const a = analyzeZeroSourceBool(arg);
+          hasCol ||= a.hasCol;
+          hasConstError ||= a.hasConstError;
+        }
+        return { value: undefined, mayError: true, hasCol, hasConstError };
       }
       let hasCol = false;
       let hasConstError = false;
@@ -1825,11 +1870,23 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
             expr.type.kind === "decimal" &&
             expr.type.precision === null &&
             expr.type.scale === null;
+          const fitsBoundedDecimal =
+            expr.type.kind === "decimal" &&
+            expr.type.precision !== null &&
+            expr.type.scale !== null &&
+            expr.type.precision >= 1 &&
+            expr.type.scale >= 0 &&
+            expr.type.precision >= expr.type.scale &&
+            lit.kind === "int" &&
+            (lit.value === 0n ||
+              (lit.value < 0n ? -lit.value : lit.value).toString().length <=
+                expr.type.precision - expr.type.scale);
           if (
             (lit.kind === "int" &&
               (expr.type.kind === "int64" ||
                 expr.type.kind === "float64" ||
                 unboundedDecimal ||
+                fitsBoundedDecimal ||
                 unboundedText)) ||
             (lit.kind === "float" && (expr.type.kind === "float64" || unboundedText)) ||
             (lit.kind === "bool" && unboundedText)
@@ -2462,22 +2519,18 @@ const JOIN_KINDS = {
 /** Per input column of one join: position-map entries, layout slots, column and output records. */
 const JOIN_COLUMN_BYTES = 512;
 
-function isSafeSkipExpr(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
-  return (
-    !analyzeZeroSourceBool(expr).hasConstError &&
-    !exprMayBeVolatile(expr) &&
-    !exprUsesInitPlan(expr, initSlots)
-  );
+function isSafeSkipProbeExpr(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
+  return !exprMayBeVolatile(expr) && !exprUsesInitPlan(expr, initSlots);
 }
 
 /**
- * True when `rel` is a simple scan/filter/project pipeline with no constant errors, volatile
- * expressions, or initPlans, so an inner/semi hash join with an empty build side can safely skip
- * probing `rel` (matching PostgreSQL's `ExecHashJoinImpl` empty-inner shortcut without hiding
- * plan-time errors).
+ * True when `rel` is a simple scan/filter/project pipeline with no volatile expressions or
+ * initPlans, so an inner/semi hash join with an empty build side can skip probing `rel` after
+ * validating reachable pure-constant subexpressions (matching PostgreSQL's `ExecHashJoinImpl`
+ * empty-inner shortcut without hiding plan-time constant errors).
  */
 function isSimpleSafeProbeRel(rel: Rel, initSlots: ReadonlySet<number> | null): boolean {
-  const safeExpr = (expr: ScalarExpr) => isSafeSkipExpr(expr, initSlots);
+  const safeExpr = (expr: ScalarExpr) => isSafeSkipProbeExpr(expr, initSlots);
   switch (rel.op) {
     case "scan":
       return rel.filter === null || safeExpr(rel.filter);
@@ -2524,7 +2577,6 @@ function joinUnits(
   const skipEmptyProbe =
     keys.length > 0 &&
     (kind === "inner" || kind === "semi") &&
-    leftKeys.every((key) => isSafeSkipExpr(key, initSlots)) &&
     isSimpleSafeProbeRel(left.rel, initSlots);
   return {
     rel: {
@@ -2665,26 +2717,32 @@ function orderInner(
       priorZeroSource = true;
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
       const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
+      const isVolatile = exprMayBeVolatile(conjunct.typed.expr);
+      const isHardBarrier =
+        analysis.value === false || (analysis.mayError && (!isVolatile || analysis.hasConstError));
       const attach =
         allowZeroAttach &&
         units.length > 1 &&
         !seenNonZero &&
         analysis.value !== null &&
         !usesInit &&
-        !exprMayBeVolatile(conjunct.typed.expr);
+        !isVolatile;
       if (attach) {
         conjunct.used = true;
         at(coveredBy, 0).push(conjunct.typed);
       }
-      if (analysis.mayError || analysis.value === false) {
+      if (isHardBarrier) {
         priorZeroBarrier = true;
         if (!attach) priorUnattachedZeroBarrier = true;
+      } else if (isVolatile) {
+        priorZeroMayBeFalse = true;
+        if (!attach) priorUnattachedZeroMayBeFalse = true;
       }
       if (analysis.value === null) {
         priorZeroNull = true;
         if (!attach) priorUnattachedZeroNull = true;
       } else if (analysis.value === false || analysis.value === undefined) {
-        if (usesInit && !exprMayBeVolatile(conjunct.typed.expr)) {
+        if (usesInit && !isVolatile) {
           priorUnattachedInitPlanZero = true;
           unattachedInitGuards.push(conjunct.typed);
         } else {
@@ -2721,7 +2779,12 @@ function orderInner(
       continue;
     }
     if (priorUnattachedInitPlanZero && analysis.mayError && !analysis.hasConstError) {
-      if (units.length > 1 && unattachedInitGuards.length > 0) {
+      if (
+        units.length > 1 &&
+        unattachedInitGuards.length > 0 &&
+        !builder.state.volatile &&
+        !at(coveredBy, unit).some((p) => exprMayBeVolatile(p.expr))
+      ) {
         const already = at(initGuardsPrepended, unit);
         if (already < unattachedInitGuards.length) {
           const target = at(coveredBy, unit);

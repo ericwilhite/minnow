@@ -2251,6 +2251,18 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + 1 / (b.id - 1) = c.id WHERE c.v = 999) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE c.v = 999 AND ABS(-32768::smallint) = 0) RETURNING v",
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE c.v = 999 AND (-32768::smallint / -1::smallint) = 0) RETURNING v",
+      // R85 cases: smallint overflow in hash keys, harmless probe key subexprs (initPlan, numeric(p,s),
+      // length, ABS(1.0)), CASE/COALESCE/subquery constant folding on skipped empty-build probes.
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id::smallint + ABS((-32768)::smallint) = c.id::smallint WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id::smallint + ((-32768)::smallint / (-1)::smallint) = c.id::smallint WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - (SELECT 1)) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - 1::numeric(2, 0)) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - length('a')) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - ABS(1.0)) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON CASE WHEN b.id = 2 THEN 1 / 0 ELSE b.id END = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + CASE WHEN FALSE THEN 1 / 0 ELSE 0 END = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON COALESCE(b.id, 1 / 0) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + (SELECT 1 / 0 FROM t WHERE FALSE) = c.id WHERE c.v = 999) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2294,15 +2306,45 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
     }
 
-    // Volatile zero-source predicate must not attach to one side of a CROSS JOIN (R83 Case 3).
-    {
-      const volatileSql =
-        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (SELECT TRUE) AND nextval('s') = 1) RETURNING v";
+    // Volatile zero-source predicate must not attach to one side of a CROSS JOIN (R83 Case 3),
+    // must not duplicate sequence calls on 3-table initPlan joins (R85 Finding 2), and must still
+    // allow safe single-source predicates like c.id = 1 / c.id = 999 to push down (R85 Finding 3).
+    for (const [twoRows, volatileSql] of [
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE (SELECT TRUE) AND nextval('s') = 1) RETURNING v",
+      ],
+      [
+        false,
+        "UPDATE t SET v = (SELECT b.id FROM t b JOIN t c ON b.id = c.id JOIN t d ON c.id = d.id WHERE b.id = nextval('s') AND (SELECT TRUE) AND b.id + 0 = 1) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE nextval('s') <= 2 AND c.id = 1) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE nextval('s') <= 2 AND c.id = 999) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b CROSS JOIN t c WHERE nextval('s') = 1 / 0 AND c.id = 999) RETURNING v",
+      ],
+    ] as const) {
       await pg.exec(
-        "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE SEQUENCE s; INSERT INTO t VALUES (1, 10), (2, 1);",
+        `DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE SEQUENCE s; INSERT INTO t VALUES (1, 10)${twoRows ? ", (2, 1)" : ""};`,
       );
-      const pgRows = (await pg.query(volatileSql)).rows as Array<Record<string, unknown>>;
+      let pgErr: { code?: string } | undefined;
+      let pgRows: Array<Record<string, unknown>> | undefined;
+      try {
+        pgRows = (await pg.query(volatileSql)).rows as Array<Record<string, unknown>>;
+      } catch (error) {
+        pgErr = error as { code?: string };
+      }
       const pgAfter = (await pg.query("SELECT id, v FROM t ORDER BY id")).rows as Array<
+        Record<string, unknown>
+      >;
+      const pgNext = (await pg.query("SELECT nextval('s') AS n")).rows as Array<
         Record<string, unknown>
       >;
       const backend = new MemoryBackend();
@@ -2310,13 +2352,27 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       try {
         await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
         await db.execute("CREATE SEQUENCE s");
-        await db.execute("INSERT INTO t VALUES (1, 10), (2, 1)");
-        const minnowRows = await executeObjects(db, volatileSql);
+        await db.execute(`INSERT INTO t VALUES (1, 10)${twoRows ? ", (2, 1)" : ""}`);
+        let minnowErr: { sqlState?: string } | undefined;
+        let minnowRows: Array<Record<string, unknown>> | undefined;
+        let minnowNext: Array<Record<string, unknown>> | undefined;
+        try {
+          minnowRows = await executeObjects(db, volatileSql);
+          minnowNext = await executeObjects(db, "SELECT nextval('s') AS n");
+        } catch (error) {
+          minnowErr = error as { sqlState?: string };
+        }
         await db.close();
         db = await MinnowDatabase.open({ backend });
         const minnowAfter = await executeObjects(db, "SELECT id, v FROM t ORDER BY id");
-        expect(minnowRows).toEqual(pgRows);
-        expect(minnowAfter).toEqual(pgAfter);
+        if (pgErr !== undefined) {
+          expect(minnowErr?.sqlState, volatileSql).toBe(pgErr.code);
+        } else {
+          expect(minnowErr, volatileSql).toBeUndefined();
+          expect(minnowRows, volatileSql).toEqual(pgRows);
+          expect(Number(minnowNext?.[0]?.n), `${volatileSql} (nextval)`).toBe(Number(pgNext[0]?.n));
+        }
+        expect(minnowAfter, `${volatileSql} (persisted)`).toEqual(pgAfter);
       } finally {
         await db.close();
       }
