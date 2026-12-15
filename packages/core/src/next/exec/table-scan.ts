@@ -117,7 +117,12 @@ import {
   type OwnedColumn,
 } from "./column-target.js";
 import { Predicate } from "./filter.js";
-import { DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
+import {
+  DeferredInitPlanError,
+  hasNextvalCall,
+  PendingSequenceError,
+  type CompileContext,
+} from "./kernels/compile.js";
 import { MemorySegmentScan } from "./memory-scan.js";
 import {
   YIELD_INTERVAL_MS,
@@ -516,6 +521,7 @@ export class TableScan implements BatchSource {
    */
   readonly #injected: boolean;
   readonly #groupLinks = new Map<GroupSegment, IoLink[]>();
+  readonly #sequenceAttempt: { value: number } | null;
   #aborted = false;
   #released = false;
   /** The suspended step's resumption, settled once it has run to its end (`retire`). */
@@ -557,7 +563,13 @@ export class TableScan implements BatchSource {
     }
     this.#types = this.#defs.map((def) => def.type);
     this.#all = this.#defs.map((_, c) => c);
-    const context: CompileContext = { ...options.context, input: this.#types };
+    this.#sequenceAttempt =
+      options.filter !== null && hasNextvalCall(options.filter) ? { value: 0 } : null;
+    const context: CompileContext = {
+      ...options.context,
+      input: this.#types,
+      ...(this.#sequenceAttempt === null ? {} : { sequenceAttempt: this.#sequenceAttempt }),
+    };
     const pendingInit = options.context.params.pendingInitSlots;
     const pushdownSlots =
       pendingInit !== undefined && pendingInit.size > 0
@@ -1009,12 +1021,17 @@ export class TableScan implements BatchSource {
       );
     }
     const scan = this.#memoryScan;
+    let retrying = false;
     for (;;) {
       const needed = this.#rowsNeeded();
       if (needed === 0) {
         this.abort();
         return null;
       }
+      if (!retrying && this.#sequenceAttempt !== null) {
+        this.#sequenceAttempt.value += 1;
+      }
+      retrying = false;
       let item: SourceItem | null;
       try {
         item = yield* this.#wait(scan.next(needed));
@@ -1022,6 +1039,12 @@ export class TableScan implements BatchSource {
         const resolve = this.#options.context.resolveInitPlan;
         if (error instanceof DeferredInitPlanError && resolve !== undefined) {
           yield resolve(error.slot);
+          retrying = true;
+          continue;
+        }
+        if (error instanceof PendingSequenceError) {
+          yield error.wait;
+          retrying = true;
           continue;
         }
         throw error;
@@ -1050,6 +1073,7 @@ export class TableScan implements BatchSource {
     this.#memoryFilter ??= new Predicate(filter, {
       ...this.#options.context,
       input: this.#types,
+      ...(this.#sequenceAttempt === null ? {} : { sequenceAttempt: this.#sequenceAttempt }),
     });
     return this.#memoryFilter;
   }
@@ -1999,6 +2023,7 @@ export class TableScan implements BatchSource {
   *#selectResidual(batch: Batch): Step<Selection> {
     const residual = this.#residual;
     if (residual === null) throw new TypeError("Missing residual predicate");
+    if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
     for (;;) {
       try {
         return residual.select(batch);
@@ -2006,6 +2031,10 @@ export class TableScan implements BatchSource {
         const resolve = this.#options.context.resolveInitPlan;
         if (error instanceof DeferredInitPlanError && resolve !== undefined) {
           yield resolve(error.slot);
+          continue;
+        }
+        if (error instanceof PendingSequenceError) {
+          yield error.wait;
           continue;
         }
         throw error;

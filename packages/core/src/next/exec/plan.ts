@@ -2124,8 +2124,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           0,
           arrayCacheParamExtra(rowCache),
         );
-        return (runtime, downstream, stops) =>
-          instantiate(
+        const validateVolatileValues = rel.rows.some((row) => row.some(exprContainsVolatile));
+        return (runtime, downstream, stops) => {
+          if (validateVolatileValues) {
+            const flatExprs: ScalarExpr[] = [];
+            for (const row of rel.rows) {
+              for (const expr of row) flatExprs.push(expr);
+            }
+            runPureConstantValidation(flatExprs, null, runtime, resolveCall);
+          }
+          return instantiate(
             runtime,
             rel,
             [],
@@ -2254,6 +2262,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               return drive(source, counted(runtime, rel, downstream), runtime.signal);
             },
           );
+        };
       }
       case "scan": {
         // One recipe for both scan forms: a page-consuming parent (pageScan) selects encoded
@@ -2303,8 +2312,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           0,
           arrayCacheParamExtra(filterCache, 2),
         );
+        const volatileScanFilter = filter !== null && exprContainsVolatile(filter) ? filter : null;
         const scanRecipe: Recipe = (runtime, downstream, stops, rowsNeeded) => {
           if (stops.some((stop) => stop())) return downstream.finish();
+          if (volatileScanFilter !== null) {
+            validatePureConstants(volatileScanFilter, runtime, resolveCall);
+          }
           const target = sourceTarget(runtime, rel.tableId, input);
           const arrayCache = arrayQuantifiedCacheBytes(filterCache, runtime.params, 2);
           return instantiate(
@@ -2777,10 +2790,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           });
         const validateVolatileFilterConst =
           rel.op === "filter" && exprContainsVolatile(rel.predicate);
+        const validateVolatileProjectConst =
+          rel.op === "project" && rel.exprs.some(exprContainsVolatile);
         return (runtime, downstream, stops, rowsNeeded) => {
           if (rel.op === "limit" && runtime.bounds(rel).limit === 0) return downstream.finish();
           if (validateVolatileFilterConst && rel.op === "filter") {
             validatePureConstants(rel.predicate, runtime, resolveCall);
+          } else if (validateVolatileProjectConst && rel.op === "project") {
+            runPureConstantValidation(rel.exprs, null, runtime, resolveCall);
           }
           const owner =
             runtime.request.outputBuffers && identity
@@ -6456,6 +6473,20 @@ function runPureConstantValidation(
       case "scan":
         if (node.filter !== null) foldExpr(node.filter);
         return;
+      case "keyLookup":
+        for (const tuple of node.keys) {
+          for (const k of tuple) foldExpr(k);
+        }
+        if (node.arrayKeys !== undefined) foldExpr(node.arrayKeys);
+        return;
+      case "indexRange":
+        if (node.lower !== null) {
+          for (const k of node.lower.keys) foldExpr(k);
+        }
+        if (node.upper !== null) {
+          for (const k of node.upper.keys) foldExpr(k);
+        }
+        return;
       case "filter":
         foldExpr(node.predicate);
         walkRel(node.input);
@@ -6472,16 +6503,48 @@ function runPureConstantValidation(
       case "join":
         for (const k of node.leftKeys) foldExpr(k);
         for (const k of node.rightKeys) foldExpr(k);
+        if (node.filter !== undefined && node.filter !== null) foldExpr(node.filter);
         if (node.residual !== null) foldExpr(node.residual);
         walkRel(node.left);
         walkRel(node.right);
         return;
-      case "fetch":
+      case "aggregate":
+        for (const agg of node.aggregates) {
+          for (const a of agg.args) foldExpr(a);
+          if (agg.filter !== null) foldExpr(agg.filter);
+          for (const s of agg.orderBy) foldExpr(s.expr);
+        }
+        walkRel(node.input);
+        return;
       case "sort":
+        for (const k of node.keys) foldExpr(k.expr);
+        walkRel(node.input);
+        return;
+      case "window":
+        for (const k of node.orderBy) foldExpr(k.expr);
+        for (const w of node.functions) {
+          for (const a of w.args) foldExpr(a);
+          if (w.frame !== null) {
+            if (w.frame.start.offset !== null) foldExpr(w.frame.start.offset);
+            if (w.frame.end.offset !== null) foldExpr(w.frame.end.offset);
+          }
+        }
+        walkRel(node.input);
+        return;
+      case "apply":
+        for (const b of node.bindings) foldExpr(b.expr);
+        if (node.quantified !== null) foldExpr(node.quantified.test);
+        walkRel(node.outer);
+        walkRel(node.inner);
+        return;
+      case "recursive":
+        walkRel(node.base);
+        walkRel(node.step);
+        return;
+      case "series":
+      case "fetch":
       case "limit":
       case "distinct":
-      case "aggregate":
-      case "window":
       case "fts":
         walkRel(node.input);
         return;

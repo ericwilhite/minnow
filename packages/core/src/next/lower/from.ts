@@ -144,6 +144,8 @@ interface Entry {
   readonly read?: TableRead;
   /** Distinct estimate of a local column, for join estimates. */
   distinct(local: number): number | null;
+  /** True when `local` is the leading column of an index on this table. */
+  indexedColumn?(local: number): boolean;
 }
 
 interface Conjunct {
@@ -307,6 +309,11 @@ function tableEntry(
         (index) => index.unique && index.columnIds.length === 1 && index.columnIds[0] === columnId,
       );
       return unique ? builder.rowsOf(table.id) : null;
+    },
+    indexedColumn: (local) => {
+      const columnId = read.columns[local];
+      if (columnId === undefined) return false;
+      return table.indexes.some((index) => index.columnIds[0] === columnId);
     },
   };
 }
@@ -1150,23 +1157,38 @@ export function lowerFrom(
         if (!entry.nullSupplied) {
           let priorNonVolatileZeroSource = false;
           let priorVolatileNonZero = false;
+          let pushedHasVolatile = pushed.some((p) => exprMayBeVolatile(p.expr));
           let priorZeroBarrier = false;
           let priorZeroFalse = false;
           let priorZeroMayBeFalse = false;
           let priorZeroInitPlan = false;
           let priorZeroNull = false;
           const leadingZeroGuards: Typed[] = [];
+          let leadingZeroHasVolatile = false;
+          let leadingZeroHasInitPlan = false;
           let guardsPrepended = 0;
+          const isIndexedColInitEq = (expr: ScalarExpr): boolean => {
+            if (expr.op !== "compare" || expr.cmp !== "=" || entry.indexedColumn === undefined) {
+              return false;
+            }
+            const check = (colSide: ScalarExpr, valSide: ScalarExpr): boolean =>
+              colSide.op === "column" &&
+              sourceOf(colSide.index) === entry.source &&
+              entry.indexedColumn?.(colSide.index % SOURCE_STRIDE) === true &&
+              valSide.op === "param" &&
+              initSlots?.has(valSide.slot) === true;
+            return check(expr.left, expr.right) || check(expr.right, expr.left);
+          };
           for (const conjunct of pool) {
             if (conjunct.used) continue;
+            const conjunctVolatile = exprMayBeVolatile(conjunct.typed.expr);
             if (conjunct.sources.size === 0) {
               const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
               const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
-              const isVolatile = exprMayBeVolatile(conjunct.typed.expr);
               const isHardBarrier =
                 analysis.value === false ||
-                (analysis.mayError && (!isVolatile || analysis.hasConstError));
-              if (!isVolatile || analysis.hasConstError) {
+                (analysis.mayError && (!conjunctVolatile || analysis.hasConstError));
+              if (!conjunctVolatile || analysis.hasConstError) {
                 priorNonVolatileZeroSource = true;
               }
               if (analysis.value === false) {
@@ -1175,22 +1197,24 @@ export function lowerFrom(
                 priorZeroMayBeFalse = true;
               } else if (isHardBarrier) {
                 priorZeroBarrier = true;
-              } else if (isVolatile) {
+              } else if (conjunctVolatile) {
                 priorZeroMayBeFalse = true;
               }
               if (analysis.value === null) {
                 priorZeroNull = true;
               } else if (analysis.value === undefined) {
-                if (usesInit && !isVolatile) priorZeroInitPlan = true;
+                if (usesInit && !conjunctVolatile) priorZeroInitPlan = true;
                 else priorZeroMayBeFalse = true;
               }
               if (!priorZeroFalse && analysis.value !== true && analysis.value !== null) {
                 leadingZeroGuards.push(conjunct.typed);
+                leadingZeroHasVolatile ||= conjunctVolatile;
+                leadingZeroHasInitPlan ||= usesInit;
               }
               continue;
             }
             if (conjunct.sources.size !== 1 || !conjunct.sources.has(entry.source)) {
-              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              if (conjunctVolatile) priorVolatileNonZero = true;
               continue;
             }
             const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
@@ -1199,22 +1223,23 @@ export function lowerFrom(
               usesInit &&
               (priorNonVolatileZeroSource ||
                 hasConstantFalse ||
-                priorVolatileNonZero ||
-                pushed.some((p) => exprMayBeVolatile(p.expr)))
+                (entries.length > 1 &&
+                  (priorVolatileNonZero || pushedHasVolatile || conjunctVolatile) &&
+                  !isIndexedColInitEq(conjunct.typed.expr)))
             ) {
-              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              if (conjunctVolatile) priorVolatileNonZero = true;
               continue;
             }
             if (hasProvenFalse && analysis.mayError && !analysis.hasConstError) {
-              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              if (conjunctVolatile) priorVolatileNonZero = true;
               continue;
             }
             if (priorZeroFalse) {
-              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              if (conjunctVolatile) priorVolatileNonZero = true;
               continue;
             }
             if (priorZeroNull && analysis.mayError && !analysis.hasConstError) {
-              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              if (conjunctVolatile) priorVolatileNonZero = true;
               continue;
             }
             const blockedByInitPlan =
@@ -1229,16 +1254,13 @@ export function lowerFrom(
               // single-source predicate, prepend any newly accumulated zero-source guards to this
               // unit's filter so FALSE short-circuits at runtime while TRUE still evaluates the
               // fallible filter before nonmatching joins.
-              const hasInitGuard = leadingZeroGuards.some((g) =>
-                exprUsesInitPlan(g.expr, initSlots),
-              );
               if (
                 entries.length > 1 &&
                 analysis.mayError &&
                 leadingZeroGuards.length > 0 &&
-                !leadingZeroGuards.some((g) => exprMayBeVolatile(g.expr)) &&
-                (!hasInitGuard ||
-                  (!priorVolatileNonZero && !pushed.some((p) => exprMayBeVolatile(p.expr))))
+                !leadingZeroHasVolatile &&
+                (!leadingZeroHasInitPlan ||
+                  (!priorVolatileNonZero && !pushedHasVolatile && !conjunctVolatile))
               ) {
                 if (guardsPrepended < leadingZeroGuards.length) {
                   for (let i = guardsPrepended; i < leadingZeroGuards.length; i++) {
@@ -1248,13 +1270,15 @@ export function lowerFrom(
                 }
                 conjunct.used = true;
                 pushed.push(conjunct.typed);
+                pushedHasVolatile ||= conjunctVolatile;
               }
-              if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+              if (conjunctVolatile) priorVolatileNonZero = true;
               continue;
             }
             conjunct.used = true;
             pushed.push(conjunct.typed);
-            if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+            pushedHasVolatile ||= conjunctVolatile;
+            if (conjunctVolatile) priorVolatileNonZero = true;
           }
         }
         const local = pushed.map((typed) => ({
@@ -2805,21 +2829,23 @@ function orderInner(
   let seenNonZero = false;
   const unattachedInitGuards: Typed[] = [];
   const initGuardsPrepended = units.map(() => 0);
+  const unitHasVolatile = units.map(() => false);
   for (const conjunct of pool) {
+    const conjunctVolatile = exprMayBeVolatile(conjunct.typed.expr);
     if (conjunct.used) {
       if (conjunct.sources.size > 0) {
         seenNonZero = true;
-        if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+        if (conjunctVolatile) priorVolatileNonZero = true;
       }
       continue;
     }
     if (conjunct.sources.size === 0) {
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
       const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
-      const isVolatile = exprMayBeVolatile(conjunct.typed.expr);
       const isHardBarrier =
-        analysis.value === false || (analysis.mayError && (!isVolatile || analysis.hasConstError));
-      if (!isVolatile || analysis.hasConstError) {
+        analysis.value === false ||
+        (analysis.mayError && (!conjunctVolatile || analysis.hasConstError));
+      if (!conjunctVolatile || analysis.hasConstError) {
         priorNonVolatileZeroSource = true;
       }
       const attach =
@@ -2828,7 +2854,7 @@ function orderInner(
         !seenNonZero &&
         analysis.value !== null &&
         !usesInit &&
-        !isVolatile;
+        !conjunctVolatile;
       if (attach) {
         conjunct.used = true;
         at(coveredBy, 0).push(conjunct.typed);
@@ -2836,7 +2862,7 @@ function orderInner(
       if (isHardBarrier) {
         priorZeroBarrier = true;
         if (!attach) priorUnattachedZeroBarrier = true;
-      } else if (isVolatile) {
+      } else if (conjunctVolatile) {
         priorZeroMayBeFalse = true;
         if (!attach) priorUnattachedZeroMayBeFalse = true;
       }
@@ -2844,7 +2870,7 @@ function orderInner(
         priorZeroNull = true;
         if (!attach) priorUnattachedZeroNull = true;
       } else if (analysis.value === false || analysis.value === undefined) {
-        if (usesInit && !isVolatile) {
+        if (usesInit && !conjunctVolatile) {
           priorUnattachedInitPlanZero = true;
           unattachedInitGuards.push(conjunct.typed);
         } else {
@@ -2858,12 +2884,14 @@ function orderInner(
     if (
       (priorNonVolatileZeroSource ||
         hasConstantFalse ||
-        priorVolatileNonZero ||
-        (unit !== undefined && at(coveredBy, unit).some((p) => exprMayBeVolatile(p.expr)))) &&
+        (units.length > 1 &&
+          (priorVolatileNonZero ||
+            conjunctVolatile ||
+            (unit !== undefined && at(unitHasVolatile, unit))))) &&
       exprUsesInitPlan(conjunct.typed.expr, initSlots)
     ) {
       seenNonZero = true;
-      if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+      if (conjunctVolatile) priorVolatileNonZero = true;
       continue;
     }
     const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
@@ -2885,7 +2913,7 @@ function orderInner(
       blockedByUncertainOrNull
     ) {
       seenNonZero = true;
-      if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+      if (conjunctVolatile) priorVolatileNonZero = true;
       continue;
     }
     if (priorUnattachedInitPlanZero && analysis.mayError && !analysis.hasConstError) {
@@ -2893,7 +2921,8 @@ function orderInner(
         units.length > 1 &&
         unattachedInitGuards.length > 0 &&
         !priorVolatileNonZero &&
-        !at(coveredBy, unit).some((p) => exprMayBeVolatile(p.expr))
+        !conjunctVolatile &&
+        !at(unitHasVolatile, unit)
       ) {
         const already = at(initGuardsPrepended, unit);
         if (already < unattachedInitGuards.length) {
@@ -2908,12 +2937,15 @@ function orderInner(
       } else {
         seenNonZero = true;
       }
-      if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+      if (conjunctVolatile) priorVolatileNonZero = true;
       continue;
     }
     conjunct.used = true;
     at(coveredBy, unit).push(conjunct.typed);
-    if (exprMayBeVolatile(conjunct.typed.expr)) priorVolatileNonZero = true;
+    if (conjunctVolatile) {
+      unitHasVolatile[unit] = true;
+      priorVolatileNonZero = true;
+    }
   }
   const ready = units.map((unit, index) => filterUnit(unit, at(coveredBy, index), builder));
   if (ready.length === 1) return at(ready, 0);

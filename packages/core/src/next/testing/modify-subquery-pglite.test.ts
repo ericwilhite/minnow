@@ -2274,6 +2274,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - length(repeat('x', 1048577)) + 1048576) = c.id WHERE c.v = 999) RETURNING v",
       // R87 cases: >32 MiB pure-constant probe keys must not fall back to scanning the probe.
       "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON 1 / (b.id - length(repeat('x', 33554433)) + 33554432) = c.id WHERE c.v = 999) RETURNING v",
+      // R88 cases: nested keyLookup and generate_series inside skipped empty-build probe keys.
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + (SELECT 1 FROM t WHERE id = (SELECT 1 / 0)) = c.id WHERE c.v = 999) RETURNING v",
+      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + (SELECT 1 FROM generate_series(1, 1 / 0)) = c.id WHERE c.v = 999) RETURNING v",
     ];
     for (const sql of cases) {
       await pg.exec(
@@ -2379,6 +2382,23 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       [
         false,
         "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id + length(repeat('x', 33554433)) + nextval('s') = c.id WHERE c.v = 999) RETURNING v",
+      ],
+      // R88 cases: TableScan DeferredInitPlanError sequenceAttempt preservation, volatile constant
+      // validation on values/project/scan, and selective initPlan lookup after volatile predicate.
+      [
+        false,
+        "UPDATE t SET v = (SELECT id FROM t WHERE id + nextval('s') = (SELECT 2)) RETURNING v",
+      ],
+      [false, "SELECT nextval('s') = 1 / 0 AS eq"],
+      [false, "SELECT id FROM t WHERE nextval('s') = id + 1 / 0"],
+      [true, "SELECT COUNT(*) AS c FROM t WHERE id = nextval('s') AND id = (SELECT 2)"],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t WHERE id = nextval('s') AND id = (SELECT 2)) RETURNING v",
+      ],
+      [
+        true,
+        "UPDATE t SET v = (SELECT COUNT(*) FROM t b JOIN t c ON b.id = c.id WHERE b.id = nextval('s') AND b.id = (SELECT 2)) RETURNING v",
       ],
     ] as const) {
       await pg.exec(
