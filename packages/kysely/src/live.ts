@@ -158,6 +158,8 @@ function encodeParam(value: Param): unknown {
   return ["arr", value.map(encodeParam)];
 }
 
+const noop = (): void => undefined;
+
 function encodeOptionalString(value: string | undefined): unknown {
   return value === undefined ? ["undef"] : ["str", value];
 }
@@ -225,7 +227,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     keepAlive?.();
     const closing = entry.originalClose();
     entry.closing = closing;
-    const settled = closing.catch(() => undefined);
+    const settled = closing.catch(noop);
     inFlightCloses.add(settled);
     void settled.finally(() => {
       inFlightCloses.delete(settled);
@@ -242,7 +244,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
       if (entry.subscribers === 0 && entry.inFlightRefreshes === 0 && !entry.closed) {
-        void closeEntry(entry).catch(() => undefined);
+        void closeEntry(entry).catch(noop);
       }
     }, delayMs);
   };
@@ -309,7 +311,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       const unsubscribe = originalSubscribe(listener);
       if (isClosed()) {
         unsubscribe();
-        return () => undefined;
+        return noop;
       }
       if (entry.idleTimer !== null) {
         clearTimeout(entry.idleTimer);
@@ -319,7 +321,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       entry.refreshSettled = false;
       if (entry.keepAlive === null) {
         try {
-          entry.keepAlive = originalSubscribe(() => undefined);
+          entry.keepAlive = originalSubscribe(noop);
         } catch (error) {
           entry.subscribers -= 1;
           unsubscribe();

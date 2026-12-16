@@ -67,7 +67,6 @@ function csvScalar(value: Value | Date | undefined, nullValue: string): string {
     return dateIsoString(raw);
   }
   if (raw instanceof Uint8Array) return byteaHex(raw);
-  if (Array.isArray(raw)) return jsonValue(raw, new Set(), true);
   return jsonValue(raw, new Set(), true);
 }
 

@@ -606,7 +606,7 @@ test("every docs page is published as markdown, with indexes above it", async ({
   expect(changelog.ok()).toBe(true);
   const releases = await changelog.text();
   expect(releases).toContain("# Changelog");
-  expect(releases).toContain("## 1.0.0-beta.1 — December 15, 2026");
+  expect(releases).toContain("## 1.0.0-beta.1 — December 16, 2026");
   expect(releases).toContain("## 0.5.0 — August 26, 2026");
   expect(releases).toContain("`@minnowdb/core@1.0.0-beta.1`");
 

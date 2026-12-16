@@ -9,7 +9,7 @@ import type {
 import { Kysely } from "kysely";
 import { beforeEach, describe, expect, it } from "vitest";
 import { MinnowDialect } from "./dialect.js";
-import { MinnowKyselyDriver } from "./driver.js";
+import { decodedRows, MinnowKyselyDriver } from "./driver.js";
 
 interface PersonTable {
   id: number;
@@ -474,5 +474,43 @@ describe("buffered query cancellation", () => {
     expect(store.reads).toBe(0);
     await db.destroy();
     await database.close();
+  });
+
+  it("decodes rows via decodedRows and validates driver transaction arguments", async () => {
+    const raw = [{ id: 1, total: "12.50", meta: '{"ok":true}', untouched: "x" }];
+    const columns = [
+      { name: "id", type: { kind: "int32", bits: 32 }, sqlType: "INT", nullable: false },
+      {
+        name: "total",
+        type: { kind: "decimal", precision: 10, scale: 2 },
+        sqlType: "NUMERIC(10,2)",
+        nullable: false,
+      },
+      { name: "meta", type: { kind: "json", binary: true }, sqlType: "JSONB", nullable: false },
+      { name: "untouched", type: { kind: "text" }, sqlType: "TEXT", nullable: false },
+    ] as const;
+    expect(decodedRows(raw, columns, {})).toBe(raw);
+    expect(decodedRows(raw, columns, { numeric: "number", json: "parse" })).toEqual([
+      { id: 1, total: 12.5, meta: { ok: true }, untouched: "x" },
+    ]);
+
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const driver = new MinnowKyselyDriver(database);
+      const foreign = {} as Parameters<typeof driver.beginTransaction>[0];
+      await expect(driver.beginTransaction(foreign, {})).rejects.toThrow(
+        "Foreign Minnow Kysely connection",
+      );
+      const connection = await driver.acquireConnection();
+      await expect(
+        driver.beginTransaction(connection, { isolationLevel: "bogus" as never }),
+      ).rejects.toThrow("Unsupported isolation level");
+      const connection2 = await driver.acquireConnection();
+      await expect(
+        driver.beginTransaction(connection2, { accessMode: "invalid" as never }),
+      ).rejects.toThrow("Unsupported access mode");
+    } finally {
+      await database.close();
+    }
   });
 });

@@ -36,6 +36,7 @@ export type {
   Cursor,
   CursorOptions,
   InsertOptions,
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- Re-exported for compatibility until removal.
   LiveQuery,
   MinnowClient,
   Param,

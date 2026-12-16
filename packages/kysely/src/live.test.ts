@@ -855,6 +855,14 @@ describe("Kysely live queries", () => {
         await discarded.refresh();
         await new Promise((resolve) => setTimeout(resolve, 1150));
         expect(() => discarded.subscribe(() => undefined)).toThrow(/closed/i);
+
+        // Window limit and offset validation reject non-positive / negative values.
+        expect(() => slowLive.window(q, { key: "id", limit: 0 })).toThrow(
+          "Live query window limit must be a positive whole number",
+        );
+        expect(() => slowLive.window(q, { key: "id", limit: 5, offset: -1 })).toThrow(
+          "Live query window offset must be a non-negative whole number",
+        );
       } finally {
         await slowLive.close();
       }

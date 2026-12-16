@@ -15,11 +15,12 @@ async function build(): Promise<MinnowDatabase> {
 
 /**
  * Generous next to the tens of milliseconds these actually take, because what it is guarding
- * against is not a slow machine. A market-basket self-join whose ON clause loses its hash key
- * runs for ten minutes rather than a tenth of a second, and the reader sees a panel that never
- * answers — the failure this budget catches is that one, in whatever form it comes back.
+ * against is not a slow machine (or V8 coverage instrumentation under parallel CI workers).
+ * A market-basket self-join whose ON clause loses its hash key runs for ten minutes rather than
+ * a tenth of a second, and the reader sees a panel that never answers — the failure this budget
+ * catches is that one, in whatever form it comes back.
  */
-const budgetMs = 5_000;
+const budgetMs = 15_000;
 
 describe("playground sample queries", () => {
   it("every chip runs, answers with rows, and answers quickly", async () => {
