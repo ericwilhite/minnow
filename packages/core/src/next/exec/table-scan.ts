@@ -93,6 +93,7 @@ import {
   type TableSnapshot,
 } from "../access/snapshot.js";
 import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/space.js";
+import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { Loan } from "../memory/governor.js";
 import { layoutOf, type PhysicalType } from "../types.js";
@@ -116,6 +117,7 @@ import {
   type TargetMemory,
   type OwnedColumn,
 } from "./column-target.js";
+import { expressionDataError } from "./expression-errors.js";
 import { Predicate } from "./filter.js";
 import {
   DeferredInitPlanError,
@@ -1027,6 +1029,7 @@ export class TableScan implements BatchSource {
       const filterCols =
         this.#options.filter === null ||
         this.#sequenceAttempt !== null ||
+        this.#options.rowsNeeded !== undefined ||
         exprMayBeVolatile(this.#options.filter)
           ? undefined
           : [...new Set(columnsOf(this.#options.filter))];
@@ -1037,7 +1040,14 @@ export class TableScan implements BatchSource {
         selection,
         this.#options.filter === null || this.#sequenceAttempt !== null
           ? undefined
-          : (batch) => this.#memoryPredicate().select(batch),
+          : (batch) => {
+              try {
+                return this.#memoryPredicate().select(batch);
+              } catch (error) {
+                if (expressionDataError(error)) this.#options.context.arena.retireVarlen();
+                throw error;
+              }
+            },
         this.#options.boundedMemory === true
           ? {
               context: {
@@ -2480,6 +2490,12 @@ export class TableScan implements BatchSource {
         },
       };
     }
+    if (group.anyLarge) {
+      for (const c of resCols) {
+        const col = at(group.columns, c);
+        if (col.hasLarge) col.pages?.releaseValues();
+      }
+    }
     const kept = rows.count;
     for (let k = 0; k < kept; k++) positions[k] = from + (rows.rows[k] ?? 0);
     group.pendingCount = kept;
@@ -2905,16 +2921,6 @@ function nullOf(type: PhysicalType): FlatVector {
   return { ...flat, length: 1, validity: new Uint32Array(1) };
 }
 
-const VOLATILE_SCAN_FNS = new Set([
-  "random",
-  "gen_random_uuid",
-  "clock_timestamp",
-  "nextval",
-  "setval",
-  "currval",
-  "lastval",
-]);
-
 function exprMayBeVolatile(expr: ScalarExpr): boolean {
   switch (expr.op) {
     case "column":
@@ -2930,7 +2936,14 @@ function exprMayBeVolatile(expr: ScalarExpr): boolean {
     case "or":
       return expr.args.some(exprMayBeVolatile);
     case "call":
-      return VOLATILE_SCAN_FNS.has(expr.fn) || expr.args.some(exprMayBeVolatile);
+      return (
+        VOLATILE_FUNCTIONS.has(expr.fn) ||
+        expr.fn === "currval" ||
+        expr.fn === "lastval" ||
+        expr.fn === "setval" ||
+        expr.fn === "clock_timestamp" ||
+        expr.args.some(exprMayBeVolatile)
+      );
     case "not":
     case "isNull":
       return exprMayBeVolatile(expr.arg);

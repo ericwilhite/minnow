@@ -63,6 +63,7 @@ export class IdbScratchCache implements EvictableCacheLike {
   #retiring = false;
   #unregistered = false;
   #queue: Promise<unknown> = Promise.resolve();
+  #failure: Error | null = null;
   #evicting = false;
   #closed = false;
   readonly #onLost: () => void;
@@ -102,10 +103,18 @@ export class IdbScratchCache implements EvictableCacheLike {
     if (this.#closed) throw new StoreClosedError("Scratch cache closed");
   }
 
-  #serial<T>(work: () => Promise<T>): Promise<T> {
+  #serial<T>(work: () => Promise<T>, retry = false, sticky = false): Promise<T> {
     const run = this.#queue.then(async () => {
       this.#live();
-      return await work();
+      if (!retry && this.#failure !== null) throw this.#failure;
+      try {
+        return await work();
+      } catch (error) {
+        if (sticky && !this.#closed) {
+          this.#failure = error instanceof Error ? error : new Error(String(error));
+        }
+        throw error;
+      }
     });
     this.#queue = run.catch(() => undefined);
     return run;
@@ -200,6 +209,7 @@ export class IdbScratchCache implements EvictableCacheLike {
       }
     };
     await this.backing.writeBatch(items, settled);
+    this.#live();
     this.#hasIdbData = true;
     this.#idbEnd = maxEnd;
     for (const entry of dirty) {
@@ -210,7 +220,7 @@ export class IdbScratchCache implements EvictableCacheLike {
 
   /** Returns synchronously freed bytes. Dirty victims flush asynchronously in one batch. */
   evict(bytes: number): number {
-    if (this.#closed || this.#evicting || bytes <= 0) return 0;
+    if (this.#closed || this.#evicting || this.#failure !== null || bytes <= 0) return 0;
     const entry = this.#oldest();
     if (entry === undefined) return 0;
     if (!entry.dirty) {
@@ -225,21 +235,25 @@ export class IdbScratchCache implements EvictableCacheLike {
       return freed;
     }
     this.#evicting = true;
-    void this.#serial(async () => {
-      const victims: Entry[] = [];
-      let planned = 0;
-      if (this.#entries !== null) {
-        for (const candidate of this.#entries.values()) {
-          victims.push(candidate);
-          planned += candidate.bytes.byteLength + IDB_SCRATCH_ENTRY_BYTES;
-          if (planned >= bytes) break;
+    void this.#serial(
+      async () => {
+        const victims: Entry[] = [];
+        let planned = 0;
+        if (this.#entries !== null) {
+          for (const candidate of this.#entries.values()) {
+            victims.push(candidate);
+            planned += candidate.bytes.byteLength + IDB_SCRATCH_ENTRY_BYTES;
+            if (planned >= bytes) break;
+          }
         }
-      }
-      if (victims.length > 0) {
-        await this.#flushEntries(victims);
-        for (const victim of victims) this.#remove(victim);
-      }
-    }).then(
+        if (victims.length > 0) {
+          await this.#flushEntries(victims);
+          for (const victim of victims) this.#remove(victim);
+        }
+      },
+      false,
+      true,
+    ).then(
       () => {
         this.#evicting = false;
         this.#memory.release(0);
@@ -268,7 +282,9 @@ export class IdbScratchCache implements EvictableCacheLike {
   async #ensureIdbEnd(): Promise<number> {
     if (!this.#hasIdbData) return 0;
     if (!this.#idbEndKnown) {
-      this.#idbEnd = await this.backing.idbEnd();
+      const idbEnd = await this.backing.idbEnd();
+      this.#live();
+      this.#idbEnd = idbEnd;
       this.#idbEndKnown = true;
       if (this.#idbEnd === 0) this.#hasIdbData = false;
       if (this.#idbEnd > this.#logicalEnd) this.#logicalEnd = this.#idbEnd;
@@ -284,7 +300,6 @@ export class IdbScratchCache implements EvictableCacheLike {
     // Caller owns `bytes` until `write()` settles (contract.ts), so reading inside `#serial` is safe.
     await this.#serial(async () => {
       const end = offset + bytes.length;
-      if (end > this.#logicalEnd) this.#logicalEnd = end;
 
       // Fast path: exact overwrite of an existing cached extent with identical length.
       const exact = this.#entries?.get(offset);
@@ -292,12 +307,14 @@ export class IdbScratchCache implements EvictableCacheLike {
         exact.bytes.set(bytes);
         exact.dirty = true;
         this.#touch(exact);
+        if (end > this.#logicalEnd) this.#logicalEnd = end;
         return;
       }
 
-      // Resolve any overlapping cached entries.
+      // Collect overlapping cached entries. Only straddling entries flush before insertion;
+      // covered entries stay intact until the replacement succeeds (either in cache or IDB).
+      const covered: Entry[] = [];
       if (this.#entries !== null && offset < this.#maxCachedEnd) {
-        const covered: Entry[] = [];
         const straddling: Entry[] = [];
         for (const entry of this.#entries.values()) {
           const eStart = entry.offset;
@@ -310,23 +327,29 @@ export class IdbScratchCache implements EvictableCacheLike {
           await this.#flushEntries(straddling);
           for (const entry of straddling) this.#remove(entry);
         }
-        for (const entry of covered) {
-          // If the covered entry was already written to IDB, overwriting it in cache shadows IDB
-          // as long as our new entry stays dirty; if our new entry falls through to IDB, IDB write clears it.
-          this.#remove(entry);
-        }
       }
 
       const cost = bytes.length + IDB_SCRATCH_ENTRY_BYTES;
       const canFitCap = cost + IDB_SCRATCH_CONTROL_BYTES <= IDB_SCRATCH_CACHE_BYTES;
       if (canFitCap) {
-        // Evict oldest entries in one batch until the new entry fits the cache cap.
+        const coveredSet = covered.length > 0 ? new Set(covered) : null;
+        let coveredReleasableCount = 0;
+        let coveredReleasableBytes = 0;
+        for (const entry of covered) {
+          if (!entry.retired && entry.pins === 0) {
+            coveredReleasableCount++;
+            coveredReleasableBytes += entry.bytes.byteLength + IDB_SCRATCH_ENTRY_BYTES;
+          }
+        }
+        // Evict oldest non-covered entries in one batch until the new entry fits the cache cap.
         const toFlush: Entry[] = [];
         const toRemove: Entry[] = [];
-        let projectedEntries = this.residentEntries;
-        let projectedBytes = this.#bytes;
+        let projectedEntries = this.residentEntries - coveredReleasableCount;
+        let projectedBytes = this.#bytes - coveredReleasableBytes;
+        if (projectedBytes === IDB_SCRATCH_CONTROL_BYTES) projectedBytes = 0;
         if (this.#entries !== null) {
           for (const victim of this.#entries.values()) {
+            if (coveredSet?.has(victim)) continue;
             const needControl = projectedBytes === 0 ? IDB_SCRATCH_CONTROL_BYTES : 0;
             if (
               projectedEntries < IDB_SCRATCH_CACHE_ENTRIES &&
@@ -343,20 +366,42 @@ export class IdbScratchCache implements EvictableCacheLike {
         if (toFlush.length > 0) await this.#flushEntries(toFlush);
         for (const victim of toRemove) this.#remove(victim);
 
-        const charge = cost + (this.#bytes === 0 ? IDB_SCRATCH_CONTROL_BYTES : 0);
+        // Recompute net memory delta accounting for covered entries being replaced atomically.
+        let releasableCount = 0;
+        let releasableBytes = 0;
+        const activeCovered: Entry[] = [];
+        for (const entry of covered) {
+          if (this.#entries?.get(entry.offset) !== entry) continue;
+          activeCovered.push(entry);
+          if (entry.pins === 0) {
+            releasableCount++;
+            releasableBytes += entry.bytes.byteLength + IDB_SCRATCH_ENTRY_BYTES;
+          }
+        }
+        const entriesAfter = this.residentEntries - releasableCount;
+        const hadControl = this.#bytes > 0;
+        const bytesAfter =
+          (hadControl ? this.#bytes - releasableBytes : IDB_SCRATCH_CONTROL_BYTES) + cost;
+        const delta = bytesAfter - this.#bytes;
         if (
-          this.residentEntries < IDB_SCRATCH_CACHE_ENTRIES &&
-          this.#bytes + charge <= IDB_SCRATCH_CACHE_BYTES &&
-          this.#memory.charge(charge)
+          entriesAfter < IDB_SCRATCH_CACHE_ENTRIES &&
+          bytesAfter <= IDB_SCRATCH_CACHE_BYTES &&
+          (delta <= 0 || this.#memory.charge(delta))
         ) {
           let owned: Uint8Array;
           try {
             owned = new Uint8Array(bytes.length);
           } catch (error) {
-            this.#memory.release(charge);
+            if (delta > 0) this.#memory.release(delta);
             throw error;
           }
           owned.set(bytes);
+          for (const entry of activeCovered) {
+            this.#entries?.delete(entry.offset);
+            if (this.#lastRead === entry) this.#lastRead = null;
+            entry.retired = true;
+            if (entry.pins > 0) this.#detached++;
+          }
           this.#entries ??= new Map();
           const created: Entry = {
             offset,
@@ -368,14 +413,18 @@ export class IdbScratchCache implements EvictableCacheLike {
             retired: false,
           };
           this.#entries.set(offset, created);
-          this.#bytes += charge;
+          this.#bytes = bytesAfter;
+          if (delta < 0) this.#memory.release(-delta);
           if (end > this.#maxCachedEnd) this.#maxCachedEnd = end;
+          if (end > this.#logicalEnd) this.#logicalEnd = end;
           return;
         }
       }
 
       // Direct write-through to IDB (too large for cache or governor refused charge).
       await this.backing.writeBatch([{ offset, bytes }], () => undefined);
+      this.#live();
+      for (const entry of covered) this.#remove(entry);
       this.#hasIdbData = true;
       if (end > this.#idbEnd) this.#idbEnd = end;
       if (end > this.#logicalEnd) this.#logicalEnd = end;
@@ -437,6 +486,7 @@ export class IdbScratchCache implements EvictableCacheLike {
           target.fill(0, readLen);
           await this.backing.readInto(offset, target.subarray(0, readLen));
         }
+        this.#live();
       } else {
         target.fill(0);
       }
@@ -463,68 +513,96 @@ export class IdbScratchCache implements EvictableCacheLike {
     await this.#serial(async () => {
       const idbRanges: DataRange[] = [];
       const idbEnd = this.#hasIdbData ? await this.#ensureIdbEnd() : 0;
-      for (const range of ranges) {
-        const rStart = range.offset;
-        const rEnd = rStart + range.length;
-        if (rEnd <= rStart) continue;
-        if (this.#entries !== null && rStart < this.#maxCachedEnd) {
-          const toRemove: Entry[] = [];
-          const straddling: Entry[] = [];
+      const toRemove = new Set<Entry>();
+      const straddling = new Set<Entry>();
+      if (this.#entries !== null) {
+        for (const range of ranges) {
+          const rStart = range.offset;
+          const rEnd = rStart + range.length;
+          if (rEnd <= rStart || rStart >= this.#maxCachedEnd) continue;
           for (const entry of this.#entries.values()) {
             const eStart = entry.offset;
             const eEnd = eStart + entry.bytes.byteLength;
             if (eEnd <= rStart || eStart >= rEnd) continue;
-            if (eStart >= rStart && eEnd <= rEnd) toRemove.push(entry);
-            else straddling.push(entry);
+            if (eStart >= rStart && eEnd <= rEnd) toRemove.add(entry);
+            else straddling.add(entry);
           }
-          if (straddling.length > 0) {
-            await this.#flushEntries(straddling);
-            for (const entry of straddling) this.#remove(entry);
-          }
-          for (const entry of toRemove) this.#remove(entry);
         }
+        for (const entry of toRemove) straddling.delete(entry);
+        if (straddling.size > 0) {
+          const flushList = [...straddling];
+          await this.#flushEntries(flushList);
+          for (const entry of flushList) this.#remove(entry);
+        }
+      }
+      for (const range of ranges) {
+        const rStart = range.offset;
+        const rEnd = rStart + range.length;
+        if (rEnd <= rStart) continue;
         if (this.#hasIdbData && rStart < Math.max(idbEnd, this.#idbEnd)) {
           idbRanges.push(range);
         }
       }
       if (idbRanges.length > 0) {
         await this.backing.release(idbRanges);
-        this.#idbEnd = await this.backing.idbEnd();
+        this.#live();
+        const nextEnd = await this.backing.idbEnd();
+        this.#live();
+        this.#idbEnd = nextEnd;
         this.#idbEndKnown = true;
         if (this.#idbEnd === 0) this.#hasIdbData = false;
       }
+      for (const entry of toRemove) this.#remove(entry);
       this.#recomputeEnds();
     });
   }
 
   async truncate(size: number): Promise<void> {
     this.#live();
-    await this.#serial(async () => {
-      if (size <= 0) {
-        this.#discard();
-      } else if (this.#entries !== null && size < this.#maxCachedEnd) {
-        const toRemove: Entry[] = [];
-        const straddling: Entry[] = [];
-        for (const entry of this.#entries.values()) {
-          const eStart = entry.offset;
-          const eEnd = eStart + entry.bytes.byteLength;
-          if (eStart >= size) toRemove.push(entry);
-          else if (eEnd > size) straddling.push(entry);
+    await this.#serial(
+      async () => {
+        if (size <= 0) {
+          this.#discard();
+          if (this.#hasIdbData || this.#failure !== null) {
+            await this.backing.truncate(0);
+            this.#live();
+            this.#idbEnd = 0;
+            this.#idbEndKnown = true;
+            this.#hasIdbData = false;
+          }
+          this.#recomputeEnds();
+          this.#failure = null;
+          return;
         }
-        if (straddling.length > 0) {
-          await this.#flushEntries(straddling);
-          for (const entry of straddling) this.#remove(entry);
+        const toRemove: Entry[] = [];
+        if (this.#entries !== null && size < this.#maxCachedEnd) {
+          const straddling: Entry[] = [];
+          for (const entry of this.#entries.values()) {
+            const eStart = entry.offset;
+            const eEnd = eStart + entry.bytes.byteLength;
+            if (eStart >= size) toRemove.push(entry);
+            else if (eEnd > size) straddling.push(entry);
+          }
+          if (straddling.length > 0) {
+            await this.#flushEntries(straddling);
+            for (const entry of straddling) this.#remove(entry);
+          }
+        }
+        if (this.#hasIdbData) {
+          await this.backing.truncate(size);
+          this.#live();
+          const nextEnd = await this.backing.idbEnd();
+          this.#live();
+          this.#idbEnd = nextEnd;
+          this.#idbEndKnown = true;
+          if (this.#idbEnd === 0) this.#hasIdbData = false;
         }
         for (const entry of toRemove) this.#remove(entry);
-      }
-      if (this.#hasIdbData) {
-        await this.backing.truncate(size);
-        this.#idbEnd = size === 0 ? 0 : await this.backing.idbEnd();
-        this.#idbEndKnown = true;
-        if (this.#idbEnd === 0) this.#hasIdbData = false;
-      }
-      this.#recomputeEnds();
-    });
+        this.#recomputeEnds();
+      },
+      size <= 0,
+      size <= 0,
+    );
   }
 
   async dispose(): Promise<void> {

@@ -472,3 +472,130 @@ it("selects a sparse predicate in one borrowed interval before applying its row 
     scan.abort();
   }
 });
+
+it("ends segment borrow when pre-filtering finishes a segment with zero matches and disables pre-filtering when maxRows is bounded", async () => {
+  let borrowing = false;
+  let endBorrowCalls = 0;
+  let portableCalls = 0;
+  const rows = 64;
+  const residentVec = allocateFlat(INT, rows);
+  if (residentVec.data.layout !== "i32") throw new Error("int32");
+  for (let i = 0; i < rows; i++) residentVec.data.values[i] = i;
+
+  const segment: MemorySegment & { readonly borrowing: boolean; endBorrow(): void } = {
+    kind: "memory",
+    index: 0,
+    rowCount: rows,
+    liveRowCount: rows,
+    get borrowing() {
+      return borrowing;
+    },
+    endBorrow() {
+      endBorrowCalls++;
+      borrowing = false;
+    },
+    deletions: () => null,
+    statistics: () => null,
+    pages: () => [],
+    portableChunk(_columnId, chunk) {
+      portableCalls++;
+      borrowing = true;
+      return { kind: "resident", vector: residentVec, firstRow: chunk * MEMORY_CHUNK_ROWS };
+    },
+    readHint(request) {
+      const count = Math.min(request.maxRows, rows - request.startRow);
+      return {
+        request,
+        rowCount: count,
+        outputBytes: count * 4,
+        outputs: request.columns.map((columnId) => ({
+          columnId,
+          row: request.startRow,
+          rows: count,
+          varlenBytes: 0,
+          bytes: count * 4,
+          shape: {
+            layout: "i32" as const,
+            validity: false,
+            integer: null,
+            scales: false,
+            scale: null,
+            specials: false,
+          },
+        })),
+        residentBytes: 0,
+        scratchBytes: 0,
+        ioBytes: 0,
+        oversized: false,
+        token: {},
+      };
+    },
+    chunk(_columnId, _chunk, out, startRow = 0) {
+      const target = out.flat;
+      if (target.data.layout !== "i32") throw new Error("int32");
+      const count = rows - startRow;
+      for (let i = 0; i < count; i++) target.data.values[i] = startRow + i;
+      target.length = count;
+      return { vector: target, firstRow: startRow, rowCount: count, complete: true, reason: null };
+    },
+  };
+
+  const budget: ByteCharge = { allocate: () => true, free: () => undefined };
+  const bounded = {
+    context: {
+      pages: {
+        peek: () => null,
+        read: () => Promise.resolve({ bytes: [], release: () => undefined }),
+      },
+      budget,
+      signal: new AbortController().signal,
+    },
+    targetBytes: 64 * 1024,
+  };
+  const emptySel: Selection = { rows: new Uint16Array(MEMORY_CHUNK_ROWS), count: 0 };
+
+  // Unbounded scan with zero matches: pre-filters via portableChunk and MUST end borrow!
+  const unbounded = new MemorySegmentScan(
+    [segment],
+    [1],
+    outputs(1),
+    undefined,
+    () => {
+      emptySel.count = 0;
+      return emptySel;
+    },
+    bounded,
+    [0],
+  );
+  try {
+    expect(await unbounded.next(MEMORY_CHUNK_ROWS)).toBeNull();
+    expect(portableCalls).toBe(1);
+    expect(endBorrowCalls).toBe(1);
+    expect(borrowing).toBe(false);
+  } finally {
+    unbounded.close();
+  }
+
+  // Bounded scan (`maxRows = 1`): must NOT invoke whole-chunk pre-filter (`portableChunk`).
+  portableCalls = 0;
+  const boundedScan = new MemorySegmentScan(
+    [segment],
+    [1],
+    outputs(1),
+    undefined,
+    () => {
+      emptySel.rows[0] = 0;
+      emptySel.count = 1;
+      return emptySel;
+    },
+    bounded,
+    [0],
+  );
+  try {
+    const item = await boundedScan.next(1);
+    expect(item?.batch.selection?.count).toBe(1);
+    expect(portableCalls).toBe(0);
+  } finally {
+    boundedScan.close();
+  }
+});

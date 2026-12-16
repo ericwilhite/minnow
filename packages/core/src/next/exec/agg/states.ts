@@ -2894,7 +2894,7 @@ class MinMaxAccumulator implements Accumulator {
     if (this.#numeric.length > group) this.#numeric[group] = numeric;
     this.#values.set(group, row.value(), row.row);
     if (this.#positionEpoch.length > group) this.#positionEpoch[group] = 0;
-    this.#decimalScale = -2;
+    this.#decimalScaleState = 2;
   }
 
   growthBytes(groups: number, vector: Vector | null): number {
@@ -2920,8 +2920,10 @@ class MinMaxAccumulator implements Accumulator {
   #numeric: Float64Array = new Float64Array(0);
   /** Batch-local NUMERIC winner rows, charged before growth; never saved as state. */
   #winners: Int32Array = new Int32Array(0);
-  /** Uniform safe decimal scale cached in `#numeric` (-1 none yet, >=0 uniform, -2 mixed/fallback). */
-  #decimalScale = -1;
+  /** Scale state for `#numeric` cache: 0 = unset, 1 = uniform `#decimalScale`, 2 = mixed/fallback. */
+  #decimalScaleState: 0 | 1 | 2 = 0;
+  /** Uniform safe decimal scale cached in `#numeric` (valid iff `#decimalScaleState === 1`). */
+  #decimalScale = 0;
   /** Byte-compared layouts (varlen, fixed16): may take the ranked path. */
   readonly #bytes: boolean;
   #ranking: Ranking | null = null;
@@ -3043,12 +3045,14 @@ class MinMaxAccumulator implements Accumulator {
       const coefficients = data.coefficients.values;
       const groups = has.length;
       if (
-        (this.#decimalScale === -1 || this.#decimalScale === data.scale) &&
+        (this.#decimalScaleState === 0 ||
+          (this.#decimalScaleState === 1 && this.#decimalScale === data.scale)) &&
         this.#numeric.length >= groups
       ) {
         // Uniform safe decimal scale across batches: track exact winning coefficients in `#numeric`
         // and write into GroupValues only when a group strictly improves (equal values at the same
         // scale are bit-identical in SQL value and display representation).
+        this.#decimalScaleState = 1;
         this.#decimalScale = data.scale;
         const numeric = this.#numeric;
         winners.fill(-1, 0, groups);
@@ -3094,7 +3098,7 @@ class MinMaxAccumulator implements Accumulator {
         }
         return;
       }
-      this.#decimalScale = -2;
+      this.#decimalScaleState = 2;
       // One scale and finite exact coefficients: compare candidates as numbers, then compare
       // only the batch winner with the old state. Equal values take the last active input row,
       // preserving numeric_smaller/larger's representation and cross-batch scale behavior.
@@ -3150,7 +3154,7 @@ class MinMaxAccumulator implements Accumulator {
     }
     // Bests stored here have no position among a ranking's ranks.
     this.#epoch += 2;
-    this.#decimalScale = -2;
+    this.#decimalScaleState = 2;
     for (let k = 0; k < count; k++) {
       const i = rows[k] ?? 0;
       if (!validAt(reader.validity, i)) continue;
