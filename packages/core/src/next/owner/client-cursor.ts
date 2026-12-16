@@ -6,6 +6,7 @@ import { resultColumn } from "./api.js";
 import type { ProtocolClient } from "./client.js";
 import { cancelledReason } from "./client-call.js";
 import { decodeResult } from "./result.js";
+import { localClone } from "./local-clone.js";
 import type { StatementSummary } from "./protocol.js";
 const chunkSummary: StatementSummary = {
   command: "SELECT",
@@ -35,7 +36,7 @@ export function clientCursor<TRow = Row>(
     if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0))
       throw new RangeError(`${label} must be a positive safe integer`);
   // Cloning can run the caller's code, which may abort: checked again, nothing sent then.
-  const input = structuredClone(params);
+  const input = localClone(params);
   options.signal?.throwIfAborted();
   const raw = client.cursor(sql, input, {
     session,

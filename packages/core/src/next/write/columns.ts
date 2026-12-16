@@ -242,19 +242,74 @@ export class ColumnChunk {
    * the slots before it appended (`Memtable.append` takes them back).
    */
   append(vector: Vector, rows: Uint16Array | null, from: number, to: number): void {
+    const count = to - from;
     if (
-      rows === null &&
-      this.layout === "varlen" &&
+      count > 0 &&
       this.validity === null &&
       vector.form === "flat" &&
       vector.validity === null &&
-      vector.data.layout === "varlen" &&
-      from < to &&
-      to <= vector.length &&
-      this.length + (to - from) <= MEMORY_CHUNK_ROWS
+      this.length + count <= MEMORY_CHUNK_ROWS &&
+      (rows === null ? to <= vector.length : to <= rows.length)
     ) {
-      this.#appendDenseBytes(vector.data.bytes, vector.data.offsets, from, to);
-      return;
+      const data = vector.data;
+      const at = this.length;
+      switch (data.layout) {
+        case "f64": {
+          const dst = need(this.f64);
+          const src = data.values;
+          if (rows === null) dst.set(src.subarray(from, to), at);
+          else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+          this.length = at + count;
+          this.#pageBoundsValid = false;
+          return;
+        }
+        case "i32": {
+          const dst = need(this.i32);
+          const src = data.values;
+          if (rows === null) dst.set(src.subarray(from, to), at);
+          else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+          this.length = at + count;
+          this.#pageBoundsValid = false;
+          return;
+        }
+        case "f32": {
+          const dst = need(this.f32);
+          const src = data.values;
+          if (rows === null) dst.set(src.subarray(from, to), at);
+          else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+          this.length = at + count;
+          this.#pageBoundsValid = false;
+          return;
+        }
+        case "bool": {
+          const dst = need(this.bools);
+          const src = data.values;
+          if (rows === null) dst.set(src.subarray(from, to), at);
+          else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+          this.length = at + count;
+          this.#pageBoundsValid = false;
+          return;
+        }
+        case "int64": {
+          if (data.values.repr === "safe" && this.big === null) {
+            const dst = need(this.safe);
+            const src = data.values.values;
+            if (rows === null) dst.set(src.subarray(from, to), at);
+            else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          break;
+        }
+        case "varlen": {
+          if (rows === null) this.#appendDenseBytes(data.bytes, data.offsets, from, to);
+          else this.#appendSelectedBytes(data.bytes, data.offsets, rows, from, to);
+          return;
+        }
+        default:
+          break;
+      }
     }
     const slot = this.#slot;
     try {
@@ -427,6 +482,57 @@ export class ColumnChunk {
     this.#copyBytes(offsets[at] ?? 0, bytes, start, source[to] ?? 0);
     for (let j = from + 1; j <= to; j++) offsets[at + j - from] = base + (source[j] ?? 0);
     this.length = at + (to - from);
+  }
+
+  #appendSelectedBytes(
+    bytes: Uint8Array,
+    source: Int32Array,
+    rows: Uint16Array,
+    from: number,
+    to: number,
+  ): void {
+    const at = this.length;
+    const count = to - from;
+    const offsets = need(this.offsets);
+    const used = offsets[at] ?? 0;
+    let extra = 0;
+    for (let k = 0; k < count; k++) {
+      const r = rows[from + k] ?? 0;
+      extra += (source[r + 1] ?? 0) - (source[r] ?? 0);
+    }
+    const total = used + extra;
+    let arena = need(this.arena);
+    if (total > arena.length) {
+      let size = arena.length * 2;
+      while (size < total) size *= 2;
+      let grown = this.#charge.reuseBytes?.(size);
+      if (grown === undefined) {
+        this.#take(size);
+        grown = new Uint8Array(size);
+      } else this.chargedBytes += grown.byteLength;
+      grown.set(arena.subarray(0, used));
+      this.#give(arena.byteLength);
+      arena = grown;
+      this.arena = grown;
+    }
+    let dst = used;
+    for (let k = 0; k < count; k++) {
+      const r = rows[from + k] ?? 0;
+      const s = source[r] ?? 0;
+      const e = source[r + 1] ?? 0;
+      const len = e - s;
+      if (len > 0) {
+        if (len <= 32) {
+          for (let j = 0; j < len; j++) arena[dst + j] = bytes[s + j] ?? 0;
+        } else {
+          arena.set(bytes.subarray(s, e), dst);
+        }
+        dst += len;
+      }
+      offsets[at + 1 + k] = dst;
+    }
+    this.length = at + count;
+    this.#pageBoundsValid = false;
   }
 
   #putBytes(at: number, source: Uint8Array, start: number, end: number): void {

@@ -1519,7 +1519,10 @@ interface LegacyParseHooks {
   readonly dateDomainValue: (text: string) => string | null;
   readonly timeDomainValue: (text: string) => string | null;
   readonly intervalDomainValue: (text: string) => string | null;
+  readonly intervalLiteral: (text: string) => { months: number; milliseconds: number };
   readonly timestampLiteral: (text: string) => Date;
+  readonly datetimeTypeKind: (expression: Expression) => DatetimeTypeKind | undefined;
+  readonly seriesStepIsZero: (step: Expression) => boolean;
   readonly jsonTable: (
     document: Expression,
     rowPath: string,
@@ -1543,7 +1546,10 @@ function legacyParseHooks(): LegacyParseHooks {
     dateDomainValue,
     timeDomainValue,
     intervalDomainValue,
+    intervalLiteral,
     timestampLiteral,
+    datetimeTypeKind,
+    seriesStepIsZero,
     jsonTable: legacyJsonTableBlock,
   };
 }
@@ -1888,7 +1894,9 @@ function nativeTimestampLiteral(text: string): Date {
 }
 
 export function compileQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
-  return compileQueryInternal(sql, options, legacyParseHooks());
+  return withLegacyAssemblyHooks(legacyAssemblyHooks(), () =>
+    compileQueryInternal(sql, options, legacyParseHooks()),
+  );
 }
 
 /**
@@ -1896,7 +1904,7 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
  * the 0.x scalar runtime completely.
  */
 export function compileNativeQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
-  return compileQueryInternal(sql, options, undefined);
+  return withLegacyAssemblyHooks(undefined, () => compileQueryInternal(sql, options, undefined));
 }
 
 function compileQueryInternal(
@@ -2861,7 +2869,9 @@ function parseCreateTrigger(
  * leading keyword fails explicitly.
  */
 export function compileStatement(sql: string): CompiledStatement {
-  return compileStatementInternal(sql, legacyParseHooks());
+  return withLegacyAssemblyHooks(legacyAssemblyHooks(), () =>
+    compileStatementInternal(sql, legacyParseHooks()),
+  );
 }
 
 /**
@@ -2869,7 +2879,7 @@ export function compileStatement(sql: string): CompiledStatement {
  * scalar runtime completely.
  */
 export function compileNativeStatement(sql: string): CompiledStatement {
-  return compileStatementInternal(sql, undefined);
+  return withLegacyAssemblyHooks(undefined, () => compileStatementInternal(sql, undefined));
 }
 
 function compileStatementInternal(
@@ -5482,119 +5492,113 @@ export function createRecursiveCteState(base: QueryResult, all: boolean): Recurs
 
 /** The direct child expressions of a node; subqueries and EXISTS scope their own blocks. */
 export function childExpressions(expression: Expression): Expression[] {
-  if (expression.kind === "binary") return [expression.left, expression.right];
-  if (expression.kind === "call") {
-    return [
-      ...expression.arguments,
-      ...(expression.aggregateOrderBy ?? []).map((order) => order.expression),
-    ];
-  }
-  if (expression.kind === "list") return [...expression.items];
-  if (expression.kind === "condition" || expression.kind === "logical") {
-    return [expression.left, expression.right];
-  }
-  if (expression.kind === "not") return [expression.operand];
-  if (expression.kind === "case") {
-    return [
-      ...expression.branches.flatMap((branch) => [branch.when, branch.then]),
-      ...(expression.otherwise === undefined ? [] : [expression.otherwise]),
-    ];
-  }
-  if (expression.kind === "fts") return expression.columns === "*" ? [] : [...expression.columns];
-  if (expression.kind === "window") {
-    const inputs = windowInputsOf(expression);
-    return [
-      ...expression.partitionBy,
-      ...expression.orderBy.map((order) => order.expression),
-      ...(expression.argument === undefined ? [] : [expression.argument]),
-      ...(inputs.offsetExpression === undefined ? [] : [inputs.offsetExpression]),
-      ...(inputs.fallbackExpression === undefined ? [] : [inputs.fallbackExpression]),
-    ];
-  }
-  return [];
+  const out: Expression[] = [];
+  someChildExpression(expression, (child) => {
+    out.push(child);
+    return false;
+  });
+  return out;
 }
 
 /* eslint-disable @typescript-eslint/prefer-for-of -- Hot AST walkers: indexed loops avoid V8 Ignition ArrayIterator allocations (native-preparation-scaling.test.ts). */
-/** Zero-allocation traversal over an expression's direct children (same set as `childExpressions`). */
-export function forEachChildExpression(
+function walkChildExpressions(
   expression: Expression,
-  visit: (child: Expression) => void,
-): void {
+  fn: (child: Expression) => unknown,
+  shortCircuit: boolean,
+): boolean {
   switch (expression.kind) {
     case "binary":
     case "condition":
     case "logical":
-      visit(expression.left);
-      visit(expression.right);
-      return;
+      if (fn(expression.left) === true && shortCircuit) return true;
+      return fn(expression.right) === true && shortCircuit;
     case "call": {
       const args = expression.arguments;
       for (let i = 0; i < args.length; i++) {
         const arg = args[i];
-        if (arg !== undefined) visit(arg);
+        if (arg !== undefined && fn(arg) === true && shortCircuit) return true;
       }
       const orderBy = expression.aggregateOrderBy;
       if (orderBy !== undefined) {
         for (let i = 0; i < orderBy.length; i++) {
           const order = orderBy[i];
-          if (order !== undefined) visit(order.expression);
+          if (order !== undefined && fn(order.expression) === true && shortCircuit) return true;
         }
       }
-      return;
+      return false;
     }
     case "list": {
       const items = expression.items;
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
-        if (item !== undefined) visit(item);
+        if (item !== undefined && fn(item) === true && shortCircuit) return true;
       }
-      return;
+      return false;
     }
     case "not":
-      visit(expression.operand);
-      return;
+      return fn(expression.operand) === true && shortCircuit;
     case "case": {
       const branches = expression.branches;
       for (let i = 0; i < branches.length; i++) {
         const branch = branches[i];
         if (branch !== undefined) {
-          visit(branch.when);
-          visit(branch.then);
+          if (fn(branch.when) === true && shortCircuit) return true;
+          if (fn(branch.then) === true && shortCircuit) return true;
         }
       }
-      if (expression.otherwise !== undefined) visit(expression.otherwise);
-      return;
+      return (
+        expression.otherwise !== undefined && fn(expression.otherwise) === true && shortCircuit
+      );
     }
     case "fts": {
       const cols = expression.columns;
       if (cols !== "*") {
         for (let i = 0; i < cols.length; i++) {
           const col = cols[i];
-          if (col !== undefined) visit(col);
+          if (col !== undefined && fn(col) === true && shortCircuit) return true;
         }
       }
-      return;
+      return false;
     }
     case "window": {
       const inputs = windowInputsOf(expression);
       const part = expression.partitionBy;
       for (let i = 0; i < part.length; i++) {
         const p = part[i];
-        if (p !== undefined) visit(p);
+        if (p !== undefined && fn(p) === true && shortCircuit) return true;
       }
       const orderBy = expression.orderBy;
       for (let i = 0; i < orderBy.length; i++) {
         const order = orderBy[i];
-        if (order !== undefined) visit(order.expression);
+        if (order !== undefined && fn(order.expression) === true && shortCircuit) return true;
       }
-      if (expression.argument !== undefined) visit(expression.argument);
-      if (inputs.offsetExpression !== undefined) visit(inputs.offsetExpression);
-      if (inputs.fallbackExpression !== undefined) visit(inputs.fallbackExpression);
-      return;
+      if (expression.argument !== undefined && fn(expression.argument) === true && shortCircuit)
+        return true;
+      if (
+        inputs.offsetExpression !== undefined &&
+        fn(inputs.offsetExpression) === true &&
+        shortCircuit
+      )
+        return true;
+      if (
+        inputs.fallbackExpression !== undefined &&
+        fn(inputs.fallbackExpression) === true &&
+        shortCircuit
+      )
+        return true;
+      return false;
     }
     default:
-      return;
+      return false;
   }
+}
+
+/** Zero-allocation traversal over an expression's direct children (same set as `childExpressions`). */
+export function forEachChildExpression(
+  expression: Expression,
+  visit: (child: Expression) => void,
+): void {
+  walkChildExpressions(expression, visit, false);
 }
 
 /** Zero-allocation short-circuiting predicate over an expression's direct children. */
@@ -5602,74 +5606,7 @@ export function someChildExpression(
   expression: Expression,
   test: (child: Expression) => boolean,
 ): boolean {
-  switch (expression.kind) {
-    case "binary":
-    case "condition":
-    case "logical":
-      return test(expression.left) || test(expression.right);
-    case "call": {
-      const args = expression.arguments;
-      for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
-        if (arg !== undefined && test(arg)) return true;
-      }
-      const orderBy = expression.aggregateOrderBy;
-      if (orderBy !== undefined) {
-        for (let i = 0; i < orderBy.length; i++) {
-          const order = orderBy[i];
-          if (order !== undefined && test(order.expression)) return true;
-        }
-      }
-      return false;
-    }
-    case "list": {
-      const items = expression.items;
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item !== undefined && test(item)) return true;
-      }
-      return false;
-    }
-    case "not":
-      return test(expression.operand);
-    case "case": {
-      const branches = expression.branches;
-      for (let i = 0; i < branches.length; i++) {
-        const branch = branches[i];
-        if (branch !== undefined && (test(branch.when) || test(branch.then))) return true;
-      }
-      return expression.otherwise !== undefined && test(expression.otherwise);
-    }
-    case "fts": {
-      const cols = expression.columns;
-      if (cols !== "*") {
-        for (let i = 0; i < cols.length; i++) {
-          const col = cols[i];
-          if (col !== undefined && test(col)) return true;
-        }
-      }
-      return false;
-    }
-    case "window": {
-      const inputs = windowInputsOf(expression);
-      const part = expression.partitionBy;
-      for (let i = 0; i < part.length; i++) {
-        const p = part[i];
-        if (p !== undefined && test(p)) return true;
-      }
-      const orderBy = expression.orderBy;
-      for (let i = 0; i < orderBy.length; i++) {
-        const order = orderBy[i];
-        if (order !== undefined && test(order.expression)) return true;
-      }
-      if (expression.argument !== undefined && test(expression.argument)) return true;
-      if (inputs.offsetExpression !== undefined && test(inputs.offsetExpression)) return true;
-      if (inputs.fallbackExpression !== undefined && test(inputs.fallbackExpression)) return true;
-      return false;
-    }
-    default:
-      return false;
-  }
+  return walkChildExpressions(expression, test, true);
 }
 
 /**
@@ -8900,11 +8837,116 @@ const seriesStep = (): string => mint("series step");
  * timestamp series takes an INTERVAL step, applied cumulatively as PostgreSQL does, so a month
  * step from 31 January runs 28 February, 28 March.
  */
+/** Column-free datetime kind for native GENERATE_SERIES bounds (no catalog or sql-domains). */
+function nativeSeriesDatetimeKind(expression: Expression): DatetimeTypeKind | undefined {
+  const unify = (values: readonly Expression[]): DatetimeTypeKind | undefined => {
+    let resolved: DatetimeTypeKind | undefined;
+    let typed = false;
+    for (const value of values) {
+      if (value.kind === "parameter" || (value.kind === "literal" && value.value === null)) {
+        continue;
+      }
+      const next = nativeSeriesDatetimeKind(value);
+      if (next === undefined) return undefined;
+      resolved = typed ? unifiedDatetimeKind(resolved, next) : next;
+      if (resolved === undefined) return undefined;
+      typed = true;
+    }
+    return resolved;
+  };
+  switch (expression.kind) {
+    case "literal": {
+      if (expression.timestamp === true) return expression.zoned === true ? undefined : "local";
+      const domain = expression.sqlDomain?.kind;
+      return domain === "date" || domain === "interval" ? domain : undefined;
+    }
+    case "binary": {
+      const { operator } = expression;
+      if (operator === "*" || operator === "/") {
+        const left = nativeSeriesDatetimeKind(expression.left);
+        return left === "interval" ||
+          (operator === "*" && nativeSeriesDatetimeKind(expression.right) === "interval")
+          ? "interval"
+          : undefined;
+      }
+      if (operator !== "+" && operator !== "-") return undefined;
+      const left = nativeSeriesDatetimeKind(expression.left);
+      const untypedRight = untypedOperand(expression.right);
+      const right = untypedRight ? undefined : nativeSeriesDatetimeKind(expression.right);
+      if (operator === "-") {
+        if (left === "date") {
+          if (right === "date" || untypedRight) return undefined;
+          return right === "interval" ? "local" : right === "local" ? "interval" : "date";
+        }
+        if (left === "local") {
+          return right === "local" || right === "date" || untypedRight ? "interval" : "local";
+        }
+        return left === "interval" && right === "interval" ? "interval" : undefined;
+      }
+      if (left === "date" || right === "date") {
+        const other = left === "date" ? right : left;
+        if (other === "interval") return "local";
+        if (other === "date" || other === "local") return undefined;
+        return "date";
+      }
+      if (left === "local" || right === "local") return "local";
+      return left === "interval" && right === "interval" ? "interval" : undefined;
+    }
+    case "call": {
+      const { name, arguments: args } = expression;
+      const first = args[0];
+      switch (name) {
+        case "CAST": {
+          const target = args[1];
+          if (target?.kind !== "literal") return undefined;
+          if (target.value === "date") return "date";
+          if (target.value === "interval") return "interval";
+          return target.value === "datetime" && target.timestamp === true ? "local" : undefined;
+        }
+        case "MAKE_TIMESTAMP":
+          return "local";
+        case "CURRENT_DATE":
+          return "date";
+        case "DATE_TRUNC":
+          return args[1] !== undefined && nativeSeriesDatetimeKind(args[1]) === "local"
+            ? "local"
+            : undefined;
+        case "DATE_ADD": {
+          const base = first === undefined ? undefined : nativeSeriesDatetimeKind(first);
+          return base === "local" || base === "date" ? "local" : undefined;
+        }
+        case "NULLIF":
+        case "MINNOW_SINGLE_VALUE":
+          return first === undefined ? undefined : nativeSeriesDatetimeKind(first);
+        case "COALESCE":
+        case "GREATEST":
+        case "LEAST":
+          return unify(args);
+        default: {
+          const simple = simpleScalarFunctionMeta.get(name);
+          if (simple?.returns === "date" || simple?.returns === "interval") return simple.returns;
+          if (simple?.returns === "argument")
+            return first === undefined ? undefined : nativeSeriesDatetimeKind(first);
+          return undefined;
+        }
+      }
+    }
+    case "case":
+      return unify([
+        ...expression.branches.map((branch) => branch.then),
+        ...(expression.otherwise === undefined ? [] : [expression.otherwise]),
+      ]);
+    default:
+      return undefined;
+  }
+}
+
 function generateSeriesSource(
   args: readonly Expression[],
   alias: string,
   column: string,
   nextSequence: () => number,
+  legacy?: LegacyParseHooks,
 ): TableSource {
   const [start, stop, given] = args;
   if (start === undefined || stop === undefined || args.length > 3) {
@@ -8937,12 +8979,12 @@ function generateSeriesSource(
     }
   }
   const step: Expression = given ?? { kind: "literal", value: 1 };
-  if (!recordDeclaredTypes && seriesStepIsZero(step))
+  if (!recordDeclaredTypes && legacy?.seriesStepIsZero(step) === true)
     throw new TypeError("GENERATE_SERIES step size cannot equal zero");
   // PostgreSQL's timestamp series returns `timestamp` when both bounds are timestamps without
   // time zone, and `timestamp with time zone` otherwise; only the text of a value shows which.
-  const local =
-    timestamps && unifiedDatetimeKind(datetimeTypeKind(start), datetimeTypeKind(stop)) === "local";
+  const boundKind = legacy !== undefined ? legacy.datetimeTypeKind : nativeSeriesDatetimeKind;
+  const local = timestamps && unifiedDatetimeKind(boundKind(start), boundKind(stop)) === "local";
   const typed = (expression: Expression): Expression =>
     timestamps
       ? {
@@ -8959,7 +9001,7 @@ function generateSeriesSource(
   const zero: Expression = timestamps
     ? {
         kind: "literal",
-        value: intervalDomainFromParts(0, 0, 0),
+        value: tagDomainLiteral("interval", "[0,0,0]"),
         internalSqlValue: true,
         sqlDomain: { kind: "interval" },
       }
@@ -9927,6 +9969,71 @@ function isTimeExpression(expression: Expression): boolean {
   return false;
 }
 
+const MERGED_TEXT_FNS = new Set(
+  "UPPER LOWER INITCAP TRIM LTRIM RTRIM BTRIM SUBSTRING SUBSTR LEFT RIGHT LPAD RPAD REPEAT REPLACE REVERSE TRANSLATE CHR CONCAT CONCAT_WS SPLIT_PART REGEXP_REPLACE REGEXP_SUBSTR MD5 ENCODE FORMAT TO_CHAR QUOTE_IDENT QUOTE_LITERAL QUOTE_NULLABLE STRING_AGG MINNOW_JSON_GET_TEXT".split(
+    " ",
+  ),
+);
+const MERGED_ROUND_FNS = new Set(["SIGN", "CEIL", "CEILING", "FLOOR", "TRUNC", "ROUND"]);
+const MERGED_SQRT_FNS = new Set(["SQRT", "LN", "LOG", "LOG10", "EXP"]);
+const MERGED_FLOAT8_1ARG_FNS = new Set([
+  "SIN",
+  "COS",
+  "TAN",
+  "ASIN",
+  "ACOS",
+  "ATAN",
+  "CBRT",
+  "DEGREES",
+  "RADIANS",
+]);
+const MERGED_INT4_TEXT_1ARG_FNS = new Set([
+  "LENGTH",
+  "CHAR_LENGTH",
+  "CHARACTER_LENGTH",
+  "OCTET_LENGTH",
+  "BIT_LENGTH",
+  "ASCII",
+]);
+const MERGED_ARRAY_INT4_FNS = new Set([
+  "CARDINALITY",
+  "ARRAY_LENGTH",
+  "ARRAY_UPPER",
+  "ARRAY_LOWER",
+  "ARRAY_NDIMS",
+]);
+const MERGED_DECLARED_TAGS: Readonly<Record<string, MergedJoinType["tag"]>> = {
+  smallint: "int2",
+  integer: "int4",
+  bigint: "int8",
+  real: "float4",
+  "double precision": "float8",
+};
+
+function inferCommonMergedTypes(
+  items: ReadonlyArray<readonly [Expression, CompiledQuery | undefined]>,
+  initialUntypedNull: boolean,
+  lookupCols: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf: MergedJoinColumnTypeLookup | undefined,
+  depth: number,
+): MergedJoinType | undefined {
+  let common: MergedJoinType | undefined;
+  let hasUntypedNull = initialUntypedNull;
+  for (const [expr, ctx] of items) {
+    if (isUntypedNullLiteral(expr)) {
+      hasUntypedNull = true;
+      continue;
+    }
+    const inferred = inferMergedExpressionType(expr, ctx, lookupCols, columnTypeOf, depth + 1);
+    if (inferred === undefined) return undefined;
+    common = widenMergedJoinType(common, inferred);
+    if (common === undefined) return undefined;
+  }
+  return common !== undefined && hasUntypedNull
+    ? withRuntimeFloat8(common.tag, common.runtimeFloat8 === true)
+    : common;
+}
+
 function inferMergedExpressionType(
   expression: Expression,
   block: CompiledQuery | undefined,
@@ -9935,15 +10042,16 @@ function inferMergedExpressionType(
   depth = 0,
 ): MergedJoinType | undefined {
   if (depth > 16) return undefined;
+  const inferSub = (e: Expression, b = block) =>
+    inferMergedExpressionType(e, b, lookupCols, columnTypeOf, depth + 1);
   if (expression.kind === "literal") {
     if (expression.sqlDomain?.kind === "date") return { tag: "date" };
     if (expression.timestamp === true) return { tag: "timestamp" };
     if (expression.value instanceof Date) return { tag: "timestamptz" };
     if (typeof expression.value === "bigint") return { tag: "int8" };
     if (typeof expression.value === "number") {
-      if (expression.decimal === true || !Number.isInteger(expression.value)) {
+      if (expression.decimal === true || !Number.isInteger(expression.value))
         return { tag: "numeric" };
-      }
       return {
         tag: expression.value >= -2147483648 && expression.value <= 2147483647 ? "int4" : "int8",
       };
@@ -9951,52 +10059,22 @@ function inferMergedExpressionType(
     return undefined;
   }
   if (expression.kind === "binary" && isUnaryMinus(expression)) {
-    const inner = inferMergedExpressionType(
-      expression.right,
-      block,
-      lookupCols,
-      columnTypeOf,
-      depth + 1,
-    );
+    const inner = inferSub(expression.right);
     return inner === undefined || MERGED_NUMERIC_RANK[inner.tag] === undefined
       ? undefined
       : withRuntimeFloat8(inner.tag, inner.runtimeFloat8 === true);
   }
   if (expression.kind === "case") {
-    let common: MergedJoinType | undefined;
-    let hasUntypedNull = false;
-    for (const branch of expression.branches) {
-      if (isUntypedNullLiteral(branch.then)) {
-        hasUntypedNull = true;
-        continue;
-      }
-      const bt = inferMergedExpressionType(branch.then, block, lookupCols, columnTypeOf, depth + 1);
-      if (bt === undefined) return undefined;
-      common = widenMergedJoinType(common, bt);
-      if (common === undefined) return undefined;
-    }
-    if (expression.otherwise !== undefined) {
-      if (isUntypedNullLiteral(expression.otherwise)) {
-        hasUntypedNull = true;
-      } else {
-        const ot = inferMergedExpressionType(
-          expression.otherwise,
-          block,
-          lookupCols,
-          columnTypeOf,
-          depth + 1,
-        );
-        if (ot === undefined) return undefined;
-        common = widenMergedJoinType(common, ot);
-        if (common === undefined) return undefined;
-      }
-    } else {
-      // Omitted ELSE is semantically ELSE NULL, which strips typmod under PG select_common_typmod.
-      hasUntypedNull = true;
-    }
-    return common !== undefined && hasUntypedNull
-      ? withRuntimeFloat8(common.tag, common.runtimeFloat8 === true)
-      : common;
+    const entries: Array<readonly [Expression, CompiledQuery | undefined]> =
+      expression.branches.map((b) => [b.then, block]);
+    if (expression.otherwise !== undefined) entries.push([expression.otherwise, block]);
+    return inferCommonMergedTypes(
+      entries,
+      expression.otherwise === undefined,
+      lookupCols,
+      columnTypeOf,
+      depth,
+    );
   }
   if (expression.kind === "window") {
     if (
@@ -10004,62 +10082,42 @@ function inferMergedExpressionType(
       expression.name === "RANK" ||
       expression.name === "DENSE_RANK" ||
       expression.name === "COUNT"
-    ) {
+    )
       return { tag: "int8" };
-    }
     if (expression.name === "NTILE") return { tag: "int4" };
-    if (expression.name === "PERCENT_RANK" || expression.name === "CUME_DIST") {
+    if (expression.name === "PERCENT_RANK" || expression.name === "CUME_DIST")
       return { tag: "float8" };
-    }
-    const argType =
-      expression.argument === undefined
-        ? undefined
-        : inferMergedExpressionType(
-            expression.argument,
-            block,
-            lookupCols,
-            columnTypeOf,
-            depth + 1,
-          );
-    if (expression.name === "SUM" || expression.name === "AVG") {
+    const argType = expression.argument === undefined ? undefined : inferSub(expression.argument);
+    if (expression.name === "SUM" || expression.name === "AVG")
       return inferAggregateMergedType(expression.name, argType);
-    }
     return argType === undefined
       ? undefined
       : withRuntimeFloat8(argType.tag, argType.runtimeFloat8 === true);
   }
   if (expression.kind === "subquery") {
     const firstItem = expression.block.select[0];
-    return firstItem === undefined
-      ? undefined
-      : inferMergedExpressionType(
-          firstItem.expression,
-          expression.block,
-          lookupCols,
-          columnTypeOf,
-          depth + 1,
-        );
+    return firstItem === undefined ? undefined : inferSub(firstItem.expression, expression.block);
   }
   if (expression.kind === "call") {
     const callName: string = expression.name;
-    if (callName === "CAST" && expression.arguments[1]?.kind === "literal") {
-      const target = expression.arguments[1];
-      if (target.declaredTypeName === "smallint") return { tag: "int2" };
-      if (target.declaredTypeName === "integer") return { tag: "int4" };
-      if (target.declaredTypeName === "bigint") return { tag: "int8" };
-      if (target.declaredTypeName === "real") return { tag: "float4" };
-      if (target.declaredTypeName === "double precision") return { tag: "float8" };
+    const args = expression.arguments;
+    if (callName === "CAST" && args[1]?.kind === "literal") {
+      const target = args[1];
+      const declaredTag =
+        target.declaredTypeName === undefined
+          ? undefined
+          : MERGED_DECLARED_TAGS[target.declaredTypeName];
+      if (declaredTag !== undefined) return { tag: declaredTag };
       if (typeof target.value === "string") {
         if (target.value.startsWith("numeric:")) {
-          const rest = target.value.slice("numeric:".length);
+          const rest = target.value.slice(8);
           return rest !== ":" && rest !== "" && !rest.startsWith("!")
             ? { tag: "numeric", typmod: rest }
             : { tag: "numeric" };
         }
         if (target.value === "date") return { tag: "date" };
-        if (target.value === "datetime") {
+        if (target.value === "datetime")
           return { tag: target.timestamp === true ? "timestamp" : "timestamptz" };
-        }
         if (target.value === "string") return { tag: "text" };
       }
       return undefined;
@@ -10071,23 +10129,14 @@ function inferMergedExpressionType(
       callName === "MIN" ||
       callName === "MAX"
     ) {
-      const argType =
-        expression.arguments[0] === undefined
-          ? undefined
-          : inferMergedExpressionType(
-              expression.arguments[0],
-              block,
-              lookupCols,
-              columnTypeOf,
-              depth + 1,
-            );
-      return inferAggregateMergedType(callName, argType);
+      return inferAggregateMergedType(
+        callName,
+        args[0] === undefined ? undefined : inferSub(args[0]),
+      );
     }
     const inferArg = (index: number): MergedJoinType | undefined => {
-      const arg = expression.arguments[index];
-      return arg === undefined
-        ? undefined
-        : inferMergedExpressionType(arg, block, lookupCols, columnTypeOf, depth + 1);
+      const arg = args[index];
+      return arg === undefined ? undefined : inferSub(arg);
     };
     const isNumericType = (t: MergedJoinType | undefined): t is MergedJoinType =>
       t !== undefined && MERGED_NUMERIC_RANK[t.tag] !== undefined;
@@ -10103,22 +10152,14 @@ function inferMergedExpressionType(
     ): boolean => {
       if (expr === undefined || subDepth > 8) return false;
       if (isUntypedNullLiteral(expr)) return true;
-      const inferred = inferMergedExpressionType(
-        expr,
-        ctxBlock,
-        lookupCols,
-        columnTypeOf,
-        depth + 1,
-      );
+      const inferred = inferSub(expr, ctxBlock);
       if (inferred !== undefined) return inferred.tag === "text";
       if (expr.kind === "case") {
-        const branchesOk = expr.branches.every((b) =>
-          isTextOrUnknownExpr(b.then, subDepth + 1, ctxBlock),
+        return (
+          expr.branches.every((b) => isTextOrUnknownExpr(b.then, subDepth + 1, ctxBlock)) &&
+          (expr.otherwise === undefined ||
+            isTextOrUnknownExpr(expr.otherwise, subDepth + 1, ctxBlock))
         );
-        const elseOk =
-          expr.otherwise === undefined ||
-          isTextOrUnknownExpr(expr.otherwise, subDepth + 1, ctxBlock);
-        return branchesOk && elseOk;
       }
       if (expr.kind === "binary" && expr.operator === "||") {
         return (
@@ -10127,8 +10168,7 @@ function inferMergedExpressionType(
         );
       }
       if (expr.kind === "subquery") {
-        if (expr.block.select.length !== 1) return false;
-        const first = expr.block.select[0];
+        const first = expr.block.select.length === 1 ? expr.block.select[0] : undefined;
         return (
           first !== undefined && isTextOrUnknownExpr(first.expression, subDepth + 1, expr.block)
         );
@@ -10151,87 +10191,36 @@ function inferMergedExpressionType(
       }
       return false;
     };
-    const isTextOrUnknownArg = (index: number): boolean =>
-      isTextOrUnknownExpr(expression.arguments[index]);
+    const isTextOrUnknownArg = (index: number): boolean => isTextOrUnknownExpr(args[index]);
     const isArrayArg = (index: number): boolean => {
-      const arg = expression.arguments[index];
-      if (arg === undefined) return false;
-      if (arg.kind === "call") {
-        const argName: string = arg.name;
-        if (argName === "ARRAY" || argName === "ARRAY_AGG") return true;
-        if (
-          arg.name === "CAST" &&
+      const arg = args[index];
+      if (arg?.kind !== "call") return false;
+      const argName: string = arg.name;
+      return (
+        argName === "ARRAY" ||
+        argName === "ARRAY_AGG" ||
+        (arg.name === "CAST" &&
           arg.arguments[1]?.kind === "literal" &&
           typeof arg.arguments[1].value === "string" &&
-          arg.arguments[1].value.startsWith("array:")
-        ) {
-          return true;
-        }
-      }
-      return false;
+          arg.arguments[1].value.startsWith("array:"))
+      );
     };
-    if (
-      callName === "UPPER" ||
-      callName === "LOWER" ||
-      callName === "INITCAP" ||
-      callName === "TRIM" ||
-      callName === "LTRIM" ||
-      callName === "RTRIM" ||
-      callName === "BTRIM" ||
-      callName === "SUBSTRING" ||
-      callName === "SUBSTR" ||
-      callName === "LEFT" ||
-      callName === "RIGHT" ||
-      callName === "LPAD" ||
-      callName === "RPAD" ||
-      callName === "REPEAT" ||
-      callName === "REPLACE" ||
-      callName === "REVERSE" ||
-      callName === "TRANSLATE" ||
-      callName === "CHR" ||
-      callName === "CONCAT" ||
-      callName === "CONCAT_WS" ||
-      callName === "SPLIT_PART" ||
-      callName === "REGEXP_REPLACE" ||
-      callName === "REGEXP_SUBSTR" ||
-      callName === "MD5" ||
-      callName === "ENCODE" ||
-      callName === "FORMAT" ||
-      callName === "TO_CHAR" ||
-      callName === "QUOTE_IDENT" ||
-      callName === "QUOTE_LITERAL" ||
-      callName === "QUOTE_NULLABLE" ||
-      callName === "STRING_AGG" ||
-      callName === "MINNOW_JSON_GET_TEXT"
-    ) {
-      return { tag: "text" };
-    }
+    if (MERGED_TEXT_FNS.has(callName)) return { tag: "text" };
     if (callName === "ABS") {
-      if (expression.arguments.length !== 1) return undefined;
+      if (args.length !== 1) return undefined;
       const argType = inferArg(0);
       return isNumericType(argType)
         ? withRuntimeFloat8(argType.tag, argType.runtimeFloat8 === true)
         : undefined;
     }
-    if (
-      callName === "SIGN" ||
-      callName === "CEIL" ||
-      callName === "CEILING" ||
-      callName === "FLOOR" ||
-      callName === "TRUNC" ||
-      callName === "ROUND"
-    ) {
-      if (callName === "ROUND" || callName === "TRUNC") {
-        if (expression.arguments.length === 2) {
-          const l = inferArg(0);
-          const r = inferArg(1);
-          if (!isExactNumericType(l) || !isInt2OrInt4Type(r)) return undefined;
-          return withRuntimeFloat8("numeric", l.runtimeFloat8 === true);
-        }
-        if (expression.arguments.length !== 1) return undefined;
-      } else if (expression.arguments.length !== 1) {
-        return undefined;
+    if (MERGED_ROUND_FNS.has(callName)) {
+      if ((callName === "ROUND" || callName === "TRUNC") && args.length === 2) {
+        const l = inferArg(0);
+        return isExactNumericType(l) && isInt2OrInt4Type(inferArg(1))
+          ? withRuntimeFloat8("numeric", l.runtimeFloat8 === true)
+          : undefined;
       }
+      if (args.length !== 1) return undefined;
       const argType = inferArg(0);
       if (!isNumericType(argType)) return undefined;
       return argType.tag === "numeric"
@@ -10239,97 +10228,72 @@ function inferMergedExpressionType(
         : { tag: "float8" };
     }
     if (callName === "MOD" || callName === "GCD" || callName === "LCM") {
-      if (expression.arguments.length !== 2) return undefined;
+      if (args.length !== 2) return undefined;
       const l = inferArg(0);
       const r = inferArg(1);
       if (!isExactNumericType(l) || !isExactNumericType(r)) return undefined;
-      // PG has gcd/lcm(int4,int4), (int8,int8), (numeric,numeric); (int2,int2) raises 42725.
-      if ((callName === "GCD" || callName === "LCM") && l.tag === "int2" && r.tag === "int2") {
+      if ((callName === "GCD" || callName === "LCM") && l.tag === "int2" && r.tag === "int2")
         return undefined;
-      }
       const common = commonMergedJoinType(l, r);
       return common === undefined
         ? undefined
         : withRuntimeFloat8(common.tag, common.runtimeFloat8 === true);
     }
     if (callName === "DIV") {
-      if (expression.arguments.length !== 2) return undefined;
+      if (args.length !== 2) return undefined;
       const l = inferArg(0);
       const r = inferArg(1);
-      if (!isExactNumericType(l) || !isExactNumericType(r)) return undefined;
-      return withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true);
+      return isExactNumericType(l) && isExactNumericType(r)
+        ? withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true)
+        : undefined;
     }
     if (callName === "POWER") {
-      if (expression.arguments.length !== 2) return undefined;
+      if (args.length !== 2) return undefined;
       const l = inferArg(0);
       const r = inferArg(1);
       if (!isNumericType(l) || !isNumericType(r)) return undefined;
-      if (l.tag === "float4" || l.tag === "float8" || r.tag === "float4" || r.tag === "float8") {
+      if (l.tag === "float4" || l.tag === "float8" || r.tag === "float4" || r.tag === "float8")
         return { tag: "float8" };
-      }
       return l.tag === "numeric" || r.tag === "numeric"
         ? withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true)
         : { tag: "float8" };
     }
-    if (
-      callName === "SQRT" ||
-      callName === "LN" ||
-      callName === "LOG" ||
-      callName === "LOG10" ||
-      callName === "EXP"
-    ) {
-      if (callName === "LOG" && expression.arguments.length === 2) {
+    if (MERGED_SQRT_FNS.has(callName)) {
+      if (callName === "LOG" && args.length === 2) {
         const l = inferArg(0);
         const r = inferArg(1);
-        if (!isExactNumericType(l) || !isExactNumericType(r)) return undefined;
-        return withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true);
+        return isExactNumericType(l) && isExactNumericType(r)
+          ? withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true)
+          : undefined;
       }
-      if (expression.arguments.length !== 1) return undefined;
+      if (args.length !== 1) return undefined;
       const argType = inferArg(0);
       if (!isNumericType(argType)) return undefined;
       return argType.tag === "numeric"
         ? withRuntimeFloat8("numeric", argType.runtimeFloat8 === true)
         : { tag: "float8" };
     }
-    if (
-      callName === "SIN" ||
-      callName === "COS" ||
-      callName === "TAN" ||
-      callName === "ASIN" ||
-      callName === "ACOS" ||
-      callName === "ATAN" ||
-      callName === "CBRT" ||
-      callName === "DEGREES" ||
-      callName === "RADIANS"
-    ) {
-      return expression.arguments.length === 1 && isNumericType(inferArg(0))
+    if (MERGED_FLOAT8_1ARG_FNS.has(callName))
+      return args.length === 1 && isNumericType(inferArg(0)) ? { tag: "float8" } : undefined;
+    if (callName === "ATAN2")
+      return args.length === 2 && isNumericType(inferArg(0)) && isNumericType(inferArg(1))
         ? { tag: "float8" }
         : undefined;
-    }
-    if (callName === "ATAN2") {
-      return expression.arguments.length === 2 &&
-        isNumericType(inferArg(0)) &&
-        isNumericType(inferArg(1))
-        ? { tag: "float8" }
-        : undefined;
-    }
-    if (callName === "PI" || callName === "RANDOM") {
-      return expression.arguments.length === 0 ? { tag: "float8" } : undefined;
-    }
+    if (callName === "PI" || callName === "RANDOM")
+      return args.length === 0 ? { tag: "float8" } : undefined;
     if (callName === "DATE_PART" || callName === "EXTRACT") {
-      if (expression.arguments.length !== 2 || !isTextOrUnknownArg(0)) return undefined;
-      const targetArg = expression.arguments[1];
-      if (targetArg === undefined) return undefined;
+      if (args.length !== 2 || !isTextOrUnknownArg(0) || args[1] === undefined) return undefined;
       const targetType = inferArg(1);
-      const validTarget =
-        (targetType !== undefined && MERGED_TEMPORAL_RANK[targetType.tag] !== undefined) ||
-        isIntervalExpression(targetArg) ||
-        isTimeExpression(targetArg);
-      if (!validTarget) return undefined;
+      if (
+        (targetType === undefined || MERGED_TEMPORAL_RANK[targetType.tag] === undefined) &&
+        !isIntervalExpression(args[1]) &&
+        !isTimeExpression(args[1])
+      )
+        return undefined;
       return callName === "EXTRACT" ? { tag: "numeric" } : { tag: "float8" };
     }
     if (callName === "WIDTH_BUCKET") {
-      return expression.arguments.length === 4 &&
+      return args.length === 4 &&
         isNumericType(inferArg(0)) &&
         isNumericType(inferArg(1)) &&
         isNumericType(inferArg(2)) &&
@@ -10337,65 +10301,36 @@ function inferMergedExpressionType(
         ? { tag: "int4" }
         : undefined;
     }
-    if (
-      callName === "LENGTH" ||
-      callName === "CHAR_LENGTH" ||
-      callName === "CHARACTER_LENGTH" ||
-      callName === "OCTET_LENGTH" ||
-      callName === "BIT_LENGTH" ||
-      callName === "ASCII"
-    ) {
-      return expression.arguments.length === 1 && isTextOrUnknownArg(0)
+    if (MERGED_INT4_TEXT_1ARG_FNS.has(callName))
+      return args.length === 1 && isTextOrUnknownArg(0) ? { tag: "int4" } : undefined;
+    if (callName === "STRPOS" || callName === "INSTR" || callName === "POSITION")
+      return args.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
         ? { tag: "int4" }
         : undefined;
-    }
-    if (callName === "STRPOS" || callName === "INSTR" || callName === "POSITION") {
-      return expression.arguments.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
-        ? { tag: "int4" }
-        : undefined;
-    }
-    if (callName === "NUM_NULLS" || callName === "NUM_NONNULLS") {
-      return { tag: "int4" };
-    }
-    if (
-      callName === "CARDINALITY" ||
-      callName === "ARRAY_LENGTH" ||
-      callName === "ARRAY_UPPER" ||
-      callName === "ARRAY_LOWER" ||
-      callName === "ARRAY_NDIMS"
-    ) {
-      return isArrayArg(0) ? { tag: "int4" } : undefined;
-    }
-    if (callName === "NEXTVAL" || callName === "CURRVAL") {
-      return expression.arguments.length === 1 && isTextOrUnknownArg(0)
-        ? { tag: "int8" }
-        : undefined;
-    }
-    if (callName === "SETVAL") {
-      return (expression.arguments.length === 2 || expression.arguments.length === 3) &&
+    if (callName === "NUM_NULLS" || callName === "NUM_NONNULLS") return { tag: "int4" };
+    if (MERGED_ARRAY_INT4_FNS.has(callName)) return isArrayArg(0) ? { tag: "int4" } : undefined;
+    if (callName === "NEXTVAL" || callName === "CURRVAL")
+      return args.length === 1 && isTextOrUnknownArg(0) ? { tag: "int8" } : undefined;
+    if (callName === "SETVAL")
+      return (args.length === 2 || args.length === 3) &&
         isTextOrUnknownArg(0) &&
         isExactNumericType(inferArg(1))
         ? { tag: "int8" }
         : undefined;
-    }
-    if (callName === "CURRENT_DATE") {
-      return expression.arguments.length === 0 ? { tag: "date" } : undefined;
-    }
-    if (callName === "MAKE_DATE") {
-      return expression.arguments.length === 3 &&
+    if (callName === "CURRENT_DATE") return args.length === 0 ? { tag: "date" } : undefined;
+    if (callName === "MAKE_DATE")
+      return args.length === 3 &&
         isInt2OrInt4Type(inferArg(0)) &&
         isInt2OrInt4Type(inferArg(1)) &&
         isInt2OrInt4Type(inferArg(2))
         ? { tag: "date" }
         : undefined;
-    }
-    if (callName === "TO_DATE") {
-      return expression.arguments.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
+    if (callName === "TO_DATE")
+      return args.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
         ? { tag: "date" }
         : undefined;
-    }
-    if (callName === "MAKE_TIMESTAMP") {
-      return expression.arguments.length === 6 &&
+    if (callName === "MAKE_TIMESTAMP")
+      return args.length === 6 &&
         isInt2OrInt4Type(inferArg(0)) &&
         isInt2OrInt4Type(inferArg(1)) &&
         isInt2OrInt4Type(inferArg(2)) &&
@@ -10404,28 +10339,21 @@ function inferMergedExpressionType(
         isNumericType(inferArg(5))
         ? { tag: "timestamp" }
         : undefined;
-    }
-    if (callName === "CURRENT_TIMESTAMP") {
-      return expression.arguments.length <= 1 ? { tag: "timestamptz" } : undefined;
-    }
+    if (callName === "CURRENT_TIMESTAMP")
+      return args.length <= 1 ? { tag: "timestamptz" } : undefined;
     if (callName === "TO_TIMESTAMP") {
-      if (expression.arguments.length === 1) {
-        return isNumericType(inferArg(0)) ? { tag: "timestamptz" } : undefined;
-      }
-      if (expression.arguments.length === 2) {
-        return isTextOrUnknownArg(0) && isTextOrUnknownArg(1) ? { tag: "timestamptz" } : undefined;
-      }
-      return undefined;
+      if (args.length === 1) return isNumericType(inferArg(0)) ? { tag: "timestamptz" } : undefined;
+      return args.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
+        ? { tag: "timestamptz" }
+        : undefined;
     }
     if (callName === "DATE_ADD") {
-      const hasIntervalArith =
-        expression.arguments[2] !== undefined &&
-        intervalArithmeticSource(expression.arguments[2]) !== undefined;
-      const hasIntervalArg =
-        (expression.arguments.length === 2 || expression.arguments.length === 3) &&
-        expression.arguments[1] !== undefined &&
-        isIntervalExpression(expression.arguments[1]);
-      if (!hasIntervalArith && !hasIntervalArg) return undefined;
+      const ok =
+        (args[2] !== undefined && intervalArithmeticSource(args[2]) !== undefined) ||
+        ((args.length === 2 || args.length === 3) &&
+          args[1] !== undefined &&
+          isIntervalExpression(args[1]));
+      if (!ok) return undefined;
       const target = inferArg(0);
       if (target?.tag === "timestamptz") return { tag: "timestamptz" };
       if (target?.tag === "date" || target?.tag === "timestamp") return { tag: "timestamp" };
@@ -10433,70 +10361,48 @@ function inferMergedExpressionType(
     }
     if (callName === "DATE_TRUNC") {
       if (
-        (expression.arguments.length !== 2 && expression.arguments.length !== 3) ||
+        (args.length !== 2 && args.length !== 3) ||
         !isTextOrUnknownArg(0) ||
-        (expression.arguments.length === 3 && !isTextOrUnknownArg(2))
-      ) {
+        (args.length === 3 && !isTextOrUnknownArg(2))
+      )
         return undefined;
-      }
       const target = inferArg(1);
-      // PostgreSQL resolves `date_trunc(text, date)` to `date_trunc(text, timestamptz)`.
       if (target?.tag === "timestamptz" || target?.tag === "date") return { tag: "timestamptz" };
       if (target?.tag === "timestamp") return { tag: "timestamp" };
       return undefined;
     }
     if (callName === "NULLIF") {
-      // PostgreSQL `transformAExprNullIf`: resolves `a = b` and returns the resolved left operand's
-      // type (preserving typmod when no coercion of `a` is needed; promoting `int` + `numeric` to
-      // `numeric`, and `int`/`numeric` + `float4`/`float8` to `float8`). Only an untyped NULL first
-      // argument adopts the second argument's type; an unrecognized first argument stays unknown.
-      const arg0 = expression.arguments[0];
-      const arg1 = expression.arguments[1];
       const a = inferArg(0);
       const b = inferArg(1);
       if (a === undefined) {
-        if (arg0 !== undefined && isUntypedNullLiteral(arg0) && b !== undefined) {
-          return withRuntimeFloat8(b.tag, b.runtimeFloat8 === true);
-        }
-        return undefined;
+        return args[0] !== undefined && isUntypedNullLiteral(args[0]) && b !== undefined
+          ? withRuntimeFloat8(b.tag, b.runtimeFloat8 === true)
+          : undefined;
       }
-      if (b === undefined) {
-        if (arg1 !== undefined && isUntypedNullLiteral(arg1)) return a;
-        return undefined;
-      }
-      const bothNumeric =
-        MERGED_NUMERIC_RANK[a.tag] !== undefined && MERGED_NUMERIC_RANK[b.tag] !== undefined;
-      const bothTemporal =
-        MERGED_TEMPORAL_RANK[a.tag] !== undefined && MERGED_TEMPORAL_RANK[b.tag] !== undefined;
-      const bothText = a.tag === "text" && b.tag === "text";
-      if (!bothNumeric && !bothTemporal && !bothText) return undefined;
+      if (b === undefined)
+        return args[1] !== undefined && isUntypedNullLiteral(args[1]) ? a : undefined;
+      const compatible =
+        (MERGED_NUMERIC_RANK[a.tag] !== undefined && MERGED_NUMERIC_RANK[b.tag] !== undefined) ||
+        (MERGED_TEMPORAL_RANK[a.tag] !== undefined && MERGED_TEMPORAL_RANK[b.tag] !== undefined) ||
+        (a.tag === "text" && b.tag === "text");
+      if (!compatible) return undefined;
       if (a.tag === "int2" || a.tag === "int4" || a.tag === "int8") {
         if (b.tag === "numeric") return withRuntimeFloat8("numeric", b.runtimeFloat8 === true);
         if (b.tag === "float4" || b.tag === "float8") return { tag: "float8" };
         return a;
       }
-      if (a.tag === "numeric") {
-        if (b.tag === "float4" || b.tag === "float8") return { tag: "float8" };
-        return a;
-      }
+      if (a.tag === "numeric" && (b.tag === "float4" || b.tag === "float8"))
+        return { tag: "float8" };
       return a;
     }
     if (callName === "COALESCE" || callName === "GREATEST" || callName === "LEAST") {
-      let common: MergedJoinType | undefined;
-      let hasUntypedNull = false;
-      for (const arg of expression.arguments) {
-        if (isUntypedNullLiteral(arg)) {
-          hasUntypedNull = true;
-          continue;
-        }
-        const at = inferMergedExpressionType(arg, block, lookupCols, columnTypeOf, depth + 1);
-        if (at === undefined) return undefined;
-        common = widenMergedJoinType(common, at);
-        if (common === undefined) return undefined;
-      }
-      return common !== undefined && hasUntypedNull
-        ? withRuntimeFloat8(common.tag, common.runtimeFloat8 === true)
-        : common;
+      return inferCommonMergedTypes(
+        args.map((a) => [a, block] as const),
+        false,
+        lookupCols,
+        columnTypeOf,
+        depth,
+      );
     }
     return undefined;
   }
@@ -13813,7 +13719,7 @@ class Parser {
       );
     }
     return withRowLock(
-      assembleSelectBlock(
+      assembleBlock(
         {
           sql,
           base,
@@ -13930,7 +13836,7 @@ class Parser {
       },
       alias: rowNumberAlias,
     });
-    const inner = assembleSelectBlock(
+    const inner = assembleBlock(
       {
         sql: "(distinct on)",
         base: parts.base,
@@ -13951,7 +13857,7 @@ class Parser {
         ? item
         : rowSelectItem(item, { expression: { kind: "column", reference: item.alias } }),
     );
-    return assembleSelectBlock(
+    return assembleBlock(
       {
         sql,
         base: this.#derivedSource(inner, outerAlias),
@@ -14644,7 +14550,7 @@ class Parser {
           column = this.#identifier();
           this.#expectPunctuation(")");
         }
-        return generateSeriesSource(args, alias, column, this.nextDerivedSequence);
+        return generateSeriesSource(args, alias, column, this.nextDerivedSequence, this.legacy);
       }
       if (upper === "JSON_TABLE") {
         this.#expectPunctuation("(");
@@ -15307,7 +15213,10 @@ class Parser {
       if ((operator === "+" || operator === "-") && this.#isKeyword("INTERVAL")) {
         this.#keyword("INTERVAL");
         const text = this.#take("string").text;
-        const { months, milliseconds } = intervalLiteral(text);
+        const { months, milliseconds } =
+          this.legacy !== undefined
+            ? this.legacy.intervalLiteral(text)
+            : { months: 0, milliseconds: 0 };
         const sign = operator === "-" ? -1 : 1;
         const elapsed: Expression = { kind: "literal", value: sign * milliseconds };
         if (recordDeclaredTypes)
@@ -17331,7 +17240,7 @@ function desugarGroupingSets(
               : order,
           )
         : [];
-    return assembleSelectBlock(
+    return assembleBlock(
       {
         ...blockParts,
         sql: sets.length === 1 ? parts.sql : "(grouping set)",
@@ -17907,7 +17816,7 @@ function desugarComposedFullJoin(
     orderBy: [],
   };
   const marked = derivedTableSource(
-    assembleSelectBlock(
+    assembleBlock(
       {
         ...plain,
         base: parts.base,
@@ -17948,7 +17857,7 @@ function desugarComposedFullJoin(
   const { full, kind, left, right, on, ...rightSource } = join;
   void full;
   void kind;
-  const matched = assembleSelectBlock(
+  const matched = assembleBlock(
     {
       ...plain,
       base: marked,
@@ -17957,7 +17866,7 @@ function desugarComposedFullJoin(
     },
     nextSequence,
   );
-  const unmatched = assembleSelectBlock(
+  const unmatched = assembleBlock(
     {
       ...plain,
       base: rightSource,
@@ -17988,7 +17897,7 @@ function desugarComposedFullJoin(
     }
     return mapChildExpressions(expression, rewrite);
   };
-  return assembleSelectBlock(
+  return assembleBlock(
     {
       ...parts,
       base: source,
@@ -18081,7 +17990,7 @@ function desugarFullJoin(parts: SelectBlockParts, nextSequence: () => number): C
   void kind;
   const { limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
   const baseSide = expressionAliases(left).has(join.alias) ? right : left;
-  const matched = assembleSelectBlock(
+  const matched = assembleBlock(
     {
       ...blockParts,
       sql: "(full join left)",
@@ -18090,7 +17999,7 @@ function desugarFullJoin(parts: SelectBlockParts, nextSequence: () => number): C
     },
     nextSequence,
   );
-  const unmatchedRight = assembleSelectBlock(
+  const unmatchedRight = assembleBlock(
     {
       ...blockParts,
       sql: "(full join right)",
@@ -18163,11 +18072,54 @@ function assertDistinctSourceNames(sources: readonly TableSource[], target?: str
   }
 }
 
+interface LegacyAssemblyHooks {
+  readonly annotateWindowTimestampText: (
+    sources: readonly TableSource[],
+    select: SelectItem[],
+  ) => void;
+  readonly desugarFullJoin: (parts: SelectBlockParts, nextSequence: () => number) => CompiledQuery;
+}
+
+let activeLegacyAssemblyHooks: LegacyAssemblyHooks | undefined;
+
+function withLegacyAssemblyHooks<T>(hooks: LegacyAssemblyHooks | undefined, run: () => T): T {
+  const previous = activeLegacyAssemblyHooks;
+  activeLegacyAssemblyHooks = hooks;
+  try {
+    return run();
+  } finally {
+    activeLegacyAssemblyHooks = previous;
+  }
+}
+
+function legacyAssemblyHooks(): LegacyAssemblyHooks {
+  return {
+    annotateWindowTimestampText: legacyAnnotateWindowTimestampText,
+    desugarFullJoin,
+  };
+}
+
+function legacyAnnotateWindowTimestampText(
+  sources: readonly TableSource[],
+  select: SelectItem[],
+): void {
+  const datetimeResolver = sourcesDatetimeResolver(sources, undefined);
+  for (const item of select) {
+    item.expression = annotateTimestampText(item.expression, datetimeResolver);
+  }
+}
+
+function assembleBlock(parts: SelectBlockParts, nextSequence: () => number): CompiledQuery {
+  return lowerSelectBlock(parts, nextSequence, undefined);
+}
+
 export function assembleSelectBlock(
   parts: SelectBlockParts,
   nextSequence: () => number,
 ): CompiledQuery {
-  return lowerSelectBlock(parts, nextSequence, undefined);
+  return withLegacyAssemblyHooks(legacyAssemblyHooks(), () =>
+    lowerSelectBlock(parts, nextSequence, undefined),
+  );
 }
 
 /**
@@ -18230,9 +18182,13 @@ function lowerSelectBlock(
     return pendingSelectBlock(parts);
   }
   parts = unifyBlockGroupedReferences(parts, columnsOf, columnTypeOf);
-  // Typed lowering has a native FULL join; only the shipped execution path needs its UNION desugar.
-  if (!recordDeclaredTypes && parts.joins.some((join) => join.full === true)) {
-    return desugarFullJoin(parts, nextSequence);
+  // Typed lowering has a native FULL join; only the shipped 0.x execution path needs its UNION desugar.
+  if (
+    !recordDeclaredTypes &&
+    activeLegacyAssemblyHooks !== undefined &&
+    parts.joins.some((join) => join.full === true)
+  ) {
+    return activeLegacyAssemblyHooks.desugarFullJoin(parts, nextSequence);
   }
   if (parts.groupingSets !== undefined && parts.groupingSets.length > 0) {
     const sources = [parts.base, ...parts.joins];
@@ -18411,14 +18367,14 @@ function lowerSelectBlock(
     // DISTINCT over a grouped, aggregated, or windowed block applies to that block's output:
     // run the block as written inside a derived table and take the distinct rows of it,
     // carrying the ORDER BY and paging outward, which is where they act in PostgreSQL too.
-    const inner = assembleSelectBlock({ ...parts, distinct: false, orderBy: [] }, nextSequence);
+    const inner = assembleBlock({ ...parts, distinct: false, orderBy: [] }, nextSequence);
     delete inner.limit;
     delete inner.offset;
     delete inner.limitParameter;
     delete inner.offsetParameter;
     delete inner.limitWithTies;
     const source = derivedTableSource(inner, mint("distinct"), nextSequence);
-    return assembleSelectBlock(
+    return assembleBlock(
       {
         sql,
         base: source,
@@ -18492,11 +18448,8 @@ function lowerSelectBlock(
   };
   if (select.some((item) => containsWindow(item.expression))) {
     // Window desugaring moves every operand — a CAST's target type included — into an inner
-    // block, where a text rendering can no longer be recognized: mark timestamp text first.
-    const datetimeResolver = sourcesDatetimeResolver([base, ...joins], undefined);
-    for (const item of select) {
-      item.expression = annotateTimestampText(item.expression, datetimeResolver);
-    }
+    // block, where a text rendering can no longer be recognized: mark timestamp text first (0.x).
+    activeLegacyAssemblyHooks?.annotateWindowTimestampText([base, ...joins], select);
     return desugarWindows(
       sql,
       base,
@@ -18975,7 +18928,9 @@ export function bindPendingSelectShapes(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
 ): CompiledQuery {
-  return bindPendingSelectShapesInternal(plan, columnsOf, optimizePlan);
+  return withLegacyAssemblyHooks(legacyAssemblyHooks(), () =>
+    bindPendingSelectShapesInternal(plan, columnsOf, optimizePlan),
+  );
 }
 
 /** Native 1.0 wildcard-binding entry (uses `optimizeNativePlan` to avoid 0.x constant folding). */
@@ -18985,11 +18940,13 @@ export function bindNativePendingSelectShapes(
   options?: OptimizeOptions,
   columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
-  return bindPendingSelectShapesInternal(
-    plan,
-    columnsOf,
-    (next) => optimizeNativePlan(next, options),
-    columnTypeOf,
+  return withLegacyAssemblyHooks(undefined, () =>
+    bindPendingSelectShapesInternal(
+      plan,
+      columnsOf,
+      (next) => optimizeNativePlan(next, options),
+      columnTypeOf,
+    ),
   );
 }
 
@@ -19598,13 +19555,13 @@ function assembleOrderByExpressionBlock(
   });
   // Every ordering expression matched a visible select item — no hidden columns, no wrap.
   if (hiddenItems.length === 0) {
-    return assembleSelectBlock({ ...parts, orderBy: rewrittenOrder }, nextSequence);
+    return assembleBlock({ ...parts, orderBy: rewrittenOrder }, nextSequence);
   }
   if (parts.distinct) {
     if (!recordDeclaredTypes) {
       throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
     }
-    const block = assembleSelectBlock({ ...parts, orderBy: [] }, nextSequence);
+    const block = assembleBlock({ ...parts, orderBy: [] }, nextSequence);
     deferredDistinctOrderErrors.add(block);
     return block;
   }
@@ -19662,7 +19619,7 @@ function assembleOrderByExpressionBlock(
     // after qualification and before constant folding.
     return order;
   });
-  const inner = assembleSelectBlock(
+  const inner = assembleBlock(
     { ...parts, select: [...visibleInner, ...hiddenItems], orderBy: innerOrder },
     nextSequence,
   );

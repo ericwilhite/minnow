@@ -3,7 +3,7 @@
  */
 import { likeLower } from "./like-case.js";
 import type { ScalarExpr, Collation } from "../../ir/ir.js";
-import type { Batch, Selection, Vector } from "../../vector/vector.js";
+import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { compileSimilarTo, type PosixRegex } from "./regex.js";
 import {
@@ -96,6 +96,300 @@ export function matchLike(
   while (j < stop && point(p, j) === 37 && escape !== 37) j += 1;
   return j === stop;
 }
+
+type FastLikePlan =
+  | { readonly kind: "any" }
+  | { readonly kind: "exact"; readonly needle: Uint8Array }
+  | { readonly kind: "prefix"; readonly needle: Uint8Array }
+  | { readonly kind: "suffix"; readonly needle: Uint8Array }
+  | {
+      readonly kind: "contains";
+      readonly needle: Uint8Array;
+      readonly anchorOffset: number;
+      readonly anchorByte: number;
+      readonly skip: Int32Array | null;
+    };
+
+/** Rough rarity score so `Uint8Array.indexOf` anchors on a low-frequency byte (ties prefer later). */
+function byteRarity(b: number): number {
+  if (b >= 0x80) return 5;
+  if (b === 0x20) return 0; // space
+  if (b >= 0x30 && b <= 0x39) return 4; // digit
+  if (b >= 0x41 && b <= 0x5a) return 4; // uppercase ASCII
+  if (b < 0x61 || b > 0x7a) return 4; // punctuation / control
+  // Lowercase English frequency tiers
+  switch (b) {
+    case 0x65: // e
+    case 0x74: // t
+    case 0x61: // a
+    case 0x6f: // o
+    case 0x69: // i
+    case 0x6e: // n
+    case 0x73: // s
+    case 0x72: // r
+      return 1;
+    case 0x68: // h
+    case 0x64: // d
+    case 0x6c: // l
+    case 0x75: // u
+    case 0x63: // c
+    case 0x6d: // m
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+/**
+ * Classifies a case-sensitive LIKE pattern into an exact byte-level fast plan when it contains
+ * no `_` wildcards, no trailing unescaped escape (which may raise 22025 conditionally), and at
+ * most one literal segment surrounded by optional `%` wildcards.
+ */
+function analyzeFastLike(
+  p: Uint8Array,
+  start: number,
+  stop: number,
+  escape: number,
+): FastLikePlan | null {
+  if (escape === 37) return null; // ESCAPE '%' is exotic; keep general matcher
+  let leadingPct = false;
+  let trailingPct = false;
+  let pos = start;
+  while (pos < stop && p[pos] === 37) {
+    leadingPct = true;
+    pos++;
+  }
+  if (pos === stop) {
+    return leadingPct ? { kind: "any" } : { kind: "exact", needle: new Uint8Array(0) };
+  }
+  const lit: number[] = [];
+  let sawInnerPct = false;
+  while (pos < stop) {
+    const b = p[pos] ?? 0;
+    if (b === 37) {
+      // Collapse trailing `%`s; any literal after a second `%` falls back to general matcher.
+      while (pos < stop && p[pos] === 37) pos++;
+      if (pos === stop) {
+        trailingPct = true;
+        break;
+      }
+      sawInnerPct = true;
+      break;
+    }
+    const c = point(p, pos);
+    const w = width(b);
+    if (c === escape) {
+      pos += w;
+      if (pos >= stop) return null; // trailing escape may raise 22025 depending on text
+      const ew = width(p[pos] ?? 0);
+      for (let k = 0; k < ew; k++) lit.push(p[pos + k] ?? 0);
+      pos += ew;
+      continue;
+    }
+    if (c === 95) return null; // `_` wildcard
+    for (let k = 0; k < w; k++) lit.push(p[pos + k] ?? 0);
+    pos += w;
+  }
+  if (sawInnerPct) return null;
+  const needle = Uint8Array.from(lit);
+  if (needle.length === 0)
+    return leadingPct || trailingPct ? { kind: "any" } : { kind: "exact", needle };
+  if (leadingPct && trailingPct) {
+    let bestOff = needle.length - 1;
+    let bestScore = byteRarity(needle[bestOff] ?? 0);
+    for (let k = needle.length - 2; k >= 0; k--) {
+      const s = byteRarity(needle[k] ?? 0);
+      if (s > bestScore) {
+        bestScore = s;
+        bestOff = k;
+      }
+    }
+    let skip: Int32Array | null = null;
+    if (needle.length >= 3) {
+      skip = new Int32Array(256);
+      skip.fill(needle.length);
+      const last = needle.length - 1;
+      for (let k = 0; k < last; k++) skip[needle[k] ?? 0] = last - k;
+    }
+    return {
+      kind: "contains",
+      needle,
+      anchorOffset: bestOff,
+      anchorByte: needle[bestOff] ?? 0,
+      skip,
+    };
+  }
+  if (trailingPct) return { kind: "prefix", needle };
+  if (leadingPct) return { kind: "suffix", needle };
+  return { kind: "exact", needle };
+}
+
+function isValidTextSlot(v: Vector, row: number): boolean {
+  if (!isValidSlot(v, row)) return false;
+  if (v.form === "dictionary" && v.dictionary.validity !== null) {
+    const code = v.codes[row] ?? 0;
+    return ((v.dictionary.validity[code >>> 5] ?? 0) & (1 << (code & 31))) !== 0;
+  }
+  return true;
+}
+
+function bytesEqualAt(
+  hay: Uint8Array,
+  at: number,
+  needle: Uint8Array,
+  nStart: number,
+  nLen: number,
+): boolean {
+  for (let k = 0; k < nLen; k++) {
+    if (hay[at + k] !== needle[nStart + k]) return false;
+  }
+  return true;
+}
+
+function matchFastSingle(
+  bytes: Uint8Array,
+  from: number,
+  end: number,
+  plan: FastLikePlan,
+): boolean {
+  if (plan.kind === "any") return true;
+  const needle = plan.needle;
+  const nLen = needle.length;
+  const len = end - from;
+  if (len < nLen) return false;
+  switch (plan.kind) {
+    case "exact":
+      return len === nLen && bytesEqualAt(bytes, from, needle, 0, nLen);
+    case "prefix":
+      return bytesEqualAt(bytes, from, needle, 0, nLen);
+    case "suffix":
+      return bytesEqualAt(bytes, end - nLen, needle, 0, nLen);
+    case "contains": {
+      const anchorOff = plan.anchorOffset;
+      const anchorByte = plan.anchorByte;
+      const maxHit = end - nLen + anchorOff;
+      const b0 = needle[0] ?? 0;
+      const bLast = needle[nLen - 1] ?? 0;
+      let pos = from + anchorOff;
+      while (pos <= maxHit) {
+        const hit = bytes.indexOf(anchorByte, pos);
+        if (hit === -1 || hit > maxHit) return false;
+        const start = hit - anchorOff;
+        if (
+          bytes[start] === b0 &&
+          bytes[start + nLen - 1] === bLast &&
+          (nLen <= 2 || bytesEqualAt(bytes, start + 1, needle, 1, nLen - 2))
+        ) {
+          return true;
+        }
+        pos = hit + 1;
+      }
+      return false;
+    }
+  }
+}
+
+/**
+ * Whole-buffer Boyer-Moore-Horspool (for needles >= 3 bytes) or `Uint8Array.indexOf` (1-2 bytes)
+ * sweep for dense `flat` text batches with `%literal%`.
+ */
+function evalDenseContainsFlat(
+  bytes: Uint8Array,
+  offsets: Int32Array,
+  count: number,
+  plan: Extract<FastLikePlan, { kind: "contains" }>,
+  negated: boolean,
+  out: Uint8Array,
+): void {
+  const missVal = negated ? 1 : 0;
+  const hitVal = negated ? 0 : 1;
+  out.fill(missVal, 0, count);
+  if (count === 0) return;
+  const needle = plan.needle;
+  const nLen = needle.length;
+  const bufStart = offsets[0] ?? 0;
+  const bufEnd = offsets[count] ?? 0;
+  if (bufEnd - bufStart < nLen) return;
+
+  const advanceRow = (rowIdx: number, start: number): number => {
+    if ((offsets[rowIdx + 1] ?? 0) <= start) {
+      let step = 1;
+      while (rowIdx + step < count && (offsets[rowIdx + step + 1] ?? 0) <= start) {
+        rowIdx += step;
+        step <<= 1;
+      }
+      let lo = rowIdx + 1;
+      let hi = Math.min(count - 1, rowIdx + step);
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((offsets[mid + 1] ?? 0) <= start) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    }
+    return rowIdx;
+  };
+
+  const skip = plan.skip;
+  if (skip !== null) {
+    const last = nLen - 1;
+    const bLast = needle[last] ?? 0;
+    const b0 = needle[0] ?? 0;
+    let pos = bufStart + last;
+    let rowIdx = 0;
+    while (pos < bufEnd) {
+      const b = bytes[pos] ?? 0;
+      if (b === bLast) {
+        const start = pos - last;
+        if (bytes[start] === b0) {
+          let k = last - 1;
+          while (k > 0 && bytes[start + k] === needle[k]) k--;
+          if (k === 0) {
+            rowIdx = advanceRow(rowIdx, start);
+            const rowEnd = offsets[rowIdx + 1] ?? 0;
+            if (start >= (offsets[rowIdx] ?? 0) && pos < rowEnd) {
+              out[rowIdx] = hitVal;
+              rowIdx++;
+              if (rowIdx >= count) break;
+              const nextStart = (offsets[rowIdx] ?? bufEnd) + last;
+              pos = nextStart > pos ? nextStart : pos + 1;
+              continue;
+            }
+          }
+        }
+      }
+      pos += skip[b] ?? nLen;
+    }
+    return;
+  }
+
+  const anchorOff = plan.anchorOffset;
+  const anchorByte = plan.anchorByte;
+  const b0 = needle[0] ?? 0;
+  const bLast = needle[nLen - 1] ?? 0;
+  let pos = bufStart + anchorOff;
+  const maxAnchor = bufEnd - nLen + anchorOff;
+  let rowIdx = 0;
+
+  while (pos <= maxAnchor) {
+    const hit = bytes.indexOf(anchorByte, pos);
+    if (hit === -1 || hit > maxAnchor) break;
+    const start = hit - anchorOff;
+    if (bytes[start] === b0 && bytes[start + nLen - 1] === bLast) {
+      rowIdx = advanceRow(rowIdx, start);
+      const rowEnd = offsets[rowIdx + 1] ?? 0;
+      if (start >= (offsets[rowIdx] ?? 0) && start + nLen <= rowEnd) {
+        out[rowIdx] = hitVal;
+        rowIdx++;
+        if (rowIdx >= count) break;
+        pos = (offsets[rowIdx] ?? bufEnd) + anchorOff;
+        continue;
+      }
+    }
+    pos = hit + 1;
+  }
+}
+
 export function compileLike(
   mode: "like" | "ilike" | "similar",
   negated: boolean,
@@ -132,14 +426,14 @@ export function compileLike(
         let nulls = false;
         for (let k = 0; k < countIn(rows, batch.length); k++) {
           const row = rowsIn(rows)[k] ?? 0;
-          if (!isValidSlot(b, row)) {
+          if (!isValidTextSlot(b, row)) {
             setValidity(out.validity, row, false);
             nulls = true;
             continue;
           }
           if (!validEscape)
             throw new ExecutionError("invalid escape string", "MINNOW_INVALID_ESCAPE", "22025");
-          if (!isValidSlot(a, row)) {
+          if (!isValidTextSlot(a, row)) {
             setValidity(out.validity, row, false);
             nulls = true;
             continue;
@@ -166,6 +460,16 @@ export function compileLike(
       },
     };
   }
+
+  // Cache compiled fast plan for constant patterns + per-dictionary match results.
+  let cachedPatVec: FlatVector | null = null;
+  let cachedFastPlan: FastLikePlan | null | undefined = undefined;
+  let cachedDictId = -1;
+  let cachedDictVec: FlatVector | null = null;
+  let cachedDictPatVec: FlatVector | null = null;
+  let cachedDictResults: Uint8Array | null = null;
+  let cachedDictHasNulls = false;
+
   return {
     type: { kind: "bool" },
     evaluate(batch: Batch, rows: Selection | null): Vector {
@@ -176,17 +480,194 @@ export function compileLike(
       if (av.data.layout !== "varlen" || bv.data.layout !== "varlen")
         throw new TypeError("LIKE text layout");
       const values = (out.vector.data as { values: Uint8Array }).values;
+      const count = countIn(rows, batch.length);
+
+      // Fast path for constant non-null pattern with valid escape on case-sensitive LIKE.
+      if (mode === "like" && validEscape && b.form === "constant" && isValidSlot(b, 0)) {
+        if (cachedPatVec !== bv) {
+          cachedPatVec = bv;
+          cachedFastPlan = analyzeFastLike(
+            bv.data.bytes,
+            bv.data.offsets[0] ?? 0,
+            bv.data.offsets[1] ?? 0,
+            e,
+          );
+        }
+        const fastPlan = cachedFastPlan;
+        if (fastPlan !== null && fastPlan !== undefined) {
+          // Dictionary-encoded column: evaluate LIKE once per unique dictionary entry!
+          // Entry value 2 denotes a NULL dictionary slot (`dict.validity` cleared).
+          if (a.form === "dictionary") {
+            const dict = a.dictionary;
+            if (
+              cachedDictId !== a.dictionaryId ||
+              cachedDictVec !== dict ||
+              cachedDictPatVec !== bv ||
+              cachedDictResults === null
+            ) {
+              const dLen = dict.length;
+              const dVal = dict.validity;
+              const res = new Uint8Array(dLen);
+              const dBytes = av.data.bytes;
+              const dOffsets = av.data.offsets;
+              let hasNulls = false;
+              for (let d = 0; d < dLen; d++) {
+                if (dVal !== null && ((dVal[d >>> 5] ?? 0) & (1 << (d & 31))) === 0) {
+                  res[d] = 2;
+                  hasNulls = true;
+                } else {
+                  const m = matchFastSingle(
+                    dBytes,
+                    dOffsets[d] ?? 0,
+                    dOffsets[d + 1] ?? 0,
+                    fastPlan,
+                  );
+                  res[d] = +(negated ? !m : m);
+                }
+              }
+              cachedDictId = a.dictionaryId;
+              cachedDictVec = dict;
+              cachedDictPatVec = bv;
+              cachedDictResults = res;
+              cachedDictHasNulls = hasNulls;
+            }
+            const codes = a.codes;
+            const dRes = cachedDictResults;
+            const aVal = a.validity;
+            if (rows === null) {
+              if (!cachedDictHasNulls) {
+                if (aVal === null) {
+                  for (let i = 0; i < count; i++) values[i] = dRes[codes[i] ?? 0] ?? 0;
+                  out.vector.length = batch.length;
+                  out.vector.validity = null;
+                  return out.vector;
+                }
+                const words = (batch.length + 31) >>> 5;
+                for (let w = 0; w < words; w++) out.validity[w] = aVal[w] ?? 0;
+                for (let i = 0; i < count; i++) values[i] = dRes[codes[i] ?? 0] ?? 0;
+                out.vector.length = batch.length;
+                out.vector.validity = out.validity;
+                return out.vector;
+              }
+              let nulls = false;
+              for (let i = 0; i < count; i++) {
+                if (aVal !== null && ((aVal[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
+                  setValidity(out.validity, i, false);
+                  nulls = true;
+                  continue;
+                }
+                const r = dRes[codes[i] ?? 0] ?? 2;
+                if (r === 2) {
+                  setValidity(out.validity, i, false);
+                  nulls = true;
+                  continue;
+                }
+                values[i] = r;
+                setValidity(out.validity, i, true);
+              }
+              out.vector.length = batch.length;
+              out.vector.validity = nulls ? out.validity : null;
+              return out.vector;
+            }
+            const active = rowsIn(rows);
+            let nulls = false;
+            for (let k = 0; k < count; k++) {
+              const row = active[k] ?? 0;
+              if (aVal !== null && ((aVal[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              const r = dRes[codes[row] ?? 0] ?? 2;
+              if (r === 2) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              values[row] = r;
+              setValidity(out.validity, row, true);
+            }
+            out.vector.length = batch.length;
+            out.vector.validity = nulls ? out.validity : null;
+            return out.vector;
+          }
+
+          // Flat dense batch (`rows === null`): whole-buffer SIMD `indexOf` sweep for `%literal%`!
+          if (a.form === "flat" && rows === null) {
+            const aBytes = av.data.bytes;
+            const aOffsets = av.data.offsets;
+            if (fastPlan.kind === "contains") {
+              evalDenseContainsFlat(aBytes, aOffsets, count, fastPlan, negated, values);
+            } else if (fastPlan.kind === "any") {
+              values.fill(negated ? 0 : 1, 0, count);
+            } else {
+              const hitVal = negated ? 0 : 1;
+              const missVal = negated ? 1 : 0;
+              for (let i = 0; i < count; i++) {
+                values[i] = matchFastSingle(
+                  aBytes,
+                  aOffsets[i] ?? 0,
+                  aOffsets[i + 1] ?? 0,
+                  fastPlan,
+                )
+                  ? hitVal
+                  : missVal;
+              }
+            }
+            out.vector.length = batch.length;
+            const aVal = a.validity;
+            if (aVal === null) {
+              out.vector.validity = null;
+            } else {
+              const words = (batch.length + 31) >>> 5;
+              for (let w = 0; w < words; w++) out.validity[w] = aVal[w] ?? 0;
+              out.vector.validity = out.validity;
+            }
+            return out.vector;
+          }
+
+          // Flat with selection or constant `a`
+          const aBytes = av.data.bytes;
+          const aOffsets = av.data.offsets;
+          const active = rowsIn(rows);
+          const hitVal = negated ? 0 : 1;
+          const missVal = negated ? 1 : 0;
+          let nulls = false;
+          for (let k = 0; k < count; k++) {
+            const row = active[k] ?? 0;
+            if (!isValidTextSlot(a, row)) {
+              setValidity(out.validity, row, false);
+              nulls = true;
+              continue;
+            }
+            const ai = slotIndex(a, row);
+            values[row] = matchFastSingle(
+              aBytes,
+              aOffsets[ai] ?? 0,
+              aOffsets[ai + 1] ?? 0,
+              fastPlan,
+            )
+              ? hitVal
+              : missVal;
+            setValidity(out.validity, row, true);
+          }
+          out.vector.length = batch.length;
+          out.vector.validity = nulls ? out.validity : null;
+          return out.vector;
+        }
+      }
+
       let nulls = false;
-      for (let k = 0; k < countIn(rows, batch.length); k++) {
+      for (let k = 0; k < count; k++) {
         const row = rowsIn(rows)[k] ?? 0;
-        if (!isValidSlot(b, row)) {
+        if (!isValidTextSlot(b, row)) {
           setValidity(out.validity, row, false);
           nulls = true;
           continue;
         }
         if (!validEscape)
           throw new ExecutionError("invalid escape string", "MINNOW_INVALID_ESCAPE", "22025");
-        if (!isValidSlot(a, row)) {
+        if (!isValidTextSlot(a, row)) {
           setValidity(out.validity, row, false);
           nulls = true;
           continue;

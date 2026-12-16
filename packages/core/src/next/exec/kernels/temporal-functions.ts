@@ -29,7 +29,7 @@ import {
 import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../../types.js";
 import { DatetimeOverflowError, ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { bigAt, coefficientAt, scaleAt, specialAt } from "./numeric.js";
-import { VarlenTextOut } from "./text.js";
+import { readInt32, readText, VarlenTextOut } from "./text.js";
 import { ianaOffsetSeconds } from "./text-input.js";
 import {
   countIn,
@@ -37,28 +37,13 @@ import {
   isValidSlot,
   rowsIn,
   slotIndex,
-  slotOf,
   type Compiled,
   type OutputArena,
 } from "./vectors.js";
 
-const UTF8_DECODER = new TextDecoder();
 type VarlenData = Extract<VectorData, { layout: "varlen" }>;
 
 const PG_EPOCH_JULIAN_DAY = 2_451_545; // Julian day of 2000-01-01
-
-function readText(vector: Vector, row: number): string {
-  const [flat, slot] = slotOf(vector, row);
-  const d = flat.data as VarlenData;
-  const s = d.offsets[slot] ?? 0;
-  const e = d.offsets[slot + 1] ?? 0;
-  return s === e ? "" : UTF8_DECODER.decode(d.bytes.subarray(s, e));
-}
-
-function readInt32(vector: Vector, row: number): number {
-  const [flat, slot] = slotOf(vector, row);
-  return (flat.data as { values: Int32Array }).values[slot] ?? 0;
-}
 
 function daysInMonth(astroYear: number, month: number): number {
   const first = daysFromCivil(astroYear, month, 1);
@@ -146,58 +131,23 @@ type TemporalField =
   | "timezone_minute";
 
 const EXTRACT_TOKENS: ReadonlyMap<string, TemporalField> = new Map(
-  (
-    [
-      ["epoch", ["epoch"]],
-      ["year", ["year", "years", "y", "yr", "yrs"]],
-      ["month", ["month", "months", "mon", "mons"]],
-      ["day", ["day", "days", "d"]],
-      ["hour", ["hour", "hours", "h", "hr", "hrs"]],
-      ["minute", ["minute", "minutes", "m", "min", "mins"]],
-      ["second", ["second", "seconds", "s", "sec", "secs"]],
-      ["milliseconds", ["millisecon", "ms", "msec", "msecond", "mseconds", "msecs"]],
-      ["microseconds", ["microsecon", "us", "usec", "useconds", "usecs"]],
-      ["dow", ["dow"]],
-      ["isodow", ["isodow"]],
-      ["doy", ["doy"]],
-      ["week", ["week", "weeks", "w"]],
-      ["isoyear", ["isoyear"]],
-      ["quarter", ["quarter", "qtr"]],
-      ["decade", ["decade", "decades", "dec", "decs"]],
-      ["century", ["century", "centuries", "cent", "c"]],
-      ["millennium", ["millennium", "millennia", "mil", "mils"]],
-      ["julian", ["julian"]],
-      ["timezone", ["timezone"]],
-      ["timezone_hour", ["timezone_h"]],
-      ["timezone_minute", ["timezone_m"]],
-    ] satisfies Array<[TemporalField, readonly string[]]>
-  ).flatMap(([field, names]) => names.map((name) => [name, field] as const)),
+  "epoch:epoch year:year,years,y,yr,yrs month:month,months,mon,mons day:day,days,d hour:hour,hours,h,hr,hrs minute:minute,minutes,m,min,mins second:second,seconds,s,sec,secs milliseconds:millisecon,ms,msec,msecond,mseconds,msecs microseconds:microsecon,us,usec,useconds,usecs dow:dow isodow:isodow doy:doy week:week,weeks,w isoyear:isoyear quarter:quarter,qtr decade:decade,decades,dec,decs century:century,centuries,cent,c millennium:millennium,millennia,mil,mils julian:julian timezone:timezone timezone_hour:timezone_h timezone_minute:timezone_m"
+    .split(" ")
+    .flatMap((entry) => {
+      const [field, names] = entry.split(":");
+      return (names ?? "").split(",").map((name) => [name, field as TemporalField] as const);
+    }),
 );
 
-const MONOTONIC_FIELDS: ReadonlySet<TemporalField> = new Set([
-  "epoch",
-  "year",
-  "decade",
-  "century",
-  "millennium",
-  "isoyear",
-  "julian",
-]);
-
-const TIME_ONLY_FIELDS: ReadonlySet<TemporalField> = new Set([
-  "hour",
-  "minute",
-  "second",
-  "milliseconds",
-  "microseconds",
-  "epoch",
-]);
-
-const TZ_FIELDS: ReadonlySet<TemporalField> = new Set([
-  "timezone",
-  "timezone_hour",
-  "timezone_minute",
-]);
+const MONOTONIC_FIELDS: ReadonlySet<TemporalField> = new Set(
+  "epoch year decade century millennium isoyear julian".split(" ") as TemporalField[],
+);
+const TIME_ONLY_FIELDS: ReadonlySet<TemporalField> = new Set(
+  "hour minute second milliseconds microseconds epoch".split(" ") as TemporalField[],
+);
+const TZ_FIELDS: ReadonlySet<TemporalField> = new Set(
+  "timezone timezone_hour timezone_minute".split(" ") as TemporalField[],
+);
 
 function parseExtractField(data: VarlenData, slot: number, inputType: PhysicalType): TemporalField {
   const start = data.offsets[slot] ?? 0;
@@ -252,132 +202,93 @@ function extractCalendarField(
   rawDays: number,
   rawMicros: bigint,
 ): readonly [bigint, number, number] | null {
-  if (inputType.kind === "date") {
-    if (rawDays === DATE_POS_INFINITY || rawDays === DATE_NEG_INFINITY) {
-      if (MONOTONIC_FIELDS.has(field)) return [0n, 0, rawDays === DATE_POS_INFINITY ? 2 : 3];
-      return null;
-    }
-    const [astroYear, month, day] = civilFromDays(rawDays);
-    const pgYear = pgYearFromAstro(astroYear);
-    switch (field) {
-      case "year":
-        return [BigInt(pgYear), 0, 0];
-      case "month":
-        return [BigInt(month), 0, 0];
-      case "day":
-        return [BigInt(day), 0, 0];
-      case "dow":
-        return [BigInt(dowFromDays(rawDays)), 0, 0];
-      case "isodow":
-        return [BigInt(isoDowFromDays(rawDays)), 0, 0];
-      case "doy":
-        return [BigInt(doyFromDays(rawDays, astroYear)), 0, 0];
-      case "week":
-        return [BigInt(isoWeekAndYear(rawDays)[1]), 0, 0];
-      case "isoyear":
-        return [BigInt(pgYearFromAstro(isoWeekAndYear(rawDays)[0])), 0, 0];
-      case "quarter":
-        return [BigInt(Math.floor((month - 1) / 3) + 1), 0, 0];
-      case "decade":
-        return [BigInt(pgDecade(pgYear)), 0, 0];
-      case "century":
-        return [BigInt(pgCentury(pgYear)), 0, 0];
-      case "millennium":
-        return [BigInt(pgMillennium(pgYear)), 0, 0];
-      case "epoch":
-        return [BigInt(rawDays + PG_EPOCH_UNIX_DAYS) * 86400n, 0, 0];
-      case "julian":
-        return [BigInt(rawDays + PG_EPOCH_JULIAN_DAY), 0, 0];
-      default:
-        throw new Error(`Unsupported date field ${field}`);
-    }
+  const isDate = inputType.kind === "date";
+  const isTime = inputType.kind === "time";
+  if (isDate) {
+    if (rawDays === DATE_POS_INFINITY || rawDays === DATE_NEG_INFINITY)
+      return MONOTONIC_FIELDS.has(field) ? [0n, 0, rawDays === DATE_POS_INFINITY ? 2 : 3] : null;
+  } else if (!isTime) {
+    if (rawMicros === TIMESTAMP_POS_INFINITY || rawMicros === TIMESTAMP_NEG_INFINITY)
+      return MONOTONIC_FIELDS.has(field)
+        ? [0n, 0, rawMicros === TIMESTAMP_POS_INFINITY ? 2 : 3]
+        : null;
   }
-  if (inputType.kind === "time") {
-    const totalSec = rawMicros / 1_000_000n;
-    const hour = totalSec / 3600n;
-    const minute = (totalSec % 3600n) / 60n;
-    const secMicros = rawMicros % 60_000_000n;
-    switch (field) {
-      case "hour":
-        return [hour, 0, 0];
-      case "minute":
-        return [minute, 0, 0];
-      case "second":
-        return [secMicros, 6, 0];
-      case "milliseconds":
-        return [secMicros, 3, 0];
-      case "microseconds":
-        return [secMicros, 0, 0];
-      case "epoch":
-        return [rawMicros, 6, 0];
-      default:
-        throw new Error(`Unsupported time field ${field}`);
-    }
+  const [days, timeMicros] = isDate
+    ? [rawDays, 0n]
+    : isTime
+      ? [0, rawMicros]
+      : splitTimestamp(rawMicros);
+  if (
+    field === "hour" ||
+    field === "minute" ||
+    field === "second" ||
+    field === "milliseconds" ||
+    field === "microseconds"
+  ) {
+    const totalSec = timeMicros / 1_000_000n;
+    const secMicros = timeMicros % 60_000_000n;
+    if (field === "hour") return [totalSec / 3600n, 0, 0];
+    if (field === "minute") return [(totalSec % 3600n) / 60n, 0, 0];
+    return [secMicros, field === "second" ? 6 : field === "milliseconds" ? 3 : 0, 0];
   }
-  // timestamp / timestamptz
-  if (rawMicros === TIMESTAMP_POS_INFINITY || rawMicros === TIMESTAMP_NEG_INFINITY) {
-    if (MONOTONIC_FIELDS.has(field)) return [0n, 0, rawMicros === TIMESTAMP_POS_INFINITY ? 2 : 3];
-    return null;
+  if (field === "epoch") {
+    return isDate
+      ? [BigInt(days + PG_EPOCH_UNIX_DAYS) * 86400n, 0, 0]
+      : isTime
+        ? [rawMicros, 6, 0]
+        : [rawMicros + PG_EPOCH_UNIX_MICROS, 6, 0];
   }
-  const [days, timeMicros] = splitTimestamp(rawMicros);
+  if (field === "timezone" || field === "timezone_hour" || field === "timezone_minute")
+    return [0n, 0, 0];
   const [astroYear, month, day] = civilFromDays(days);
   const pgYear = pgYearFromAstro(astroYear);
-  const totalSec = timeMicros / 1_000_000n;
-  const hour = totalSec / 3600n;
-  const minute = (totalSec % 3600n) / 60n;
-  const secMicros = timeMicros % 60_000_000n;
+  if (field === "julian") {
+    if (isDate || timeMicros === 0n) return [BigInt(days + PG_EPOCH_JULIAN_DAY), 0, 0];
+    const scale = 20;
+    const factor = 10n ** BigInt(scale);
+    const frac = (timeMicros * factor + MICROS_PER_DAY_BIG / 2n) / MICROS_PER_DAY_BIG;
+    return [BigInt(days + PG_EPOCH_JULIAN_DAY) * factor + frac, scale, 0];
+  }
+  let n: number;
   switch (field) {
     case "year":
-      return [BigInt(pgYear), 0, 0];
+      n = pgYear;
+      break;
     case "month":
-      return [BigInt(month), 0, 0];
+      n = month;
+      break;
     case "day":
-      return [BigInt(day), 0, 0];
-    case "hour":
-      return [hour, 0, 0];
-    case "minute":
-      return [minute, 0, 0];
-    case "second":
-      return [secMicros, 6, 0];
-    case "milliseconds":
-      return [secMicros, 3, 0];
-    case "microseconds":
-      return [secMicros, 0, 0];
+      n = day;
+      break;
     case "dow":
-      return [BigInt(dowFromDays(days)), 0, 0];
+      n = dowFromDays(days);
+      break;
     case "isodow":
-      return [BigInt(isoDowFromDays(days)), 0, 0];
+      n = isoDowFromDays(days);
+      break;
     case "doy":
-      return [BigInt(doyFromDays(days, astroYear)), 0, 0];
+      n = doyFromDays(days, astroYear);
+      break;
     case "week":
-      return [BigInt(isoWeekAndYear(days)[1]), 0, 0];
+      n = isoWeekAndYear(days)[1];
+      break;
     case "isoyear":
-      return [BigInt(pgYearFromAstro(isoWeekAndYear(days)[0])), 0, 0];
+      n = pgYearFromAstro(isoWeekAndYear(days)[0]);
+      break;
     case "quarter":
-      return [BigInt(Math.floor((month - 1) / 3) + 1), 0, 0];
+      n = Math.floor((month - 1) / 3) + 1;
+      break;
     case "decade":
-      return [BigInt(pgDecade(pgYear)), 0, 0];
+      n = pgDecade(pgYear);
+      break;
     case "century":
-      return [BigInt(pgCentury(pgYear)), 0, 0];
+      n = pgCentury(pgYear);
+      break;
     case "millennium":
-      return [BigInt(pgMillennium(pgYear)), 0, 0];
-    case "epoch":
-      return [rawMicros + PG_EPOCH_UNIX_MICROS, 6, 0];
-    case "julian": {
-      // PG julian for timestamp: julian_day + time_of_day / 86400s (scaled to 15 or exact? PG uses numeric_div!)
-      // Exact rational: (days + PG_EPOCH_JULIAN_DAY) + timeMicros / 86_400_000_000
-      if (timeMicros === 0n) return [BigInt(days + PG_EPOCH_JULIAN_DAY), 0, 0];
-      const julianDay = BigInt(days + PG_EPOCH_JULIAN_DAY);
-      const scale = 20;
-      const frac =
-        (timeMicros * 10n ** BigInt(scale) + MICROS_PER_DAY_BIG / 2n) / MICROS_PER_DAY_BIG;
-      return [julianDay * 10n ** BigInt(scale) + frac, scale, 0];
-    }
-    case "timezone":
-    case "timezone_hour":
-    case "timezone_minute":
-      return [0n, 0, 0];
+      n = pgMillennium(pgYear);
+      break;
   }
+  return [BigInt(n), 0, 0];
 }
 
 class TemporalExtract implements Compiled {
@@ -683,100 +594,20 @@ class AgeNode implements Compiled {
 
 // --- TO_CHAR / TO_DATE / TO_TIMESTAMP ----------------------------------------------------
 
-const MONTHS = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-];
-const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-
-const ROMAN_MONTHS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
-
-const CASE_SENSITIVE_DATE_TOKENS = new Set([
-  "MONTH",
-  "MON",
-  "DAY",
-  "DY",
-  "AM",
-  "PM",
-  "A.M.",
-  "P.M.",
-  "BC",
-  "AD",
-  "B.C.",
-  "A.D.",
-  "RM",
-  "TZ",
-  "TH",
-]);
-
+const MONTHS =
+  "January February March April May June July August September October November December".split(
+    " ",
+  );
+const DAYS = "Sunday Monday Tuesday Wednesday Thursday Friday Saturday".split(" ");
+const ROMAN_MONTHS = "I II III IV V VI VII VIII IX X XI XII".split(" ");
+const CASE_SENSITIVE_DATE_TOKENS = new Set(
+  "MONTH MON DAY DY AM PM A.M. P.M. BC AD B.C. A.D. RM TZ TH".split(" "),
+);
 const UNSUPPORTED_DATE_TOKENS = ["TZD", "TM", "SP"] as const;
-
-const DATE_TOKENS = [
-  "MONTH",
-  "Y,YYY",
-  "SSSSS",
-  "HH24",
-  "HH12",
-  "YYYY",
-  "IYYY",
-  "IDDD",
-  "SSSS",
-  "A.M.",
-  "P.M.",
-  "B.C.",
-  "A.D.",
-  "DDD",
-  "DAY",
-  "MON",
-  "YYY",
-  "IYY",
-  "TZH",
-  "TZM",
-  "FF1",
-  "FF2",
-  "FF3",
-  "FF4",
-  "FF5",
-  "FF6",
-  "DY",
-  "IW",
-  "ID",
-  "IY",
-  "WW",
-  "CC",
-  "RM",
-  "OF",
-  "MS",
-  "US",
-  "TZ",
-  "HH",
-  "MI",
-  "SS",
-  "YY",
-  "MM",
-  "DD",
-  "AM",
-  "PM",
-  "BC",
-  "AD",
-  "TH",
-  "Q",
-  "W",
-  "D",
-  "I",
-  "Y",
-  "J",
-] as const;
+const DATE_TOKENS =
+  "MONTH Y,YYY SSSSS HH24 HH12 YYYY IYYY IDDD SSSS A.M. P.M. B.C. A.D. DDD DAY MON YYY IYY TZH TZM FF1 FF2 FF3 FF4 FF5 FF6 DY IW ID IY WW CC RM OF MS US TZ HH MI SS YY MM DD AM PM BC AD TH Q W D I Y J".split(
+    " ",
+  );
 
 interface TemplateItem {
   readonly token?: string;
@@ -1233,207 +1064,26 @@ function roundFloatForTemplate(
   return { rounded, effectiveFractionDigits: effectiveFrac, omitDecimal };
 }
 
+const TZ_REGIONS = "Asia/ America/ Pacific/ Antarctica/ Atlantic/ Indian/ Australia/ Europe/".split(
+  " ",
+);
 /**
- * PostgreSQL 18.3 `Default` timezone abbreviation set: fixed UTC offset in seconds, or an IANA
- * zone name for dynamic abbreviations whose offset varies by date/DST.
+ * PostgreSQL 18.3 `Default` timezone abbreviation set: fixed UTC offset in 15-minute units, or an
+ * IANA zone (`regionIndex/city`) for dynamic abbreviations whose offset varies by date/DST.
  */
-const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number | string>> = {
-  ACDT: 37800,
-  ACSST: 37800,
-  ACST: 34200,
-  ACT: -18000,
-  ACWST: 31500,
-  ADT: -10800,
-  AEDT: 39600,
-  AESST: 39600,
-  AEST: 36000,
-  AFT: 16200,
-  AKDT: -28800,
-  AKST: -32400,
-  ALMST: 25200,
-  ALMT: 21600,
-  AMST: "Asia/Yerevan",
-  AMT: -14400,
-  ANAST: "Asia/Anadyr",
-  ANAT: "Asia/Anadyr",
-  ARST: "America/Argentina/Buenos_Aires",
-  ART: "America/Argentina/Buenos_Aires",
-  AST: -14400,
-  AWSST: 32400,
-  AWST: 28800,
-  AZOST: 0,
-  AZOT: -3600,
-  AZST: "Asia/Baku",
-  AZT: "Asia/Baku",
-  BDST: 7200,
-  BDT: 21600,
-  BNT: 28800,
-  BORT: 28800,
-  BOT: -14400,
-  BRA: -10800,
-  BRST: -7200,
-  BRT: -10800,
-  BST: 3600,
-  BTT: 21600,
-  CADT: 37800,
-  CAST: 34200,
-  CCT: 28800,
-  CDT: -18000,
-  CEST: 7200,
-  CET: 3600,
-  CETDST: 7200,
-  CHADT: 49500,
-  CHAST: 45900,
-  CHUT: 36000,
-  CKT: "Pacific/Rarotonga",
-  CLST: -10800,
-  CLT: "America/Santiago",
-  COT: -18000,
-  CST: -21600,
-  CXT: 25200,
-  DAVT: "Antarctica/Davis",
-  DDUT: 36000,
-  EASST: "Pacific/Easter",
-  EAST: "Pacific/Easter",
-  EAT: 10800,
-  EDT: -14400,
-  EEST: 10800,
-  EET: 7200,
-  EETDST: 10800,
-  EGST: 0,
-  EGT: -3600,
-  EST: -18000,
-  FET: 10800,
-  FJST: 46800,
-  FJT: 43200,
-  FKST: "Atlantic/Stanley",
-  FKT: "Atlantic/Stanley",
-  FNST: -3600,
-  FNT: -7200,
-  GALT: -21600,
-  GAMT: -32400,
-  GEST: "Asia/Tbilisi",
-  GET: "Asia/Tbilisi",
-  GFT: -10800,
-  GILT: 43200,
-  GMT: 0,
-  GYT: "America/Guyana",
-  HKT: 28800,
-  HST: -36000,
-  ICT: 25200,
-  IDT: 10800,
-  IOT: "Indian/Chagos",
-  IRKST: "Asia/Irkutsk",
-  IRKT: "Asia/Irkutsk",
-  IRT: 12600,
-  IST: 7200,
-  JAYT: 32400,
-  JST: 32400,
-  KDT: 36000,
-  KGST: 21600,
-  KGT: "Asia/Bishkek",
-  KOST: "Pacific/Kosrae",
-  KRAST: "Asia/Krasnoyarsk",
-  KRAT: "Asia/Krasnoyarsk",
-  KST: 32400,
-  LHDT: "Australia/Lord_Howe",
-  LHST: 37800,
-  LIGT: 36000,
-  LINT: "Pacific/Kiritimati",
-  LKT: "Asia/Colombo",
-  MAGST: "Asia/Magadan",
-  MAGT: "Asia/Magadan",
-  MART: -34200,
-  MAWT: "Antarctica/Mawson",
-  MDT: -21600,
-  MEST: 7200,
-  MESZ: 7200,
-  MET: 3600,
-  METDST: 7200,
-  MEZ: 3600,
-  MHT: 43200,
-  MMT: 23400,
-  MPT: 36000,
-  MSD: 14400,
-  MSK: "Europe/Moscow",
-  MST: -25200,
-  MUST: 18000,
-  MUT: 14400,
-  MVT: 18000,
-  MYT: 28800,
-  NDT: -9000,
-  NFT: -12600,
-  NOVST: "Asia/Novosibirsk",
-  NOVT: "Asia/Novosibirsk",
-  NPT: 20700,
-  NST: -12600,
-  NUT: "Pacific/Niue",
-  NZDT: 46800,
-  NZST: 43200,
-  NZT: 43200,
-  OMSST: "Asia/Omsk",
-  OMST: "Asia/Omsk",
-  PDT: -25200,
-  PET: -18000,
-  PETST: "Asia/Kamchatka",
-  PETT: "Asia/Kamchatka",
-  PGT: 36000,
-  PHT: 28800,
-  PKST: 21600,
-  PKT: 18000,
-  PMDT: -7200,
-  PMST: -10800,
-  PONT: 39600,
-  PST: -28800,
-  PWT: 32400,
-  PYST: -10800,
-  PYT: "America/Asuncion",
-  RET: 14400,
-  SADT: 37800,
-  SAST: 7200,
-  SCT: 14400,
-  SGT: "Asia/Singapore",
-  TAHT: -36000,
-  TFT: 18000,
-  TJT: 18000,
-  TKT: "Pacific/Fakaofo",
-  TMT: "Asia/Ashgabat",
-  TOT: 46800,
-  TRUT: 36000,
-  TVT: 43200,
-  UCT: 0,
-  ULAST: 32400,
-  ULAT: "Asia/Ulaanbaatar",
-  UT: 0,
-  UTC: 0,
-  UYST: -7200,
-  UYT: -10800,
-  UZST: 21600,
-  UZT: 18000,
-  VET: "America/Caracas",
-  VLAST: "Asia/Vladivostok",
-  VLAT: "Asia/Vladivostok",
-  VOLT: "Europe/Volgograd",
-  VUT: 39600,
-  WADT: 28800,
-  WAKT: 43200,
-  WAST: 25200,
-  WAT: 3600,
-  WDT: 32400,
-  WET: 0,
-  WETDST: 3600,
-  WFT: 43200,
-  WGST: -7200,
-  WGT: -10800,
-  XJT: 21600,
-  YAKST: "Asia/Yakutsk",
-  YAKT: "Asia/Yakutsk",
-  YAPT: 36000,
-  YEKST: 21600,
-  YEKT: "Asia/Yekaterinburg",
-  Z: 0,
-  ZULU: 0,
-};
+const PG_TIMEZONE_ABBREVS: Readonly<Record<string, number | string>> = (() => {
+  const map: Record<string, number | string> = {};
+  const packed =
+    "42:ACDT,ACSST,CADT,LHST,SADT 38:ACST,CAST -20:ACT,CDT,COT,EST,PET 35:ACWST -12:ADT,BRA,BRT,CLST,GFT,PMST,PYST,UYT,WGT 44:AEDT,AESST,PONT,VUT 40:AEST,CHUT,DDUT,KDT,LIGT,MPT,PGT,TRUT,YAPT 18:AFT -32:AKDT,PST -36:AKST,GAMT 28:ALMST,CXT,ICT,WAST 24:ALMT,BDT,BTT,KGST,PKST,UZST,XJT,YEKST 0/Yerevan:AMST -16:AMT,AST,BOT,EDT 0/Anadyr:ANAST,ANAT 1/Argentina/Buenos_Aires:ARST,ART 36:AWSST,JAYT,JST,KST,PWT,ULAST,WDT 32:AWST,BNT,BORT,CCT,HKT,MYT,PHT,WADT 0:AZOST,EGST,GMT,UCT,UT,UTC,WET,Z,ZULU -4:AZOT,EGT,FNST 0/Baku:AZST,AZT 8:BDST,CEST,CETDST,EET,IST,MEST,MESZ,METDST,SAST -8:BRST,FNT,PMDT,UYST,WGST 4:BST,CET,MET,MEZ,WAT,WETDST 55:CHADT 51:CHAST 2/Rarotonga:CKT 1/Santiago:CLT -24:CST,GALT,MDT 3/Davis:DAVT 2/Easter:EASST,EAST 12:EAT,EEST,EETDST,FET,IDT 52:FJST,NZDT,TOT 48:FJT,GILT,MHT,NZST,NZT,TVT,WAKT,WFT 4/Stanley:FKST,FKT 0/Tbilisi:GEST,GET 1/Guyana:GYT -40:HST,TAHT 5/Chagos:IOT 0/Irkutsk:IRKST,IRKT 14:IRT 0/Bishkek:KGT 2/Kosrae:KOST 0/Krasnoyarsk:KRAST,KRAT 6/Lord_Howe:LHDT 2/Kiritimati:LINT 0/Colombo:LKT 0/Magadan:MAGST,MAGT -38:MART 3/Mawson:MAWT 26:MMT 16:MSD,MUT,RET,SCT 7/Moscow:MSK -28:MST,PDT 20:MUST,MVT,PKT,TFT,TJT,UZT -10:NDT -14:NFT,NST 0/Novosibirsk:NOVST,NOVT 23:NPT 2/Niue:NUT 0/Omsk:OMSST,OMST 0/Kamchatka:PETST,PETT 1/Asuncion:PYT 0/Singapore:SGT 2/Fakaofo:TKT 0/Ashgabat:TMT 0/Ulaanbaatar:ULAT 1/Caracas:VET 0/Vladivostok:VLAST,VLAT 7/Volgograd:VOLT 0/Yakutsk:YAKST,YAKT 0/Yekaterinburg:YEKT";
+  for (const group of packed.split(" ")) {
+    const [val = "", keys = ""] = group.split(":");
+    const resolved = val.includes("/")
+      ? (TZ_REGIONS[Number(val[0])] ?? "") + val.slice(2)
+      : Number(val) * 900;
+    for (const key of keys.split(",")) map[key] = resolved;
+  }
+  return map;
+})();
 
 function parseSignedTzOffset(
   rest: string,

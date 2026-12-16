@@ -93,6 +93,7 @@ import {
   type TableSnapshot,
 } from "../access/snapshot.js";
 import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/space.js";
+import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { Loan } from "../memory/governor.js";
 import { layoutOf, type PhysicalType } from "../types.js";
@@ -116,6 +117,7 @@ import {
   type TargetMemory,
   type OwnedColumn,
 } from "./column-target.js";
+import { expressionDataError } from "./expression-errors.js";
 import { Predicate } from "./filter.js";
 import {
   DeferredInitPlanError,
@@ -329,10 +331,11 @@ const ABORTED = new ScanAborted("The scan was aborted");
 interface GroupColumn {
   ownedDictionary?: boolean;
   dictionarySent?: boolean;
-  readonly hasLarge: boolean;
-  readonly pages: ChunkPages | null;
+  opened: boolean;
+  hasLarge: boolean;
+  pages: ChunkPages | null;
   /** The group predates the column: every row is this value (`ColumnDef.missing` or NULL). */
-  readonly missing: FlatVector | null;
+  missing: FlatVector | null;
 }
 
 /** An open group segment and where the scan is in it. */
@@ -340,9 +343,10 @@ interface OpenGroup {
   owned: boolean;
   retained: number;
   retired: boolean;
+  allOpen: boolean;
   windowRows: number;
   windowEnd: number;
-  readonly anyLarge: boolean;
+  anyLarge: boolean;
   readonly releasedThrough: number[];
   readonly releaseAt: Int32Array;
   readonly segment: GroupSegment;
@@ -362,6 +366,8 @@ interface OpenGroup {
   pendingTo: number;
   /** True when the pending positions are the full contiguous range `[pendingFrom, pendingTo)`. */
   pendingAll: boolean;
+  /** True when pending positions already passed `#residual` (late-mat fallback to gather). */
+  pendingFiltered: boolean;
   /** The pending positions are the whole selection of their range (nothing emitted yet). */
   fresh: boolean;
 }
@@ -481,6 +487,10 @@ export class TableScan implements BatchSource {
   readonly #residual: Predicate | null;
   /** Output columns the residual reads (decoded first on the gather path). */
   readonly #residualColumns: ReadonlySet<number>;
+  readonly #residualColList: readonly number[];
+  readonly #nonResidualColList: readonly number[];
+  /** Columns opened eagerly in `#open` (null = open all output columns eagerly). */
+  readonly #eagerOpenSet: ReadonlySet<number> | null;
   readonly #all: readonly number[];
   readonly #memory: ScanMemory;
   readonly #ownedMemory: ScanMemory;
@@ -587,6 +597,24 @@ export class TableScan implements BatchSource {
     );
     this.#residual = split.residual === null ? null : new Predicate(split.residual, context);
     this.#residualColumns = new Set(split.residual === null ? [] : columnsOf(split.residual));
+    this.#residualColList = [...this.#residualColumns];
+    this.#nonResidualColList = this.#all.filter((c) => !this.#residualColumns.has(c));
+    if (options.pushdown !== false && options.locatorRun === undefined && this.#defs.length > 1) {
+      if (this.#pushed.length > 0) {
+        const pushedSet = new Set(this.#pushed.map((p) => p.column));
+        this.#eagerOpenSet = pushedSet.size < this.#defs.length ? pushedSet : null;
+      } else if (
+        this.#residual !== null &&
+        this.#residualColList.length > 0 &&
+        this.#nonResidualColList.length > 0
+      ) {
+        this.#eagerOpenSet = this.#residualColumns;
+      } else {
+        this.#eagerOpenSet = null;
+      }
+    } else {
+      this.#eagerOpenSet = null;
+    }
     this.#memory = new ScanMemory(options.budget);
     this.#ownedMemory =
       options.outputBudget === undefined || options.outputBudget === options.budget
@@ -998,6 +1026,13 @@ export class TableScan implements BatchSource {
   *#fromMemory(segment: MemorySegment): Step<SourceItem | null> {
     if (this.#memoryScan === null) {
       const { out, selection } = this.#memoryBuffers();
+      const filterCols =
+        this.#options.filter === null ||
+        this.#sequenceAttempt !== null ||
+        this.#options.rowsNeeded !== undefined ||
+        exprMayBeVolatile(this.#options.filter)
+          ? undefined
+          : [...new Set(columnsOf(this.#options.filter))];
       this.#memoryScan = new MemorySegmentScan(
         [segment],
         this.#options.columns,
@@ -1005,7 +1040,14 @@ export class TableScan implements BatchSource {
         selection,
         this.#options.filter === null || this.#sequenceAttempt !== null
           ? undefined
-          : (batch) => this.#memoryPredicate().select(batch),
+          : (batch) => {
+              try {
+                return this.#memoryPredicate().select(batch);
+              } catch (error) {
+                if (expressionDataError(error)) this.#options.context.arena.retireVarlen();
+                throw error;
+              }
+            },
         this.#options.boundedMemory === true
           ? {
               context: {
@@ -1018,6 +1060,7 @@ export class TableScan implements BatchSource {
               targetBytes: this.#target,
             }
           : undefined,
+        filterCols,
       );
     }
     const scan = this.#memoryScan;
@@ -1212,16 +1255,26 @@ export class TableScan implements BatchSource {
       this.#options.filter === null && this.#options.reads.loadTogether
         ? (this.#options.readWindowBytes ?? 0)
         : 0;
+    const eagerSet = this.#eagerOpenSet;
     let storedBytes = 0;
     try {
       for (let c = 0; c < this.#defs.length; c++) {
         const def = at(this.#defs, c);
         const chunk = segment.chunk(def.id);
         if (chunk === null) {
-          columns.push({ pages: null, missing: def.missing ?? nullOf(def.type), hasLarge: false });
+          columns.push({
+            opened: true,
+            pages: null,
+            missing: def.missing ?? nullOf(def.type),
+            hasLarge: false,
+          });
           continue;
         }
         storedBytes += chunk.data.length;
+        if (eagerSet !== null && !eagerSet.has(c)) {
+          columns.push({ opened: false, pages: null, missing: null, hasLarge: false });
+          continue;
+        }
         // Its page and value leases are charged through the scan's memory (see `ScanMemory`).
         const { signal, task } = targets();
         const pages = yield* this.#wait(
@@ -1243,7 +1296,7 @@ export class TableScan implements BatchSource {
         );
         opened.push(pages);
         const hasLarge = pages.hasLarge ?? (pages.pageEntry === undefined || hasLargeRegion(pages));
-        columns.push({ pages, missing: null, hasLarge });
+        columns.push({ opened: true, pages, missing: null, hasLarge });
       }
       // Prune: a pushed conjunct the chunk's statistics rule out skips the group unread.
       const pushed: PushedColumn[] = [];
@@ -1255,10 +1308,12 @@ export class TableScan implements BatchSource {
           // A missing column is one constant: decide the conjunct once.
           const value = column.missing ?? nullOf(at(this.#types, predicate.column));
           if (!this.#missingMatches(p, { form: "constant", type: value.type, length: 1, value })) {
+            let prunedPages = 0;
             for (const pages of opened) {
-              this.stats.pagesPruned += pages.pagesInRange(0, pages.rowCount)[1];
+              prunedPages += pages.pagesInRange(0, pages.rowCount)[1];
               pages.close();
             }
+            this.stats.pagesPruned += prunedPages > 0 ? prunedPages : segment.rowCount > 0 ? 1 : 0;
             this.stats.groupsPruned += 1;
             this.#endSegment(segment);
             return null;
@@ -1315,14 +1370,17 @@ export class TableScan implements BatchSource {
       );
       const releaseAt = new Int32Array(columns.length);
       const anyLarge = columns.some((c) => c.hasLarge);
+      const allOpen = eagerSet === null;
       return {
         owned:
           this.#transferOutputs !== false &&
+          allOpen &&
           deletions === null &&
           deferred.length === 0 &&
           columns.every((c) => c.pages !== null),
         retained: 0,
         retired: false,
+        allOpen,
         windowRows:
           windowBytes > 0 && deletions === null
             ? Math.min(
@@ -1351,6 +1409,7 @@ export class TableScan implements BatchSource {
         pendingFrom: 0,
         pendingTo: 0,
         pendingAll: false,
+        pendingFiltered: false,
         fresh: false,
       };
     } catch (error) {
@@ -1358,6 +1417,51 @@ export class TableScan implements BatchSource {
       this.#endSegment(segment);
       throw error;
     }
+  }
+
+  /** Opens any still-unopened output column readers in `cols` lazily when surviving rows need them. */
+  *#ensureColumnsOpen(group: OpenGroup, cols: readonly number[]): Step<void> {
+    if (group.allOpen) return;
+    const segment = group.segment;
+    const links = this.#injected ? this.#groupLinks.get(segment) : undefined;
+    for (const c of cols) {
+      const col = at(group.columns, c);
+      if (col.opened) continue;
+      const def = at(this.#defs, c);
+      const chunk = segment.chunk(def.id);
+      if (chunk === null) {
+        col.missing = def.missing ?? nullOf(def.type);
+        col.opened = true;
+        continue;
+      }
+      let signal = this.#readAbort.signal;
+      if (this.#injected) {
+        const link = ioLink(this.#readAbort.signal);
+        links?.push(link);
+        signal = link.signal;
+      }
+      const pages = yield* this.#wait(
+        this.#reads.open(this.#options.pages, chunk, {
+          budget: this.#memory,
+          signal,
+          ...(this.#options.directories === undefined
+            ? {}
+            : { directories: this.#options.directories }),
+          ...(this.#options.directoryOnce === true || this.#options.pageOnce === true
+            ? { once: true }
+            : {}),
+        }),
+        (late) => {
+          late.close();
+        },
+      );
+      const hasLarge = pages.hasLarge ?? (pages.pageEntry === undefined || hasLargeRegion(pages));
+      col.pages = pages;
+      col.hasLarge = hasLarge;
+      col.opened = true;
+      if (hasLarge) group.anyLarge = true;
+    }
+    if (cols === this.#all) group.allOpen = true;
   }
 
   /** A group's readers are closed: its root and its readers' target go. */
@@ -1538,113 +1642,120 @@ export class TableScan implements BatchSource {
           if (item !== null) return item;
           // Rejected by the residual: its working set ends here (no borrow will end it).
           this.#endBorrow();
-        } else if (
-          this.#residual === null &&
-          group.deferred.length === 0 &&
-          group.pushed.length > 0 &&
-          !group.anyLarge &&
-          this.#options.locatorRun === undefined &&
-          this.emitReserved === TableScan.prototype.emitReserved &&
-          count <= 256 &&
-          to < end &&
-          count < this.#rowsNeeded()
-        ) {
-          // Sparse pushed-predicate matches: coalesce consecutive windows inside the same group
-          // into one gather batch so selective scans avoid emitting many tiny batches, falling
-          // back to the first window if a tight budget refuses multi-window pages.
-          const firstTo = to;
-          const firstCount = count;
-          this.#pending.set(positions.subarray(0, count));
-          let totalCount = count;
-          let coalescedTo = to;
-          let expanded = false;
-          const cap = Math.min(BATCH_ROWS, this.#rowsNeeded());
-          try {
-            while (
-              totalCount <= 256 &&
-              totalCount < cap &&
-              coalescedTo < end &&
-              !this.#clock.due(this.#interval)
-            ) {
-              const nextFrom = coalescedTo;
-              const nextTo = Math.min(nextFrom + BATCH_ROWS, end);
-              let nextCount: number;
-              let nextAll = false;
-              if (group.deletions !== null) {
-                group.deletions.liveRows(nextFrom, nextTo - nextFrom, null, this.#live);
-                nextCount = this.#live.count;
-                for (let k = 0; k < nextCount; k++)
-                  positions[k] = nextFrom + (this.#live.rows[k] ?? 0);
-              } else {
-                nextCount = nextTo - nextFrom;
-                nextAll = true;
-              }
-              expanded = true;
-              for (const pushed of group.pushed) {
-                if (nextCount === 0) break;
-                if (pushed === ALWAYS) continue;
-                if (nextAll) {
-                  yield* this.#wait(pushed.prepare(nextFrom, nextTo));
-                  nextCount = pushed.select(nextFrom, nextTo, positions);
-                  nextAll = false;
-                } else {
-                  yield* this.#wait(pushed.prepareRows(positions, nextCount));
-                  nextCount = pushed.refine(positions, nextCount);
-                }
-              }
-              if (totalCount + nextCount > BATCH_ROWS) break;
-              if (nextCount > 0) {
-                if (nextAll) {
-                  for (let k = 0; k < nextCount; k++) this.#pending[totalCount + k] = nextFrom + k;
-                } else {
-                  this.#pending.set(positions.subarray(0, nextCount), totalCount);
-                }
-                totalCount += nextCount;
-              }
-              coalescedTo = nextTo;
-              group.from = coalescedTo;
-            }
-            group.pendingAll = false;
-            group.pendingCount = totalCount;
-            group.pendingFrom = from;
-            group.pendingTo = coalescedTo;
-            group.fresh = true;
-            const item = yield* this.#emitPositions(group, from, coalescedTo);
-            if (item !== null) return item;
-          } catch (error) {
-            if (
-              !(
-                error instanceof Error &&
-                "code" in error &&
-                (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
-              ) ||
-              !expanded
-            )
-              throw error;
-            for (const column of group.columns) column.pages?.release();
-            group.releasedThrough.fill(0);
-            group.releaseAt.fill(-1);
-            group.from = firstTo;
-            group.pendingAll = false;
-            group.pendingCount = firstCount;
-            group.pendingFrom = from;
-            group.pendingTo = firstTo;
-            group.fresh = true;
-            const item = yield* this.#emitPositions(group, from, firstTo);
-            if (item !== null) return item;
-          }
-          this.#endBorrow();
         } else {
-          this.#pending.set(positions.subarray(0, count));
-          group.pendingAll = false;
-          group.pendingCount = count;
-          group.pendingFrom = from;
-          group.pendingTo = to;
-          group.fresh = true;
-          const item = yield* this.#emitPositions(group, from, to);
-          if (item !== null) return item;
-          // Rejected by the residual: its working set ends here (no borrow will end it).
-          this.#endBorrow();
+          let canCoalesce =
+            this.#residual === null &&
+            group.deferred.length === 0 &&
+            group.pushed.length > 0 &&
+            !group.anyLarge &&
+            this.#options.locatorRun === undefined &&
+            this.emitReserved === TableScan.prototype.emitReserved &&
+            count <= 256 &&
+            to < end &&
+            count < this.#rowsNeeded();
+          if (canCoalesce && !group.allOpen) {
+            yield* this.#ensureColumnsOpen(group, this.#all);
+            canCoalesce = !group.anyLarge;
+          }
+          if (canCoalesce) {
+            // Sparse pushed-predicate matches: coalesce consecutive windows inside the same group
+            // into one gather batch so selective scans avoid emitting many tiny batches, falling
+            // back to the first window if a tight budget refuses multi-window pages.
+            const firstTo = to;
+            const firstCount = count;
+            this.#pending.set(positions.subarray(0, count));
+            let totalCount = count;
+            let coalescedTo = to;
+            let expanded = false;
+            const cap = Math.min(BATCH_ROWS, this.#rowsNeeded());
+            try {
+              while (
+                totalCount <= 256 &&
+                totalCount < cap &&
+                coalescedTo < end &&
+                !this.#clock.due(this.#interval)
+              ) {
+                const nextFrom = coalescedTo;
+                const nextTo = Math.min(nextFrom + BATCH_ROWS, end);
+                let nextCount: number;
+                let nextAll = false;
+                if (group.deletions !== null) {
+                  group.deletions.liveRows(nextFrom, nextTo - nextFrom, null, this.#live);
+                  nextCount = this.#live.count;
+                  for (let k = 0; k < nextCount; k++)
+                    positions[k] = nextFrom + (this.#live.rows[k] ?? 0);
+                } else {
+                  nextCount = nextTo - nextFrom;
+                  nextAll = true;
+                }
+                expanded = true;
+                for (const pushed of group.pushed) {
+                  if (nextCount === 0) break;
+                  if (pushed === ALWAYS) continue;
+                  if (nextAll) {
+                    yield* this.#wait(pushed.prepare(nextFrom, nextTo));
+                    nextCount = pushed.select(nextFrom, nextTo, positions);
+                    nextAll = false;
+                  } else {
+                    yield* this.#wait(pushed.prepareRows(positions, nextCount));
+                    nextCount = pushed.refine(positions, nextCount);
+                  }
+                }
+                if (totalCount + nextCount > BATCH_ROWS) break;
+                if (nextCount > 0) {
+                  if (nextAll) {
+                    for (let k = 0; k < nextCount; k++)
+                      this.#pending[totalCount + k] = nextFrom + k;
+                  } else {
+                    this.#pending.set(positions.subarray(0, nextCount), totalCount);
+                  }
+                  totalCount += nextCount;
+                }
+                coalescedTo = nextTo;
+                group.from = coalescedTo;
+              }
+              group.pendingAll = false;
+              group.pendingCount = totalCount;
+              group.pendingFrom = from;
+              group.pendingTo = coalescedTo;
+              group.fresh = true;
+              const item = yield* this.#emitPositions(group, from, coalescedTo);
+              if (item !== null) return item;
+            } catch (error) {
+              if (
+                !(
+                  error instanceof Error &&
+                  "code" in error &&
+                  (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
+                ) ||
+                !expanded
+              )
+                throw error;
+              for (const column of group.columns) column.pages?.release();
+              group.releasedThrough.fill(0);
+              group.releaseAt.fill(-1);
+              group.from = firstTo;
+              group.pendingAll = false;
+              group.pendingCount = firstCount;
+              group.pendingFrom = from;
+              group.pendingTo = firstTo;
+              group.fresh = true;
+              const item = yield* this.#emitPositions(group, from, firstTo);
+              if (item !== null) return item;
+            }
+            this.#endBorrow();
+          } else {
+            this.#pending.set(positions.subarray(0, count));
+            group.pendingAll = false;
+            group.pendingCount = count;
+            group.pendingFrom = from;
+            group.pendingTo = to;
+            group.fresh = true;
+            const item = yield* this.#emitPositions(group, from, to);
+            if (item !== null) return item;
+            // Rejected by the residual: its working set ends here (no borrow will end it).
+            this.#endBorrow();
+          }
         }
       } else if (group.anyLarge) {
         for (const column of group.columns) if (column.hasLarge) column.pages?.releaseValues();
@@ -1795,16 +1906,17 @@ export class TableScan implements BatchSource {
 
   /** Loads the pages of every output column that `spec` touches (sizing and decoding read them). */
   *#loadPages(group: OpenGroup, spec: DecodeSpec): Step<void> {
+    yield* this.#loadPagesFor(group, spec, this.#all);
+  }
+
+  /** Loads the pages of `cols` that `spec` touches, coalescing gathers via `loadTogether` when available. */
+  *#loadPagesFor(group: OpenGroup, spec: DecodeSpec, cols: readonly number[]): Step<void> {
     if (group.windowRows > 0 && "from" in spec && spec.to <= group.windowEnd) return;
-    if (
-      this.#options.reads.loadTogether !== undefined &&
-      group.columns.length > 1 &&
-      !("from" in spec)
-    ) {
+    if (this.#options.reads.loadTogether !== undefined && cols.length > 1 && !("from" in spec)) {
       const loads: Array<{ reader: ChunkPages; pages: number[] }> = [];
-      for (const column of group.columns) {
-        const pages = column.pages;
-        if (pages === null) continue;
+      for (const c of cols) {
+        const pages = group.columns[c]?.pages;
+        if (pages === null || pages === undefined) continue;
         const needed = pages.pagesForRows(spec.rows, 0, spec.count);
         let missing: number[] | null = null;
         for (const p of needed) {
@@ -1822,9 +1934,9 @@ export class TableScan implements BatchSource {
       }
       return;
     }
-    for (const column of group.columns) {
-      const pages = column.pages;
-      if (pages === null) continue;
+    for (const c of cols) {
+      const pages = group.columns[c]?.pages;
+      if (pages === null || pages === undefined) continue;
       if ("from" in spec) {
         const [first, end] = pages.pagesInRange(spec.from, spec.to);
         if (end <= first) continue;
@@ -2256,6 +2368,142 @@ export class TableScan implements BatchSource {
     }
   }
 
+  /** Decoded output bytes for a subset of columns (non-owned, no locators). */
+  #bytesForCols(group: OpenGroup, spec: DecodeSpec, cols: readonly number[]): number {
+    let colBytes = 0;
+    const targets = this.#targets;
+    for (const c of cols) {
+      const pages = group.columns[c]?.pages;
+      if (pages === null || pages === undefined) continue;
+      colBytes += at(targets, c).outputBytes(pages, spec, true, false, undefined);
+    }
+    return colBytes;
+  }
+
+  /** Reserves the working set for decoding `cols` at `spec` (non-owned path). */
+  #prepayCols(group: OpenGroup, spec: DecodeSpec, cols: readonly number[]): boolean {
+    let need = 0;
+    const targets = this.#targets;
+    for (const c of cols) {
+      const col = group.columns[c];
+      const pages = col?.pages;
+      if (col === undefined || pages === null || pages === undefined) continue;
+      need += at(targets, c).growthFor(pages, spec);
+      if (col.hasLarge) {
+        need +=
+          "from" in spec
+            ? pages.largeValueBytes(spec.from, spec.to)
+            : pages.largeValueBytesOf(spec.rows, 0, spec.count);
+      }
+    }
+    return this.#memory.prepay(need);
+  }
+
+  /**
+   * Dense residual late materialization: decode only `#residualColList` for `[from, to)`, run
+   * `#residual`, and skip or sparsely gather `#nonResidualColList` when few rows survive.
+   * Returns `{ done: true, item }` if handled (including 0-survivor null), or `{ done: false }`
+   * to continue with the caller's normal path.
+   */
+  *#tryDenseResidualLate(
+    group: OpenGroup,
+    from: number,
+    to: number,
+    owned?: OwnedColumn[],
+  ): Step<{ done: true; item: SourceItem | null } | { done: false }> {
+    const span = to - from;
+    const count = group.pendingCount;
+    const positions = this.#pending;
+    const resCols = this.#residualColList;
+    const otherCols = this.#nonResidualColList;
+    yield* this.#ensureColumnsOpen(group, resCols);
+    yield* this.#loadPagesFor(group, { from, to }, resCols);
+    if (
+      this.#bytesForCols(group, { from, to }, resCols) > this.#target ||
+      !this.#prepayCols(group, { from, to }, resCols)
+    ) {
+      return { done: false };
+    }
+    const columns: Vector[] = new Array<Vector>(this.#defs.length).fill(this.#placeholder);
+    yield* this.#decode(group, { from, to }, resCols, columns, undefined, true);
+    let selection: Selection | null = null;
+    if (count < span) {
+      const s = this.#selection;
+      for (let k = 0; k < count; k++) s.rows[k] = (positions[k] ?? 0) - from;
+      s.count = count;
+      selection = s;
+    }
+    const rows = yield* this.#selectResidual({ length: span, columns, selection });
+    this.stats.residualBatches += 1;
+    group.pendingCount = 0;
+    group.pendingAll = false;
+    group.pendingFiltered = false;
+    if (rows.count === 0) return { done: true, item: null };
+    yield* this.#ensureColumnsOpen(group, this.#all);
+    if (rows.count < span * DENSE_SELECTION) {
+      if (group.anyLarge) {
+        for (const c of resCols) {
+          const col = at(group.columns, c);
+          if (col.hasLarge) col.pages?.releaseValues();
+        }
+      }
+      const kept = rows.count;
+      const survivors = this.#survivors;
+      for (let k = 0; k < kept; k++) survivors[k] = from + (rows.rows[k] ?? 0);
+      const spec = specForRows(survivors, kept);
+      yield* this.#loadPagesFor(group, spec, otherCols);
+      if (this.#bytesFor(group, spec) <= this.#target && (yield* this.#prepay(group, spec))) {
+        yield* this.#decode(group, spec, this.#all, columns, owned, true);
+        this.stats.gatherBatches += 1;
+        return {
+          done: true,
+          item: {
+            batch: this.#withLocators(
+              { length: kept, columns, selection: null },
+              group,
+              (k) => survivors[k] ?? 0,
+            ),
+          },
+        };
+      }
+      positions.set(survivors.subarray(0, kept));
+      group.pendingCount = kept;
+      group.pendingAll = false;
+      group.pendingFiltered = true;
+      return { done: false };
+    }
+    yield* this.#loadPagesFor(group, { from, to }, otherCols);
+    if (
+      this.#bytesFor(group, { from, to }) <= this.#target &&
+      this.#prepayCols(group, { from, to }, otherCols)
+    ) {
+      yield* this.#decode(group, { from, to }, otherCols, columns, owned, true);
+      this.stats.denseBatches += 1;
+      return {
+        done: true,
+        item: {
+          batch: this.#withLocators(
+            { length: span, columns, selection: rows.count === span ? null : rows },
+            group,
+            (k) => from + k,
+          ),
+        },
+      };
+    }
+    if (group.anyLarge) {
+      for (const c of resCols) {
+        const col = at(group.columns, c);
+        if (col.hasLarge) col.pages?.releaseValues();
+      }
+    }
+    const kept = rows.count;
+    for (let k = 0; k < kept; k++) positions[k] = from + (rows.rows[k] ?? 0);
+    group.pendingCount = kept;
+    group.pendingAll = false;
+    group.pendingFiltered = true;
+    return { done: false };
+  }
+
   protected *emitReserved(
     group: OpenGroup,
     from: number,
@@ -2264,13 +2512,31 @@ export class TableScan implements BatchSource {
   ): Step<SourceItem | null> {
     const span = to - from;
     const all = this.#all;
-    const count = group.pendingCount;
     const positions = this.#pending;
     // Dense when enough of the range is selected and the whole range fits the byte target.
     const fresh = group.fresh;
     group.fresh = false;
     const wanted = this.#rowsNeeded();
-    let dense = fresh && span <= BATCH_ROWS && count >= span * DENSE_SELECTION && count <= wanted;
+    let dense =
+      fresh &&
+      span <= BATCH_ROWS &&
+      group.pendingCount >= span * DENSE_SELECTION &&
+      group.pendingCount <= wanted;
+    if (
+      dense &&
+      this.#options.pushdown !== false &&
+      this.#residual !== null &&
+      group.deferred.length === 0 &&
+      !group.owned &&
+      this.#residualColList.length > 0 &&
+      this.#nonResidualColList.length > 0
+    ) {
+      const late = yield* this.#tryDenseResidualLate(group, from, to, owned);
+      if (late.done) return late.item;
+      dense = false;
+    }
+    const count = group.pendingCount;
+    yield* this.#ensureColumnsOpen(group, all);
     if (dense) {
       // Sizing reads page headers: the range's pages first (no values yet).
       yield* this.#loadPages(group, { from, to });
@@ -2308,7 +2574,8 @@ export class TableScan implements BatchSource {
       return { batch: this.#withLocators(batch, group, (k) => from + k) };
     }
     this.#ensurePending(group);
-    const hasFilter = this.#residual !== null || group.deferred.length > 0;
+    const hasFilter =
+      !group.pendingFiltered && (this.#residual !== null || group.deferred.length > 0);
     let take = !hasFilter ? Math.min(count, wanted) : count;
     yield* this.#loadPages(group, specForRows(positions, take));
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
@@ -2354,6 +2621,7 @@ export class TableScan implements BatchSource {
     // Consume the taken positions; keep the rest for the next batch.
     positions.copyWithin(0, consumed, count);
     group.pendingCount = count - consumed;
+    if (group.pendingCount === 0) group.pendingFiltered = false;
     if (kept === 0) return null;
     yield* this.#decode(group, specForRows(survivors, kept), all, columns, owned, true);
     this.stats.gatherBatches += 1;
@@ -2374,13 +2642,31 @@ export class TableScan implements BatchSource {
   ): Step<SourceItem | null> {
     const span = to - from;
     const all = this.#all;
-    const count = group.pendingCount;
     const positions = this.#pending;
     // Dense when enough of the range is selected and the whole range fits the byte target.
     const fresh = group.fresh;
     group.fresh = false;
     const wanted = this.#rowsNeeded();
-    let dense = fresh && span <= BATCH_ROWS && count >= span * DENSE_SELECTION && count <= wanted;
+    let dense =
+      fresh &&
+      span <= BATCH_ROWS &&
+      group.pendingCount >= span * DENSE_SELECTION &&
+      group.pendingCount <= wanted;
+    if (
+      dense &&
+      this.#options.pushdown !== false &&
+      this.#residual !== null &&
+      group.deferred.length === 0 &&
+      !group.owned &&
+      this.#residualColList.length > 0 &&
+      this.#nonResidualColList.length > 0
+    ) {
+      const late = yield* this.#tryDenseResidualLate(group, from, to, owned);
+      if (late.done) return late.item;
+      dense = false;
+    }
+    const count = group.pendingCount;
+    yield* this.#ensureColumnsOpen(group, all);
     if (dense) {
       // Sizing reads page headers: the range's pages first (no values yet).
       yield* this.#loadPages(group, { from, to });
@@ -2430,7 +2716,8 @@ export class TableScan implements BatchSource {
       return { batch: this.#withLocators(batch, group, (k) => from + k) };
     }
     this.#ensurePending(group);
-    const hasFilter = this.#residual !== null || group.deferred.length > 0;
+    const hasFilter =
+      !group.pendingFiltered && (this.#residual !== null || group.deferred.length > 0);
     let take = !hasFilter ? Math.min(count, wanted) : count;
     yield* this.#loadPages(group, specForRows(positions, take));
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
@@ -2476,6 +2763,7 @@ export class TableScan implements BatchSource {
     // Consume the taken positions; keep the rest for the next batch.
     positions.copyWithin(0, consumed, count);
     group.pendingCount = count - consumed;
+    if (group.pendingCount === 0) group.pendingFiltered = false;
     if (kept === 0) return null;
     if (this.#consumePages(group, survivors, kept)) {
       this.stats.gatherBatches++;
@@ -2631,6 +2919,44 @@ const ALWAYS: PushedColumn = {
 function nullOf(type: PhysicalType): FlatVector {
   const flat = allocateFlat(type, 1);
   return { ...flat, length: 1, validity: new Uint32Array(1) };
+}
+
+function exprMayBeVolatile(expr: ScalarExpr): boolean {
+  switch (expr.op) {
+    case "column":
+    case "literal":
+    case "param":
+      return false;
+    case "cast":
+      return exprMayBeVolatile(expr.input);
+    case "compare":
+    case "distinctFrom":
+      return exprMayBeVolatile(expr.left) || exprMayBeVolatile(expr.right);
+    case "and":
+    case "or":
+      return expr.args.some(exprMayBeVolatile);
+    case "call":
+      return (
+        VOLATILE_FUNCTIONS.has(expr.fn) ||
+        expr.fn === "currval" ||
+        expr.fn === "lastval" ||
+        expr.fn === "setval" ||
+        expr.fn === "clock_timestamp" ||
+        expr.args.some(exprMayBeVolatile)
+      );
+    case "not":
+    case "isNull":
+      return exprMayBeVolatile(expr.arg);
+    case "case":
+      return (
+        expr.branches.some((b) => exprMayBeVolatile(b.when) || exprMayBeVolatile(b.then)) ||
+        (expr.otherwise !== null && exprMayBeVolatile(expr.otherwise))
+      );
+    case "inList":
+      return exprMayBeVolatile(expr.arg) || expr.list.some(exprMayBeVolatile);
+    case "like":
+      return exprMayBeVolatile(expr.arg) || exprMayBeVolatile(expr.pattern);
+  }
 }
 
 /** Output columns an expression reads. */

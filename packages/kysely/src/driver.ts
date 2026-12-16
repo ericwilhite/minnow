@@ -51,6 +51,21 @@ function buildDecoders(
   });
 }
 
+/** An own enumerable data property, as an object literal makes it. Assignment is that for every
+ * name but `__proto__`, whose assignment would set the prototype instead. */
+function setField(row: Record<string, unknown>, name: string, value: unknown): void {
+  if (name === "__proto__") {
+    Object.defineProperty(row, name, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  } else {
+    row[name] = value;
+  }
+}
+
 /** Rows as the dialect hands them to Kysely: domain values decoded per `resultDecoding`. */
 export function decodedRows<R>(
   rows: ReadonlyArray<Record<string, Value>>,
@@ -76,12 +91,7 @@ export function decodedRows<R>(
       const after = decode(before);
       if (after === before) continue;
       if (decoded === row) decoded = { ...row };
-      Object.defineProperty(decoded, name, {
-        value: after,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
+      setField(decoded, name, after);
     }
     return decoded as R;
   });
@@ -95,18 +105,14 @@ export function decodeResultRows<R>(result: Result, decoding: MinnowResultDecodi
   if (decoders.every((decoder) => decoder === undefined)) {
     return result.rows() as unknown as R[];
   }
+  const names = result.columns.map((column) => column.name);
   return result.tuples().map((tuple) => {
     const row: Record<string, unknown> = {};
-    for (const [index, column] of result.columns.entries()) {
+    names.forEach((name, index) => {
       const value = tuple[index] ?? null;
       const decode = decoders[index];
-      Object.defineProperty(row, column.name, {
-        value: decode === undefined ? value : decode(value),
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
-    }
+      setField(row, name, decode === undefined ? value : decode(value));
+    });
     return row as R;
   });
 }

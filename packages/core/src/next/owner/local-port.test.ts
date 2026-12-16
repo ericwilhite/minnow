@@ -1,0 +1,232 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { LOCAL_BURST_MS, createLocalChannel } from "./local-port.js";
+
+/** `ArrayBuffer.prototype.detached` (ES2024; the project's lib is older). */
+function detached(buffer: ArrayBufferLike): boolean {
+  return (buffer as { detached?: boolean }).detached === true;
+}
+
+/** The local channel keeps what the protocol relies on from a MessagePort (HTML "Channel messaging"). */
+
+function collect(port: { onmessage: ((event: MessageEvent) => void) | null }): unknown[] {
+  const seen: unknown[] = [];
+  port.onmessage = (event) => seen.push(event.data);
+  return seen;
+}
+
+/** Lets every queued local delivery run (one real task is more than enough once idle). */
+function settle(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+it("delivers later, never inside postMessage, in post order across both directions", async () => {
+  const { port1, port2 } = createLocalChannel();
+  const order: string[] = [];
+  port1.onmessage = (event) => order.push(`1:${String(event.data)}`);
+  port2.onmessage = (event) => {
+    order.push(`2:${String(event.data)}`);
+    if (event.data === "a") port2.postMessage("reply");
+  };
+  port1.postMessage("a");
+  port2.postMessage("x");
+  port1.postMessage("b");
+  expect(order).toEqual([]);
+  await settle();
+  expect(order).toEqual(["2:a", "1:x", "2:b", "1:reply"]);
+});
+
+it("queues the next delivery behind the microtasks the previous handler started", async () => {
+  const { port1, port2 } = createLocalChannel();
+  const order: string[] = [];
+  port2.onmessage = (event) => {
+    order.push(String(event.data));
+    void Promise.resolve().then(() => order.push(`after ${String(event.data)}`));
+  };
+  port1.postMessage("a");
+  port1.postMessage("b");
+  await settle();
+  expect(order).toEqual(["a", "after a", "b", "after b"]);
+});
+
+it("copies messages: neither side sees the other's later changes", async () => {
+  const { port1, port2 } = createLocalChannel();
+  const seen = collect(port2);
+  const message = { list: [1, 2], bytes: new Uint8Array([1]) };
+  port1.postMessage(message);
+  message.list.push(3);
+  message.bytes[0] = 9;
+  await settle();
+  expect(seen).toEqual([{ list: [1, 2], bytes: new Uint8Array([1]) }]);
+  expect(seen[0]).not.toBe(message);
+});
+
+it("detaches transferred buffers from the sender", async () => {
+  const { port1, port2 } = createLocalChannel();
+  const seen = collect(port2);
+  const values = new Float64Array([1.5, 2.5]);
+  port1.postMessage({ values }, [values.buffer]);
+  expect(detached(values.buffer)).toBe(true);
+  await settle();
+  expect([...(seen[0] as { values: Float64Array }).values]).toEqual([1.5, 2.5]);
+});
+
+it("throws an uncloneable message from postMessage and sends nothing", async () => {
+  const { port1, port2 } = createLocalChannel();
+  const seen = collect(port2);
+  expect(() => {
+    port1.postMessage({ f: () => 1 });
+  }).toThrow(expect.objectContaining({ name: "DataCloneError" }));
+  await settle();
+  expect(seen).toEqual([]);
+});
+
+it("close drops the closed port's deliveries but delivers what it posted before", async () => {
+  const { port1, port2 } = createLocalChannel();
+  const atOne = collect(port1);
+  const atTwo = collect(port2);
+  port2.postMessage("to one, dropped");
+  port1.postMessage("bye");
+  port1.close();
+  port1.postMessage("after close");
+  port2.postMessage("to closed");
+  await settle();
+  expect(atOne).toEqual([]);
+  expect(atTwo).toEqual(["bye"]);
+});
+
+it("holds messages posted before onmessage is first set, as a real MessagePort does", async () => {
+  // The authority: a real channel's port queues until its onmessage starts it.
+  const real = new MessageChannel();
+  const local = createLocalChannel();
+  const seen = { real: [] as unknown[], local: [] as unknown[] };
+  /** Posts to both channels' first ports. */
+  const post = (message: string) => {
+    real.port1.postMessage(message);
+    local.port1.postMessage(message);
+  };
+  try {
+    post("a");
+    post("b");
+    await settle();
+    expect(seen).toEqual({ real: [], local: [] });
+    real.port2.onmessage = (event) => seen.real.push(event.data);
+    local.port2.onmessage = (event) => seen.local.push(event.data);
+    post("c");
+    await settle();
+    expect(seen.local).toEqual(["a", "b", "c"]);
+    expect(seen.real).toEqual(seen.local);
+  } finally {
+    real.port1.close();
+    real.port2.close();
+  }
+});
+
+it("queues held messages behind those already waiting, and drops them if closed first", async () => {
+  const first = createLocalChannel();
+  const second = createLocalChannel();
+  const closed = createLocalChannel();
+  const order: string[] = [];
+  first.port2.onmessage = (event) => {
+    order.push(String(event.data));
+    // Started inside a delivery: its held message goes behind "first 2", queued before it.
+    if (event.data === "first 1") second.port2.onmessage = (next) => order.push(String(next.data));
+  };
+  second.port1.postMessage("second, held");
+  closed.port1.postMessage("never delivered");
+  first.port1.postMessage("first 1");
+  first.port1.postMessage("first 2");
+  closed.port2.close();
+  const late: unknown[] = [];
+  closed.port2.onmessage = (event) => late.push(event.data);
+  await settle();
+  expect(order).toEqual(["first 1", "first 2", "second, held"]);
+  expect(late).toEqual([]);
+  // Once started, a null onmessage drops what arrives (a real port dispatches to no listener).
+  second.port2.onmessage = null;
+  second.port1.postMessage("dropped");
+  await settle();
+  second.port2.onmessage = (event) => order.push(String(event.data));
+  second.port1.postMessage("after");
+  await settle();
+  expect(order).toEqual(["first 1", "first 2", "second, held", "after"]);
+});
+
+it("reports a throwing handler and still delivers the next message", async () => {
+  const reported: unknown[] = [];
+  vi.stubGlobal("reportError", (error: unknown) => reported.push(error));
+  const { port1, port2 } = createLocalChannel();
+  const seen: unknown[] = [];
+  port2.onmessage = (event) => {
+    seen.push(event.data);
+    if (event.data === "boom") throw new Error("handler failed");
+  };
+  port1.postMessage("boom");
+  port1.postMessage("next");
+  await settle();
+  expect(seen).toEqual(["boom", "next"]);
+  expect(reported).toEqual([new Error("handler failed")]);
+});
+
+it("yields to a real task once a burst of round trips has run its budget", async () => {
+  const { port1, port2 } = createLocalChannel();
+  port2.onmessage = (event) => {
+    port2.postMessage(event.data);
+  };
+  let timerRan = false;
+  let roundTrips = 0;
+  let sawTimer = -1;
+  const started = performance.now();
+  await new Promise<void>((resolve) => {
+    port1.onmessage = () => {
+      roundTrips++;
+      if (timerRan && sawTimer < 0) sawTimer = roundTrips;
+      // Ping-pong until the timer has run, or long past the budget if it never does.
+      if ((timerRan && roundTrips > sawTimer) || performance.now() - started > 20 * LOCAL_BURST_MS)
+        resolve();
+      else port1.postMessage("ping");
+    };
+    setTimeout(() => {
+      timerRan = true;
+    }, 0);
+    port1.postMessage("ping");
+  });
+  // An endless microtask chain would have starved the timer; a burst gives way to it.
+  expect(timerRan).toBe(true);
+  expect(sawTimer).toBeGreaterThan(1);
+  expect(performance.now() - started).toBeLessThan(20 * LOCAL_BURST_MS);
+});
+
+it("answers under fake timers and leaves no fake timer behind", async () => {
+  const { port1, port2 } = createLocalChannel();
+  port2.onmessage = (event) => {
+    port2.postMessage(event.data);
+  };
+  const pingPong = (count: number) =>
+    new Promise<void>((resolve) => {
+      let roundTrips = 0;
+      port1.onmessage = () => {
+        if (++roundTrips >= count) resolve();
+        else port1.postMessage("ping");
+      };
+      port1.postMessage("ping");
+    });
+  vi.useFakeTimers();
+  try {
+    const before = vi.getTimerCount();
+    const started = Date.now();
+    // A short burst: its end is marked in a later task, which is not a (faked) global timer.
+    await pingPong(10);
+    expect(vi.getTimerCount()).toBe(before);
+    // Far past a burst's budget (about 4 ms): deliveries that wait for a real task still get it
+    // with the timers faked and never advanced.
+    await pingPong(20_000);
+    expect(vi.getTimerCount()).toBe(before);
+    expect(Date.now()).toBe(started);
+  } finally {
+    vi.useRealTimers();
+  }
+});

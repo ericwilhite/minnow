@@ -65,9 +65,9 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 | `db.prepare(sql, options?)`                                         | Compiles a statement once for repeated `.query()` / `.execute()` / `.cursor()` calls.      |
 | `db.transaction(body, { readOnly?, signal? })`                      | Runs `body(tx)` atomically on a dedicated session; commits on return, rolls back on throw. |
 | `db.insert(table, rows, { ignoreConflicts?, returning?, signal? })` | Typed batch insert (`Record<string, Param>[]` or `ColumnarInput`).                         |
-| `db.upsert(table, rows, { conflictWhere?, returning?, signal? })`   | Typed batch upsert by primary key with optional existing-row `conflictWhere` guard.        |
-| `db.update(table, rows, { returning?, signal? })`                   | Typed partial batch update by primary key.                                                 |
-| `db.delete(table, rows, { returning?, signal? })`                   | Typed batch delete by primary key.                                                         |
+| `db.upsert(table, rows, { conflictWhere?, returning?, signal? })`   | Typed batch upsert by primary key (rows or `ColumnarInput`); optional `conflictWhere`.     |
+| `db.update(table, rows, { returning?, signal? })`                   | Typed partial update by primary key (rows or `ColumnarInput`: key plus columns to set).    |
+| `db.delete(table, rows, { returning?, signal? })`                   | Typed batch delete by primary key (rows or `ColumnarInput` holding only the key).          |
 
 ### Live queries, schemas, diagnostics & snapshots
 

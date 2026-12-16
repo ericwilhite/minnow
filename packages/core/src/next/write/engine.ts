@@ -249,7 +249,7 @@ import {
   COMMIT_BUFFER_OVERHEAD,
 } from "./commit-buffers.js";
 import { ByteWindow } from "./window.js";
-import { sortDeleteOrder, streamBody } from "./stream-body.js";
+import { prepareStreamPlan, sortDeleteOrder, streamBody } from "./stream-body.js";
 import { MemtableMemoryError } from "./bytes.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { ByteWriter } from "./bytes.js";
@@ -6396,23 +6396,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let orderBytes: Uint8Array | null = null;
     let loan: Loan | null = null;
     try {
+      const plan = await prepareStreamPlan(tx, staged, () => this.#check());
       let deletes = 0;
       let unordered = false;
-      let previousRow = -Infinity;
-      // Deletes a later TRUNCATE in this transaction discarded are not in the body.
-      const discarded = tx.discardedByTruncate();
-      for (let k = 0; k < tx.undo.length; k++) {
-        if ((k & 1023) === 0) {
-          this.#check();
-          if (taskClock.due()) await yieldTask();
+      for (const effect of plan.effects) {
+        if (effect.kind === "deletes") {
+          deletes += effect.count;
+          if (!effect.ordered) unordered = true;
         }
-        const entry = need(tx.undo[k]);
-        if ((entry.kind === "memDelete" || entry.kind === "groupDelete") && !discarded(k)) {
-          deletes++;
-          unordered ||= entry.rowId < previousRow;
-          previousRow = entry.rowId;
-        }
-        if (entry.kind === "catalog") previousRow = -Infinity;
       }
       let order: Int32Array | undefined;
       if (
@@ -6425,10 +6416,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#check();
         orderBytes = this.#commitBuffers.create(deletes * 4);
         order = new Int32Array(orderBytes.buffer);
-        await sortDeleteOrder(tx, staged, order, () => this.#check());
+        await sortDeleteOrder(tx, staged, order, () => this.#check(), plan);
       }
       const counter = new ByteWindow(scratch.subarray(0, 0), 0, scratch);
-      const effectCount = await streamBody(tx, request, staged, counter, () => this.#check());
+      const effectCount = await streamBody(
+        tx,
+        request,
+        staged,
+        counter,
+        () => this.#check(),
+        undefined,
+        plan,
+      );
       if (effectCount === 0) {
         this.release(tx);
         this.#afterAppend();
@@ -6446,6 +6445,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             new ByteWindow(body, offset, scratch),
             () => this.#check(),
             order,
+            plan,
           );
         },
         tx.ftsEffect === null ? undefined : (last) => this.#sealFtsClaim(tx, last),
@@ -6920,16 +6920,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let buffer = new Uint8Array(0);
     let bufferCharged = 0;
     let firstError: string | null = null;
-    const ensureBuffer = async (size: number): Promise<void> => {
-      if (size <= buffer.length) return;
-      const needed = size - bufferCharged;
-      await this.#runWithCheckBudget(
+    const allocCheck = (bytes: number): Promise<void> =>
+      this.#runWithCheckBudget(
         checkGrant,
         (budget) => {
-          if (!budget.allocate(needed)) throw new ReadDeniedError(needed);
+          if (!budget.allocate(bytes)) throw new ReadDeniedError(bytes);
         },
         signal,
       );
+    const ensureBuffer = async (size: number): Promise<void> => {
+      if (size <= buffer.length) return;
+      const needed = size - bufferCharged;
+      await allocCheck(needed);
       bufferCharged += needed;
       buffer = new Uint8Array(size);
     };
@@ -7026,28 +7028,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
                   let rawPage: Uint8Array;
                   let pageCopyCharge = 0;
                   try {
-                    if ((page.encoding & PageEncoding.gzip) !== 0) {
-                      const rawLen = inflatedLength(pageBytes);
-                      await this.#runWithCheckBudget(
-                        checkGrant,
-                        (budget) => {
-                          if (!budget.allocate(rawLen)) throw new ReadDeniedError(rawLen);
-                        },
-                        signal,
-                      );
-                      pageCopyCharge = rawLen;
+                    const isGzip = (page.encoding & PageEncoding.gzip) !== 0;
+                    const rawLen = isGzip ? inflatedLength(pageBytes) : pageBytes.length;
+                    await allocCheck(rawLen);
+                    pageCopyCharge = rawLen;
+                    if (isGzip) {
                       rawPage = new Uint8Array(rawLen);
                       await inflateInto(pageBytes, rawPage);
                     } else {
-                      const rawLen = pageBytes.length;
-                      await this.#runWithCheckBudget(
-                        checkGrant,
-                        (budget) => {
-                          if (!budget.allocate(rawLen)) throw new ReadDeniedError(rawLen);
-                        },
-                        signal,
-                      );
-                      pageCopyCharge = rawLen;
                       rawPage = pageBytes.slice();
                     }
                     const view = parsePage(
@@ -8367,24 +8355,30 @@ export class WritePathImpl implements WritePath, EngineHooks {
         const rowless = new Map<Memtable, Map<number, RunRef[]>>();
         /** Staging ids whose staged memtables this flush folds into the table's groups. */
         const foldedStagings = new Set<number>();
+        const encodeMemtableRuns = async (
+          memtable: Memtable,
+          skipEmpty: boolean,
+        ): Promise<Map<number, RunRef[]>> => {
+          const runs = new Map<number, RunRef[]>();
+          for (const index of def.indexes) {
+            const delta = memtable.deltas.get(index.id);
+            if (delta === undefined || (skipEmpty && delta.entryCount === 0)) continue;
+            const run = await encodeDelta(
+              delta,
+              through,
+              null,
+              () => this.#check(),
+              this.#metadataBudget,
+              writer,
+              outputs,
+            );
+            if (run.length > 0) runs.set(index.id, run);
+          }
+          return runs;
+        };
         for (const memtable of set) {
           if (memtable.rowCount === 0) {
-            const runs = new Map<number, RunRef[]>();
-            for (const index of def.indexes) {
-              const delta = memtable.deltas.get(index.id);
-              if (delta === undefined || delta.entryCount === 0) continue;
-              const run = await encodeDelta(
-                delta,
-                through,
-                null,
-                () => this.#check(),
-                this.#metadataBudget,
-                writer,
-                outputs,
-              );
-              if (run.length === 0) continue;
-              runs.set(index.id, run);
-            }
+            const runs = await encodeMemtableRuns(memtable, true);
             if (runs.size > 0) rowless.set(memtable, runs);
             this.maintenance.rowlessRuns += runs.size;
             continue;
@@ -8421,22 +8415,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               liveRowCount: part.group.liveRowCount - deleted.length,
               deletions,
             };
-            const runs = new Map<number, RunRef[]>();
-            for (const index of def.indexes) {
-              const delta = memtable.deltas.get(index.id);
-              if (delta === undefined) continue;
-              const run = await encodeDelta(
-                delta,
-                through,
-                null,
-                () => this.#check(),
-                this.#metadataBudget,
-                writer,
-                outputs,
-              );
-              if (run.length === 0) continue;
-              runs.set(index.id, run);
-            }
+            const runs = await encodeMemtableRuns(memtable, false);
             // Staged runs of an index dropped since staging do not fold: they are retired here.
             const indexIds = new Set(def.indexes.map((index) => index.id));
             for (const [indexId, list] of part.runs)
@@ -8461,22 +8440,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             root: rootBlob,
             deletions,
           };
-          const runs = new Map<number, RunRef[]>();
-          for (const index of def.indexes) {
-            const delta = memtable.deltas.get(index.id);
-            if (delta === undefined) continue;
-            const run = await encodeDelta(
-              delta,
-              through,
-              null,
-              () => this.#check(),
-              this.#metadataBudget,
-              writer,
-              outputs,
-            );
-            if (run.length === 0) continue;
-            runs.set(index.id, run);
-          }
+          const runs = await encodeMemtableRuns(memtable, false);
           newGroups.push(group);
           published.set(memtable, { group, root: groupRoot, runs });
         }

@@ -20,8 +20,34 @@ export function need<T>(value: T | null | undefined): T {
 
 /** Exact private byte token (not UTF8 decoding), with bounded argument arity on every engine. */
 export function byteString(bytes: Uint8Array): string {
+  const len = bytes.length;
+  if (len === 9) {
+    return String.fromCharCode(
+      bytes[0] ?? 0,
+      bytes[1] ?? 0,
+      bytes[2] ?? 0,
+      bytes[3] ?? 0,
+      bytes[4] ?? 0,
+      bytes[5] ?? 0,
+      bytes[6] ?? 0,
+      bytes[7] ?? 0,
+      bytes[8] ?? 0,
+    );
+  }
+  if (len === 5) {
+    return String.fromCharCode(
+      bytes[0] ?? 0,
+      bytes[1] ?? 0,
+      bytes[2] ?? 0,
+      bytes[3] ?? 0,
+      bytes[4] ?? 0,
+    );
+  }
+  if (len <= 512) {
+    return Reflect.apply(String.fromCharCode, String, bytes) as string;
+  }
   let text = "";
-  for (let from = 0; from < bytes.length; from += 512)
+  for (let from = 0; from < len; from += 512)
     text += Reflect.apply(String.fromCharCode, String, bytes.subarray(from, from + 512)) as string;
   return text;
 }

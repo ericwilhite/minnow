@@ -726,6 +726,8 @@ const TIMESTAMP_LAST_DAY = 106_751_982;
 
 class DateToTimestamp extends CastNode {
   readonly #out: FlatVector;
+  readonly #constSafe: FlatVector;
+  readonly #constBig: FlatVector;
   constructor(type: PhysicalType, input: Compiled, arena: OutputArena) {
     super(type, input);
     arena.take(8 * arena.capacity);
@@ -739,8 +741,38 @@ class DateToTimestamp extends CastNode {
         values: { repr: "int64", values: new BigInt64Array(arena.capacity) },
       },
     };
+    this.#constSafe = {
+      form: "flat",
+      type,
+      length: 1,
+      validity: null,
+      data: { layout: "int64", values: { repr: "safe", values: new Float64Array(1) } },
+    };
+    this.#constBig = {
+      form: "flat",
+      type,
+      length: 1,
+      validity: null,
+      data: { layout: "int64", values: { repr: "int64", values: new BigInt64Array(1) } },
+    };
   }
   cast(value: Vector, rows: Uint16Array, count: number, length: number): Vector {
+    if (value.form === "constant" && count > 0) {
+      const days = value.value.data.layout === "i32" ? (value.value.data.values[0] ?? 0) : 0;
+      let micros: bigint;
+      if (days === DATE_POS_INFINITY) micros = TIMESTAMP_POS_INFINITY;
+      else if (days === DATE_NEG_INFINITY) micros = TIMESTAMP_NEG_INFINITY;
+      else if (days < TIMESTAMP_FIRST_DAY || days > TIMESTAMP_LAST_DAY)
+        throw new DatetimeOverflowError("date out of range for timestamp");
+      else micros = BigInt(days) * MICROS_PER_DAY_BIG;
+      const asNum = Number(micros);
+      if (Number.isSafeInteger(asNum) && BigInt(asNum) === micros) {
+        (this.#constSafe.data as { values: { values: Float64Array } }).values.values[0] = asNum;
+        return { form: "constant", type: this.type, length, value: this.#constSafe };
+      }
+      (this.#constBig.data as { values: { values: BigInt64Array } }).values.values[0] = micros;
+      return { form: "constant", type: this.type, length, value: this.#constBig };
+    }
     const out = ((this.#out.data as { values: Int64Values }).values as { values: BigInt64Array })
       .values;
     const read = readerOf(value);

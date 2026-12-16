@@ -235,14 +235,9 @@ export function ReadResults({
               cells: shown.map((column) => {
                 const measured = query.engines.find((entry) => entry.engine === column.engine);
                 // An unsupported query, or one whose answer did not match the oracle, has no
-                // number worth printing. Neither has a variant column for an engine without
-                // that layer — there is no result memo to report.
+                // number worth printing.
                 const usable = measured?.supported === true && measured.verified;
-                const ms = !usable
-                  ? null
-                  : column.variant === "cached"
-                    ? (measured.cachedMedianMs ?? null)
-                    : measured.medianMs;
+                const ms = usable ? measured.medianMs : null;
                 return {
                   id: column.id,
                   ms,
@@ -263,11 +258,7 @@ export function WriteResults({
   result: WriteSuiteResult;
   columns: readonly EngineChoice[];
 }) {
-  // Nothing caches a write and the write path is not measured through the client, so the
-  // variant columns would be stripes of dashes.
-  const shown = columns.filter(
-    (column) => column.variant === undefined && result.engines.includes(column.engine),
-  );
+  const shown = columns.filter((column) => result.engines.includes(column.engine));
   const batched = result.cases
     .flatMap((entry) => entry.engines.map((measured) => measured.batchSize ?? 1))
     .reduce((highest, size) => Math.max(highest, size), 1);
@@ -318,20 +309,16 @@ export function LiveResults({
   result: LiveSuiteResult;
   columns: readonly EngineChoice[];
 }) {
-  // Every live number already goes through the worker client — that is the path a notification
-  // takes — so the variant columns have nothing separate to show. Engines without a harness
-  // subscription driver report no number at all, and the table says so rather than
-  // printing a stripe of dashes against them.
+  // Every live number goes through the worker client, the path a notification takes. Engines
+  // without a harness subscription driver report no number at all, and the table says so rather
+  // than printing a stripe of dashes against them.
   const shown = columns.filter(
     (column) =>
-      column.variant === undefined &&
-      result.engines.includes(column.engine) &&
-      (result.supportedByEngine[column.engine] ?? 0) > 0,
+      result.engines.includes(column.engine) && (result.supportedByEngine[column.engine] ?? 0) > 0,
   );
   const missing = columns
     .filter(
       (column) =>
-        column.variant === undefined &&
         result.engines.includes(column.engine) &&
         (result.supportedByEngine[column.engine] ?? 0) === 0,
     )

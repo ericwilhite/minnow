@@ -9,10 +9,24 @@ import library from "./vite.library.config.ts";
 export default mergeConfig(
   library,
   defineConfig({
+    plugins: [
+      {
+        name: "minnow-next-owner-isolation",
+        configureServer(server) {
+          server.middlewares.use((_request, response, next) => {
+            response.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+            response.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+            response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+            next();
+          });
+        },
+      },
+    ],
     server: {
       headers: {
         "Cross-Origin-Opener-Policy": "same-origin",
         "Cross-Origin-Embedder-Policy": "require-corp",
+        "Cross-Origin-Resource-Policy": "same-origin",
       },
     },
   }),

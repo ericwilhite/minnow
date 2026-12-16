@@ -25,6 +25,7 @@
  * `NTH_LIMIT`. `streamable` names them; the operator refuses such a partition past its
  * resident limit.
  */
+import { isValidSlot, slotOf } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
 import { WindowFloat } from "./window-float.js";
 import { bigintBytes } from "../memory/governor.js";
@@ -214,14 +215,8 @@ function wide(x: { value: number; big: bigint | null }): boolean {
 }
 
 function numberAt(vector: Vector, row: number): { ok: boolean; value: number; big: bigint | null } {
-  const flat =
-    vector.form === "flat" ? vector : vector.form === "constant" ? vector.value : vector.dictionary;
-  const slot =
-    vector.form === "flat" ? row : vector.form === "constant" ? 0 : (vector.codes[row] ?? 0);
-  const validity = vector.form === "constant" ? vector.value.validity : vector.validity;
-  const r = vector.form === "constant" ? 0 : row;
-  if (validity !== null && ((validity[r >>> 5] ?? 0) & (1 << (r & 31))) === 0)
-    return { ok: false, value: 0, big: null };
+  if (!isValidSlot(vector, row)) return { ok: false, value: 0, big: null };
+  const [flat, slot] = slotOf(vector, row);
   const data = flat.data;
   switch (data.layout) {
     case "i32":

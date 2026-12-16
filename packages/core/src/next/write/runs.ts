@@ -564,9 +564,9 @@ export class RunEncoder {
     const data = need(this.#directData),
       positions = need(this.#directEntries);
     const header = 2 + count * 2;
-    const out = this.#output.create(header + this.#directBytes),
-      view = new DataView(out.buffer);
-    view.setUint16(0, count, true);
+    const out = this.#output.create(header + this.#directBytes);
+    out[0] = count & 0xff;
+    out[1] = (count >>> 8) & 0xff;
     const first = positions[0] ?? 0,
       firstStart = data.starts[first] ?? 0,
       firstEnd = data.ends[first] ?? 0;
@@ -582,29 +582,51 @@ export class RunEncoder {
       this.#scratch.release(this.#hashes);
       this.#hashes = grown;
     }
+    const arena = data.arena;
+    const starts = data.starts;
+    const ends = data.ends;
+    const heads = data.heads;
+    const rowIds = data.rowIds;
+    const dataHashes = data.hashes;
+    const dataBloomHashes = data.bloomHashes;
+    const hashes = this.#hashes;
+    let hashCount = this.#hashCount;
     let cursor = header;
     for (let at = 0; at < count; at++) {
       const slot = positions[at] ?? 0,
-        head = data.heads[slot] ?? -1;
-      const start = data.starts[slot] ?? 0,
-        end = data.ends[slot] ?? 0,
+        head = heads[slot] ?? -1;
+      const start = starts[slot] ?? 0,
+        end = ends[slot] ?? 0,
         length = end - start;
-      view.setUint16(2 + at * 2, cursor, true);
+      const offPos = 2 + (at << 1);
+      out[offPos] = cursor & 0xff;
+      out[offPos + 1] = (cursor >>> 8) & 0xff;
       if (length < 0x80) out[cursor++] = length;
       else {
         out[cursor++] = (length & 0x7f) | 0x80;
         out[cursor++] = length >>> 7;
       }
-      copyRange(out, cursor, data.arena, start, end);
+      if (length <= 16) {
+        for (let j = 0; j < length; j++) out[cursor + j] = arena[start + j] ?? 0;
+      } else {
+        copyRange(out, cursor, arena, start, end);
+      }
       cursor += length;
-      const rowId = data.rowIds[head] ?? 0;
-      view.setUint32(cursor, rowId % 2 ** 32, true);
-      view.setUint16(cursor + 4, Math.floor(rowId / 2 ** 32), true);
+      const rowId = rowIds[head] ?? 0;
+      const lo = rowId < 0x1_0000_0000 ? rowId >>> 0 : (rowId % 0x1_0000_0000) >>> 0;
+      const hi = rowId < 0x1_0000_0000 ? 0 : Math.floor(rowId / 0x1_0000_0000);
+      out[cursor] = lo & 0xff;
+      out[cursor + 1] = (lo >>> 8) & 0xff;
+      out[cursor + 2] = (lo >>> 16) & 0xff;
+      out[cursor + 3] = (lo >>> 24) & 0xff;
+      out[cursor + 4] = hi & 0xff;
+      out[cursor + 5] = (hi >>> 8) & 0xff;
       out[cursor + 6] = 0;
       cursor += 7;
-      this.#hashes[this.#hashCount++] = (data.hashes[slot] ?? 0) >>> 0;
-      this.#hashes[this.#hashCount++] = ((data.bloomHashes[slot] ?? 0) | 1) >>> 0;
+      hashes[hashCount++] = (dataHashes[slot] ?? 0) >>> 0;
+      hashes[hashCount++] = ((dataBloomHashes[slot] ?? 0) | 1) >>> 0;
     }
+    this.#hashCount = hashCount;
     const last = positions[count - 1] ?? 0;
     this.#lastKey = data.arena;
     this.#lastStart = data.starts[last] ?? 0;
@@ -1135,7 +1157,10 @@ export function encodeBloom(
   const keys = count / 2;
   const bits = Math.max(64, Math.ceil((keys * BLOOM_BITS_PER_KEY) / 8) * 8);
   const out = allocator?.create(5 + bits / 8) ?? new Uint8Array(5 + bits / 8);
-  new DataView(out.buffer).setUint32(0, bits, true);
+  out[0] = bits & 0xff;
+  out[1] = (bits >>> 8) & 0xff;
+  out[2] = (bits >>> 16) & 0xff;
+  out[3] = (bits >>> 24) & 0xff;
   out[4] = BLOOM_HASHES;
   // (h1 + p·h2) mod bits, stepped: (h1 mod bits) + p·(h2 mod bits), wrapping at bits. Exactly
   // the same bits (every term is an integer below 2^35), without a double modulo per probe.
@@ -1144,25 +1169,32 @@ export function encodeBloom(
     const step = (hashes[k + 1] ?? 0) % bits;
     // Seven fixed stored probes, unrolled to remove the inner loop's counter and branch.
     // The size, seeds, arithmetic and probe order are unchanged (a stored-format contract).
-    out[5 + (bit >>> 3)] = (out[5 + (bit >>> 3)] ?? 0) | (1 << (bit & 7));
+    let idx = 5 + (bit >>> 3);
+    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
-    out[5 + (bit >>> 3)] = (out[5 + (bit >>> 3)] ?? 0) | (1 << (bit & 7));
+    idx = 5 + (bit >>> 3);
+    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
-    out[5 + (bit >>> 3)] = (out[5 + (bit >>> 3)] ?? 0) | (1 << (bit & 7));
+    idx = 5 + (bit >>> 3);
+    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
-    out[5 + (bit >>> 3)] = (out[5 + (bit >>> 3)] ?? 0) | (1 << (bit & 7));
+    idx = 5 + (bit >>> 3);
+    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
-    out[5 + (bit >>> 3)] = (out[5 + (bit >>> 3)] ?? 0) | (1 << (bit & 7));
+    idx = 5 + (bit >>> 3);
+    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
-    out[5 + (bit >>> 3)] = (out[5 + (bit >>> 3)] ?? 0) | (1 << (bit & 7));
+    idx = 5 + (bit >>> 3);
+    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
-    out[5 + (bit >>> 3)] = (out[5 + (bit >>> 3)] ?? 0) | (1 << (bit & 7));
+    idx = 5 + (bit >>> 3);
+    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
   }
   return out;
 }

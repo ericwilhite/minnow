@@ -351,13 +351,28 @@ export class JoinTable {
       if (bits !== null && !this.multiplicity) {
         for (let k = 0; k < store.chunkCount; k++) {
           const vector = store.chunk(column, k);
-          const values = directValues(vector, floating);
-          if (values === null) break;
-          for (let i = 0; i < vector.length; i++) {
-            const index = (values[i] ?? 0) - min;
-            bits[index >>> 5] = (bits[index >>> 5] ?? 0) | (1 << (index & 31));
+          const len = vector.length;
+          if (!floating && vector.data.layout === "i32") {
+            const iv = vector.data.values;
+            for (let i = 0; i < len; i++) {
+              const index = (iv[i] ?? 0) - min;
+              bits[index >>> 5] = (bits[index >>> 5] ?? 0) | (1 << (index & 31));
+            }
+          } else if (floating && vector.data.layout === "f64") {
+            const fv = vector.data.values;
+            for (let i = 0; i < len; i++) {
+              const index = (fv[i] ?? 0) - min;
+              bits[index >>> 5] = (bits[index >>> 5] ?? 0) | (1 << (index & 31));
+            }
+          } else {
+            const values = directValues(vector, floating);
+            if (values === null) break;
+            for (let i = 0; i < len; i++) {
+              const index = (values[i] ?? 0) - min;
+              bits[index >>> 5] = (bits[index >>> 5] ?? 0) | (1 << (index & 31));
+            }
           }
-          this.inserted += vector.length;
+          this.inserted += len;
           startChunk = k + 1;
           if (k === store.chunkCount - 1) return true;
           if (slice.due()) yield;

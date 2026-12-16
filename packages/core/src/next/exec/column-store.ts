@@ -82,6 +82,44 @@ export function safeFromWords(lo: number, hi: number): number {
   return value >= -MAX_SAFE && value <= MAX_SAFE ? value : Number.NaN;
 }
 
+/** Fixed-buffer byte cost for one ColumnStore chunk without allocating a ColumnStore instance. */
+export function columnStoreFixedBytes(
+  types: readonly PhysicalType[],
+  chunkRows: number,
+  varlenInitial = 64,
+): number {
+  const bitmap = ((chunkRows + 31) >>> 5) * 4;
+  let perChunk = 0;
+  for (const type of types) {
+    switch (layoutOf(type)) {
+      case "bool":
+        perChunk += bitmap + chunkRows;
+        break;
+      case "i32":
+      case "f32":
+        perChunk += bitmap + chunkRows * 4;
+        break;
+      case "f64":
+      case "int64":
+        perChunk += bitmap + chunkRows * 8;
+        break;
+      case "fixed16":
+      case "interval":
+        perChunk += bitmap + chunkRows * 16;
+        break;
+      case "varlen":
+        perChunk += bitmap + (chunkRows + 1) * 4 + varlenInitial;
+        break;
+      case "decimal": {
+        const scales = type.kind === "decimal" && type.scale === null ? chunkRows * 2 : 0;
+        perChunk += bitmap + chunkRows * 9 + scales;
+        break;
+      }
+    }
+  }
+  return perChunk;
+}
+
 /** High word of a safe integer (its low word is `value >>> 0`). */
 export function hiOfSafe(value: number): number {
   return Math.floor(value / TWO_32) | 0;

@@ -10,15 +10,9 @@ export interface PreparedStatement {
   /** Rows with canonicalized values (see engines/shared.ts). */
   execute(): Promise<Array<Record<string, unknown>>>;
   /**
-   * minnow only: the same statement run the way an application runs it, with the
-   * probe-validated result memo left on. Repeating a statement over data that has not changed
-   * is answered from cache, so this measures the cache, not execution — it is reported beside
-   * `execute()` rather than in place of it, because the other engines have no equivalent and
-   * would be re-executing.
-   */
-  executeCached?(): Promise<Array<Record<string, unknown>>>;
-  /**
-   * Peak modeled execution memory, in bytes, for the most recent `execute()`. Reported by
+   * Peak modeled execution memory, in bytes: the engine's high-water mark after the first
+   * `execute()`, which the harness runs untimed before measuring. Sampling it costs Minnow a
+   * round trip to its owner, so no driver may read it inside a timed execution. Reported by
    * engines that can measure their own execution; the browser's cross-engine memory API
    * (performance.measureUserAgentSpecificMemory) is unavailable in this harness, so this is
    * self-reported rather than observed from outside, and only Minnow reports it.

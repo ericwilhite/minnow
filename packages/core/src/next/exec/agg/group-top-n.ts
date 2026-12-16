@@ -467,15 +467,21 @@ export class GroupTopN {
       const has = sources[0].has;
       const desc0 = keys[0]?.direction === "desc";
       const nullsFirst0 = keys[0]?.nulls === "first";
-      let rootId = this.#size === count ? (ids[0] ?? 0) : 0;
-      let rootSum = this.#size === count ? (sums[rootId] ?? 0) : 0;
-      let rootValid = this.#size === count && (has[rootId] ?? 0) !== 0 && rootSum === rootSum;
-      for (let id = first; id < end; id++) {
-        if (this.#size === count) {
+      let id = first;
+      while (id < end && this.#size < count) {
+        const slot = this.#size++;
+        ids[slot] = id++;
+        this.#repairDirect(sources, slot);
+      }
+      if (id >= end) return;
+      let rootId = ids[0] ?? 0;
+      let rootSum = sums[rootId] ?? 0;
+      let rootValid = (has[rootId] ?? 0) !== 0 && rootSum === rootSum;
+      if (desc0) {
+        for (; id < end; id++) {
           if (rootValid) {
             if ((has[id] ?? 0) !== 0) {
-              const x = sums[id] ?? 0;
-              if (desc0 ? x < rootSum : x > rootSum) continue;
+              if ((sums[id] ?? 0) < rootSum) continue;
             } else if (!nullsFirst0) {
               continue;
             }
@@ -486,15 +492,22 @@ export class GroupTopN {
           rootId = ids[0];
           rootSum = sums[rootId] ?? 0;
           rootValid = (has[rootId] ?? 0) !== 0 && rootSum === rootSum;
-        } else {
-          const slot = this.#size++;
-          ids[slot] = id;
-          this.#repairDirect(sources, slot);
-          if (this.#size === count) {
-            rootId = ids[0] ?? 0;
-            rootSum = sums[rootId] ?? 0;
-            rootValid = (has[rootId] ?? 0) !== 0 && rootSum === rootSum;
+        }
+      } else {
+        for (; id < end; id++) {
+          if (rootValid) {
+            if ((has[id] ?? 0) !== 0) {
+              if ((sums[id] ?? 0) > rootSum) continue;
+            } else if (!nullsFirst0) {
+              continue;
+            }
           }
+          if (this.#compareDirectIds(sources, id, rootId) >= 0) continue;
+          ids[0] = id;
+          this.#repairDirect(sources, 0);
+          rootId = ids[0];
+          rootSum = sums[rootId] ?? 0;
+          rootValid = (has[rootId] ?? 0) !== 0 && rootSum === rootSum;
         }
       }
       return;

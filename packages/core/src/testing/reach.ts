@@ -15384,3 +15384,13 @@ export const DECIMAL_CAST_HISTORY_REACH = [
   "safe after wide",
   "special with wide",
 ] as const;
+
+/**
+ * `localClone` against `structuredClone` (next/owner/local-clone.test.ts): an own `"__proto__"`
+ * key must stay an own property of the copy, whether it holds a primitive or an object (plain
+ * assignment would drop the one and set the copy's prototype to the other).
+ */
+export const LOCAL_CLONE_REACH = [
+  "own __proto__ key holding a primitive",
+  "own __proto__ key holding an object",
+] as const;

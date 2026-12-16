@@ -55,8 +55,8 @@ function byteaHex(value: Uint8Array): string {
 
 function csvScalar(value: Value | Date | undefined, nullValue: string): string {
   const raw: unknown = value;
-  if (raw === null || raw === undefined) return nullValue;
   if (typeof raw === "string") return raw;
+  if (raw === null || raw === undefined) return nullValue;
   if (typeof raw === "boolean") return raw ? "true" : "false";
   if (typeof raw === "number") return Object.is(raw, -0) ? "-0" : String(raw);
   if (typeof raw === "bigint") return raw.toString();
@@ -71,13 +71,13 @@ function csvScalar(value: Value | Date | undefined, nullValue: string): string {
   return jsonValue(raw, new Set(), true);
 }
 
-function csvField(value: string, delimiter: string): string {
-  return value.includes(delimiter) ||
-    value.includes('"') ||
-    value.includes("\r") ||
-    value.includes("\n")
-    ? `"${value.replaceAll('"', '""')}"`
-    : value;
+/** Matches any character that forces a CSV field into quotes: the delimiter, a quote, CR or LF. */
+function csvSpecials(delimiter: string): RegExp {
+  return new RegExp(`[${delimiter.replace(/[\\\]^-]/gu, "\\$&")}"\r\n]`, "u");
+}
+
+function csvField(value: string, specials: RegExp): string {
+  return specials.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
 }
 
 /** JSON number tokens keep bigint's exact decimal text; no intermediate Number conversion. */
@@ -116,6 +116,11 @@ function jsonValue(
 }
 
 function jsonScalar(value: Value | Date | undefined): string {
+  // The common scalars first: only arrays need the cycle guard's set.
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Object.is(value, -0) ? "-0" : String(value);
+  }
   return jsonValue(value, new Set());
 }
 
@@ -127,13 +132,23 @@ function uniqueColumnEntries(columns: readonly string[]): ReadonlyArray<readonly
   return [...last];
 }
 
-function jsonTuple(
-  entries: ReadonlyArray<readonly [string, number]>,
-  tuple: readonly Value[],
-): string {
-  return `{${entries
-    .map(([name, index]) => `${JSON.stringify(name)}:${jsonScalar(tuple[index] ?? null)}`)
-    .join(",")}}`;
+/** `"name":` per output field, quoted once per stream, with the tuple index it reads. */
+interface JsonField {
+  readonly prefix: string;
+  readonly index: number;
+}
+
+function jsonFields(columns: readonly string[]): readonly JsonField[] {
+  return uniqueColumnEntries(columns).map(([name, index], position) => ({
+    prefix: `${position === 0 ? "" : ","}${JSON.stringify(name)}:`,
+    index,
+  }));
+}
+
+function jsonTuple(fields: readonly JsonField[], tuple: readonly Value[]): string {
+  let text = "{";
+  for (const field of fields) text += field.prefix + jsonScalar(tuple[field.index] ?? null);
+  return `${text}}`;
 }
 
 function openExportCursor(
@@ -235,6 +250,7 @@ export function streamCsv(
     throw new TypeError("CSV header must be a boolean");
   }
   const includeHeader = options.header !== false;
+  const specials = csvSpecials(delimiter);
   const iterator = openExportCursor(source, sql, options);
   let columns: readonly string[] | undefined;
   let headerPending = includeHeader;
@@ -247,14 +263,16 @@ export function streamCsv(
       const records: string[] = [];
       if (headerPending) {
         headerPending = false;
-        records.push(columns.map((name) => csvField(name, delimiter)).join(delimiter));
+        records.push(columns.map((name) => csvField(name, specials)).join(delimiter));
       }
+      const width = columns.length;
       for (const tuple of batch.tuples()) {
-        records.push(
-          columns
-            .map((_, index) => csvField(csvScalar(tuple[index] ?? null, nullValue), delimiter))
-            .join(delimiter),
-        );
+        let record = "";
+        for (let index = 0; index < width; index += 1) {
+          if (index > 0) record += delimiter;
+          record += csvField(csvScalar(tuple[index] ?? null, nullValue), specials);
+        }
+        records.push(record);
       }
       return records.length === 0 ? "" : `${records.join(newline)}${newline}`;
     },
@@ -262,7 +280,7 @@ export function streamCsv(
       ? (names) =>
           names.length === 0
             ? ""
-            : `${names.map((name) => csvField(name, delimiter)).join(delimiter)}${newline}`
+            : `${names.map((name) => csvField(name, specials)).join(delimiter)}${newline}`
       : undefined,
   );
 }
@@ -275,18 +293,17 @@ export function streamNdjson(
 ): ReadableStream<Uint8Array> {
   const iterator = openExportCursor(source, sql, options);
   let columns: readonly string[] | undefined;
-  let entries: ReadonlyArray<readonly [string, number]> | undefined;
+  let fields: readonly JsonField[] = [];
   return textStream(iterator, (batch) => {
     const names = batch.columns.map((col) => col.name);
     if (columns === undefined) {
       columns = names;
-      entries = uniqueColumnEntries(names);
+      fields = jsonFields(names);
     } else if (!sameColumns(columns, names)) {
       throw new Error("Query cursor columns changed");
     }
-    const tuples = batch.tuples();
-    return tuples.length === 0
-      ? ""
-      : `${tuples.map((tuple) => jsonTuple(entries ?? [], tuple)).join("\n")}\n`;
+    let text = "";
+    for (const tuple of batch.tuples()) text += `${jsonTuple(fields, tuple)}\n`;
+    return text;
   });
 }

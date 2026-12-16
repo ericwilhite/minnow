@@ -1557,6 +1557,19 @@ function twoSumsDense(
   count: number,
 ): number {
   let k = 0;
+  if (rows === IDENTITY) {
+    for (; k < count; k++) {
+      const g = gids[k] ?? 0,
+        a = (sums[g] ?? 0) + (values[k] ?? 0),
+        b = (other[g] ?? 0) + (otherValues[k] ?? 0);
+      if (a - a !== 0 || b - b !== 0) break;
+      sums[g] = a;
+      has[g] = 1;
+      other[g] = b;
+      otherHas[g] = 1;
+    }
+    return k;
+  }
   for (; k < count; k++) {
     const i = rows[k] ?? 0,
       g = gids[i] ?? 0,
@@ -2353,26 +2366,56 @@ class DecimalSumAccumulator implements Accumulator {
     if (groups > FIXED_GROUPS || this.#partials.length < groups || count > BATCH_ROWS) return false;
     const partials = this.#partials;
     const ns = this.#batchCounts;
-    partials.fill(0);
-    ns.fill(0);
-    for (let k = 0; k < count; k++) {
-      const i = rows[k] ?? 0;
-      if (!validAt(validity, i)) continue;
-      const v = values[i] ?? 0;
-      if (!(v > -FIXED_COEFFICIENT && v < FIXED_COEFFICIENT)) return false;
-      const g = gids[i] ?? 0;
-      partials[g] = (partials[g] ?? 0) + v;
-      ns[g] = (ns[g] ?? 0) + 1;
+    partials.fill(0, 0, groups);
+    ns.fill(0, 0, groups);
+    if (validity === null && rows === IDENTITY) {
+      if (this.#precision !== null && this.#precision <= 12) {
+        for (let i = 0; i < count; i++) {
+          const g = gids[i] ?? 0;
+          partials[g] = (partials[g] ?? 0) + (values[i] ?? 0);
+          ns[g] = (ns[g] ?? 0) + 1;
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const v = values[i] ?? 0;
+          if (!(Math.abs(v) < FIXED_COEFFICIENT)) return false;
+          const g = gids[i] ?? 0;
+          partials[g] = (partials[g] ?? 0) + v;
+          ns[g] = (ns[g] ?? 0) + 1;
+        }
+      }
+    } else if (validity === null) {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] ?? 0;
+        const v = values[i] ?? 0;
+        if (!(Math.abs(v) < FIXED_COEFFICIENT)) return false;
+        const g = gids[i] ?? 0;
+        partials[g] = (partials[g] ?? 0) + v;
+        ns[g] = (ns[g] ?? 0) + 1;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] ?? 0;
+        if (!validAt(validity, i)) continue;
+        const v = values[i] ?? 0;
+        if (!(Math.abs(v) < FIXED_COEFFICIENT)) return false;
+        const g = gids[i] ?? 0;
+        partials[g] = (partials[g] ?? 0) + v;
+        ns[g] = (ns[g] ?? 0) + 1;
+      }
     }
-    for (let g = 0; g < groups; g++)
-      if ((this.#counts[g] ?? 0) > MAX_SAFE - (ns[g] ?? 0)) return false;
+    const counts = this.#counts;
+    for (let g = 0; g < groups; g++) if ((counts[g] ?? 0) > MAX_SAFE - (ns[g] ?? 0)) return false;
+    const flags = this.#flags;
+    const sums = this.#sums;
+    const sumsHas = sums.has;
     for (let g = 0; g < groups; g++) {
       const n = ns[g] ?? 0;
       if (n === 0) continue;
-      this.#flags[g] = (this.#flags[g] ?? 0) | HAS;
-      this.#sums.has[g] = 1;
-      this.#counts[g] = (this.#counts[g] ?? 0) + n;
-      this.#sums.add(g, partials[g] ?? 0);
+      flags[g] = (flags[g] ?? 0) | HAS;
+      sumsHas[g] = 1;
+      counts[g] = (counts[g] ?? 0) + n;
+      sums.add(g, partials[g] ?? 0);
     }
     return true;
   }
@@ -2851,6 +2894,7 @@ class MinMaxAccumulator implements Accumulator {
     if (this.#numeric.length > group) this.#numeric[group] = numeric;
     this.#values.set(group, row.value(), row.row);
     if (this.#positionEpoch.length > group) this.#positionEpoch[group] = 0;
+    this.#decimalScaleState = 2;
   }
 
   growthBytes(groups: number, vector: Vector | null): number {
@@ -2876,6 +2920,10 @@ class MinMaxAccumulator implements Accumulator {
   #numeric: Float64Array = new Float64Array(0);
   /** Batch-local NUMERIC winner rows, charged before growth; never saved as state. */
   #winners: Int32Array = new Int32Array(0);
+  /** Scale state for `#numeric` cache: 0 = unset, 1 = uniform `#decimalScale`, 2 = mixed/fallback. */
+  #decimalScaleState: 0 | 1 | 2 = 0;
+  /** Uniform safe decimal scale cached in `#numeric` (valid iff `#decimalScaleState === 1`). */
+  #decimalScale = 0;
   /** Byte-compared layouts (varlen, fixed16): may take the ranked path. */
   readonly #bytes: boolean;
   #ranking: Ranking | null = null;
@@ -2883,8 +2931,8 @@ class MinMaxAccumulator implements Accumulator {
   /** Per group: its best's position among `#ranking`'s ranks (see above), valid at `#epoch`. */
   #position: Float64Array = new Float64Array(0);
   #positionEpoch: Int32Array = new Int32Array(0);
-  /** Bumped when positions go stale: a new ranking, or a best stored outside the ranked path. */
-  #epoch = 1;
+  /** Bumped by 2 when positions go stale; `epoch` = seen in dict, `epoch + 1` = stored value from dict. */
+  #epoch = 2;
   #touched: Int32Array = new Int32Array(0);
   #batchRow: Uint16Array = new Uint16Array(0);
   constructor(
@@ -2909,8 +2957,10 @@ class MinMaxAccumulator implements Accumulator {
     if (groups > this.#has.length) {
       const capacity = grownCapacity(this.#has.length, groups);
       this.#has = this.#memory.uint8(this.#has, capacity);
-      if (this.type.kind === "decimal" && capacity <= FIXED_GROUPS)
+      if (this.type.kind === "decimal" && capacity <= FIXED_GROUPS) {
         this.#winners = this.#memory.int32(this.#winners, capacity);
+        this.#numeric = this.#memory.float64(this.#numeric, capacity);
+      }
       if (layoutOf(this.type) === "int64")
         this.#numeric = this.#memory.float64(this.#numeric, capacity);
       if (this.#bytes) {
@@ -2991,12 +3041,68 @@ class MinMaxAccumulator implements Accumulator {
       this.#has.length <= FIXED_GROUPS &&
       this.#winners.length >= this.#has.length
     ) {
+      const winners = this.#winners;
+      const coefficients = data.coefficients.values;
+      const groups = has.length;
+      if (
+        (this.#decimalScaleState === 0 ||
+          (this.#decimalScaleState === 1 && this.#decimalScale === data.scale)) &&
+        this.#numeric.length >= groups
+      ) {
+        // Uniform safe decimal scale across batches: track exact winning coefficients in `#numeric`
+        // and write into GroupValues only when a group strictly improves (equal values at the same
+        // scale are bit-identical in SQL value and display representation).
+        this.#decimalScaleState = 1;
+        this.#decimalScale = data.scale;
+        const numeric = this.#numeric;
+        winners.fill(-1, 0, groups);
+        if (reader.validity === null && rows === IDENTITY && !scalar) {
+          if (this.max) {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              const v = coefficients[i] ?? 0;
+              if (has[g] === 0 || v > (numeric[g] ?? 0)) {
+                numeric[g] = v;
+                winners[g] = i;
+                has[g] = 1;
+              }
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              const v = coefficients[i] ?? 0;
+              if (has[g] === 0 || v < (numeric[g] ?? 0)) {
+                numeric[g] = v;
+                winners[g] = i;
+                has[g] = 1;
+              }
+            }
+          }
+        } else {
+          const isMax = this.max;
+          for (let k = 0; k < count; k++) {
+            const i = rows[k] ?? 0;
+            if (!validAt(reader.validity, i)) continue;
+            const g = scalar ? 0 : (gids[i] ?? 0);
+            const v = coefficients[i] ?? 0;
+            if (has[g] === 0 || (isMax ? v > (numeric[g] ?? 0) : v < (numeric[g] ?? 0))) {
+              numeric[g] = v;
+              winners[g] = i;
+              has[g] = 1;
+            }
+          }
+        }
+        for (let g = 0; g < groups; g++) {
+          const i = winners[g] ?? -1;
+          if (i >= 0) values.set(g, vector, i);
+        }
+        return;
+      }
+      this.#decimalScaleState = 2;
       // One scale and finite exact coefficients: compare candidates as numbers, then compare
       // only the batch winner with the old state. Equal values take the last active input row,
       // preserving numeric_smaller/larger's representation and cross-batch scale behavior.
-      const winners = this.#winners;
-      const coefficients = data.coefficients.values;
-      winners.fill(-1);
+      winners.fill(-1, 0, groups);
       for (let k = 0; k < count; k++) {
         const i = rows[k] ?? 0;
         if (!validAt(reader.validity, i)) continue;
@@ -3006,7 +3112,7 @@ class MinMaxAccumulator implements Accumulator {
         if (old < 0 || (this.max ? v >= (coefficients[old] ?? 0) : v <= (coefficients[old] ?? 0)))
           winners[g] = i;
       }
-      for (let g = 0; g < has.length; g++) {
+      for (let g = 0; g < groups; g++) {
         const i = winners[g] ?? -1;
         if (i < 0) continue;
         if (has[g] === 0 || compareToStored(values, g, reader.flat, i) !== better) {
@@ -3047,7 +3153,8 @@ class MinMaxAccumulator implements Accumulator {
       return;
     }
     // Bests stored here have no position among a ranking's ranks.
-    this.#epoch += 1;
+    this.#epoch += 2;
+    this.#decimalScaleState = 2;
     for (let k = 0; k < count; k++) {
       const i = rows[k] ?? 0;
       if (!validAt(reader.validity, i)) continue;
@@ -3094,7 +3201,7 @@ class MinMaxAccumulator implements Accumulator {
     }
     if (this.#rankingBytes > 0) this.#memory.give(this.#rankingBytes);
     this.#rankingBytes = charged;
-    this.#epoch += 1;
+    this.#epoch += 2;
     this.#ranking = {
       dictionaryId: vector.dictionaryId,
       flat: new WeakRef(flat),
@@ -3205,6 +3312,7 @@ class MinMaxAccumulator implements Accumulator {
       this.#batchRow = this.#memory.make(Uint16Array, BATCH_ROWS);
     }
     const dictEpoch = this.#epoch,
+      verifiedEpoch = dictEpoch + 1,
       position = this.#position,
       epochs = this.#positionEpoch,
       touched = this.#touched,
@@ -3219,7 +3327,7 @@ class MinMaxAccumulator implements Accumulator {
         for (let row = 0; row < count; row++) {
           const g = gids[row] ?? 0;
           const incoming = rank[codes[row] ?? 0] ?? 0;
-          if (epochs[g] === dictEpoch) {
+          if ((epochs[g] ?? 0) >= dictEpoch) {
             if (incoming <= (position[g] ?? 0)) continue;
           } else {
             epochs[g] = dictEpoch;
@@ -3233,7 +3341,7 @@ class MinMaxAccumulator implements Accumulator {
         for (let row = 0; row < count; row++) {
           const g = gids[row] ?? 0;
           const incoming = rank[codes[row] ?? 0] ?? 0;
-          if (epochs[g] === dictEpoch) {
+          if ((epochs[g] ?? 0) >= dictEpoch) {
             if (incoming >= (position[g] ?? 0)) continue;
           } else {
             epochs[g] = dictEpoch;
@@ -3250,7 +3358,7 @@ class MinMaxAccumulator implements Accumulator {
         if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
         const g = scalar ? 0 : (gids[row] ?? 0);
         const incoming = rank[codes[row] ?? 0] ?? 0;
-        if (epochs[g] === dictEpoch) {
+        if ((epochs[g] ?? 0) >= dictEpoch) {
           if (isMax ? incoming <= (position[g] ?? 0) : incoming >= (position[g] ?? 0)) continue;
         } else {
           epochs[g] = dictEpoch;
@@ -3270,9 +3378,14 @@ class MinMaxAccumulator implements Accumulator {
         slot = codes[row] ?? 0;
       if ((rank[slot] ?? 0) !== position[g]) continue;
       // Byte-equal ties have identical SQL value and display. They need no copy.
-      if (has[g] === 0 || compareToStored(values, g, vector.dictionary, slot) === -better) {
+      if (
+        has[g] === 0 ||
+        epochs[g] === verifiedEpoch ||
+        compareToStored(values, g, vector.dictionary, slot) === -better
+      ) {
         values.set(g, vector, row);
         has[g] = 1;
+        epochs[g] = verifiedEpoch;
       }
     }
   }

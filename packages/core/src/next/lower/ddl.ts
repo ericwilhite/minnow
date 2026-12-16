@@ -14,7 +14,7 @@ import type {
   TableDef,
   TableInput,
 } from "../access/catalog.js";
-import { normalizedColumnBackfill } from "../../engine/catalog-mutations.js";
+import { normalizeSqlDomainValue } from "../../engine/sql-domains.js";
 import {
   decimalLiteral,
   floatLiteral,
@@ -28,7 +28,7 @@ import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
 import { compileNativeCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
 import { identityOptionsText } from "../../engine/catalog-ddl-sources.js";
-import type { ColumnDefault, SimpleDataType, SqlDomain } from "../../storage/types.js";
+import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
 import { dateMilliseconds } from "../../date-value.js";
 import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-source.js";
 import {
@@ -331,7 +331,7 @@ export function tableInput(
       catalog,
     );
     if (source === "schema" && front.defaultValue !== undefined)
-      validateSchemaColumnDefault(
+      validateColumnDefault(
         {
           ...front,
           nullable: front.nullable === true,
@@ -630,13 +630,34 @@ export function missingValue(
   // Validation uses resolved enum labels; the front end leaves a named type's labels empty.
   // Domain normalizers return the old engine's tagged representation, which is never a
   // native literal. Keep the source spelling for native coercion after validating it.
-  if (type.kind !== "decimal")
-    normalizedColumnBackfill(
+  if (type.kind !== "decimal") {
+    const target =
       type.kind === "enum" && column.sqlDomain?.kind === "enum"
         ? { ...column, sqlDomain: { ...column.sqlDomain, values: [...type.labels] } }
-        : column,
-      column.backfill,
-    );
+        : column;
+    const raw = column.backfill;
+    if (target.sqlDomain !== undefined) {
+      if (normalizeSqlDomainValue(target.sqlDomain, raw) === null)
+        throw new TypeError(`Backfill cannot be NULL: ${target.name}`);
+    } else {
+      const valid =
+        target.type === "datetime"
+          ? raw instanceof Date && Number.isFinite(dateMilliseconds(raw))
+          : target.type === "number"
+            ? typeof raw === "number" &&
+              Number.isFinite(raw) &&
+              (target.integer !== true || Number.isSafeInteger(raw))
+            : typeof raw === target.type;
+      if (!valid) throw new TypeError(`Backfill does not fit column: ${target.name}`);
+      if (
+        target.enumValues !== undefined &&
+        typeof raw === "string" &&
+        !target.enumValues.includes(raw)
+      ) {
+        throw new TypeError(`Backfill must be one of the enum values: ${target.name}`);
+      }
+    }
+  }
   const value = column.backfill;
   // API numbers are already Float64 values, not SQL NUMERIC spellings. Preserve their
   // declared physical type without requiring a runtime cast of a fabricated SQL literal.
@@ -1286,48 +1307,53 @@ function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
   return tokens;
 }
 
+function ddlKw(tokens: readonly DdlToken[], at: number, word: string): boolean {
+  const t = tokens[at];
+  return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
+}
+
+function parseDdlInt64(
+  tokens: readonly DdlToken[],
+  start: number,
+): { value: bigint; next: number } {
+  let idx = start;
+  let neg = false;
+  const first = tokens[idx];
+  if (first?.kind === "sign") {
+    neg = first.text === "-";
+    idx += 1;
+  }
+  const num = tokens[idx];
+  if (num?.kind !== "number") throw new PlanningError("Expected an integer value", "42601");
+  const raw = BigInt(num.text);
+  return { value: neg ? -raw : raw, next: idx + 1 };
+}
+
 function parseIdentityOptionsText(
   text: string | undefined,
 ): { readonly start?: bigint; readonly increment?: bigint } | undefined {
   if (text === undefined || text.length === 0) return undefined;
   const tokens = tokenizeNativeDdl(text);
-  const kw = (at: number, word: string): boolean => {
-    const t = tokens[at];
-    return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
-  };
-  const parseInt64 = (start: number): { value: bigint; next: number } => {
-    let idx = start;
-    let neg = false;
-    const first = tokens[idx];
-    if (first?.kind === "sign") {
-      neg = first.text === "-";
-      idx += 1;
-    }
-    const num = tokens[idx];
-    if (num?.kind !== "number") throw new PlanningError("Expected an integer value", "42601");
-    const raw = BigInt(num.text);
-    return { value: neg ? -raw : raw, next: idx + 1 };
-  };
   let idx = 0;
   let optStart: bigint | undefined;
   let optIncrement: bigint | undefined;
   while (idx < tokens.length) {
-    if (kw(idx, "START")) {
+    if (ddlKw(tokens, idx, "START")) {
       if (optStart !== undefined)
         throw new PlanningError("Duplicate sequence option: START", "42601");
       idx += 1;
-      if (kw(idx, "WITH")) idx += 1;
-      const parsed = parseInt64(idx);
+      if (ddlKw(tokens, idx, "WITH")) idx += 1;
+      const parsed = parseDdlInt64(tokens, idx);
       optStart = parsed.value;
       idx = parsed.next;
       continue;
     }
-    if (kw(idx, "INCREMENT")) {
+    if (ddlKw(tokens, idx, "INCREMENT")) {
       if (optIncrement !== undefined)
         throw new PlanningError("Duplicate sequence option: INCREMENT", "42601");
       idx += 1;
-      if (kw(idx, "BY")) idx += 1;
-      const parsed = parseInt64(idx);
+      if (ddlKw(tokens, idx, "BY")) idx += 1;
+      const parsed = parseDdlInt64(tokens, idx);
       optIncrement = parsed.value;
       idx = parsed.next;
       continue;
@@ -1457,10 +1483,7 @@ export function tryLowerNativeDdl(
   )
     return null;
   const prefix = tokenizeNativeDdl(text, 10);
-  const pkw = (at: number, word: string): boolean => {
-    const t = prefix[at];
-    return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
-  };
+  const pkw = (at: number, word: string): boolean => ddlKw(prefix, at, word);
   if (pkw(0, "ALTER") && pkw(1, "TABLE")) {
     const tableTok = prefix[2];
     if (tableTok?.kind !== "ident" || !pkw(3, "ALTER")) return null;
@@ -1485,91 +1508,51 @@ export function tryLowerNativeDdl(
         "42703",
       );
     const { columns, input } = currentInput(table);
-    if (pkw(idx, "SET")) {
-      if (pkw(idx + 1, "DEFAULT")) {
-        if (target.generatedSql !== null)
-          throw new PlanningError(
-            `column "${target.name}" of relation "${table.name}" is a generated column`,
-            "42601",
-          );
-        if (target.identitySequence !== null)
-          throw new PlanningError(
-            `column "${target.name}" of relation "${table.name}" is an identity column`,
-            "42601",
-          );
-        const defaultTok = prefix[idx + 1];
-        const exprSql = text
-          .slice(defaultTok?.end ?? text.length)
+    const isSet = pkw(idx, "SET");
+    const isDrop = !isSet && pkw(idx, "DROP");
+    if (!isSet && !isDrop) throw new PlanningError("Expected SET or DROP in ALTER COLUMN", "42601");
+    const verb = isSet ? "SET" : "DROP";
+    const alterResult = (nextTable: TableInput) => ({
+      command: "ALTER TABLE",
+      change: { kind: "alterTable" as const, tableId: table.id, table: nextTable },
+    });
+    if (pkw(idx + 1, "DEFAULT")) {
+      if (isDrop && tokenizeNativeDdl(text).length !== idx + 2)
+        throw new PlanningError("Unexpected token after DROP DEFAULT", "42601");
+      if (target.generatedSql !== null)
+        throw new PlanningError(
+          `column "${target.name}" of relation "${table.name}" is a generated column`,
+          "42601",
+        );
+      if (target.identitySequence !== null)
+        throw new PlanningError(
+          `column "${target.name}" of relation "${table.name}" is an identity column`,
+          "42601",
+        );
+      let exprSql: string | null = null;
+      if (isSet) {
+        exprSql = text
+          .slice(prefix[idx + 1]?.end ?? text.length)
           .replace(/;\s*$/u, "")
           .trim();
         if (exprSql.length === 0)
           throw new PlanningError("DEFAULT requires an expression", "42601");
-        const updated = columns.map((column) => {
-          if (column.id !== target.id) return column;
-          const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
-          void _oldSource;
-          void _oldDeps;
-          return { ...rest, defaultSql: exprSql, defaultSource: "expression" as const };
-        });
-        return {
-          command: "ALTER TABLE",
-          change: {
-            kind: "alterTable",
-            tableId: table.id,
-            table: validateRules({ ...input, columns: updated }, catalog),
-          },
-        };
       }
-      if (pkw(idx + 1, "NOT") && pkw(idx + 2, "NULL")) {
-        const full = tokenizeNativeDdl(text);
-        if (full.length !== idx + 3)
-          throw new PlanningError(`Unexpected token after SET NOT NULL`, "42601");
-        if (!target.nullable) return { command: "ALTER TABLE", change: null };
-        const updated = columns.map((column) =>
-          column.id === target.id ? { ...column, nullable: false } : column,
-        );
-        return {
-          command: "ALTER TABLE",
-          change: { kind: "alterTable", tableId: table.id, table: { ...input, columns: updated } },
-        };
-      }
-      throw new PlanningError("Expected DEFAULT or NOT NULL after SET", "42601");
+      const updated = columns.map((column) => {
+        if (column.id !== target.id) return column;
+        const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
+        void _oldSource;
+        void _oldDeps;
+        return exprSql === null
+          ? { ...rest, defaultSql: null }
+          : { ...rest, defaultSql: exprSql, defaultSource: "expression" as const };
+      });
+      return alterResult(validateRules({ ...input, columns: updated }, catalog));
     }
-    if (pkw(idx, "DROP")) {
-      if (pkw(idx + 1, "DEFAULT")) {
-        const full = tokenizeNativeDdl(text);
-        if (full.length !== idx + 2)
-          throw new PlanningError(`Unexpected token after DROP DEFAULT`, "42601");
-        if (target.generatedSql !== null)
-          throw new PlanningError(
-            `column "${target.name}" of relation "${table.name}" is a generated column`,
-            "42601",
-          );
-        if (target.identitySequence !== null)
-          throw new PlanningError(
-            `column "${target.name}" of relation "${table.name}" is an identity column`,
-            "42601",
-          );
-        const updated = columns.map((column) => {
-          if (column.id !== target.id) return column;
-          const { defaultSource: _oldSource, defaultDependencies: _oldDeps, ...rest } = column;
-          void _oldSource;
-          void _oldDeps;
-          return { ...rest, defaultSql: null };
-        });
-        return {
-          command: "ALTER TABLE",
-          change: {
-            kind: "alterTable",
-            tableId: table.id,
-            table: validateRules({ ...input, columns: updated }, catalog),
-          },
-        };
-      }
-      if (pkw(idx + 1, "NOT") && pkw(idx + 2, "NULL")) {
-        const full = tokenizeNativeDdl(text);
-        if (full.length !== idx + 3)
-          throw new PlanningError(`Unexpected token after DROP NOT NULL`, "42601");
+    if (pkw(idx + 1, "NOT") && pkw(idx + 2, "NULL")) {
+      if (tokenizeNativeDdl(text).length !== idx + 3)
+        throw new PlanningError(`Unexpected token after ${verb} NOT NULL`, "42601");
+      if (isDrop) {
         const primary = table.indexes.find((index) => index.id === table.primaryKey);
         if (primary?.columnIds.includes(target.id))
           throw new PlanningError(`column "${target.name}" is in a primary key`, "42P16");
@@ -1578,41 +1561,22 @@ export function tryLowerNativeDdl(
             `column "${target.name}" of relation "${table.name}" is an identity column`,
             "22023",
           );
-        if (target.nullable) return { command: "ALTER TABLE", change: null };
-        const updated = columns.map((column) =>
-          column.id === target.id ? { ...column, nullable: true } : column,
-        );
-        return {
-          command: "ALTER TABLE",
-          change: { kind: "alterTable", tableId: table.id, table: { ...input, columns: updated } },
-        };
       }
-      throw new PlanningError("Expected DEFAULT or NOT NULL after DROP", "42601");
+      if (target.nullable === isDrop) return { command: "ALTER TABLE", change: null };
+      const updated = columns.map((column) =>
+        column.id === target.id ? { ...column, nullable: isDrop } : column,
+      );
+      return alterResult({ ...input, columns: updated });
     }
-    throw new PlanningError("Expected SET or DROP in ALTER COLUMN", "42601");
+    throw new PlanningError(`Expected DEFAULT or NOT NULL after ${verb}`, "42601");
   }
   const tokens = tokenizeNativeDdl(text);
-  const kw = (at: number, word: string): boolean => {
-    const t = tokens[at];
-    return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
-  };
+  const kw = (at: number, word: string): boolean => ddlKw(tokens, at, word);
   const foldIdent = (t: DdlToken | undefined, message: string): string => {
     if (t?.kind !== "ident") throw new PlanningError(message, "42601");
     return t.quoted ? t.text : t.text.toLowerCase();
   };
-  const parseInt64 = (start: number): { value: bigint; next: number } => {
-    let idx = start;
-    let neg = false;
-    const first = tokens[idx];
-    if (first?.kind === "sign") {
-      neg = first.text === "-";
-      idx += 1;
-    }
-    const num = tokens[idx];
-    if (num?.kind !== "number") throw new PlanningError("Expected an integer value", "42601");
-    const raw = BigInt(num.text);
-    return { value: neg ? -raw : raw, next: idx + 1 };
-  };
+  const parseInt64 = (start: number) => parseDdlInt64(tokens, start);
 
   if (kw(0, "CREATE") && kw(1, "SEQUENCE")) {
     let idx = 2;
@@ -1748,67 +1712,4 @@ export function tryLowerNativeDdl(
   }
 
   return null;
-}
-
-function validateSchemaColumnDefault(
-  column: {
-    name: string;
-    type: SimpleDataType;
-    integer?: true;
-    sqlDomain?: SqlDomain;
-    nullable: boolean;
-    isUniqueKey: boolean;
-    enumValues?: readonly string[];
-  },
-  defaultValue: ColumnDefault,
-): void {
-  switch (defaultValue.kind) {
-    case "autoincrement":
-      if (column.type !== "number")
-        throw new TypeError(`Auto-increment requires a number column: ${column.name}`);
-      if (!column.isUniqueKey)
-        throw new TypeError(`Auto-increment requires the unique key column: ${column.name}`);
-      return;
-    case "expression":
-      if (
-        typeof defaultValue.sql !== "string" ||
-        defaultValue.sql.length === 0 ||
-        defaultValue.sql.trim() !== defaultValue.sql
-      )
-        throw new TypeError(`Default SQL must be a trimmed non-empty expression: ${column.name}`);
-      return;
-    case "literal": {
-      const value = defaultValue.value;
-      const numericDomain = column.sqlDomain?.kind === "numeric";
-      const correctType =
-        column.type === "datetime"
-          ? value instanceof Date && Number.isFinite(dateMilliseconds(value))
-          : numericDomain
-            ? typeof value === "number" || typeof value === "string"
-            : typeof value === column.type;
-      if (!correctType)
-        throw new TypeError(`Default literal must be a ${column.type}: ${column.name}`);
-      if (typeof value === "number" && !Number.isFinite(value))
-        throw new TypeError(`Default literal must be finite: ${column.name}`);
-      if (column.integer === true && !Number.isSafeInteger(value))
-        throw new TypeError(`Default literal must be a safe integer: ${column.name}`);
-      if (
-        column.enumValues !== undefined &&
-        typeof value === "string" &&
-        !column.enumValues.includes(value)
-      )
-        throw new TypeError(`Default must be one of the enum values: ${column.name}`);
-      if (
-        column.sqlDomain?.kind === "enum" &&
-        typeof value === "string" &&
-        !column.sqlDomain.values.includes(value)
-      )
-        throw new TypeError(`Default must be one of the enum values: ${column.name}`);
-      return;
-    }
-    default:
-      throw new TypeError(
-        `Unknown default kind: ${String((defaultValue as { kind?: unknown }).kind)}`,
-      );
-  }
 }

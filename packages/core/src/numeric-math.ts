@@ -67,9 +67,41 @@ function okCheckedDecimal(coefficient: bigint, scale: number): NumericMathOutcom
   return isNumericInRange(coefficient, scale) ? okDecimal(coefficient, scale) : OVERFLOW_ERR;
 }
 
+const CACHE_INPUT_CAP = 1n << 4096n;
+const EXP_CACHE_MAX = 32;
+const expCache = new Map<string, NumericMathOutcome>();
+const POWER_CACHE_MAX = 16;
+const powerCache = new Map<string, NumericMathOutcome>();
+const LOG_BASE_CACHE_MAX = 16;
+const logBaseCache = new Map<string, NumericMathOutcome>();
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function lruSet<V>(cache: Map<string, V>, max: number, key: string, value: V): void {
+  if (cache.size >= max) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
 function decimalDigitCount(value: bigint): number {
   const abs = value < 0n ? -value : value;
-  return abs.toString().length;
+  if (abs < 10_000_000_000_000_000n) return abs.toString().length;
+  const est = approxNumericLog10(abs, 0);
+  const floor = Math.floor(est);
+  const frac = est - floor;
+  if (frac > 1e-8 && frac < 1 - 1e-8) return floor + 1;
+  const cand = floor + 1;
+  if (abs >= 10n ** BigInt(cand)) return cand + 1;
+  if (abs < 10n ** BigInt(cand - 1)) return cand - 1;
+  return cand;
 }
 
 function decimalToFloatLocal(c: bigint, scale: number): number {
@@ -495,9 +527,19 @@ export function numericExp(c: bigint, s: number, special: number): NumericMathOu
   if (approx >= PG_EXP_OVERFLOW_LN) return OVERFLOW_ERR;
   const rscale = pgNumericDisplayScale(approx / LN10, s);
   if (approx < -PG_EXP_OVERFLOW_LN) return okDecimal(0n, rscale);
+  const absC = c < 0n ? -c : c;
+  const cacheKey =
+    (Math.abs(approx) >= 50 || rscale >= 50) && absC < CACHE_INPUT_CAP
+      ? `${c.toString(16)}:${String(s)}`
+      : undefined;
+  if (cacheKey !== undefined) {
+    const cached = lruGet(expCache, cacheKey);
+    if (cached !== undefined) return cached;
+  }
   const val = fixedExp(c, s, rscale);
-  if (val === null) return OVERFLOW_ERR;
-  return okCheckedDecimal(val, rscale);
+  const out = val === null ? OVERFLOW_ERR : okCheckedDecimal(val, rscale);
+  if (cacheKey !== undefined) lruSet(expCache, EXP_CACHE_MAX, cacheKey, out);
+  return out;
 }
 
 export function numericLn(c: bigint, s: number, special: number): NumericMathOutcome {
@@ -553,13 +595,10 @@ export function numericLogBase(
     return errOutcome("2201E", "cannot take logarithm of a negative number");
   }
   if (xsp === 0 && xc === 0n) return errOutcome("2201E", "cannot take logarithm of zero");
-  if (bsp === 0 && bc === 10n ** BigInt(bs)) return DIV_ZERO_ERR;
   if (bsp === 2 && xsp === 2) return DEC_NAN;
   if (bsp === 2) return okDecimal(0n, 0);
-  if (xsp === 2) {
-    const baseLt1 = bc < 10n ** BigInt(bs);
-    return baseLt1 ? DEC_NEG_INF : DEC_POS_INF;
-  }
+  if (xsp === 2) return DEC_POS_INF;
+  if (bsp === 0 && bc === 10n ** BigInt(bs)) return DIV_ZERO_ERR;
   const xDweight = estimateLnDweight(xc, xs);
   const bDweight = estimateLnDweight(bc, bs);
   const sweight = xDweight - bDweight;
@@ -575,6 +614,14 @@ export function numericLogBase(
   // otherwise it produces `ceil(rscale / 4) + 1 + DIV_GUARD_DIGITS` NBASE fractional digits before `round_var`.
   const workB = Math.max(0, rscale + sweight - bDweight + 8);
   const workX = Math.max(0, rscale + sweight - xDweight + 8);
+  const cacheKey =
+    (workB >= 100 || workX >= 100) && bc < CACHE_INPUT_CAP && xc < CACHE_INPUT_CAP
+      ? `${bc.toString(16)}:${String(bs)}:${xc.toString(16)}:${String(xs)}`
+      : undefined;
+  if (cacheKey !== undefined) {
+    const cached = lruGet(logBaseCache, cacheKey);
+    if (cached !== undefined) return cached;
+  }
   const lnX = fixedLn(xc, xs, workX);
   const lnB = fixedLn(bc, bs, workB);
   if (lnB === 0n) return DIV_ZERO_ERR;
@@ -602,7 +649,9 @@ export function numericLogBase(
     divTargetScale === rscale
       ? qRounded
       : roundDecimalCoefficientLocal(qRounded, divTargetScale, rscale);
-  return okCheckedDecimal(val, rscale);
+  const out = okCheckedDecimal(val, rscale);
+  if (cacheKey !== undefined) lruSet(logBaseCache, LOG_BASE_CACHE_MAX, cacheKey, out);
+  return out;
 }
 
 export function numericPower(
@@ -682,14 +731,30 @@ export function numericPower(
   const intExp = isIntExp ? bc / 10n ** BigInt(bs) : undefined;
   const usesIntFastPath =
     intExp !== undefined && intExp >= -2_147_483_648n && intExp <= 2_147_483_647n;
+  const absB = bc < 0n ? -bc : bc;
+  const powerCacheKey =
+    absA < CACHE_INPUT_CAP &&
+    absB < CACHE_INPUT_CAP &&
+    ((usesIntFastPath && (intExp >= 100n || intExp <= -100n) && Math.abs(estLog10) >= 200) ||
+      (!usesIntFastPath && Math.abs(estLn) >= 50 && Math.abs(estLn) <= PG_EXP_OVERFLOW_LN + 1))
+      ? `${ac.toString(16)}:${String(as)}:${bc.toString(16)}:${String(bs)}`
+      : undefined;
+  if (powerCacheKey !== undefined) {
+    const cached = lruGet(powerCache, powerCacheKey);
+    if (cached !== undefined) return cached;
+  }
+  const finishPower = (out: NumericMathOutcome): NumericMathOutcome => {
+    if (powerCacheKey !== undefined) lruSet(powerCache, POWER_CACHE_MAX, powerCacheKey, out);
+    return out;
+  };
   const rscale = usesIntFastPath
     ? pgPowerIntDisplayScale(absA, as, Number(intExp), bs)
     : pgPowerNonIntDisplayScale(absA, as, bc, bs, estLn, estLog10);
   if (usesIntFastPath) {
-    if (intExp === 0n) return okDecimal(10n ** BigInt(rscale), rscale);
+    if (intExp === 0n) return finishPower(okDecimal(10n ** BigInt(rscale), rscale));
     const [effA, effS] = stripTrailingZeros(absA, as);
     const absExp = intExp < 0n ? -intExp : intExp;
-    if (estLog10 < -(rscale + 2)) return okDecimal(0n, rscale);
+    if (estLog10 < -(rscale + 2)) return finishPower(okDecimal(0n, rscale));
     if (intExp > 0n && effS === 0) {
       let base = effA;
       let exp = absExp;
@@ -701,7 +766,7 @@ export function numericPower(
       }
       let coeff = rscale > 0 ? res * 10n ** BigInt(rscale) : res;
       if (negative) coeff = -coeff;
-      return okCheckedDecimal(coeff, rscale);
+      return finishPower(okCheckedDecimal(coeff, rscale));
     }
     const resIntDigits = Math.max(0, Math.ceil(estLog10));
     const work = rscale + resIntDigits + Math.ceil(Math.log10(Number(absExp) + 2)) + 24;
@@ -715,25 +780,34 @@ export function numericPower(
     }
     let coeff = roundDecimalCoefficientLocal(raw, work, rscale);
     if (negative) coeff = -coeff;
-    return okCheckedDecimal(coeff, rscale);
+    return finishPower(okCheckedDecimal(coeff, rscale));
   }
   // Non-integer (or out-of-int4 integer) exponent uses ln/exp with PostgreSQL's 6000 ln guard.
   // Allow a ±1 margin around 6000 for float estimation, then check the exact `prod` against 6000.
-  if (estLn > PG_EXP_OVERFLOW_LN + 1) return OVERFLOW_ERR;
-  if (estLn < -PG_EXP_OVERFLOW_LN - 1) return okDecimal(0n, rscale);
+  if (estLn > PG_EXP_OVERFLOW_LN + 1) return finishPower(OVERFLOW_ERR);
+  if (estLn < -PG_EXP_OVERFLOW_LN - 1) return finishPower(okDecimal(0n, rscale));
   const resIntDigits = estLog10 > 0 ? Math.ceil(estLog10) + 2 : 0;
-  const expIntDigits = Math.max(0, decimalDigitCount(bc < 0n ? -bc : bc) - bs);
+  const expIntDigits = Math.max(0, decimalDigitCount(absB) - bs);
   const lnAGuard = Math.max(0, -estimateLnDweight(absA, as));
   const work = rscale + resIntDigits + expIntDigits + lnAGuard + 24;
-  const lnA = fixedLn(absA, as, work);
+  // Match PostgreSQL `power_var`: near the `NUMERIC_MAX_DISPLAY_SCALE` underflow cliff
+  // (`rscale + trunc(estLog10) <= 0`), `ln_var` runs at `max(8, rscale + trunc(estLog10) + 8) + lnAGuard`.
+  const lnWork =
+    estLog10 < 0 && rscale === NUMERIC_MAX_DISPLAY_SCALE && rscale + Math.trunc(estLog10) <= 0
+      ? Math.max(8, rscale + Math.trunc(estLog10) + 8) + lnAGuard
+      : work;
+  const lnA =
+    lnWork < work
+      ? fixedLn(absA, as, lnWork) * 10n ** BigInt(work - lnWork)
+      : fixedLn(absA, as, work);
   const bScaled =
     work >= bs ? bc * 10n ** BigInt(work - bs) : roundDecimalCoefficientLocal(bc, bs - work, 0);
   const prod = (lnA * bScaled) / 10n ** BigInt(work);
   const prodFloat = decimalToFloatLocal(prod, work);
-  if (prodFloat >= PG_EXP_OVERFLOW_LN) return OVERFLOW_ERR;
-  if (prodFloat < -PG_EXP_OVERFLOW_LN) return okDecimal(0n, rscale);
+  if (prodFloat >= PG_EXP_OVERFLOW_LN) return finishPower(OVERFLOW_ERR);
+  if (prodFloat < -PG_EXP_OVERFLOW_LN) return finishPower(okDecimal(0n, rscale));
   let val = fixedExp(prod, work, rscale);
-  if (val === null) return OVERFLOW_ERR;
+  if (val === null) return finishPower(OVERFLOW_ERR);
   if (negative) val = -val;
-  return okCheckedDecimal(val, rscale);
+  return finishPower(okCheckedDecimal(val, rscale));
 }

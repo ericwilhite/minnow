@@ -42,12 +42,23 @@ const EMPTY_U8 = new Uint8Array(0);
 const EMPTY_VIEW = new DataView(EMPTY_U8.buffer);
 const VALIDITY_WORDS = BATCH_ROWS >>> 5;
 
-function fnv1a(bytes: Uint8Array, start: number, end: number): number {
-  let h = 2166136261;
-  for (let i = start; i < end; i++) {
-    h = Math.imul(h ^ (bytes[i] ?? 0), 16777619);
+function hashWordSlice(bytes: Uint8Array, view: DataView, start: number, end: number): number {
+  const len = end - start;
+  let h = (len ^ 0x9e3779b1) | 0;
+  let i = start;
+  for (; i + 4 <= end; i += 4) {
+    h = Math.imul(h ^ view.getInt32(i, true), 0x9e3779b1);
+    h = (h << 13) | (h >>> 19);
   }
-  return h >>> 0;
+  if (i < end) {
+    let tail = bytes[i] ?? 0;
+    if (i + 1 < end) tail |= (bytes[i + 1] ?? 0) << 8;
+    if (i + 2 < end) tail |= (bytes[i + 2] ?? 0) << 16;
+    h = Math.imul(h ^ tail, 0x9e3779b1);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  return (h ^ (h >>> 13)) >>> 0;
 }
 
 function bytesMatch(
@@ -58,6 +69,25 @@ function bytesMatch(
   len: number,
 ): boolean {
   for (let i = 0; i < len; i++) {
+    if (a[aStart + i] !== b[bStart + i]) return false;
+  }
+  return true;
+}
+
+function bytesMatchView(
+  a: Uint8Array,
+  aView: DataView,
+  aStart: number,
+  b: Uint8Array,
+  bView: DataView,
+  bStart: number,
+  len: number,
+): boolean {
+  let i = 0;
+  for (; i + 4 <= len; i += 4) {
+    if (aView.getInt32(aStart + i, true) !== bView.getInt32(bStart + i, true)) return false;
+  }
+  for (; i < len; i++) {
     if (a[aStart + i] !== b[bStart + i]) return false;
   }
   return true;
@@ -135,6 +165,7 @@ export class BuildTextDict {
     const slots = new Int32Array(DICT_SLOTS).fill(-1);
     const offsets = new Int32Array(MAX_JOIN_DICT_ENTRIES + 1);
     let bytes = new Uint8Array(bufCap);
+    let dictView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let size = 0;
     let used = 0;
     let hasNulls = false;
@@ -144,6 +175,7 @@ export class BuildTextDict {
       const vec = store.chunk(column, k);
       if (vec.data.layout !== "varlen") return cleanup();
       const srcBytes = vec.data.bytes;
+      const srcView = new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
       const srcOffsets = vec.data.offsets;
       const validity = vec.validity;
       const len = vec.length;
@@ -158,7 +190,7 @@ export class BuildTextDict {
         const from = srcOffsets[i] ?? 0;
         const to = srcOffsets[i + 1] ?? 0;
         const vLen = to - from;
-        let s = fnv1a(srcBytes, from, to) & DICT_MASK;
+        let s = hashWordSlice(srcBytes, srcView, from, to) & DICT_MASK;
         let code: number;
         for (;;) {
           const cand = slots[s] ?? -1;
@@ -177,18 +209,25 @@ export class BuildTextDict {
               charge.free(bufCap);
               charged -= bufCap;
               bytes = next;
+              dictView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
               bufCap = nextCap;
             }
             code = size++;
             slots[s] = code;
-            for (let b = 0; b < vLen; b++) bytes[used + b] = srcBytes[from + b] ?? 0;
+            let b = 0;
+            for (; b + 4 <= vLen; b += 4)
+              dictView.setInt32(used + b, srcView.getInt32(from + b, true), true);
+            for (; b < vLen; b++) bytes[used + b] = srcBytes[from + b] ?? 0;
             used += vLen;
             offsets[size] = used;
             break;
           }
           const cStart = offsets[cand] ?? 0;
           const cEnd = offsets[cand + 1] ?? 0;
-          if (cEnd - cStart === vLen && bytesMatch(bytes, cStart, srcBytes, from, vLen)) {
+          if (
+            cEnd - cStart === vLen &&
+            bytesMatchView(bytes, dictView, cStart, srcBytes, srcView, from, vLen)
+          ) {
             code = cand;
             break;
           }
@@ -600,7 +639,8 @@ export class ProbeTextDict {
         }
       }
       if (code < 0) {
-        let s = fnv1a(srcBytes, from, to) & DICT_MASK;
+        srcView ??= new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
+        let s = hashWordSlice(srcBytes, srcView, from, to) & DICT_MASK;
         for (;;) {
           const cand = slots[s] ?? -1;
           if (cand < 0) {
@@ -620,14 +660,20 @@ export class ProbeTextDict {
             }
             code = size++;
             slots[s] = code;
-            for (let b = 0; b < vLen; b++) bytes[used + b] = srcBytes[from + b] ?? 0;
+            let b = 0;
+            for (; b + 4 <= vLen; b += 4)
+              dictView.setInt32(used + b, srcView.getInt32(from + b, true), true);
+            for (; b < vLen; b++) bytes[used + b] = srcBytes[from + b] ?? 0;
             used += vLen;
             offsets[size] = used;
             break;
           }
           const cStart = offsets[cand] ?? 0;
           const cEnd = offsets[cand + 1] ?? 0;
-          if (cEnd - cStart === vLen && bytesMatch(bytes, cStart, srcBytes, from, vLen)) {
+          if (
+            cEnd - cStart === vLen &&
+            bytesMatchView(bytes, dictView, cStart, srcBytes, srcView, from, vLen)
+          ) {
             code = cand;
             break;
           }

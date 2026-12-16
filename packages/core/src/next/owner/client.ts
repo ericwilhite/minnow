@@ -102,6 +102,7 @@ import {
   type StatementKind,
 } from "./sequence.js";
 import { recyclingFrame } from "./recycling-frame.js";
+import type { ProtocolPort } from "./local-port.js";
 
 /** Maximum SQL text length eligible for the client's idle session-0 column-metadata cache. */
 const MAX_CACHED_TEXT_SQL_LENGTH = 4096;
@@ -440,7 +441,7 @@ export class ProtocolClient {
   readonly #live = new Set<ClientLiveState>();
   readonly #liveBySeq = new Map<number, ClientLiveState>();
   readonly #session0 = { transaction: "idle" as TransactionState, unresolvedControl: 0 };
-  #port: MessagePort | null = null;
+  #port: ProtocolPort | null = null;
   #generation = 0;
   #ownerId: string | null = null;
   #ownerLockHolder: string | null = null;
@@ -466,13 +467,22 @@ export class ProtocolClient {
   #outbox: Array<
     | { readonly pending: Pending; readonly retry: boolean }
     /** A message that must follow the requests queued before it (a prepared handle's release). */
-    | { readonly pending: null; readonly post: (port: MessagePort) => void }
+    | { readonly pending: null; readonly post: (port: ProtocolPort) => void }
   > = [];
   /** `#pump` is posting: a request it causes (a getter, a callback) waits behind it. */
   #pumping = false;
   #prepared = 0;
   /** Prepared id → its statement kind, as the owner's front end classified it (`Prepared`). */
   readonly #preparedKinds = new Map<number, PreparedStatementKind>();
+  /**
+   * Prepared id → the output columns an execution of it last returned, at that catalog version.
+   * Sent as `knownColumnsVersion`, so the owner leaves them out while the catalog is unchanged
+   * (server.ts `#columnsFor`); only an execution's own reply fills it, never the prepare reply.
+   */
+  readonly #preparedColumns = new Map<
+    number,
+    { readonly catalogVersion: number; readonly columns: readonly WireColumnMeta[] }
+  >();
   /** Exact-text output columns for idle session-0 queries at `#textColumnsCatalog` (LRU, capped). */
   readonly #textColumns = new Map<
     string,
@@ -593,7 +603,7 @@ export class ProtocolClient {
   }
 
   /** Opens the first connection. */
-  async connect(port: MessagePort, signal?: AbortSignal): Promise<Welcome> {
+  async connect(port: ProtocolPort, signal?: AbortSignal): Promise<Welcome> {
     const opening = this.#open(port, signal);
     const generation = this.#generation;
     const welcome = await opening;
@@ -639,7 +649,7 @@ export class ProtocolClient {
   }
 
   /** Opens the next generation on `port` and resends unanswered requests. */
-  async reconnect(port: MessagePort, signal?: AbortSignal): Promise<Welcome> {
+  async reconnect(port: ProtocolPort, signal?: AbortSignal): Promise<Welcome> {
     const opening = this.#open(port, signal);
     const generation = this.#generation;
     const welcome = await opening;
@@ -847,7 +857,7 @@ export class ProtocolClient {
     return error;
   }
 
-  #open(port: MessagePort, signal?: AbortSignal): Promise<Welcome> {
+  #open(port: ProtocolPort, signal?: AbortSignal): Promise<Welcome> {
     if (this.#replaced !== null) {
       port.close();
       return Promise.reject(this.#replaced);
@@ -954,6 +964,7 @@ export class ProtocolClient {
     this.#retiredSessions.clear();
     this.#lostCauses.clear();
     this.#preparedKinds.clear();
+    this.#preparedColumns.clear();
     this.#heldReleases.clear();
     this.#livenessWaiter = null;
     this.#outbox = [];
@@ -1194,6 +1205,7 @@ export class ProtocolClient {
   /** Releases a connection-scoped prepared handle. It cannot survive a reconnect. */
   unprepare(id: number): void {
     this.#preparedKinds.delete(id);
+    this.#preparedColumns.delete(id);
     if (this.#closed) return;
     // After the requests issued before it that use the handle have finished: the owner releases a
     // handle at once, while an execution may still wait behind its session (#84 round 7 review,
@@ -1831,6 +1843,19 @@ export class ProtocolClient {
         pending.sentKnownColumnsVersion = cached.catalogVersion;
         body = { ...body, knownColumnsVersion: cached.catalogVersion };
       }
+    } else if (
+      !retry &&
+      pending.columns === null &&
+      body.t === "statement" &&
+      body.prepared !== null &&
+      body.knownColumnsVersion === -1
+    ) {
+      const cached = this.#preparedColumns.get(body.prepared);
+      if (cached !== undefined) {
+        pending.columns = cached.columns;
+        pending.sentKnownColumnsVersion = cached.catalogVersion;
+        body = { ...body, knownColumnsVersion: cached.catalogVersion };
+      }
     }
     const cancelled = retry && (pending.cancelRequested || pending.signal?.aborted === true);
     port.postMessage({
@@ -2085,6 +2110,13 @@ export class ProtocolClient {
         this.#ownerEpoch = message.epoch;
         this.#textColumns.clear();
         this.#textColumnsCatalog = -1;
+        // Prepared handles belong to the connection (the owner's cache is per connection), so
+        // none answered before this welcome exists on the new one; a handle still in use fails
+        // there as unknown. Ids are never reused, and a prepare resent on this connection is
+        // answered after this welcome, so only dead entries go. A request already issued keeps
+        // the kind it was classified with.
+        this.#preparedKinds.clear();
+        this.#preparedColumns.clear();
         const welcome = this.#welcome;
         this.#welcome = null;
         // Before any resend or new request: the owner watches the lock only once announced.
@@ -2257,6 +2289,24 @@ export class ProtocolClient {
               if (oldest.done !== true) this.#textColumns.delete(oldest.value);
             }
             this.#textColumns.set(text, {
+              catalogVersion: message.summary.catalogVersion,
+              columns: pending.columns,
+            });
+          } else if (
+            // As for text: only a committed catalog's columns (an open transaction's DDL may be
+            // rolled back), and only what this execution's own reply carried.
+            !message.summary.replayed &&
+            !message.summary.closedEarly &&
+            pending.body.t === "statement" &&
+            pending.body.prepared !== null &&
+            message.summary.transaction === "idle" &&
+            pending.columnsFromServer &&
+            pending.columns !== null &&
+            (message.columnsCatalogVersion === undefined ||
+              message.columnsCatalogVersion === message.summary.catalogVersion) &&
+            this.#preparedKinds.has(pending.body.prepared)
+          ) {
+            this.#preparedColumns.set(pending.body.prepared, {
               catalogVersion: message.summary.catalogVersion,
               columns: pending.columns,
             });

@@ -37,7 +37,7 @@ await deleteLegacyDatabase("my-old-0x-app");
 
 - `listDatabases(platform?, options?)` enumerates both 1.0 stores (OPFS `minnow-core/` and IndexedDB `minnow-core:*`) and verified legacy 0.x stores (`minnowdb/` and legacy 0.x IndexedDB databases), ignoring unrelated application IndexedDB databases. Pass `{ probeTimeoutMs }` (default `1_000` ms) to bound each unprefixed IndexedDB layout probe; databases whose probe exceeds `probeTimeoutMs` are omitted from the list without throwing.
 - `deleteDatabase(name, platform?, options?)` removes 1.0 data from every available persistent backend (OPFS `minnow-core/<encoded>` and/or IndexedDB `minnow-core:<name>`).
-- `deleteLegacyDatabase(name, platform?, options?)` removes only verified legacy 0.x stores for `name` (never touching 1.0 stores or unrelated IndexedDB databases).
+- `deleteLegacyDatabase(name, platform?, options?)` removes only verified legacy 0.x stores for `name` (never touching 1.0 stores or unrelated IndexedDB databases). It takes no 0.x lock, so close every tab still running a 0.x build first (during a rolling deploy, wait until the old build is gone).
 - Backend-specific helpers `deleteOpfsDatabase` (`@minnowdb/core/storage/opfs`) and `deleteIndexedDbDatabase` (`@minnowdb/core/storage/indexeddb`) are also available.
 - Each 1.0 deletion helper acquires the host Web Lock (`minnow:<name>:host`) and checks that no owner or client locks are active before deleting. If another tab still holds the database open past `inUseTimeoutMs`, deletion refuses cleanly instead of corrupting an active session.
 

@@ -7,6 +7,7 @@ import { canonicalizeRow, createSecondaryIndexes, createTableSql, normalizeRows 
 import type {
   EngineDriver,
   EngineSession,
+  PreparedStatement,
   LiveSession,
   LoadContext,
   WriteSession,
@@ -33,16 +34,16 @@ async function estimatedStoredBytes(database: MinnowDatabase): Promise<number> {
 }
 
 /**
- * Converts Minnow 1.0 result rows onto the same footing as PGlite's benchmark driver:
- * exact NUMERIC (`decimal`) columns arrive as strings to preserve precision, so convert them
- * to numbers for cross-engine oracle comparison.
+ * Converts Minnow 1.0 result rows onto the same footing as the other drivers: the shared
+ * `canonicalizeRow` pass every engine's rows go through, plus exact NUMERIC (`decimal`) columns,
+ * which arrive as strings to preserve precision, converted to numbers the way PGlite's NUMERIC
+ * type parser does. One pass per row, like the other drivers.
  */
 function canonicalizeMinnowResult(result: Result): Array<Record<string, unknown>> {
-  const decimalCols = result.columns
-    .filter((column) => column.type.kind === "decimal")
-    .map((column) => column.name);
-  const rows = normalizeRows(result.rows());
-  return rows.map((row) => {
+  const decimalCols: string[] = [];
+  for (const column of result.columns)
+    if (column.type.kind === "decimal") decimalCols.push(column.name);
+  return result.rows().map((row) => {
     const out = canonicalizeRow(row);
     for (const name of decimalCols) {
       const value = out[name];
@@ -139,22 +140,25 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
         engine: backend.id,
         async prepare(sql) {
           const explanation = await database.explain(sql);
-          const statement: {
-            plan: string;
-            peakMemoryBytes?: number;
-            execute: () => Promise<Array<Record<string, unknown>>>;
-            executeCached: () => Promise<Array<Record<string, unknown>>>;
-            close: () => void;
-          } = {
+          // A genuine prepared statement, as the other engines use: parsed and planned once,
+          // executed by id, so prepareMs means the same thing here as there.
+          const prepared = await database.prepare(sql);
+          let sampledMemory = false;
+          const statement: PreparedStatement = {
             plan: explanation.text,
             execute: async () => {
-              const result = await database.query(sql);
-              const mem = await database.memoryStats();
-              statement.peakMemoryBytes = mem.peakBytes;
-              return canonicalizeMinnowResult(result);
+              const rows = canonicalizeMinnowResult(await prepared.query());
+              // The owner's high-water mark is a separate round trip, so it is read once, on the
+              // harness's untimed first execution, never inside a timed window.
+              if (!sampledMemory) {
+                sampledMemory = true;
+                statement.peakMemoryBytes = (await database.memoryStats()).peakBytes;
+              }
+              return rows;
             },
-            executeCached: async () => canonicalizeMinnowResult(await database.query(sql)),
-            close: () => undefined,
+            close: () => {
+              prepared.close();
+            },
           };
           return statement;
         },
@@ -243,12 +247,12 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
             prepareUpsert: (batch) => async () => {
               await database.upsert(schema.name, { columns: batch.columns });
             },
-            prepareUpdate: (keys, column, values) => async () => {
-              const rows = keys.map((key, index) => ({
-                [schema.primaryKey]: key,
-                [column]: values[index] ?? null,
-              }));
-              await database.update(schema.name, rows);
+            prepareUpdate: (keys, column, values) => {
+              // The same columnar form insert and upsert take, built before the timed call.
+              const batch = { columns: { [schema.primaryKey]: keys, [column]: values } };
+              return async () => {
+                await database.update(schema.name, batch);
+              };
             },
             readAll: async () =>
               normalizeRows(

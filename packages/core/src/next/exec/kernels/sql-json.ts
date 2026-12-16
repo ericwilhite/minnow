@@ -4,31 +4,20 @@
  */
 import { parseSqlJsonPath, type ParsedSqlJsonPath } from "../../ir/json-path.js";
 import type { PhysicalType } from "../../types.js";
-import type { Batch, Selection, Vector, VectorData } from "../../vector/vector.js";
+import type { Batch, Selection, Vector } from "../../vector/vector.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
-import { MAX_TEXT_OUTPUT_BYTES, utf8ByteLength, VarlenTextOut } from "./text.js";
+import { MAX_TEXT_OUTPUT_BYTES, readText, utf8ByteLength, VarlenTextOut } from "./text.js";
 import {
   countIn,
   isValidSlot,
   rowsIn,
   setValidity,
-  slotOf,
   type Compiled,
   type OutputArena,
 } from "./vectors.js";
 
-const UTF8_DECODER = new TextDecoder();
 const UTF8_ENCODER = new TextEncoder();
 const HEX = "0123456789abcdef";
-
-type VarlenData = Extract<VectorData, { layout: "varlen" }>;
-
-function readText(vector: Vector, row: number): string {
-  const [flat, slot] = slotOf(vector, row);
-  const data = flat.data as VarlenData;
-  const bytes = data.bytes.subarray(data.offsets[slot] ?? 0, data.offsets[slot + 1] ?? 0);
-  return bytes.length === 0 ? "" : UTF8_DECODER.decode(bytes);
-}
 
 type JsonNode =
   | { readonly kind: "null" }
@@ -597,47 +586,46 @@ export function compileSqlJson(
     return parsed;
   };
 
-  if (fn === "is_json") {
+  if (fn === "is_json" || fn === "json_exists") {
     const out = arena.flat({ kind: "bool" });
     return {
       type: { kind: "bool" },
       evaluate(batch: Batch, rows: Selection | null): Vector {
         const d = docArg.evaluate(batch, rows);
-        const k = secondArg.evaluate(batch, rows);
+        const s = secondArg.evaluate(batch, rows);
         const values = (out.vector.data as { values: Uint8Array }).values;
         let nulls = false;
         const count = countIn(rows, batch.length);
         const idx = rowsIn(rows);
         for (let i = 0; i < count; i++) {
           const row = idx[i] ?? 0;
-          if (!isValidSlot(d, row) || !isValidSlot(k, row)) {
+          if (!isValidSlot(d, row) || !isValidSlot(s, row)) {
             setValidity(out.validity, row, false);
             nulls = true;
             continue;
           }
-          const kind = readText(k, row);
-          let parsed: JsonNode | null = null;
-          try {
-            parsed = parseStrictJson(readText(d, row), false);
-          } catch (error) {
-            if (!(error instanceof JsonSyntaxError)) throw error;
-          }
+          const arg = readText(s, row);
+          const doc = readText(d, row);
           let ok = false;
-          if (parsed !== null) {
-            switch (kind) {
-              case "object":
-                ok = parsed.kind === "object";
-                break;
-              case "array":
-                ok = parsed.kind === "array";
-                break;
-              case "scalar":
-                ok = parsed.kind !== "object" && parsed.kind !== "array";
-                break;
-              default:
-                ok = true;
-                break;
+          if (fn === "is_json") {
+            let parsed: JsonNode | null = null;
+            try {
+              parsed = parseStrictJson(doc, false);
+            } catch (error) {
+              if (!(error instanceof JsonSyntaxError)) throw error;
             }
+            if (parsed !== null) {
+              ok =
+                arg === "object"
+                  ? parsed.kind === "object"
+                  : arg === "array"
+                    ? parsed.kind === "array"
+                    : arg === "scalar"
+                      ? parsed.kind !== "object" && parsed.kind !== "array"
+                      : true;
+            }
+          } else {
+            ok = evalPath(parseDocumentOrThrow(doc), getPath(arg, "JSON_EXISTS")).length > 0;
           }
           values[row] = ok ? 1 : 0;
           setValidity(out.validity, row, true);
@@ -649,84 +637,32 @@ export function compileSqlJson(
     };
   }
 
-  if (fn === "json_exists") {
-    const out = arena.flat({ kind: "bool" });
-    return {
-      type: { kind: "bool" },
-      evaluate(batch: Batch, rows: Selection | null): Vector {
-        const d = docArg.evaluate(batch, rows);
-        const p = secondArg.evaluate(batch, rows);
-        const values = (out.vector.data as { values: Uint8Array }).values;
-        let nulls = false;
-        const count = countIn(rows, batch.length);
-        const idx = rowsIn(rows);
-        for (let i = 0; i < count; i++) {
-          const row = idx[i] ?? 0;
-          if (!isValidSlot(d, row) || !isValidSlot(p, row)) {
-            setValidity(out.validity, row, false);
-            nulls = true;
-            continue;
-          }
-          const path = getPath(readText(p, row), "JSON_EXISTS");
-          const root = parseDocumentOrThrow(readText(d, row));
-          values[row] = evalPath(root, path).length > 0 ? 1 : 0;
-          setValidity(out.validity, row, true);
-        }
-        out.vector.length = batch.length;
-        out.vector.validity = nulls ? out.validity : null;
-        return out.vector;
-      },
-    };
-  }
-
-  if (fn === "json_value") {
+  if (fn === "json_value" || fn === "json_query") {
     const out = new VarlenTextOut(type, arena);
+    const caller = fn === "json_value" ? "JSON_VALUE" : "JSON_QUERY";
     return {
       type,
       evaluate(batch: Batch, rows: Selection | null): Vector {
         const d = docArg.evaluate(batch, rows);
         const p = secondArg.evaluate(batch, rows);
-        return out.build(batch.length, rows, "json_value", (row) => {
+        return out.build(batch.length, rows, fn, (row) => {
           if (!isValidSlot(d, row) || !isValidSlot(p, row)) return null;
-          const path = getPath(readText(p, row), "JSON_VALUE");
-          const root = parseDocumentOrThrow(readText(d, row));
-          const results = evalPath(root, path);
-          if (results.length !== 1) return null;
-          const found = results[0];
+          const results = evalPath(
+            parseDocumentOrThrow(readText(d, row)),
+            getPath(readText(p, row), caller),
+          );
+          const found = results.length === 1 ? results[0] : undefined;
           if (found === undefined) return null;
-          switch (found.kind) {
-            case "string":
-              return found.value;
-            case "number":
-              return found.raw;
-            case "bool":
-              return found.value ? "t" : "f";
-            case "null":
-            case "array":
-            case "object":
-              return null;
-          }
-        });
-      },
-    };
-  }
-
-  if (fn === "json_query") {
-    const out = new VarlenTextOut(type, arena);
-    return {
-      type,
-      evaluate(batch: Batch, rows: Selection | null): Vector {
-        const d = docArg.evaluate(batch, rows);
-        const p = secondArg.evaluate(batch, rows);
-        return out.build(batch.length, rows, "json_query", (row) => {
-          if (!isValidSlot(d, row) || !isValidSlot(p, row)) return null;
-          const path = getPath(readText(p, row), "JSON_QUERY");
-          const root = parseDocumentOrThrow(readText(d, row));
-          const results = evalPath(root, path);
-          if (results.length !== 1) return null;
-          const found = results[0];
-          if (found === undefined) return null;
-          return serializeJsonb(found);
+          if (fn === "json_query") return serializeJsonb(found);
+          return found.kind === "string"
+            ? found.value
+            : found.kind === "number"
+              ? found.raw
+              : found.kind === "bool"
+                ? found.value
+                  ? "t"
+                  : "f"
+                : null;
         });
       },
     };

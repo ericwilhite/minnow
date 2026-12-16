@@ -383,9 +383,7 @@ export function* aggregate(
         bigPrefix[i + 1] = (bigPrefix[i] ?? 0n) + (valid[i] === 1 ? (arg.big[i] ?? 0n) : 0n);
         if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
-    } else if (exact || running) {
-      // Exact integers below 2^53 in total, or floats added left to right (a running frame's
-      // members are a prefix, so its sum is the prefix itself).
+    } else if (exact) {
       prefix = work !== null && work.prefix.length > n ? work.prefix : new Float64Array(n + 1);
       prefix[0] = 0;
       let sum = 0;
@@ -393,7 +391,7 @@ export function* aggregate(
       for (let i = 0; i < n; i++) {
         if (valid[i] === 1) sum += values[i] ?? 0;
         prefix[i + 1] = sum;
-        if (exact && !Number.isSafeInteger(sum)) unsafe = true;
+        if (!Number.isSafeInteger(sum)) unsafe = true;
         if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
       if (unsafe) {
@@ -422,25 +420,7 @@ export function* aggregate(
         out.values[i] = 0;
         out.valid[i] = 0;
       } else {
-        let sum: number;
-        if (prefix !== null) sum = (prefix[e + 1] ?? 0) - (prefix[s] ?? 0);
-        else {
-          // Floats over a moving frame: re-added from the frame's head, in order.
-          sum = 0;
-          // A frame without NULLs (every member counted) needs no validity test.
-          if (values === null) sum = 0;
-          else if (valid === null || count === e - s + 1)
-            for (let j = s; j <= e; j++) {
-              sum += values[j] ?? 0;
-              if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
-            }
-          else
-            for (let j = s; j <= e; j++) {
-              if (valid[j] === 1) sum += values[j] ?? 0;
-              if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
-            }
-          if (e - s > 64 && slice.due()) yield;
-        }
+        const sum = prefix !== null ? (prefix[e + 1] ?? 0) - (prefix[s] ?? 0) : 0;
         out.values[i] = kind === "avg" ? sum / count : sum;
         out.valid[i] = 1;
       }
@@ -475,23 +455,11 @@ export function* aggregate(
             (bigPrefix[ranges[2 * r] ?? 0] ?? 0n);
         if (kind === "sum") out.big[i] = sum;
         out.values[i] = kind === "avg" ? Number(sum) / count : Number(sum);
-      } else if (prefix !== null && (exact || running)) {
-        let sum = 0;
-        for (let r = 0; r < k; r++)
-          sum += (prefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0) - (prefix[ranges[2 * r] ?? 0] ?? 0);
-        // A running float frame's sum is the prefix itself (exact subtraction of 0).
-        out.values[i] = kind === "avg" ? sum / count : sum;
       } else {
-        // Floats over a moving frame: re-added from the frame's head, in order.
         let sum = 0;
-        for (let r = 0; r < k; r++) {
-          const to = ranges[2 * r + 1] ?? -1;
-          for (let j = ranges[2 * r] ?? 0; j <= to; j++) {
-            if (valid?.[j] === 1) sum += values?.[j] ?? 0;
-            if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
-          }
-          if (to - (ranges[2 * r] ?? 0) > 64 && slice.due()) yield;
-        }
+        if (prefix !== null)
+          for (let r = 0; r < k; r++)
+            sum += (prefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0) - (prefix[ranges[2 * r] ?? 0] ?? 0);
         out.values[i] = kind === "avg" ? sum / count : sum;
       }
       out.valid[i] = 1;
@@ -682,31 +650,16 @@ function floatRunningEmitSafeChunk(
   isAvg: boolean,
 ): boolean {
   let allOutValid = true;
-  if (isAvg) {
-    for (let i = from; i < to; i++) {
-      const end = ends[i] ?? 0;
-      const count = end < 0 ? 0 : (counts[end + 1] ?? 0);
-      if (count > 0) {
-        outValid[i] = 1;
-        outValues[i] = (prefix[end + 1] ?? 0) / count;
-      } else {
-        outValid[i] = 0;
-        outValues[i] = 0;
-        allOutValid = false;
-      }
-    }
-  } else {
-    for (let i = from; i < to; i++) {
-      const end = ends[i] ?? 0;
-      const count = end < 0 ? 0 : (counts[end + 1] ?? 0);
-      if (count > 0) {
-        outValid[i] = 1;
-        outValues[i] = prefix[end + 1] ?? 0;
-      } else {
-        outValid[i] = 0;
-        outValues[i] = 0;
-        allOutValid = false;
-      }
+  for (let i = from; i < to; i++) {
+    const end = ends[i] ?? 0;
+    const count = end < 0 ? 0 : (counts[end + 1] ?? 0);
+    if (count > 0) {
+      outValid[i] = 1;
+      outValues[i] = isAvg ? (prefix[end + 1] ?? 0) / count : (prefix[end + 1] ?? 0);
+    } else {
+      outValid[i] = 0;
+      outValues[i] = 0;
+      allOutValid = false;
     }
   }
   return allOutValid;
@@ -1251,35 +1204,22 @@ function lagLeadChunk(
   to: number,
   n: number,
 ): void {
+  const sign = isLag ? -1 : 1;
   if (amount === null) {
-    if (isLag) {
-      for (let i = from; i < to; i++) out[i] = i > 0 ? i - 1 : DEFAULT_ROW;
-    } else {
-      const last = n - 1;
-      for (let i = from; i < to; i++) out[i] = i < last ? i + 1 : DEFAULT_ROW;
+    for (let i = from; i < to; i++) {
+      const target = i + sign;
+      out[i] = target >= 0 && target < n ? target : DEFAULT_ROW;
     }
     return;
   }
-  const valid = amount.valid;
-  const vals = amount.values;
-  if (isLag) {
-    for (let i = from; i < to; i++) {
-      if (valid[i] !== 1) {
-        out[i] = NULL_ROW;
-        continue;
-      }
-      const target = i - (vals[i] ?? 0);
-      out[i] = target >= 0 && target < n ? target : DEFAULT_ROW;
+  const { valid, values } = amount;
+  for (let i = from; i < to; i++) {
+    if (valid[i] !== 1) {
+      out[i] = NULL_ROW;
+      continue;
     }
-  } else {
-    for (let i = from; i < to; i++) {
-      if (valid[i] !== 1) {
-        out[i] = NULL_ROW;
-        continue;
-      }
-      const target = i + (vals[i] ?? 0);
-      out[i] = target >= 0 && target < n ? target : DEFAULT_ROW;
-    }
+    const target = i + sign * (values[i] ?? 0);
+    out[i] = target >= 0 && target < n ? target : DEFAULT_ROW;
   }
 }
 

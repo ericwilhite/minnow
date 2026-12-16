@@ -7,15 +7,14 @@
  * SQLSTATEs (`2201B`, `22023`, `54000`, `0A000`).
  */
 import type { PhysicalType } from "../../types.js";
-import type { Batch, Selection, Vector, VectorData } from "../../vector/vector.js";
+import type { Batch, Selection, Vector } from "../../vector/vector.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
-import { MAX_TEXT_OUTPUT_BYTES, VarlenTextOut } from "./text.js";
+import { MAX_TEXT_OUTPUT_BYTES, readText, VarlenTextOut } from "./text.js";
 import {
   countIn,
   isValidSlot,
   rowsIn,
   setValidity,
-  slotOf,
   type Compiled,
   type OutputArena,
 } from "./vectors.js";
@@ -25,7 +24,6 @@ const MAX_PATTERN_CHARS = 16_384;
 const MAX_STATES = 65_536;
 const MAX_REPEAT = 255;
 const MAX_WORK_STEPS = 200_000_000;
-const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 const ALPHA_NON_ASCII = /^\p{L}$/u;
 const LOWER_NON_ASCII = /^[\p{Ll}\p{Lt}]$/u;
@@ -33,15 +31,6 @@ const UPPER_NON_ASCII = /^[\p{Lu}\p{Lt}]$/u;
 const TITLECASE_NON_ASCII = /^\p{Lt}$/u;
 const PUNCT_NON_ASCII = /^[\p{P}\p{S}\p{Cf}]$/u;
 const NON_CTRL_NON_ASCII = /^(?:\P{C}|\p{Cf})$/u;
-
-type VarlenData = Extract<VectorData, { layout: "varlen" }>;
-
-function readText(vector: Vector, row: number): string {
-  const [flat, slot] = slotOf(vector, row);
-  const data = flat.data as VarlenData;
-  const bytes = data.bytes.subarray(data.offsets[slot] ?? 0, data.offsets[slot + 1] ?? 0);
-  return bytes.length === 0 ? "" : UTF8_DECODER.decode(bytes);
-}
 
 function isDigit(cp: number): boolean {
   return cp >= 48 && cp <= 57;
@@ -247,7 +236,10 @@ function nodeHasGroup(node: Node): boolean {
   }
 }
 
-function compileSubNfa(root: Node): SubNfa {
+function compileNfa(
+  root: Node,
+  withGroups: boolean,
+): { readonly instructions: Instruction[]; readonly start: number } {
   const instructions: Instruction[] = [{ kind: "match" }];
   const emit = (instruction: Instruction): number => {
     if (instructions.length >= MAX_STATES) limitExceeded("regular expression state limit exceeded");
@@ -256,7 +248,15 @@ function compileSubNfa(root: Node): SubNfa {
   };
   const compile = (node: Node, next: number): number => {
     if (node.kind === "character" || node.kind === "assert") return emit({ ...node, next });
-    if (node.kind === "group") return compile(node.child, next);
+    if (node.kind === "group")
+      return withGroups
+        ? emit({
+            kind: "save",
+            slot: node.group * 2,
+            clearUntil: node.endGroup * 2 + 1,
+            next: compile(node.child, emit({ kind: "save", slot: node.group * 2 + 1, next })),
+          })
+        : compile(node.child, next);
     if (node.kind === "sequence")
       return node.children.reduceRight((start, child) => compile(child, start), next);
     if (node.kind === "alternative")
@@ -276,7 +276,11 @@ function compileSubNfa(root: Node): SubNfa {
     for (let index = 0; index < node.min; index += 1) start = compile(node.child, start);
     return start;
   };
-  const start = compile(root, 0);
+  return { instructions, start: compile(root, 0) };
+}
+
+function compileSubNfa(root: Node): SubNfa {
+  const { instructions, start } = compileNfa(root, false);
   const revEdges: number[][] = Array.from({ length: instructions.length }, () => []);
   for (let pc = 0; pc < instructions.length; pc++) {
     const inst = instructions[pc];
@@ -630,7 +634,7 @@ export interface RegexMatchResult {
 
 /** Lockstep Thompson NFA / PikeVM implementing PostgreSQL POSIX ARE regular expressions. */
 export class PosixRegex {
-  readonly #instructions: Instruction[] = [{ kind: "match" }];
+  readonly #instructions: Instruction[];
   readonly #start: number;
   readonly #slots: number;
   readonly #global: boolean;
@@ -1052,46 +1056,9 @@ export class PosixRegex {
     this.groupCount = groups;
     this.#root = root;
     this.#slots = 2 * (groups + 1);
-
-    const emit = (instruction: Instruction): number => {
-      if (this.#instructions.length >= MAX_STATES)
-        limitExceeded("regular expression state limit exceeded");
-      this.#instructions.push(instruction);
-      return this.#instructions.length - 1;
-    };
-
-    const compile = (node: Node, next: number): number => {
-      if (node.kind === "character" || node.kind === "assert") return emit({ ...node, next });
-      if (node.kind === "group")
-        return emit({
-          kind: "save",
-          slot: node.group * 2,
-          clearUntil: node.endGroup * 2 + 1,
-          next: compile(node.child, emit({ kind: "save", slot: node.group * 2 + 1, next })),
-        });
-      if (node.kind === "sequence")
-        return node.children.reduceRight((start, child) => compile(child, start), next);
-      if (node.kind === "alternative")
-        return node.children.reduceRight((second, child, index) => {
-          const first = compile(child, next);
-          return index === node.children.length - 1
-            ? first
-            : emit({ kind: "split", first, second });
-        }, next);
-      let start = next;
-      if (node.max === Infinity) {
-        const loop: Instruction = { kind: "split", first: -1, second: next };
-        start = emit(loop);
-        loop.first = compile(node.child, start);
-      } else {
-        for (let index = node.min; index < node.max; index += 1)
-          start = emit({ kind: "split", first: compile(node.child, start), second: start });
-      }
-      for (let index = 0; index < node.min; index += 1) start = compile(node.child, start);
-      return start;
-    };
-
-    this.#start = compile(root, 0);
+    const compiled = compileNfa(root, true);
+    this.#instructions = compiled.instructions;
+    this.#start = compiled.start;
   }
 
   /** Fast O(N * S) lockstep Thompson NFA boolean match (zero per-character heap allocations). */

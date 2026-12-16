@@ -241,20 +241,6 @@ export async function measureOnSession(
         const { medianMs, p95Ms, batchSize } = await measureRepeated(async () => {
           rows = await prepared.execute();
         }, SAMPLE_COUNT);
-        // Engines with a result cache also report what a repeat costs an application that keeps
-        // the default on. It is a different quantity from medianMs, so it gets its own field
-        // instead of replacing it — and it is microseconds, so it needs the batching most.
-        let cachedMedianMs: number | undefined;
-        let cachedBatchSize: number | undefined;
-        if (prepared.executeCached !== undefined) {
-          // Bound to the statement: the harness only ever calls it back through the object.
-          const runCached = (): Promise<unknown> =>
-            prepared.executeCached?.() ?? Promise.resolve([]);
-          await runCached();
-          const cached = await measureRepeated(runCached, SAMPLE_COUNT);
-          cachedMedianMs = cached.medianMs;
-          cachedBatchSize = cached.batchSize;
-        }
         const tuples = canonicalTuples(rows, (row) =>
           definition.columns.map((column) => row[column]),
         );
@@ -265,8 +251,6 @@ export async function measureOnSession(
           medianMs,
           p95Ms,
           batchSize,
-          ...(cachedMedianMs === undefined ? {} : { cachedMedianMs }),
-          ...(cachedBatchSize === undefined ? {} : { cachedBatchSize }),
           ...(prepared.peakMemoryBytes === undefined
             ? {}
             : { peakMemoryBytes: prepared.peakMemoryBytes }),

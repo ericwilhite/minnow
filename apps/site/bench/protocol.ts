@@ -232,13 +232,6 @@ export interface ReferenceEngineMeasurement {
    */
   batchSize?: number;
   /**
-   * Minnow engines only: median of the same statement with its result memo left on — the
-   * default an application gets. Absent for engines with no result cache, which re-execute
-   * every call.
-   */
-  cachedMedianMs?: number;
-  cachedBatchSize?: number;
-  /**
    * Peak modeled execution memory in bytes, self-reported by engines that measure their own
    * execution. The browser's cross-engine memory API is unavailable in this harness (Chromium
    * refuses it without full site isolation, which Playwright's build lacks, and it does not

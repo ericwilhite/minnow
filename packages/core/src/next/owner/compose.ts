@@ -1,4 +1,6 @@
 import { LiveRuntime } from "../live/runtime.js";
+import { attachConstEval } from "../lower/const-eval.js";
+import { evalConstScalar } from "./const-eval.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
 import { nativeTriggerFiringEnabled } from "./native-trigger-gate.js";
@@ -494,6 +496,7 @@ class ComposedEngine implements CatalogOwnerEngine {
   #sessionId = 0;
 
   constructor(options: ComposeOptions) {
+    attachConstEval(options.planner, evalConstScalar);
     options.writePath.installFtsRenderer?.({
       ...ftsSemantics(),
       workspaceBytes: FTS_WORKSPACE_BYTES,

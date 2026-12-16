@@ -20,6 +20,7 @@ Minnow 1.0 is designed around four straightforward ideas that work together clea
 
 - Tabs coordinate through Web Locks (`navigator.locks`) so only one dedicated Web Worker opens storage for a database at a time.
 - Every tab talks to that owner over a direct `MessageChannel` port wired by the SharedWorker broker. Non-owner tabs load only the lightweight client (~zero engine weight).
+- `MinnowDatabase.open()` runs the owner and its client in the same thread. They speak the same protocol over an in-process channel instead of a `MessageChannel`: messages are still copied as `structuredClone` copies them, and replies still arrive asynchronously, each in a microtask instead of a message task. A long burst of round trips yields to the event loop every 4 ms, so timers, input and rendering still run.
 - An on-disk **request ledger** tracks committed client sequences, so if the hosting tab closes or crashes mid-write, another tab takes over, replays the WAL, and preserves exactly-once semantics.
 
 ## Storage: extent space, WAL & dual roots
