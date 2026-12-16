@@ -452,456 +452,1795 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("matches PostgreSQL for parameterized LIMIT/OFFSET in correlated scalar subqueries (negative, zero, NULL, INT8_MAX, derived aggregates)", async () => {
-    const schema = [
-      "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
-      "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
-      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
-      "INSERT INTO u VALUES (1, 1, 100), (2, 1, 200), (3, 1, 300), (4, 2, 400)",
-    ];
+  const PARAMETERIZED_DIFF_SCHEMA = [
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+    "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+    "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+    "INSERT INTO u VALUES (1, 1, 100), (2, 1, 200), (3, 1, 300), (4, 2, 400)",
+  ] as const;
 
-    const runParameterizedDiff = async (
+  const createParameterizedDiffHarness = (): {
+    run: (
       sql: string,
       params: ReadonlyArray<number | bigint | null>,
-      emptyOuter = false,
-    ): Promise<void> => {
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      emptyOuter?: boolean,
+    ) => Promise<void>;
+    invalidateSchema: () => void;
+    close: () => Promise<void>;
+  } => {
+    let pgSchemaReady = false;
+    let pgDirty = false;
+    let pgEmpty = false;
+
+    const ensurePgSchema = async (): Promise<void> => {
+      if (pgSchemaReady) return;
       await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-      try {
-        for (const stmt of schema) {
-          await db.execute(stmt);
-          await pg.exec(stmt);
-        }
-        if (emptyOuter) {
-          await db.execute("DELETE FROM t");
-          await pg.exec("DELETE FROM t");
-        }
-        const pgParams = params.map((v) => (typeof v === "bigint" ? v.toString() : v));
-        let pgErr: { code?: string } | undefined;
-        let pgRows: Array<Record<string, unknown>> | undefined;
-        try {
-          pgRows = (await pg.query(sql, pgParams)).rows as Array<Record<string, unknown>>;
-        } catch (error) {
-          pgErr = error as { code?: string };
-        }
-        let minnowErr: { sqlState?: string } | undefined;
-        let minnowRows: Array<Record<string, unknown>> | undefined;
-        try {
-          const res = await db.execute(sql, [...params]);
-          minnowRows = [];
-          for (let r = 0; r < res.rowCount; r++) {
-            const obj: Record<string, unknown> = {};
-            for (let c = 0; c < res.columns.length; c++) {
-              const col = res.columns[c];
-              if (col !== undefined) obj[col.name] = resultCell(res, r, c);
-            }
-            minnowRows.push(obj);
-          }
-        } catch (error) {
-          minnowErr = error as { sqlState?: string };
-        }
-        const label = `${sql} params=${JSON.stringify(pgParams)} emptyOuter=${String(emptyOuter)}`;
-        if (pgErr !== undefined) {
-          expect(minnowErr?.sqlState, label).toBe(pgErr.code);
-        } else {
-          expect(minnowErr, label).toBeUndefined();
-          const sortRows = (rows: Array<Record<string, unknown>>) =>
-            [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-          expect(sortRows(minnowRows ?? []), label).toEqual(sortRows(pgRows ?? []));
-        }
-        expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id"), label).toEqual(
-          (await pg.query("SELECT id, v FROM t ORDER BY id")).rows,
-        );
-      } finally {
-        await db.close();
+      for (const stmt of PARAMETERIZED_DIFF_SCHEMA) {
+        await pg.exec(stmt);
       }
+      pgSchemaReady = true;
+      pgDirty = false;
+      pgEmpty = false;
     };
 
-    const maxInt8 = 9223372036854775807n;
-    const minInt8 = -9223372036854775808n;
+    return {
+      invalidateSchema: () => {
+        pgSchemaReady = false;
+      },
+      close: async () => {
+        pgSchemaReady = false;
+      },
+      run: async (sql, params, emptyOuter = false) => {
+        await ensurePgSchema();
+        if (emptyOuter) {
+          if (!pgEmpty) {
+            await pg.exec("DELETE FROM t");
+            pgEmpty = true;
+            pgDirty = true;
+          }
+        } else if (pgDirty) {
+          await pg.exec("DELETE FROM t; INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+          pgDirty = false;
+          pgEmpty = false;
+        }
+        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        try {
+          for (const stmt of PARAMETERIZED_DIFF_SCHEMA) {
+            await db.execute(stmt);
+          }
+          if (emptyOuter) {
+            await db.execute("DELETE FROM t");
+          }
+          const pgParams = params.map((v) => (typeof v === "bigint" ? v.toString() : v));
+          let pgErr: { code?: string } | undefined;
+          let pgRows: Array<Record<string, unknown>> | undefined;
+          try {
+            pgRows = (await pg.query(sql, pgParams)).rows as Array<Record<string, unknown>>;
+          } catch (error) {
+            pgErr = error as { code?: string };
+          }
+          let minnowErr: { sqlState?: string } | undefined;
+          let minnowRows: Array<Record<string, unknown>> | undefined;
+          try {
+            const res = await db.execute(sql, [...params]);
+            minnowRows = [];
+            for (let r = 0; r < res.rowCount; r++) {
+              const obj: Record<string, unknown> = {};
+              for (let c = 0; c < res.columns.length; c++) {
+                const col = res.columns[c];
+                if (col !== undefined) obj[col.name] = resultCell(res, r, c);
+              }
+              minnowRows.push(obj);
+            }
+          } catch (error) {
+            minnowErr = error as { sqlState?: string };
+          }
+          const label = `${sql} params=${JSON.stringify(pgParams)} emptyOuter=${String(emptyOuter)}`;
+          if (pgErr !== undefined) {
+            expect(minnowErr?.sqlState, label).toBe(pgErr.code);
+          } else {
+            expect(minnowErr, label).toBeUndefined();
+            const sortRows = (rows: Array<Record<string, unknown>>) =>
+              [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+            expect(sortRows(minnowRows ?? []), label).toEqual(sortRows(pgRows ?? []));
+          }
+          expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id"), label).toEqual(
+            (await pg.query("SELECT id, v FROM t ORDER BY id")).rows,
+          );
+          if (pgErr === undefined && !sql.trimStart().toUpperCase().startsWith("SELECT")) {
+            pgDirty = true;
+          }
+        } finally {
+          await db.close();
+        }
+      },
+    };
+  };
 
-    // 1. Correlated aggregate scalar subquery with parameterized LIMIT / OFFSET
-    for (const limit of [-1, 0, 1, null, maxInt8, minInt8] as const) {
+  it("matches PostgreSQL for parameterized LIMIT/OFFSET in correlated scalar subqueries (negative, zero, NULL, INT8_MAX, derived aggregates)", async () => {
+    const schema = PARAMETERIZED_DIFF_SCHEMA;
+    const harness = createParameterizedDiffHarness();
+    const runParameterizedDiff = harness.run;
+    try {
+      const maxInt8 = 9223372036854775807n;
+      const minInt8 = -9223372036854775808n;
+
+      // 1. Correlated aggregate scalar subquery with parameterized LIMIT / OFFSET
+      for (const limit of [-1, 0, 1, null, maxInt8, minInt8] as const) {
+        await runParameterizedDiff(
+          "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
+          [limit],
+        );
+        await runParameterizedDiff(
+          "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id OFFSET $1) IS NULL RETURNING id",
+          [limit],
+        );
+      }
+      // LIMIT 0 OFFSET -1 still raises 2201X when an outer row reaches the subquery.
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT 0 OFFSET $1) IS NULL RETURNING id",
+        [-1],
+      );
+      // When no outer row reaches the subquery (empty table or false conjunct), PG skips SubPlan.
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1 OFFSET $2) IS NULL RETURNING id",
+        [-1, -1],
+        true,
+      );
       await runParameterizedDiff(
         "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
-        [limit],
+        [-1],
+        true,
       );
       await runParameterizedDiff(
-        "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id OFFSET $1) IS NULL RETURNING id",
-        [limit],
+        "DELETE FROM t WHERE t.id = 999 AND (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
+        [-1],
       );
-    }
-    // LIMIT 0 OFFSET -1 still raises 2201X when an outer row reaches the subquery.
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT 0 OFFSET $1) IS NULL RETURNING id",
-      [-1],
-    );
-    // When no outer row reaches the subquery (empty table or false conjunct), PG skips SubPlan.
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1 OFFSET $2) IS NULL RETURNING id",
-      [-1, -1],
-      true,
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
-      [-1],
-      true,
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE t.id = 999 AND (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT $1) IS NULL RETURNING id",
-      [-1],
-    );
 
-    // 2. Non-aggregate correlated scalar subquery with parameterized LIMIT & OFFSET (and OFFSET-only)
-    for (const offset of [-1, minInt8, 0, 2, null] as const) {
-      await runParameterizedDiff(
-        "DELETE FROM t WHERE (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) IS NULL RETURNING id",
-        [offset],
-      );
-    }
-    for (const [limit, offset] of [
-      [-1, 0],
-      [1, -1],
-      [-1, -1],
-      [minInt8, 0],
-      [1, minInt8],
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [1, 2],
-      [1, null],
-      [null, 0], // raises 21000 (cardinality violation) because k=1 has 3 rows
-      [null, 2], // keeps only row 3 for k=1 (1 row -> valid!)
-      [maxInt8, 2], // no INT8 overflow
-      [1, maxInt8], // no INT8 overflow -> all NULL
-    ] as const) {
-      await runParameterizedDiff(
-        "DELETE FROM t WHERE (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) IS NULL RETURNING id",
-        [limit, offset],
-      );
-      await runParameterizedDiff(
-        "SELECT id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) AS top_x FROM t ORDER BY id",
-        [limit, offset],
-      );
-    }
-
-    // 3. Outer aggregate wrapping a limited correlated derived table (Kysely jsonArrayFrom(...).limit(n) shape)
-    for (const [limit, offset] of [
-      [-1, 0],
-      [2, -1],
-      [0, 0],
-      [2, 0],
-      [2, 1],
-      [null, 0],
-      [2, null],
-      [maxInt8, 1],
-    ] as const) {
-      await runParameterizedDiff(
-        "SELECT id, (SELECT SUM(s.x)::INT FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s) AS sum_x FROM t ORDER BY id",
-        [limit, offset],
-      );
-    }
-
-    // 4. Typed NULL preservation when aggregate LIMIT 0 / positive OFFSET discards the row
-    for (const offset of [0, -1] as const) {
-      await runParameterizedDiff(
-        "UPDATE t SET v = (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT 0 OFFSET $1) RETURNING id, v",
-        [offset],
-      );
-    }
-
-    // 5. Unqualified WHERE predicate filters correlation probes regardless of projection order or nesting
-    await runParameterizedDiff(
-      "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t WHERE id = 2",
-      [2],
-    );
-    await runParameterizedDiff(
-      "SELECT id, (SELECT MAX(x) FROM u WHERE u.k = t.id) AS a, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t WHERE id = 2",
-      [2],
-    );
-    await runParameterizedDiff(
-      "SELECT sub.id, sub.b FROM (SELECT id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t WHERE id = 2) sub",
-      [2],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) FROM (SELECT id AS other FROM t) j WHERE t.id = j.other AND id = 2 RETURNING t.id, t.v",
-      [2],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) FROM (SELECT id AS other FROM t) j WHERE t.id = j.other AND other = 2 RETURNING t.id, t.v",
-      [2],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) FROM (SELECT id AS other FROM t) j WHERE t.id = j.other AND j.other = 2 RETURNING t.id, t.v",
-      [2],
-    );
-    await runParameterizedDiff(
-      "SELECT t.id, (SELECT MAX(x) FROM u WHERE u.k = t.id) AS a, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE id = 2",
-      [2],
-    );
-    await runParameterizedDiff(
-      "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE other = 2",
-      [2],
-    );
-    await runParameterizedDiff(
-      "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE j.other = 2",
-      [2],
-    );
-
-    // 6. Post-LIMIT vs pre-LIMIT expression evaluation boundary, inner predicates, unmatched inner rows, and alias shadowing
-    for (const limit of [2, -1] as const) {
-      await runParameterizedDiff(
-        "SELECT id, (SELECT SUM(1 / (s.x - 100))::INT FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS sum_inv FROM t ORDER BY id",
-        [limit],
-      );
-    }
-    await runParameterizedDiff(
-      "SELECT id, (SELECT 1 / (s.x - 100) FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS inv FROM t ORDER BY id",
-      [1],
-    );
-    for (const limit of [0, -1, 1] as const) {
-      await runParameterizedDiff(
-        "UPDATE t SET v = (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) RETURNING id, v",
-        [limit],
-      );
-      await runParameterizedDiff(
-        "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 100) = 0 ORDER BY x LIMIT $1) RETURNING id, v",
-        [limit],
-      );
-    }
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 100) = 0 ORDER BY x OFFSET $1) RETURNING id, v",
-      [-1],
-    );
-    for (const limit of [0, -1] as const) {
-      await runParameterizedDiff(
-        "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.id = u.id AND 1 / (u.x - 100) = 0 WHERE u.k = t.id ORDER BY u.x LIMIT $1) RETURNING id, v",
-        [limit],
-      );
-    }
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.id = u.id AND 1 / (u.x - 100) = 0 WHERE u.k = t.id ORDER BY u.x OFFSET $1) RETURNING id, v",
-      [-1],
-    );
-    for (const limit of [0, -1] as const) {
-      await runParameterizedDiff(
-        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
-        [limit],
-      );
-    }
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x OFFSET $1) RETURNING id, v",
-      [-1],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) WHERE id = 2 RETURNING id, v",
-      [1],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT s.y + 1 FROM (SELECT 1 / (x - 100) AS y FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1) s) >= 0 RETURNING id",
-      [],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT SUM(s.y) FROM (SELECT 1 / (x - 100) AS y FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) >= 0 RETURNING id",
-      [1],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT s.y + t.id FROM (SELECT x AS y FROM u t WHERE t.k = j.id ORDER BY x DESC LIMIT $1) s) = 303 RETURNING t.id",
-      [1],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT s.y + t.id FROM (SELECT x AS y FROM u t WHERE t.k = j.id ORDER BY x DESC LIMIT $1) s) FROM t j WHERE t.id = j.id RETURNING t.id, t.v",
-      [1],
-    );
-    await runParameterizedDiff(
-      "SELECT id, (SELECT s.x + 1 FROM (SELECT * FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS val FROM t ORDER BY id",
-      [1],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT t.y + t.id FROM (SELECT x AS y FROM u t WHERE t.k = j.id ORDER BY x DESC LIMIT $1) t) = 303 RETURNING t.id",
-      [1],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT s.y + k FROM (SELECT x AS y FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 301 RETURNING id",
-      [1],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT s.y + s.id FROM (SELECT x AS y, id, k AS id FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 303 RETURNING id",
-      [1],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT s.y + k FROM (SELECT x AS y FROM u a WHERE a.k = t.id AND a.id = 3) s) = 301 RETURNING id",
-      [],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT s.y + s.id FROM (SELECT x AS y, id, k AS id FROM u a WHERE a.k = t.id AND a.id = 3) s) = 303 RETURNING id",
-      [],
-    );
-    // Unmatched inner row (99, 99, 900) must not trigger 22012 in inner WHERE predicate (both plain and probeLifted)
-    for (const proj of ["x", "x + t.id"] as const) {
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-      try {
-        for (const stmt of [...schema, "INSERT INTO u VALUES (99, 99, 900)"]) {
-          await db.execute(stmt);
-          await pg.exec(stmt);
-        }
-        const sql = `UPDATE t SET v = (SELECT ${proj} FROM u WHERE u.k = t.id AND 1 / (x - 900) = 0 ORDER BY x LIMIT $1) RETURNING id, v`;
-        const minnowRes = await db.execute(sql, [1]);
-        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
-          id: resultCell(minnowRes, r, 0),
-          v: resultCell(minnowRes, r, 1),
-        })).sort((a, b) => Number(a.id) - Number(b.id));
-        const pgRows = (
-          (await pg.query(sql, [1])).rows as Array<{ id: number; v: number | null }>
-        ).sort((a, b) => a.id - b.id);
-        expect(minnowRows, sql).toEqual(pgRows);
-      } finally {
-        await db.close();
+      // 2. Non-aggregate correlated scalar subquery with parameterized LIMIT & OFFSET (and OFFSET-only)
+      for (const offset of [-1, minInt8, 0, 2, null] as const) {
+        await runParameterizedDiff(
+          "DELETE FROM t WHERE (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1) IS NULL RETURNING id",
+          [offset],
+        );
       }
-    }
-    // Joined sequence source must execute once (never cloned into correlation probes)
-    for (const limitClause of ["LIMIT 1", "LIMIT $1"] as const) {
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-      try {
-        for (const stmt of ["CREATE SEQUENCE seq", ...schema]) {
-          await db.execute(stmt);
-          await pg.exec(stmt);
-        }
-        const sql = `DELETE FROM t USING (SELECT nextval('seq')::int AS other) j WHERE t.id = j.other AND (SELECT x FROM u WHERE u.k = t.id ORDER BY x ${limitClause}) IS NULL RETURNING t.id`;
-        const params = limitClause === "LIMIT $1" ? [1] : [];
-        const minnowRet = await db.execute(sql, params);
-        const pgRet = await pg.query(sql, params);
-        expect(minnowRet.rowCount, limitClause).toBe(pgRet.rows.length);
-        const minnowNext = await executeObjects(db, "SELECT nextval('seq')::int AS n");
-        const pgNext = (await pg.query("SELECT nextval('seq')::int AS n")).rows;
-        expect(minnowNext, limitClause).toEqual(pgNext);
-      } finally {
-        await db.close();
+      for (const [limit, offset] of [
+        [-1, 0],
+        [1, -1],
+        [-1, -1],
+        [minInt8, 0],
+        [1, minInt8],
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [1, 2],
+        [1, null],
+        [null, 0], // raises 21000 (cardinality violation) because k=1 has 3 rows
+        [null, 2], // keeps only row 3 for k=1 (1 row -> valid!)
+        [maxInt8, 2], // no INT8 overflow
+        [1, maxInt8], // no INT8 overflow -> all NULL
+      ] as const) {
+        await runParameterizedDiff(
+          "DELETE FROM t WHERE (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) IS NULL RETURNING id",
+          [limit, offset],
+        );
+        await runParameterizedDiff(
+          "SELECT id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) AS top_x FROM t ORDER BY id",
+          [limit, offset],
+        );
       }
-    }
 
-    // 7. Nested parameterized bounds, deferred cardinality (CASE / OR / COALESCE / LEFT JOIN /
-    //    volatile LEFT JOIN / WITH TIES), range-join short-circuiting, derived predicate lifting,
-    //    and ambiguous outer column 42702
-    for (const [l1, l2] of [
-      [0, -1],
-      [1, -1],
-      [-1, -1],
-      [1, 2],
-      [1, 0],
-    ] as const) {
-      await runParameterizedDiff(
-        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x LIMIT $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
-        [l1, l2],
-      );
-    }
-    for (const [l1, o2] of [
-      [0, -1],
-      [1, -1],
-      [1, 1],
-      [1, 0],
-    ] as const) {
-      await runParameterizedDiff(
-        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x OFFSET $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
-        [l1, o2],
-      );
-    }
-    await runParameterizedDiff(
-      "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS val FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE j.other = (SELECT 2)",
-      [2],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) ELSE v END RETURNING id, v",
-      [2],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id) ELSE v END RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "SELECT t.id, COALESCE(CASE WHEN t.id = 1 THEN 999 ELSE NULL END, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1)) AS val FROM t ORDER BY t.id",
-      [2],
-    );
-    await runParameterizedDiff(
-      "SELECT t.id FROM t WHERE t.id = 1 OR (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) = 400 ORDER BY t.id",
-      [2],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) WHERE id = 2 RETURNING id, v",
-      [1],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT s.y + v FROM (SELECT x AS y FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 310 RETURNING t.id",
-      [1],
-    );
-    // Non-equality correlation key with outlier 1/(x-900)=0 must short-circuit unmatched inner rows
-    {
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-      try {
-        for (const stmt of [...schema, "INSERT INTO u VALUES (99, 99, 900)"]) {
-          await db.execute(stmt);
-          await pg.exec(stmt);
-        }
-        const sql =
-          "UPDATE t SET v = (SELECT x + t.id FROM u WHERE u.k <= t.id AND 1 / (x - 900) = 0 ORDER BY x LIMIT $1) RETURNING id, v";
-        const minnowRes = await db.execute(sql, [1]);
-        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
-          id: resultCell(minnowRes, r, 0),
-          v: resultCell(minnowRes, r, 1),
-        })).sort((a, b) => Number(a.id) - Number(b.id));
-        const pgRows = (
-          (await pg.query(sql, [1])).rows as Array<{ id: number; v: number | null }>
-        ).sort((a, b) => a.id - b.id);
-        expect(minnowRows, sql).toEqual(pgRows);
-      } finally {
-        await db.close();
+      // 3. Outer aggregate wrapping a limited correlated derived table (Kysely jsonArrayFrom(...).limit(n) shape)
+      for (const [limit, offset] of [
+        [-1, 0],
+        [2, -1],
+        [0, 0],
+        [2, 0],
+        [2, 1],
+        [null, 0],
+        [2, null],
+        [maxInt8, 1],
+      ] as const) {
+        await runParameterizedDiff(
+          "SELECT id, (SELECT SUM(s.x)::INT FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1 OFFSET $2) s) AS sum_x FROM t ORDER BY id",
+          [limit, offset],
+        );
       }
-    }
-    // Volatile LEFT JOIN filtering outer rows defers 21000 and advances sequence exactly once
-    {
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-      try {
-        for (const stmt of ["CREATE SEQUENCE seq", ...schema]) {
-          await db.execute(stmt);
-          await pg.exec(stmt);
-        }
-        const sql =
-          "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS val FROM t LEFT JOIN (SELECT nextval('seq')::int + 1 AS other) j ON t.id = j.other WHERE j.other = 2";
-        const minnowRes = await db.execute(sql, [2]);
-        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
-          id: resultCell(minnowRes, r, 0),
-          val: resultCell(minnowRes, r, 1),
-        }));
-        const pgRows = (await pg.query(sql, [2])).rows;
-        expect(minnowRows).toEqual(pgRows);
-        const minnowNext = await executeObjects(db, "SELECT nextval('seq')::int AS n");
-        const pgNext = (await pg.query("SELECT nextval('seq')::int AS n")).rows;
-        expect(minnowNext).toEqual(pgNext);
-      } finally {
-        await db.close();
-      }
-    }
 
-    // 8. R7 & R8 regressions: plain derived pull-up (filtering/computed/fallible projections and
-    //    aggregates), typed CASE/WHERE arithmetic never mirrored across differing key types or
-    //    unmatched zero keys, and short-circuited COALESCE(v, CASE WHEN ...) / CASE guards
-    for (const colType of ["double precision", "real", "numeric"] as const) {
+      // 4. Typed NULL preservation when aggregate LIMIT 0 / positive OFFSET discards the row
+      for (const offset of [0, -1] as const) {
+        await runParameterizedDiff(
+          "UPDATE t SET v = (SELECT MAX(x) FROM u WHERE u.k = t.id LIMIT 0 OFFSET $1) RETURNING id, v",
+          [offset],
+        );
+      }
+
+      // 5. Unqualified WHERE predicate filters correlation probes regardless of projection order or nesting
+      await runParameterizedDiff(
+        "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t WHERE id = 2",
+        [2],
+      );
+      await runParameterizedDiff(
+        "SELECT id, (SELECT MAX(x) FROM u WHERE u.k = t.id) AS a, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t WHERE id = 2",
+        [2],
+      );
+      await runParameterizedDiff(
+        "SELECT sub.id, sub.b FROM (SELECT id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t WHERE id = 2) sub",
+        [2],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) FROM (SELECT id AS other FROM t) j WHERE t.id = j.other AND id = 2 RETURNING t.id, t.v",
+        [2],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) FROM (SELECT id AS other FROM t) j WHERE t.id = j.other AND other = 2 RETURNING t.id, t.v",
+        [2],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) FROM (SELECT id AS other FROM t) j WHERE t.id = j.other AND j.other = 2 RETURNING t.id, t.v",
+        [2],
+      );
+      await runParameterizedDiff(
+        "SELECT t.id, (SELECT MAX(x) FROM u WHERE u.k = t.id) AS a, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS b FROM t JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE id = 2",
+        [2],
+      );
+      await runParameterizedDiff(
+        "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE other = 2",
+        [2],
+      );
+      await runParameterizedDiff(
+        "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS top_x FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE j.other = 2",
+        [2],
+      );
+
+      // 6. Post-LIMIT vs pre-LIMIT expression evaluation boundary, inner predicates, unmatched inner rows, and alias shadowing
+      for (const limit of [2, -1] as const) {
+        await runParameterizedDiff(
+          "SELECT id, (SELECT SUM(1 / (s.x - 100))::INT FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS sum_inv FROM t ORDER BY id",
+          [limit],
+        );
+      }
+      await runParameterizedDiff(
+        "SELECT id, (SELECT 1 / (s.x - 100) FROM (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS inv FROM t ORDER BY id",
+        [1],
+      );
+      for (const limit of [0, -1, 1] as const) {
+        await runParameterizedDiff(
+          "UPDATE t SET v = (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) RETURNING id, v",
+          [limit],
+        );
+        await runParameterizedDiff(
+          "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 100) = 0 ORDER BY x LIMIT $1) RETURNING id, v",
+          [limit],
+        );
+      }
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 100) = 0 ORDER BY x OFFSET $1) RETURNING id, v",
+        [-1],
+      );
+      for (const limit of [0, -1] as const) {
+        await runParameterizedDiff(
+          "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.id = u.id AND 1 / (u.x - 100) = 0 WHERE u.k = t.id ORDER BY u.x LIMIT $1) RETURNING id, v",
+          [limit],
+        );
+      }
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.id = u.id AND 1 / (u.x - 100) = 0 WHERE u.k = t.id ORDER BY u.x OFFSET $1) RETURNING id, v",
+        [-1],
+      );
+      for (const limit of [0, -1] as const) {
+        await runParameterizedDiff(
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
+          [limit],
+        );
+      }
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x OFFSET $1) RETURNING id, v",
+        [-1],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT 1 / (x - 100) FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) WHERE id = 2 RETURNING id, v",
+        [1],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT s.y + 1 FROM (SELECT 1 / (x - 100) AS y FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1) s) >= 0 RETURNING id",
+        [],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT SUM(s.y) FROM (SELECT 1 / (x - 100) AS y FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) >= 0 RETURNING id",
+        [1],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT s.y + t.id FROM (SELECT x AS y FROM u t WHERE t.k = j.id ORDER BY x DESC LIMIT $1) s) = 303 RETURNING t.id",
+        [1],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT s.y + t.id FROM (SELECT x AS y FROM u t WHERE t.k = j.id ORDER BY x DESC LIMIT $1) s) FROM t j WHERE t.id = j.id RETURNING t.id, t.v",
+        [1],
+      );
+      await runParameterizedDiff(
+        "SELECT id, (SELECT s.x + 1 FROM (SELECT * FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT $1) s) AS val FROM t ORDER BY id",
+        [1],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT t.y + t.id FROM (SELECT x AS y FROM u t WHERE t.k = j.id ORDER BY x DESC LIMIT $1) t) = 303 RETURNING t.id",
+        [1],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT s.y + k FROM (SELECT x AS y FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 301 RETURNING id",
+        [1],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT s.y + s.id FROM (SELECT x AS y, id, k AS id FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 303 RETURNING id",
+        [1],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT s.y + k FROM (SELECT x AS y FROM u a WHERE a.k = t.id AND a.id = 3) s) = 301 RETURNING id",
+        [],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT s.y + s.id FROM (SELECT x AS y, id, k AS id FROM u a WHERE a.k = t.id AND a.id = 3) s) = 303 RETURNING id",
+        [],
+      );
+      // Unmatched inner row (99, 99, 900) must not trigger 22012 in inner WHERE predicate (both plain and probeLifted)
+      for (const proj of ["x", "x + t.id"] as const) {
+        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+        try {
+          for (const stmt of [...schema, "INSERT INTO u VALUES (99, 99, 900)"]) {
+            await db.execute(stmt);
+            await pg.exec(stmt);
+          }
+          const sql = `UPDATE t SET v = (SELECT ${proj} FROM u WHERE u.k = t.id AND 1 / (x - 900) = 0 ORDER BY x LIMIT $1) RETURNING id, v`;
+          const minnowRes = await db.execute(sql, [1]);
+          const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+            id: resultCell(minnowRes, r, 0),
+            v: resultCell(minnowRes, r, 1),
+          })).sort((a, b) => Number(a.id) - Number(b.id));
+          const pgRows = (
+            (await pg.query(sql, [1])).rows as Array<{ id: number; v: number | null }>
+          ).sort((a, b) => a.id - b.id);
+          expect(minnowRows, sql).toEqual(pgRows);
+        } finally {
+          await db.close();
+        }
+      }
+      // Joined sequence source must execute once (never cloned into correlation probes)
+      for (const limitClause of ["LIMIT 1", "LIMIT $1"] as const) {
+        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+        try {
+          for (const stmt of ["CREATE SEQUENCE seq", ...schema]) {
+            await db.execute(stmt);
+            await pg.exec(stmt);
+          }
+          const sql = `DELETE FROM t USING (SELECT nextval('seq')::int AS other) j WHERE t.id = j.other AND (SELECT x FROM u WHERE u.k = t.id ORDER BY x ${limitClause}) IS NULL RETURNING t.id`;
+          const params = limitClause === "LIMIT $1" ? [1] : [];
+          const minnowRet = await db.execute(sql, params);
+          const pgRet = await pg.query(sql, params);
+          expect(minnowRet.rowCount, limitClause).toBe(pgRet.rows.length);
+          const minnowNext = await executeObjects(db, "SELECT nextval('seq')::int AS n");
+          const pgNext = (await pg.query("SELECT nextval('seq')::int AS n")).rows;
+          expect(minnowNext, limitClause).toEqual(pgNext);
+        } finally {
+          await db.close();
+        }
+      }
+      harness.invalidateSchema();
+
+      // 7. Nested parameterized bounds, deferred cardinality (CASE / OR / COALESCE / LEFT JOIN /
+      //    volatile LEFT JOIN / WITH TIES), range-join short-circuiting, derived predicate lifting,
+      //    and ambiguous outer column 42702
+      for (const [l1, l2] of [
+        [0, -1],
+        [1, -1],
+        [-1, -1],
+        [1, 2],
+        [1, 0],
+      ] as const) {
+        await runParameterizedDiff(
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x LIMIT $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
+          [l1, l2],
+        );
+      }
+      for (const [l1, o2] of [
+        [0, -1],
+        [1, -1],
+        [1, 1],
+        [1, 0],
+      ] as const) {
+        await runParameterizedDiff(
+          "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x OFFSET $2) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) RETURNING id, v",
+          [l1, o2],
+        );
+      }
+      await runParameterizedDiff(
+        "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS val FROM t LEFT JOIN (SELECT id AS other FROM t) j ON t.id = j.other WHERE j.other = (SELECT 2)",
+        [2],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) ELSE v END RETURNING id, v",
+        [2],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id) ELSE v END RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "SELECT t.id, COALESCE(CASE WHEN t.id = 1 THEN 999 ELSE NULL END, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1)) AS val FROM t ORDER BY t.id",
+        [2],
+      );
+      await runParameterizedDiff(
+        "SELECT t.id FROM t WHERE t.id = 1 OR (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) = 400 ORDER BY t.id",
+        [2],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id ORDER BY a.x LIMIT $1) WHERE id = 2 RETURNING id, v",
+        [1],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t USING t j WHERE t.id = j.id AND (SELECT s.y + v FROM (SELECT x AS y FROM u a WHERE a.k = t.id ORDER BY x DESC LIMIT $1) s) = 310 RETURNING t.id",
+        [1],
+      );
+      // Non-equality correlation key with outlier 1/(x-900)=0 must short-circuit unmatched inner rows
+      {
+        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+        try {
+          for (const stmt of [...schema, "INSERT INTO u VALUES (99, 99, 900)"]) {
+            await db.execute(stmt);
+            await pg.exec(stmt);
+          }
+          const sql =
+            "UPDATE t SET v = (SELECT x + t.id FROM u WHERE u.k <= t.id AND 1 / (x - 900) = 0 ORDER BY x LIMIT $1) RETURNING id, v";
+          const minnowRes = await db.execute(sql, [1]);
+          const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+            id: resultCell(minnowRes, r, 0),
+            v: resultCell(minnowRes, r, 1),
+          })).sort((a, b) => Number(a.id) - Number(b.id));
+          const pgRows = (
+            (await pg.query(sql, [1])).rows as Array<{ id: number; v: number | null }>
+          ).sort((a, b) => a.id - b.id);
+          expect(minnowRows, sql).toEqual(pgRows);
+        } finally {
+          await db.close();
+        }
+      }
+      // Volatile LEFT JOIN filtering outer rows defers 21000 and advances sequence exactly once
+      {
+        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+        try {
+          for (const stmt of ["CREATE SEQUENCE seq", ...schema]) {
+            await db.execute(stmt);
+            await pg.exec(stmt);
+          }
+          const sql =
+            "SELECT t.id, (SELECT x FROM u WHERE u.k = t.id ORDER BY x LIMIT $1) AS val FROM t LEFT JOIN (SELECT nextval('seq')::int + 1 AS other) j ON t.id = j.other WHERE j.other = 2";
+          const minnowRes = await db.execute(sql, [2]);
+          const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+            id: resultCell(minnowRes, r, 0),
+            val: resultCell(minnowRes, r, 1),
+          }));
+          const pgRows = (await pg.query(sql, [2])).rows;
+          expect(minnowRows).toEqual(pgRows);
+          const minnowNext = await executeObjects(db, "SELECT nextval('seq')::int AS n");
+          const pgNext = (await pg.query("SELECT nextval('seq')::int AS n")).rows;
+          expect(minnowNext).toEqual(pgNext);
+        } finally {
+          await db.close();
+        }
+      }
+    } finally {
+      await harness.close();
+    }
+  }, 60_000);
+
+  it("matches PostgreSQL for R7–R18 derived pull-up, predicate cost ordering, and constant folding", async () => {
+    const schema = PARAMETERIZED_DIFF_SCHEMA;
+    const harness = createParameterizedDiffHarness();
+    const runParameterizedDiff = harness.run;
+    try {
+      // 8. R7 & R8 regressions: plain derived pull-up (filtering/computed/fallible projections and
+      //    aggregates), typed CASE/WHERE arithmetic never mirrored across differing key types or
+      //    unmatched zero keys, and short-circuited COALESCE(v, CASE WHEN ...) / CASE guards
+      for (const colType of ["double precision", "real", "numeric"] as const) {
+        for (const sql of [
+          "UPDATE t SET v = CASE WHEN 1 / t.id = 0 THEN (SELECT x FROM z WHERE k = t.id) ELSE v END RETURNING id, v",
+          "UPDATE t SET v = (SELECT x FROM z WHERE k = t.id) WHERE 1 / t.id = 0 RETURNING id, v",
+        ]) {
+          const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+          await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+          try {
+            for (const stmt of [
+              ...schema,
+              `CREATE TABLE z (k ${colType}, x INTEGER)`,
+              "INSERT INTO z VALUES (2, 400), (3, 500)",
+            ]) {
+              await db.execute(stmt);
+              await pg.exec(stmt);
+            }
+            const minnowRes = await db.execute(sql);
+            const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
+              id: resultCell(minnowRes, r, 0),
+              v: resultCell(minnowRes, r, 1),
+            })).sort((a, b) => Number(a.id) - Number(b.id));
+            const pgRows = (
+              (await pg.query(sql)).rows as Array<{ id: number; v: number | null }>
+            ).sort((a, b) => a.id - b.id);
+            expect(minnowRows, `${colType}: ${sql}`).toEqual(pgRows);
+          } finally {
+            await db.close();
+          }
+        }
+      }
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, 600 / (x - 100) AS x FROM u WHERE x <> 100) a WHERE a.k = t.id ORDER BY a.x LIMIT 1) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.val FROM (SELECT k, 600 / (x - 100) AS val FROM u) a WHERE a.k = t.id) WHERE id + 0 = 2 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.val FROM (SELECT k, x + 1 AS val FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT MAX(a.val) FROM (SELECT k, x + 1 AS val FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE CASE WHEN id = 2 THEN (SELECT 1 / (x - 100) FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE 0 END IS NULL RETURNING id",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 100) = 0 ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "SELECT t.id, CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE u.k = t.id) ELSE 0 END AS val FROM t WHERE t.v > 10 ORDER BY t.id",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = COALESCE(v, CASE WHEN (SELECT x FROM u) > 1 THEN (SELECT x FROM u WHERE k = t.id LIMIT 1) ELSE 0 END) RETURNING id, v",
+        [],
+      );
+      // R9 regressions: preserve derived ORDER BY, never hoist fallible CASE guards ahead of joins,
+      // keep pure-projection predicate lifting fallback for joins/alias-shadowing, and support
+      // skipped CASE aggregates & computed derived WHERE predicates
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x DESC) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY u.missing) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE t.id IN (SELECT k FROM u WHERE k = 2) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.k = 2) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE t.id NOT IN (SELECT id FROM t WHERE id = 1) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END FROM (SELECT 2 AS k) f WHERE t.id = f.k RETURNING t.id, t.v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN id = 2 THEN (SELECT MAX(1 / (x - 100)) FROM u WHERE u.k = t.id) ELSE v END RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.val FROM (SELECT k, 600 / (x - 100) AS val FROM u WHERE x <> 100) a WHERE a.k = t.id AND a.val > 0 ORDER BY a.val LIMIT 1) RETURNING id, v",
+        [],
+      );
+      // R10 regressions: preserve pulled-up derived ORDER BY through correlation joins and defer
+      // fallible ORDER BY expressions, isolate fallible CASE probe guards above IN/EXISTS/NOT IN/
+      // FROM joins, and preserve derived WHERE before fallible join ON and enclosing predicates
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x) a WHERE a.k = t.id LIMIT 1) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
+        [1],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x DESC) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
+        [1],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN 1 / id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE t.id IN (SELECT k FROM u WHERE k = 2) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END FROM (SELECT 2 AS k) f WHERE t.id = f.k RETURNING t.id, t.v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.k = 2) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE t.id NOT IN (SELECT id FROM t WHERE id <> 2) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE x <> 100) a WHERE a.k = t.id AND 10000 / (a.x - 100) > 0) RETURNING id, v",
+        [],
+      );
+      // R11 regressions: preserve derived ORDER BY errors when unwindowed or aggregated, lift
+      // fallible derived predicates past arithmetic join ONs while keeping protective filters,
+      // order fallible-free predicates ahead of fallible ones, and pull up shadowed-alias ORDER BY
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id) WHERE id = 2 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT MAX(a.x) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT 1) WHERE id = 2 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT $1) WHERE id = 2 RETURNING id, v",
+        [1],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x + 0 WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = abs(a.x) WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = coalesce(a.x, 0) WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x = 400) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t ORDER BY x) a WHERE a.k = t.id LIMIT 1) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t ORDER BY x DESC) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
+        [1],
+      );
+      // R12 regressions: push correlation probes beneath derived bases via SEMI JOIN without
+      // lifting predicates past joins, preserve evaluation boundaries for protective filters and
+      // derived ORDER BY on unmatched keys, and order pulled-up predicates by cost (not safe-first)
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x / 2 WHERE a.k = t.id) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x / 2 WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 403)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND CASE WHEN a.x = 400 THEN true WHEN a.x = 401 THEN true WHEN a.x = 402 THEN true WHEN a.x = 403 THEN true ELSE false END) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT * FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) AS a(kk, xx) WHERE a.kk = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT MAX(a.x) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT MAX(a.x) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT $1) WHERE v = 20 RETURNING id, v",
+        [1],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT $1) WHERE id = 2 RETURNING id, v",
+        [0],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT $1) WHERE id = 2 RETURNING id, v",
+        [-1],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE abs(x) <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x + 0 <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE coalesce(x, 0) <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x::bigint <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "DELETE FROM t WHERE (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) = 400 AND v = 20 RETURNING id",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT u.k, u.x FROM u JOIN u z ON z.x = 10000 / (u.x - 100) WHERE 1 / (u.x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.x = 10000 / (u.x - 100) WHERE u.x <> 100 AND u.k = t.id) RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT b.x FROM (SELECT a.k, a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a) b JOIN u z ON z.x = b.x WHERE b.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.mx FROM (SELECT k, MAX(x) AS mx FROM u WHERE 1 / (x - 100) = 0 GROUP BY k) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x + t.v FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM u z JOIN (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
+        [],
+      );
+      // R13 regressions: cost-order predicates pushed into joined derived tables, match PostgreSQL's
+      // hashed IN-list (9+ constants) and 3-clause OR/CASE cost boundaries, sort predicates for
+      // unfiltered derived sources, and handle partial columnAliases
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x = 200) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406)) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406, 407)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406, 407, 408)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND CASE WHEN a.x = 400 THEN true WHEN a.x = 401 THEN true WHEN a.x = 402 THEN true ELSE false END) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u) a WHERE a.k = t.id AND 1 / (a.x - 100) = 0 AND a.x = 200) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) AS a(kk, xx) JOIN u z ON z.x = a.xx WHERE a.kk = t.id AND a.xx = 200) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406)) AS a(kk, xx) JOIN u z ON z.x = a.xx WHERE a.kk = t.id AND 1 / (a.xx - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      // R14 regressions: preserve predicate eval costs through synthetic CASE guards and OR-to-IN
+      // coalescing (both directions across joined derived tables), and recognize foldable constants
+      // (-1, casts, constant arithmetic, bound $1) in IN/NOT IN lists
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406, 407, 408)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405)) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406, 407, 408)) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0 AND (a.x = 400 OR a.x = 401 OR a.x = 402)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0 AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 403)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x = 400 OR x = 401 OR x = 402) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x = 400 OR x = 401 OR x = 402 OR x = 403) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND CASE WHEN a.x = 400 THEN true WHEN a.x = 401 THEN true WHEN a.x = 402 THEN true WHEN a.x = 403 THEN true ELSE false END) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE CASE WHEN x = 400 THEN true WHEN x = 401 THEN true WHEN x = 402 THEN true ELSE false END) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (-1, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (1, 2::int, 1 + 1, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN ($1, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [400],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN ($1, 2, 3, 4, 5, 6, 7) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [400],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x NOT IN (100, 200, 300, 400, 500, 600, 700) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x NOT IN (100, 200, 300, 400, 500, 600, 700, 800, 900) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      // R15 regressions: prioritize constant-expression errors ahead of row filters, support
+      // foldable non-literal divisors (10/(1+1), 10/(2::int)) in hashed IN lists, and apply PG OR
+      // simplifications (dropping NULL/FALSE/1=2 branches and collapsing all-identical equalities)
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / 0 AND x IN (-1, 400, 401)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / 0 AND x IN (-1, 400, 401, 402)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / 0 AND x IN (-1, 400, 401, 402, 403, 404, 405, 406, 407)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / (2 - 2) AND x IN (-1, 400, 401)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 2147483647 + 1) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 'abc'::int) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x = 400) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x = 1 / 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (10 / (1 + 1), 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (10 / (2::int), 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = NULL)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR 1 = 2)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND 1 / (x - 100) = 0 AND (x = 400 OR x = 400 OR x = 400 OR x = 400)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 400)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      // R16 regressions: BigInt-safe OR parameterization, short-circuiting COALESCE/CASE in constant
+      // error detection, preserving mixed-orientation OR equalities, int32 CAST/MOD/DIV folding
+      await runParameterizedDiff(
+        "SELECT id FROM t WHERE id + 9007199254740992 = 9007199254740993 OR id = 2 ORDER BY id",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = coalesce(0, 1 / 0)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = CASE WHEN false THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = CASE WHEN true THEN 0 ELSE 1 / 0 END) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR 400 = a.x)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (400 = a.x OR 400 = a.x OR 400 = a.x OR 400 = a.x)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 2147483647::int + 1) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (1::int / 2)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400::int)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (10 / mod(5, 3), 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      // R17 regressions: carry SQL types in folded OR keys, round (not truncate) float/numeric->int
+      // casts, type DIV as numeric, exclude NULL branches from OR orientation tracking, and evaluate
+      // constant CASE values inside constant arithmetic
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400::bigint)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.6::int)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN div(1, 1) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400 OR NULL = a.x)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (CASE WHEN false THEN 1 / 0 ELSE 0 END)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (CASE WHEN true THEN 0 ELSE 1 / 0 END)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = '400.6'::int) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (CASE WHEN true THEN 1 ELSE 1 / 0 END, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      // R18 regressions: CASE/COALESCE resolved result type across all branches, REAL binary32
+      // rounding via Math.fround, exact NUMERIC literal rounding via exactText, and O(N) memoized
+      // nested CASE evaluation
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE 0::bigint END)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN true THEN 1 ELSE 0.0 END) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, 0::bigint))) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 32767.49999::real::smallint) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.50001::real::int)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      await runParameterizedDiff(
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999999::int)) WHERE id = 1 RETURNING id, v",
+        [],
+      );
+      let deepCase = "0";
+      for (let depth = 0; depth < 25; depth++) {
+        deepCase = `CASE WHEN (${deepCase}) = 0 THEN 0 ELSE 1 END`;
+      }
+      await runParameterizedDiff(
+        `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = ${deepCase}) WHERE id = 1 RETURNING id, v`,
+        [],
+      );
+    } finally {
+      await harness.close();
+    }
+  }, 60_000);
+
+  it("matches PostgreSQL for R19–R37 numeric/float/cast folding and error ordering", async () => {
+    const harness = createParameterizedDiffHarness();
+    const runParameterizedDiff = harness.run;
+    try {
+      // R19: mixed real arithmetic promotes to float8; float4/float8 underflow raises 22003;
+      // exact BigInt/Decimal comparisons, bigint overflow, and OR dedup preserve precision;
+      // single-rounding strtof for decimal -> real; COALESCE/CASE with ::numeric; explicit
+      // ::numeric and ::numeric(p, s) (including negative scale) typmod casts.
       for (const sql of [
-        "UPDATE t SET v = CASE WHEN 1 / t.id = 0 THEN (SELECT x FROM z WHERE k = t.id) ELSE v END RETURNING id, v",
-        "UPDATE t SET v = (SELECT x FROM z WHERE k = t.id) WHERE 1 / t.id = 0 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1::real + 16777216 > 16777216 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1::real + 16777216::real > 16777216 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = '1e-60'::real) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = '1e-400'::double precision) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1e-30::real * 1e-30::real) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = '0e-400'::double precision) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 100000000000000000001 > 100000000000000000000 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 9223372036854775807::bigint + 1) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(1, 0::numeric) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN true THEN 1 ELSE 0::numeric END) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 32767.50000000000001::numeric::smallint) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = '400.50001525878906251'::real::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = '400.50001525878906250'::real::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999999::numeric::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999999::numeric(5, 1)::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 405::numeric(5, -1)::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 404::numeric(5, -1)::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 100000000000000000000 OR a.x = 100000000000000000000 OR a.x = 100000000000000000000 OR a.x = 100000000000000000001)) WHERE id = 1 RETURNING id, v",
+        // R20: mixed float comparisons convert exact operands to float8; float4/float8 -> numeric
+        // uses PG 6/15 significant digits; OR dedup preserves numeric typmods and signed zero;
+        // CASE/COALESCE handle `1 + NULL`, untyped string literals, and implicit float overflow/underflow.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 0.1::double precision = 0.1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 9007199254740993::bigint = 9007199254740992::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 0.1::real::numeric = 0.1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1.0000000000000002::double precision::numeric = 1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49997::real::numeric::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999994::double precision::numeric::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400.00 OR a.x = 400.00 OR a.x = 400.00 OR a.x = 400::numeric(5, 2))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(6, 2))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric OR a.x = 400::numeric OR a.x = 400::numeric OR a.x = 400::numeric(5, -1))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = COALESCE(400::numeric(5, 2), 1::numeric(6, 2)))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, 1 + NULL))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, '0'))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE 1 + NULL END)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE '0' END)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(1e-60, 0::real)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN true THEN 1e40 ELSE 0::real END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(1e-400, 0::double precision)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = 0::real)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = 0::double precision)) WHERE id = 1 RETURNING id, v",
+        // R21: ABS(unknown|untyped NULL) resolves to float8; typed NULL comparisons coerce
+        // non-null constants; negated out-of-cap literals (-1e4000) and reachable non-constant
+        // CASE branches detect implicit float overflow/underflow.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(1, ABS('1')) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN true THEN 1 ELSE ABS('1') END) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, ABS('1')))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, ABS(NULL)))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1e400 = NULL::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(-1e4000, 0::real)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN x = 200 THEN 1e40 ELSE 0::real END) WHERE id = 1 RETURNING id, v",
+        // R22: (-0.0)::real/float8 stays positive zero; PG16+ integer text input ('1_0', '0x1',
+        // '0o17', '0b10', long leading zeros) does not trigger false error ordering; ABS preserves
+        // computed typed NULLs from MOD/DIV/SQRT instead of defaulting them to float8.
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = (-0.0)::real)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 0::real OR a.x = 0::real OR a.x = 0::real OR a.x = (-0.0)::real)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = (-0.0)::double precision)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 0::double precision OR a.x = 0::double precision OR a.x = 0::double precision OR a.x = (-0.0)::double precision)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '1_0' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN '0x1' = NULL::int THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '0o17' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '0b10' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '00000000000000000000000000000000000000001' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(MOD(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(SQRT(NULL::numeric)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R23: 2-arg LOG returns numeric (not float8); PG16+ numeric radix text ('0x1', '0o17',
+        // '0b10') is accepted without false error ordering; COALESCE/CASE raw-literal fallback
+        // normalizes numeric -0e4000 to positive +0.0 consistently with CAST.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(LOG(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = '0x1' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = '0o17' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = '0b10' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = (-0.0)::real OR a.x = (-0.0)::real OR a.x = (-0.0)::real OR a.x = COALESCE(-0e4000, 0::real))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = (-0.0)::double precision OR a.x = (-0.0)::double precision OR a.x = (-0.0)::double precision OR a.x = CASE WHEN true THEN -0e4000 ELSE 0::double precision END)) WHERE id = 1 RETURNING id, v",
+        // R24: nested 2-arg LOG preserves constant domain errors when the other arg is non-foldable
+        // (and handles quoted unknown operands); C-locale ASCII whitespace trimming rejects Unicode
+        // NBSP (\u00a0) in numeric/float/bool text casts.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LOG(2, 8)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(LOG(2, 8), 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('1', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a00x1'::text AS numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a01'::text AS real) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a01'::text AS integer) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R25: unreachable CASE/COALESCE column branches do not suppress folded LOG domain errors;
+        // non-foldable NULL/NaN/Infinity siblings do not trigger false LOG errors; O(N) ASCII trim.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(2, x::int)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN false THEN x::numeric ELSE 1 END, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, NULLIF(1, 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULLIF(2, 2), 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('0', 'NaN') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('1', 'Infinity') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST('1${" ".repeat(32000)}2'::text AS real) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
+        // R26: 2-arg LOG preserves domain errors with finite function siblings (NULLIF, ROUND,
+        // FLOOR, CEIL, TRUNC, POWER, GREATEST, LEAST, LENGTH) and ±Infinity siblings while
+        // keeping LOG(1, Infinity) and LOG(..., NaN) non-erroring.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, NULLIF(2, 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, ROUND(2::numeric)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, FLOOR(2.2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, CEIL(2.2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, TRUNC(2.2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(2::numeric, 3)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, GREATEST(1, 2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LEAST(1, 2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH('abc')) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, 'Infinity') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('Infinity', 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, '-Infinity') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R27: strict NULL propagation in 2-arg LOG never suppresses constant errors inside
+        // argument subtrees (ROUND/TRUNC/POWER(..., 1/0 | overflow)); NULLIF applies PostgreSQL's
+        // `=` left-operand type promotion (numeric, int4, unknown -> typed).
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, TRUNC(NULL::numeric, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(NULL::numeric, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, 2147483647 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(2, NULLIF(1, 2.0) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (NULLIF(1, 2.0) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(NULLIF('2', 1), 3) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, NULLIF('2', 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R28: strict LOG NULL does not visit dead COALESCE/CASE branches; COALESCE short-circuits
+        // on proven non-null calls like LENGTH('a'); NULLIF with unknown/unfolded right operand
+        // does not suppress enclosing zero-divisor or LOG domain errors.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, COALESCE(LENGTH('a'), 2147483647 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, COALESCE(LENGTH('a'), 1 / 0))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN ROUND(2.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(2, NULLIF(1, ROUND(2.0)))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / COALESCE(0, NULLIF(1, x)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (CASE WHEN TRUE THEN 0 ELSE NULLIF(1, LENGTH('a')) END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(2, x)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN false THEN x ELSE 1 END, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R29: direct NULL in LOG still visits non-foldable sibling error subtrees; COALESCE does
+        // not treat strict(NaN, unknown) as non-NULL; untyped 'NaN' / 0 does not trigger false
+        // zero-divisor errors; nested COALESCE and ROUND/LENGTH constant folding.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, ROUND(2.0, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(NULL::numeric, 1 / 0), NULL::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, x), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG('NaN', x), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 'NaN' / COALESCE(0.0, x) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 'NaN' % COALESCE(0.0, x) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / COALESCE(COALESCE(0, x), 1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(COALESCE(2, x), 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, CASE WHEN LENGTH('a') > 0 THEN 2 ELSE 1 / 0 END)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R30: VARCHAR(n) cast truncates by code points (CHAR(n) stays unfolded); LOG(NULL, ...)
+        // checks only unconditional sibling errors (never descending into unfolded CASE branches);
+        // strict text-to-text calls like UPPER('a') stay classified as non-NULL inside LENGTH/COALESCE.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN LENGTH('abc'::varchar(1)) > 1 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN LENGTH('😀b'::varchar(1)) > 1 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN FLOOR(2.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN CEIL(1.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN TRUNC(1.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN SQRT(4.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(UPPER('a'))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG('NaN', LENGTH(UPPER('a'))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R31: constant-fold FLOOR/CEIL/TRUNC/SIGN/SQRT and SUBSTR/SUBSTRING; use full
+        // hasConstantErrorCandidate on LOG(NULL, ...) matching PostgreSQL eval_const_expressions;
+        // exclude STABLE CONCAT and fallible text/power functions from constant non-NULL claims.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN FLOOR(2.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN FLOOR(2.0) < 0 THEN 2 ELSE 1 / 0 END, NULL::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN x > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN CEIL(1.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN TRUNC(1.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN SQRT(4.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(CONCAT('a', 'b'))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(SUBSTR('a', 1, -1))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(SUBSTRING('a', 1, -1))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(SUBSTR('a', 1, 1))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(CONCAT('a', x))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(CONCAT('a', 'b'))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(UPPER(x::text))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(UPPER(x::text))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(0, -1), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, SQRT('-Infinity'::numeric)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN('-Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R32: fold immutable text functions (UPPER/LOWER/INITCAP/REVERSE/TRIM/REPLACE/LEFT/RIGHT/
+        // REPEAT/LPAD/RPAD/OCTET_LENGTH/ASCII) and use exact PG domain/overflow rules for POWER/EXP.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(REPEAT('a', 2))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(10.0, 101)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(LEFT('abc', 1)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2, 2), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(501), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN LENGTH(UPPER('a')) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN LENGTH(UPPER('a')) > 0 THEN 2 ELSE 1 / 0 END, NULL::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN LENGTH(UPPER('a')) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(RIGHT('abc', 1)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(LPAD('a', 3, 'x')), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(RPAD('a', 3, 'x')), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(710), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2, 0.5), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R33: mixed numeric+float POWER selects float8; exact PG 6000 ln / 131072 digit numeric
+        // overflow, underflow-to-0, and (-1)^2 = 1 classification; Unicode code-point text compare.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(-2::float8, 2.0000000000000001) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 400::float8), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2.0, 2.000000000000001::float8), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(6000.0), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 2606.5), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 100001), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(EXP(-2304.0)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(POWER(10.0, -1001)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG(POWER(-1.0, 2), 2), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN REVERSE('😀') < 'Ｚ' THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN REVERSE('😀') > 'Ｚ' THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R34: separate proven non-NULL finiteness (`non_null_finite`) from exact 0/1 uncertainty;
+        // align `power_var_int` INT4_MAX fast-path gate with math.ts:455; coerce float8 POWER
+        // operands before strict NULL shortcut.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(1e-16), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(2.0, 1e-16), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(5999.5), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 2605.7), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, -1000.30), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, EXP(1e-16)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, POWER(2.0, 1e-16)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, EXP(5999.9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(10.0, -1000.305)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(1.00011, 2147483648), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(0.9999, -2400000000), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(NULL::float4, 1e400) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1e400, NULL::float8) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R35: signed INT4_MIN in power_var_int (math.ts & optimizer); exact-near-1 ln(a) without
+        // 15-digit cancellation; safe underflow-to-0 band; unfolded EXP/POWER float conversion
+        // overflow/underflow in COALESCE; non_null_finite for nested ROUND/TRUNC/LN/LOG/SQRT;
+        // unwrap ::numeric in rawNumericLiteralText.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(0.999997, -2147483648) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(0.999997, -2147483649) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(1.0000000000000001, 1), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(POWER(10.0, -1000.301031)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(5999.5), (1 / 0)::float8) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, -1000.30), (1 / 0)::float8) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG(ROUND(EXP(1e-16)), 2), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(TRUNC(EXP(-1e-16))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LN(EXP(-1e-16))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(NULL::float8, 1e4000::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R36: split positive interval into (0, 1) (`unit_open`) vs (1, +inf) (`gt_one`) for nested
+        // LN/LOG/SQRT/ROUND/FLOOR/CEIL/TRUNC; tighten rounding band to 0.3009..0.3011; use Math.log1p
+        // near 1; exact IEEE 754 float4/float8 and int2/int4/int8 overflow/underflow thresholds.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LN(10.0)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LN(LN(10.0))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, LN(LN(10.0))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(ROUND(EXP(1.0))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, SQRT(TRUNC(EXP(1.0)))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(POWER(10.0, -1000.305)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(EXP(-2303.28)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(POWER(10.0, -1000.30)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(1.0000000000000001, 0.49), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(1.01, 5e-15), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0000001, 60000000000) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(0.9999999, -59999999000) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(-745.0)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(-103.5)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(709.78270)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(88.72282)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 308.25471)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(10.4)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(21.49)::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(43.67)::int8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(1000.0), 1)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R37: exact GREATEST/LEAST interval lattice; full-precision IEEE 754 float4/float8 bounds;
+        // exclude negative-scale ROUND/TRUNC from unrounded magnitude propagation; evaluate nested
+        // rounding before EXP/POWER shortcut; log-space POWER estLn for 1+1e-301; signed int bounds.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LEAST(EXP(1.0), 0.5)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LN(LEAST(EXP(1.0), 0.5))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, LN(GREATEST(EXP(-1.0), 1))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(GREATEST(EXP(-1.0), 0)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(709.7827129)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(88.7228391)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(-103.972078)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 308.25471557)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 38.53183948)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.4), -3)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(10.4), -3)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.4), -2)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(10.4), -4)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(21.49), -8)::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(43.67), -18)::int8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(709.8), -308)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(FLOOR(CEIL(EXP(0.1))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(CEIL(EXP(0.1))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(TRUNC(ROUND(EXP(0.6))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(FLOOR(SQRT(CEIL(EXP(1.2)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0 + 1e-301, 1e304)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(POWER(1.0 + 1e-301, -1e305)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(LN(POWER(1.0 + 1e-301, 1e301))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(TRUNC(POWER(1.0 + 1e-301, 1e301))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (-EXP(10.39721))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (-EXP(10.39722))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (-POWER(10.0, 4.515455))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      ]) {
+        await runParameterizedDiff(sql, []);
+      }
+    } finally {
+      await harness.close();
+    }
+  }, 60_000);
+
+  it("matches PostgreSQL for R38–R55 high-scale numeric math folding", async () => {
+    const harness = createParameterizedDiffHarness();
+    const runParameterizedDiff = harness.run;
+    try {
+      for (const sql of [
+        // R38: exact BigInt numeric-math folding across EXP/LN/LOG10/LOG/POWER/SQRT eliminates
+        // float-approximation drift on nested rounding, IEEE 754 subnormal boundaries, negative-scale
+        // TRUNC, nested LOG/LOG10/SQRT, underflowing near-1 POWER, and numeric(p,s)/large-SQRT casts.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(EXP(10.3972))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.3972))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.3972), 0)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(EXP(21.4875625972))::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(21.4875625972))::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(-EXP(10.39721))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (-CEIL(EXP(10.39721)))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(32770.0, 1), -1)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(32770.0, 1.0000000000000000000000000000000001), -1)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(-745.13321910194121)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, -323.6072453387797849)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, -45.1544993495971783)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(FLOOR(LOG10(CEIL(EXP(2.2)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(LOG10(ROUND(EXP(2.3)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(LOG(EXP(300.0), SQRT(EXP(1000.0)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(LOG(SQRT(EXP(1000.0)), EXP(600.0))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(FLOOR(LOG(EXP(200.0), SQRT(EXP(1000.0)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(LOG(EXP(2e-16), EXP(3e-16))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(POWER(1.0 + 1e-301, -1e305)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CEIL(POWER(1.0 + 1e-301, -1e305)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(SIGN(POWER(1.0 + 1e-301, -1e305)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(POWER(1.0 - 1e-303, 2304e303)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0 + 1e-301, 6000e301) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0 + 1e-301, 5999.999e301) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 100000)::numeric(10, 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(EXP(5999.9) * EXP(5999.9))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R39: exact POWER log10 display scale (no *LN10/LN10 loss, -Infinity -> 1000), near-1 LOG
+        // precision guard (`LOG(1+1e-21,1+2e-21)` & `LOG(1+1e-1021,2)`), SQRT display scale cap at
+        // 1000 (`SQRT(1e-2001)`), and budgeted folding + NUMERIC_MAX_INTEGER_DIGITS overflow on `*`.
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (398 + FLOOR(LOG(1 + 1e-21, 1 + 2e-21)))::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (399 + SIGN(SQRT(1e-2001)))::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (400 + SIGN(EXP(1 + POWER(10.0, -1e301)) - 2.7182818284590452))::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (400 + SIGN(LN(2.0 + POWER(10.0, -31)) - 0.6931471805599453094172321214582265680755001344))::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (FLOOR(LOG(1 + 1e-21, 1 + 2e-21)) - 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1 + 1e-1021, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(1e-2001)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ${Array.from({ length: 40 }, () => "EXP(5999.9)").join("*")} = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
+        `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ${Array.from({ length: 51 }, () => "EXP(5999.9)").join("*")} = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, EXP(5999.9) * EXP(5999.9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R40: no arbitrary product cap (`1e1500*1e1501`), budget-exhausted POWER magnitude fallback
+        // across `*`, `+`, `/` and exact 131072 overflow boundary, PG `div_var(rscale+8)` + `round_var`
+        // in `numericLogBase`, PG 2-NBASE-digit POWER display scale, and near-1 `POWER(1+1e-31, 0.5)`.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1e1500 * 1e1501 % 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (399 + SIGN(1e1500 * 1e1501))::int)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 2397) * POWER(10.0, 2398) * POWER(10.0, 2399) * POWER(10.0, 2400) * POWER(10.0, 2402))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 2500) + POWER(10.0, 2501) + POWER(10.0, 2502) + POWER(10.0, 2503) + POWER(10.0, 2504))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(10.0, 2500) * POWER(10.0, 2501) * POWER(10.0, 2502) * POWER(10.0, 2503) * POWER(10.0, 2504)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 + 1e-15, 1 + 1e-16) - 0.10000000000000005) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 - 1e-15, 1 - 1e-16) - 0.09999999999999996) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(3.16227766016838, -62) - 9.99999999999987e-32) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(1 + 1e-31, 0.5) - 1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 65535) * POWER(10.0, 65536) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 65536) * POWER(10.0, 65536) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 10.001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 0.01 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) + 9 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R41: 4-NBASE-digit POWER display scale (`POWER(3.16228, -2)`, `POWER(1.23459, -10.9262446)`),
+        // `localScale = rscale + 12` in `numericLogBase` (`LOG(1-1e-8, 1+1e-8)`), scientific-notation
+        // `(exp10, mantissa)` magnitude tracking avoiding false 131072 overflow, zero-operand guard in
+        // magnitude fallback, and division-underflow / zero-divisor / opposite-sign subtraction checks.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(3.16228, -2) - 0.09999985201621899) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(1.23459, -10.9262446) - 0.09999999844470438) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 - 1e-8, 1 + 1e-8) - (-0.99999999)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 9.9999999999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 0.100000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) + 8.9999999999 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((1 / 2) * POWER(10.0, 4000))::int = 1 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, -2000) * POWER(10.0, 4000))::int = 1 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((1.0 / POWER(10.0, 3000)) * POWER(10.0, 4000))::int = 1 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) - (-9 * POWER(10.0, 131071)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 0 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R42: verbatim PostgreSQL 18 `power_var_int`/`power_var`/`log_var` scale & precision
+        // (`POWER(0.464158883361278, 3)`, `POWER(1.23456789, -10.92717314)`, `LOG(1+4e-13, 1+1e-14)`),
+        // exact rational mantissa in unfolded magnitude tracking (`* 1.2 * 3 / 0.36`, `- (-8.999...9)`,
+        // `* 9.999...9`, non-terminating `(POWER / 3) * 30`), exact half-away-from-zero division
+        // underflow to zero (`LOG(1e1999/POWER(10.0,3000),2)`, `1/(1/POWER(10.0,3000))`, `ABS(...)`,
+        // `4.999999999999999e1999` vs `5e1999`), finite*0 zero-divisor (`(POWER(10.0,3000)*0)/0`),
+        // and O(1)-guarded `exactPowerOfTenExponent` (`16 x 1e2900`).
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.464158883361278, 3) - 0.10000000000000007) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(1.23456789, -10.92717314) - 0.0999999999005824) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 + 4e-13, 1 + 1e-14) - 0.02500000000000488) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 1.2 * 3 / 0.36 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) - (-8.99999999999999999 * POWER(10.0, 131071)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 9.999999999999999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3) * 30 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1e1999 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(4.999999999999999e1999 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(5e1999 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ABS(1e1999 / POWER(10.0, 3000)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (4.999999999999999e1999 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (5e1999 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 3000) * 0) / 0 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(${Array(16).fill("1e2900").join("*")}, 2) * 1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
+        // R43: 0.5-ULP `libm`-exact `log10(f)` in `pgPowerIntDisplayScale`, PG 18 `div_var`
+        // `var2ndigits <= 12` exact/approx threshold in `numericLogBase`, O(log N) trailing-zero
+        // stripping for folded `POWER`/`SQRT`/`1e19`, PG `select_div_scale` cap at 1000, exact
+        // modular division rounding direction (`/6*60` vs `/3*30` vs `/7*70`), exact rounded
+        // near-underflow division propagation (`5e1999/POWER(10.0,3000)/2`), and zero propagation
+        // through `/` and `SQRT`.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(2030.9176209047357, -13) - 1.0000000000000001e-43) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 + 4e-50, 1 + 1e-49) - (2.5 - 7e-50)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 6 * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 7 * 70 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1e19, 6898) * 1e10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 1000) * POWER(10.0, 130072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(POWER(10.0, 2000)) * POWER(10.0, 130072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1e1999 / POWER(10.0, 3000) / 2, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (5e1999 / POWER(10.0, 3000) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1e-1001 * POWER(10.0, 3000) / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) * 0) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / SQRT(1 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (0 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1e-1001 * POWER(10.0, 3000) / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R44: IEEE-754 fdlibm/musl `log10(double)` in `pgPowerIntDisplayScale`, exact rational offset
+        // tracking across chained `/`, `*`, `+`, `FLOOR`/`TRUNC`/`CEIL`/`ROUND`, weight-aware unfolded
+        // `SQRT` display scale, and `'NaN'`/`'Infinity'::numeric` zero-division classification.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.9120108393559097, 25) - 0.09999999999999988) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.9120108393559097, 25) - 0.0999999999999999) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(0.0218416636182868, 56) - 1e-93) * 1e110 - 160) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / 2 * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 * 30 + 1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(POWER(10.0, 6000)) / 7 * 7 * POWER(10.0, 128072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / 'NaN') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / 'NaN', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / 'Infinity'::numeric, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R45: TwoSum compensation in `fdlibmLog10`, untyped negative/zero text divisors in
+        // `isUnfoldedZeroConstant`/`isZeroConstantValue`, exact `shift >= 0` & monotonic/large-scale
+        // rounding fallback, opposing exact offset cancellation, dominant large `+`, and `SQRT(10^(2k)+off)`.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.3593813663804633, 9) - 0.00010000000000000143) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.3593813663804633, 9) - 0.0001000000000000014) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / '-2') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / '-2', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / '0') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 6, -101) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071), -131055) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071), -131055) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 6::numeric(102, 101)) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(-POWER(10.0, 131071) / 6::numeric(102, 101)) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(ROUND(POWER(10.0, 131071), 101) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(-ROUND(POWER(10.0, 131071), 101) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(POWER(10.0, 6000) + 1) * POWER(10.0, 128072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 + POWER(10.0, 131071) / 6) * 20 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 - (-POWER(10.0, 131071) / 6)) * 20 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 * 30 + 1e101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R46: `DIV('NaN','0')` / `MOD('NaN','0')` NaN numerator before zero-divisor error, and exact
+        // small-digit materialization for large negative rounding scales (`shift <= 118`) plus
+        // `shift > 118` guard on monotonic/sign-only rounding.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN DIV('NaN', '0') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN MOD('NaN', '0') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 3, -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -131058) * 30.0000000000004 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R47: bounded prior rounding error (`roundErrExp10`) enables exact `shift <= 118`
+        // materialization after high-scale division or nested `TRUNC`/`ROUND`.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -131050) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(TRUNC(POWER(10.0, 131071) / 3, -130951), -130952) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -130951) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R48: preserve non-zero `roundDir` as non-exact when `roundErrExp10` is absent, and
+        // propagate conservative `roundErrExp10` across multiplication and same-sign addition.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 130970) / 3 * 3e101, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101) + POWER(10.0, 131071) / 3::numeric(102, 101) * 2, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R49: tight scientific `roundErr = (mant, exp10)` avoids 10x power-of-10 inflation across
+        // chained `TRUNC`/`ROUND` + addition/multiplication at adjacent negative scales, including
+        // `shift > 118` bounded-error grid resolution.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951), -130952) * 15 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 126071) / 3 * TRUNC(POWER(10.0, 5000) / 6, -4880), -130952) * 180 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130953) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130952) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130951) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130800) * 3, -130801) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 3::numeric(102, 101) * 3) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6, -130800), -130801) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R50: exact BigInt comparison against rational distance to rounding boundaries avoids fixed
+        // 1e-9 absolute-margin loss when `eps` and boundary distance are both < 1e-9.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6666666666, -130941), -130951) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(-POWER(10.0, 131071) / 6666666666, -130941), -130951) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 9090909091, -130940), -130950) * 90909090910 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6666666666, -130931), -130941) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R51: when `exact.num > exact.den` at `exp10 = 131072` with a negative rounding error
+        // (`roundDir < 0`), only report overflow when `roundErr < ((num - den) / den) * 10^131072`
+        // (`10 + 1e-119` fits, while `10 + 2e-119` overflows with `22003`).
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 4000000000.4, -130931) * 0.2, -130941) * 20000000002 * (10 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 4000000000.4, -130931) * 0.2, -130941) * 20000000002 * (10 + 2e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R52: scaled `ExactRationalOffset` (`(num / den) * 10^exp10`) preserves exact rounding
+        // corrections across arbitrary scales, repeated idempotent TRUNC, exact offset cancellation
+        // (`TRUNC(10^131071/3,-130951)*30 + 10^130952 = 10^131072`), and positive-offset overflow.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130952) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130952) * 1.1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(TRUNC(POWER(10.0, 131071) / 3, -130951), -130951) * 3 * (10 + 2e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 6, -130951) * 6 * (10 - 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R53: keep significant main-term addends in `hi.exact` (only fold into `hi.offset` when
+        // `lo.exp10 <= hi.offset.exp10 + 2` or `diff > 125`), and check `effectiveRoundDir(mag) >= 0`
+        // on the `exactExp10` overflow fallback so negative offsets are never ignored.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) / 3 * 90 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) * 29.9999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130949) * (1 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R54: compute `exactOverflow` from full normalized `(rawNum, rawDen)` before discarding
+        // rationals over the 100-hex cap, and fold `lo` into `hi.offset` when `hi.exact + lo.exact`
+        // exceeds the cap (`10^121 + 1`).
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130947) * 30 + POWER(10.0, 130951) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130947) * 3 + POWER(10.0, 130950)) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130831) + POWER(10.0, 130971)) * 3 * (10 - 1e-100) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R55: never fold addends within float64 mantissa precision (`diff <= 16`) into `hi.offset`,
+        // preserving exact float64 mantissa for downstream approximate multiplication and division.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) + POWER(10.0, 131068) * (1 + 1e-119)) * 9.999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 1.0001 / ((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-118)) / POWER(10.0, 5001)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+      ]) {
+        await runParameterizedDiff(sql, []);
+      }
+    } finally {
+      await harness.close();
+    }
+  }, 60_000);
+
+  it("matches PostgreSQL for R56–R79 numeric offsets, constant barriers, and JSON LIMIT deferral", async () => {
+    const schema = PARAMETERIZED_DIFF_SCHEMA;
+    const harness = createParameterizedDiffHarness();
+    const runParameterizedDiff = harness.run;
+    try {
+      for (const sql of [
+        // R56: absorb compact offsets back into `exact`, recenter carry/borrow offsets across 10/1,
+        // and keep `mantissa` accurate to float64 precision for `diff <= 16` offsets so both exact
+        // (`* 10`, `/ 0.1`, `TRUNC`) and approximate (`* 9.999`, `/ 0.100013`) follow-ups match PG.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) + POWER(10.0, 131055) * (1 + 1e-118)) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) + POWER(10.0, 131055) * (1 + 1e-118)) / 0.1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * (1 + 11e-12) / ((POWER(10.0, 5000) + POWER(10.0, 4989) * (1 + 1e-117)) / POWER(10.0, 5001)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * (1 + 11e-12) / (TRUNC((POWER(10.0, 5000) + POWER(10.0, 4989) * (1 + 1e-117)), -4879) / POWER(10.0, 5001)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-118)) / 0.100013 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-115)) * 9.999 * 1.0001 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4985) * (1 + 1e-115)) * 9.999999999999999 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 5000) / 3, -4996) * 3 / 0.9999 * POWER(10.0, 126072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R57: keep division rounding offsets separate (absorb lazily only for divisors) so subsequent
+        // multiplications with high-precision factors do not overflow the 100-hex exact rational cap.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (6 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (3 + 1e-101) + 1e-20) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R58: lazily absorb compact offsets when both multiplication operands carry offsets so
+        // products of rounded quotients preserve overflow (22003) and division-by-zero (22012) errors.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * 180 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * 0.9) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * 9 * POWER(10.0, 4000) / (POWER(10.0, 5000) * 2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R59: retain a compact positive lowerBound alongside absorbed dual-offset products so later
+        // high-precision multiplications that exceed 100 hex digits still prove 22003 overflow.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.00000000000000000000000000000000000000000000000000000)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.0000000000000000000000000000000000000000000000000000000000000000000000000000000)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R60: never overwrite primary magnitude with lowerBound (keep primary for float64 magnitude
+        // and division denominators; consult lowerBound only to independently prove 22003 overflow).
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (59.99 + 1e-101) * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * 6) + (POWER(10.0, 5000) / (1 + 1e-101))) * 4.999 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 0.5001 / ((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (6 + 1e-101))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R61: propagate proven rounded lowerBounds through ROUND/TRUNC/FLOOR/CEIL (keeping primary
+        // independent) and restrict the hi-only addition fallback to diff > 125 && !hiNearOff.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101), 0) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101), 0) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / 6 * 12 + (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119))) * 4 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R62: never round an approximate float64 mantissa across integer/half-integer boundaries;
+        // use the interval-proven exact rounded result from lowerBound across small and large shifts.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (54 - 1e-16 + 1e-101)) * 6 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 0.75 / (TRUNC((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101), 0) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * 0.99999999999975 / (FLOOR(((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101)) * POWER(10.0, 12)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4013) * 0.999999999999975 / (CEIL(((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101)) * POWER(10.0, 13)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R63: compute exact base-10000 (weight, firstDigit) across arbitrarily distant offsets
+        // (including borrows across 10000^k) so pgSelectDivScale matches PG 18.3 select_div_scale.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.0 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.5 - 1e-18) / (FLOOR(-(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101))) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (2 - 1e-18) / (CEIL((ABS(-(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101))) + 1)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * (1.0000000000005 - 1e-18) / (CEIL(((((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101)) * POWER(10.0, 12))) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.0 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 3) / 9.4e19) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 3) / 9.4e19) * (1.7672 + 1e-101)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R64: retain signed compactBound for dual negative offsets (`roundDir = -1`, upper-anchored
+        // interval `[exact - roundErr, exact)`) so subsequent high-precision rounding preserves
+        // 22003 overflow and 22012 division-by-zero errors without false positives.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1 + 1e-101)) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * (1 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.76720000000000001 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R65: derive exact net offset direction for opposite-sign dual-offset products via
+        // comparePositiveScaledRatios so mixed-offset products retain sound compactBounds.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 1000000000000.25 / (CEIL((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R66: preserve a 110-decimal-digit sound directional compactBound when a normalized exact
+        // rational exceeds MAX_EXACT_RATIONAL_HEX and retain the tighter compactBound across
+        // multiplication/addition so CEIL/FLOOR/TRUNC/ROUND near integer boundaries match PG 18.3.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 999999999999.99 / (CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R67: use round-to-nearest directional truncation and opposite-direction bound intersection
+        // so balanced cancellation products near integers retain upper/lower rounding proofs, and
+        // recognize strict upper-bounded quotients at 0.5 ULP as division underflow to zero.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1 + 2e-61) / (2 * POWER(10.0, 5000) * (1 + 1e-61) * (1 + 1e-61))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R68: use tight rational truncation error (rem/rawDen or (rawDen-rem)/rawDen) in
+        // makeTruncatedCompactBound instead of a full ULP so retruncating upper/lower bounds
+        // preserves integer-boundary proofs for FLOOR/CEIL/TRUNC/ROUND.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR((POWER(10.0, 5000) / POWER(10.0, 5000)) * (2 + 1e-111) * (1 + 2e-111) * (1 - 1e-11) + (8 + 2e-11)) * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (49e-1001 / FLOOR((POWER(10.0, 5000) / POWER(10.0, 5000)) * (2 + 1e-111) * (1 + 2e-111) * (1 - 1e-11) + (8 + 2e-11))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R69: promote a sound exact rounded compactBound in roundUnfoldedMagnitude when primary
+        // cannot prove the rounding boundary (e.g. partial-absorbed 1/13 * 1/7 * 13 * 7 + 1).
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 13)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 7)) * 13 * 7 + 1) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 13)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 7)) * 13 * 7 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R70/R71: retain both strict interval endpoints (compactBound lower + compactBoundHi upper)
+        // through downstream arithmetic and rounding so both sides of a rounding boundary stay proven.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 1e-111)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 1e-111))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 2e-111)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 41)) * 73 * (1 - 1e-111) * 41 + (1 + 18e-112)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R72: subtract floored anchor gap during same-direction intersection (`e_other - (U_other - U_best)`)
+        // and handle opposite-sign directional operand pairs (`lDir > 0, rDir < 0` and `lDir < 0, rDir > 0`)
+        // in divideUnfoldedMagnitudes(forDirectCheck=true).
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 61)) * 73 * (1 - 1e-111) * 61 + (1 + 2e-111)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (11e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 61)) * 73 * (1 - 1e-111) * 61 + (1 + 2e-111))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * POWER(10.0, 131071)) / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * POWER(10.0, 131071)) / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R73: retain compact endpoints alongside exact/absorbed-offset primaries in
+        // divideUnfoldedMagnitudes(forDirectCheck=true) so mixed-offset/truncated quotients match PG.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * 5e-1001) / ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R74: exact cross-product sign `(L_off * R_main - L_main * R_off)` in direct division
+        // resolves same-direction offsets and exact cancellation at arbitrary `offDiff` (22012, 22003,
+        // OK controls, and exact offset cancellation 22003).
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2900 * 5e-1000) / (POWER(10.0, 3000) / 3e2899)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2899 * 5e-1002) / (POWER(10.0, 3000) / 3e2900)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 6e2900 * 2e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
+        // R75: exact 4-term threshold comparison `(L_main + L_off) - K * (R_main + R_off)` for
+        // near-threshold perturbations (22003, 22012, and OK controls — both correlated and
+        // uncorrelated), plus left-to-right constant-FALSE AND short-circuiting.
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-102) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-102) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-101) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-101) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-102) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-102) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-101) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-101) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND FALSE AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND FALSE AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) AND FALSE) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899)) AND FALSE) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE FALSE AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE FALSE AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) AND FALSE) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899)) AND FALSE) WHERE id = 1 RETURNING id, v",
+        // R76: correlated joins with base filters + constant errors / FALSE, casted FALSE,
+        // IS FALSE, 1=2, 0::boolean, 'false'::boolean, and NULL::boolean controls.
+        "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b LEFT JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND NULL::boolean AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND FALSE AND b.v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE FALSE::boolean AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE TRUE IS FALSE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE 1 = 2 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE NOT TRUE AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE 1 IS DISTINCT FROM 1 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE 'false'::boolean AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.x FROM (SELECT k, x FROM u) b JOIN t c ON c.id = b.k WHERE FALSE AND c.v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        // R77: derivedjoin error-before-FALSE, PG boolean prefixes, 3VL logicals, boolean
+        // comparisons, UTF-8/BOM text comparisons, and decimal literal comparisons.
+        "UPDATE t SET v = (SELECT b.v FROM (SELECT id, v FROM t) b JOIN t c ON b.id = c.id WHERE b.v = 4 AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 'fa'::text::bool AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (NULL OR FALSE) IS TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (NULL AND TRUE) IS TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (1 = 2) = TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE '😀' < 'Ｚ' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE 'x' = '\uFEFFx' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE 1.0 = 2.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        // R78: constant-comparison auto-parameterization guard, decimal zero comparison at large
+        // scale, left-to-right zeroSourceMayError in OR, and open-conjunct join error barrier.
+        "UPDATE t SET v = (SELECT v FROM t WHERE 1 / 2 = 1 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE ABS(1) = 2 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE '1'::text::int = 2 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE 1e-1002 < 0.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT v FROM t WHERE (1 / 0 = 0 OR TRUE) AND v = 4) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 1 / 0 = 0 AND b.v + c.v = 4) WHERE id = 1 RETURNING id, v",
+        // R79: zero-column uncertain/CASE/COALESCE constant-FALSE short-circuiting before later
+        // constant errors, plus equijoin hash-join preservation under zero-source predicates.
+        "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 'x' LIKE 'y' AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 2 IN (1, 3) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE COALESCE(FALSE, TRUE) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN TRUE THEN FALSE ELSE ABS(1) = 1 END) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+        "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN FALSE THEN 1 / 0 = 0 ELSE FALSE END) AND b.v + c.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
+      ]) {
+        await runParameterizedDiff(sql, []);
+      }
+      for (const sql of [
+        "UPDATE t SET v = CASE WHEN 10 / t.id > 1 THEN (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
+        "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) WHERE 10 / t.id > 1 RETURNING id, v",
       ]) {
         const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
         await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
         try {
-          for (const stmt of [
-            ...schema,
-            `CREATE TABLE z (k ${colType}, x INTEGER)`,
-            "INSERT INTO z VALUES (2, 400), (3, 500)",
-          ]) {
+          for (const stmt of [...schema, "INSERT INTO u VALUES (5, 0, 500)"]) {
             await db.execute(stmt);
             await pg.exec(stmt);
           }
@@ -913,1269 +2252,25 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           const pgRows = (
             (await pg.query(sql)).rows as Array<{ id: number; v: number | null }>
           ).sort((a, b) => a.id - b.id);
-          expect(minnowRows, `${colType}: ${sql}`).toEqual(pgRows);
+          expect(minnowRows, sql).toEqual(pgRows);
         } finally {
           await db.close();
         }
       }
-    }
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, 600 / (x - 100) AS x FROM u WHERE x <> 100) a WHERE a.k = t.id ORDER BY a.x LIMIT 1) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.val FROM (SELECT k, 600 / (x - 100) AS val FROM u) a WHERE a.k = t.id) WHERE id + 0 = 2 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.val FROM (SELECT k, x + 1 AS val FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT MAX(a.val) FROM (SELECT k, x + 1 AS val FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE CASE WHEN id = 2 THEN (SELECT 1 / (x - 100) FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE 0 END IS NULL RETURNING id",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN t.id = 2 THEN (SELECT x FROM u WHERE u.k = t.id AND 1 / (x - 100) = 0 ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "SELECT t.id, CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE u.k = t.id) ELSE 0 END AS val FROM t WHERE t.v > 10 ORDER BY t.id",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = COALESCE(v, CASE WHEN (SELECT x FROM u) > 1 THEN (SELECT x FROM u WHERE k = t.id LIMIT 1) ELSE 0 END) RETURNING id, v",
-      [],
-    );
-    // R9 regressions: preserve derived ORDER BY, never hoist fallible CASE guards ahead of joins,
-    // keep pure-projection predicate lifting fallback for joins/alias-shadowing, and support
-    // skipped CASE aggregates & computed derived WHERE predicates
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x DESC) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY u.missing) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE t.id IN (SELECT k FROM u WHERE k = 2) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.k = 2) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END WHERE t.id NOT IN (SELECT id FROM t WHERE id = 1) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN 1 / (t.id - 1) > 0 THEN (SELECT x FROM u WHERE k = t.id) ELSE v END FROM (SELECT 2 AS k) f WHERE t.id = f.k RETURNING t.id, t.v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN id = 2 THEN (SELECT MAX(1 / (x - 100)) FROM u WHERE u.k = t.id) ELSE v END RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.val FROM (SELECT k, 600 / (x - 100) AS val FROM u WHERE x <> 100) a WHERE a.k = t.id AND a.val > 0 ORDER BY a.val LIMIT 1) RETURNING id, v",
-      [],
-    );
-    // R10 regressions: preserve pulled-up derived ORDER BY through correlation joins and defer
-    // fallible ORDER BY expressions, isolate fallible CASE probe guards above IN/EXISTS/NOT IN/
-    // FROM joins, and preserve derived WHERE before fallible join ON and enclosing predicates
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x) a WHERE a.k = t.id LIMIT 1) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
-      [1],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY x DESC) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
-      [1],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN 1 / id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE t.id IN (SELECT k FROM u WHERE k = 2) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END FROM (SELECT 2 AS k) f WHERE t.id = f.k RETURNING t.id, t.v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id AND u.k = 2) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = CASE WHEN 1 / t.id = 1 THEN (SELECT 1 / (x - 400) FROM u WHERE k = t.id) ELSE v END WHERE t.id NOT IN (SELECT id FROM t WHERE id <> 2) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE x <> 100) a WHERE a.k = t.id AND 10000 / (a.x - 100) > 0) RETURNING id, v",
-      [],
-    );
-    // R11 regressions: preserve derived ORDER BY errors when unwindowed or aggregated, lift
-    // fallible derived predicates past arithmetic join ONs while keeping protective filters,
-    // order fallible-free predicates ahead of fallible ones, and pull up shadowed-alias ORDER BY
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id) WHERE id = 2 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT MAX(a.x) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT 1) WHERE id = 2 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT $1) WHERE id = 2 RETURNING id, v",
-      [1],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x + 0 WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = abs(a.x) WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = coalesce(a.x, 0) WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x = 400) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t ORDER BY x) a WHERE a.k = t.id LIMIT 1) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u t ORDER BY x DESC) a WHERE a.k = t.id LIMIT $1) RETURNING id, v",
-      [1],
-    );
-    // R12 regressions: push correlation probes beneath derived bases via SEMI JOIN without
-    // lifting predicates past joins, preserve evaluation boundaries for protective filters and
-    // derived ORDER BY on unmatched keys, and order pulled-up predicates by cost (not safe-first)
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x / 2 WHERE a.k = t.id) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x / 2 WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 403)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND CASE WHEN a.x = 400 THEN true WHEN a.x = 401 THEN true WHEN a.x = 402 THEN true WHEN a.x = 403 THEN true ELSE false END) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT * FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) AS a(kk, xx) WHERE a.kk = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT MAX(a.x) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT MAX(a.x) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT 1) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id LIMIT $1) WHERE v = 20 RETURNING id, v",
-      [1],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT $1) WHERE id = 2 RETURNING id, v",
-      [0],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT COUNT(*) FROM (SELECT k, x FROM u ORDER BY 1 / (x - 400)) a WHERE a.k = t.id LIMIT $1) WHERE id = 2 RETURNING id, v",
-      [-1],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE abs(x) <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x + 0 <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE coalesce(x, 0) <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x::bigint <> 100) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = 10000 / (a.x - 100) WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "DELETE FROM t WHERE (SELECT a.x FROM (SELECT k, x FROM u ORDER BY 1 / (x - 100)) a WHERE a.k = t.id) = 400 AND v = 20 RETURNING id",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT u.k, u.x FROM u JOIN u z ON z.x = 10000 / (u.x - 100) WHERE 1 / (u.x - 100) = 0) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT u.x FROM u JOIN u z ON z.x = 10000 / (u.x - 100) WHERE u.x <> 100 AND u.k = t.id) RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT b.x FROM (SELECT a.k, a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a) b JOIN u z ON z.x = b.x WHERE b.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.mx FROM (SELECT k, MAX(x) AS mx FROM u WHERE 1 / (x - 100) = 0 GROUP BY k) a WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x + t.v FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM u z JOIN (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a ON z.x = a.x WHERE a.k = t.id) WHERE v = 20 RETURNING id, v",
-      [],
-    );
-    // R13 regressions: cost-order predicates pushed into joined derived tables, match PostgreSQL's
-    // hashed IN-list (9+ constants) and 3-clause OR/CASE cost boundaries, sort predicates for
-    // unfiltered derived sources, and handle partial columnAliases
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x = 200) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406)) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406, 407)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406, 407, 408)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a WHERE a.k = t.id AND CASE WHEN a.x = 400 THEN true WHEN a.x = 401 THEN true WHEN a.x = 402 THEN true ELSE false END) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u) a WHERE a.k = t.id AND 1 / (a.x - 100) = 0 AND a.x = 200) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) AS a(kk, xx) JOIN u z ON z.x = a.xx WHERE a.kk = t.id AND a.xx = 200) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.xx FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406)) AS a(kk, xx) JOIN u z ON z.x = a.xx WHERE a.kk = t.id AND 1 / (a.xx - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    // R14 regressions: preserve predicate eval costs through synthetic CASE guards and OR-to-IN
-    // coalescing (both directions across joined derived tables), and recognize foldable constants
-    // (-1, casts, constant arithmetic, bound $1) in IN/NOT IN lists
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x IN (400, 401, 402, 403, 404, 405, 406, 407, 408)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405)) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x IN (400, 401, 402, 403, 404, 405, 406, 407, 408)) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0 AND (a.x = 400 OR a.x = 401 OR a.x = 402)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0 AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 403)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x = 400 OR x = 401 OR x = 402) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x = 400 OR x = 401 OR x = 402 OR x = 403) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND CASE WHEN a.x = 400 THEN true WHEN a.x = 401 THEN true WHEN a.x = 402 THEN true WHEN a.x = 403 THEN true ELSE false END) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE CASE WHEN x = 400 THEN true WHEN x = 401 THEN true WHEN x = 402 THEN true ELSE false END) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND 1 / (a.x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (-1, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (1, 2::int, 1 + 1, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN ($1, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [400],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN ($1, 2, 3, 4, 5, 6, 7) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [400],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x NOT IN (100, 200, 300, 400, 500, 600, 700) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x NOT IN (100, 200, 300, 400, 500, 600, 700, 800, 900) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    // R15 regressions: prioritize constant-expression errors ahead of row filters, support
-    // foldable non-literal divisors (10/(1+1), 10/(2::int)) in hashed IN lists, and apply PG OR
-    // simplifications (dropping NULL/FALSE/1=2 branches and collapsing all-identical equalities)
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / 0 AND x IN (-1, 400, 401)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / 0 AND x IN (-1, 400, 401, 402)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / 0 AND x IN (-1, 400, 401, 402, 403, 404, 405, 406, 407)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / (2 - 2) AND x IN (-1, 400, 401)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 2147483647 + 1) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 'abc'::int) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE x = 400) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND a.x = 1 / 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (10 / (1 + 1), 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (10 / (2::int), 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = NULL)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR 1 = 2)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND 1 / (x - 100) = 0 AND (x = 400 OR x = 400 OR x = 400 OR x = 400)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 401 OR a.x = 402 OR a.x = 400)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    // R16 regressions: BigInt-safe OR parameterization, short-circuiting COALESCE/CASE in constant
-    // error detection, preserving mixed-orientation OR equalities, int32 CAST/MOD/DIV folding
-    await runParameterizedDiff(
-      "SELECT id FROM t WHERE id + 9007199254740992 = 9007199254740993 OR id = 2 ORDER BY id",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = coalesce(0, 1 / 0)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = CASE WHEN false THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = CASE WHEN true THEN 0 ELSE 1 / 0 END) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR 400 = a.x)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (400 = a.x OR 400 = a.x OR 400 = a.x OR 400 = a.x)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 2147483647::int + 1) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (1::int / 2)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400::int)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (10 / mod(5, 3), 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    // R17 regressions: carry SQL types in folded OR keys, round (not truncate) float/numeric->int
-    // casts, type DIV as numeric, exclude NULL branches from OR orientation tracking, and evaluate
-    // constant CASE values inside constant arithmetic
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400::bigint)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.6::int)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN div(1, 1) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400 OR NULL = a.x)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (CASE WHEN false THEN 1 / 0 ELSE 0 END)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (CASE WHEN true THEN 0 ELSE 1 / 0 END)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = '400.6'::int) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x IN (CASE WHEN true THEN 1 ELSE 1 / 0 END, 2, 3, 4, 5, 6, 7, 8, 9) AND 1 / (x - 100) = 0) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    // R18 regressions: CASE/COALESCE resolved result type across all branches, REAL binary32
-    // rounding via Math.fround, exact NUMERIC literal rounding via exactText, and O(N) memoized
-    // nested CASE evaluation
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE 0::bigint END)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN true THEN 1 ELSE 0.0 END) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, 0::bigint))) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 32767.49999::real::smallint) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.50001::real::int)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    await runParameterizedDiff(
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999999::int)) WHERE id = 1 RETURNING id, v",
-      [],
-    );
-    let deepCase = "0";
-    for (let depth = 0; depth < 25; depth++) {
-      deepCase = `CASE WHEN (${deepCase}) = 0 THEN 0 ELSE 1 END`;
-    }
-    await runParameterizedDiff(
-      `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND 1 / (x - 100) = ${deepCase}) WHERE id = 1 RETURNING id, v`,
-      [],
-    );
-    // R19: mixed real arithmetic promotes to float8; float4/float8 underflow raises 22003;
-    // exact BigInt/Decimal comparisons, bigint overflow, and OR dedup preserve precision;
-    // single-rounding strtof for decimal -> real; COALESCE/CASE with ::numeric; explicit
-    // ::numeric and ::numeric(p, s) (including negative scale) typmod casts.
-    for (const sql of [
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1::real + 16777216 > 16777216 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1::real + 16777216::real > 16777216 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = '1e-60'::real) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = '1e-400'::double precision) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1e-30::real * 1e-30::real) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = '0e-400'::double precision) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 100000000000000000001 > 100000000000000000000 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 9223372036854775807::bigint + 1) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(1, 0::numeric) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN true THEN 1 ELSE 0::numeric END) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 32767.50000000000001::numeric::smallint) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = '400.50001525878906251'::real::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = '400.50001525878906250'::real::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999999::numeric::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999999::numeric(5, 1)::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 405::numeric(5, -1)::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 404::numeric(5, -1)::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 100000000000000000000 OR a.x = 100000000000000000000 OR a.x = 100000000000000000000 OR a.x = 100000000000000000001)) WHERE id = 1 RETURNING id, v",
-      // R20: mixed float comparisons convert exact operands to float8; float4/float8 -> numeric
-      // uses PG 6/15 significant digits; OR dedup preserves numeric typmods and signed zero;
-      // CASE/COALESCE handle `1 + NULL`, untyped string literals, and implicit float overflow/underflow.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 0.1::double precision = 0.1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 9007199254740993::bigint = 9007199254740992::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 0.1::real::numeric = 0.1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1.0000000000000002::double precision::numeric = 1 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49997::real::numeric::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = 400.49999999999994::double precision::numeric::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400.00 OR a.x = 400.00 OR a.x = 400.00 OR a.x = 400::numeric(5, 2))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(6, 2))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric OR a.x = 400::numeric OR a.x = 400::numeric OR a.x = 400::numeric(5, -1))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = 400::numeric(5, 2) OR a.x = COALESCE(400::numeric(5, 2), 1::numeric(6, 2)))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, 1 + NULL))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, '0'))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE 1 + NULL END)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = CASE WHEN true THEN 400 ELSE '0' END)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(1e-60, 0::real)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN true THEN 1e40 ELSE 0::real END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(1e-400, 0::double precision)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = 0::real)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = 0::double precision)) WHERE id = 1 RETURNING id, v",
-      // R21: ABS(unknown|untyped NULL) resolves to float8; typed NULL comparisons coerce
-      // non-null constants; negated out-of-cap literals (-1e4000) and reachable non-constant
-      // CASE branches detect implicit float overflow/underflow.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(1, ABS('1')) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN true THEN 1 ELSE ABS('1') END) / 2 > 0 THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, ABS('1')))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = COALESCE(400, ABS(NULL)))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1e400 = NULL::double precision THEN 1 / 0 ELSE 0 END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = COALESCE(-1e4000, 0::real)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN x = 200 THEN 1e40 ELSE 0::real END) WHERE id = 1 RETURNING id, v",
-      // R22: (-0.0)::real/float8 stays positive zero; PG16+ integer text input ('1_0', '0x1',
-      // '0o17', '0b10', long leading zeros) does not trigger false error ordering; ABS preserves
-      // computed typed NULLs from MOD/DIV/SQRT instead of defaulting them to float8.
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::real OR a.x = '-0'::real OR a.x = '-0'::real OR a.x = (-0.0)::real)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 0::real OR a.x = 0::real OR a.x = 0::real OR a.x = (-0.0)::real)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = '-0'::double precision OR a.x = (-0.0)::double precision)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 0::double precision OR a.x = 0::double precision OR a.x = 0::double precision OR a.x = (-0.0)::double precision)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '1_0' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN '0x1' = NULL::int THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '0o17' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '0b10' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN NULL::int = '00000000000000000000000000000000000000001' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(MOD(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(SQRT(NULL::numeric)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R23: 2-arg LOG returns numeric (not float8); PG16+ numeric radix text ('0x1', '0o17',
-      // '0b10') is accepted without false error ordering; COALESCE/CASE raw-literal fallback
-      // normalizes numeric -0e4000 to positive +0.0 consistently with CAST.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(LOG(NULL::integer, 2)) = 1e400 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = '0x1' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = '0o17' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ABS(DIV(NULL::integer, 2)) = '0b10' THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = (-0.0)::real OR a.x = (-0.0)::real OR a.x = (-0.0)::real OR a.x = COALESCE(-0e4000, 0::real))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = (-0.0)::double precision OR a.x = (-0.0)::double precision OR a.x = (-0.0)::double precision OR a.x = CASE WHEN true THEN -0e4000 ELSE 0::double precision END)) WHERE id = 1 RETURNING id, v",
-      // R24: nested 2-arg LOG preserves constant domain errors when the other arg is non-foldable
-      // (and handles quoted unknown operands); C-locale ASCII whitespace trimming rejects Unicode
-      // NBSP (\u00a0) in numeric/float/bool text casts.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LOG(2, 8)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(LOG(2, 8), 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('1', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a00x1'::text AS numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a01'::text AS real) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST(E'\\u00a01'::text AS integer) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R25: unreachable CASE/COALESCE column branches do not suppress folded LOG domain errors;
-      // non-foldable NULL/NaN/Infinity siblings do not trigger false LOG errors; O(N) ASCII trim.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(2, x::int)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN false THEN x::numeric ELSE 1 END, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, NULLIF(1, 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULLIF(2, 2), 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('0', 'NaN') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('1', 'Infinity') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CAST('1${" ".repeat(32000)}2'::text AS real) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
-      // R26: 2-arg LOG preserves domain errors with finite function siblings (NULLIF, ROUND,
-      // FLOOR, CEIL, TRUNC, POWER, GREATEST, LEAST, LENGTH) and ±Infinity siblings while
-      // keeping LOG(1, Infinity) and LOG(..., NaN) non-erroring.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, NULLIF(2, 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, ROUND(2::numeric)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, FLOOR(2.2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, CEIL(2.2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, TRUNC(2.2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(2::numeric, 3)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, GREATEST(1, 2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LEAST(1, 2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH('abc')) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, 'Infinity') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG('Infinity', 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, '-Infinity') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R27: strict NULL propagation in 2-arg LOG never suppresses constant errors inside
-      // argument subtrees (ROUND/TRUNC/POWER(..., 1/0 | overflow)); NULLIF applies PostgreSQL's
-      // `=` left-operand type promotion (numeric, int4, unknown -> typed).
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, TRUNC(NULL::numeric, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(NULL::numeric, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, 2147483647 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(2, NULLIF(1, 2.0) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (NULLIF(1, 2.0) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(NULLIF('2', 1), 3) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, NULLIF('2', 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R28: strict LOG NULL does not visit dead COALESCE/CASE branches; COALESCE short-circuits
-      // on proven non-null calls like LENGTH('a'); NULLIF with unknown/unfolded right operand
-      // does not suppress enclosing zero-divisor or LOG domain errors.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, COALESCE(LENGTH('a'), 2147483647 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, COALESCE(LENGTH('a'), 1 / 0))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN ROUND(2.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(2, NULLIF(1, ROUND(2.0)))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / COALESCE(0, NULLIF(1, x)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (CASE WHEN TRUE THEN 0 ELSE NULLIF(1, LENGTH('a')) END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(2, x)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN false THEN x ELSE 1 END, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R29: direct NULL in LOG still visits non-foldable sibling error subtrees; COALESCE does
-      // not treat strict(NaN, unknown) as non-NULL; untyped 'NaN' / 0 does not trigger false
-      // zero-divisor errors; nested COALESCE and ROUND/LENGTH constant folding.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, ROUND(2.0, 1 / 0)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(NULL::numeric, 1 / 0), NULL::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, x), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG('NaN', x), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 'NaN' / COALESCE(0.0, x) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 'NaN' % COALESCE(0.0, x) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / COALESCE(COALESCE(0, x), 1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, COALESCE(COALESCE(2, x), 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, ROUND(NULL::numeric, CASE WHEN LENGTH('a') > 0 THEN 2 ELSE 1 / 0 END)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R30: VARCHAR(n) cast truncates by code points (CHAR(n) stays unfolded); LOG(NULL, ...)
-      // checks only unconditional sibling errors (never descending into unfolded CASE branches);
-      // strict text-to-text calls like UPPER('a') stay classified as non-NULL inside LENGTH/COALESCE.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN LENGTH('abc'::varchar(1)) > 1 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (CASE WHEN LENGTH('😀b'::varchar(1)) > 1 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN FLOOR(2.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN CEIL(1.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN TRUNC(1.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN SQRT(4.0) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(UPPER('a'))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG('NaN', LENGTH(UPPER('a'))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R31: constant-fold FLOOR/CEIL/TRUNC/SIGN/SQRT and SUBSTR/SUBSTRING; use full
-      // hasConstantErrorCandidate on LOG(NULL, ...) matching PostgreSQL eval_const_expressions;
-      // exclude STABLE CONCAT and fallible text/power functions from constant non-NULL claims.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN FLOOR(2.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN FLOOR(2.0) < 0 THEN 2 ELSE 1 / 0 END, NULL::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN x > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN CEIL(1.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN TRUNC(1.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN SQRT(4.0) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(CONCAT('a', 'b'))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(SUBSTR('a', 1, -1))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(SUBSTRING('a', 1, -1))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(SUBSTR('a', 1, 1))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(CONCAT('a', x))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(CONCAT('a', 'b'))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(UPPER(x::text))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(ROUND('NaN'::numeric, LENGTH(UPPER(x::text))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(0, -1), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, SQRT('-Infinity'::numeric)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN('-Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R32: fold immutable text functions (UPPER/LOWER/INITCAP/REVERSE/TRIM/REPLACE/LEFT/RIGHT/
-      // REPEAT/LPAD/RPAD/OCTET_LENGTH/ASCII) and use exact PG domain/overflow rules for POWER/EXP.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LENGTH(REPEAT('a', 2))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(10.0, 101)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(LEFT('abc', 1)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2, 2), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(501), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN LENGTH(UPPER('a')) > 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CASE WHEN LENGTH(UPPER('a')) > 0 THEN 2 ELSE 1 / 0 END, NULL::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN LENGTH(UPPER('a')) < 0 THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(RIGHT('abc', 1)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(LPAD('a', 3, 'x')), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LENGTH(RPAD('a', 3, 'x')), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(710), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2, 0.5), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R33: mixed numeric+float POWER selects float8; exact PG 6000 ln / 131072 digit numeric
-      // overflow, underflow-to-0, and (-1)^2 = 1 classification; Unicode code-point text compare.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(-2::float8, 2.0000000000000001) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 400::float8), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(-2.0, 2.000000000000001::float8), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(6000.0), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 2606.5), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 100001), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(EXP(-2304.0)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(POWER(10.0, -1001)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG(POWER(-1.0, 2), 2), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN REVERSE('😀') < 'Ｚ' THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(NULL::numeric, CASE WHEN REVERSE('😀') > 'Ｚ' THEN 2 ELSE 1 / 0 END) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R34: separate proven non-NULL finiteness (`non_null_finite`) from exact 0/1 uncertainty;
-      // align `power_var_int` INT4_MAX fast-path gate with math.ts:455; coerce float8 POWER
-      // operands before strict NULL shortcut.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(1e-16), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(2.0, 1e-16), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(5999.5), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, 2605.7), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, -1000.30), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, EXP(1e-16)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, POWER(2.0, 1e-16)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, EXP(5999.9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(10.0, -1000.305)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(1.00011, 2147483648), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(0.9999, -2400000000), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(NULL::float4, 1e400) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1e400, NULL::float8) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R35: signed INT4_MIN in power_var_int (math.ts & optimizer); exact-near-1 ln(a) without
-      // 15-digit cancellation; safe underflow-to-0 band; unfolded EXP/POWER float conversion
-      // overflow/underflow in COALESCE; non_null_finite for nested ROUND/TRUNC/LN/LOG/SQRT;
-      // unwrap ::numeric in rawNumericLiteralText.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(0.999997, -2147483648) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(0.999997, -2147483649) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(1.0000000000000001, 1), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(POWER(10.0, -1000.301031)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(EXP(5999.5), (1 / 0)::float8) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(POWER(10.0, -1000.30), (1 / 0)::float8) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LOG(ROUND(EXP(1e-16)), 2), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(TRUNC(EXP(-1e-16))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LN(EXP(-1e-16))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(NULL::float8, 1e4000::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R36: split positive interval into (0, 1) (`unit_open`) vs (1, +inf) (`gt_one`) for nested
-      // LN/LOG/SQRT/ROUND/FLOOR/CEIL/TRUNC; tighten rounding band to 0.3009..0.3011; use Math.log1p
-      // near 1; exact IEEE 754 float4/float8 and int2/int4/int8 overflow/underflow thresholds.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LN(10.0)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LN(LN(10.0))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, LN(LN(10.0))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(ROUND(EXP(1.0))), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, SQRT(TRUNC(EXP(1.0)))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(POWER(10.0, -1000.305)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(EXP(-2303.28)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(POWER(10.0, -1000.30)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(1.0000000000000001, 0.49), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(1.01, 5e-15), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0000001, 60000000000) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(0.9999999, -59999999000) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(-745.0)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(-103.5)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(709.78270)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(88.72282)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 308.25471)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(10.4)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(21.49)::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(43.67)::int8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(1000.0), 1)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R37: exact GREATEST/LEAST interval lattice; full-precision IEEE 754 float4/float8 bounds;
-      // exclude negative-scale ROUND/TRUNC from unrounded magnitude propagation; evaluate nested
-      // rounding before EXP/POWER shortcut; log-space POWER estLn for 1+1e-301; signed int bounds.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(LEAST(EXP(1.0), 0.5)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, LN(LEAST(EXP(1.0), 0.5))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1, LN(GREATEST(EXP(-1.0), 1))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN COALESCE(LN(GREATEST(EXP(-1.0), 0)), 1 / 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(709.7827129)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(88.7228391)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(-103.972078)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 308.25471557)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 38.53183948)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.4), -3)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(10.4), -3)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.4), -2)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(10.4), -4)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(21.49), -8)::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(EXP(43.67), -18)::int8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(709.8), -308)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(FLOOR(CEIL(EXP(0.1))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(CEIL(EXP(0.1))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(TRUNC(ROUND(EXP(0.6))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(FLOOR(SQRT(CEIL(EXP(1.2)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0 + 1e-301, 1e304)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(POWER(1.0 + 1e-301, -1e305)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(LN(POWER(1.0 + 1e-301, 1e301))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LN(TRUNC(POWER(1.0 + 1e-301, 1e301))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (-EXP(10.39721))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (-EXP(10.39722))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (-POWER(10.0, 4.515455))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R38: exact BigInt numeric-math folding across EXP/LN/LOG10/LOG/POWER/SQRT eliminates
-      // float-approximation drift on nested rounding, IEEE 754 subnormal boundaries, negative-scale
-      // TRUNC, nested LOG/LOG10/SQRT, underflowing near-1 POWER, and numeric(p,s)/large-SQRT casts.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(EXP(10.3972))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.3972))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(10.3972), 0)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(EXP(21.4875625972))::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(EXP(21.4875625972))::int4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(-EXP(10.39721))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (-CEIL(EXP(10.39721)))::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(32770.0, 1), -1)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(32770.0, 1.0000000000000000000000000000000001), -1)::int2 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN EXP(-745.13321910194121)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, -323.6072453387797849)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, -45.1544993495971783)::float4 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(FLOOR(LOG10(CEIL(EXP(2.2)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(LOG10(ROUND(EXP(2.3)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(LOG(EXP(300.0), SQRT(EXP(1000.0)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(LOG(SQRT(EXP(1000.0)), EXP(600.0))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(FLOOR(LOG(EXP(200.0), SQRT(EXP(1000.0)))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(LOG(EXP(2e-16), EXP(3e-16))), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(POWER(1.0 + 1e-301, -1e305)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(CEIL(POWER(1.0 + 1e-301, -1e305)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(SIGN(POWER(1.0 + 1e-301, -1e305)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ROUND(POWER(1.0 - 1e-303, 2304e303)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0 + 1e-301, 6000e301) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1.0 + 1e-301, 5999.999e301) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 100000)::numeric(10, 0) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(EXP(5999.9) * EXP(5999.9))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R39: exact POWER log10 display scale (no *LN10/LN10 loss, -Infinity -> 1000), near-1 LOG
-      // precision guard (`LOG(1+1e-21,1+2e-21)` & `LOG(1+1e-1021,2)`), SQRT display scale cap at
-      // 1000 (`SQRT(1e-2001)`), and budgeted folding + NUMERIC_MAX_INTEGER_DIGITS overflow on `*`.
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (398 + FLOOR(LOG(1 + 1e-21, 1 + 2e-21)))::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (399 + SIGN(SQRT(1e-2001)))::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (400 + SIGN(EXP(1 + POWER(10.0, -1e301)) - 2.7182818284590452))::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (400 + SIGN(LN(2.0 + POWER(10.0, -31)) - 0.6931471805599453094172321214582265680755001344))::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (FLOOR(LOG(1 + 1e-21, 1 + 2e-21)) - 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1 + 1e-1021, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(1e-2001)::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ${Array.from({ length: 40 }, () => "EXP(5999.9)").join("*")} = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
-      `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ${Array.from({ length: 51 }, () => "EXP(5999.9)").join("*")} = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, EXP(5999.9) * EXP(5999.9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R40: no arbitrary product cap (`1e1500*1e1501`), budget-exhausted POWER magnitude fallback
-      // across `*`, `+`, `/` and exact 131072 overflow boundary, PG `div_var(rscale+8)` + `round_var`
-      // in `numericLogBase`, PG 2-NBASE-digit POWER display scale, and near-1 `POWER(1+1e-31, 0.5)`.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1e1500 * 1e1501 % 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT a.x FROM (SELECT k, x FROM u WHERE 1 / (x - 100) = 0) a JOIN u z ON z.x = a.x WHERE a.k = t.id AND (a.x = 400 OR a.x = 400 OR a.x = 400 OR a.x = (399 + SIGN(1e1500 * 1e1501))::int)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 2397) * POWER(10.0, 2398) * POWER(10.0, 2399) * POWER(10.0, 2400) * POWER(10.0, 2402))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 2500) + POWER(10.0, 2501) + POWER(10.0, 2502) + POWER(10.0, 2503) + POWER(10.0, 2504))::float8 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(0, POWER(10.0, 2500) * POWER(10.0, 2501) * POWER(10.0, 2502) * POWER(10.0, 2503) * POWER(10.0, 2504)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 + 1e-15, 1 + 1e-16) - 0.10000000000000005) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 - 1e-15, 1 - 1e-16) - 0.09999999999999996) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(3.16227766016838, -62) - 9.99999999999987e-32) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(1 + 1e-31, 0.5) - 1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 65535) * POWER(10.0, 65536) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 65536) * POWER(10.0, 65536) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 10.001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 0.01 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) + 9 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R41: 4-NBASE-digit POWER display scale (`POWER(3.16228, -2)`, `POWER(1.23459, -10.9262446)`),
-      // `localScale = rscale + 12` in `numericLogBase` (`LOG(1-1e-8, 1+1e-8)`), scientific-notation
-      // `(exp10, mantissa)` magnitude tracking avoiding false 131072 overflow, zero-operand guard in
-      // magnitude fallback, and division-underflow / zero-divisor / opposite-sign subtraction checks.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(3.16228, -2) - 0.09999985201621899) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(1.23459, -10.9262446) - 0.09999999844470438) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 - 1e-8, 1 + 1e-8) - (-0.99999999)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 9.9999999999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 0.100000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) + 8.9999999999 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((1 / 2) * POWER(10.0, 4000))::int = 1 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, -2000) * POWER(10.0, 4000))::int = 1 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((1.0 / POWER(10.0, 3000)) * POWER(10.0, 4000))::int = 1 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) - (-9 * POWER(10.0, 131071)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 0 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R42: verbatim PostgreSQL 18 `power_var_int`/`power_var`/`log_var` scale & precision
-      // (`POWER(0.464158883361278, 3)`, `POWER(1.23456789, -10.92717314)`, `LOG(1+4e-13, 1+1e-14)`),
-      // exact rational mantissa in unfolded magnitude tracking (`* 1.2 * 3 / 0.36`, `- (-8.999...9)`,
-      // `* 9.999...9`, non-terminating `(POWER / 3) * 30`), exact half-away-from-zero division
-      // underflow to zero (`LOG(1e1999/POWER(10.0,3000),2)`, `1/(1/POWER(10.0,3000))`, `ABS(...)`,
-      // `4.999999999999999e1999` vs `5e1999`), finite*0 zero-divisor (`(POWER(10.0,3000)*0)/0`),
-      // and O(1)-guarded `exactPowerOfTenExponent` (`16 x 1e2900`).
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.464158883361278, 3) - 0.10000000000000007) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(1.23456789, -10.92717314) - 0.0999999999005824) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 + 4e-13, 1 + 1e-14) - 0.02500000000000488) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 1.2 * 3 / 0.36 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) - (-8.99999999999999999 * POWER(10.0, 131071)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 9.999999999999999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3) * 30 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1e1999 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(4.999999999999999e1999 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(5e1999 / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(ABS(1e1999 / POWER(10.0, 3000)), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (4.999999999999999e1999 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (5e1999 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 3000) * 0) / 0 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      `UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(${Array(16).fill("1e2900").join("*")}, 2) * 1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v`,
-      // R43: 0.5-ULP `libm`-exact `log10(f)` in `pgPowerIntDisplayScale`, PG 18 `div_var`
-      // `var2ndigits <= 12` exact/approx threshold in `numericLogBase`, O(log N) trailing-zero
-      // stripping for folded `POWER`/`SQRT`/`1e19`, PG `select_div_scale` cap at 1000, exact
-      // modular division rounding direction (`/6*60` vs `/3*30` vs `/7*70`), exact rounded
-      // near-underflow division propagation (`5e1999/POWER(10.0,3000)/2`), and zero propagation
-      // through `/` and `SQRT`.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(2030.9176209047357, -13) - 1.0000000000000001e-43) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (LOG(1 + 4e-50, 1 + 1e-49) - (2.5 - 7e-50)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 6 * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 7 * 70 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(1e19, 6898) * 1e10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 1000) * POWER(10.0, 130072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(POWER(10.0, 2000)) * POWER(10.0, 130072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1e1999 / POWER(10.0, 3000) / 2, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (5e1999 / POWER(10.0, 3000) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(1e-1001 * POWER(10.0, 3000) / POWER(10.0, 3000), 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) * 0) / 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / SQRT(1 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (0 / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (1e-1001 * POWER(10.0, 3000) / POWER(10.0, 3000)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R44: IEEE-754 fdlibm/musl `log10(double)` in `pgPowerIntDisplayScale`, exact rational offset
-      // tracking across chained `/`, `*`, `+`, `FLOOR`/`TRUNC`/`CEIL`/`ROUND`, weight-aware unfolded
-      // `SQRT` display scale, and `'NaN'`/`'Infinity'::numeric` zero-division classification.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.9120108393559097, 25) - 0.09999999999999988) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.9120108393559097, 25) - 0.0999999999999999) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(0.0218416636182868, 56) - 1e-93) * 1e110 - 160) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / 2 * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 * 30 + 1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(POWER(10.0, 6000)) / 7 * 7 * POWER(10.0, 128072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / 'NaN') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / 'NaN', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / 'Infinity'::numeric) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / 'Infinity'::numeric, 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R45: TwoSum compensation in `fdlibmLog10`, untyped negative/zero text divisors in
-      // `isUnfoldedZeroConstant`/`isZeroConstantValue`, exact `shift >= 0` & monotonic/large-scale
-      // rounding fallback, opposing exact offset cancellation, dominant large `+`, and `SQRT(10^(2k)+off)`.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.3593813663804633, 9) - 0.00010000000000000143) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(0.3593813663804633, 9) - 0.0001000000000000014) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / '-2') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN LOG(POWER(10.0, 3000) * 0 / '-2', 2) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 3000) * 0 / '0') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 6, -101) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071), -131055) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071), -131055) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 6::numeric(102, 101)) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(-POWER(10.0, 131071) / 6::numeric(102, 101)) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(ROUND(POWER(10.0, 131071), 101) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR(-ROUND(POWER(10.0, 131071), 101) / 6) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN SQRT(POWER(10.0, 6000) + 1) * POWER(10.0, 128072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 + POWER(10.0, 131071) / 6) * 20 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 - (-POWER(10.0, 131071) / 6)) * 20 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) / 3 * 30 + 1e101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R46: `DIV('NaN','0')` / `MOD('NaN','0')` NaN numerator before zero-divisor error, and exact
-      // small-digit materialization for large negative rounding scales (`shift <= 118`) plus
-      // `shift > 118` guard on monotonic/sign-only rounding.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN DIV('NaN', '0') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN MOD('NaN', '0') = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 3, -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -131058) * 30.0000000000004 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R47: bounded prior rounding error (`roundErrExp10`) enables exact `shift <= 118`
-      // materialization after high-scale division or nested `TRUNC`/`ROUND`.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -131050) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(TRUNC(POWER(10.0, 131071) / 3, -130951), -130952) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -131058) * 30.0000000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101), -130951) * 30.00000000001 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R48: preserve non-zero `roundDir` as non-exact when `roundErrExp10` is absent, and
-      // propagate conservative `roundErrExp10` across multiplication and same-sign addition.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 130970) / 3 * 3e101, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3::numeric(102, 101) + POWER(10.0, 131071) / 3::numeric(102, 101) * 2, -131050) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R49: tight scientific `roundErr = (mant, exp10)` avoids 10x power-of-10 inflation across
-      // chained `TRUNC`/`ROUND` + addition/multiplication at adjacent negative scales, including
-      // `shift > 118` bounded-error grid resolution.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951), -130952) * 15 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 126071) / 3 * TRUNC(POWER(10.0, 5000) / 6, -4880), -130952) * 180 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130953) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130952) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130951) + TRUNC(POWER(10.0, 131071) / 3, -130951) * 2, -130951) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 3, -130800) * 3, -130801) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 131071) / 3::numeric(102, 101) * 3) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6, -130800), -130801) * 60 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R50: exact BigInt comparison against rational distance to rounding boundaries avoids fixed
-      // 1e-9 absolute-margin loss when `eps` and boundary distance are both < 1e-9.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6666666666, -130941), -130951) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(-POWER(10.0, 131071) / 6666666666, -130941), -130951) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 9090909091, -130940), -130950) * 90909090910 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(TRUNC(POWER(10.0, 131071) / 6666666666, -130931), -130941) * 66666666660 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R51: when `exact.num > exact.den` at `exp10 = 131072` with a negative rounding error
-      // (`roundDir < 0`), only report overflow when `roundErr < ((num - den) / den) * 10^131072`
-      // (`10 + 1e-119` fits, while `10 + 2e-119` overflows with `22003`).
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 4000000000.4, -130931) * 0.2, -130941) * 20000000002 * (10 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(ROUND(POWER(10.0, 131071) / 4000000000.4, -130931) * 0.2, -130941) * 20000000002 * (10 + 2e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R52: scaled `ExactRationalOffset` (`(num / den) * 10^exp10`) preserves exact rounding
-      // corrections across arbitrary scales, repeated idempotent TRUNC, exact offset cancellation
-      // (`TRUNC(10^131071/3,-130951)*30 + 10^130952 = 10^131072`), and positive-offset overflow.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130952) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130952) * 1.1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(TRUNC(POWER(10.0, 131071) / 3, -130951), -130951) * 3 * (10 + 2e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND(POWER(10.0, 131071) / 6, -130951) * 6 * (10 - 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R53: keep significant main-term addends in `hi.exact` (only fold into `hi.offset` when
-      // `lo.exp10 <= hi.offset.exp10 + 2` or `diff > 125`), and check `effectiveRoundDir(mag) >= 0`
-      // on the `exactExp10` overflow fallback so negative offsets are never ignored.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) / 3 * 90 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130951) + POWER(10.0, 131066)) * 29.9999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130951) * 30 + POWER(10.0, 130949) * (1 + 1e-119) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R54: compute `exactOverflow` from full normalized `(rawNum, rawDen)` before discarding
-      // rationals over the 100-hex cap, and fold `lo` into `hi.offset` when `hi.exact + lo.exact`
-      // exceeds the cap (`10^121 + 1`).
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 131071) / 3, -130947) * 30 + POWER(10.0, 130951) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130947) * 3 + POWER(10.0, 130950)) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (TRUNC(POWER(10.0, 131071) / 3, -130831) + POWER(10.0, 130971)) * 3 * (10 - 1e-100) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R55: never fold addends within float64 mantissa precision (`diff <= 16`) into `hi.offset`,
-      // preserving exact float64 mantissa for downstream approximate multiplication and division.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) + POWER(10.0, 131068) * (1 + 1e-119)) * 9.999 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * 1.0001 / ((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-118)) / POWER(10.0, 5001)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R56: absorb compact offsets back into `exact`, recenter carry/borrow offsets across 10/1,
-      // and keep `mantissa` accurate to float64 precision for `diff <= 16` offsets so both exact
-      // (`* 10`, `/ 0.1`, `TRUNC`) and approximate (`* 9.999`, `/ 0.100013`) follow-ups match PG.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) + POWER(10.0, 131055) * (1 + 1e-118)) * 10 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 131071) + POWER(10.0, 131055) * (1 + 1e-118)) / 0.1 = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * (1 + 11e-12) / ((POWER(10.0, 5000) + POWER(10.0, 4989) * (1 + 1e-117)) / POWER(10.0, 5001)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) * (1 + 11e-12) / (TRUNC((POWER(10.0, 5000) + POWER(10.0, 4989) * (1 + 1e-117)), -4879) / POWER(10.0, 5001)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-118)) / 0.100013 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-115)) * 9.999 * 1.0001 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4985) * (1 + 1e-115)) * 9.999999999999999 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(POWER(10.0, 5000) / 3, -4996) * 3 / 0.9999 * POWER(10.0, 126072) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R57: keep division rounding offsets separate (absorb lazily only for divisors) so subsequent
-      // multiplications with high-precision factors do not overflow the 100-hex exact rational cap.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (6 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (3 + 1e-101) + 1e-20) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R58: lazily absorb compact offsets when both multiplication operands carry offsets so
-      // products of rounded quotients preserve overflow (22003) and division-by-zero (22012) errors.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * 180 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * 0.9) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 3)) * 9 * POWER(10.0, 4000) / (POWER(10.0, 5000) * 2)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R59: retain a compact positive lowerBound alongside absorbed dual-offset products so later
-      // high-precision multiplications that exceed 100 hex digits still prove 22003 overflow.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.00000000000000000000000000000000000000000000000000000)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.0000000000000000000000000000000000000000000000000000000000000000000000000000000)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R60: never overwrite primary magnitude with lowerBound (keep primary for float64 magnitude
-      // and division denominators; consult lowerBound only to independently prove 22003 overflow).
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (59.99 + 1e-101) * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * 6) + (POWER(10.0, 5000) / (1 + 1e-101))) * 4.999 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 0.5001 / ((POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (6 + 1e-101))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R61: propagate proven rounded lowerBounds through ROUND/TRUNC/FLOOR/CEIL (keeping primary
-      // independent) and restrict the hi-only addition fallback to diff > 125 && !hiNearOff.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101), 0) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (36 + 1e-101), 0) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (POWER(10.0, 5000) / 6 * 12 + (POWER(10.0, 5000) + POWER(10.0, 4997) * (1 + 1e-119))) * 4 * POWER(10.0, 126071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R62: never round an approximate float64 mantissa across integer/half-integer boundaries;
-      // use the interval-proven exact rounded result from lowerBound across small and large shifts.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ROUND((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (54 - 1e-16 + 1e-101)) * 6 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 0.75 / (TRUNC((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101), 0) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * 0.99999999999975 / (FLOOR(((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101)) * POWER(10.0, 12)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4013) * 0.999999999999975 / (CEIL(((POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (POWER(10.0, 5000) / (POWER(10.0, 5000) * 6)) * (72 - 1e-16 + 1e-101)) * POWER(10.0, 13)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R63: compute exact base-10000 (weight, firstDigit) across arbitrarily distant offsets
-      // (including borrows across 10000^k) so pgSelectDivScale matches PG 18.3 select_div_scale.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.0 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.5 - 1e-18) / (FLOOR(-(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101))) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (2 - 1e-18) / (CEIL((ABS(-(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101))) + 1)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * (1.0000000000005 - 1e-18) / (CEIL(((((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.7672 + 1e-101)) * POWER(10.0, 12))) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1.0 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 3) / 9.4e19) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 3) / 9.4e19) * (1.7672 + 1e-101)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R64: retain signed compactBound for dual negative offsets (`roundDir = -1`, upper-anchored
-      // interval `[exact - roundErr, exact)`) so subsequent high-precision rounding preserves
-      // 22003 overflow and 22012 division-by-zero errors without false positives.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1 + 1e-101)) * 10 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4012) * (1 - 1e-18) / (TRUNC(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * ((POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30) / 9.4e20) * (1.76720000000000001 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R65: derive exact net offset direction for opposite-sign dual-offset products via
-      // comparePositiveScaledRatios so mixed-offset products retain sound compactBounds.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN TRUNC((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 1000000000000.25 / (CEIL((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60 / 9.4e20) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 9.4e20) * (1.7672 + 1e-101) * 1e12) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R66: preserve a 110-decimal-digit sound directional compactBound when a normalized exact
-      // rational exceeds MAX_EXACT_RATIONAL_HEX and retain the tighter compactBound across
-      // multiplication/addition so CEIL/FLOOR/TRUNC/ROUND near integer boundaries match PG 18.3.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * 5 * POWER(10.0, 131059) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * 999999999999.99 / (CEIL(((POWER(10.0, 5000) / (POWER(10.0, 4980) * 6) * 60.00000000000000000000 / 91e19) * (POWER(10.0, 5000) / (POWER(10.0, 4980) * 3) * 30 / 97e19) * (1.7654 + 1e-101) * 1e12)) * POWER(10.0, 5000))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R67: use round-to-nearest directional truncation and opposite-direction bound intersection
-      // so balanced cancellation products near integers retain upper/lower rounding proofs, and
-      // recognize strict upper-bounded quotients at 0.5 ULP as division underflow to zero.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL(POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 11)) * 33 * (1 + 1e-62) + (1 - 1e-62))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (POWER(10.0, 4000) * (1 + 2e-61) / (2 * POWER(10.0, 5000) * (1 + 1e-61) * (1 + 1e-61))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R68: use tight rational truncation error (rem/rawDen or (rawDen-rem)/rawDen) in
-      // makeTruncatedCompactBound instead of a full ULP so retruncating upper/lower bounds
-      // preserves integer-boundary proofs for FLOOR/CEIL/TRUNC/ROUND.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN FLOOR((POWER(10.0, 5000) / POWER(10.0, 5000)) * (2 + 1e-111) * (1 + 2e-111) * (1 - 1e-11) + (8 + 2e-11)) * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (49e-1001 / FLOOR((POWER(10.0, 5000) / POWER(10.0, 5000)) * (2 + 1e-111) * (1 + 2e-111) * (1 - 1e-11) + (8 + 2e-11))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R69: promote a sound exact rounded compactBound in roundUnfoldedMagnitude when primary
-      // cannot prove the rounding boundary (e.g. partial-absorbed 1/13 * 1/7 * 13 * 7 + 1).
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 13)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 7)) * 13 * 7 + 1) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 13)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 7)) * 13 * 7 + 1)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R70/R71: retain both strict interval endpoints (compactBound lower + compactBoundHi upper)
-      // through downstream arithmetic and rounding so both sides of a rounding boundary stay proven.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 1e-111)) * 5 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (9e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 1e-111))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 31)) * 73 * (1 - 1e-111) * 31 + (1 + 2e-111)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 41)) * 73 * (1 - 1e-111) * 41 + (1 + 18e-112)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R72: subtract floored anchor gap during same-direction intersection (`e_other - (U_other - U_best)`)
-      // and handle opposite-sign directional operand pairs (`lDir > 0, rDir < 0` and `lDir < 0, rDir > 0`)
-      // in divideUnfoldedMagnitudes(forDirectCheck=true).
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 61)) * 73 * (1 - 1e-111) * 61 + (1 + 2e-111)) * 4 * POWER(10.0, 131071) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (11e-1001 / CEIL((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 73)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 61)) * 73 * (1 - 1e-111) * 61 + (1 + 2e-111))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * POWER(10.0, 131071)) / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 - 1e-65)) * POWER(10.0, 131071)) / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65)) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R73: retain compact endpoints alongside exact/absorbed-offset primaries in
-      // divideUnfoldedMagnitudes(forDirectCheck=true) so mixed-offset/truncated quotients match PG.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * 5e-1001) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65))) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / (((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * 5e-1001) / ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) / POWER(10.0, 5000)) * (1 + 1e-65) * (1 + 1e-65) * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * (POWER(10.0, 5000) * 1e-60 / (POWER(10.0, 4940) * 3)) * 9 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R74: exact cross-product sign `(L_off * R_main - L_main * R_off)` in direct division
-      // resolves same-direction offsets and exact cancellation at arbitrary `offDiff` (22012, 22003,
-      // OK controls, and exact offset cancellation 22003).
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2900 * 5e-1000) / (POWER(10.0, 3000) / 3e2899)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN 1 / ((POWER(10.0, 3000) / 3e2899 * 5e-1002) / (POWER(10.0, 3000) / 3e2900)) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 6e2900 * 2e-101) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = CASE WHEN ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * POWER(10.0, 131071)) / ((POWER(10.0, 5000) * 1e-100 / (POWER(10.0, 4900) * 3)) * 3 * 0.1) = 0 THEN 0 ELSE 1 / (x - 100) END) WHERE id = 1 RETURNING id, v",
-      // R75: exact 4-term threshold comparison `(L_main + L_off) - K * (R_main + R_off)` for
-      // near-threshold perturbations (22003, 22012, and OK controls — both correlated and
-      // uncorrelated), plus left-to-right constant-FALSE AND short-circuiting.
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-102) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-102) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-101) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-101) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-102) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-102) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = POWER(10.0, 131071) / 3 * (1 - 1e-101) / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE x = 400 AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 * (1 + 1e-101) / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND FALSE AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND FALSE AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) AND FALSE) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899)) AND FALSE) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE FALSE AND x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101)) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE FALSE AND x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899))) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE x = POWER(10.0, 131071) / 3 / (POWER(10.0, 3000) / 3e2900 * 1e-101) AND FALSE) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE x = 1 / (POWER(10.0, 3000) / 3e2900 * 5e-1000 / (POWER(10.0, 3000) / 3e2899)) AND FALSE) WHERE id = 1 RETURNING id, v",
-      // R76: correlated joins with base filters + constant errors / FALSE, casted FALSE,
-      // IS FALSE, 1=2, 0::boolean, 'false'::boolean, and NULL::boolean controls.
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b LEFT JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND NULL::boolean AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND FALSE AND b.v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE FALSE::boolean AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE TRUE IS FALSE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE 1 = 2 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE NOT TRUE AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE 1 IS DISTINCT FROM 1 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE 'false'::boolean AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.x FROM (SELECT k, x FROM u) b JOIN t c ON c.id = b.k WHERE FALSE AND c.v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      // R77: derivedjoin error-before-FALSE, PG boolean prefixes, 3VL logicals, boolean
-      // comparisons, UTF-8/BOM text comparisons, and decimal literal comparisons.
-      "UPDATE t SET v = (SELECT b.v FROM (SELECT id, v FROM t) b JOIN t c ON b.id = c.id WHERE b.v = 4 AND 1 / 0 = 0 AND FALSE) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND 'fa'::text::bool AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (NULL OR FALSE) IS TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (NULL AND TRUE) IS TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b JOIN t c ON b.id = c.id WHERE b.id = t.id AND b.v = 4 AND (1 = 2) = TRUE AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE '😀' < 'Ｚ' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE 'x' = '\uFEFFx' AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE 1.0 = 2.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      // R78: constant-comparison auto-parameterization guard, decimal zero comparison at large
-      // scale, left-to-right zeroSourceMayError in OR, and open-conjunct join error barrier.
-      "UPDATE t SET v = (SELECT v FROM t WHERE 1 / 2 = 1 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE ABS(1) = 2 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE '1'::text::int = 2 AND v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE 1e-1002 < 0.0 AND v = 1 / 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT v FROM t WHERE (1 / 0 = 0 OR TRUE) AND v = 4) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 1 / 0 = 0 AND b.v + c.v = 4) WHERE id = 1 RETURNING id, v",
-      // R79: zero-column uncertain/CASE/COALESCE constant-FALSE short-circuiting before later
-      // constant errors, plus equijoin hash-join preservation under zero-source predicates.
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 'x' LIKE 'y' AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE 2 IN (1, 3) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE COALESCE(FALSE, TRUE) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN TRUE THEN FALSE ELSE ABS(1) = 1 END) AND b.id = c.v AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-      "UPDATE t SET v = (SELECT b.v FROM t b, t c WHERE (CASE WHEN FALSE THEN 1 / 0 = 0 ELSE FALSE END) AND b.v + c.v = 4 AND 1 / 0 = 0) WHERE id = 1 RETURNING id, v",
-    ]) {
-      await runParameterizedDiff(sql, []);
-    }
-    for (const sql of [
-      "UPDATE t SET v = CASE WHEN 10 / t.id > 1 THEN (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) ELSE v END RETURNING id, v",
-      "UPDATE t SET v = (SELECT x FROM u WHERE k = t.id ORDER BY x LIMIT 1) WHERE 10 / t.id > 1 RETURNING id, v",
-    ]) {
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-      try {
-        for (const stmt of [...schema, "INSERT INTO u VALUES (5, 0, 500)"]) {
-          await db.execute(stmt);
-          await pg.exec(stmt);
-        }
-        const minnowRes = await db.execute(sql);
-        const minnowRows = Array.from({ length: minnowRes.rowCount }, (_, r) => ({
-          id: resultCell(minnowRes, r, 0),
-          v: resultCell(minnowRes, r, 1),
-        })).sort((a, b) => Number(a.id) - Number(b.id));
-        const pgRows = ((await pg.query(sql)).rows as Array<{ id: number; v: number | null }>).sort(
-          (a, b) => a.id - b.id,
-        );
-        expect(minnowRows, sql).toEqual(pgRows);
-      } finally {
-        await db.close();
-      }
-    }
+      harness.invalidateSchema();
 
-    // 9. JSON projection under LIMIT defers row-demanded CardinalityError (21000) on rows beyond LIMIT
-    await runParameterizedDiff(
-      "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 1",
-      [],
-    );
-    await runParameterizedDiff(
-      "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 2",
-      [],
-    );
+      // 9. JSON projection under LIMIT defers row-demanded CardinalityError (21000) on rows beyond LIMIT
+      await runParameterizedDiff(
+        "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 1",
+        [],
+      );
+      await runParameterizedDiff(
+        "SELECT (JSON_OBJECT('a' VALUE CASE WHEN id = 2 THEN (SELECT x FROM u) ELSE 1 END))->>'a' AS val FROM t LIMIT 2",
+        [],
+      );
+    } finally {
+      await harness.close();
+    }
   }, 60_000);
 
   it("matches PostgreSQL for R80/R81 zero-source constant barriers, FULL JOIN WHERE FALSE, and nullable IN ordering", async () => {
