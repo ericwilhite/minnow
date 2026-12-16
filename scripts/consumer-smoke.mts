@@ -23,7 +23,7 @@ import { chromium } from "@playwright/test";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const fixtureRoot = path.join(import.meta.dirname, "consumer-smoke", "fixture");
-const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+const pnpmCommand = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
 const binary = (root: string, name: string): string =>
   path.join(root, "node_modules", ".bin", process.platform === "win32" ? `${name}.cmd` : name);
 
@@ -31,6 +31,7 @@ interface PackageManifest {
   name: string;
   version: string;
   private?: boolean;
+  directory: string;
 }
 
 interface PackedPackage extends PackageManifest {
@@ -50,61 +51,67 @@ function run(command: string, args: string[], cwd: string): string {
 function publicPackages(): PackageManifest[] {
   return readdirSync(path.join(repoRoot, "packages"), { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(repoRoot, "packages", entry.name, "package.json"))
-    .filter((file) => existsSync(file))
-    .map((file) => JSON.parse(readFileSync(file, "utf8")) as PackageManifest)
+    .map((entry) => ({
+      directory: path.join(repoRoot, "packages", entry.name),
+      file: path.join(repoRoot, "packages", entry.name, "package.json"),
+    }))
+    .filter(({ file }) => existsSync(file))
+    .map(({ directory, file }) => ({
+      ...(JSON.parse(readFileSync(file, "utf8")) as Omit<PackageManifest, "directory">),
+      directory,
+    }))
     .filter((manifest) => manifest.private !== true)
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function packPackages(archiveRoot: string, cacheRoot: string): PackedPackage[] {
+function packPackages(archiveRoot: string): PackedPackage[] {
   return publicPackages().map((manifest) => {
     const output = run(
-      npmCommand,
-      [
-        "pack",
-        "--workspace",
-        manifest.name,
-        "--pack-destination",
-        archiveRoot,
-        "--cache",
-        cacheRoot,
-        "--json",
-      ],
-      repoRoot,
+      pnpmCommand,
+      ["pack", "--pack-destination", archiveRoot, "--json"],
+      manifest.directory,
     );
-    const reports = JSON.parse(output) as Array<{ filename?: string }>;
-    const filename = reports[0]?.filename;
-    if (filename === undefined) throw new Error(`npm pack did not name ${manifest.name}'s archive`);
+    const jsonStart = output.lastIndexOf("\n{");
+    const jsonText =
+      jsonStart >= 0 ? output.slice(jsonStart + 1) : output.slice(output.indexOf("{"));
+    const report = JSON.parse(jsonText) as { filename?: string };
+    const filename = report.filename;
+    if (filename === undefined)
+      throw new Error(`pnpm pack did not name ${manifest.name}'s archive`);
     const archive = path.join(archiveRoot, path.basename(filename));
-    if (!existsSync(archive)) throw new Error(`npm pack did not create ${archive}`);
+    if (!existsSync(archive)) throw new Error(`pnpm pack did not create ${archive}`);
     return { ...manifest, archive };
   });
 }
 
-function installedVersion(name: string): string {
-  const manifest = JSON.parse(
-    readFileSync(path.join(repoRoot, "node_modules", ...name.split("/"), "package.json"), "utf8"),
-  ) as { version?: string };
+function installedVersion(name: string, fromManifest = "package.json"): string {
+  const pkgPath = path.join(
+    path.dirname(path.join(repoRoot, fromManifest)),
+    "node_modules",
+    ...name.split("/"),
+    "package.json",
+  );
+  const manifest = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
   if (manifest.version === undefined) throw new Error(`${name} has no installed version`);
   return manifest.version;
 }
 
 function writeConsumerManifest(consumerRoot: string, packages: PackedPackage[]): void {
-  const dependencies = Object.fromEntries(
+  const packedEntries = Object.fromEntries(
     packages.map((entry) => [entry.name, pathToFileURL(entry.archive).href]),
   );
-  Object.assign(dependencies, {
-    kysely: installedVersion("kysely"),
-    react: installedVersion("react"),
-    "react-dom": installedVersion("react-dom"),
-  });
-  const devDependencies = Object.fromEntries(
-    ["@types/react", "@types/react-dom", "typescript", "vite"].map((name) => [
-      name,
-      installedVersion(name),
-    ]),
-  );
+  const dependencies: Record<string, string> = {
+    ...packedEntries,
+    kysely: installedVersion("kysely", "packages/kysely/package.json"),
+    react: installedVersion("react", "packages/react/package.json"),
+    "react-dom": installedVersion("react-dom", "packages/react/package.json"),
+  };
+  const devDependencies = {
+    "@types/react": installedVersion("@types/react", "packages/react/package.json"),
+    "@types/react-dom": installedVersion("@types/react-dom", "packages/react/package.json"),
+    typescript: installedVersion("typescript"),
+    vite: installedVersion("vite"),
+  };
   writeFileSync(
     path.join(consumerRoot, "package.json"),
     `${JSON.stringify(
@@ -118,6 +125,15 @@ function writeConsumerManifest(consumerRoot: string, packages: PackedPackage[]):
       null,
       2,
     )}\n`,
+  );
+  // pnpm 12 reads overrides from pnpm-workspace.yaml so transitive `@minnowdb/*` deps in packed
+  // tarballs resolve to the locally packed archives even before the version exists on npm.
+  const overrideLines = Object.entries(packedEntries).map(
+    ([name, url]) => `  ${JSON.stringify(name)}: ${JSON.stringify(url)}`,
+  );
+  writeFileSync(
+    path.join(consumerRoot, "pnpm-workspace.yaml"),
+    `overrides:\n${overrideLines.join("\n")}\n`,
   );
 }
 
@@ -224,25 +240,17 @@ async function browserSmoke(consumerRoot: string): Promise<unknown> {
 const temporaryRoot = mkdtempSync(path.join(tmpdir(), "minnow-consumer-smoke-"));
 try {
   const archiveRoot = path.join(temporaryRoot, "archives");
-  const cacheRoot = path.join(temporaryRoot, "npm-cache");
+  const storeRoot = path.join(temporaryRoot, "pnpm-store");
   const consumerRoot = path.join(temporaryRoot, "consumer");
   mkdirSync(archiveRoot);
   cpSync(fixtureRoot, consumerRoot, { recursive: true });
-  const packages = packPackages(archiveRoot, cacheRoot);
+  const packages = packPackages(archiveRoot);
   writeConsumerManifest(consumerRoot, packages);
   console.log(`Packed ${packages.map((entry) => `${entry.name}@${entry.version}`).join(", ")}.`);
 
   run(
-    npmCommand,
-    [
-      "install",
-      "--ignore-scripts",
-      "--no-audit",
-      "--no-fund",
-      "--package-lock=false",
-      "--cache",
-      cacheRoot,
-    ],
+    pnpmCommand,
+    ["install", "--ignore-scripts", "--lockfile=false", "--store-dir", storeRoot],
     consumerRoot,
   );
   verifyInstalledPackages(consumerRoot, packages);

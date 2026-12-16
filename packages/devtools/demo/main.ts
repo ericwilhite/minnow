@@ -5,7 +5,7 @@
  * Serve the repository root with vite and open /packages/devtools/demo/.
  */
 import { column, MinnowDatabase, schema, table } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { mountMinnowDevtools, type DevtoolsTheme } from "@minnowdb/devtools";
 
 const people = table("people", {
@@ -20,15 +20,15 @@ const orders = table("orders", {
 });
 const demoSchema = schema([people, orders]);
 
-const database = new MinnowDatabase(new MemoryBlockStore());
+const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
 await database.migrate(demoSchema);
 
-await database.insertBatch("people", [
+await database.insert("people", [
   { name: "Ada", score: 10, city: "London" },
   { name: "Grace", score: 20, city: "DC" },
   { name: "Katherine", score: 30, city: null },
 ]);
-await database.insertBatch("orders", [
+await database.insert("orders", [
   { order_id: 1, person: "Ada", total: 12.5 },
   { order_id: 2, person: "Ada", total: 7.5 },
   { order_id: 3, person: "Grace", total: 40 },
@@ -64,62 +64,46 @@ await database.execute(
  * A wide, keyless table and a big keyed one, so the explorer's two hard cases — no cursor to page
  * with, and far more rows than fit in the DOM — are both reachable from the demo.
  */
-const wideColumns = Array.from({ length: 40 }, (_, index) => ({
-  name: `metric_${String(index).padStart(2, "0")}`,
-  type: "number" as const,
-}));
-await database.createTable({
-  name: "readings",
-  columns: [{ name: "sensor", type: "string" }, ...wideColumns],
-});
+const wideColumnNames = Array.from(
+  { length: 40 },
+  (_, index) => `metric_${String(index).padStart(2, "0")}`,
+);
+await database.execute(
+  `CREATE TABLE readings (sensor TEXT NOT NULL, ${wideColumnNames.map((n) => `${n} DOUBLE PRECISION NOT NULL`).join(", ")})`,
+);
 
 const bulk = Number(new URLSearchParams(location.search).get("rows") ?? "20000");
-await database.createTable({
-  name: "events",
-  uniqueKey: "event_id",
-  columns: [
-    { name: "event_id", type: "number" },
-    { name: "kind", type: "string" },
-    { name: "amount", type: "number" },
-    { name: "note", type: "string", nullable: true },
-    { name: "at", type: "datetime" },
-  ],
-});
-// A table whose key and timestamp the engine fills, so the insert form's optional columns are
-// reachable from the demo.
-await database.createTable({
-  name: "notes",
-  uniqueKey: "note_id",
-  columns: [
-    { name: "note_id", type: "number", defaultValue: { kind: "autoincrement" } },
-    { name: "body", type: "string" },
-    {
-      name: "written_at",
-      type: "datetime",
-      defaultValue: { kind: "expression", sql: "CURRENT_TIMESTAMP" },
-    },
-  ],
-});
-await database.insert("notes", { body: "the first note" });
+await database.execute(
+  "CREATE TABLE events (event_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, amount DOUBLE PRECISION NOT NULL, note TEXT, at TIMESTAMPTZ NOT NULL)",
+);
+await database.execute(
+  "CREATE TABLE notes (note_id INTEGER PRIMARY KEY, body TEXT NOT NULL, written_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+);
+await database.insert("notes", [{ note_id: 1, body: "the first note" }]);
 
 const kinds = ["created", "paid", "shipped", "refunded", "cancelled"];
-const writer = database.bufferedWriter("events", { maxRows: 5000 });
-for (let index = 0; index < bulk; index += 1) {
-  await writer.add({
-    event_id: index,
-    kind: kinds[index % kinds.length] ?? "created",
-    amount: Math.round((index % 997) * 13.5 * 100) / 100,
-    note: index % 11 === 0 ? null : `note ${String(index % 250)}`,
-    at: new Date(Date.UTC(2026, 0, 1 + (index % 28))),
+const batchSize = 5000;
+for (let start = 0; start < bulk; start += batchSize) {
+  const count = Math.min(batchSize, bulk - start);
+  const rows = Array.from({ length: count }, (_, offset) => {
+    const index = start + offset;
+    return {
+      event_id: index,
+      kind: kinds[index % kinds.length] ?? "created",
+      amount: Math.round((index % 997) * 13.5 * 100) / 100,
+      note: index % 11 === 0 ? null : `note ${String(index % 250)}`,
+      at: new Date(Date.UTC(2026, 0, 1 + (index % 28))),
+    };
   });
+  await database.insert("events", rows);
 }
-await writer.close();
 
-for (let index = 0; index < 200; index += 1) {
+const readingRows = Array.from({ length: 200 }, (_, index) => {
   const row: Record<string, number | string> = { sensor: `sensor ${String(index % 12)}` };
-  for (const column of wideColumns) row[column.name] = Math.round(Math.sin(index) * 1000) / 10;
-  await database.insert("readings", row);
-}
+  for (const colName of wideColumnNames) row[colName] = Math.round(Math.sin(index) * 1000) / 10;
+  return row;
+});
+await database.insert("readings", readingRows);
 
 const devtools = mountMinnowDevtools(database, {
   corner: "bottom-right",

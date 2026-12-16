@@ -222,4 +222,43 @@ it("keeps unsupported recursive shapes typed and explicit", () => {
   expect(() => validateRecursive({ ...rel, step: { ...scan, workTable: 99 } })).toThrow(
     expect.objectContaining({ construct: "recursive", sqlState: "0A000" }),
   );
+  // A linear JOIN against a base table must not be mislabeled as a "nonlinear recursive step".
+  const linearJoinStep: Extract<Rel, { op: "join" }> = {
+    op: "join",
+    id: 5,
+    kind: "inner",
+    algorithm: "hash",
+    nullSafe: [false],
+    left: {
+      op: "scan",
+      id: 6,
+      tableId: 1,
+      columns: [1],
+      filter: null,
+      runtimeFilters: [],
+      emitLocator: false,
+      output,
+    },
+    right: scan,
+    leftKeys: [col(0, INT)],
+    rightKeys: [col(0, INT)],
+    residual: null,
+    publishes: [],
+    output,
+  };
+  expect(() => validateRecursive({ ...rel, step: linearJoinStep })).toThrow(
+    expect.objectContaining({ construct: "recursive", sqlState: "0A000" }),
+  );
+  expect(() => validateRecursive({ ...rel, step: linearJoinStep })).toThrow(/join/i);
+  expect(() => validateRecursive({ ...rel, step: linearJoinStep })).not.toThrow(/nonlinear/i);
+  // A genuine self-join referencing the same work table twice IS nonlinear.
+  const nonlinearJoinStep: Extract<Rel, { op: "join" }> = {
+    ...linearJoinStep,
+    left: scan,
+    right: scan,
+  };
+  expect(() => validateRecursive({ ...rel, step: nonlinearJoinStep })).toThrow(
+    expect.objectContaining({ construct: "recursive", sqlState: "0A000" }),
+  );
+  expect(() => validateRecursive({ ...rel, step: nonlinearJoinStep })).toThrow(/nonlinear/i);
 });

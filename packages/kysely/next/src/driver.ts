@@ -268,7 +268,11 @@ export class NativeKyselyDriver implements Driver {
   ): Promise<void> {
     await connection.executeQuery(compile(command("release", name), createQueryId()));
   }
-  destroy(): Promise<void> {
-    return Promise.resolve();
+  async destroy(): Promise<void> {
+    let tail: Promise<void>;
+    do {
+      tail = this.#tail;
+      await tail.catch(() => undefined);
+    } while (this.#tail !== tail);
   }
 }

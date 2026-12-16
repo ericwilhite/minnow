@@ -74,12 +74,11 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
   const minnowVariant = (option("minnow") ?? "legacy") as MinnowVariant;
   if (!MINNOW_VARIANTS.includes(minnowVariant))
     throw new Error(`--minnow must be one of ${MINNOW_VARIANTS.join(", ")}`);
-  // The point suite is not wired for the rebuild yet: it defaults to analytics, and only that.
+  // Rebuild variants default to analytics (keeping existing CI commands unchanged) and also
+  // support --suite=point and --suite=all via the SharedWorker broker.
   const suite = option("suite") ?? (minnowVariant === "legacy" ? "all" : "analytics");
   if (suite !== "point" && suite !== "analytics" && suite !== "all")
     throw new Error(`--suite must be point, analytics or all`);
-  if (minnowVariant !== "legacy" && suite !== "analytics")
-    throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
   if (minnowVariant !== "legacy" && flag("with-sqlite"))
     throw new Error("--with-sqlite is available only with --minnow=legacy");
   if (minnowVariant === "legacy" && flag("with-competitors"))
@@ -119,11 +118,32 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
             ? ANALYTICS_DATASETS.filter((d) => !SMOKE_DATASETS.includes(d.id))
             : scale.split(",").map(analyticsDataset);
 
+  /** Point cells that require legacy `autoCompact: false` / explicit `compactTable()` controls. */
+  const NEXT_UNSUPPORTED_POINT_CELLS = new Set<PointCellName>([
+    "pk_read_compacted",
+    "pk_read_after_2k_writes",
+  ]);
+
+  const availablePointCells =
+    minnowVariant === "legacy"
+      ? POINT_CELLS
+      : POINT_CELLS.filter((cell) => !NEXT_UNSUPPORTED_POINT_CELLS.has(cell));
+  if (minnowVariant !== "legacy" && suite !== "analytics") {
+    for (const unsupported of NEXT_UNSUPPORTED_POINT_CELLS) {
+      if (only.length > 0 && matchesOnly(`point/${unsupported}`, only)) {
+        throw new Error(
+          `${unsupported} requires legacy autoCompact:false / explicit compactTable() (unsupported on ${minnowVariant})`,
+        );
+      }
+    }
+  }
   const includeAnalytics = (cell: AnalyticsCell): boolean => matchesOnly(cell.id, only);
-  const includePoint = (cell: PointCellName): boolean => matchesOnly(`point/${cell}`, only);
-  const pointSelected = suite !== "analytics" && POINT_CELLS.some(includePoint);
+  const includePoint = (cell: PointCellName): boolean =>
+    (minnowVariant === "legacy" || !NEXT_UNSUPPORTED_POINT_CELLS.has(cell)) &&
+    matchesOnly(`point/${cell}`, only);
+  const pointSelected = suite !== "analytics" && availablePointCells.some(includePoint);
   const selected = [
-    ...(pointSelected ? POINT_CELLS.filter(includePoint).map((c) => `point/${c}`) : []),
+    ...(pointSelected ? availablePointCells.filter(includePoint).map((c) => `point/${c}`) : []),
     ...datasets.flatMap((d) =>
       analyticsCells(d)
         .filter(includeAnalytics)

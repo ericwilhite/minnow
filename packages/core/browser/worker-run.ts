@@ -12,8 +12,8 @@
  * `worker.ts` is two lines and had no test at all; those two lines are what every production
  * request goes through.
  */
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { UniqueConstraintError } from "@minnowdb/core";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
+import { UniqueConstraintError } from "../src/index.js";
 
 interface WorkerTestResult {
   /** The worker booted, answered, and reported the rows it was given. */
@@ -41,7 +41,7 @@ interface WorkerTestResult {
 
 /** A relative wrapper around the published entry — the portable construction the docs show. */
 function spawn(): Worker {
-  return new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  return new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
 }
 
 async function run(): Promise<WorkerTestResult> {

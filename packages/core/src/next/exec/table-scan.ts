@@ -1,5 +1,13 @@
 import { ioLink, ownedController, type IoLink } from "../signals.js";
 import { prepareGroup } from "../page/query-roots.js";
+import {
+  ParseBudgetError,
+  groupAggregateMinimum,
+  readGroupAggregates,
+  type ColumnChunk,
+  type GroupAggregateBatchLease,
+  type GroupAggregateRecord,
+} from "../page/group-aggregate.js";
 import type { ChunkReadOptions } from "../page/reader.js";
 /**
  * The `scan` operator's source (ir/ir.ts): one table of a snapshot (access/snapshot.ts), every
@@ -84,7 +92,7 @@ import {
   type Segment,
   type TableSnapshot,
 } from "../access/snapshot.js";
-import type { ByteBudget, SpaceReader } from "../access/space.js";
+import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/space.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { Loan } from "../memory/governor.js";
 import { layoutOf, type PhysicalType } from "../types.js";
@@ -109,7 +117,12 @@ import {
   type OwnedColumn,
 } from "./column-target.js";
 import { Predicate } from "./filter.js";
-import { DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
+import {
+  DeferredInitPlanError,
+  hasNextvalCall,
+  PendingSequenceError,
+  type CompileContext,
+} from "./kernels/compile.js";
 import { MemorySegmentScan } from "./memory-scan.js";
 import {
   YIELD_INTERVAL_MS,
@@ -508,6 +521,7 @@ export class TableScan implements BatchSource {
    */
   readonly #injected: boolean;
   readonly #groupLinks = new Map<GroupSegment, IoLink[]>();
+  readonly #sequenceAttempt: { value: number } | null;
   #aborted = false;
   #released = false;
   /** The suspended step's resumption, settled once it has run to its end (`retire`). */
@@ -549,7 +563,13 @@ export class TableScan implements BatchSource {
     }
     this.#types = this.#defs.map((def) => def.type);
     this.#all = this.#defs.map((_, c) => c);
-    const context: CompileContext = { ...options.context, input: this.#types };
+    this.#sequenceAttempt =
+      options.filter !== null && hasNextvalCall(options.filter) ? { value: 0 } : null;
+    const context: CompileContext = {
+      ...options.context,
+      input: this.#types,
+      ...(this.#sequenceAttempt === null ? {} : { sequenceAttempt: this.#sequenceAttempt }),
+    };
     const pendingInit = options.context.params.pendingInitSlots;
     const pushdownSlots =
       pendingInit !== undefined && pendingInit.size > 0
@@ -983,7 +1003,7 @@ export class TableScan implements BatchSource {
         this.#options.columns,
         out,
         selection,
-        this.#options.filter === null
+        this.#options.filter === null || this.#sequenceAttempt !== null
           ? undefined
           : (batch) => this.#memoryPredicate().select(batch),
         this.#options.boundedMemory === true
@@ -1007,9 +1027,10 @@ export class TableScan implements BatchSource {
         this.abort();
         return null;
       }
+      const stepRows = this.#sequenceAttempt !== null ? 1 : needed;
       let item: SourceItem | null;
       try {
-        item = yield* this.#wait(scan.next(needed));
+        item = yield* this.#wait(scan.next(stepRows));
       } catch (error) {
         const resolve = this.#options.context.resolveInitPlan;
         if (error instanceof DeferredInitPlanError && resolve !== undefined) {
@@ -1020,7 +1041,33 @@ export class TableScan implements BatchSource {
       }
       if (item === null) return null;
       let batch = this.#normalizeMemoryBatch(item.batch);
-      if (this.#options.filter !== null && batch.selection?.count === 0) {
+      if (this.#sequenceAttempt !== null && this.#options.filter !== null) {
+        this.#sequenceAttempt.value += 1;
+        let sel: Selection;
+        for (;;) {
+          try {
+            sel = this.#memoryPredicate().select(batch);
+            break;
+          } catch (error) {
+            const resolve = this.#options.context.resolveInitPlan;
+            if (error instanceof DeferredInitPlanError && resolve !== undefined) {
+              yield resolve(error.slot);
+              continue;
+            }
+            if (error instanceof PendingSequenceError) {
+              yield error.wait;
+              continue;
+            }
+            throw error;
+          }
+        }
+        if (sel.count === 0) {
+          item.transfer?.release();
+          yield* this.#pace();
+          continue;
+        }
+        batch = { ...batch, selection: sel };
+      } else if (this.#options.filter !== null && batch.selection?.count === 0) {
         yield* this.#pace();
         continue;
       }
@@ -1042,6 +1089,7 @@ export class TableScan implements BatchSource {
     this.#memoryFilter ??= new Predicate(filter, {
       ...this.#options.context,
       input: this.#types,
+      ...(this.#sequenceAttempt === null ? {} : { sequenceAttempt: this.#sequenceAttempt }),
     });
     return this.#memoryFilter;
   }
@@ -1058,11 +1106,94 @@ export class TableScan implements BatchSource {
 
   // ── Group segments ──
 
+  *#tryConsumeGroupSummary(segment: GroupSegment): Step<boolean> {
+    if (
+      this.#options.filter !== null ||
+      this.#options.emitLocator ||
+      this.#options.locatorRun !== undefined ||
+      this.#rowsNeeded() === 0 ||
+      segment.rowCount <= 0 ||
+      segment.liveRowCount !== segment.rowCount
+    )
+      return false;
+    const chunks = this.#defs.map((def) => segment.chunk(def.id));
+    if (!chunks.some((chunk) => chunk !== null && chunk.aggregateSummary !== null)) return false;
+    const consumer = this.#options.pageConsumer;
+    if (
+      !consumer?.summaryColumns ||
+      !consumer.canConsumeGroupSummary ||
+      !consumer.consumeGroupSummary
+    )
+      return false;
+    // Admit the 256-byte metadata credit first (preserving the ScanPageConsumer contract),
+    // then check group-root eligibility and summary-blob budget before reading any MAGS1 blob.
+    if (!this.#memory.prepay(PAGE_CONSUMER_METADATA_BYTES)) return false;
+    this.#memory.take(PAGE_CONSUMER_METADATA_BYTES);
+    let batchLease: GroupAggregateBatchLease | null = null;
+    try {
+      const groupRef = segment.group;
+      if (
+        segment.rowCount !== groupRef.rowCount ||
+        groupRef.deletions !== null ||
+        groupRef.liveRowCount !== groupRef.rowCount
+      )
+        return false;
+      const needed = consumer.summaryColumns(chunks);
+      if (needed === null || needed.length === 0) return false;
+      // Certify no in-memory overlay deletions exist for this stored group either.
+      const deletions = yield* this.#wait(segment.deletions());
+      if (deletions !== null) return false;
+      const wantedChunks: ColumnChunk[] = [];
+      let summaryBytes = 0;
+      for (const col of needed) {
+        const chunk = chunks[col];
+        if (chunk === undefined || chunk === null) return false;
+        wantedChunks.push(chunk);
+        summaryBytes += groupAggregateMinimum(chunk);
+      }
+      if (summaryBytes > 0 && !this.#memory.prepay(summaryBytes)) return false;
+      const held = yield* this.#wait(
+        readGroupAggregates(this.#options.pages, groupRef, wantedChunks, {
+          budget: this.#memory,
+          signal: this.#readAbort.signal,
+          ...(this.#options.pageOnce === true ? { once: true } : {}),
+        }),
+        (late) => {
+          late?.release();
+        },
+      );
+      if (held === null) return false;
+      batchLease = held;
+      const records: Array<GroupAggregateRecord | null> = Array.from(
+        { length: chunks.length },
+        () => null,
+      );
+      for (let i = 0; i < needed.length; i++) {
+        const col = needed[i];
+        if (col !== undefined) records[col] = held.values[i] ?? null;
+      }
+      if (!consumer.canConsumeGroupSummary(records)) return false;
+      consumer.consumeGroupSummary(records, segment.rowCount);
+      this.stats.groupsRead += 1;
+      return true;
+    } catch (error) {
+      if (error instanceof ParseBudgetError || error instanceof ReadDeniedError) return false;
+      throw error;
+    } finally {
+      batchLease?.release();
+      this.#memory.give(PAGE_CONSUMER_METADATA_BYTES);
+    }
+  }
+
   *#open(segment: GroupSegment): Step<OpenGroup | null> {
     const run = this.#options.locatorRun;
     yield* this.#wait(run ? segment.root() : prepareGroup(segment, this.#options.columns), () =>
       segment.releaseRoot?.(),
     );
+    if (yield* this.#tryConsumeGroupSummary(segment)) {
+      this.#endSegment(segment);
+      return null;
+    }
     const links: IoLink[] = [];
     if (this.#injected) this.#groupLinks.set(segment, links);
     /** The signal and task an open takes: the owned ones, or a target of its own. */
@@ -1345,7 +1476,11 @@ export class TableScan implements BatchSource {
       // Vectorize predicates independently of LIMIT selectivity. Bound survivors below,
       // rather than repeatedly opening one-row intervals for a sparse predicate.
       const rangeRows =
-        this.#options.filter === null && group.deletions === null ? this.#rowsNeeded() : BATCH_ROWS;
+        this.#sequenceAttempt !== null
+          ? 1
+          : this.#options.filter === null && group.deletions === null
+            ? this.#rowsNeeded()
+            : BATCH_ROWS;
       let to = Math.min(from + rangeRows, end);
       if (this.#options.locatorRun !== undefined && to - from > 1) {
         // Selected-row sizing funds at most one data page per column. Stay within the single page
@@ -1908,6 +2043,7 @@ export class TableScan implements BatchSource {
   *#selectResidual(batch: Batch): Step<Selection> {
     const residual = this.#residual;
     if (residual === null) throw new TypeError("Missing residual predicate");
+    if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
     for (;;) {
       try {
         return residual.select(batch);
@@ -1915,6 +2051,10 @@ export class TableScan implements BatchSource {
         const resolve = this.#options.context.resolveInitPlan;
         if (error instanceof DeferredInitPlanError && resolve !== undefined) {
           yield resolve(error.slot);
+          continue;
+        }
+        if (error instanceof PendingSequenceError) {
+          yield error.wait;
           continue;
         }
         throw error;

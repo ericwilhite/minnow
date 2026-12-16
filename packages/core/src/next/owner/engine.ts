@@ -23,8 +23,8 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  *
  * ## Threading and ordering
  * - Everything runs on the owner worker's one thread. Planning is synchronous; an execution runs
- *   synchronously until it meets a real Promise and yields at least every 4 ms of work
- *   (B4 `YIELD_INTERVAL_MS`, ruling R16.4).
+ *   synchronously until it meets a real Promise and yields at least every `YIELD_INTERVAL_MS` of
+ *   work (0.5 ms, ruling R16.4).
  * - Requests of one session run one at a time, in arrival order. Sessions run concurrently;
  *   writers are serialized by B3's single writer slot: a read-write transaction takes it at
  *   `begin` and holds it to COMMIT/ROLLBACK (ruling R11), an autocommit write for its statement.
@@ -73,7 +73,13 @@ import type { ParameterizedPlan, ParameterizedText } from "../lower/parameterize
 import type { WireInputColumn } from "./frame.js";
 import type { LedgerSession, OwnerLedger } from "./outcomes.js";
 import type { LoweredStatement } from "./planner.js";
-import type { StatementSummary, TransactionState, WireColumnMeta, WireValue } from "./protocol.js";
+import type {
+  StatementSummary,
+  TransactionState,
+  WireColumnMeta,
+  WireUpsertConflictWhere,
+  WireValue,
+} from "./protocol.js";
 
 /** A statement planned for the current catalog version. Cached; shared across connections. */
 export interface PlannedStatement {
@@ -218,6 +224,7 @@ export interface EngineSession {
       readonly columns: readonly WireInputColumn[];
       readonly rowCount: number;
       readonly ignoreConflicts: boolean;
+      readonly conflictWhere?: WireUpsertConflictWhere | null;
       readonly returning: readonly string[] | null;
     },
     context: RunContext,

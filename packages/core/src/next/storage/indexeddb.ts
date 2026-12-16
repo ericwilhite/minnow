@@ -59,6 +59,7 @@ import { followAbort } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { checkLogHeaderSlots } from "./durable-header.js";
+import { registerAccountingOpener, type StorageSessionAccounting } from "./session-accounting.js";
 import {
   LOG_HEADER_SLOT_BYTES,
   METADATA_PAGE_BYTES,
@@ -108,6 +109,11 @@ export interface IndexedDbBackendOptions {
   /** The logical database name; native owner/gate lock names include its durable identity. */
   readonly name: string;
   readonly locks: LockManagerLike;
+  /**
+   * IndexedDB transaction durability for barrier writes (`publish`, `flushLog`, `truncateLog`,
+   * `resetLog`). Defaults to `"strict"`. Non-barrier queued writes and scratch remain `"relaxed"`.
+   */
+  readonly durability?: "strict" | "relaxed";
   /** Queue relaxed writes into batches (the default); false commits each alone (benchmarks). */
   readonly batching?: boolean;
   /**
@@ -632,6 +638,7 @@ class IdbSession implements StoreSession {
   readonly #data: ByteStore;
   readonly #log: ByteStore;
   readonly #batching: boolean;
+  readonly #durability: "strict" | "relaxed";
   /** The data length including queued writes. */
   /**
    * The ends of data writes not yet committed: queued, and per batch in flight. The data length is
@@ -662,6 +669,7 @@ class IdbSession implements StoreSession {
     data: ByteStore,
     log: ByteStore,
     batching: boolean,
+    durability: "strict" | "relaxed",
     memory: CacheMemory | null,
     readonly registerMetadataCache: ((cache: EvictableCacheLike) => CacheMemory) | null,
     readonly publication: PublicationGate,
@@ -671,6 +679,7 @@ class IdbSession implements StoreSession {
     this.#data = data;
     this.#log = log;
     this.#batching = batching;
+    this.#durability = durability;
     this.#logLength = log.end;
     this.#memory = memory;
   }
@@ -915,7 +924,7 @@ class IdbSession implements StoreSession {
     const prepared = preparedRoot(this, root);
     if (prepared !== undefined) {
       await this.#commit({
-        durability: "strict",
+        durability: this.#durability,
         spaces: [],
         extra: ["roots"],
         publication: this.publication,
@@ -928,7 +937,7 @@ class IdbSession implements StoreSession {
     }
     const copy = root.slice();
     await this.#commit({
-      durability: "strict",
+      durability: this.#durability,
       spaces: [],
       extra: ["roots"],
       publication: this.publication,
@@ -1157,13 +1166,13 @@ class IdbSession implements StoreSession {
     });
   }
 
-  /** Guarantee 3: every queued write, then a flush marker, in one strict transaction. */
+  /** Guarantee 3: every queued write, then a flush marker, in one barrier transaction. */
   async flushLog(): Promise<void> {
     this.#mutable();
     this.#lease.guard();
     const length = this.#logLength;
     await this.#commit({
-      durability: "strict",
+      durability: this.#durability,
       spaces: [],
       extra: [],
       write: (tx, next) => {
@@ -1181,7 +1190,7 @@ class IdbSession implements StoreSession {
     this.#logLength = length;
     this.#setTail(null);
     await this.#commit({
-      durability: "strict",
+      durability: this.#durability,
       spaces: [this.#log],
       extra: [],
       write: (tx, next) => {
@@ -1196,7 +1205,7 @@ class IdbSession implements StoreSession {
     this.#logLength = 0;
     this.#setTail(null);
     await this.#commit({
-      durability: "strict",
+      durability: this.#durability,
       spaces: [this.#log],
       extra: [],
       write: (tx, next) => {
@@ -1533,6 +1542,10 @@ async function replaceIdentity(
 
 /** The IndexedDB `StorageBackend` (epoch fence, spill store). */
 export function createIndexedDbBackend(options: IndexedDbBackendOptions): StorageBackend {
+  const rawDurability: unknown = options.durability;
+  if (rawDurability !== undefined && rawDurability !== "strict" && rawDurability !== "relaxed")
+    throw new TypeError("IndexedDB durability must be strict or relaxed");
+  const durability: "strict" | "relaxed" = rawDurability ?? "strict";
   const leases = new WeakSet<IdbLease>();
   const serialize = options.serializeTransactions ?? true;
   const drainMs = options.releaseDrainMs ?? IDB_CLOSE_DRAIN_MS;
@@ -1542,7 +1555,33 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       throw new TypeError("The lease was not acquired from this backend");
     return lease;
   };
-  return {
+  async function openSession(
+    lease: OwnerLease,
+    accounting?: StorageSessionAccounting,
+  ): Promise<StoreSession> {
+    const owned = own(lease);
+    owned.guard();
+    // R25.5: only each byte space's last-record boundary. Persisted range lookup serves
+    // reads/writes; full physical index checks run in audit and test-build open.
+    const memory = options.memory ?? accounting?.memory ?? null;
+    const registerCache = options.registerCache ?? accounting?.registerCache ?? null;
+    const data = await ByteStore.openLazy(owned.database, "data", memory);
+    const log = await ByteStore.openLazy(owned.database, "log", memory).catch((error: unknown) => {
+      data.close();
+      throw error;
+    });
+    return new IdbSession(
+      owned,
+      data,
+      log,
+      options.batching ?? true,
+      durability,
+      memory,
+      registerCache,
+      owned.publication(),
+    );
+  }
+  const backend: StorageBackend = {
     fence: "epoch",
     async acquire(acquire: AcquireOptions = {}): Promise<OwnerLease> {
       let connection: TrackedConnection | undefined,
@@ -1605,32 +1644,14 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       }
     },
     async open(lease: OwnerLease): Promise<StoreSession> {
-      const owned = own(lease);
-      owned.guard();
-      // R25.5: only each byte space's last-record boundary. Persisted range lookup serves
-      // reads/writes; full physical index checks run in audit and test-build open.
-      const memory = options.memory ?? null;
-      const data = await ByteStore.openLazy(owned.database, "data", memory);
-      const log = await ByteStore.openLazy(owned.database, "log", memory).catch(
-        (error: unknown) => {
-          data.close();
-          throw error;
-        },
-      );
-      return new IdbSession(
-        owned,
-        data,
-        log,
-        options.batching ?? true,
-        memory,
-        options.registerCache ?? null,
-        owned.publication(),
-      );
+      return openSession(lease);
     },
     scratch(lease: OwnerLease): ScratchSpace {
       return new IdbScratch(own(lease));
     },
   };
+  registerAccountingOpener(backend, (lease, accounting) => openSession(lease, accounting));
+  return backend;
 }
 
 /** The 1.0 IndexedDB database name prefix; 0.x stores are unprefixed and never touched here. */
@@ -1654,15 +1675,14 @@ export interface DeleteIndexedDbDatabaseOptions {
   readonly blockedTimeoutMs?: number;
 }
 
-/** Internal unlocked IndexedDB deletion used by `deleteIndexedDbDatabase` and `select.ts:deleteDatabase`. */
-export async function deleteIndexedDbUnlocked(
-  name: string,
+/** Internal unlocked IndexedDB deletion for an exact raw IndexedDB database name. */
+export async function deleteRawIndexedDbUnlocked(
+  databaseName: string,
   factory: IDBFactory,
   blockedTimeoutMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
-  const prefixed = `${INDEXEDDB_PREFIX}${name}`;
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     let blockedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1682,13 +1702,13 @@ export async function deleteIndexedDbUnlocked(
         });
       });
     }
-    const request = factory.deleteDatabase(prefixed);
+    const request = factory.deleteDatabase(databaseName);
     request.onsuccess = () => {
       finish(resolve);
     };
     request.onerror = () => {
       finish(() => {
-        reject(request.error ?? new Error(`Cannot delete IndexedDB "${prefixed}"`));
+        reject(request.error ?? new Error(`Cannot delete IndexedDB "${databaseName}"`));
       });
     };
     request.onblocked = () => {
@@ -1697,7 +1717,7 @@ export async function deleteIndexedDbUnlocked(
         finish(() => {
           reject(
             new Error(
-              `IndexedDB "${prefixed}" delete is blocked by an open connection (outcome unknown: the browser delete request cannot be cancelled and will complete once connections close)`,
+              `IndexedDB "${databaseName}" delete is blocked by an open connection (outcome unknown: the browser delete request cannot be cancelled and will complete once connections close)`,
             ),
           );
         });
@@ -1706,6 +1726,16 @@ export async function deleteIndexedDbUnlocked(
       else blockedTimer = setTimeout(failBlocked, blockedTimeoutMs);
     };
   });
+}
+
+/** Internal unlocked IndexedDB deletion used by `deleteIndexedDbDatabase` and `select.ts:deleteDatabase`. */
+export async function deleteIndexedDbUnlocked(
+  name: string,
+  factory: IDBFactory,
+  blockedTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  await deleteRawIndexedDbUnlocked(`${INDEXEDDB_PREFIX}${name}`, factory, blockedTimeoutMs, signal);
 }
 
 /**

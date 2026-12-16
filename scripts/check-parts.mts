@@ -79,7 +79,7 @@ function checkVitest(dir: string, args: readonly string[]): string[] {
   const out = join(scratch, "listing.json");
   let listing: Array<{ file: string; projectName?: string }>;
   try {
-    execFileSync("npx", ["vitest", "list", "--filesOnly", `--json=${out}`, ...args], {
+    execFileSync("pnpm", ["exec", "vitest", "list", "--filesOnly", `--json=${out}`, ...args], {
       cwd: root,
       stdio: ["ignore", "ignore", "inherit"],
     });
@@ -153,8 +153,9 @@ function checkPlaywright(browser: string, dir: string, parts: readonly string[] 
 function listPlaywright(browser: string, env: NodeJS.ProcessEnv): string[] {
   const listing = JSON.parse(
     execFileSync(
-      "npx",
+      "pnpm",
       [
+        "exec",
         "playwright",
         "test",
         "--config",

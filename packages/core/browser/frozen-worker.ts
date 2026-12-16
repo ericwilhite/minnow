@@ -1,5 +1,5 @@
-import { OpfsBlockStore } from "@minnowdb/core/storage/opfs";
-import { attachDatabaseWorker, singleStoreFactory } from "@minnowdb/core/worker-host";
+import { OpfsBlockStore } from "../src/storage/opfs/index.js";
+import { attachDatabaseWorker, singleStoreFactory } from "../src/engine/worker-host.js";
 
 attachDatabaseWorker(self, {
   createStore: singleStoreFactory("opfs", async (descriptor) => {

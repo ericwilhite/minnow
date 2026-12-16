@@ -1,5 +1,5 @@
 /** Real-browser proof that wall-clock changes cannot defeat the worker request deadline. */
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
 
 export interface ClockDeadlineResult {
   readonly settled: boolean;

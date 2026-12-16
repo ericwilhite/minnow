@@ -1,8 +1,8 @@
-import { MinnowDatabase } from "@minnowdb/core";
-import type { BlockStore } from "@minnowdb/core/storage/contracts";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
-import { OpfsBlockStore } from "@minnowdb/core/storage/opfs";
-import { serializeError } from "@minnowdb/core/worker-protocol";
+import { MinnowDatabase } from "../src/index.js";
+import type { BlockStore } from "../src/storage/types.js";
+import { IndexedDbBlockStore } from "../src/storage/indexeddb.js";
+import { OpfsBlockStore } from "../src/storage/opfs/index.js";
+import { serializeError } from "../src/worker-protocol/index.js";
 
 async function run(kind: "indexeddb" | "opfs"): Promise<unknown> {
   const name = `compaction-resume-${crypto.randomUUID()}`;

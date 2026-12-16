@@ -1,6 +1,7 @@
-import type { MinnowDatabase } from "@minnowdb/core";
+import { MinnowDatabase } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import type { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { isLiveTarget } from "./live.js";
 import {
   isCursorTarget,
@@ -11,7 +12,6 @@ import {
   runsOffMainThread,
   type DevtoolsTarget,
   type NativeDevtoolsAttachable,
-  type SnapshotTarget,
 } from "./target.js";
 
 function stubTarget(): DevtoolsTarget {
@@ -79,12 +79,16 @@ describe("isSnapshotTarget", () => {
     ).toBe(false);
   });
 
-  it("is satisfied by the real database and the worker client", () => {
-    // Type-level only: the capability is declared structurally so both classes qualify as they
-    // are. If either signature drifts, this stops compiling.
-    const fromDatabase: (database: MinnowDatabase) => SnapshotTarget = (database) => database;
-    const fromClient: (client: MinnowDatabaseClient) => SnapshotTarget = (client) => client;
-    expect([fromDatabase, fromClient].every((narrow) => typeof narrow === "function")).toBe(true);
+  it("is satisfied by a real 1.0 database and type-checked for the worker client", async () => {
+    expectTypeOf<MinnowDatabase>().toExtend<NativeDevtoolsAttachable>();
+    expectTypeOf<MinnowDatabaseClient>().toExtend<NativeDevtoolsAttachable>();
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const target = resolveTarget(db);
+      expect(isSnapshotTarget(target)).toBe(true);
+    } finally {
+      await db.close();
+    }
   });
 });
 

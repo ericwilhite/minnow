@@ -1,5 +1,5 @@
 import { parseJson } from "@minnowdb/core/json";
-import type { QueryResult } from "@minnowdb/core";
+import type { QueryResult } from "../types.js";
 
 export interface HistoryEntry {
   id: string;

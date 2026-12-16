@@ -672,7 +672,7 @@ describe("lane options", () => {
     ]);
   });
 
-  it("runs the rebuild on the analytics suite only, and keeps legacy's default", () => {
+  it("defaults rebuild variants to analytics, supports point/all, and keeps legacy's default", () => {
     expect(laneOptions([]).minnowVariant).toBe("legacy");
     expect(laneOptions([]).selected.some((cell) => cell.startsWith("point/"))).toBe(true);
     for (const variant of ["next-opfs", "next-idb"]) {
@@ -680,10 +680,20 @@ describe("lane options", () => {
       expect(options.suite).toBe("analytics");
       expect(options.selected.length).toBeGreaterThan(0);
       expect(options.selected.some((cell) => cell.startsWith("point/"))).toBe(false);
-      for (const suite of ["point", "all"])
-        expect(() => laneOptions([`--minnow=${variant}`, `--suite=${suite}`])).toThrow(
-          "runs only --suite=analytics",
-        );
+      const point = laneOptions([`--minnow=${variant}`, "--suite=point"]);
+      expect(point.pointSelected).toBe(true);
+      expect(point.selected.every((cell) => cell.startsWith("point/"))).toBe(true);
+      expect(point.selected).not.toContain("point/pk_read_compacted");
+      expect(point.selected).not.toContain("point/pk_read_after_2k_writes");
+      for (const unsupported of ["pk_read_compacted", "pk_read_after_2k_writes"]) {
+        expect(() =>
+          laneOptions([`--minnow=${variant}`, "--suite=point", `--only=${unsupported}`]),
+        ).toThrow(`unsupported on ${variant}`);
+      }
+      const all = laneOptions([`--minnow=${variant}`, "--suite=all"]);
+      expect(all.pointSelected).toBe(true);
+      expect(all.selected.some((cell) => cell.startsWith("point/"))).toBe(true);
+      expect(all.selected.some((cell) => !cell.startsWith("point/"))).toBe(true);
     }
     expect(() => laneOptions(["--minnow=next"])).toThrow("--minnow must be one of");
     expect(() => laneOptions(["--minnow=next-idb", "--with-sqlite"])).toThrow(

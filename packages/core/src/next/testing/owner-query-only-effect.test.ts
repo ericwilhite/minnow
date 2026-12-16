@@ -149,16 +149,16 @@ for (const text of ["BEGIN", "COMMIT"])
     expect((await m.client.query("SELECT 1")).rows()).toEqual([[1]]);
   });
 
-it("the native engine refuses nextval() in a SELECT before running it, through either API", async () => {
-  // Native sequence kernels do not exist yet (exec/kernels/bindings.ts); the queryOnly guard is
-  // what keeps query() read-only once they do. Pin today's refusal so that day is noticed.
+it("the native engine refuses nextval() in query() with 25006 while allowing execute()", async () => {
   const owner = await publicOwner();
   try {
     await owner.client.query("CREATE SEQUENCE s");
-    for (const queryOnly of [true, false])
-      expect(
-        await outcome(owner.client.send(statement("SELECT nextval('s')", queryOnly)).promise),
-      ).toEqual({ sqlState: "0A000" });
+    expect(
+      await outcome(owner.client.send(statement("SELECT nextval('s')", true)).promise),
+    ).toEqual({ sqlState: "25006" });
+    expect(
+      await outcome(owner.client.send(statement("SELECT nextval('s')", false)).promise),
+    ).toEqual({ rows: [["1"]] });
   } finally {
     await owner.close();
   }

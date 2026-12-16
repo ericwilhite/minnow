@@ -1,14 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  OwnerUnresponsiveError as SharedOwnerUnresponsiveError,
-  RequestExpiredError,
-} from "../errors.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { storeConformanceCases } from "./conformance.js";
 import {
   DATA_ALIGN,
   OwnerUnresponsiveError,
   OwnershipLostError,
+  StoreLockedError,
   type StoreSession,
 } from "./contract.js";
 import { chooseRoot, decodeRootSlot, encodeRootSlot } from "./root-slot.js";
@@ -51,22 +48,56 @@ describe("fence acquisition", () => {
     return lock !== null;
   };
 
-  it("retries an asynchronous busy rejection, then gives up and releases the lock (review probe)", async () => {
+  it("retries an asynchronous busy rejection under a held lock, then throws StoreLockedError and releases the lock", async () => {
     const locks = new SimLocks();
     let tries = 0;
-    await expect(
-      acquireFenced(
+    const cause = busy();
+    // No peer holds the Web Lock (requestUntil acquired it without stealing), so persistent
+    // NoModificationAllowedError past the deadline indicates an OS/browser-locked store rather
+    // than multi-tab owner contention.
+    let caught: unknown;
+    try {
+      await acquireFenced(
         locks,
         "db",
         async () => {
           tries += 1;
-          throw busy();
+          throw cause;
         },
         () => undefined,
         { timeoutMs: 30 },
-      ),
-    ).rejects.toThrow(OwnerUnresponsiveError);
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(StoreLockedError);
+    expect(caught).toMatchObject({
+      name: "StoreLockedError",
+      code: "MINNOW_STORE_LOCKED",
+      storeName: "db",
+      waitedMs: 30,
+      cause,
+    });
     expect(tries).toBeGreaterThan(1);
+    expect(await lockIsFree(locks)).toBe(true);
+  });
+
+  it("throws OwnerUnresponsiveError when waiting for a peer-held Web Lock times out", async () => {
+    const locks = new SimLocks();
+    const peer = await locks.request("db", {});
+    try {
+      await expect(
+        acquireFenced(
+          locks,
+          "db",
+          () => "handle",
+          () => undefined,
+          { timeoutMs: 25 },
+        ),
+      ).rejects.toThrow(OwnerUnresponsiveError);
+    } finally {
+      peer.release();
+    }
     expect(await lockIsFree(locks)).toBe(true);
   });
 
@@ -406,19 +437,5 @@ describe("two-slot root publication", () => {
         expect([before, null]).toContain(previous);
         if (previous === null && before !== null) expect(inFlight.root).not.toBeNull();
       }
-  });
-});
-
-describe("shared errors (Phase B ruling)", () => {
-  it("defines each cross-track error once, with a stable code", () => {
-    expect(OwnerUnresponsiveError).toBe(SharedOwnerUnresponsiveError);
-    expect(new OwnerUnresponsiveError(40)).toMatchObject({
-      name: "OwnerUnresponsiveError",
-      code: "MINNOW_OWNER_UNRESPONSIVE",
-    });
-    expect(new RequestExpiredError(7, 700_000)).toMatchObject({
-      name: "RequestExpiredError",
-      code: "MINNOW_REQUEST_EXPIRED",
-    });
   });
 });

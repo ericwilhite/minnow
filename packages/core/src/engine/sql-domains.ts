@@ -863,7 +863,9 @@ export function intervalTextMonthsAndMilliseconds(text: string): {
 /** The [months, days, microseconds] fields of a tagged INTERVAL, or undefined for any other value. */
 export function intervalDomainParts(value: unknown): readonly [number, number, number] | undefined {
   if (typeof value !== "string" || !value.startsWith(INTERVAL_VALUE)) return undefined;
-  return parseJson(value.slice(INTERVAL_VALUE.length)) as [number, number, number];
+  const payload = value.slice(INTERVAL_VALUE.length);
+  if (!payload.startsWith("[")) return undefined;
+  return parseJson(payload) as [number, number, number];
 }
 
 /** A tagged INTERVAL from its three fields, each a safe integer. */

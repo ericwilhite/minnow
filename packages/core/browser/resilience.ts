@@ -1,4 +1,4 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
 
 let client: MinnowDatabaseClient;
 let worker: Worker;
@@ -17,7 +17,7 @@ export async function open(
   worker = new Worker(
     holdLeadership
       ? new URL("./frozen-worker.ts", import.meta.url)
-      : new URL("./published-worker.ts", import.meta.url),
+      : new URL("./legacy-worker.ts", import.meta.url),
     { type: "module" },
   );
   workerFailure = undefined;
@@ -156,8 +156,8 @@ export async function releaseAdmission(): Promise<void> {
   await heldLock;
 }
 export async function closeWhileAdmissionBlocked(name: string): Promise<string> {
-  const { IndexedDbBlockStore } = await import("@minnowdb/core/storage/indexeddb");
-  const { MinnowDatabase } = await import("@minnowdb/core");
+  const { IndexedDbBlockStore } = await import("../src/storage/indexeddb.js");
+  const { MinnowDatabase } = await import("../src/index.js");
   const store = await IndexedDbBlockStore.open({ name });
   const db = new MinnowDatabase(store);
   const pending = db.insertBatch("tickets", [{ id: 99 }]).then(
@@ -298,7 +298,7 @@ export async function changeRecoveryStock(): Promise<void> {
   await client.execute("UPDATE stock SET qty = 999 WHERE id = 1");
 }
 export async function recoveryMigrationFailure() {
-  const { OpfsCoordinationError, column, schema, table } = await import("@minnowdb/core");
+  const { OpfsCoordinationError, column, schema, table } = await import("../src/index.js");
   try {
     await client.migrate(
       schema([table("stock", { id: column.number().unique(), qty: column.number().nullable() })]),
@@ -314,7 +314,7 @@ export async function recoveryMigrationFailure() {
 }
 export async function refuseRecoveryDeletion(name: string): Promise<boolean> {
   const { deleteOpfsDatabase, OpfsDatabaseInUseError } =
-    await import("@minnowdb/core/storage/opfs");
+    await import("../src/storage/opfs/index.js");
   try {
     await deleteOpfsDatabase({ name });
     return false;

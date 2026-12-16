@@ -9,7 +9,7 @@ import type { ExtentSpace, OpenSpaceOptions } from "../storage/extents.js";
 import { BoundedFreeSpaceMap } from "../storage/bounded-free-space.js";
 import * as extentSnapshots from "../storage/extent-snapshot.js";
 import { FreeSpaceMap } from "../storage/free-space.js";
-import { TaskClock, sortInSlices } from "../task.js";
+import { TaskClock, YIELD_INTERVAL_MS, sortInSlices } from "../task.js";
 
 const added = () =>
   Array.from({ length: 100_000 }, (_, index) => ({ offset: 2 ** 30 + index * 4096, length: 1000 }));
@@ -226,7 +226,7 @@ it("shares elapsed task time across preparations and resolved writes", async () 
     const out = space.beginWrite(label);
     const write = out.write.bind(out);
     out.write = (chunks) => {
-      time += 3;
+      time += YIELD_INTERVAL_MS * 0.75;
       return write(chunks);
     };
     return out;

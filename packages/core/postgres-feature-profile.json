@@ -29,34 +29,9 @@
   },
   "overrides": [
     {
-      "id": "select.repeated-output-name",
-      "classification": "different",
-      "reason": "PostgreSQL returns every repeated name as written; Minnow numbers each later repeat (v, v_2) because a result row is an object keyed by column name. The values are the same."
-    },
-    {
-      "id": "expression.arithmetic",
-      "classification": "different",
-      "reason": "Division by zero returns NULL instead of raising PostgreSQL's error. Integer division itself follows PostgreSQL: two integer operands truncate toward zero."
-    },
-    {
-      "id": "expression.cast-postfix",
-      "classification": "different",
-      "reason": "0.x negates before ::; PostgreSQL casts first."
-    },
-    {
-      "id": "expression.round",
-      "classification": "different",
-      "reason": "Minnow accepts ROUND(double precision, digits); PostgreSQL requires numeric for the two-argument form."
-    },
-    {
       "id": "parameter.positional",
       "classification": "extension",
       "reason": "PostgreSQL uses $n parameters. Minnow also accepts ? as adapter-friendly shorthand."
-    },
-    {
-      "id": "mutation.truncate",
-      "classification": "different",
-      "reason": "TRUNCATE reports the number of rows it removed, where PostgreSQL's command tag carries no count. The resulting table state is identical."
     },
     {
       "id": "mutation.upsert-replace",
@@ -104,29 +79,14 @@
       "reason": "ILIKE follows PostgreSQL syntax and case-insensitive matching semantics."
     },
     {
-      "id": "expression.modulo",
-      "classification": "different",
-      "reason": "Minnow permits % on double precision values; PostgreSQL has no % operator for double precision."
-    },
-    {
       "id": "expression.date-trunc",
       "classification": "compatible",
       "reason": "DATE_TRUNC follows PostgreSQL syntax; Minnow evaluates datetimes in UTC because it has no session time zone."
     },
     {
-      "id": "function.numeric-core",
-      "classification": "different",
-      "reason": "Minnow's numeric functions accept integer, exact, and double-precision arguments interchangeably, where PostgreSQL's distinct integer, numeric, and double-precision overloads do not."
-    },
-    {
       "id": "function.string-extended",
       "classification": "different",
       "reason": "The bundled form includes INSTR; PostgreSQL has no INSTR and spells the same (string, substring) lookup STRPOS, with the arguments in the same order."
-    },
-    {
-      "id": "function.trim-multi-character",
-      "classification": "different",
-      "reason": "Minnow removes the trim string as a repeated unit; PostgreSQL treats its characters as a set."
     },
     {
       "id": "aggregate.any-value",
@@ -145,24 +105,14 @@
       "reason": "Both engines accept the correlated JSON aggregate and agree on its JSON value, but Minnow returns JSON text while PostgreSQL returns a native JSON value."
     },
     {
-      "id": "literal.scientific",
-      "classification": "different",
-      "reason": "PostgreSQL types every scientific-notation constant NUMERIC and renders it as text. Minnow evaluates it exactly but returns a number whenever the value reads back identically from one, keeping ordinary constants number-typed at the JavaScript boundary; a constant that stays exact renders fully expanded, as PostgreSQL renders it."
-    },
-    {
       "id": "type.exact-numeric",
       "classification": "different",
-      "reason": "Minnow preserves exact decimals at the JavaScript boundary as strings, as PGlite's default decoder also does. A declared scale renders at exactly that scale as PostgreSQL does; a bare NUMERIC column, a derived arithmetic result, and a value cast or concatenated to text render canonically, without the trailing fractional zeros PostgreSQL preserves. Division and AVG select their result scale the way PostgreSQL does, so quotient digits agree \u2014 including AVG over a column whose declared scale exceeds the selection. The canonical encoding does drop a stored value's display scale, so an explicit arithmetic quotient (such as SUM(v) / COUNT(v)) over a column declared with more than about twenty fractional digits can carry fewer digits than PostgreSQL, which floors the selection at the operand's display scale. An arithmetic or comparison expression mixing a float column with a constant Float64 cannot represent stays exact, where PostgreSQL casts the constant to float8 and rounds it before evaluating."
+      "reason": "Minnow preserves exact decimals at the JavaScript boundary as strings, as PGlite's default decoder also does. A declared scale renders at exactly that scale as PostgreSQL does; a bare NUMERIC column, a derived arithmetic result, and a value cast or concatenated to text render canonically, without the trailing fractional zeros PostgreSQL preserves. Division and AVG select their result scale the way PostgreSQL does, so quotient digits agree — including AVG over a column whose declared scale exceeds the selection. The canonical encoding does drop a stored value's display scale, so an explicit arithmetic quotient (such as SUM(v) / COUNT(v)) over a column declared with more than about twenty fractional digits can carry fewer digits than PostgreSQL, which floors the selection at the operand's display scale. An arithmetic or comparison expression mixing a float column with a constant Float64 cannot represent stays exact, where PostgreSQL casts the constant to float8 and rounds it before evaluating."
     },
     {
       "id": "type.json-jsonb",
       "classification": "different",
       "reason": "Minnow returns canonical JSON text at the JavaScript boundary while PostgreSQL clients commonly decode JSONB to a native object."
-    },
-    {
-      "id": "type.array",
-      "classification": "different",
-      "reason": "Minnow returns arrays as canonical JSON text at the JavaScript boundary while PostgreSQL clients commonly return native arrays."
     },
     {
       "id": "function.to-date-timestamp",
@@ -195,19 +145,9 @@
       "reason": "The JSON value agrees, but Minnow returns compact JSON text at the JavaScript boundary while PostgreSQL clients commonly decode the json result natively. Minnow's parameters carry JavaScript types, so an integer parameter key selects an array element directly where an untyped PostgreSQL placeholder resolves to the text-key operator and needs an explicit ::int cast. Minnow's JSON values also compare as their canonical text, so -> results are valid comparison operands where PostgreSQL has no json = json operator."
     },
     {
-      "id": "json.arrow-untyped",
-      "classification": "extension",
-      "reason": "PostgreSQL requires a json-typed document for -> and ->>; Minnow also accepts ordinary JSON text directly, as its SQL/JSON functions do."
-    },
-    {
       "id": "json.object",
       "classification": "different",
       "reason": "The JSON value agrees, but Minnow returns compact JSON text while PostgreSQL's text rendering includes spaces."
-    },
-    {
-      "id": "json.array",
-      "classification": "different",
-      "reason": "Minnow defaults JSON_ARRAY to NULL ON NULL, so a NULL argument becomes a JSON null where PostgreSQL's ABSENT ON NULL default drops it; Minnow also returns compact JSON text while PostgreSQL's rendering includes spaces."
     },
     {
       "id": "trigger.create-after",
@@ -250,11 +190,6 @@
       "reason": "CREATE UNIQUE INDEX follows PostgreSQL syntax."
     },
     {
-      "id": "mutation.upsert-expression",
-      "classification": "different",
-      "reason": "Minnow resolves an unqualified target column in DO UPDATE; PostgreSQL treats score beside EXCLUDED.score as ambiguous unless the target is qualified."
-    },
-    {
       "id": "transaction.isolation-level",
       "classification": "inapplicable",
       "reason": "Every transaction reads one snapshot and commits atomically, which satisfies READ UNCOMMITTED, READ COMMITTED, and REPEATABLE READ, so those levels are accepted and ignored. SERIALIZABLE promises more than one snapshot can, and is refused rather than silently downgraded."
@@ -263,16 +198,6 @@
       "id": "privileges.grant",
       "classification": "inapplicable",
       "reason": "An embedded database has no server roles, owners, or GRANT boundary."
-    },
-    {
-      "id": "aggregate.array-agg",
-      "classification": "different",
-      "reason": "Minnow returns arrays as canonical JSON text at the JavaScript boundary; PostgreSQL clients return native arrays. ARRAY_AGG supports DISTINCT and ordering, but not FILTER or window use."
-    },
-    {
-      "id": "window.frame-range-integer-fractional",
-      "classification": "different",
-      "reason": "PostgreSQL refuses a numeric RANGE offset over an integer key (0A000); the public Minnow executor accepts the fractional distance in double precision."
     },
     {
       "id": "ddl.foreign-key-on-update",

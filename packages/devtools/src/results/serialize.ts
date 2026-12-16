@@ -1,4 +1,4 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { dateIsoString, dateMilliseconds } from "../date-value.js";
 import { sqlIdentifier, sqlLiteral } from "../sql/literal.js";
 import { byteaHex, formatArrayValue } from "../values.js";
@@ -11,7 +11,7 @@ function cellText(value: QueryValue): string {
   if (typeof raw === "boolean") return raw ? "true" : "false";
   if (typeof raw === "number") return Object.is(raw, -0) ? "-0" : String(raw);
   if (typeof raw === "bigint") return raw.toString();
-  if (raw instanceof Date) return dateIsoString(raw);
+  if (raw instanceof Date) return Number.isFinite(dateMilliseconds(raw)) ? dateIsoString(raw) : "";
   if (raw instanceof Uint8Array) return byteaHex(raw);
   if (Array.isArray(raw)) return formatArrayValue(raw);
   return formatJsonValue(raw, 0, new Set());
@@ -124,7 +124,7 @@ export function rowToJson(columns: readonly string[], row: QueryRow): string {
 function insertSqlValue(value: unknown, active: Set<readonly unknown[]>): string {
   if (value === null || value === undefined) return "NULL";
   if (typeof value === "bigint") return value.toString();
-  if (value instanceof Uint8Array) return `'${byteaHex(value)}'::bytea`;
+  if (value instanceof Uint8Array) return sqlLiteral(value, "string", "BYTEA");
   if (Array.isArray(value)) {
     if (value.length === 0) return "'{}'";
     if (active.has(value)) throw new TypeError("Cannot serialize a cyclic SQL array");

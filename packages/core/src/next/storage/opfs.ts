@@ -51,10 +51,12 @@ import {
 import { decodeRootSlot } from "./root-slot.js";
 import { checkLogHeaderSlots } from "./durable-header.js";
 import {
+  LOG_HEADER_SLOT_BYTES,
   OwnershipLostError,
   OwnerUnresponsiveError,
   isBusyError,
   StoreCorruptionError,
+  StoreLockedError,
   StoreQuotaError,
   type AcquireOptions,
   type OwnerLease,
@@ -452,6 +454,7 @@ async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void>
   let oversizedRoot = false;
   let validRoots = 0;
   let nonEmptyInvalidRoots = 0;
+  let logHasData = false;
   for (const name of ["root-0", "root-1", "log", "epoch"]) {
     let handle: OpfsFileHandleLike;
     try {
@@ -482,15 +485,24 @@ async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void>
     } else {
       const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
       for (const slot of [0, 1] as const) {
-        const start = slot * EPOCH_SLOT_BYTES;
-        logSlots[slot] = new Uint8Array(await file.slice(start, start + 512).arrayBuffer());
+        const start = slot * LOG_HEADER_SLOT_BYTES;
+        logSlots[slot] = new Uint8Array(
+          await file.slice(start, start + LOG_HEADER_SLOT_BYTES).arrayBuffer(),
+        );
       }
       checkLogHeaderSlots(logSlots);
+      if (
+        file.size > 2 * LOG_HEADER_SLOT_BYTES ||
+        logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)
+      )
+        logHasData = true;
     }
   }
   if (validRoots === 0) {
     if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
     if (nonEmptyInvalidRoots === 2) throw new StoreCorruptionError("Both root slots are corrupt");
+    if (nonEmptyInvalidRoots > 0 && logHasData)
+      throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
   }
 }
 
@@ -512,6 +524,7 @@ async function openFiles(
     let oversizedRoot = false;
     let validRoots = 0;
     let nonEmptyInvalidRoots = 0;
+    let logHasData = false;
     // Own and validate existing files BEFORE creating missing files. A departing owner may
     // have replaced a root since the Blob snapshot; a partial future tree must stay partial.
     for (const name of OPFS_FILE_NAMES) {
@@ -546,21 +559,29 @@ async function openFiles(
           decodeOwnerIdentity(bytes);
         }
       } else if (name === "log") {
+        const logSize = handle.getSize();
         const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
         for (const slot of [0, 1] as const) {
-          const start = slot * EPOCH_SLOT_BYTES;
+          const start = slot * LOG_HEADER_SLOT_BYTES;
           logSlots[slot] = readAll(
             handle,
             start,
-            Math.min(512, Math.max(0, handle.getSize() - start)),
+            Math.min(LOG_HEADER_SLOT_BYTES, Math.max(0, logSize - start)),
           );
         }
         checkLogHeaderSlots(logSlots);
+        if (
+          logSize > 2 * LOG_HEADER_SLOT_BYTES ||
+          logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)
+        )
+          logHasData = true;
       }
     }
     if (validRoots === 0) {
       if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
       if (nonEmptyInvalidRoots === 2) throw new StoreCorruptionError("Both root slots are corrupt");
+      if (nonEmptyInvalidRoots > 0 && logHasData)
+        throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
     }
     const unused = ["log", "data", "root-0", "root-1"].every(
       (name) => (existing.get(name)?.getSize() ?? 0) === 0,
@@ -576,8 +597,12 @@ async function openFiles(
       existing.set("epoch", epochFile);
     }
     // The durable identity is recorded before any other file is created or changed.
+    // Pre-allocate both 512-byte epoch slots at initial creation so reopens near quota never fail
+    // trying to grow `epoch` from 40 B to 552 B.
     beforeMutation();
-    writeIdentity(new QuotaMappedFile(epochFile, () => false), expected, next, unused);
+    const mappedEpoch = new QuotaMappedFile(epochFile, () => false);
+    if (epochFile.getSize() === 0) mappedEpoch.truncate(2 * EPOCH_SLOT_BYTES);
+    writeIdentity(mappedEpoch, expected, next, unused);
     const ordered: SyncFile[] = [];
     for (const name of OPFS_FILE_NAMES) {
       let handle = existing.get(name);
@@ -624,87 +649,129 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
   return {
     fence: "handle",
     async acquire(acquire: AcquireOptions = {}): Promise<OwnerLease> {
-      const inspect = async (): Promise<OwnerIdentity> => {
+      const timeoutMs = acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
+      const acquireDeadline = Date.now() + timeoutMs;
+      const readInspect = async (): Promise<OwnerIdentity> => {
         await refuseLegacyOpfs(options.directory, options.name, OPFS_FILE_NAMES);
+        await checkExistingFormats(options.directory);
+        let handle: OpfsFileHandleLike;
         try {
-          await checkExistingFormats(options.directory);
-          let handle: OpfsFileHandleLike;
-          try {
-            handle = await options.directory.getFileHandle("epoch", { create: false });
-          } catch (error) {
-            if (errorName(error) === "NotFoundError") return EMPTY_IDENTITY;
-            throw error;
-          }
-          if (handle.getFile !== undefined) {
-            const blob = await handle.getFile();
-            const slots = await Promise.all(
-              [0, 1].map(async (slot) =>
-                decodeOwnerIdentity(
-                  new Uint8Array(
-                    await blob
-                      .slice(
-                        slot * EPOCH_SLOT_BYTES,
-                        slot * EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES,
-                      )
-                      .arrayBuffer(),
-                  ),
+          handle = await options.directory.getFileHandle("epoch", { create: false });
+        } catch (error) {
+          if (errorName(error) === "NotFoundError") return EMPTY_IDENTITY;
+          throw error;
+        }
+        if (handle.getFile !== undefined) {
+          const blob = await handle.getFile();
+          const slots = await Promise.all(
+            [0, 1].map(async (slot) =>
+              decodeOwnerIdentity(
+                new Uint8Array(
+                  await blob
+                    .slice(slot * EPOCH_SLOT_BYTES, slot * EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES)
+                    .arrayBuffer(),
                 ),
               ),
-            );
-            return chooseIdentity(slots, await existingUnused(options.directory)).identity;
-          }
-          const file = await handle.createSyncAccessHandle();
-          try {
-            return readIdentity(file, await existingUnused(options.directory)).identity;
-          } finally {
-            closeAll([file]);
-          }
-        } catch (error) {
-          if (!isBusyError(error)) throw error;
-          // Some engines deny even read-only Blob snapshots while a SAH is held. A names
-          // snapshot supplies only the immutable target hint; owned handles still do the CAS.
-          const hinted = identityFromNames(options.name, (await options.locks.query?.()) ?? []);
-          if (hinted === undefined)
-            throw new OwnerUnresponsiveError(acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS);
-          return hinted;
+            ),
+          );
+          return chooseIdentity(slots, await existingUnused(options.directory)).identity;
+        }
+        const file = await handle.createSyncAccessHandle();
+        try {
+          return readIdentity(file, await existingUnused(options.directory)).identity;
+        } finally {
+          closeAll([file]);
         }
       };
-      const { authority, opened } = await acquireNative(
-        options.locks,
-        options.name,
-        inspect,
-        async (expected, next, deadline) => {
-          const beforeMutation = () => {
-            if (Date.now() > deadline)
-              throw new OwnerUnresponsiveError(acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS);
-          };
-          let delay = 1;
-          for (;;) {
-            requireIdentity(await inspect(), expected);
-            beforeMutation();
-            try {
-              return await openFiles(
-                options.directory,
-                options.name,
-                expected,
-                next,
-                beforeMutation,
-              );
-            } catch (error) {
-              if (!isBusyError(error)) throw error;
-              // A busy open can outlive the pre-fence snapshot while a healthy owner recovers.
+      let lastBusyError: unknown = null;
+      const inspect = async (): Promise<OwnerIdentity> => {
+        let delay = 1;
+        for (;;) {
+          try {
+            const identity = await readInspect();
+            lastBusyError = null;
+            return identity;
+          } catch (error) {
+            if (!isBusyError(error)) throw error;
+            lastBusyError = error;
+            // Some engines deny even read-only Blob snapshots while a SAH is held. A names
+            // snapshot supplies only the immutable target hint; owned handles still do the CAS.
+            const held = await options.locks.query?.();
+            const hinted = identityFromNames(options.name, held ?? []);
+            if (hinted !== undefined) {
+              lastBusyError = null;
+              return hinted;
+            }
+            if (Date.now() + delay > acquireDeadline) {
+              throw acquire.steal === true || held === undefined
+                ? new OwnerUnresponsiveError(timeoutMs)
+                : new StoreLockedError(options.name, timeoutMs, { cause: error });
+            }
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, delay);
+            });
+            delay = Math.min(delay * 2, 100);
+          }
+        }
+      };
+      let authority: NativeAuthority;
+      let opened: OpenFiles;
+      try {
+        ({ authority, opened } = await acquireNative(
+          options.locks,
+          options.name,
+          inspect,
+          async (expected, next, deadline) => {
+            const beforeMutation = () => {
+              if (Date.now() > deadline) throw new OwnerUnresponsiveError(timeoutMs);
+            };
+            let delay = 1;
+            for (;;) {
               requireIdentity(await inspect(), expected);
               beforeMutation();
-              await new Promise<void>((resolve) => {
-                setTimeout(resolve, delay);
-              });
-              delay = Math.min(delay * 2, 100);
+              try {
+                const files = await openFiles(
+                  options.directory,
+                  options.name,
+                  expected,
+                  next,
+                  beforeMutation,
+                );
+                lastBusyError = null;
+                return files;
+              } catch (error) {
+                if (!isBusyError(error)) throw error;
+                lastBusyError = error;
+                // A busy open can outlive the pre-fence snapshot while a healthy owner recovers.
+                requireIdentity(await inspect(), expected);
+                if (Date.now() + delay > deadline) {
+                  throw acquire.steal === true
+                    ? new OwnerUnresponsiveError(timeoutMs)
+                    : new StoreLockedError(options.name, timeoutMs, { cause: error });
+                }
+                await new Promise<void>((resolve) => {
+                  setTimeout(resolve, delay);
+                });
+                delay = Math.min(delay * 2, 100);
+              }
             }
+          },
+          (files) => closeAll(files.handles),
+          acquire,
+        ));
+      } catch (error) {
+        if (
+          error instanceof OwnerUnresponsiveError &&
+          lastBusyError !== null &&
+          acquire.steal !== true
+        ) {
+          const held = await options.locks.query?.();
+          if (held !== undefined && identityFromNames(options.name, held) === undefined) {
+            throw new StoreLockedError(options.name, timeoutMs, { cause: lastBusyError });
           }
-        },
-        (files) => closeAll(files.handles),
-        acquire,
-      );
+        }
+        throw error;
+      }
       const lease = new OpfsLease(authority, opened, options.observe ?? null);
       leases.add(lease);
       return lease;

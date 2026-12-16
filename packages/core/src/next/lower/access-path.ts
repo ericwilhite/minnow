@@ -22,13 +22,31 @@
 import type { ColumnDef, IndexDef } from "../access/catalog.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { jsonExpression } from "../ir/json-expression.js";
-import type { StatValue } from "../types.js";
+import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js";
+import { arrayValueCount } from "../vector/array-value.js";
 import type { Typed } from "./coerce.js";
-import { integerLiteralValue } from "./literals.js";
-import { andOf, DEFAULT_TABLE_ROWS, required, type PlanBuilder, type TableRead } from "./plan.js";
+import { integerLiteralValue, textLiteral } from "./literals.js";
+import {
+  andOf,
+  columnsIn,
+  DEFAULT_TABLE_ROWS,
+  required,
+  type PlanBuilder,
+  type TableRead,
+} from "./plan.js";
 
 /** Index ranges are chosen only when they keep at most this fraction of the table's rows. */
 export const INDEX_RANGE_MAX_FRACTION = 0.05;
+/**
+ * Non-unique `= ANY(array)` lookups fetch rows randomly per matched locator, so they only beat
+ * a vectorized columnar scan when one key matches a tiny fraction of the table.
+ */
+export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.005;
+/**
+ * Static probe-count ceiling relative to table rows for literal `= ANY(array)` plans
+ * (~75 µs/probe vs ~0.15 µs/row columnar scan; parameterized arrays use the same runtime gate).
+ */
+const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 600;
 
 const DEFAULT_EQ_SEL = 0.005;
 const DEFAULT_INEQ_SEL = 1 / 3;
@@ -63,10 +81,115 @@ function isKey(expr: ScalarExpr): boolean {
 
 const sameBaseKind = (a: ScalarExpr, b: ScalarExpr) => a.type.kind === b.type.kind;
 
+function indexBaseType(type: PhysicalType): PhysicalType {
+  if (type.kind === "decimal") return { kind: "decimal", precision: null, scale: null };
+  if (type.kind === "text") return { kind: "text" };
+  return type;
+}
+
+/** Whether two types share an exact persisted equality-key encoding (no widening mismatch). */
+function sameIndexKeyType(a: PhysicalType, b: PhysicalType): boolean {
+  if (a.kind === "json" || a.kind === "array" || a.kind === "locator") return false;
+  return samePhysicalType(indexBaseType(a), indexBaseType(b));
+}
+
+function isEqLiteral(expr: ScalarExpr): boolean {
+  if (
+    expr.op !== "literal" ||
+    expr.value.validity !== null ||
+    expr.type.kind !== "text" ||
+    expr.value.data.layout !== "varlen"
+  )
+    return false;
+  const start = expr.value.data.offsets[0] ?? 0;
+  const end = expr.value.data.offsets[1] ?? 0;
+  return end - start === 1 && expr.value.data.bytes[start] === 0x3d;
+}
+
+/** Known element count for a literal encoded array expression, or null for parameters/casts. */
+function literalArrayCount(expr: ScalarExpr): number | null {
+  if (
+    expr.op !== "literal" ||
+    expr.type.kind !== "array" ||
+    expr.value.validity !== null ||
+    expr.value.data.layout !== "varlen"
+  )
+    return null;
+  const start = expr.value.data.offsets[0] ?? 0;
+  const end = expr.value.data.offsets[1] ?? 0;
+  try {
+    return arrayValueCount(expr.type.element, expr.value.data.bytes.subarray(start, end));
+  } catch {
+    return null;
+  }
+}
+
+/** Upper bound on column distinctness from statistics (`distinct`, or integer/date `max - min + 1`). */
+function estimatedDistinct(
+  table: TableRead["table"],
+  columnId: number,
+  builder: PlanBuilder,
+): number | null {
+  const colStats = builder.statistics.table(table.id)?.column(columnId) ?? null;
+  if (colStats === null) return null;
+  if (colStats.distinct !== null && colStats.distinct > 0) return colStats.distinct;
+  const def = table.columns.find((candidate) => candidate.id === columnId);
+  if (def?.type.kind === "int32" || def?.type.kind === "int64" || def?.type.kind === "date") {
+    const min = numberOf(colStats.min);
+    const max = numberOf(colStats.max);
+    if (min !== null && max !== null && max >= min) return Math.max(1, max - min + 1);
+  }
+  return null;
+}
+
+/** Whether a literal array lookup is selective enough to beat a columnar scan at plan time. */
+function arrayLookupCostOk(
+  literalCount: number | null,
+  singleKeyFraction: number | null,
+  tableRows: number | null,
+  uniqueFull: boolean,
+): boolean {
+  if (
+    !uniqueFull &&
+    singleKeyFraction !== null &&
+    singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION
+  )
+    return false;
+  if (literalCount === null || literalCount === 0) return true;
+  // Without real table statistics, leave the probe-count decision to the runtime adaptive gate
+  // (which observes the exact `liveRowCount`) instead of throttling against `DEFAULT_TABLE_ROWS`.
+  if (tableRows === null) return true;
+  const maxProbes = Math.max(8, Math.floor(tableRows / ARRAY_LOOKUP_PROBE_ROWS_RATIO));
+  if (literalCount > maxProbes) return false;
+  if (
+    !uniqueFull &&
+    singleKeyFraction !== null &&
+    literalCount * singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION
+  )
+    return false;
+  return true;
+}
+
+/** A dynamic array key input: a non-null array literal, a parameter, or a pure non-assignment cast. */
+function isArrayKey(expr: ScalarExpr): boolean {
+  if (expr.type.kind !== "array") return false;
+  if (expr.op === "literal") return expr.value.validity === null;
+  if (parameterKey(expr)) return true;
+  return (
+    expr.op === "cast" &&
+    expr.assignment !== true &&
+    ((expr.input.op === "literal" &&
+      expr.input.value.validity === null &&
+      expr.input.type.kind === "text") ||
+      isArrayKey(expr.input))
+  );
+}
+
 interface Bound {
   readonly key: ScalarExpr;
   readonly inclusive: boolean;
-  readonly conjunct: number;
+  /** Index of the consumed conjunct, or null for a derived conservative bound (keep residual). */
+  readonly conjunct: number | null;
 }
 
 /** What the conjuncts say about each read position. */
@@ -74,6 +197,7 @@ interface Facts {
   readonly nonNull: Set<number>;
   readonly equal: Map<number, { readonly key: ScalarExpr; readonly conjunct: number }>;
   readonly lists: Map<number, { readonly keys: readonly ScalarExpr[]; readonly conjunct: number }>;
+  readonly arrays: Map<number, { readonly array: ScalarExpr; readonly conjunct: number }>;
   readonly lower: Map<number, Bound>;
   readonly upper: Map<number, Bound>;
 }
@@ -88,11 +212,112 @@ function byteCollation(collation: string | null): boolean {
   return collation === null || collation === "C" || collation === "default";
 }
 
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Tightest valid UTF-8 string strictly greater than every string starting with `prefix`
+ * (in both UTF-8 byte order and Unicode code-point order), or null when every code point
+ * in `prefix` is U+10FFFF.
+ */
+function prefixUpperBound(prefix: string): string | null {
+  let end = prefix.length;
+  while (end > 0) {
+    let start = end - 1;
+    const low = prefix.charCodeAt(start);
+    if (low >= 0xdc00 && low <= 0xdfff && start > 0) {
+      const high = prefix.charCodeAt(start - 1);
+      if (high >= 0xd800 && high <= 0xdbff) start -= 1;
+    }
+    const cp = prefix.codePointAt(start);
+    if (cp !== undefined && cp < 0x10ffff) {
+      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
+      return prefix.slice(0, start) + String.fromCodePoint(next);
+    }
+    end = start;
+  }
+  return null;
+}
+
+/**
+ * Extracts conservative byte-order range bounds from a constant-prefix `col LIKE 'prefix...'`
+ * predicate over a non-fixed `TEXT`/`VARCHAR` column under a byte collation.
+ * Returns null for `ILIKE`, `NOT LIKE`, `SIMILAR TO`, non-literal patterns, invalid or trailing
+ * escapes (which may raise 22025 at execution time), or empty prefixes.
+ */
+function likePrefixBounds(expr: Extract<ScalarExpr, { op: "like" }>): {
+  readonly lower: ScalarExpr;
+  readonly upper: ScalarExpr | null;
+  readonly exact: boolean;
+} | null {
+  if (expr.mode !== "like" || expr.negated) return null;
+  if (!byteCollation(expr.collation ?? null)) return null;
+  if (expr.arg.op !== "column" || expr.arg.type.kind !== "text" || expr.arg.type.fixed === true)
+    return null;
+  if (
+    expr.pattern.op !== "literal" ||
+    expr.pattern.type.kind !== "text" ||
+    expr.pattern.value.validity !== null ||
+    expr.pattern.value.data.layout !== "varlen"
+  )
+    return null;
+  const esc = expr.escape ?? "\\";
+  const escCp = esc.length === 0 ? -1 : (esc.codePointAt(0) ?? -1);
+  if (esc.length !== 0 && esc.length !== (escCp > 65535 ? 2 : 1)) return null;
+  const data = expr.pattern.value.data;
+  const bytes = data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0);
+  let pattern: string;
+  try {
+    pattern = textDecoder.decode(bytes);
+  } catch {
+    return null;
+  }
+  let prefix = "";
+  let inPrefix = true;
+  let exact = true;
+  let i = 0;
+  while (i < pattern.length) {
+    const cp = pattern.codePointAt(i);
+    if (cp === undefined) return null;
+    const step = cp > 0xffff ? 2 : 1;
+    if (cp === escCp) {
+      i += step;
+      // Leave trailing-escape patterns on the scan/filter so execution raises 22025 if reached.
+      if (i >= pattern.length) return null;
+      const escaped = pattern.codePointAt(i);
+      if (escaped === undefined) return null;
+      const escapedStep = escaped > 0xffff ? 2 : 1;
+      if (inPrefix) prefix += pattern.slice(i, i + escapedStep);
+      i += escapedStep;
+      continue;
+    }
+    if (cp === 37 || cp === 95) {
+      inPrefix = false;
+      exact = false;
+      i += step;
+      continue;
+    }
+    if (inPrefix) prefix += pattern.slice(i, i + step);
+    i += step;
+  }
+  if (prefix.length === 0) return null;
+  if (exact) {
+    const lit = textLiteral(prefix);
+    return { lower: lit, upper: lit, exact: true };
+  }
+  const upperText = prefixUpperBound(prefix);
+  return {
+    lower: textLiteral(prefix),
+    upper: upperText === null ? null : textLiteral(upperText),
+    exact: false,
+  };
+}
+
 function factsOf(conjuncts: readonly Typed[]): Facts {
   const facts: Facts = {
     nonNull: new Set(),
     equal: new Map(),
     lists: new Map(),
+    arrays: new Map(),
     lower: new Map(),
     upper: new Map(),
   };
@@ -100,6 +325,26 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
     const expr = conjunct.expr;
     if (expr.op === "isNull" && expr.negated && expr.arg.op === "column")
       facts.nonNull.add(expr.arg.index);
+    if (expr.op === "call" && expr.fn === "array_any" && expr.args.length === 3) {
+      const [left, right, cmp] = expr.args;
+      if (left?.op === "column") {
+        // `NULL cmp ANY(array)` is FALSE (empty array) or NULL, never TRUE.
+        facts.nonNull.add(left.index);
+        // Non-byte collations lower as 4-arg `array_any(left, right, cmp, collation)` and stay
+        // on the scan/filter so the kernel raises its typed UnsupportedPlanError.
+        if (
+          right !== undefined &&
+          cmp !== undefined &&
+          isEqLiteral(cmp) &&
+          right.type.kind === "array" &&
+          sameIndexKeyType(left.type, right.type.element) &&
+          isArrayKey(right) &&
+          !facts.arrays.has(left.index)
+        )
+          facts.arrays.set(left.index, { array: right, conjunct: index });
+      }
+      continue;
+    }
     if (expr.op === "inList" && !expr.negated && expr.arg.op === "column") {
       const position = expr.arg.index;
       if (expr.list.length > 0) facts.nonNull.add(position);
@@ -110,6 +355,24 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
       )
         if (!facts.lists.has(position))
           facts.lists.set(position, { keys: expr.list, conjunct: index });
+      continue;
+    }
+    if (expr.op === "like") {
+      const bounds = likePrefixBounds(expr);
+      if (bounds !== null && expr.arg.op === "column") {
+        const position = expr.arg.index;
+        facts.nonNull.add(position);
+        if (!facts.lower.has(position)) {
+          facts.lower.set(position, { key: bounds.lower, inclusive: true, conjunct: null });
+        }
+        if (bounds.upper !== null && !facts.upper.has(position)) {
+          facts.upper.set(position, {
+            key: bounds.upper,
+            inclusive: bounds.exact,
+            conjunct: null,
+          });
+        }
+      }
       continue;
     }
     if (expr.op !== "compare") continue;
@@ -149,7 +412,7 @@ function keyIdentity(expr: ScalarExpr): string | null {
   if (integer !== null) return `i${String(integer)}`;
   if (expr.op === "literal" && expr.value.data.layout === "varlen") {
     const data = expr.value.data;
-    return `t${new TextDecoder().decode(data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0))}`;
+    return `t${new TextDecoder("utf-8", { ignoreBOM: true }).decode(data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0))}`;
   }
   return null;
 }
@@ -217,14 +480,17 @@ export function accessPath(
   conjuncts: readonly Typed[],
   builder: PlanBuilder,
   locator: boolean,
+  indexLimit?: number,
 ): AccessPath {
   const table = read.table;
-  const facts = factsOf(conjuncts);
+  const facts = factsOf(indexLimit === undefined ? conjuncts : conjuncts.slice(0, indexLimit));
   const positionOf = (columnId: number): number | undefined => {
     const position = read.columns.indexOf(columnId);
     return position === -1 ? undefined : position;
   };
-  const tableRows = builder.statistics.table(table.id)?.rowCount ?? DEFAULT_TABLE_ROWS;
+  const tableStats = builder.statistics.table(table.id);
+  const knownTableRows = tableStats?.rowCount ?? null;
+  const tableRows = knownTableRows ?? DEFAULT_TABLE_ROWS;
   const output = read.output(locator);
   const residual = (used: ReadonlySet<number>): ScalarExpr | null =>
     andOf(conjuncts.filter((_, index) => !used.has(index)));
@@ -272,8 +538,67 @@ export function accessPath(
     return { rel: withFilter(lookup, used), pointRead: true, rows: keys.length };
   }
 
+  // 1b. A unique index fully fixed by leading equalities + `= ANY(array)` on the last column.
+  if (facts.arrays.size > 0) {
+    for (const index of unique) {
+      const positions = index.columnIds.map(positionOf);
+      if (positions.some((position) => position === undefined)) continue;
+      const fixed = positions as number[];
+      const last = fixed[fixed.length - 1];
+      if (last === undefined) continue;
+      const arrayFact = facts.arrays.get(last);
+      if (arrayFact === undefined) continue;
+      const prefixPositions = fixed.slice(0, -1);
+      if (!prefixPositions.every((position) => facts.equal.has(position))) continue;
+      const literalCount = literalArrayCount(arrayFact.array);
+      if (literalCount !== null) builder.dependsOnStatistics();
+      if (
+        !arrayLookupCostOk(
+          literalCount,
+          knownTableRows === null ? null : 1 / Math.max(1, knownTableRows),
+          knownTableRows,
+          true,
+        )
+      )
+        continue;
+      const prefix = prefixPositions.map((position) =>
+        required(facts.equal.get(position)?.key, "an equality key"),
+      );
+      const used = new Set<number>([
+        ...prefixPositions.map((position) => facts.equal.get(position)?.conjunct ?? -1),
+        arrayFact.conjunct,
+      ]);
+      const lookup: Rel = {
+        op: "keyLookup",
+        id: builder.id(),
+        tableId: table.id,
+        indexId: index.id,
+        keys: prefix.length === 0 ? [] : [prefix],
+        arrayKeys: arrayFact.array,
+        columns: [...read.columns],
+        ...(locator ? { emitLocator: true } : {}),
+        output,
+      };
+      const estimatedRows =
+        literalCount !== null
+          ? Math.max(1, Math.min(tableRows, literalCount))
+          : Math.max(1, Math.min(tableRows, 10));
+      return {
+        rel: withFilter(lookup, used),
+        pointRead: false,
+        rows: estimatedRows,
+      };
+    }
+  }
+
   // 2. An ordered index bounding few rows: indexRange.
-  let best: { index: IndexDef; fraction: number; rel: Rel; used: Set<number> } | null = null;
+  let best: {
+    index: IndexDef;
+    fraction: number;
+    matchedCols: number;
+    rel: Rel;
+    used: Set<number>;
+  } | null = null;
   for (const index of table.indexes) {
     if (index.kind !== "ordered" || index.invalid === true) continue;
     // Native indexes omit a tuple with ANY null component. A prefix/range may
@@ -315,8 +640,8 @@ export function accessPath(
     builder.dependsOnStatistics();
     if (next !== undefined && (lower !== undefined || upper !== undefined)) {
       fraction *= rangeFraction(next, lower, upper, builder, table.id);
-      if (lower !== undefined) used.add(lower.conjunct);
-      if (upper !== undefined) used.add(upper.conjunct);
+      if (lower !== undefined && lower.conjunct !== null) used.add(lower.conjunct);
+      if (upper !== undefined && upper.conjunct !== null) used.add(upper.conjunct);
     }
     if (fraction > INDEX_RANGE_MAX_FRACTION || (best !== null && fraction >= best.fraction))
       continue;
@@ -339,8 +664,139 @@ export function accessPath(
       emitLocator: locator,
       output,
     };
-    best = { index, fraction, rel, used };
+    best = {
+      index,
+      fraction,
+      matchedCols: prefix.length + (lower !== undefined || upper !== undefined ? 1 : 0),
+      rel,
+      used,
+    };
   }
+
+  // 2b. Non-unique, equality-only, or composite-prefix index matching `= ANY(array)`.
+  let bestArray: {
+    index: IndexDef;
+    full: boolean;
+    matchedCols: number;
+    fraction: number;
+    estimatedRows: number;
+    rel: Rel;
+    used: Set<number>;
+  } | null = null;
+  if (facts.arrays.size > 0) {
+    for (const index of table.indexes) {
+      if (index.invalid === true) continue;
+      const prefix: ScalarExpr[] = [];
+      const used = new Set<number>();
+      let arrayFact: { readonly array: ScalarExpr; readonly conjunct: number } | undefined;
+      let matchedCols = 0;
+      let singleKeyFraction = 1;
+      let hasKnownDistinct = false;
+      for (const columnId of index.columnIds) {
+        const position = positionOf(columnId);
+        if (position === undefined) break;
+        const equal = facts.equal.get(position);
+        if (equal !== undefined) {
+          prefix.push(equal.key);
+          used.add(equal.conjunct);
+          const distinct = estimatedDistinct(table, columnId, builder);
+          if (distinct !== null && distinct > 0) {
+            singleKeyFraction *= 1 / distinct;
+            hasKnownDistinct = true;
+          } else {
+            singleKeyFraction *= DEFAULT_EQ_SEL;
+          }
+          matchedCols++;
+          continue;
+        }
+        const candidate = facts.arrays.get(position);
+        if (candidate !== undefined) {
+          arrayFact = candidate;
+          used.add(candidate.conjunct);
+          const distinct = estimatedDistinct(table, columnId, builder);
+          if (distinct !== null && distinct > 0) {
+            singleKeyFraction *= 1 / distinct;
+            hasKnownDistinct = true;
+          } else {
+            singleKeyFraction *= DEFAULT_EQ_SEL;
+          }
+          matchedCols++;
+        }
+        break;
+      }
+      if (arrayFact === undefined) continue;
+      // Native indexes omit any tuple with a NULL component: every trailing column after
+      // the probed prefix must be declared NOT NULL or proven non-null by another conjunct.
+      let safe = true;
+      for (let k = matchedCols; k < index.columnIds.length; k++) {
+        const id = index.columnIds[k];
+        const column = table.columns.find((candidate) => candidate.id === id);
+        const position = id === undefined ? undefined : positionOf(id);
+        if (
+          column?.nullable !== false &&
+          (position === undefined || !facts.nonNull.has(position))
+        ) {
+          safe = false;
+          break;
+        }
+      }
+      if (!safe) continue;
+      // Non-unique array lookups depend on table/column statistics to avoid regressing low-cardinality scans.
+      builder.dependsOnStatistics();
+      const full = matchedCols === index.columnIds.length;
+      const uniqueFull = full && index.unique;
+      const literalCount = literalArrayCount(arrayFact.array);
+      if (
+        !arrayLookupCostOk(
+          literalCount,
+          hasKnownDistinct ? singleKeyFraction : null,
+          knownTableRows,
+          uniqueFull,
+        )
+      )
+        continue;
+      const estimatedKeys = literalCount ?? 10;
+      const fraction = Math.min(1, singleKeyFraction * estimatedKeys);
+      const better =
+        bestArray === null ||
+        fraction < bestArray.fraction ||
+        (fraction === bestArray.fraction && Number(full) > Number(bestArray.full)) ||
+        (fraction === bestArray.fraction &&
+          full === bestArray.full &&
+          matchedCols > bestArray.matchedCols) ||
+        (fraction === bestArray.fraction &&
+          full === bestArray.full &&
+          matchedCols === bestArray.matchedCols &&
+          Number(index.unique) > Number(bestArray.index.unique));
+      if (!better) continue;
+      const rel: Rel = {
+        op: "keyLookup",
+        id: builder.id(),
+        tableId: table.id,
+        indexId: index.id,
+        keys: prefix.length === 0 ? [] : [prefix],
+        arrayKeys: arrayFact.array,
+        columns: [...read.columns],
+        ...(locator ? { emitLocator: true } : {}),
+        output,
+      };
+      bestArray = {
+        index,
+        full,
+        matchedCols,
+        fraction,
+        estimatedRows: Math.max(1, Math.min(tableRows, tableRows * fraction)),
+        rel,
+        used,
+      };
+    }
+  }
+  if (bestArray !== null && (best === null || bestArray.matchedCols > best.matchedCols))
+    return {
+      rel: withFilter(bestArray.rel, bestArray.used),
+      pointRead: false,
+      rows: bestArray.estimatedRows,
+    };
   if (best !== null)
     return {
       rel: withFilter(best.rel, best.used),
@@ -374,8 +830,25 @@ export function selectivityOf(conjuncts: readonly Typed[]): number {
   let fraction = 1;
   for (const conjunct of conjuncts) {
     const expr = conjunct.expr;
-    if (expr.op === "compare") fraction *= expr.cmp === "=" ? DEFAULT_EQ_SEL : DEFAULT_INEQ_SEL;
-    else if (expr.op === "inList") fraction *= Math.min(1, DEFAULT_EQ_SEL * expr.list.length);
+    // Zero-source predicates (e.g. `ABS(1)=1`, `'a' LIKE 'a'`, `(SELECT TRUE)`) filter either
+    // every row or no row; shrinking one side's row estimate for them distorts join build order.
+    if (columnsIn(expr).size === 0) continue;
+    if (expr.op === "compare") {
+      if (expr.cmp === "=") {
+        const bareCol = expr.left.op === "column" || expr.right.op === "column";
+        fraction *= bareCol ? DEFAULT_EQ_SEL : DEFAULT_EQ_SEL * 2;
+      } else {
+        fraction *= DEFAULT_INEQ_SEL;
+      }
+    } else if (expr.op === "inList") fraction *= Math.min(1, DEFAULT_EQ_SEL * expr.list.length);
+    else if (
+      expr.op === "call" &&
+      expr.fn === "array_any" &&
+      expr.args.length === 3 &&
+      expr.args[2] !== undefined &&
+      isEqLiteral(expr.args[2])
+    )
+      fraction *= Math.min(1, DEFAULT_EQ_SEL * 10);
     else if (expr.op === "isNull") fraction *= expr.negated ? 0.95 : 0.05;
     else fraction *= DEFAULT_INEQ_SEL;
   }

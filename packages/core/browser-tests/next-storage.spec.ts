@@ -3,8 +3,8 @@ import { reopenCpuSampler } from "./reopen-cpu.js";
 /**
  * The rebuild core's storage (packages/core/src/next/storage) in real browsers, over real OPFS sync
  * access handles in dedicated workers, on a persistent profile on disk (fixtures.ts):
- * store conformance, kill and tab close during publish, the handle fence across workers, the spill
- * scratch file, and (opt-in, MINNOW_NEXT_STORAGE_BENCH=1) the page format's builder pattern.
+ * store conformance, kill and tab close during publish, the handle fence across workers, and the
+ * spill scratch file.
  * The same scenarios run on the IndexedDB backend, on the persistent profile and where OPFS is
  * absent (Firefox private browsing, a WebKit ephemeral session as in Safari private browsing).
  * The kill campaign (Gate A, next-storage-chaos.ts) kills a worker running a random storage
@@ -162,34 +162,6 @@ test.describe("rebuild core storage on OPFS", () => {
     expect(result.inUse).toBeGreaterThan(64 * 30_000 - 1);
     expect(result.after).toBe(0);
   });
-
-  test("builder pattern: many columns page by page, shared slab vs own buffers vs one by one (bench)", async ({
-    page,
-  }, info) => {
-    test.skip(process.env.MINNOW_NEXT_STORAGE_BENCH !== "1", "opt-in bench");
-    test.setTimeout(300_000);
-    const result = await page.evaluate(async (url) => {
-      const run = (await import(url)) as Run;
-      const samples = [];
-      for (let repeat = 0; repeat < 3; repeat++)
-        for (const [alternating, buffered] of [
-          [true, false],
-          [true, true],
-          [false, false],
-        ] as const)
-          samples.push({
-            alternating,
-            buffered,
-            ...(await run.runBuilderBench(alternating, buffered, 200, 8, 32_768)),
-          });
-      return samples;
-    }, RUN);
-    await info.attach("builder-bench", {
-      body: JSON.stringify(result, null, 2),
-      contentType: "application/json",
-    });
-    console.log(JSON.stringify(result));
-  });
 });
 
 /** Conformance, kills in every phase, the fence and spill, on the IndexedDB backend of `page`. */
@@ -287,25 +259,6 @@ test.describe("rebuild core storage on IndexedDB", () => {
       expect(result.kind, kind).toBeNull();
       expect(result.error, kind).toMatchObject({ name: "LegacyDataError", store: kind });
     }
-  });
-
-  test("IndexedDB batching: bulk writes and small commits (bench)", async ({ page }, info) => {
-    test.skip(process.env.MINNOW_NEXT_STORAGE_BENCH !== "1", "opt-in bench");
-    test.setTimeout(300_000);
-    await page.goto("/packages/core/browser/");
-    const result = await page.evaluate(async (url) => {
-      const run = (await import(url)) as Run;
-      const samples = [];
-      for (let repeat = 0; repeat < 3; repeat++)
-        for (const batching of [true, false])
-          samples.push({ batching, ...(await run.runIdbBench(batching)) });
-      return samples;
-    }, RUN);
-    await info.attach("idb-bench", {
-      body: JSON.stringify(result, null, 2),
-      contentType: "application/json",
-    });
-    console.log(JSON.stringify(result));
   });
 
   test("Chromium incognito keeps OPFS", async ({ browserName }, info) => {
@@ -1037,40 +990,6 @@ test.describe("rebuild core storage graceful step-down (the WebKit IndexedDB wed
       contentType: "application/json",
     });
     console.log(`STORAGE_STEP_DOWN ${JSON.stringify(report)}`);
-  });
-});
-
-test.describe("rebuild core storage: the cost of one serialized IndexedDB chain (bench)", () => {
-  test("concurrent workload throughput and bulk/commit cost, serialized vs. concurrent", async ({
-    page,
-    browserName,
-  }, info) => {
-    test.skip(process.env.MINNOW_NEXT_STORAGE_BENCH !== "1", "opt-in bench");
-    test.setTimeout(600_000);
-    await page.goto(CHAOS_PAGE);
-    const rounds = Number(process.env.MINNOW_SERIAL_BENCH_ROUNDS ?? "3");
-    const results: Record<string, unknown[]> = { serialized: [], concurrent: [] };
-    for (let round = 0; round < rounds; round++)
-      for (const serialize of [true, false]) {
-        const dir = `serial-bench-${String(serialize)}-${String(round)}-${Date.now().toString(36)}`;
-        const result = await page.evaluate(
-          async ([url, directory, serialized]) => {
-            const run = (await import(url)) as Run;
-            const throughput = await run.chaosThroughput("indexeddb", directory, serialized, 5_000);
-            await run.chaosEnd("indexeddb", directory);
-            const bench = await run.runIdbBench(true, serialized);
-            return { ...throughput, ...bench };
-          },
-          [RUN, dir, serialize] as const,
-        );
-        results[serialize ? "serialized" : "concurrent"]?.push(result);
-      }
-    const report = { browser: browserName, ...results };
-    await info.attach("serial-chain-bench", {
-      body: JSON.stringify(report, null, 2),
-      contentType: "application/json",
-    });
-    console.log(`SERIAL_BENCH ${JSON.stringify(report)}`);
   });
 });
 

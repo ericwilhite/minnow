@@ -1,8 +1,8 @@
 import type {
+  LegacySnapshotSummary,
   SnapshotExportProgress,
   SnapshotLoadProgress,
-  SnapshotSummary,
-} from "@minnowdb/core/storage/snapshots";
+} from "../types.js";
 import type { ConfirmLayer, ConfirmRequest } from "../confirm.js";
 import { messageOf } from "../errors.js";
 import { dateIsoString, dateMilliseconds } from "../date-value.js";
@@ -63,7 +63,7 @@ export function describeLoad(progress: SnapshotLoadProgress): string {
 
 /** Unified summary for either a 0.x snapshot (`createdAt`) or a 1.0 portable snapshot (`sourceLsn`). */
 export type DevtoolsSnapshotSummary =
-  | SnapshotSummary
+  | LegacySnapshotSummary
   | {
       readonly format: "portable-1.0";
       readonly version: number;
@@ -345,8 +345,16 @@ async function summaryOf(bytes: Uint8Array): Promise<DevtoolsSnapshotSummary> {
   ) {
     return readPortableSnapshotSummary(bytes);
   }
-  const { readSnapshotSummary } = await import("@minnowdb/core/storage/snapshots");
-  return readSnapshotSummary(bytes);
+  const { readSnapshotSummary } = await import("@minnowdb/core/snapshots");
+  const summary = readSnapshotSummary(bytes);
+  return {
+    format: "portable-1.0",
+    version: summary.version,
+    tableCount: summary.tableCount,
+    rowCount: summary.rowCount,
+    sourceLsn: summary.sourceLsn,
+    byteLength: bytes.byteLength,
+  };
 }
 
 export interface SnapshotActionsDeps {

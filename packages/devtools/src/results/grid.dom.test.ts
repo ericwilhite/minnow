@@ -318,8 +318,8 @@ describe("copy", () => {
       {
         id: 1,
         payload: huge,
-        big: 9007199254740993n as never,
-        raw: new Uint8Array(100).fill(0xab) as never,
+        big: 9007199254740993n,
+        raw: new Uint8Array(100).fill(0xab),
       },
     ]);
     const row = rowNode(0);

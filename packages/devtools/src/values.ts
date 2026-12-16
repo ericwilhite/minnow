@@ -1,4 +1,4 @@
-import type { QueryValue } from "@minnowdb/core";
+import type { QueryValue } from "./types.js";
 import { dateIsoString, dateMilliseconds } from "./date-value.js";
 import type { ColumnType } from "./sql/literal.js";
 
@@ -18,6 +18,7 @@ export function parseInput(
   type: ColumnType,
   nullable: boolean,
   enumValues?: readonly string[],
+  typeLabel?: string,
 ): ParseResult {
   const trimmed = text.trim();
   if (trimmed.length === 0 || trimmed.toUpperCase() === nullInput) {
@@ -45,11 +46,28 @@ export function parseInput(
         : { ok: false, message: `Not a date: ${trimmed}` };
     }
     case "string":
+      if (typeLabel?.trim().toUpperCase() === "BYTEA") {
+        const bytes = parseByteaHex(trimmed);
+        return bytes !== undefined
+          ? { ok: true, value: bytes }
+          : { ok: false, message: "Expected BYTEA hex like \\x0102ab" };
+      }
       if (enumValues !== undefined && !enumValues.includes(trimmed)) {
         return { ok: false, message: `Not one of ${enumValues.join(", ")}: ${trimmed}` };
       }
       return { ok: true, value: trimmed };
   }
+}
+
+function parseByteaHex(text: string): Uint8Array | undefined {
+  if (!text.startsWith("\\x") && !text.startsWith("\\X")) return undefined;
+  const hex = text.slice(2);
+  if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/u.test(hex)) return undefined;
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
 }
 
 const hexDigits = "0123456789abcdef";
@@ -107,7 +125,7 @@ export function formatForInput(value: QueryValue): string {
   if (typeof raw === "boolean") return raw ? "true" : "false";
   if (typeof raw === "number") return Object.is(raw, -0) ? "-0" : String(raw);
   if (typeof raw === "bigint") return raw.toString();
-  if (raw instanceof Date) return dateIsoString(raw);
+  if (raw instanceof Date) return Number.isFinite(dateMilliseconds(raw)) ? dateIsoString(raw) : "";
   if (raw instanceof Uint8Array) return byteaHex(raw);
   if (Array.isArray(raw)) return formatArrayValue(raw);
   return safeJsonFallback(raw);
@@ -121,15 +139,22 @@ export function describeValue(value: QueryValue): string {
   if (typeof raw === "boolean") return raw ? "true" : "false";
   if (typeof raw === "number") return Object.is(raw, -0) ? "-0" : String(raw);
   if (typeof raw === "bigint") return raw.toString();
-  if (raw instanceof Date) return dateIsoString(raw);
+  if (raw instanceof Date)
+    return Number.isFinite(dateMilliseconds(raw)) ? dateIsoString(raw) : "Invalid Date";
   if (raw instanceof Uint8Array) return byteaHex(raw);
   if (Array.isArray(raw)) return formatArrayValue(raw);
   return safeJsonFallback(raw);
 }
 
 /** Placeholder text that shows the accepted shape rather than repeating the column name. */
-export function inputHint(type: ColumnType, nullable: boolean): string {
+export function inputHint(type: ColumnType, nullable: boolean, typeLabel?: string): string {
   const base =
-    type === "datetime" ? "2026-08-12T09:14:00Z" : type === "boolean" ? "true / false" : type;
+    typeLabel?.trim().toUpperCase() === "BYTEA"
+      ? "\\x0102"
+      : type === "datetime"
+        ? "2026-08-12T09:14:00Z"
+        : type === "boolean"
+          ? "true / false"
+          : type;
   return nullable ? `${base} or NULL` : base;
 }

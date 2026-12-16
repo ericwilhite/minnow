@@ -61,6 +61,8 @@ export type ScalarExpr =
       readonly input: ScalarExpr;
       readonly type: PhysicalType;
       readonly assignment?: true;
+      /** Internal: cast inserted by implicit coercion (not an explicit SQL CAST/::). */
+      readonly implicit?: true;
       /** Private executor proof: canonical JSONB bytes can transfer as TEXT. Recomputed at preparation. */
       readonly jsonCanonical?: true;
     }
@@ -272,6 +274,14 @@ export type Rel =
        * duplicate tuples return a row once.
        */
       readonly keys: ReadonlyArray<readonly ScalarExpr[]>;
+      /**
+       * Optional dynamic array key source (additive): expands the array expression at runtime
+       * into one probe per non-NULL leaf element (in row-major order, matching PostgreSQL's
+       * `= ANY(array)`), appended to any leading equality prefix in `keys[0]` (empty `keys` for
+       * the leading index column). Its element type matches the target index column's base type.
+       * A NULL or empty array matches nothing; duplicate elements emit each matching row once.
+       */
+      readonly arrayKeys?: ScalarExpr;
       readonly columns: readonly number[];
       /** Also output a row locator (type `locator`, last), as `scan.emitLocator` (additive). */
       readonly emitLocator?: boolean;
@@ -313,6 +323,8 @@ export type Rel =
       readonly op: "project";
       readonly input: Rel;
       readonly exprs: readonly ScalarExpr[];
+      /** Internal: synthetic projection trimming hidden ORDER BY columns for this query block. */
+      readonly hiddenTrim?: true;
     })
   | (RelBase & {
       readonly op: "join";
@@ -326,6 +338,12 @@ export type Rel =
       readonly rightKeys: readonly ScalarExpr[];
       /** Per key: `IS NOT DISTINCT FROM` instead of `=`. */
       readonly nullSafe: readonly boolean[];
+      /**
+       * When true on an inner/semi hash join whose probe side has no constant-error or volatile
+       * expressions, an empty build side skips scanning `left` (matching PostgreSQL's
+       * `ExecHashJoinImpl` empty-inner shortcut).
+       */
+      readonly skipEmptyProbe?: true;
       /**
        * Mark joins: how many leading keys are correlation keys (R20.1); absent is 0. Never set on
        * other kinds.
@@ -498,6 +516,8 @@ export type Rel =
         readonly where: ScalarExpr | null;
       } | null;
       readonly returning: readonly ScalarExpr[] | null;
+      /** TRUNCATE … RESTART IDENTITY: reset owned sequences to their start value (additive). */
+      readonly restartIdentity?: boolean;
       /** Present iff `kind` is `"merge"` (additive, R17.5). */
       readonly merge?: MergeSpec;
     });

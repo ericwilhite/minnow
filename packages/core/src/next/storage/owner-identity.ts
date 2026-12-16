@@ -7,7 +7,7 @@ import {
   requireHeader,
 } from "../durable-format.js";
 import { xxHash32 } from "../hash/xxhash32.js";
-import { OwnershipLostError, StoreCorruptionError } from "./contract.js";
+import { OwnershipLostError, StoreCorruptionError, StoreLockedError } from "./contract.js";
 
 export interface OwnerIdentity {
   readonly epoch: number;
@@ -172,10 +172,10 @@ export function isStorageFenceHeld(name: string, heldNames: readonly string[]): 
   return false;
 }
 
-function inUseDeleteError(name: string): Error {
-  return new Error(
-    `Cannot delete database "${name}" while it is open; close all connections first`,
-  );
+function inUseDeleteError(name: string, waitedMs: number): StoreLockedError {
+  const error = new StoreLockedError(name, waitedMs);
+  error.message = `Cannot delete database "${name}" while it is open; close all connections first`;
+  return error;
 }
 
 async function waitForLockPoll(ms: number, signal?: AbortSignal): Promise<void> {
@@ -198,6 +198,7 @@ async function waitForStorageFencesToClear(
   name: string,
   locks: DeleteLockManagerLike,
   deadline: number,
+  waitedMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
   if (typeof locks.query !== "function") return;
@@ -209,7 +210,7 @@ async function waitForStorageFencesToClear(
       [];
     if (!isStorageFenceHeld(name, heldNames)) return;
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw inUseDeleteError(name);
+    if (remaining <= 0) throw inUseDeleteError(name, waitedMs);
     await waitForLockPoll(Math.min(25, remaining), signal);
   }
 }
@@ -248,8 +249,8 @@ export async function withExclusiveDeleteLock<T>(
   if (inUseTimeoutMs === 0) {
     let result!: T;
     await locks.request(hostLock, { ifAvailable: true }, async (lock) => {
-      if (lock === null) throw inUseDeleteError(name);
-      await waitForStorageFencesToClear(name, locks, deadline, signal);
+      if (lock === null) throw inUseDeleteError(name, inUseTimeoutMs);
+      await waitForStorageFencesToClear(name, locks, deadline, inUseTimeoutMs, signal);
       signal?.throwIfAborted();
       result = await run();
     });
@@ -265,7 +266,7 @@ export async function withExclusiveDeleteLock<T>(
   const timer = setTimeout(() => {
     if (!state.entered) {
       state.timedOut = true;
-      lockAbort.abort(inUseDeleteError(name));
+      lockAbort.abort(inUseDeleteError(name, inUseTimeoutMs));
     }
   }, inUseTimeoutMs);
 
@@ -275,7 +276,7 @@ export async function withExclusiveDeleteLock<T>(
       state.entered = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onCallerAbort);
-      await waitForStorageFencesToClear(name, locks, deadline, signal);
+      await waitForStorageFencesToClear(name, locks, deadline, inUseTimeoutMs, signal);
       signal?.throwIfAborted();
       result = await run();
     });
@@ -283,7 +284,7 @@ export async function withExclusiveDeleteLock<T>(
   } catch (error) {
     if (!state.entered) {
       if (signal?.aborted) throw signal.reason;
-      if (state.timedOut) throw inUseDeleteError(name);
+      if (state.timedOut) throw inUseDeleteError(name, inUseTimeoutMs);
     }
     throw error;
   } finally {

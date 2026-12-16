@@ -7,10 +7,10 @@
  *
  * Not a test: `live-bench.spec.ts` drives it only when asked, and reports rather than asserts.
  */
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
 import { runLiveCorrectness } from "./live-check.js";
-import { LiveQueryManager, type LiveQuerySource } from "@minnowdb/core/live";
-import type { QueryResult, QueryValue } from "@minnowdb/core";
+import { LiveQueryManager, type LiveQuerySource } from "../src/engine/typed-live.js";
+import type { QueryResult, QueryValue } from "../src/index.js";
 
 type StoreKind = "indexeddb" | "opfs";
 
@@ -67,7 +67,7 @@ function phase(name: string): void {
 }
 
 function spawn(): Worker {
-  return new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  return new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
 }
 
 function timing(samples: number[]): Timing {

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { createMinnowDriver } from "./engines/minnow";
 import type { DatasetRecord, EngineId } from "./protocol";
 import {
@@ -123,13 +123,12 @@ it("reports cleanup failures after trying every subscription and table", async (
   ).rejects.toBeInstanceOf(AggregateError);
   expect(closed).toEqual(["bl_audit_w", "bl_audit_q"]);
 });
-it("drops Minnow sample tables and closes the database before the store", async () => {
-  const store = new MemoryBlockStore();
-  const closeStore = vi.spyOn(store, "close");
+it("drops Minnow sample tables and closes the database cleanly", async () => {
+  const store = new MemoryBackend();
   const driver = createMinnowDriver({
     id: "minnow",
     persistence: "memory",
-    openStore: async () => store,
+    openBackend: async () => store,
     deleteDataset: async () => undefined,
   });
   const session = await driver.openWriteSession(record);
@@ -141,9 +140,8 @@ it("drops Minnow sample tables and closes the database before the store", async 
   const insert = target.prepareInsert({ rowCount: 1, columns: { id: [1] } });
   await insert();
   await target.drop();
-  expect(await store.getTableByName("sample")).toBeUndefined();
+  await expect(target.readAll()).rejects.toThrow(/sample|exist/i);
   await session.close();
-  expect(closeStore).toHaveBeenCalledOnce();
   await expect(insert()).rejects.toThrow(/closed/i);
 });
 

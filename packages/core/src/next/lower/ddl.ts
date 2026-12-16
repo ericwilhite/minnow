@@ -26,9 +26,10 @@ import {
 } from "./literals.js";
 import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
-import { compileCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
+import { compileNativeCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
 import { identityOptionsText } from "../../engine/catalog-ddl-sources.js";
-import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
+import type { ColumnDefault, SimpleDataType, SqlDomain } from "../../storage/types.js";
+import { dateMilliseconds } from "../../date-value.js";
 import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-source.js";
 import {
   ENUM_LABEL_LIMIT,
@@ -51,6 +52,7 @@ import { coerce, ParameterTypes } from "./coerce.js";
 import { declaredColumnType, type FrontEndColumn } from "./columns.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { NUL } from "../../engine/minted-names.js";
+import { identifierSource } from "../../engine/identifier-sources.js";
 import { minimallyQuoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { lowerExpression, type ExpressionState } from "./expressions.js";
 import {
@@ -119,7 +121,7 @@ function checkColumns(
   name: string,
   columns: ReadonlyArray<{ readonly name: string }>,
 ): number[] {
-  const expression = compileWithDeclaredTypes(() => compileCheckExpression(sql, name));
+  const expression = compileWithDeclaredTypes(() => compileNativeCheckExpression(sql, name));
   const names = [...new Set(ruleReferences(expression).map((reference) => reference.name))];
   return positionsOf(names, columns, `CHECK ${name}`);
 }
@@ -241,11 +243,76 @@ export function schemaName(name: string): string {
   return name;
 }
 
+/** Validates SERIAL / IDENTITY options and returns the column's owned-sequence spec, if any. */
+function identityColumnSpec(
+  front: FrontEndColumn,
+  type: PhysicalType,
+  source: "sql" | "schema",
+  tableName: string,
+  tableQuoted?: boolean,
+  columnQuoted?: boolean,
+): {
+  readonly identity?: NonNullable<TableInput["columns"][number]["identity"]>;
+  readonly autoIncrement?: true;
+  readonly identityAlways?: true;
+} {
+  if (front.defaultValue?.kind !== "autoincrement") return {};
+  if (source === "sql" && type.kind !== "int32" && type.kind !== "int64")
+    throw new PlanningError("identity column type must be smallint, integer, or bigint", "22023");
+  const idOpts = parseIdentityOptionsText(identityOptionsText(front.defaultValue));
+  const idIncrement = idOpts?.increment ?? 1n;
+  const idStart = idOpts?.start ?? (idIncrement > 0n ? 1n : -1n);
+  if (idIncrement === 0n) throw new PlanningError("INCREMENT must not be zero", "22023");
+  if (idOpts !== undefined) {
+    const INT64_MIN = -(1n << 63n);
+    const INT64_MAX = (1n << 63n) - 1n;
+    if (
+      (idOpts.start !== undefined && (idOpts.start < INT64_MIN || idOpts.start > INT64_MAX)) ||
+      (idOpts.increment !== undefined &&
+        (idOpts.increment < INT64_MIN || idOpts.increment > INT64_MAX))
+    )
+      throw new PlanningError("bigint out of range", "22003");
+    const bounds =
+      type.kind === "int32"
+        ? type.bits === 16
+          ? { min: -32768n, max: 32767n }
+          : { min: -2147483648n, max: 2147483647n }
+        : { min: -(1n << 63n), max: (1n << 63n) - 1n };
+    const min = idIncrement > 0n ? 1n : bounds.min;
+    const max = idIncrement > 0n ? bounds.max : -1n;
+    if (idStart < min)
+      throw new PlanningError(
+        `START value (${String(idStart)}) cannot be less than MINVALUE (${String(min)})`,
+        "22023",
+      );
+    if (idStart > max)
+      throw new PlanningError(
+        `START value (${String(idStart)}) cannot be greater than MAXVALUE (${String(max)})`,
+        "22023",
+      );
+  }
+  return {
+    identity: {
+      start: idStart,
+      increment: idIncrement,
+      ...(source === "sql" && (tableQuoted !== undefined || columnQuoted !== undefined)
+        ? {
+            sequenceTableName: tableQuoted === true ? tableName : tableName.toLowerCase(),
+            sequenceColumnName: columnQuoted === true ? front.name : front.name.toLowerCase(),
+          }
+        : {}),
+    },
+    ...(source === "schema" ? { autoIncrement: true as const } : {}),
+    ...(alwaysIdentity(front.defaultValue) ? { identityAlways: true as const } : {}),
+  };
+}
+
 /** A table definition as the next catalog's `TableInput`. */
 export function tableInput(
   definition: TableDefinition,
   catalog: CatalogView,
   source: "sql" | "schema",
+  quotedIdentifiers?: readonly boolean[],
 ): TableInput {
   if (source === "schema")
     for (const name of [
@@ -256,22 +323,15 @@ export function tableInput(
       ...(definition.uniqueConstraints ?? []).map((constraint) => constraint.name),
     ])
       schemaName(name);
-  const columns = definition.columns.map((raw) => {
+  const columns = definition.columns.map((raw, colIndex) => {
     const front = source === "schema" ? withSchemaWidths(raw) : raw;
     const { type, declared } = declaredColumnType(
       front,
       `${definition.name}.${front.name}`,
       catalog,
     );
-    if (
-      source === "sql" &&
-      front.defaultValue?.kind === "autoincrement" &&
-      type.kind !== "int32" &&
-      type.kind !== "int64"
-    )
-      throw new PlanningError("identity column type must be smallint, integer, or bigint", "22023");
     if (source === "schema" && front.defaultValue !== undefined)
-      validateColumnDefault(
+      validateSchemaColumnDefault(
         {
           ...front,
           nullable: front.nullable === true,
@@ -284,39 +344,14 @@ export function tableInput(
       );
     const namedType = type.kind === "enum" ? catalog.typeByName(type.name) : undefined;
     const defaultSource = defaultSourceOf(front.defaultValue);
-    const idOpts = parseIdentityOptionsText(identityOptionsText(front.defaultValue));
-    const idIncrement = idOpts?.increment ?? 1n;
-    const idStart = idOpts?.start ?? (idIncrement > 0n ? 1n : -1n);
-    if (front.defaultValue?.kind === "autoincrement" && idIncrement === 0n)
-      throw new PlanningError("INCREMENT must not be zero", "22023");
-    if (front.defaultValue?.kind === "autoincrement" && idOpts !== undefined) {
-      const INT64_MIN = -(1n << 63n);
-      const INT64_MAX = (1n << 63n) - 1n;
-      if (
-        (idOpts.start !== undefined && (idOpts.start < INT64_MIN || idOpts.start > INT64_MAX)) ||
-        (idOpts.increment !== undefined &&
-          (idOpts.increment < INT64_MIN || idOpts.increment > INT64_MAX))
-      )
-        throw new PlanningError("bigint out of range", "22003");
-      const bounds =
-        type.kind === "int32"
-          ? type.bits === 16
-            ? { min: -32768n, max: 32767n }
-            : { min: -2147483648n, max: 2147483647n }
-          : { min: -(1n << 63n), max: (1n << 63n) - 1n };
-      const min = idIncrement > 0n ? 1n : bounds.min;
-      const max = idIncrement > 0n ? bounds.max : -1n;
-      if (idStart < min)
-        throw new PlanningError(
-          `START value (${String(idStart)}) cannot be less than MINVALUE (${String(min)})`,
-          "22023",
-        );
-      if (idStart > max)
-        throw new PlanningError(
-          `START value (${String(idStart)}) cannot be greater than MAXVALUE (${String(max)})`,
-          "22023",
-        );
-    }
+    const identitySpec = identityColumnSpec(
+      front,
+      type,
+      source,
+      definition.name,
+      quotedIdentifiers?.[0],
+      quotedIdentifiers?.[colIndex + 1],
+    );
     return {
       name: front.name,
       type,
@@ -328,13 +363,7 @@ export function tableInput(
       identitySequence: null,
       missing: missingValue(front, type, catalog),
       ...backfillMetadata(front.backfill, type),
-      ...(front.defaultValue?.kind === "autoincrement"
-        ? { identity: { start: idStart, increment: idIncrement } }
-        : {}),
-      ...(source === "schema" && front.defaultValue?.kind === "autoincrement"
-        ? { autoIncrement: true as const }
-        : {}),
-      ...(alwaysIdentity(front.defaultValue) ? { identityAlways: true as const } : {}),
+      ...identitySpec,
       ...(namedType === undefined ? {} : { typeId: namedType.id }),
       ...(front.enumValues === undefined ? {} : { allowedValues: front.enumValues }),
     };
@@ -795,7 +824,12 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       return {
         change: {
           kind: "createTable",
-          table: tableInput(tableDefinition(statement), catalog, "sql"),
+          table: tableInput(
+            tableDefinition(statement),
+            catalog,
+            "sql",
+            identifierSource(statement)?.quoted,
+          ),
         },
         followUp: null,
       };
@@ -819,6 +853,8 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       const { columns, input } = currentInput(table);
       const namedType = type.kind === "enum" ? catalog.typeByName(type.name) : undefined;
       const defaultSource = defaultSourceOf(front.defaultValue);
+      const quoted = identifierSource(statement)?.quoted;
+      const identitySpec = identityColumnSpec(front, type, "sql", table.name, true, quoted?.[1]);
       const added = {
         name: front.name,
         type,
@@ -828,6 +864,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         ...(defaultSource === undefined ? {} : { defaultSource }),
         generatedSql: null,
         identitySequence: null,
+        ...identitySpec,
         ...backfillMetadata(front.backfill, type),
         ...(namedType === undefined ? {} : { typeId: namedType.id }),
       };
@@ -1379,14 +1416,13 @@ function lowerDropTrigger(
   },
 ): DdlResult {
   if (options.table !== undefined) {
-    // 1.0 CREATE TABLE / CREATE TRIGGER store table names with exact spelling; try exact match
-    // first, falling back to lowercase only for unquoted ON table names.
+    const tableName = options.tableQuoted === true ? options.table : options.table.toLowerCase();
     const table =
-      catalog.tableByName(options.table) ??
-      (options.tableQuoted === true ? undefined : catalog.tableByName(options.table.toLowerCase()));
+      catalog.tableByName(tableName) ??
+      (options.tableQuoted === true ? undefined : catalog.tableByName(options.table));
     if (!table) {
       if (options.ifExists === true) return NO_OP;
-      throw new PlanningError(`relation "${options.table}" does not exist`, "42P01");
+      throw new PlanningError(`relation "${tableName}" does not exist`, "42P01");
     }
     const trigger = catalog.triggers.find((t) => t.name === options.name && t.tableId === table.id);
     if (!trigger) {
@@ -1434,19 +1470,18 @@ export function tryLowerNativeDdl(
     if (colTok?.kind !== "ident")
       throw new PlanningError("Expected column name after ALTER COLUMN", "42601");
     idx += 1;
+    const tableName = tableTok.quoted ? tableTok.text : tableTok.text.toLowerCase();
     const table =
-      catalog.tableByName(tableTok.text) ??
-      (tableTok.quoted ? undefined : catalog.tableByName(tableTok.text.toLowerCase()));
-    if (!table) throw new PlanningError(`Table ${tableTok.text} does not exist`, "42P01");
-    const colName = colTok.quoted ? colTok.text : colTok.text;
+      catalog.tableByName(tableName) ??
+      (tableTok.quoted ? undefined : catalog.tableByName(tableTok.text));
+    if (!table) throw new PlanningError(`Table ${tableName} does not exist`, "42P01");
+    const colName = colTok.quoted ? colTok.text : colTok.text.toLowerCase();
     const target =
       table.columns.find((column) => column.name === colName) ??
-      (colTok.quoted
-        ? undefined
-        : table.columns.find((column) => column.name === colName.toLowerCase()));
+      (colTok.quoted ? undefined : table.columns.find((column) => column.name === colTok.text));
     if (target === undefined)
       throw new PlanningError(
-        `column "${colTok.text}" of relation "${table.name}" does not exist`,
+        `column "${colName}" of relation "${table.name}" does not exist`,
         "42703",
       );
     const { columns, input } = currentInput(table);
@@ -1713,4 +1748,67 @@ export function tryLowerNativeDdl(
   }
 
   return null;
+}
+
+function validateSchemaColumnDefault(
+  column: {
+    name: string;
+    type: SimpleDataType;
+    integer?: true;
+    sqlDomain?: SqlDomain;
+    nullable: boolean;
+    isUniqueKey: boolean;
+    enumValues?: readonly string[];
+  },
+  defaultValue: ColumnDefault,
+): void {
+  switch (defaultValue.kind) {
+    case "autoincrement":
+      if (column.type !== "number")
+        throw new TypeError(`Auto-increment requires a number column: ${column.name}`);
+      if (!column.isUniqueKey)
+        throw new TypeError(`Auto-increment requires the unique key column: ${column.name}`);
+      return;
+    case "expression":
+      if (
+        typeof defaultValue.sql !== "string" ||
+        defaultValue.sql.length === 0 ||
+        defaultValue.sql.trim() !== defaultValue.sql
+      )
+        throw new TypeError(`Default SQL must be a trimmed non-empty expression: ${column.name}`);
+      return;
+    case "literal": {
+      const value = defaultValue.value;
+      const numericDomain = column.sqlDomain?.kind === "numeric";
+      const correctType =
+        column.type === "datetime"
+          ? value instanceof Date && Number.isFinite(dateMilliseconds(value))
+          : numericDomain
+            ? typeof value === "number" || typeof value === "string"
+            : typeof value === column.type;
+      if (!correctType)
+        throw new TypeError(`Default literal must be a ${column.type}: ${column.name}`);
+      if (typeof value === "number" && !Number.isFinite(value))
+        throw new TypeError(`Default literal must be finite: ${column.name}`);
+      if (column.integer === true && !Number.isSafeInteger(value))
+        throw new TypeError(`Default literal must be a safe integer: ${column.name}`);
+      if (
+        column.enumValues !== undefined &&
+        typeof value === "string" &&
+        !column.enumValues.includes(value)
+      )
+        throw new TypeError(`Default must be one of the enum values: ${column.name}`);
+      if (
+        column.sqlDomain?.kind === "enum" &&
+        typeof value === "string" &&
+        !column.sqlDomain.values.includes(value)
+      )
+        throw new TypeError(`Default must be one of the enum values: ${column.name}`);
+      return;
+    }
+    default:
+      throw new TypeError(
+        `Unknown default kind: ${String((defaultValue as { kind?: unknown }).kind)}`,
+      );
+  }
 }

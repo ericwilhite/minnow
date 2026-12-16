@@ -12,11 +12,13 @@ describe("sqlLiteral", () => {
     expect(sqlLiteral("", "string")).toBe("''");
   });
 
-  it("writes numbers, and refuses the ones SQL has no spelling for", () => {
+  it("writes finite and non-finite numbers, and refuses non-numeric strings", () => {
     expect(sqlLiteral(42, "number")).toBe("42");
     expect(sqlLiteral(-0.5, "number")).toBe("-0.5");
-    expect(() => sqlLiteral(Number.NaN, "number")).toThrow(TypeError);
-    expect(() => sqlLiteral(Number.POSITIVE_INFINITY, "number")).toThrow(TypeError);
+    expect(sqlLiteral(-0, "number")).toBe("'-0'::double precision");
+    expect(sqlLiteral(Number.NaN, "number")).toBe("'NaN'::double precision");
+    expect(sqlLiteral(Number.POSITIVE_INFINITY, "number")).toBe("'Infinity'::double precision");
+    expect(sqlLiteral(Number.NEGATIVE_INFINITY, "number")).toBe("'-Infinity'::double precision");
     expect(() => sqlLiteral("twelve", "number")).toThrow(TypeError);
   });
 
@@ -58,13 +60,16 @@ describe("sqlLiteral", () => {
 });
 
 describe("sqlIdentifier", () => {
-  it("leaves a bare identifier alone, keywords included", () => {
-    for (const name of ["people", "case", "NOT", "null", "_x1", "order"]) {
+  it("leaves a bare lowercase non-keyword identifier alone", () => {
+    for (const name of ["people", "_x1", "order_items"]) {
       expect(sqlIdentifier(name)).toBe(name);
     }
   });
 
-  it("quotes anything else, doubling quotes inside", () => {
+  it("quotes keywords, uppercase/camelCase names, and special characters", () => {
+    for (const name of ["case", "NOT", "null", "order", "select", "user", "camelCase"]) {
+      expect(sqlIdentifier(name)).toBe(`"${name}"`);
+    }
     expect(sqlIdentifier("order date")).toBe('"order date"');
     expect(sqlIdentifier("a-b")).toBe('"a-b"');
     expect(sqlIdentifier('quo"te')).toBe('"quo""te"');
@@ -78,8 +83,8 @@ describe("sqlIdentifier", () => {
 });
 
 describe("sqlColumn", () => {
-  it("qualifies, so a keyword-named column still parses in WHERE", () => {
-    expect(sqlColumn("people", "when")).toBe("people.when");
+  it("qualifies and quotes keyword-named columns", () => {
+    expect(sqlColumn("people", "when")).toBe('people."when"');
   });
 
   it("quotes either side when it has to", () => {

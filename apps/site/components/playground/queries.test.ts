@@ -1,21 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { MinnowDatabase } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { retailBatches, retailDefinition } from "../../lib/dataset/retail";
 import { sampleQueries } from "./queries";
 
-/**
- * Every query the playground offers, run against the dataset the playground builds. A chip that
- * errors is the worst thing this site can do — the reader clicked it to see the engine work — so
- * these run for real rather than being checked for syntax.
- */
-
-/** The smallest scale that still fills every table: enough for the queries, quick to build. */
 async function build(): Promise<MinnowDatabase> {
-  const database = new MinnowDatabase(new MemoryBlockStore());
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
   await database.migrate(retailDefinition);
   for (const batch of retailBatches({ scale: 0.05 })) {
-    await database.insertBatch(batch.table, batch.rows);
+    await database.insert(batch.table, batch.rows);
   }
   return database;
 }
@@ -37,8 +30,8 @@ describe("playground sample queries", () => {
     for (const query of sampleQueries) {
       const started = performance.now();
       try {
-        const result = await database.query(query.sql, { memoize: false });
-        if (result.rows.length === 0) empty.push(query.id);
+        const result = await database.query(query.sql);
+        if (result.rowCount === 0) empty.push(query.id);
       } catch (error) {
         failures.push(`${query.id}: ${error instanceof Error ? error.message : String(error)}`);
         continue;

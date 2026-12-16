@@ -1,4 +1,4 @@
 {
   "title": "Reference",
-  "pages": ["api", "extending", "architecture", "testing", "versioning", "support", "agents"]
+  "pages": ["api", "architecture", "extending", "versioning", "agents"]
 }

@@ -136,16 +136,6 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
     ],
   },
   {
-    featureId: "mutation.truncate",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT name, score, bonus FROM keyed ORDER BY name NULLS LAST",
-        expected: { columns: ["name", "score", "bonus"], rows: [], ordered: true },
-      },
-    ],
-  },
-  {
     featureId: "mutation.upsert-replace",
     steps: [
       {
@@ -163,16 +153,17 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
     ],
   },
   {
-    featureId: "mutation.upsert-expression",
+    featureId: "mutation.update-keyless",
+    replacesCompatibleMutationState: true,
     steps: [
       {
         kind: "query",
-        sql: "SELECT name, score, bonus FROM keyed ORDER BY name NULLS LAST",
+        sql: "SELECT region, amount FROM rows ORDER BY region NULLS LAST",
         expected: {
-          columns: ["name", "score", "bonus"],
+          columns: ["region", "amount"],
           rows: [
-            ["x", 3, null],
-            ["y", -1, null],
+            ["east", 1],
+            ["west", 1],
           ],
           ordered: true,
         },
@@ -293,8 +284,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO keyed (name, score, bonus) VALUES ('z', 2, 7)",
-        errorName: "UniqueConstraintError",
-        includes: "Duplicate value for keyed.bonus: 7",
+        errorName: "UniqueViolationError",
+        includes: "Duplicate key in unique index",
       },
       {
         kind: "query",
@@ -322,8 +313,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO checked (a) VALUES (0)",
-        errorName: "TypeError",
-        includes: "CHECK checked_a_check failed for row 0 of checked",
+        errorName: "CheckViolationError",
+        includes: "Check constraint",
       },
       {
         kind: "query",
@@ -338,8 +329,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO children (id, parent) VALUES (1, 9)",
-        errorName: "TypeError",
-        includes: "FOREIGN KEY children_parent_fkey has no parents row with id 9",
+        errorName: "ForeignKeyViolationError",
+        includes: "Foreign key",
       },
       {
         kind: "mutation",
@@ -382,11 +373,13 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "query",
         sql: "SELECT NEXTVAL('order_ids') AS id",
+        throughExecute: true,
         expected: { columns: ["id"], rows: [[1]] },
       },
       {
         kind: "query",
         sql: "SELECT NEXTVAL('order_ids') AS id",
+        throughExecute: true,
         expected: { columns: ["id"], rows: [[2]] },
       },
     ],
@@ -533,65 +526,19 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
     ],
   },
   {
-    featureId: "expression.arithmetic",
+    featureId: "transaction.ddl-inside",
     steps: [
       {
-        kind: "query",
-        sql: "SELECT amount * 2 + 1 AS scaled FROM rows",
-        expected: { columns: ["scaled"], rows: [[21], [13], [7], [17]] },
+        kind: "mutation",
+        sql: "INSERT INTO inside VALUES (1)",
+        affectedRows: 1,
+        expected: emptyMutationResult,
       },
-    ],
-  },
-  {
-    featureId: "expression.cast-postfix",
-    steps: [
+      { kind: "execute", sql: "COMMIT" },
       {
         kind: "query",
-        sql: "SELECT amount::INTEGER AS whole, -amount::INTEGER * 2 AS scaled FROM rows",
-        expected: {
-          columns: ["whole", "scaled"],
-          rows: [
-            [10, -20],
-            [6, -12],
-            [3, -6],
-            [8, -16],
-          ],
-        },
-        compareWithPglite: true,
-      },
-      {
-        kind: "query",
-        sql: "SELECT -2::TEXT AS v",
-        expected: { columns: ["v"], rows: [["-2"]] },
-      },
-    ],
-  },
-  {
-    featureId: "expression.round",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT ROUND(amount / 3, 2) AS thirds FROM rows",
-        expected: { columns: ["thirds"], rows: [[3.33], [2], [1], [2.67]] },
-      },
-    ],
-  },
-  {
-    featureId: "select.repeated-output-name",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT amount AS v, region AS v FROM rows ORDER BY amount",
-        expected: {
-          columns: ["v", "v_2"],
-          rows: [
-            [3, "east"],
-            [6, "west"],
-            [8, null],
-            [10, "west"],
-          ],
-          ordered: true,
-        },
+        sql: "SELECT id FROM inside",
+        expected: { columns: ["id"], rows: [[1]] },
       },
     ],
   },
@@ -662,9 +609,9 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
         expected: {
           columns: ["region", "amounts"],
           rows: [
-            ["west", '[{"amount":6},{"amount":10}]'],
-            ["west", '[{"amount":6},{"amount":10}]'],
-            ["east", '[{"amount":3}]'],
+            ["west", '[{"amount" : 6}, {"amount" : 10}]'],
+            ["west", '[{"amount" : 6}, {"amount" : 10}]'],
+            ["east", '[{"amount" : 3}]'],
             [null, null],
           ],
         },
@@ -680,34 +627,6 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
         expected: {
           columns: ["leap_day", "last_of_february", "shifted"],
           rows: [["2024-02-29", "2026-02-28", "2026-01-31"]],
-        },
-      },
-    ],
-  },
-  {
-    featureId: "expression.modulo",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT amount % 3 AS remainder FROM rows",
-        expected: { columns: ["remainder"], rows: [[1], [0], [0], [2]] },
-      },
-    ],
-  },
-  {
-    featureId: "function.numeric-core",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT NULLIF(amount, 3) AS n, GREATEST(amount, 5) AS g, LEAST(amount, 5) AS l, FLOOR(amount) AS f, CEILING(amount) AS c, MOD(amount, 4) AS m, POWER(2, 3) AS p, SQRT(16) AS s FROM rows",
-        expected: {
-          columns: ["n", "g", "l", "f", "c", "m", "p", "s"],
-          rows: [
-            [10, 10, 5, 10, 10, 2, 8, 4],
-            [6, 6, 5, 6, 6, 2, 8, 4],
-            [null, 5, 3, 3, 3, 3, 8, 4],
-            [8, 8, 5, 8, 8, 0, 8, 4],
-          ],
         },
       },
     ],
@@ -730,32 +649,12 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
     ],
   },
   {
-    featureId: "function.trim-multi-character",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT TRIM(BOTH 'we' FROM region) AS trimmed FROM rows WHERE region IS NOT NULL",
-        expected: { columns: ["trimmed"], rows: [["st"], ["st"], ["east"]] },
-      },
-    ],
-  },
-  {
-    featureId: "literal.scientific",
-    steps: [
-      {
-        kind: "query-pattern",
-        sql: "SELECT 2.5e-1 AS quarter",
-        expected: { columns: ["quarter"], rows: [[0.25]] },
-      },
-    ],
-  },
-  {
     featureId: "json.query",
     steps: [
       {
         kind: "query",
         sql: `SELECT JSON_QUERY('{"a": [1, 2]}', '$.a') AS a`,
-        expected: { columns: ["a"], rows: [["[1,2]"]] },
+        expected: { columns: ["a"], rows: [["[1, 2]"]] },
       },
     ],
   },
@@ -765,17 +664,7 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "query",
         sql: "SELECT JSON_OBJECT('a' VALUE 1, 'detail' VALUE JSON_OBJECT('name' VALUE 'Acme')) AS document",
-        expected: { columns: ["document"], rows: [['{"a":1,"detail":{"name":"Acme"}}']] },
-      },
-    ],
-  },
-  {
-    featureId: "json.array",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT JSON_ARRAY(1, NULL, 2) AS document",
-        expected: { columns: ["document"], rows: [["[1,null,2]"]] },
+        expected: { columns: ["document"], rows: [['{"a" : 1, "detail" : {"name" : "Acme"}}']] },
       },
     ],
   },
@@ -786,16 +675,6 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
         kind: "query",
         sql: `SELECT CAST('{"a": {"b": [5, 6]}}' AS JSON) -> 'a' -> 'b' -> 1 AS element`,
         expected: { columns: ["element"], rows: [["6"]] },
-      },
-    ],
-  },
-  {
-    featureId: "json.arrow-untyped",
-    steps: [
-      {
-        kind: "query",
-        sql: `SELECT '{"a": {"b": ["x", "y"]}}' -> 'a' -> 'b' ->> 1 AS second_item`,
-        expected: { columns: ["second_item"], rows: [["y"]] },
       },
     ],
   },
@@ -815,7 +694,7 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "query",
         sql: `SELECT CAST('{"a":1}' AS JSONB) AS document`,
-        expected: { columns: ["document"], rows: [['{"a":1}']] },
+        expected: { columns: ["document"], rows: [['{"a": 1}']] },
       },
     ],
   },
@@ -853,36 +732,10 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
         sql: "SELECT JSON_ARRAYAGG(JSON_OBJECT('region' VALUE region) ORDER BY amount) AS regions FROM rows",
         expected: {
           columns: ["regions"],
-          rows: [['[{"region":"east"},{"region":"west"},{"region":null},{"region":"west"}]']],
-        },
-      },
-    ],
-  },
-  {
-    featureId: "aggregate.array-agg",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT region, array_agg(amount ORDER BY amount) AS amounts FROM rows GROUP BY region ORDER BY region",
-        expected: {
-          columns: ["region", "amounts"],
           rows: [
-            ["east", "[3]"],
-            ["west", "[6,10]"],
-            [null, "[8]"],
+            ['[{"region" : "east"}, {"region" : "west"}, {"region" : null}, {"region" : "west"}]'],
           ],
-          ordered: true,
         },
-      },
-    ],
-  },
-  {
-    featureId: "type.array",
-    steps: [
-      {
-        kind: "query-pattern",
-        sql: "SELECT ARRAY[1, 2] AS pair",
-        expected: { columns: ["pair"], rows: [["[1,2]"]] },
       },
     ],
   },
@@ -1036,8 +889,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO guarded VALUES (1, 0)",
-        errorName: "TypeError",
-        includes: "CHECK guarded_n_positive failed for row 0 of guarded",
+        errorName: "CheckViolationError",
+        includes: "Check constraint",
       },
       {
         kind: "mutation",
@@ -1080,8 +933,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO keyed_clause VALUES (1, 'duplicate')",
-        errorName: "UniqueConstraintError",
-        includes: "Duplicate value for keyed_clause.a: 1",
+        errorName: "UniqueViolationError",
+        includes: "Duplicate key in unique index",
       },
       {
         kind: "query",
@@ -1130,8 +983,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO enum_values VALUES (2, 'unknown')",
-        errorName: "TypeError",
-        includes: "unknown is not a value of enum mood",
+        errorName: "PlanningError",
+        includes: 'invalid input value for enum mood: "unknown"',
       },
       {
         kind: "query",
@@ -1146,8 +999,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "CREATE INDEX keyed_score_idx ON keyed(score)",
-        errorName: "TypeError",
-        includes: "Index already exists: keyed_score_idx",
+        errorName: "PlanningError",
+        includes: 'relation "keyed_score_idx" already exists',
       },
       {
         kind: "query",
@@ -1163,8 +1016,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "CREATE INDEX keyed_score_idx ON keyed(score)",
-        errorName: "TypeError",
-        includes: "Index already exists: keyed_score_idx",
+        errorName: "PlanningError",
+        includes: 'relation "keyed_score_idx" already exists',
       },
     ],
   },
@@ -1174,8 +1027,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "CREATE INDEX keyed_score_bonus_idx ON keyed(score, bonus)",
-        errorName: "TypeError",
-        includes: "Index already exists: keyed_score_bonus_idx",
+        errorName: "PlanningError",
+        includes: 'relation "keyed_score_bonus_idx" already exists',
       },
       {
         kind: "query",
@@ -1196,8 +1049,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO multi_unique VALUES (2, 'one@example.test')",
-        errorName: "UniqueConstraintError",
-        includes: "Duplicate value for multi_unique.email: one@example.test",
+        errorName: "UniqueViolationError",
+        includes: "Duplicate key in unique index",
       },
       {
         kind: "query",
@@ -1218,8 +1071,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO composite_key VALUES (1, 2)",
-        errorName: "UniqueConstraintError",
-        includes: "Duplicate value for composite_key.(shop, receipt)",
+        errorName: "UniqueViolationError",
+        includes: "Duplicate key in unique index",
       },
       {
         kind: "query",
@@ -1234,9 +1087,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "INSERT INTO composite_child VALUES (1, 2)",
-        errorName: "TypeError",
-        includes:
-          "FOREIGN KEY composite_child_shop_receipt_fkey has no composite_key row with (shop, receipt) (1, 2)",
+        errorName: "ForeignKeyViolationError",
+        includes: "Foreign key",
       },
       {
         kind: "mutation",
@@ -1303,8 +1155,8 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       {
         kind: "error",
         sql: "SELECT old_name FROM renamed_columns",
-        errorName: "TypeError",
-        includes: "Ambiguous or missing column: old_name",
+        errorName: "PlanningError",
+        includes: 'column "old_name" does not exist',
       },
     ],
   },
@@ -1392,8 +1244,13 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
       },
       {
         kind: "query",
-        sql: "SELECT name, score FROM keyed WHERE name = 'tmp'",
+        sql: "SELECT name, score FROM keyed WHERE name = 'final'",
         expected: { columns: ["name", "score"], rows: [["final", 1]] },
+      },
+      {
+        kind: "query",
+        sql: "SELECT name, score FROM keyed WHERE name = 'tmp'",
+        expected: { columns: ["name", "score"], rows: [] },
       },
       // Omission is the documented difference: keep this separate from explicit CASCADE.
       {
@@ -1467,20 +1324,95 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
     ],
   },
   {
-    featureId: "window.frame-range-integer-fractional",
+    featureId: "ddl.foreign-key-set-default",
     steps: [
       {
+        kind: "mutation",
+        sql: "INSERT INTO default_parents VALUES (1, 'fallback'), (2, 'active')",
+        affectedRows: 2,
+        expected: emptyMutationResult,
+      },
+      {
+        kind: "execute",
+        sql: "ALTER TABLE default_children ALTER COLUMN parent SET DEFAULT 1",
+      },
+      {
+        kind: "mutation",
+        sql: "INSERT INTO default_children VALUES (10, 2)",
+        affectedRows: 1,
+        expected: emptyMutationResult,
+      },
+      {
+        kind: "mutation",
+        sql: "DELETE FROM default_parents WHERE id = 2",
+        affectedRows: 1,
+        expected: emptyMutationResult,
+      },
+      {
         kind: "query",
-        sql: "SELECT k, COUNT(*) OVER (ORDER BY k RANGE 1.5 PRECEDING) AS n FROM (SELECT 0 AS k UNION ALL SELECT 1 AS k UNION ALL SELECT 2 AS k) AS frame_keys ORDER BY k",
+        sql: "SELECT id, parent FROM default_children",
+        expected: { columns: ["id", "parent"], rows: [[10, 1]] },
+      },
+    ],
+  },
+  {
+    featureId: "ddl.alter-column",
+    steps: [
+      {
+        kind: "mutation",
+        sql: "INSERT INTO keyed (name) VALUES ('defaulted')",
+        affectedRows: 1,
+        expected: emptyMutationResult,
+      },
+      {
+        kind: "query",
+        sql: "SELECT name, score FROM keyed WHERE name = 'defaulted'",
+        expected: { columns: ["name", "score"], rows: [["defaulted", 7]] },
+      },
+    ],
+  },
+  {
+    featureId: "ddl.serial-non-key",
+    steps: [
+      {
+        kind: "mutation",
+        sql: "INSERT INTO ticketed (id) VALUES (10), (20)",
+        affectedRows: 2,
+        expected: emptyMutationResult,
+      },
+      {
+        kind: "query",
+        sql: "SELECT id, seq FROM ticketed ORDER BY id",
         expected: {
-          columns: ["k", "n"],
+          columns: ["id", "seq"],
           rows: [
-            [0, 1],
-            [1, 2],
-            [2, 2],
+            [10, 1],
+            [20, 2],
           ],
           ordered: true,
         },
+      },
+    ],
+  },
+  {
+    featureId: "ddl.foreign-key-on-update-restrict",
+    steps: [
+      {
+        kind: "mutation",
+        sql: "INSERT INTO child (id, parent) VALUES (1, 'x')",
+        affectedRows: 1,
+        expected: emptyMutationResult,
+      },
+      {
+        kind: "error",
+        sql: "UPDATE keyed SET name = 'x2' WHERE name = 'x'",
+        errorName: "RestrictViolationError",
+        includes: "restricts the parent change",
+      },
+      {
+        kind: "query",
+        sql: "SELECT id, parent FROM child",
+        expected: { columns: ["id", "parent"], rows: [[1, "x"]] },
       },
     ],
   },

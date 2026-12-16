@@ -1,7 +1,7 @@
 /** Public schema introspection over stable native identities, shared by migration planning. */
 import type { Catalog as SchemaCatalog, CatalogColumn } from "../../engine/catalog.js";
 import type { ColumnDefault } from "../../storage/types.js";
-import { compileDefaultExpression, compileWithDeclaredTypes } from "../../engine/query.js";
+import { compileNativeDefaultExpression, compileWithDeclaredTypes } from "../../engine/query.js";
 import type { CatalogView, ColumnDef } from "../access/catalog.js";
 import { readDefaultLiteral } from "../access/catalog-default-source.js";
 import { INT64_MAX, INT64_MIN } from "../types.js";
@@ -119,7 +119,7 @@ function defaultOf(column: ColumnDef): {
     if (bytes !== undefined) return { nativeDefault: bytes };
   }
   const expression = compileWithDeclaredTypes(() =>
-    compileDefaultExpression(column.defaultSql ?? "NULL"),
+    compileNativeDefaultExpression(column.defaultSql ?? "NULL"),
   );
   if (
     expression.kind === "literal" &&

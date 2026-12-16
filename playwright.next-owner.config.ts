@@ -15,7 +15,7 @@ export default defineConfig({
   testDir: "./packages/core/browser-tests",
   testMatch: /next-owner.*\.spec\.ts$/u,
   webServer: {
-    command: `npx vite --config vite.next-owner.config.ts --host 127.0.0.1 --port ${String(port)} --strictPort`,
+    command: `pnpm exec vite --config vite.next-owner.config.ts --host 127.0.0.1 --port ${String(port)} --strictPort`,
     url: `${localUrl(port)}/packages/core/browser/`,
     reuseExistingServer: false,
   },

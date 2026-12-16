@@ -1,0 +1,220 @@
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { MinnowDatabase, column, schema, table } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
+import type { NativeLiveDriver, NativeLiveStore } from "@minnowdb/core/live";
+import { Kysely, sql } from "kysely";
+import { MinnowDialect, createKysely, createKyselyLiveQueries } from "./index.js";
+import { decodedRows } from "./driver.js";
+
+interface DB {
+  items: { id: number; amount: string; payload: string };
+}
+
+describe("kysely P1 audit regressions", () => {
+  it("removes individually closed live stores so live.refresh() succeeds", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const kysely = new Kysely<DB>({ dialect: new MinnowDialect({ driver: db }) });
+    const live = createKyselyLiveQueries({ driver: db, db: kysely });
+    try {
+      await db.execute("CREATE TABLE items (id INT PRIMARY KEY, amount NUMERIC, payload JSONB)");
+      await db.execute("INSERT INTO items VALUES (1, '12.50', '{\"ok\":true}')");
+
+      const s1 = live(kysely.selectFrom("items").selectAll());
+      const s2 = live(kysely.selectFrom("items").select("id"));
+      await s1.close();
+      // Previously, live.refresh() called s1.refresh() and rejected with "Live store is closed".
+      await expect(live.refresh()).resolves.toBeUndefined();
+      await s2.close();
+    } finally {
+      await live.close();
+      await kysely.destroy();
+      await db.close();
+    }
+  });
+
+  it("decodes duplicate column names with the last column's decoder without __proto__ pollution", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const kysely = new Kysely<DB>({
+      dialect: new MinnowDialect({
+        driver: db,
+        resultDecoding: { numeric: "number", json: "parse" },
+      }),
+    });
+    try {
+      const res = await sql<{ x: string; __proto__: unknown }>`
+        SELECT '12.50'::NUMERIC AS x, 'plain-text'::TEXT AS x, '{"polluted":true}'::JSONB AS "__proto__"
+      `.execute(kysely);
+      const row = res.rows[0] as Record<string, unknown>;
+      // Second column `x` is TEXT, so it must NOT be passed through column 0's NUMERIC decoder.
+      expect(row.x).toBe("plain-text");
+      expect(Object.prototype.hasOwnProperty.call(row, "__proto__")).toBe(true);
+      expect((Object.getPrototypeOf(row) as Record<string, unknown>).polluted).toBeUndefined();
+    } finally {
+      await kysely.destroy();
+      await db.close();
+    }
+  });
+
+  it("keeps newly created deduped live stores alive across initial macrotasks when idleTimeoutMs is 0 and rejects subscribe on closed entries before calling inner subscribe", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const kysely = new Kysely<DB>({ dialect: new MinnowDialect({ driver: db }) });
+    const live = createKyselyLiveQueries({
+      driver: db,
+      db: kysely,
+      dedupe: true,
+      idleTimeoutMs: 0,
+    });
+    try {
+      await db.execute("CREATE TABLE items (id INT PRIMARY KEY, amount NUMERIC, payload JSONB)");
+      await db.execute("INSERT INTO items VALUES (1, '12.50', '{\"ok\":true}')");
+
+      const store = live(kysely.selectFrom("items").select("id").orderBy("id"));
+      // Simulate React render -> async commit delay before useSyncExternalStore subscribes.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const unsubscribe = store.subscribe(() => undefined);
+      const deadline = Date.now() + 2_000;
+      while (store.getSnapshot().status !== "ready" && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(store.getSnapshot().status).toBe("ready");
+      expect(store.getSnapshot().rows).toEqual([{ id: 1 }]);
+      unsubscribe();
+
+      // Re-acquiring right after unsubscribe with idleTimeoutMs: 0 also receives the 1 s handoff
+      // grace window so a subsequent consumer can subscribe after async commit delay.
+      const reacquired = live(kysely.selectFrom("items").select("id").orderBy("id"));
+      expect(reacquired).toBe(store);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const unsubscribe2 = reacquired.subscribe(() => undefined);
+      expect(reacquired.getSnapshot().status).toBe("ready");
+      expect(reacquired.getSnapshot().rows).toEqual([{ id: 1 }]);
+      unsubscribe2();
+    } finally {
+      await live.close();
+      await kysely.destroy();
+      await db.close();
+    }
+
+    // Verify subscribing to a closed entry throws BEFORE touching originalSubscribe.
+    const innerSubscribe = vi.fn(() => () => undefined);
+    const mockStore = {
+      getSnapshot: () => ({ status: "loading" as const, rows: [] }),
+      subscribe: innerSubscribe,
+      refresh: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    } as unknown as NativeLiveStore<object>;
+    const mockDriver: NativeLiveDriver = {
+      liveQuery: () => mockStore as never,
+    };
+    const mockLive = createKyselyLiveQueries({
+      driver: mockDriver,
+      dedupe: true,
+      idleTimeoutMs: 0,
+    });
+    const fakeQuery = {
+      compile: () => ({ sql: "SELECT 1", parameters: [], query: { kind: "SelectQueryNode" } }),
+      execute: async () => [],
+    };
+    const wrapped = mockLive(fakeQuery as never);
+    await wrapped.close();
+    expect(() => wrapped.subscribe(() => undefined)).toThrow(/closed/i);
+    expect(innerSubscribe).not.toHaveBeenCalled();
+    await mockLive.close();
+  });
+
+  it("drains in-flight transactions before MinnowKyselyDriver.destroy() resolves", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const kysely = new Kysely<DB>({ dialect: new MinnowDialect({ driver: db }) });
+    try {
+      await db.execute("CREATE TABLE items (id INT PRIMARY KEY, amount NUMERIC, payload JSONB)");
+
+      let txStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        txStarted = resolve;
+      });
+      let txCommitted = false;
+
+      const txPromise = kysely.transaction().execute(async (trx) => {
+        txStarted();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await trx.insertInto("items").values({ id: 1, amount: "10.00", payload: "{}" }).execute();
+        txCommitted = true;
+      });
+
+      await started;
+      await kysely.destroy();
+      expect(txCommitted).toBe(true);
+      await txPromise;
+
+      // Closing the underlying database right after destroy() must not have interrupted the tx.
+      const rows = (await db.query("SELECT id FROM items")).rows();
+      expect(rows).toEqual([{ id: 1 }]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("decodes SUM(BIGINT) to number under resultDecoding: { numeric: 'number' } and matches inferred TS types", async () => {
+    const metricsSchema = schema([
+      table("metrics", {
+        id: column.integer().unique(),
+        big: column.bigint(),
+      }),
+    ]);
+
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await db.migrate(metricsSchema);
+    await db.insert("metrics", [
+      { id: 1, big: 100n },
+      { id: 2, big: 200n },
+    ]);
+
+    const rawDb = createKysely({ driver: db, schema: metricsSchema });
+    const numDb = createKysely({
+      driver: db,
+      schema: metricsSchema,
+      resultDecoding: { numeric: "number" },
+    });
+    try {
+      const rawQuery = rawDb
+        .selectFrom("metrics")
+        .select((eb) => [eb.fn.sum("big").as("total"), eb.fn.avg("big").as("average")]);
+      const rawRows = await rawQuery.execute();
+      expectTypeOf(rawRows).toEqualTypeOf<
+        Array<{ total: bigint | null; average: number | null }>
+      >();
+      expect(rawRows).toEqual([{ total: 300n, average: 150 }]);
+
+      const numQuery = numDb
+        .selectFrom("metrics")
+        .select((eb) => [eb.fn.sum("big").as("total"), eb.fn.avg("big").as("average")]);
+      const numRows = await numQuery.execute();
+      expectTypeOf(numRows).toEqualTypeOf<
+        Array<{ total: number | null; average: number | null }>
+      >();
+      expect(numRows).toEqual([{ total: 300, average: 150 }]);
+      expect(typeof numRows[0]?.total).toBe("number");
+
+      // Huge bigint outside IEEE-754 finite range throws RangeError just like overflowed NUMERIC text.
+      expect(() =>
+        decodedRows(
+          [{ total: 10n ** 400n }],
+          [
+            {
+              name: "total",
+              sqlType: "numeric",
+              nullable: true,
+              type: { kind: "decimal", precision: null, scale: 0 },
+            },
+          ],
+          { numeric: "number" },
+        ),
+      ).toThrow(RangeError);
+    } finally {
+      await rawDb.destroy();
+      await numDb.destroy();
+      await db.close();
+    }
+  });
+});

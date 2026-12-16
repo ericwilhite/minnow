@@ -26,6 +26,7 @@ export function splitStatements(script: string): ScriptStatement[] {
   let start = 0;
   let index = 0;
   let statementHasWord = false;
+  let prevToken = "";
 
   const push = (end: number): void => {
     const raw = script.slice(start, end);
@@ -35,6 +36,7 @@ export function splitStatements(script: string): ScriptStatement[] {
       statements.push({ sql, from: start + leading, to: start + leading + sql.length });
     start = end + 1;
     statementHasWord = false;
+    prevToken = "";
   };
 
   while (index < script.length) {
@@ -47,23 +49,56 @@ export function splitStatements(script: string): ScriptStatement[] {
       continue;
     }
     if (char === "/" && next === "*") {
-      const close = script.indexOf("*/", index + 2);
-      index = close < 0 ? script.length : close + 2;
+      let depth = 1;
+      index += 2;
+      while (index < script.length && depth > 0) {
+        if (script[index] === "/" && script[index + 1] === "*") {
+          depth += 1;
+          index += 2;
+        } else if (script[index] === "*" && script[index + 1] === "/") {
+          depth -= 1;
+          index += 2;
+        } else {
+          index += 1;
+        }
+      }
       continue;
+    }
+    if ((char === "E" || char === "e") && next === "'") {
+      index = skipEscapedString(script, index + 1);
+      statementHasWord = true;
+      prevToken = "";
+      continue;
+    }
+    if (char === "$") {
+      const tagEnd = dollarQuoteTagEnd(script, index);
+      if (tagEnd !== null) {
+        const tag = script.slice(index, tagEnd);
+        const close = script.indexOf(tag, tagEnd);
+        index = close < 0 ? script.length : close + tag.length;
+        statementHasWord = true;
+        prevToken = "";
+        continue;
+      }
     }
     if (char === "'" || char === '"') {
       index = skipQuoted(script, index, char);
       statementHasWord = true;
+      prevToken = "";
       continue;
     }
     if (/[A-Za-z_]/.test(char)) {
       let end = index + 1;
       while (end < script.length && /[A-Za-z0-9_$]/.test(script[end] ?? "")) end += 1;
       const word = script.slice(index, end).toUpperCase();
-      if (word === "CASE") blocks.push("case");
-      else if (word === "BEGIN" && statementHasWord) blocks.push("begin");
-      else if (word === "END") blocks.pop();
+      const isMemberOrAlias = prevToken === "." || prevToken === "AS";
+      if (!isMemberOrAlias) {
+        if (word === "CASE") blocks.push("case");
+        else if (word === "BEGIN" && statementHasWord) blocks.push("begin");
+        else if (word === "END") blocks.pop();
+      }
       statementHasWord = true;
+      prevToken = word;
       index = end;
       continue;
     }
@@ -72,7 +107,10 @@ export function splitStatements(script: string): ScriptStatement[] {
       index += 1;
       continue;
     }
-    if (!/\s/.test(char)) statementHasWord = true;
+    if (!/\s/.test(char)) {
+      statementHasWord = true;
+      prevToken = char;
+    }
     index += 1;
   }
   push(script.length);
@@ -93,6 +131,38 @@ function skipQuoted(text: string, open: number, quote: string): number {
     index += 1;
   }
   return text.length;
+}
+
+/** Past the closing quote of a PostgreSQL `E'...'` string literal, honouring backslash and `''` escapes. */
+function skipEscapedString(text: string, open: number): number {
+  let index = open + 1;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === "\\") {
+      index += 2;
+      continue;
+    }
+    if (ch === "'") {
+      if (text[index + 1] === "'") {
+        index += 2;
+        continue;
+      }
+      return index + 1;
+    }
+    index += 1;
+  }
+  return text.length;
+}
+
+/** End offset (exclusive) of a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`), or null. */
+function dollarQuoteTagEnd(text: string, start: number): number | null {
+  if (text[start] !== "$") return null;
+  const next = text[start + 1] ?? "";
+  if (next === "$") return start + 2;
+  if (!/[A-Za-z_]/.test(next)) return null;
+  let index = start + 2;
+  while (index < text.length && /[A-Za-z0-9_]/.test(text[index] ?? "")) index += 1;
+  return text[index] === "$" ? index + 1 : null;
 }
 
 /**

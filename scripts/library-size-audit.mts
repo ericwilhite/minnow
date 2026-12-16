@@ -37,7 +37,8 @@ const changedBuildInputs = git(
   base,
   head,
   "--",
-  "package-lock.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
   "tsconfig.base.json",
   "packages/*/package.json",
 ).trim();
@@ -53,13 +54,14 @@ const entries: Record<string, BuildOptions> = {
     stdin: {
       contents:
         'export { MinnowDatabase } from "@minnowdb/core"; ' +
-        'export { OpfsBlockStore } from "@minnowdb/core/storage/opfs";',
+        'export { createOpfsBackend } from "@minnowdb/core/storage/opfs";',
       resolveDir: root,
     },
   },
   indexeddb: { entryPoints: ["@minnowdb/core/worker/indexeddb"] },
-  worker: { stdin: { contents: 'import "@minnowdb/core/worker";', resolveDir: root } },
+  worker: { stdin: { contents: 'export * from "@minnowdb/core/worker/auto";', resolveDir: root } },
   client: { stdin: { contents: 'export * from "@minnowdb/core/client";', resolveDir: root } },
+  broker: { stdin: { contents: 'export * from "@minnowdb/core/broker";', resolveDir: root } },
 };
 
 const sources = new Map<string, string>();

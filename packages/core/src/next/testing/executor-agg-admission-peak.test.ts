@@ -4,7 +4,7 @@ import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, AGG_ADMISSION_PEAK_REACH } from "../../testing/reach.js";
-import { taskClock } from "../task.js";
+import { YIELD_INTERVAL_MS, taskClock } from "../task.js";
 import { MAX_BLOB_BYTES } from "../access/space.js";
 import { Governor } from "../memory/governor.js";
 import { StepLoans } from "../memory/step-loans.js";
@@ -86,7 +86,13 @@ it.each(seedsFor("next-agg-admission-peak", [0xb793, 0xb794]))(
                 // One logical millisecond per check keeps real task yields (never disabled),
                 // independent of GC/host pauses. Other pressure/reviewer replays use real time.
                 let tick = 0;
-                mocks.push(vi.spyOn(taskClock, "now").mockImplementation(() => ++tick));
+                const tickStep = YIELD_INTERVAL_MS / 4;
+                mocks.push(
+                  vi.spyOn(taskClock, "now").mockImplementation(() => {
+                    tick += tickStep;
+                    return tick;
+                  }),
+                );
                 taskClock.begin();
                 mocks.push(
                   vi.spyOn(Governor.prototype, "admitGroup").mockImplementation(function (

@@ -54,16 +54,19 @@
 
 Facts about this repository that are easy to get wrong:
 
-- **Pushing runs `npm run check:fast`.** `.githooks/pre-push` (installed by `npm run prepare`,
+- **Always use `pnpm` (never `npm` / `npx`) for workspace installs, scripts, and tooling.** The
+  workspace is managed by `pnpm` (`pnpm-workspace.yaml`, `pnpm-lock.yaml`, `packageManager` in
+  `package.json`). Use `pnpm install`, `pnpm run ...`, and `pnpm exec ...`.
+- **Pushing runs `pnpm run check:fast`.** `.githooks/pre-push` (installed by `pnpm run prepare`,
   via `core.hooksPath`) runs the static checks and only the unit tests your diff can affect, in a
   few minutes; a `next/` engine change reaches most of the suite and takes longer. It checks the
   **working tree**, not the pushed commits: with several sessions sharing this tree, a red gate
   may come from another session's in-flight edits, not yours. `MINNOW_PRE_PUSH=full git push`
-  runs the whole `npm run check` instead. Escape hatch: `git push --no-verify`, only when you know
+  runs the whole `pnpm run check` instead. Escape hatch: `git push --no-verify`, only when you know
   why the gate is red. CI runs only the affected tests on pull requests and the whole gate on
   `main`; `gh workflow run CI --ref <branch>` runs the whole gate on a branch.
 - **`scripts/` is type-checked by its own project, not `tsc -b`.** `scripts/tsconfig.json`
-  (noEmit) covers `scripts/**` and the root vitest/playwright configs, and `npm run typecheck`
+  (noEmit) covers `scripts/**` and the root vitest/playwright configs, and `pnpm run typecheck`
   runs it — plus `packages/core/browser` and `packages/core/browser-tests` — after the package
   build, because scripts import the built declarations in `packages/*/dist`. Running
   `tsc --noEmit -p scripts` before `tsc -b` fails on missing dists. ESLint still runs `scripts/`
@@ -74,14 +77,14 @@ Facts about this repository that are easy to get wrong:
   `packages/core/browser-tests/sql-differential.spec.ts`. Supported entries that differ from
   PostgreSQL also need an independently authored `packages/core/browser/sql-feature-probes.ts`
   probe. Before reporting, run
-  `npm run test:browser:library -- packages/core/browser-tests/sql-differential.spec.ts --project chromium`.
+  `pnpm run test:browser:library packages/core/browser-tests/sql-differential.spec.ts --project chromium`.
   Put the spec before `--project`: Playwright accepts several project names and otherwise treats
   the trailing spec as another project. The fast population test does not replace the browser run.
 - **Root `tsconfig.json` validates zero files.** It is `"files": []` plus project references.
-  `tsc --noEmit -p tsconfig.json` proves nothing; use `npm run typecheck`.
+  `tsc --noEmit -p tsconfig.json` proves nothing; use `pnpm run typecheck`.
 - **`apps/site/public/versions.json` is a hand-maintained input**, not a generated file, even
   though almost everything else in `public/` is generated and gitignored. `scripts/version.mts`
-  reads it as the source of truth; change it only through `npm run version:set`.
+  reads it as the source of truth; change it only through `pnpm run version:set`.
 
 ## Documentation
 
@@ -90,7 +93,7 @@ Facts about this repository that are easy to get wrong:
 - The docs site (`apps/site`) is the single source of truth for all user documentation: guides,
   API reference, and the SQL feature matrix page. Do not create parallel docs directories.
 - Every published package version must appear in `apps/site/content/docs/changelog.mdx`, with its
-  migration and stored-format impact. `npm run version:check` enforces the version entries.
+  migration and stored-format impact. `pnpm run version:check` enforces the version entries.
 - Benchmarks are not published numbers. `/benchmarks` runs the suites live in the visitor's
   browser from `apps/site/bench`, so there are no capture files to regenerate and no results to
   keep in step with the code.
@@ -152,7 +155,7 @@ What the suites do and do not cover:
   also proves the whole editor pipeline offline, so a broken `paths` map or a declaration the
   resolver cannot follow fails in Vitest rather than in a browser. The SQL feature matrix is a
   fixture the engine is tested against, so that page cannot drift. `generate-llms.mjs` fails the
-  build on a component it cannot render as markdown, and `npm run version:check` fails on a
+  build on a component it cannot render as markdown, and `pnpm run version:check` fails on a
   version claim that no longer matches the manifests or changelog.
 - **Not covered.** Every sentence of prose, every capability claim, every number in the README,
   and the rules block. Those are yours to keep true.

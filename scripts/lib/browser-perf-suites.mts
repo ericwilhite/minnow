@@ -258,7 +258,7 @@ async function settleAfterLoad(
     ctx.log(`  minnow maintenance did not settle: ${settled.failure.message}`);
     return -1;
   }
-  // next/ cannot be asked about maintenance; its owner worker runs in this renderer.
+  // Fall back to renderer idle polling when the engine does not expose maintenance stats.
   if (!settled.value.observable) return waitIdle(page, maxMs);
   return Math.round(settled.value.settledMs);
 }

@@ -2934,6 +2934,7 @@ class TupleKeys {
     rows: Uint16Array,
     count: number,
     gids: Int32Array,
+    identity = false,
   ): boolean {
     if (this.#direct === null) return false;
     if (!this.#fit(counts)) return false;
@@ -2941,6 +2942,28 @@ class TupleKeys {
     const shift1 = this.#bits[0] ?? 0,
       shift2 = shift1 + (this.#bits[1] ?? 0);
     if (rows === IDENTITY) {
+      if (identity) {
+        for (let row = 0; row < count; row++) {
+          const x = ac[row] ?? 0,
+            y = bc[row] ?? 0,
+            z = cc[row] ?? 0;
+          const slot = x | (y << shift1) | (z << shift2);
+          let g = (direct[slot] ?? 0) - 1;
+          if (g < 0) {
+            g = this.#reserveGroup(0);
+            const ca = this.columnIds[0],
+              cb = this.columnIds[1],
+              cd = this.columnIds[2];
+            if (!ca || !cb || !cd) throw new Error("Missing dictionary tuple columns");
+            ca[g] = x;
+            cb[g] = y;
+            cd[g] = z;
+            direct[slot] = g + 1;
+          }
+          gids[row] = g;
+        }
+        return true;
+      }
       for (let row = 0; row < count; row++) {
         const x = a[ac[row] ?? 0] ?? 0,
           y = b[bc[row] ?? 0] ?? 0,
@@ -3411,6 +3434,7 @@ export class GroupTable {
           rows === null ? IDENTITY : rows.rows,
           rows === null ? length : rows.count,
           gids,
+          a.dictionaryIsIdentity && b.dictionaryIsIdentity && c.dictionaryIsIdentity,
         )
       ) {
         this.dictionaryRows += rows === null ? length : rows.count;

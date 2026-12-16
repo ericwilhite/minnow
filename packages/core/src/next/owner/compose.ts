@@ -91,6 +91,7 @@ import { PlanningError } from "../lower/errors.js";
 import { nullLiteral } from "../lower/literals.js";
 import { resultColumn } from "../lower/result.js";
 import { createExecutor } from "../exec/create.js";
+import { bindParameter } from "../exec/parameters.js";
 import { compileTableRules } from "../exec/rules.js";
 import { ResultChannel, type ResultFrame, type ResultStream } from "../exec/result.js";
 import type { ChunkReads } from "../exec/scan.js";
@@ -143,7 +144,12 @@ import type {
   StatementPlanner,
   PlannerContext,
 } from "./planner.js";
-import type { TransactionState, WireColumnMeta, WireValue } from "./protocol.js";
+import type {
+  TransactionState,
+  WireColumnMeta,
+  WireUpsertConflictWhere,
+  WireValue,
+} from "./protocol.js";
 
 export interface ComposeOptions {
   readonly snapshots?: OwnerSnapshotOperations;
@@ -1052,7 +1058,13 @@ class ComposedSession implements EngineSession {
 
   constructor(engine: ComposedEngine, generation: number, sessionId: string) {
     this.#engine = engine;
-    this.#sequenceAccess = guardedSequences(engine.writePath.sequences, () => this.#modes.readOnly);
+    const sessionSequences: SequenceAccess = {
+      next: (id, count, out, offset, signal) =>
+        (this.#tx?.sequences ?? engine.writePath.sequences).next(id, count, out, offset, signal),
+      set: (id, value, isCalled, signal) =>
+        (this.#tx?.sequences ?? engine.writePath.sequences).set(id, value, isCalled, signal),
+    };
+    this.#sequenceAccess = guardedSequences(sessionSequences, () => this.#modes.readOnly);
     this.#readSequences = guardedSequences(engine.writePath.sequences, () => true);
     this.ledgerSession = { sessionId, generation };
   }
@@ -1212,7 +1224,10 @@ class ComposedSession implements EngineSession {
       governor: options.governor,
       spill: options.spill,
       queryId: this.#engine.nextQueryId(),
-      sequences: context.queryOnly === true ? this.#readSequences : this.#sequenceAccess,
+      sequences:
+        context.queryOnly === true
+          ? this.#readSequences
+          : guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
       sequenceSession: this.sequences,
       signal: context.signal,
       resultWindowBytes: context.windowBytes,
@@ -1688,7 +1703,11 @@ class ComposedSession implements EngineSession {
         spill: options.spill,
         queryId,
         statementTime: this.#statementTime(),
-        sequences: this.#sequenceAccess,
+        sequences: guardedSequences(
+          tx.sequences ?? this.#engine.writePath.sequences,
+          () => this.#modes.readOnly,
+          context.signal,
+        ),
         sequenceSession: this.sequences,
         returning: "atExecuted",
         ...(batchInput === undefined ? {} : { input: batchInput }),
@@ -2363,6 +2382,7 @@ class ComposedSession implements EngineSession {
       readonly columns: readonly WireInputColumn[];
       readonly rowCount: number;
       readonly ignoreConflicts: boolean;
+      readonly conflictWhere?: WireUpsertConflictWhere | null;
       readonly returning: readonly string[] | null;
     },
     context: RunContext,
@@ -2393,6 +2413,7 @@ class ComposedSession implements EngineSession {
       readonly columns: readonly WireInputColumn[];
       readonly rowCount: number;
       readonly ignoreConflicts: boolean;
+      readonly conflictWhere?: WireUpsertConflictWhere | null;
       readonly returning: readonly string[] | null;
     },
     context: RunContext,
@@ -2427,6 +2448,7 @@ class ComposedSession implements EngineSession {
       readonly columns: readonly WireInputColumn[];
       readonly rowCount: number;
       readonly ignoreConflicts: boolean;
+      readonly conflictWhere?: WireUpsertConflictWhere | null;
       readonly returning: readonly string[] | null;
     },
     catalog: CatalogView,
@@ -2457,6 +2479,20 @@ class ComposedSession implements EngineSession {
             action: "nothing",
             assignments: [],
             where: null,
+          },
+        };
+      } else if (
+        input.op === "upsert" &&
+        input.conflictWhere !== undefined &&
+        input.conflictWhere !== null
+      ) {
+        if (root.onConflict === null)
+          throw new TypeError("Missing ON CONFLICT clause on lowered upsert");
+        root = {
+          ...root,
+          onConflict: {
+            ...root.onConflict,
+            where: resolveBatchConflictWhere(table, input.conflictWhere),
           },
         };
       }
@@ -2591,7 +2627,106 @@ interface BatchWritePayload {
   readonly columns: readonly WireInputColumn[];
   readonly rowCount: number;
   readonly ignoreConflicts: boolean;
+  readonly conflictWhere?: WireUpsertConflictWhere | null;
   readonly returning: readonly string[] | null;
+}
+
+const BATCH_CONFLICT_OPERATORS = new Set<string>(["=", "<>", "<", "<=", ">", ">=", "is", "is not"]);
+
+function isBatchWireValue(value: unknown): value is WireValue {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "bigint" ||
+    typeof value === "string" ||
+    value instanceof Date ||
+    value instanceof Uint8Array
+  )
+    return true;
+  if (Array.isArray(value)) return value.every(isBatchWireValue);
+  return false;
+}
+
+function validateConflictWhere(raw: unknown): void {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    throw new TypeError("Batch write conflictWhere must be an object");
+  const candidate = raw as { column?: unknown; operator?: unknown; value?: unknown };
+  if (typeof candidate.column !== "string" || candidate.column.length === 0)
+    throw new TypeError("Batch write conflictWhere.column must be a non-empty string");
+  if (typeof candidate.operator !== "string" || !BATCH_CONFLICT_OPERATORS.has(candidate.operator))
+    throw new TypeError(`Invalid upsert conflictWhere operator: ${String(candidate.operator)}`);
+  if (!isBatchWireValue(candidate.value))
+    throw new TypeError("Batch write conflictWhere.value must be a valid parameter value");
+  if (
+    (candidate.operator === "is" || candidate.operator === "is not") &&
+    candidate.value !== null &&
+    typeof candidate.value !== "boolean"
+  )
+    throw new TypeError(
+      `Batch write conflictWhere operator "${candidate.operator}" requires null or a boolean value`,
+    );
+}
+
+const LITERAL_BIND_CHARGE = {
+  allocate: () => true,
+  free: () => undefined,
+};
+
+function resolveBatchConflictWhere(
+  table: TableDef,
+  conflictWhere: WireUpsertConflictWhere,
+): ScalarExpr {
+  const pos = table.columns.findIndex((candidate) => candidate.name === conflictWhere.column);
+  const def = table.columns[pos];
+  if (pos < 0 || def === undefined)
+    throw new PlanningError(
+      `column "${conflictWhere.column}" of relation "${table.name}" does not exist`,
+      "42703",
+    );
+  const colExpr: ScalarExpr = { op: "column", index: pos, type: def.type };
+  if (conflictWhere.operator === "is" || conflictWhere.operator === "is not") {
+    if (conflictWhere.value === null) {
+      return {
+        op: "isNull",
+        negated: conflictWhere.operator === "is not",
+        arg: colExpr,
+        type: { kind: "bool" },
+      };
+    }
+    if (typeof conflictWhere.value !== "boolean")
+      throw new TypeError(
+        `Batch write conflictWhere operator "${conflictWhere.operator}" requires null or a boolean value`,
+      );
+    if (def.type.kind !== "bool")
+      throw new PlanningError(
+        `argument of IS ${conflictWhere.value ? "TRUE" : "FALSE"} must be type boolean`,
+        "42804",
+      );
+    const literal: FlatVector = {
+      form: "flat",
+      type: { kind: "bool" },
+      length: 1,
+      validity: null,
+      data: { layout: "bool", values: Uint8Array.of(conflictWhere.value ? 1 : 0) },
+    };
+    return {
+      op: "distinctFrom",
+      negated: conflictWhere.operator === "is",
+      left: colExpr,
+      right: { op: "literal", value: literal, type: { kind: "bool" } },
+      type: { kind: "bool" },
+    };
+  }
+  const literal = bindParameter(def.type, conflictWhere.value, 0, LITERAL_BIND_CHARGE);
+  return {
+    op: "compare",
+    cmp: conflictWhere.operator,
+    left: colExpr,
+    right: { op: "literal", value: literal, type: def.type },
+    collation: null,
+    type: { kind: "bool" },
+  };
 }
 
 function batchWriteCommand(raw: unknown): "INSERT" | "UPDATE" | "DELETE" {
@@ -2624,6 +2759,9 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
     throw new TypeError("Batch write names and columns lengths must match");
   if (typeof input.ignoreConflicts !== "boolean")
     throw new TypeError("Batch write ignoreConflicts must be a boolean");
+  if (input.conflictWhere !== undefined && input.conflictWhere !== null) {
+    validateConflictWhere(input.conflictWhere);
+  }
   if (
     input.returning !== null &&
     (!Array.isArray(input.returning) || input.returning.some((name) => typeof name !== "string"))

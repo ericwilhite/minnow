@@ -8,9 +8,9 @@
  * crash that terminates the worker with a call in flight -- so the same seeded plan that runs
  * in-process over the Node stores runs across real tabs, real workers, and real storage.
  */
-import { MinnowDatabaseClient, type DatabaseWorkerErrorEvent } from "@minnowdb/core/client";
-import type { QueryValue } from "@minnowdb/core";
-import { serializeError, type SerializedError } from "@minnowdb/core/worker-protocol";
+import { MinnowDatabaseClient, type DatabaseWorkerErrorEvent } from "../src/engine/client.js";
+import type { QueryValue } from "../src/index.js";
+import { serializeError, type SerializedError } from "../src/worker-protocol/index.js";
 
 type StoreKind = "indexeddb" | "opfs";
 
@@ -56,7 +56,7 @@ window.addEventListener("unhandledrejection", (event) => {
 });
 
 function spawn(): Worker {
-  return new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  return new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
 }
 
 async function connect(): Promise<MinnowDatabaseClient> {

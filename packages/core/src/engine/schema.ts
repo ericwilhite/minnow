@@ -247,16 +247,18 @@ export interface ColumnBuilder<
     : never;
 }
 
+export type SqlDomainKind = SqlDomain["kind"];
+
 type LegacySchemaValue = boolean | number | string | Date;
 type NativeSchemaValue = bigint | Uint8Array;
-type SchemaValue = LegacySchemaValue | NativeSchemaValue;
+export type SchemaValue = LegacySchemaValue | NativeSchemaValue;
 
 /**
  * Metadata shared by every concrete ColumnBuilder. Schema collections need an existential
  * column type: including fluent methods here would make TValue invariant because those methods
  * both consume and return it. Public inference still retains each concrete builder in TColumns.
  */
-interface AnyColumn {
+export interface AnyColumn {
   readonly kind: "column";
   readonly type: SchemaColumnType;
   readonly isNullable: boolean;
@@ -2075,6 +2077,75 @@ export interface PlanMigrationOptions {
   readonly schemaOwnsDatabase?: boolean;
 }
 
+function isForwardParent(
+  tableName: string,
+  parentTable: string,
+  myOrder: number,
+  newCreationOrder: ReadonlyMap<string, number>,
+): boolean {
+  if (parentTable === tableName) return false;
+  const parentOrder = newCreationOrder.get(parentTable);
+  return parentOrder !== undefined && parentOrder > myOrder;
+}
+
+function withoutForwardForeignKeys(
+  tableDefinition: AnyTable,
+  myOrder: number,
+  newCreationOrder: ReadonlyMap<string, number>,
+): { readonly table: AnyTable; readonly deferred: boolean } {
+  let hasForwardColumnRef = false;
+  for (const columnDefinition of Object.values(tableDefinition.columns)) {
+    if (
+      columnDefinition.reference !== undefined &&
+      isForwardParent(
+        tableDefinition.name,
+        columnDefinition.reference.table,
+        myOrder,
+        newCreationOrder,
+      )
+    ) {
+      hasForwardColumnRef = true;
+      break;
+    }
+  }
+  const hasForwardTableFk = tableDefinition.foreignKeys.some((key) =>
+    isForwardParent(tableDefinition.name, key.references.table, myOrder, newCreationOrder),
+  );
+  if (!hasForwardColumnRef && !hasForwardTableFk) {
+    return { table: tableDefinition, deferred: false };
+  }
+  const columns: Record<string, AnyColumn> = hasForwardColumnRef
+    ? Object.fromEntries(
+        Object.entries(tableDefinition.columns).map(([columnName, columnDefinition]) => {
+          if (
+            columnDefinition.reference !== undefined &&
+            isForwardParent(
+              tableDefinition.name,
+              columnDefinition.reference.table,
+              myOrder,
+              newCreationOrder,
+            )
+          ) {
+            const { reference: _omitted, ...rest } = columnDefinition;
+            void _omitted;
+            return [columnName, rest];
+          }
+          return [columnName, columnDefinition];
+        }),
+      )
+    : tableDefinition.columns;
+  const foreignKeys = hasForwardTableFk
+    ? tableDefinition.foreignKeys.filter(
+        (key) =>
+          !isForwardParent(tableDefinition.name, key.references.table, myOrder, newCreationOrder),
+      )
+    : tableDefinition.foreignKeys;
+  return {
+    table: { ...tableDefinition, columns, foreignKeys },
+    deferred: true,
+  };
+}
+
 export function planMigration(
   catalog: Catalog,
   definition: SchemaDefinition<readonly AnyTable[]>,
@@ -2084,12 +2155,35 @@ export function planMigration(
   const coerceBackfill = opts[coerceMigrationBackfill];
   const nativeHooks = opts[planNativeSchema];
   const steps: MigrationStep[] = [];
+  const deferredForeignKeySteps: MigrationStep[] = [];
   const currentByName = new Map(catalog.tables.map((record) => [record.name, record]));
-  for (const tableDefinition of orderedForCreation(definition.tables)) {
+  const orderedTables = orderedForCreation(definition.tables);
+  const newCreationOrder = new Map<string, number>();
+  for (const tableDefinition of orderedTables) {
+    if (!currentByName.has(tableDefinition.name)) {
+      newCreationOrder.set(tableDefinition.name, newCreationOrder.size);
+    }
+  }
+  const createdTables = new Set<string>();
+  for (const tableDefinition of orderedTables) {
     const record = currentByName.get(tableDefinition.name);
     if (record === undefined) {
-      steps.push({ kind: "create-table", table: tableDefinition });
+      const myOrder = newCreationOrder.get(tableDefinition.name) ?? 0;
+      const { table: creationTable, deferred } = withoutForwardForeignKeys(
+        tableDefinition,
+        myOrder,
+        newCreationOrder,
+      );
+      steps.push({ kind: "create-table", table: creationTable });
       nativeHooks?.onCreateTable(tableDefinition, steps);
+      createdTables.add(tableDefinition.name);
+      if (deferred) {
+        deferredForeignKeySteps.push({
+          kind: "alter-foreign-keys",
+          tableName: tableDefinition.name,
+          foreignKeys: declaredForeignKeys(tableDefinition),
+        });
+      }
       continue;
     }
     const recordColumnsByName = new Map(
@@ -2343,9 +2437,23 @@ export function planMigration(
     ) {
       throw new TypeError(`Primary key order cannot change: ${tableDefinition.name}`);
     }
-    planConstraintChanges(record, tableDefinition, steps);
+    const constraintSteps: MigrationStep[] = [];
+    planConstraintChanges(record, tableDefinition, constraintSteps);
+    for (const constraintStep of constraintSteps) {
+      if (
+        constraintStep.kind === "alter-foreign-keys" &&
+        constraintStep.foreignKeys.some(
+          (key) => newCreationOrder.has(key.parentTable) && !createdTables.has(key.parentTable),
+        )
+      ) {
+        deferredForeignKeySteps.push(constraintStep);
+      } else {
+        steps.push(constraintStep);
+      }
+    }
     indexPlan?.emitCreates();
   }
+  steps.push(...deferredForeignKeySteps);
   if (options.schemaOwnsDatabase === true) {
     const declaredTables = new Set(definition.tables.map(({ name }) => name));
     for (const record of catalog.tables) {

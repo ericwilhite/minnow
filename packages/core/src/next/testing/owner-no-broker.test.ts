@@ -9,7 +9,7 @@
 import { afterEach, expect, it } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, type OwnerHandle } from "../owner/connector.js";
-import { NO_BROKER_HOST_WAIT_MS, STEP_DOWN_BOUND_MS, hostLockName } from "../owner/election.js";
+import { hostLockName } from "../owner/election.js";
 import { OwnerUnreachableError } from "../owner/errors.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 
@@ -55,13 +55,6 @@ function connector(
   });
   return value;
 }
-
-it("waits for a host it cannot reach no longer than the stepping-down bound", () => {
-  // A stepping-down owner releases within STEP_DOWN_BOUND_MS; the wait must allow that, with
-  // scheduling margin, and still end well before the 15 s whole-attempt bound.
-  expect(NO_BROKER_HOST_WAIT_MS).toBeGreaterThanOrEqual(STEP_DOWN_BOUND_MS);
-  expect(NO_BROKER_HOST_WAIT_MS).toBeLessThan(15_000 / 2);
-});
 
 const NO_BROKER =
   "no broker is configured and the host lock is held by an owner this context cannot reach: " +

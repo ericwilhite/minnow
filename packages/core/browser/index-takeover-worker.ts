@@ -2,10 +2,10 @@
 // The worker can be told to park its index build inside a postings chunk write, so the tab is
 // provably mid-build -- its catalog mark, build session, and staged key set durable -- when the
 // test closes it.
-import { MinnowDatabase } from "@minnowdb/core";
-import { IndexedDbBlockStore, type BlockStore } from "@minnowdb/core/storage";
-import { OpfsBlockStore } from "@minnowdb/core/storage/opfs";
-import { serializeError } from "@minnowdb/core/worker-protocol";
+import { MinnowDatabase } from "../src/index.js";
+import { IndexedDbBlockStore, type BlockStore } from "../src/storage/index.js";
+import { OpfsBlockStore } from "../src/storage/opfs/index.js";
+import { serializeError } from "../src/worker-protocol/index.js";
 
 type Request =
   | { id: number; op: "open"; kind: "indexeddb" | "opfs"; name: string; park: boolean }

@@ -302,7 +302,6 @@ export async function exportPass(options: {
   readonly recycle?: boolean;
   readonly ownerAPI?: boolean;
   readonly outputClasses?: boolean;
-  readonly dictionarySizing?: "baseline" | "candidate";
   readonly verifyBytes?: boolean;
   readonly once: boolean;
   readonly readaheadKiB: number;
@@ -348,7 +347,6 @@ export async function exportPass(options: {
     ...(options.recycle ? { recycle: true } : {}),
     ...(options.ownerAPI ? { ownerAPI: true } : {}),
     ...(options.outputClasses === undefined ? {} : { outputClasses: options.outputClasses }),
-    ...(options.dictionarySizing ? { dictionarySizing: options.dictionarySizing } : {}),
     readaheadKiB: options.readaheadKiB,
     ...(options.windowMiB === undefined ? {} : { windowMiB: options.windowMiB }),
     capMiB: options.capMiB,

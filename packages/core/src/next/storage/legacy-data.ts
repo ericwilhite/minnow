@@ -10,10 +10,31 @@ export function isLegacyIndexedDb(stores: readonly string[]): boolean {
 }
 
 /** Missing databases are aborted during creation, so this probe leaves no database behind. */
-export function indexedDbStores(factory: IDBFactory, name: string): Promise<string[] | null> {
+export function indexedDbStores(
+  factory: IDBFactory,
+  name: string,
+  timeoutMs?: number,
+): Promise<string[] | null> {
   return new Promise((resolve, reject) => {
     let missing = false;
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (action: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      action();
+    };
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        finish(() => {
+          reject(new Error(`IndexedDB ${name} probe timed out after ${String(timeoutMs)}ms`));
+        });
+      }, timeoutMs);
+    }
     const request = factory.open(name);
     request.onupgradeneeded = () => {
       missing = true;
@@ -22,20 +43,27 @@ export function indexedDbStores(factory: IDBFactory, name: string): Promise<stri
     request.onsuccess = () => {
       const database = request.result;
       const stores = Array.from(database.objectStoreNames as ArrayLike<string>);
-      database.close(); // Also close a late success after onblocked rejected.
-      if (!settled) resolve(stores);
-      settled = true;
+      database.close(); // Also close a late success after onblocked or timeout rejected.
+      finish(() => {
+        resolve(stores);
+      });
     };
     request.onerror = (event) => {
       if (missing) {
         event.preventDefault();
-        if (!settled) resolve(null);
-      } else if (!settled) reject(request.error ?? new Error(`Cannot inspect IndexedDB ${name}`));
-      settled = true;
+        finish(() => {
+          resolve(null);
+        });
+      } else {
+        finish(() => {
+          reject(request.error ?? new Error(`Cannot inspect IndexedDB ${name}`));
+        });
+      }
     };
     request.onblocked = () => {
-      settled = true;
-      reject(new Error(`IndexedDB ${name} is blocked by another connection`));
+      finish(() => {
+        reject(new Error(`IndexedDB ${name} is blocked by another connection`));
+      });
     };
   });
 }

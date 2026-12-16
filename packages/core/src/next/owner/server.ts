@@ -156,6 +156,8 @@ interface Running {
   lost: Error | null;
   /** The run, once started: its `reachedCommit` makes cancellation a no-op. */
   run: Run | null;
+  /** True for non-buffered streaming cursors (`cursor()` / `exportStream()`). */
+  readonly cursor?: boolean;
 }
 
 interface Stream {
@@ -491,6 +493,11 @@ class Connection {
   readonly #cleaning = new Set<Promise<void>>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
   readonly #queued = new Map<number, { cancelled: boolean; close: boolean }>();
+  /**
+   * Seq numbers whose non-close `cancel` arrived before the request itself (e.g., abort during
+   * structured clone of `postMessage` parameters). Pruned by `resolvedThrough` and capped.
+   */
+  readonly #voidedSeqs = new Set<number>();
   readonly #streams = new Map<number, Stream>();
   readonly #live = new Map<number, LiveHandle>();
   readonly #inspectionReplies = new Map<
@@ -533,7 +540,7 @@ class Connection {
     for (const [seq, running] of this.#running) {
       if (seq === except) continue;
       running.lost = new SessionLostError(
-        "transaction",
+        running.cursor === true ? "cursor" : "transaction",
         seq,
         running.run?.reachedCommit === true ? "unknown" : "none",
       );
@@ -571,6 +578,7 @@ class Connection {
     if (!isSnapshotOp(request.op)) throw new ProtocolError("Not a snapshot command");
     if (this.#running.has(request.seq)) return;
     if (request.retry || request.generation !== this.generation) {
+      this.#voidedSeqs.delete(request.seq);
       this.post({
         t: "error",
         seq: request.seq,
@@ -578,6 +586,10 @@ class Connection {
           new SnapshotHandleError("Snapshot connection changed; start a new transfer"),
         ),
       });
+      return;
+    }
+    if (request.cancelled === true || this.#voidedSeqs.delete(request.seq)) {
+      this.post({ t: "error", seq: request.seq, error: toWireError(new CancelledError()) });
       return;
     }
     const abort = ownedController();
@@ -1006,7 +1018,13 @@ class Connection {
     });
   }
 
+  #pruneVoided(resolvedThrough: number): void {
+    if (this.#voidedSeqs.size === 0 || resolvedThrough <= 0) return;
+    for (const seq of this.#voidedSeqs) if (seq <= resolvedThrough) this.#voidedSeqs.delete(seq);
+  }
+
   #request(request: Request): void {
+    this.#pruneVoided(request.resolvedThrough);
     if (this.#refuseReplaced(request)) return;
     if (!this.#server.replacementAllows(this, request)) {
       const session = "session" in request ? (request.session ?? 0) : 0;
@@ -1089,6 +1107,7 @@ class Connection {
       // would, however it was sent: whether a replacement's drain or its caller cancelled it,
       // answer from the ledger or as an unknown effect, never "cancelled before it took effect".
       if (queued.cancelled) {
+        this.#voidedSeqs.delete(request.seq);
         unblock();
         if (request.retry || this.#peek(request).kind !== "none") {
           if (!this.#refuseReplaced(request)) void this.#refuseForReplacement(request, slot);
@@ -1258,6 +1277,7 @@ class Connection {
     const now = server.now();
     const admission = engine.ledger.admit(identity, now);
     if (admission.kind !== "execute") return this.#answerAdmission(request, admission, slot);
+    const voided = this.#voidedSeqs.delete(request.seq);
     if (request.retry && !request.resendable) {
       // First sight of a request that depended on its old connection: never run it here. What
       // the ledger's silence proves depends on the request. A BEGIN, COMMIT or ROLLBACK leaves
@@ -1279,6 +1299,11 @@ class Connection {
           new SessionLostError("transaction", request.seq, control ? "none" : "unknown"),
         ),
       });
+      return;
+    }
+    if (request.cancelled === true || voided) {
+      engine.ledger.settle(this.clientId, request.seq);
+      this.post({ t: "error", seq: request.seq, error: toWireError(new CancelledError()) });
       return;
     }
     if (planError !== null) {
@@ -1495,6 +1520,7 @@ class Connection {
       cancelled: false,
       lost: null,
       run: null,
+      ...(request.t === "statement" && request.result.buffered !== true ? { cursor: true } : {}),
     };
     this.#running.set(request.seq, running);
     const key = `${this.clientId}:${String(request.seq)}`;
@@ -1572,6 +1598,9 @@ class Connection {
               columns: request.columns,
               rowCount: request.rowCount,
               ignoreConflicts: request.ignoreConflicts,
+              ...(request.conflictWhere === undefined
+                ? {}
+                : { conflictWhere: request.conflictWhere }),
               returning: request.returning,
             },
             context,
@@ -1898,7 +1927,7 @@ class Connection {
     const halfWindow = "result" in request ? request.result.windowBytes >>> 1 : 0;
     const flush = () => {
       if (pending.length === 0) return;
-      if (this.#state === "closed" || this.#drainingForRestore) {
+      if (this.#state === "closed" || this.#drainingForRestore || running.closeEarly) {
         // Nobody will release them: free them now.
         for (const frame of pending) frame.release();
         pending = [];
@@ -1977,7 +2006,7 @@ class Connection {
           this.#server.aliveIfOverdue();
         }
         if (frame === null) break;
-        if (this.#state === "closed" || this.#drainingForRestore) {
+        if (this.#state === "closed" || this.#drainingForRestore || running.closeEarly) {
           frame.release();
           continue;
         }
@@ -1998,6 +2027,26 @@ class Connection {
         pendingBytes += frame.byteLength;
       }
       const outcome = await run.done;
+      if (running.closeEarly) {
+        for (const frame of pending) frame.release();
+        pending = [];
+        for (const frame of stream.posted.splice(0)) frame.release();
+        this.#streams.delete(request.seq);
+        stream.finished = true;
+        this.#finishLedger(request, planned, before, session, outcome, false, null, run);
+        this.#terminalDone(
+          request,
+          planned,
+          [],
+          columnsSent,
+          columnsMeta,
+          outcome,
+          session,
+          true,
+          stream,
+        );
+        return;
+      }
       if (this.#drainingForRestore && !(run.reachedCommit && columnsMeta.length === 0))
         throw running.lost ?? new SessionLostError("result", request.seq);
       stream.finished = true;
@@ -2019,7 +2068,10 @@ class Connection {
       for (const frame of pending) frame.release();
       pending = [];
       if (running.closeEarly) {
-        // A cursor closed early: a normal end.
+        // A cursor closed early: a normal end. The client discarded unread frames, so release all
+        // posted frames immediately and remove the stream entry.
+        for (const frame of stream.posted.splice(0)) frame.release();
+        this.#streams.delete(request.seq);
         run.results.cancel();
         this.#finishLedger(request, planned, before, session, null, false, null, run);
         const outcome: RunOutcome = {
@@ -2207,7 +2259,17 @@ class Connection {
       if (stream?.finished === true) {
         for (const frame of stream.posted.splice(0)) frame.release();
         this.#streams.delete(target);
+        this.#sweepIfNeeded();
         this.#watchIfNeeded();
+        return;
+      }
+      if (!close && Number.isSafeInteger(target) && target >= 1) {
+        const cap = Math.max(MAX_OUTSTANDING_REQUESTS * 2, 256);
+        if (this.#voidedSeqs.size >= cap && !this.#voidedSeqs.has(target)) {
+          const oldest = this.#voidedSeqs.values().next();
+          if (oldest.done !== true) this.#voidedSeqs.delete(oldest.value);
+        }
+        this.#voidedSeqs.add(target);
       }
       return;
     }
@@ -2216,7 +2278,13 @@ class Connection {
     running.cancelled = true;
     if (close) {
       running.closeEarly = true;
-      this.#streams.get(target)?.results.cancel(new CancelledError());
+      const stream = this.#streams.get(target);
+      if (stream !== undefined) {
+        for (const frame of stream.posted.splice(0)) frame.release();
+        stream.results.cancel(new CancelledError());
+      }
+      this.#sweepIfNeeded();
+      this.#watchIfNeeded();
       return;
     }
     running.abort.abort(new CancelledError());
@@ -2435,6 +2503,7 @@ class Connection {
         );
     }
     this.#streams.clear();
+    this.#voidedSeqs.clear();
     this.#prepared.close();
     // The ledger ends every session's generation now, busy or not: a retry arriving before a busy
     // session's task finishes must already find it ended (format/ledger.ts `endSession`; a late

@@ -35,7 +35,7 @@ const PLATEAU_RATIO = 1.25;
 const PLATEAU_SLACK_BYTES = 8 * 1024 * 1024;
 
 if (typeof gc !== "function") {
-  console.error("The memory soak needs node --expose-gc (use npm run soak:memory).");
+  console.error("The memory soak needs node --expose-gc (use pnpm run soak:memory).");
   process.exit(2);
 }
 

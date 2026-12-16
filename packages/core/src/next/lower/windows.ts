@@ -1,3 +1,10 @@
+import {
+  childExpressions,
+  expressionSignatureWithIdentifiers,
+  hasExplicitOrderDirection,
+} from "../../engine/query.js";
+import { NUL } from "../../engine/minted-names.js";
+import { identifierSource } from "../../engine/identifier-sources.js";
 import { windowInputsOf } from "../../engine/window-inputs.js";
 import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
 /**
@@ -23,7 +30,14 @@ import type {
   WindowFrame,
   WindowSpec,
 } from "../../plan/model.js";
-import { baseType, coerce, type Typed } from "./coerce.js";
+import {
+  baseType,
+  canonicalizeRelForOrder,
+  coerce,
+  rememberWindowWrapperInfo,
+  sameOrderExpression,
+  type Typed,
+} from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression } from "./expressions.js";
 import type { BlockLowerer, OuterResolver } from "./from.js";
@@ -74,7 +88,7 @@ function int(value: number | bigint, type: PhysicalType): ScalarExpr {
 function signature(
   spec: WindowSpec,
   argument: RelColumn | null,
-): { fn: string; type: PhysicalType; nullable: boolean; big: boolean } {
+): { fn: string; type: PhysicalType; nullable: boolean; big: boolean; varchar?: true } {
   const name = RANKING[spec.name];
   if (name === undefined) throw unsupported("window", `window function ${spec.name.toLowerCase()}`);
   const arg = argument?.type ?? null;
@@ -113,9 +127,33 @@ function signature(
     const type = aggregateResult(name, [arg]);
     if (type === null)
       throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
-    if (arg.kind === "decimal") return { fn: name, type, nullable: true, big: false };
+    const outType: PhysicalType =
+      arg.kind === "decimal" || (arg.kind === "text" && arg.fixed !== true)
+        ? type
+        : arg.kind === "text" && arg.fixed === true
+          ? { kind: "text", fixed: true }
+          : arg;
+    return { fn: name, type: outType, nullable: true, big: argument?.big ?? false };
   }
-  return { fn: name, type: arg, nullable: true, big: argument?.big ?? false };
+  const valueType: PhysicalType =
+    arg.kind === "decimal"
+      ? baseType(arg)
+      : arg.kind === "text" && arg.fixed === true
+        ? { kind: "text", fixed: true }
+        : arg.kind === "text"
+          ? { kind: "text" }
+          : arg;
+  const keepVarchar =
+    arg.kind === "text" &&
+    arg.fixed !== true &&
+    (argument?.varchar === true || arg.maxLength !== undefined);
+  return {
+    fn: name,
+    type: valueType,
+    nullable: true,
+    big: argument?.big ?? false,
+    ...(keepVarchar ? { varchar: true as const } : {}),
+  };
 }
 
 function fallbackOf(
@@ -225,6 +263,45 @@ export function lowerWindowed(
     if (index === -1) throw new PlanningError(`window column "${alias}" vanished`, "XX000");
     return index;
   };
+  const innerExprs = inner.orderExprs;
+  const sameWindowKeyIndex = (aIndex: number, bIndex: number): boolean => {
+    if ((inner.columns[aIndex]?.collation ?? null) !== (inner.columns[bIndex]?.collation ?? null)) {
+      return false;
+    }
+    if (aIndex === bIndex) return true;
+    const exprA = innerExprs?.[aIndex];
+    const exprB = innerExprs?.[bIndex];
+    if (exprA === undefined || exprB === undefined) return false;
+    return sameOrderExpression(
+      canonicalizeRelForOrder(exprA, new Map()),
+      canonicalizeRelForOrder(exprB, new Map()),
+    );
+  };
+  // PostgreSQL addTargetToSortList / addTargetToGroupList deduplicates redundant keys
+  // unconditionally (including volatile expressions like `random()` and `nextval()`).
+  const dedupAliases = (aliases: readonly string[]): number[] => {
+    const out: number[] = [];
+    for (const alias of aliases) {
+      const index = position(alias);
+      if (out.some((prev) => sameWindowKeyIndex(prev, index))) continue;
+      out.push(index);
+    }
+    return out;
+  };
+  const dedupOrders = (
+    orders: WindowSpec["orderAliases"],
+  ): Array<{ readonly index: number; readonly order: WindowSpec["orderAliases"][number] }> => {
+    const out: Array<{
+      readonly index: number;
+      readonly order: WindowSpec["orderAliases"][number];
+    }> = [];
+    for (const order of orders) {
+      const index = position(order.alias);
+      if (out.some((prev) => sameWindowKeyIndex(prev.index, index))) continue;
+      out.push({ index, order });
+    }
+    return out;
+  };
   const groups = new Map<string, WindowSpec[]>();
   for (const spec of windowed.windows) {
     const key = JSON.stringify([spec.partitionAliases, spec.orderAliases]);
@@ -236,15 +313,14 @@ export function lowerWindowed(
   for (const specs of groups.values()) {
     const [first] = specs;
     if (first === undefined) continue;
-    const orderBy: SortKey[] = first.orderAliases.map((order) => {
-      const index = position(order.alias);
-      return {
-        expr: column(index, inner.columns[index]?.type ?? { kind: "text" }),
-        direction: order.direction,
-        nulls: order.nulls ?? (order.direction === "desc" ? "first" : "last"),
-        collation: inner.columns[index]?.collation ?? null,
-      };
-    });
+    const dedupedPartition = dedupAliases(first.partitionAliases);
+    const dedupedOrder = dedupOrders(first.orderAliases);
+    const orderBy: SortKey[] = dedupedOrder.map(({ index, order }) => ({
+      expr: column(index, inner.columns[index]?.type ?? { kind: "text" }),
+      direction: order.direction,
+      nulls: order.nulls ?? (order.direction === "desc" ? "first" : "last"),
+      collation: inner.columns[index]?.collation ?? null,
+    }));
     const orderType = orderBy.length === 1 ? (orderBy[0]?.expr.type ?? null) : null;
     const functions: WindowCall[] = [];
     const added: RelColumn[] = [];
@@ -351,11 +427,52 @@ export function lowerWindowed(
         type: result.type,
       });
       results.set(spec, columns.length + added.length);
+      const innerSelectByAlias = new Map(
+        windowed.block.select.map((item) => [item.alias, item.expression]),
+      );
+      const exprHasMintedName = (node: Expression): boolean => {
+        if (node.kind === "column") {
+          if (node.reference.includes(NUL)) return true;
+          const src = identifierSource(node);
+          if (src?.parts.some((p) => p.includes(NUL)) === true) return true;
+          return false;
+        }
+        return childExpressions(node).some(exprHasMintedName);
+      };
+      const rawWindowKey = (alias: string): unknown => {
+        const input = innerSelectByAlias.get(alias);
+        if (input === undefined) return alias;
+        if (exprHasMintedName(input)) return innerExprs?.[position(alias)] ?? alias;
+        return expressionSignatureWithIdentifiers(input);
+      };
+      const orderOrigin = {
+        __win: spec.name,
+        partition: spec.partitionAliases.map(rawWindowKey),
+        order: spec.orderAliases.map((o) => ({
+          expr: rawWindowKey(o.alias),
+          direction: o.direction,
+          explicitDir: hasExplicitOrderDirection(o),
+          nulls: o.nulls,
+        })),
+        analyzedPartition: dedupAliases(spec.partitionAliases).map(
+          (index) => innerExprs?.[index] ?? index,
+        ),
+        analyzedOrder: dedupOrders(spec.orderAliases).map(({ index, order: o }) => ({
+          expr: innerExprs?.[index] ?? index,
+          direction: o.direction,
+          nulls: o.nulls ?? (o.direction === "desc" ? "first" : "last"),
+        })),
+        arg: argumentIndex === null ? undefined : (innerExprs?.[argumentIndex] ?? argumentIndex),
+        extraArgs: args.slice(argument === null ? 0 : 1),
+        frame: spec.frame,
+      };
       added.push({
         name: spec.alias,
         type: result.type,
         nullable: result.nullable,
         big: result.big,
+        ...(result.varchar ? { varchar: true as const } : {}),
+        orderOrigin,
       });
     }
     columns = [...columns, ...added];
@@ -363,14 +480,17 @@ export function lowerWindowed(
       op: "window",
       id: builder.id(),
       input: rel,
-      partitionBy: first.partitionAliases.map(position),
+      partitionBy: dedupedPartition,
       orderBy,
       functions,
       output: outputColumns(columns),
     };
   }
   const visible: RelColumn[] = [
-    ...inner.columns,
+    ...inner.columns.map((col, index) => {
+      const origin = inner.orderExprs?.[index];
+      return origin === undefined ? col : { ...col, orderOrigin: origin };
+    }),
     ...windowed.windows.map((spec) => at(columns, results.get(spec) ?? -1)),
   ];
   const exprs = [
@@ -380,9 +500,36 @@ export function lowerWindowed(
       return column(index, columns[index]?.type ?? { kind: "text" });
     }),
   ];
+  const topRel = {
+    op: "project" as const,
+    id: builder.id(),
+    input: rel,
+    exprs,
+    output: outputColumns(visible),
+  };
+  const windowOrigins = windowed.windows.map(
+    (spec) => at(columns, results.get(spec) ?? -1).orderOrigin,
+  );
+  rememberWindowWrapperInfo(
+    topRel,
+    inner.rel.op === "project" ? inner.rel.input : inner.rel,
+    windowOrigins,
+  );
+  const cleanedOrderMeta =
+    inner.orderMeta !== undefined && !Array.isArray(inner.orderMeta) && "sources" in inner.orderMeta
+      ? {
+          ...inner.orderMeta,
+          exprs: inner.orderMeta.exprs.filter((_, idx) => {
+            const name = inner.columns[idx]?.name;
+            if (name === undefined) return true;
+            return !name.startsWith(`${NUL}window `) && !/^\0order \d+\0$/.test(name);
+          }),
+        }
+      : (inner.orderMeta ?? inner.orderExprs);
   return {
-    rel: { op: "project", id: builder.id(), input: rel, exprs, output: outputColumns(visible) },
+    rel: topRel,
     columns: visible,
     ...(inner.rows === undefined ? {} : { rows: inner.rows }),
+    ...(cleanedOrderMeta !== undefined ? { orderMeta: cleanedOrderMeta } : {}),
   };
 }

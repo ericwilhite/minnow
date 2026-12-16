@@ -40,13 +40,8 @@ export const DATABASE_IDENTITY_CODEC = Object.freeze({
   endian: "little",
 } as const);
 
-export class DurableFormatError extends Error {
-  readonly code = "MINNOW_FORMAT_UNSUPPORTED";
-  constructor(message: string) {
-    super(message);
-    this.name = "DurableFormatError";
-  }
-}
+import { DurableFormatError } from "./errors.js";
+export { DurableFormatError };
 export type FormatErrorType = new (message: string) => Error & { readonly code: string };
 export interface FormatField {
   readonly name: string;

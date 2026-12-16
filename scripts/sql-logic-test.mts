@@ -8,9 +8,8 @@
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { MinnowDatabase } from "../packages/core/src/engine/index.js";
-import "./lib/forced-packing.mts";
-import { MemoryBlockStore } from "../packages/core/src/storage/index.js";
+import { MinnowDatabase } from "../packages/core/src/next/owner/database.js";
+import { MemoryBackend } from "../packages/core/src/next/storage/memory-store.js";
 import {
   SqlLogicFailure,
   parseSqlLogicTestLines,
@@ -83,7 +82,7 @@ try {
     const records = reportRecords(selectedRecords, file);
     const statistics = await runSqlLogicTest(
       records,
-      createDatabase(),
+      await createDatabase(file),
       keepGoing
         ? {
             onFailure: (failure) => {
@@ -108,7 +107,7 @@ try {
 } catch (error) {
   console.error(renderError(error));
   console.error(
-    `\nReplay:\n  npm run test:sql:logic -- --file ${shellQuote(files[total.files] ?? files[0] ?? "")}` +
+    `\nReplay:\n  pnpm run test:sql:logic --file ${shellQuote(files[total.files] ?? files[0] ?? "")}` +
       (stopAfter === undefined ? "" : ` --stop-after ${String(stopAfter)}`),
   );
   process.exit(1);
@@ -124,20 +123,46 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-function createDatabase(): SqlLogicDatabase {
-  const store = new MemoryBlockStore();
-  const database = new MinnowDatabase(store, {
-    compression: "raw",
-    autoCompact: false,
-    // Upstream index/* files commit one row at a time far past the 4,096-commit collection
-    // debt limit, which refuses writes when collection is left to the caller.
-    autoCollect: true,
-    createId: sequentialIds(),
+async function createDatabase(file: string): Promise<SqlLogicDatabase> {
+  const backend = new MemoryBackend();
+  const database = await MinnowDatabase.open({
+    backend,
+    // standard-select5 contains 17-table joins (~133 MiB fixed buffers); full-select5 reaches
+    // 64-table joins (~63 simultaneous hash joins, ~1.3 GiB logical fixed-buffer reservation).
+    ...(file.includes("full-select5")
+      ? { memoryLimitBytes: 2048 * 1024 * 1024 }
+      : file.includes("select5")
+        ? { memoryLimitBytes: 256 * 1024 * 1024 }
+        : {}),
   });
   return {
     engineName: "minnow",
     execute: (sql) => database.execute(sql),
-    query: (sql) => database.query(sql, { memoize: false }),
+    query: async (sql) => {
+      const res = await database.query(sql);
+      const seen = new Map<string, number>();
+      const columns = res.columns.map((c, idx) => {
+        const count = seen.get(c.name) ?? 0;
+        seen.set(c.name, count + 1);
+        return count === 0 ? c.name : `${c.name}#${String(idx)}`;
+      });
+      const tuples = res.tuples();
+      return {
+        columns,
+        columnDomains: res.columns.map(() => null),
+        rows: tuples.map((tuple) => {
+          const row: Record<string, unknown> = {};
+          for (let i = 0; i < columns.length; i++) {
+            const name = columns[i];
+            if (name === undefined) continue;
+            const value = tuple[i];
+            row[name] = value ?? null;
+          }
+          return row;
+        }) as never,
+        tuples: tuples.map((tuple) => tuple.map((v) => v ?? null)) as never,
+      } as never;
+    },
     close: () => database.close(),
   };
 }
@@ -199,11 +224,6 @@ async function* reportRecords(
     }
     yield record;
   }
-}
-
-function sequentialIds(): () => string {
-  let next = 0;
-  return () => `slt-${String(next++)}`;
 }
 
 interface MutableStatistics {

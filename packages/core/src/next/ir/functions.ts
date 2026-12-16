@@ -197,8 +197,14 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   array_prepend: [{ args: ["any", "T"], result: "T", arrayArgument: 1 }],
   array_construct: [{ args: ["T"], result: "array", variadic: true }],
   array_at: [{ args: ["T", "int4"], result: "element" }],
-  array_any: [{ args: ["any", "any", "text"], result: "bool" }],
-  array_all: [{ args: ["any", "any", "text"], result: "bool" }],
+  array_any: [
+    { args: ["any", "any", "text"], result: "bool" },
+    { args: ["any", "any", "text", "text"], result: "bool" },
+  ],
+  array_all: [
+    { args: ["any", "any", "text"], result: "bool" },
+    { args: ["any", "any", "text", "text"], result: "bool" },
+  ],
 
   // Mathematical functions.
   abs: same(numericTypes, 1),

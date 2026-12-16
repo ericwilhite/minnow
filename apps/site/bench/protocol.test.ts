@@ -1,4 +1,4 @@
-import { protocolVersion } from "@minnowdb/core/worker-protocol";
+import { protocolVersion } from "./protocol";
 import { expect, it } from "vitest";
 import { failure, parseRequest, success } from "./protocol";
 

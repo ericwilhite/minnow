@@ -417,20 +417,87 @@ export function liftedSlotsAreEquivalent(
   /** `expr` is a lifted slot, possibly under widening casts. */
   const liftedOperand = (expr: ScalarExpr): boolean =>
     isLifted(expr) || (widening(expr) && expr.op === "cast" && liftedOperand(expr.input));
+  /** Whether `expr` reads a row column or a client (non-lifted) parameter, so it cannot fold to a
+   * plan-time constant. */
+  const exprHasRuntimeInput = (expr: ScalarExpr): boolean => {
+    switch (expr.op) {
+      case "column":
+        return true;
+      case "param":
+        return !lifted.has(expr.slot);
+      case "literal":
+        return false;
+      case "cast":
+        return exprHasRuntimeInput(expr.input);
+      case "not":
+      case "isNull":
+        return exprHasRuntimeInput(expr.arg);
+      case "compare":
+      case "distinctFrom":
+        return exprHasRuntimeInput(expr.left) || exprHasRuntimeInput(expr.right);
+      case "and":
+      case "or":
+      case "call":
+        return expr.args.some(exprHasRuntimeInput);
+      case "case":
+        return (
+          expr.branches.some((b) => exprHasRuntimeInput(b.when) || exprHasRuntimeInput(b.then)) ||
+          (expr.otherwise !== null && exprHasRuntimeInput(expr.otherwise))
+        );
+      case "like":
+        return exprHasRuntimeInput(expr.arg) || exprHasRuntimeInput(expr.pattern);
+      default:
+        return true;
+    }
+  };
   let safe = true;
   // Walks every value of the plan; `allowed` marks expressions already judged as permitted uses.
   const allowed = new Set<object>();
+  const stableScalarKey = (expr: ScalarExpr): string =>
+    JSON.stringify(expr, (_k, value: unknown) =>
+      typeof value === "bigint" ? `${value.toString()}n` : value,
+    );
   const permit = (expr: ScalarExpr) => {
     allowed.add(expr);
     if (expr.op === "cast") permit(expr.input);
   };
-  const visit = (value: unknown): void => {
+  const visit = (value: unknown, inCondition = true): void => {
     if (!safe || value === null || typeof value !== "object") return;
     if (Array.isArray(value)) {
-      for (const item of value) visit(item);
+      for (const item of value) visit(item, inCondition);
       return;
     }
     const node = value as Record<string, unknown>;
+    if (node.op === "or") {
+      // Same-column `x = $a OR x = $b` can collapse to a single equality when all values match
+      // (affecting predicate cost ordering), so do not share one plan across distinct values.
+      const orNode = node as unknown as Extract<ScalarExpr, { op: "or" }>;
+      const flat: ScalarExpr[] = [];
+      const flattenOr = (e: ScalarExpr): void => {
+        if (e.op === "or") {
+          for (const arg of e.args) flattenOr(arg);
+        } else {
+          flat.push(e);
+        }
+      };
+      flattenOr(orNode);
+      const seenTargets = new Set<string>();
+      for (const branch of flat) {
+        if (branch.op !== "compare" || branch.cmp !== "=") continue;
+        const target = liftedOperand(branch.left)
+          ? branch.right
+          : liftedOperand(branch.right)
+            ? branch.left
+            : null;
+        if (target === null || liftedOperand(target)) continue;
+        const key = stableScalarKey(target);
+        if (seenTargets.has(key)) {
+          safe = false;
+          return;
+        }
+        seenTargets.add(key);
+      }
+    }
     if (node.op === "compare") {
       const compare = node as unknown as Extract<ScalarExpr, { op: "compare" }>;
       for (const [side, other] of [
@@ -441,6 +508,7 @@ export function liftedSlotsAreEquivalent(
           compare.cmp === "=" &&
           liftedOperand(side) &&
           !liftedOperand(other) &&
+          (!inCondition || exprHasRuntimeInput(other)) &&
           sameBase(side.type, other.type)
         )
           permit(side);
@@ -460,7 +528,7 @@ export function liftedSlotsAreEquivalent(
         if (
           liftedOperand(key) &&
           twin !== undefined &&
-          JSON.stringify(twin) === JSON.stringify(key)
+          stableScalarKey(twin) === stableScalarKey(key)
         ) {
           permit(key);
           permit(twin);
@@ -480,7 +548,13 @@ export function liftedSlotsAreEquivalent(
       safe = false;
       return;
     }
-    for (const child of Object.values(node)) visit(child);
+    // Only top-level scalar equalities directly inside `project.exprs` (e.g. `SELECT 1 = 1 AS a`)
+    // are outside filter/boolean-condition contexts; everywhere else (`scan.filter`,
+    // `filter.predicate`, `join.residual`, `and`/`or`/`case`, nested `compare`) a constant
+    // equality controls plan-time short-circuiting and requires a runtime input on `other`.
+    for (const [key, child] of Object.entries(node)) {
+      visit(child, !(node.op === "project" && key === "exprs"));
+    }
   };
   visit(plan.root);
   for (const init of plan.initPlans) visit(init.plan);

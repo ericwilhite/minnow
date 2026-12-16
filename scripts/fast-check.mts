@@ -146,7 +146,7 @@ if (!own.includes("--prepared")) {
   const pruned = pruneStaleOutputs(root);
   if (pruned.length > 0)
     console.log(`check:fast: removed ${String(pruned.length)} built files with no source left`);
-  const prepared = await run("build", "npm", ["run", "test:prepare"]);
+  const prepared = await run("build", "pnpm", ["run", "test:prepare"]);
   if (prepared.code !== 0) {
     process.stdout.write(prepared.output);
     process.exit(1);
@@ -211,7 +211,8 @@ async function selectApart(): Promise<Selection> {
   const dir = mkdtempSync(join(tmpdir(), "minnow-fast-"));
   const out = join(dir, "selection.json");
   try {
-    const child = await run("test selection", "npx", [
+    const child = await run("test selection", "pnpm", [
+      "exec",
       "vite-node",
       fileURLToPath(import.meta.url),
       "--base",
@@ -272,36 +273,35 @@ async function staticChecks(): Promise<Result[]> {
   // generates it, so a worktree that shares another checkout's `node_modules` lacks it.
   if (!existsSync(resolve(root, "apps/site/.source")))
     results.push(
-      await run("site content module", "npm", [
-        "exec",
-        "--workspace",
+      await run("site content module", "pnpm", [
+        "--filter",
         "@minnowdb/site",
-        "--",
+        "exec",
         "fumadocs-mdx",
       ]),
     );
-  results.push(await run("version check", "npm", ["run", "--silent", "version:check"]));
+  results.push(await run("version check", "pnpm", ["run", "--silent", "version:check"]));
   results.push(
     await (existing.length > 0
-      ? run("format", "npx", ["prettier", "--check", "--ignore-unknown", ...existing])
+      ? run("format", "pnpm", ["exec", "prettier", "--check", "--ignore-unknown", ...existing])
       : skip("format")),
   );
   // The package build above already type-checked the packages; these are the rest of
-  // `npm run typecheck`, against that build.
+  // `pnpm run typecheck`, against that build.
   results.push(
     await run("typecheck", "sh", [
       "-c",
-      "npm exec --workspace @minnowdb/site -- tsc --noEmit" +
-        " && npx tsc --noEmit --pretty false -p scripts" +
-        " && npx tsc --noEmit --pretty false -p packages/core/browser" +
-        " && npx tsc --noEmit --pretty false -p packages/core/browser-tests",
+      "pnpm --filter @minnowdb/site exec tsc --noEmit" +
+        " && pnpm exec tsc --noEmit --pretty false -p scripts" +
+        " && pnpm exec tsc --noEmit --pretty false -p packages/core/browser" +
+        " && pnpm exec tsc --noEmit --pretty false -p packages/core/browser-tests",
     ]),
   );
   if (lintAll) results.push(...(await lintRepository()));
   else
     results.push(
       await (lintable.length > 0
-        ? run("lint", "npx", ["eslint", "--no-warn-ignored", ...lintable])
+        ? run("lint", "pnpm", ["exec", "eslint", "--no-warn-ignored", ...lintable])
         : skip("lint")),
     );
   return results;
@@ -332,7 +332,8 @@ async function lintRepository(): Promise<Result[]> {
   for (let part = 0; part < count; part += 1)
     results.push(
       // Absolute paths: a file named like an option stays a file.
-      await run(`${name}, ${String(part + 1)}/${String(count)}`, "npx", [
+      await run(`${name}, ${String(part + 1)}/${String(count)}`, "pnpm", [
+        "exec",
         "eslint",
         ...files.slice(part * size, (part + 1) * size),
       ]),
@@ -353,8 +354,9 @@ const tests =
     ? { name: "unit tests", code: 0, output: "" }
     : await run(
         "unit tests",
-        "npx",
+        "pnpm",
         [
+          "exec",
           "vitest",
           "run",
           // A part of a split selection may be left with no files.

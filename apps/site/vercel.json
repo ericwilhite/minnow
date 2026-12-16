@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "npm ci --prefix ../..",
+  "installCommand": "pnpm --dir ../.. install --frozen-lockfile",
   "headers": [
     {
       "source": "/benchmarks/",

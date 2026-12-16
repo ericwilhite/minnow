@@ -1,12 +1,12 @@
 #!/bin/sh
 # A local gate, run before anything leaves the machine.
 #
-# `npm run check:fast`: the version check, Prettier and ESLint on the files changed since the
+# `pnpm run check:fast`: the version check, Prettier and ESLint on the files changed since the
 # merge base with origin/main, the whole typecheck, and only the unit tests those changes can
 # affect, selected as a pull request's CI lane selects them. A branch stacked on another branch
 # compares with origin/main unless MINNOW_FAST_BASE names its base. It fits an 8 GiB machine in
 # minutes. The whole gate (coverage floors, every unit test, oldest Node, browsers) runs in CI on
-# every push to main; `MINNOW_PRE_PUSH=full git push` runs `npm run check` here instead.
+# every push to main; `MINNOW_PRE_PUSH=full git push` runs `pnpm run check` here instead.
 # `git push --no-verify` skips the hook.
 #
 # It checks the working tree, not the commits being pushed, which is deliberate: this repository
@@ -19,9 +19,9 @@ set -e
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 
 if [ "${MINNOW_PRE_PUSH:-}" = full ]; then
-  printf 'pre-push: running npm run check\n'
-  npm run check
+  printf 'pre-push: running pnpm run check\n'
+  pnpm run check
 else
-  printf 'pre-push: running npm run check:fast (MINNOW_PRE_PUSH=full for the whole gate)\n'
-  npm run check:fast
+  printf 'pre-push: running pnpm run check:fast (MINNOW_PRE_PUSH=full for the whole gate)\n'
+  pnpm run check:fast
 fi

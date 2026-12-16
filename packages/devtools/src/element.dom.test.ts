@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { MinnowDatabase } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { afterEach, describe, expect, it } from "vitest";
 import { defineMinnowDevtools, type MinnowDevtoolsElement } from "./element.js";
 
@@ -12,8 +12,8 @@ afterEach(async () => {
   for (const database of databases.splice(0)) await database.close();
 });
 
-function mount(): MinnowDevtoolsElement {
-  const database = new MinnowDatabase(new MemoryBlockStore());
+async function mount(): Promise<MinnowDevtoolsElement> {
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
   databases.push(database);
   const element = document.createElement("minnow-devtools") as MinnowDevtoolsElement;
   element.setAttribute("initial-query", "SELECT 1");
@@ -26,8 +26,8 @@ const panel = (element: MinnowDevtoolsElement) =>
   element.shadowRoot?.querySelector<HTMLElement>(".panel") ?? null;
 
 describe("<minnow-devtools>", () => {
-  it("opens and closes in place when `open` changes, keeping the panel it built", () => {
-    const element = mount();
+  it("opens and closes in place when `open` changes, keeping the panel it built", async () => {
+    const element = await mount();
     const built = panel(element);
     element.setAttribute("open", "");
     expect(panel(element)).toBe(built);
@@ -37,8 +37,8 @@ describe("<minnow-devtools>", () => {
     expect(built?.hidden).toBe(true);
   });
 
-  it("does not rebuild for options that say the same thing again", () => {
-    const element = mount();
+  it("does not rebuild for options that say the same thing again", async () => {
+    const element = await mount();
     element.options = { permissions: { write: false } };
     const built = panel(element);
     element.options = { permissions: { write: false } };
@@ -47,8 +47,8 @@ describe("<minnow-devtools>", () => {
     expect(panel(element)).not.toBe(built);
   });
 
-  it("adopts one stylesheet however many times it remounts", () => {
-    const element = mount();
+  it("adopts one stylesheet however many times it remounts", async () => {
+    const element = await mount();
     const root = element.shadowRoot;
     if (root === null) throw new Error("no shadow root");
     const sheets = () => root.adoptedStyleSheets.length + root.querySelectorAll("style").length;

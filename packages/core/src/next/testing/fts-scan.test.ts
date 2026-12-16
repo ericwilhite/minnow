@@ -7,6 +7,8 @@ import { createReach, FTS_SCAN_REACH } from "../../testing/reach.js";
 import { allocateFlat } from "../vector/vector.js";
 import { parseDate, timestampFromDate } from "../temporal.js";
 import { encodeArrayValue } from "../vector/array-value.js";
+import { FTS_WORKSPACE_BYTES, ftsWorkspaceBytes } from "../exec/fts-value.js";
+import { ftsScanMinimum } from "../exec/fts-scan.js";
 import { StorageCore } from "./storage-core.js";
 import { checkPlan } from "./ir-check.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -120,13 +122,20 @@ for (const seed of seedsFor("next-fts-scan", [0xb7f3, 0xb7f4]))
       expect(oracleRows(after)).toEqual((await db.query(rebound, { memoize: false })).rows);
       // Newly searchable wide text must enter preflight even when two output rows fit
       // in one source batch. The compiled wildcard must use the current declaration.
+      const missingBytes = new TextEncoder().encode(missing).length;
       expect(
         Math.max(
           ...(core.lastProfile?.operators
             .filter((op) => op.op === "fts")
             .map((op) => op.peakHeldBytes) ?? [0]),
         ),
-      ).toBeGreaterThan(5 << 20);
+      ).toBeGreaterThanOrEqual(
+        ftsScanMinimum(
+          [{ kind: "text" }, { kind: "bool" }, { kind: "text" }],
+          1,
+          ftsWorkspaceBytes(missingBytes),
+        ),
+      );
       reach.reach("schema and wildcard rebind");
       await core.execute("CREATE TABLE nums(id INTEGER PRIMARY KEY,n NUMERIC)");
       await db.execute("CREATE TABLE nums(id INTEGER PRIMARY KEY,n NUMERIC)");
@@ -150,7 +159,16 @@ for (const seed of seedsFor("next-fts-scan", [0xb7f3, 0xb7f4]))
             .filter((op) => op.op === "fts")
             .map((op) => op.peakHeldBytes) ?? [0]),
         ),
-      ).toBeGreaterThan(8 << 20);
+      ).toBeGreaterThanOrEqual(
+        ftsScanMinimum(
+          [
+            { kind: "int32", bits: 32 },
+            { kind: "decimal", precision: null, scale: null },
+          ],
+          1,
+          FTS_WORKSPACE_BYTES,
+        ),
+      );
       reach.reach("numeric display width");
       reach.assertReached();
     } finally {

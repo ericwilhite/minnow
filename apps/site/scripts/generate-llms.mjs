@@ -32,10 +32,13 @@ const postgresProfileFile = path.join(
   "../../packages/core/postgres-feature-profile.json",
 );
 const corePackageFile = path.join(siteRoot, "../../packages/core/package.json");
+const versionsFile = path.join(siteRoot, "public/versions.json");
 
 const ORIGIN = "https://minnowdb.com";
 const basePath = process.env.SITE_BASE_PATH ?? "";
-const version = JSON.parse(readFileSync(corePackageFile, "utf8")).version;
+const version =
+  JSON.parse(readFileSync(versionsFile, "utf8")).current?.version ??
+  JSON.parse(readFileSync(corePackageFile, "utf8")).version;
 const matrix = JSON.parse(readFileSync(matrixFile, "utf8"));
 const postgresProfile = JSON.parse(readFileSync(postgresProfileFile, "utf8"));
 const postgresOverrides = new Map(postgresProfile.overrides.map((entry) => [entry.id, entry]));

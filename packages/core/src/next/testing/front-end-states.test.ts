@@ -150,6 +150,7 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT a.id FROM a JOIN b ON b.id = a.id GROUP BY a.id HAVING id > 0",
     'column reference "id" is ambiguous',
   ],
+  ["SELECT 1 AS x, 2 AS x ORDER BY x", 'ORDER BY "x" is ambiguous'],
   [
     "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) FROM a",
     "argument of ROWS must be type bigint, not type interval",

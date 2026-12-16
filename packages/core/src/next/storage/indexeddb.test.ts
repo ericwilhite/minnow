@@ -415,3 +415,70 @@ describe("release drains the connection, then closes it (the WebKit wedge mitiga
     expect(await next.readRoot()).toEqual(new Uint8Array([1]));
   });
 });
+
+describe("IndexedDB durability option", () => {
+  const recordDurabilities = async (durability?: "strict" | "relaxed") => {
+    const inner = simIndexedDb(new SimDisk());
+    const observed: Array<{
+      readonly stores: readonly string[];
+      readonly mode: "readonly" | "readwrite";
+      readonly durability: "strict" | "relaxed";
+    }> = [];
+    const backend = createIndexedDbBackend({
+      database: () => ({
+        transaction: (stores, mode, txDurability, body) => {
+          observed.push({ stores: [...stores], mode, durability: txDurability });
+          return inner.transaction(stores, mode, txDurability, body);
+        },
+        close: () => undefined,
+      }),
+      name: "durability-db",
+      locks: new SimLocks(),
+      ...(durability === undefined ? {} : { durability }),
+    });
+    const lease = await backend.acquire();
+    const session = await backend.open(lease);
+    observed.length = 0; // ignore acquisition epoch transactions
+    await session.writeData(0, bytes(16, 1));
+    await session.publish(new Uint8Array([1]));
+    await session.appendLog(new Uint8Array([2, 3, 4]));
+    await session.flushLog();
+    await session.truncateLog(1);
+    await session.resetLog();
+    await session.releaseData([{ offset: 0, length: 4096 }]);
+    await session.close();
+    await lease.release();
+    return observed.filter((entry) => entry.mode === "readwrite");
+  };
+
+  it("defaults barrier writes to strict and keeps releaseData relaxed", async () => {
+    const writes = await recordDurabilities();
+    // publish, flushLog, truncateLog, resetLog are strict; releaseData is relaxed.
+    expect(writes.map((entry) => entry.durability)).toEqual([
+      "strict",
+      "strict",
+      "strict",
+      "strict",
+      "relaxed",
+    ]);
+  });
+
+  it("passes relaxed to barrier writes when durability is relaxed", async () => {
+    const writes = await recordDurabilities("relaxed");
+    expect(writes.length).toBeGreaterThanOrEqual(5);
+    expect(writes.every((entry) => entry.durability === "relaxed")).toBe(true);
+  });
+
+  it("rejects invalid durability values (including null) with TypeError", () => {
+    for (const bad of ["default", "STRICT", null, 1]) {
+      expect(() =>
+        createIndexedDbBackend({
+          database: () => simIndexedDb(new SimDisk()),
+          name: "bad-durability",
+          locks: new SimLocks(),
+          durability: bad as never,
+        }),
+      ).toThrow(TypeError);
+    }
+  });
+});

@@ -161,14 +161,8 @@ export default tseslint.config(
       "packages/core/src/next/testing/replay-heap.ts",
       // Its guard counts V8's own collections (node:v8) and checks natives syntax (node:vm).
       "packages/core/src/next/testing/replay-heap.test.ts",
-      // Unexported Node-only operator benchmarks read node:os for per-run host load.
-      "packages/core/src/next/exec/window.bench.ts",
-      "packages/core/src/next/exec/window-order.bench.ts",
-      "packages/core/src/next/exec/window-gather.bench.ts",
-      "packages/core/src/next/exec/window-eval.bench.ts",
       // Linux process/task CPU counters for the opt-in storage reopen measurement.
       "packages/core/browser-tests/reopen-cpu.ts",
-      "packages/core/browser-tests/next-storage-owner-reopen.spec.ts",
       // The same, to prove the aggregate keeps no reference to a pushed batch's buffers.
       "packages/core/src/next/exec/agg/fused.test.ts",
       // Bundles the built package with esbuild to prove the storage adapters tree-shake.

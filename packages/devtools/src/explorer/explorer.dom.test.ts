@@ -1,25 +1,19 @@
 // @vitest-environment happy-dom
 import { MinnowDatabase } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConfirmLayer } from "../confirm.js";
-import { toCatalog } from "./catalog.js";
+import { resolveTarget } from "../target.js";
+import { toCatalogFromDescription } from "./catalog.js";
 import { createExplorer } from "./explorer.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
 /** The explorer over a real in-memory database: 450 events, more than two pages of 200. */
 async function harness() {
-  const database = new MinnowDatabase(new MemoryBlockStore());
-  await database.createTable({
-    name: "events",
-    uniqueKey: "event_id",
-    columns: [
-      { name: "event_id", type: "number" },
-      { name: "kind", type: "string" },
-    ],
-  });
-  await database.insertBatch(
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await database.execute("CREATE TABLE events (event_id INTEGER PRIMARY KEY, kind TEXT NOT NULL)");
+  await database.insert(
     "events",
     Array.from({ length: 450 }, (_, event_id) => ({ event_id, kind: "created" })),
   );
@@ -28,8 +22,9 @@ async function harness() {
     ask: async () => true,
     dismiss: () => undefined,
   };
+  const target = resolveTarget(database);
   const explorer = createExplorer({
-    target: database,
+    target,
     confirm,
     write: true,
     storageKey: `test-${crypto.randomUUID()}`,
@@ -38,7 +33,7 @@ async function harness() {
   const viewport = explorer.node.querySelector<HTMLElement>(".grid-viewport");
   if (viewport === null) throw new Error("no grid");
   Object.defineProperty(viewport, "clientHeight", { value: 26 * 15 });
-  const catalog = toCatalog(await database.listTables(), await database.introspect());
+  const catalog = toCatalogFromDescription(await database.describeCatalog());
   await explorer.setCatalog(catalog);
   const rows = () =>
     Number(explorer.node.querySelector(".grid")?.getAttribute("aria-rowcount")) - 1;
@@ -78,7 +73,7 @@ describe("explorer live mode", () => {
     button("Live").click();
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(rows()).toBe(400);
-    await database.updateBatch("events", { keys: [195], changes: { kind: ["paid"] } });
+    await database.update("events", [{ event_id: 195, kind: "paid" }]);
     await vi.waitFor(() => {
       expect(cell(195, 1)).toBe("paid");
     });
@@ -99,7 +94,7 @@ describe("explorer live mode", () => {
     const input = explorer.node.querySelector<HTMLInputElement>(".cell-input");
     expect(input).not.toBeNull();
     if (input !== null) input.value = "half typed";
-    await database.updateBatch("events", { keys: [5], changes: { kind: ["paid"] } });
+    await database.update("events", [{ event_id: 5, kind: "paid" }]);
     await new Promise((resolve) => setTimeout(resolve, 200));
     // The edit survived the commit; the grid has not moved under it.
     expect(explorer.node.querySelector<HTMLInputElement>(".cell-input")?.value).toBe("half typed");
@@ -152,21 +147,21 @@ describe("explorer live mode and a page in flight", () => {
     // held page predates the commit, and the live result that saw the commit came in meanwhile.
     let release: (() => void) | undefined;
     const query = database.query.bind(database);
-    const held = vi.spyOn(database, "query").mockImplementation(async (sql, options) => {
+    const held = vi.spyOn(database, "query").mockImplementation(async (sql, params, options) => {
       if (release === undefined && /ORDER BY/i.test(sql) && /LIMIT 200/i.test(sql)) {
-        const snapshot = await query(sql, options);
+        const snapshot = await query(sql, params, options);
         await new Promise<void>((resolve) => {
           release = resolve;
         });
         return snapshot;
       }
-      return query(sql, options);
+      return query(sql, params, options);
     });
     explorer.node.querySelector<HTMLButtonElement>('button[aria-label^="Sort by kind"]')?.click();
     await vi.waitFor(() => {
       expect(release).toBeDefined();
     });
-    await database.updateBatch("events", { keys: [0], changes: { kind: ["a-first"] } });
+    await database.update("events", [{ event_id: 0, kind: "a-first" }]);
     await new Promise((resolve) => setTimeout(resolve, 200));
     held.mockRestore();
     release?.();

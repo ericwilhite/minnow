@@ -1135,9 +1135,14 @@ describe("public SQL queries", () => {
     expect(() => compileQuery("SELECT * FROM (SELECT value FROM rows)")).toThrow(
       "A derived table requires an alias",
     );
-    expect(() => compileQuery("WITH r AS (SELECT value FROM r) SELECT value FROM r")).toThrow(
-      "Recursive CTE references require WITH RECURSIVE: r",
+    // Non-recursive CTEs can shadow a base table of the same name (inner references resolve to
+    // the base table, matching PostgreSQL, rather than failing at parse time as recursive).
+    const selfNamed = compileQuery(
+      "WITH r AS (SELECT value FROM r WHERE value > 1) SELECT value FROM r",
     );
+    const baseInput = new Map([["r", [{ value: 1 }, { value: 2 }, { value: 3 }]]]);
+    expect(executeQuery(selfNamed, baseInput).rows).toEqual([{ value: 2 }, { value: 3 }]);
+    expect(executeRowQuery(selfNamed, baseInput).rows).toEqual([{ value: 2 }, { value: 3 }]);
     expect(() =>
       compileQuery(
         "WITH a AS (SELECT value FROM rows), a AS (SELECT value FROM rows) SELECT value FROM a",

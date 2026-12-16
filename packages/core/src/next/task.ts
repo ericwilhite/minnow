@@ -1,8 +1,12 @@
-/** Shared worker task clock. exec/pipeline.ts reexports it; storage uses this lower layer. */
-export const YIELD_INTERVAL_MS = 4;
+/** Shared worker task clock. exec/pipeline.ts reexports it; storage uses this lower layer.
+ * 0.5 ms keeps loaded cross-tab point-read p95 well under 5 ms across engines — including WebKit,
+ * which runs 4–8 local MessageChannel yield slices before servicing cross-tab MessagePorts
+ * (~2.3 ms loaded p95 at 0.5 ms vs ~8–13 ms at 1 ms and ~16 ms at 4 ms), at ~1.9% CPU overhead
+ * in Chromium and faster fixed-work completion in WebKit. */
+export const YIELD_INTERVAL_MS = 0.5;
 
 /**
- * When the current task began (ruling R23.5). The 4 ms bound is on the worker's task, not on one
+ * When the current task began (ruling R23.5). The `YIELD_INTERVAL_MS` bound is on the worker's task, not on one
  * operator: the driver, every breaker, scans, aggregation, join, sort, top-k and window ask the
  * same clock whether `YIELD_INTERVAL_MS` has passed since the task began, and keep no slice start
  * of their own (per-operator starts let several operators in one task add up).

@@ -11,10 +11,10 @@ function install(failures: number, error: string) {
   const root = mkdtempSync(join(tmpdir(), "minnow-ci-install-"));
   try {
     writeFileSync(
-      join(root, "npm"),
+      join(root, "pnpm"),
       `#!/usr/bin/env bash
 set -eu
-[ "$*" = ci ]
+[ "$*" = "install --frozen-lockfile" ]
 count=0
 if [ -f "$INSTALL_COUNTER" ]; then read -r count < "$INSTALL_COUNTER"; fi
 count=$((count + 1))
@@ -60,7 +60,7 @@ describe("CI dependency installation", () => {
     expect(install(0, "")).toEqual({ status: 0, output: "installed\n", attempts: 1, delays: "" });
   });
 
-  it.each(["npm error code ECONNRESET", "npm ERR! code EAI_AGAIN"])(
+  it.each(["ERR_PNPM_FETCH_503", "request failed, reason: ECONNRESET", "getaddrinfo EAI_AGAIN"])(
     "recovers from a transient network failure: %s",
     (error) => {
       const result = install(1, error);
@@ -72,14 +72,14 @@ describe("CI dependency installation", () => {
   );
 
   it("preserves a deterministic installation failure without retrying", () => {
-    const result = install(9, "npm error code EUSAGE\nnpm error lockfile mismatch");
+    const result = install(9, "ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile");
     expect(result.status).toBe(42);
     expect(result.attempts).toBe(1);
     expect(result.delays).toBe("");
   });
 
   it("fails after three interrupted downloads and preserves the error status", () => {
-    const result = install(9, "npm error code ECONNRESET");
+    const result = install(9, "request failed, reason: ECONNRESET");
     expect(result.status).toBe(42);
     expect(result.attempts).toBe(3);
     expect(result.delays).toBe("5\n10\n");

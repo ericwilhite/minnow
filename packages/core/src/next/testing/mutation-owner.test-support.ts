@@ -91,6 +91,7 @@ export async function mutationOwner(
     t: string;
     sequence: number | null;
     target: number | null;
+    cancelled: boolean;
     terminalAtReturn: boolean;
   }> = [];
   const clients: Array<{ close(): void }> = [];
@@ -176,12 +177,13 @@ export async function mutationOwner(
         if (channel) channel.port2.onmessage = receive;
       },
       postMessage(message: unknown) {
-        const header = message as { t: string; seq?: number; target?: number },
+        const header = message as { t: string; seq?: number; target?: number; cancelled?: boolean },
           trace = {
             connection,
             t: header.t,
             sequence: header.seq ?? null,
             target: header.target ?? null,
+            cancelled: header.cancelled === true,
             terminalAtReturn: false,
           };
         clientTrace.push(trace);

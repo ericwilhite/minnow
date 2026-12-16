@@ -3,6 +3,8 @@
  * expressions, untyped constants and placeholders, implicit / assignment / explicit coercion,
  * common types (CASE, COALESCE, comparison operands) and overload choice.
  */
+import { isMinted } from "../../engine/minted-names.js";
+import type { Expression } from "../../plan/model.js";
 import {
   explicitCastAllowed,
   FUNCTIONS,
@@ -34,6 +36,241 @@ import {
   textLiteral,
 } from "./literals.js";
 
+export interface OrderCastTag {
+  readonly tag: "text" | "varchar" | "unknown";
+  readonly inner?: ScalarExpr;
+}
+
+const unfoldedExprByFolded = new WeakMap<ScalarExpr, ScalarExpr>();
+const orderCastTagByExpr = new WeakMap<ScalarExpr, OrderCastTag>();
+const orderOriginByExpr = new WeakMap<ScalarExpr, unknown>();
+const windowWrapperInfoByRel = new WeakMap<
+  object,
+  { readonly base: unknown; readonly windows: readonly unknown[] }
+>();
+
+/** Records the underlying base relation and analyzed window specs of a synthetic `lowerWindowed` wrapper. */
+export function rememberWindowWrapperInfo(
+  rel: object,
+  base: unknown,
+  windows: readonly unknown[],
+): void {
+  windowWrapperInfoByRel.set(rel, { base, windows });
+}
+
+/** Records the pre-constant-folding ScalarExpr so ORDER BY alias matching sees `1 + 0` != `1`. */
+export function rememberUnfoldedExpr(folded: ScalarExpr, original: ScalarExpr): void {
+  unfoldedExprByFolded.set(folded, original);
+}
+
+/** Returns the pre-constant-folding ScalarExpr when folded, else `expr`. */
+export function unfoldedScalarExpr(expr: ScalarExpr): ScalarExpr {
+  return unfoldedExprByFolded.get(expr) ?? expr;
+}
+
+/** Records a PostgreSQL `text` ↔ `varchar` relabel or untyped-literal tag for ORDER BY matching. */
+export function rememberOrderCastTag(
+  expr: ScalarExpr,
+  tag: "text" | "varchar" | "unknown",
+  inner?: ScalarExpr,
+): void {
+  orderCastTagByExpr.set(expr, inner === undefined ? { tag } : { tag, inner });
+}
+
+export function orderCastTagOf(expr: ScalarExpr): OrderCastTag | undefined {
+  return orderCastTagByExpr.get(expr);
+}
+
+/** Records the underlying window/aggregate/pass-through origin of a synthetic column reference. */
+export function rememberOrderOrigin(expr: ScalarExpr, origin: unknown): void {
+  orderOriginByExpr.set(expr, origin);
+}
+
+export function orderOriginOf(expr: ScalarExpr): unknown {
+  return orderOriginByExpr.get(expr);
+}
+
+const c11LoweredCastByExpr = new WeakSet<ScalarExpr>();
+
+/** Marks a lowered `CAST(... AS numeric)` emitted for Minnow's C11 `AVG(int)` merged-key rule. */
+export function markC11LoweredCast(expr: ScalarExpr): void {
+  c11LoweredCastByExpr.add(expr);
+}
+
+export function isC11LoweredCast(expr: ScalarExpr): boolean {
+  return c11LoweredCastByExpr.has(expr);
+}
+
+/**
+ * Strips sequential operator IDs / minted output names from a lowered IR relation or scalar
+ * expression and substitutes bound correlation parameter slots with their outer expressions so
+ * two semantically identical subqueries compare equal in `sameOrderExpression`.
+ */
+export function canonicalizeRelForOrder(
+  value: unknown,
+  slotToOuter: ReadonlyMap<number, unknown>,
+): unknown {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (ArrayBuffer.isView(value)) return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeRelForOrder(item, slotToOuter));
+  }
+  const obj = value as Record<string, unknown>;
+  const winWrap = windowWrapperInfoByRel.get(obj);
+  if (winWrap !== undefined) {
+    return {
+      __windowWrapper: true,
+      base: canonicalizeRelForOrder(winWrap.base, slotToOuter),
+      windows: canonicalizeRelForOrder(winWrap.windows, slotToOuter),
+    };
+  }
+  if ("__decorrelatedThunk" in obj && typeof obj.__decorrelatedThunk === "function") {
+    return canonicalizeRelForOrder((obj.__decorrelatedThunk as () => unknown)(), slotToOuter);
+  }
+  if (obj.op === "param" && typeof obj.slot === "number") {
+    const outerExpr = slotToOuter.get(obj.slot);
+    if (outerExpr !== undefined) {
+      return typeof outerExpr === "object" && outerExpr !== null && "__applyBinding" in outerExpr
+        ? outerExpr
+        : { __pendingOuter: outerExpr };
+    }
+  }
+  if (obj.op === "apply" && Array.isArray(obj.bindings)) {
+    const innerSlots = new Map<number, unknown>(slotToOuter);
+    const canonicalBindings: unknown[] = [];
+    for (let i = 0; i < obj.bindings.length; i++) {
+      const binding = obj.bindings[i] as { readonly slot?: number; readonly expr?: unknown };
+      if (typeof binding.slot === "number") {
+        innerSlots.set(binding.slot, { __applyBinding: i });
+      }
+      canonicalBindings.push({ expr: canonicalizeRelForOrder(binding.expr, slotToOuter) });
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(obj)) {
+      if (key === "id") continue;
+      if (key === "bindings") {
+        out[key] = canonicalBindings;
+      } else if (key === "inner") {
+        out[key] = canonicalizeRelForOrder(entry, innerSlots);
+      } else {
+        out[key] = canonicalizeRelForOrder(entry, slotToOuter);
+      }
+    }
+    return out;
+  }
+  const out: Record<string, unknown> = {};
+  const isWinOrigin = "__win" in obj;
+  for (const [key, entry] of Object.entries(obj)) {
+    if (key === "id" && typeof obj.op === "string") continue;
+    if (key === "name" && typeof entry === "string" && isMinted(entry)) continue;
+    // Inside separate subqueries, PostgreSQL equal() compares analyzed WindowClauses rather than
+    // raw WindowDef syntax (so `ORDER BY id`, `qv.id`, `"id"`, `id::int`, `id ASC`, `NULLS LAST`
+    // match across subqueries while still remaining distinct within the same query block).
+    if (isWinOrigin && (key === "partition" || key === "order")) continue;
+    out[key] = canonicalizeRelForOrder(entry, slotToOuter);
+  }
+  if (typeof obj.op === "string") {
+    const sOrig = obj as unknown as ScalarExpr;
+    const sOut = out as unknown as ScalarExpr;
+    const tag = orderCastTagOf(sOrig);
+    if (tag !== undefined) {
+      rememberOrderCastTag(
+        sOut,
+        tag.tag,
+        tag.inner === undefined
+          ? undefined
+          : (canonicalizeRelForOrder(tag.inner, slotToOuter) as ScalarExpr),
+      );
+    }
+    const unf = unfoldedScalarExpr(sOrig);
+    if (unf !== sOrig) {
+      rememberUnfoldedExpr(sOut, canonicalizeRelForOrder(unf, slotToOuter) as ScalarExpr);
+    }
+    const orig = orderOriginOf(sOrig);
+    if (orig !== undefined) {
+      rememberOrderOrigin(sOut, canonicalizeRelForOrder(orig, slotToOuter));
+    }
+    if (isC11LoweredCast(sOrig)) markC11LoweredCast(sOut);
+  }
+  return out;
+}
+
+/**
+ * PostgreSQL `findTargetlistEntrySQL92` / `addTargetToSortList` equivalence:
+ * preserves `text` ↔ `varchar` relabel tags, untyped literal tags, pre-fold expressions
+ * (`1 + 0` ≠ `1`, `-1::int` ≠ `(-1)::int`), and underlying window / aggregate / subquery origins.
+ * Handles BigInt and TypedArrays directly without JSON serialization.
+ */
+export function sameOrderExpression(
+  a: unknown,
+  b: unknown,
+  resolveDecorrelated?: (expr: Expression) => unknown,
+): boolean {
+  if (a !== null && typeof a === "object" && b !== null && typeof b === "object") {
+    const sa = a as ScalarExpr;
+    const sb = b as ScalarExpr;
+    const tagA = orderCastTagOf(sa);
+    const tagB = orderCastTagOf(sb);
+    if (tagA !== undefined || tagB !== undefined) {
+      if (tagA?.tag !== tagB?.tag) return false;
+      if (
+        tagA !== undefined &&
+        tagB !== undefined &&
+        (tagA.inner !== undefined || tagB.inner !== undefined)
+      ) {
+        if (tagA.inner === undefined || tagB.inner === undefined) return false;
+        return sameOrderExpression(tagA.inner, tagB.inner, resolveDecorrelated);
+      }
+    }
+    const ua = unfoldedScalarExpr(sa);
+    const ub = unfoldedScalarExpr(sb);
+    if (ua !== sa || ub !== sb) return sameOrderExpression(ua, ub, resolveDecorrelated);
+    const unwrapOrigin = (raw: unknown): unknown => {
+      if (raw !== null && typeof raw === "object") {
+        if ("__decorrelatedThunk" in raw && typeof raw.__decorrelatedThunk === "function") {
+          return (raw.__decorrelatedThunk as () => unknown)();
+        }
+        if (resolveDecorrelated !== undefined && "__decorrelatedExpr" in raw) {
+          return resolveDecorrelated(
+            (raw as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr,
+          );
+        }
+      }
+      return raw;
+    };
+    const oa = unwrapOrigin(orderOriginOf(sa));
+    const ob = unwrapOrigin(orderOriginOf(sb));
+    if (oa !== undefined || ob !== undefined) {
+      return sameOrderExpression(oa ?? sa, ob ?? sb, resolveDecorrelated);
+    }
+  }
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (
+      !ArrayBuffer.isView(a) ||
+      !ArrayBuffer.isView(b) ||
+      a.constructor !== b.constructor ||
+      a.byteLength !== b.byteLength
+    )
+      return false;
+    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
+      y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+    return true;
+  }
+  const x = Object.entries(a),
+    y = Object.entries(b);
+  return (
+    x.length === y.length &&
+    x.every(
+      ([key, value]) =>
+        Object.hasOwn(b, key) &&
+        sameOrderExpression(value, (b as Record<string, unknown>)[key], resolveDecorrelated),
+    )
+  );
+}
+
 /**
  * A lowered expression. `pending` marks a value whose type the context decides (PostgreSQL's
  * `unknown`): a string constant, a bare NULL, or a placeholder not yet typed by its position.
@@ -42,6 +279,8 @@ import {
 export interface Typed {
   /** Internal composite rendered as JSON bytes only for a later JSON consumer. */
   readonly record?: true;
+  /** PostgreSQL `varchar` (OID 1043) vs `text` (OID 25) distinction for ORDER BY cast matching. */
+  readonly varchar?: true;
   readonly expr: ScalarExpr;
   readonly nullable: boolean;
   /** Renders as a JS bigint (ruling R17.1; lower/result.ts). */
@@ -211,6 +450,25 @@ function parseByteaInput(text: string): Uint8Array {
 
 const ARRAY_TEXT_ENCODER = new TextEncoder();
 
+const COERCE_BOOL_TRUE = new Set(["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"]);
+const COERCE_BOOL_FALSE = new Set(["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"]);
+
+function trimAsciiBoolSpace(raw: string): string {
+  let start = 0;
+  let end = raw.length;
+  while (start < end) {
+    const c = raw.charCodeAt(start);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0b || c === 0x0c || c === 0x0d) start++;
+    else break;
+  }
+  while (end > start) {
+    const c = raw.charCodeAt(end - 1);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0b || c === 0x0c || c === 0x0d) end--;
+    else break;
+  }
+  return start === 0 && end === raw.length ? raw : raw.slice(start, end);
+}
+
 function parsePgArrayLiteral(
   source: string,
   type: Extract<PhysicalType, { kind: "array" }>,
@@ -367,9 +625,9 @@ function parsePgArrayLiteral(
       case "bytes":
         return parseByteaInput(t);
       case "bool": {
-        const w = t.trim().toLowerCase();
-        if (["t", "true", "y", "yes", "on", "1"].includes(w)) return true;
-        if (["f", "false", "n", "no", "off", "0"].includes(w)) return false;
+        const w = trimAsciiBoolSpace(t).toLowerCase();
+        if (COERCE_BOOL_TRUE.has(w)) return true;
+        if (COERCE_BOOL_FALSE.has(w)) return false;
         throw new PlanningError(`invalid input syntax for type boolean: "${t}"`, "22P02");
       }
       case "int32":
@@ -476,9 +734,9 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
         ? textLiteral(text, type)
         : castTo(textLiteral(text), type, assignment);
     case "bool": {
-      const word = text.trim().toLowerCase();
-      if (["t", "true", "y", "yes", "on", "1"].includes(word)) return boolLiteral(true);
-      if (["f", "false", "n", "no", "off", "0"].includes(word)) return boolLiteral(false);
+      const word = trimAsciiBoolSpace(text).toLowerCase();
+      if (COERCE_BOOL_TRUE.has(word)) return boolLiteral(true);
+      if (COERCE_BOOL_FALSE.has(word)) return boolLiteral(false);
       throw new PlanningError(`invalid input syntax for type boolean: "${text}"`, "22P02");
     }
     case "int32":
@@ -515,10 +773,15 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
   }
 }
 
-function castTo(expr: ScalarExpr, type: PhysicalType, assignment = false): ScalarExpr {
-  return assignment
-    ? { op: "cast", input: expr, type, assignment: true }
-    : { op: "cast", input: expr, type };
+function castTo(
+  expr: ScalarExpr,
+  type: PhysicalType,
+  assignment = false,
+  implicit = false,
+): ScalarExpr {
+  if (assignment) return { op: "cast", input: expr, type, assignment: true };
+  if (implicit) return { op: "cast", input: expr, type, implicit: true };
+  return { op: "cast", input: expr, type };
 }
 
 /**
@@ -601,21 +864,33 @@ export function coerce(
   // Fold an integer constant into an integer, numeric or float type it fits exactly.
   const value = integerLiteralValue(typed.expr);
   if (value !== null) {
+    const rawUnfolded = unfoldedScalarExpr(typed.expr);
+    const keepUnfolded = (folded: ScalarExpr): ScalarExpr => {
+      rememberUnfoldedExpr(
+        folded,
+        castTo(rawUnfolded, type, context === "assignment", context === "implicit"),
+      );
+      return folded;
+    };
     if (
       type.kind === "int64" ||
       type.kind === "int32" ||
       (type.kind === "decimal" && type.scale === null)
     ) {
       const folded = integerLiteral(value, type);
-      if (folded !== null) return { expr: folded, nullable: false, big };
+      if (folded !== null) return { expr: keepUnfolded(folded), nullable: false, big };
     } else if (
       (type.kind === "float64" || type.kind === "float32") &&
       Number.isSafeInteger(Number(value))
     )
-      return { expr: floatLiteral(Number(value), type), nullable: false, big: false };
+      return {
+        expr: keepUnfolded(floatLiteral(Number(value), type)),
+        nullable: false,
+        big: false,
+      };
   }
   return {
-    expr: castTo(typed.expr, type, context === "assignment"),
+    expr: castTo(typed.expr, type, context === "assignment", context === "implicit"),
     nullable: typed.nullable,
     big,
   };
@@ -686,6 +961,19 @@ export function comparisonType(
   }
   // A parameter this very comparison fixed to another type (`b IN ($1, ($1 = 1))`).
   inconsistentParameter([...values, typedAs(common)], parameters);
+  // PostgreSQL has no int/numeric = float4 operator: comparing real with another numeric type
+  // resolves float48/float84 (widening both operands to float64 rather than rounding to float32).
+  if (
+    common.kind === "float32" &&
+    values.some(
+      (value) =>
+        value.pending === undefined &&
+        value.expr.type.kind !== "float32" &&
+        NUMERIC_KINDS.has(value.expr.type.kind),
+    )
+  ) {
+    return { kind: "float64" };
+  }
   // An operator takes numeric, never numeric(5,2): `n52 = g` must not cast the bigint into the
   // column's modifier (22003 where PostgreSQL compares). CHAR keeps its blank-padded type.
   return withoutNumericModifier(common);
@@ -878,12 +1166,17 @@ function matchTypes(
   let candidate: PhysicalType | null = null;
   let named: PhysicalType | null = null;
   let candidateName = "";
+  let hasPending = false;
+  let hasTypmodMismatch = false;
   const sameCategory: Array<{ index: number; type: PhysicalType }> = [];
   for (const [index, value] of values.entries()) {
     // An untyped literal, NULL or `$n` is UNKNOWN: a parameter is pending only when it was lowered
     // before its type was deduced, and PostgreSQL ignores it there even if a later item deduced it
     // (its coercion to the result is then 42P08, `coerce`).
-    if (value.pending !== undefined) continue;
+    if (value.pending !== undefined) {
+      hasPending = true;
+      continue;
+    }
     const type = value.expr.type;
     if (candidate === null) {
       candidate = named = type;
@@ -891,9 +1184,10 @@ function matchTypes(
       continue;
     }
     if (samePhysicalType(candidate, type)) continue;
+    hasTypmodMismatch = true;
     if (sameBase(candidate, type)) {
       // Without the modifier, under the first one's name (character varying beside character).
-      candidate = baseType(type);
+      candidate = withoutModifier(candidate);
       continue;
     }
     // PostgreSQL (select_common_type: UNION, CASE, ARRAY, an IN list): types of different
@@ -923,7 +1217,11 @@ function matchTypes(
       );
     }
   }
-  const type = candidate ?? { kind: "text" };
+  const baseResult = candidate ?? { kind: "text" };
+  const type =
+    what !== "comparison" && (hasPending || hasTypmodMismatch)
+      ? withoutModifier(baseResult)
+      : baseResult;
   const context = what === "CASE" ? "CASE/WHEN" : what;
   const unconvertible = new Map<number, string>();
   for (const item of sameCategory)

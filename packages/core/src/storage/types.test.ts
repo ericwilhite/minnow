@@ -263,6 +263,18 @@ describe("storage metadata admission validation", () => {
       "trimmed non-empty name",
     );
     expect(() =>
+      validateSqlDomain(
+        { kind: "array", element: { type: "number" } as unknown as string },
+        "tags",
+      ),
+    ).toThrow(TypeError);
+    expect(() =>
+      validateSqlDomain(
+        { kind: "array", element: { type: "number" } as unknown as string },
+        "tags",
+      ),
+    ).toThrow(/expects a SQL element type name string/i);
+    expect(() =>
       validateEnumValues(new Array<string>(MAX_ENUM_VALUES + 1).fill("value"), "status"),
     ).toThrow("cannot exceed");
     expect(() =>

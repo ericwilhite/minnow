@@ -6,7 +6,12 @@
  * not free a live owner's handle.
  */
 import { ownedOrNone } from "../signals.js";
-import { OwnerUnresponsiveError, OwnershipLostError, isBusyError } from "./contract.js";
+import {
+  OwnerUnresponsiveError,
+  OwnershipLostError,
+  StoreLockedError,
+  isBusyError,
+} from "./contract.js";
 
 /** The slice of the Web Locks API ownership needs (`navigator.locks` adapts to it). */
 export interface LockManagerLike {
@@ -111,11 +116,12 @@ export async function requestUntil(
 export async function acquireFenced<T>(
   locks: LockManagerLike,
   name: string,
-  openFence: () => T | Promise<T>,
+  openFence: (remainingMs: number) => T | Promise<T>,
   closeFence: (fence: T) => void,
-  options: { steal?: boolean; timeoutMs?: number } = {},
+  options: { steal?: boolean; timeoutMs?: number; storeName?: string } = {},
 ): Promise<{ readonly lock: HeldLock; readonly fence: T }> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
+  const storeName = options.storeName ?? name;
   const deadline = Date.now() + timeoutMs;
   const lock = await requestUntil(locks, name, deadline, timeoutMs, options.steal === true);
   let delay = FIRST_RETRY_MS;
@@ -124,7 +130,8 @@ export async function acquireFenced<T>(
       lock.release();
       throw new OwnershipLostError(0);
     }
-    const attempt = Promise.resolve().then(openFence);
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const attempt = Promise.resolve().then(() => openFence(remainingMs));
     const outcome = await withDeadline(attempt, deadline - Date.now());
     if (outcome.kind === "deadline") {
       attempt.then(closeFence, () => undefined);
@@ -143,7 +150,13 @@ export async function acquireFenced<T>(
     }
     if (!isBusyError(outcome.error) || Date.now() + delay > deadline) {
       lock.release();
-      throw isBusyError(outcome.error) ? new OwnerUnresponsiveError(timeoutMs) : outcome.error;
+      if (isBusyError(outcome.error)) {
+        if (stolen(lock)) throw new OwnershipLostError(0);
+        throw options.steal === true
+          ? new OwnerUnresponsiveError(timeoutMs)
+          : new StoreLockedError(storeName, timeoutMs, { cause: outcome.error });
+      }
+      throw outcome.error;
     }
     await sleep(delay);
     delay = Math.min(delay * 2, MAX_RETRY_MS);

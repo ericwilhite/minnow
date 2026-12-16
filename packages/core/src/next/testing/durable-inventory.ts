@@ -324,7 +324,7 @@ export const DURABLE_EMISSIONS: Readonly<
     count: 1,
     kinds: ["catalogPage", "catalog"],
   },
-  "write/engine.ts:WritePathImpl.#writeFlush:writer.write -> ExtentWriter.write": {
+  "write/engine.ts:WritePathImpl.#writeFlushBatch:writer.write -> ExtentWriter.write": {
     count: 2,
     kinds: ["groupRoot", "tableStatistics"],
   },

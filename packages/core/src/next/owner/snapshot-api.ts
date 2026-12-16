@@ -40,6 +40,72 @@ function handle(value: unknown): string {
   return value;
 }
 
+/** Opens an async iterator over `source`, falling back to `getReader()` for Safari/WebKit `ReadableStream`. */
+function openSnapshotSource(source: AsyncIterable<Uint8Array>): {
+  readonly iterator: AsyncIterator<Uint8Array>;
+  close(): void;
+} {
+  const candidate: unknown = source;
+  if (typeof candidate === "object" && candidate !== null) {
+    const asyncIter = (candidate as { readonly [Symbol.asyncIterator]?: unknown })[
+      Symbol.asyncIterator
+    ];
+    if (typeof asyncIter === "function") {
+      const iterator = (asyncIter as () => AsyncIterator<Uint8Array>).call(candidate);
+      return {
+        iterator,
+        close: () => {
+          try {
+            void Promise.resolve(iterator.return?.()).catch(() => undefined);
+          } catch {
+            /* cleanup cannot replace the source error */
+          }
+        },
+      };
+    }
+    const getReader = (candidate as { readonly getReader?: unknown }).getReader;
+    if (typeof getReader === "function") {
+      const reader = (getReader as () => ReadableStreamDefaultReader<Uint8Array>).call(candidate);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        try {
+          reader.releaseLock();
+        } catch {
+          /* reader already released */
+        }
+      };
+      return {
+        iterator: {
+          async next() {
+            const chunk = await reader.read();
+            if (chunk.done) {
+              release();
+              return { done: true as const, value: undefined };
+            }
+            return { done: false as const, value: chunk.value };
+          },
+          return() {
+            void reader
+              .cancel()
+              .catch(() => undefined)
+              .finally(release);
+            return Promise.resolve({ done: true as const, value: undefined });
+          },
+        },
+        close: () => {
+          void reader
+            .cancel()
+            .catch(() => undefined)
+            .finally(release);
+        },
+      };
+    }
+  }
+  throw new TypeError("Snapshot source must be an AsyncIterable<Uint8Array>");
+}
+
 /** Races a stalled producer; iterator cleanup is requested but never awaited unboundedly. */
 async function nextChunk(iterator: AsyncIterator<Uint8Array>, signal?: AbortSignal) {
   signal?.throwIfAborted();
@@ -158,7 +224,7 @@ export class SnapshotClient implements SnapshotApi {
     signal?.throwIfAborted();
     const id = handle(await this.call("snapshotImportOpen", [], signal));
     const release = this.keepAlive();
-    let iterator: AsyncIterator<Uint8Array> | undefined;
+    let openedSource: ReturnType<typeof openSnapshotSource> | undefined;
     let writtenBytes = 0,
       complete = false;
     let aborting: Promise<unknown> | undefined;
@@ -169,10 +235,10 @@ export class SnapshotClient implements SnapshotApi {
     };
     ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
     try {
-      iterator = source[Symbol.asyncIterator]();
+      openedSource = openSnapshotSource(source);
       onProgress?.({ phase: "blocks", writtenBytes, totalBytes: 0 });
       for (;;) {
-        const next = await nextChunk(iterator, signal);
+        const next = await nextChunk(openedSource.iterator, signal);
         if (next.done) break;
         const bytes = next.value;
         if (!(bytes instanceof Uint8Array))
@@ -195,11 +261,7 @@ export class SnapshotClient implements SnapshotApi {
       ownedOrNone(signal)?.removeEventListener("abort", abort);
       try {
         if (!complete) {
-          try {
-            void Promise.resolve(iterator?.return?.()).catch(() => undefined);
-          } catch {
-            /* cleanup cannot replace the source error */
-          }
+          openedSource?.close();
           await cleanup();
         }
       } finally {

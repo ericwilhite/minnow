@@ -1,5 +1,5 @@
 import { installWindowInputs } from "./window-inputs.js";
-import { mint } from "../../engine/minted-names.js";
+import { mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
 import { rememberRowField } from "../../engine/json-call-sources.js";
@@ -16,16 +16,17 @@ import type { NativeStatement } from "./statements.js";
  * integer-division annotations (types decide both), statement-clock substitution and WITH TIES
  * expansion (the IR has `clockSlot` and `sort.withTies`).
  */
-import { expandedRowLock } from "../../engine/row-locking.js";
+import { expandedRowLock, strongestRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
+import type { PhysicalType } from "../types.js";
 import {
-  bindPendingSelectShapes,
+  bindNativePendingSelectShapes,
   childExpressions,
-  forEachBlockExpression,
   forEachNestedBlock,
-  compileQuery,
-  compileStatement,
+  compileNativeQuery,
+  compileNativeStatement,
   compileWithDeclaredTypes,
+  decorrelatedOriginOf,
   expandNaturalJoins,
   expandRowReferences,
   expandSourceColumnAliases,
@@ -34,18 +35,59 @@ import {
   expressionColumns,
   extendGroupByWithKeyDependents,
   foldIdentifierCase,
+  isAnonymousExpressionItem,
+  isResolvedOrderTarget,
   mergeJoinColumns,
+  type MergedJoinType,
+  orderVisibleOriginalAlias,
   blockHasSubqueries,
   prepareColumnarShape,
+  rememberDecorrelatedOrigin,
+  renamedOrderTargetsOf,
+  transparentProjectionSource,
 } from "../../engine/query.js";
-import { optimizePlan, qualifyCorrelatedReferences } from "../../engine/optimizer.js";
-import type { CompiledQuery } from "../../plan/model.js";
+import {
+  blockReferencesOutside,
+  optimizeNativePlan,
+  qualifyCorrelatedReferences,
+  validateRecordedJoinScopes,
+} from "../../engine/optimizer.js";
+import type { CompiledQuery, Expression } from "../../plan/model.js";
 
 /** The catalog facts the passes read, derived once per (catalog version) and cached. */
 export interface FrontEndCatalog {
   readonly columns: ReadonlyMap<string, readonly string[]>;
+  readonly columnTypes: ReadonlyMap<string, ReadonlyMap<string, MergedJoinType>>;
   readonly keys: ReadonlyMap<string, readonly string[]>;
   readonly views: ReadonlyMap<string, string>;
+}
+
+function physicalToMergedJoinType(type: PhysicalType): MergedJoinType | undefined {
+  switch (type.kind) {
+    case "int32":
+      return { tag: type.bits === 16 ? "int2" : "int4" };
+    case "int64":
+      return { tag: "int8" };
+    case "decimal":
+      return type.precision !== null || type.scale !== null
+        ? {
+            tag: "numeric",
+            typmod: `${String(type.precision ?? "")}:${String(type.scale ?? "")}`,
+          }
+        : { tag: "numeric" };
+    case "float32":
+      return { tag: "float4" };
+    case "float64":
+      return { tag: "float8" };
+    case "date":
+      return { tag: "date" };
+    case "timestamp":
+      return { tag: type.zoned ? "timestamptz" : "timestamp" };
+    case "text":
+      return { tag: "text" };
+    default:
+      return undefined;
+  }
 }
 
 const facts = new WeakMap<CatalogView, FrontEndCatalog>();
@@ -54,12 +96,19 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
   let cached = facts.get(catalog);
   if (cached !== undefined) return cached;
   const columns = new Map<string, readonly string[]>();
+  const columnTypes = new Map<string, ReadonlyMap<string, MergedJoinType>>();
   const keys = new Map<string, readonly string[]>();
   for (const table of [...catalog.tables, ...viewSources(catalog).tables.values()]) {
     columns.set(
       table.name,
       table.columns.map((column) => column.name),
     );
+    const types = new Map<string, MergedJoinType>();
+    for (const column of table.columns) {
+      const tag = physicalToMergedJoinType(column.type);
+      if (tag !== undefined) types.set(column.name, tag);
+    }
+    columnTypes.set(table.name, types);
     const primary = table.indexes.find((index) => index.id === table.primaryKey);
     if (primary !== undefined)
       keys.set(
@@ -69,16 +118,33 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
   }
   const views = new Map(catalog.views.map((view) => [view.name, view.bodySql]));
   for (const view of catalog.views)
-    if (view.outputs !== undefined)
+    if (view.outputs !== undefined) {
       columns.set(
         view.name,
         view.outputs.map((column) => column.name),
       );
+      const types = new Map<string, MergedJoinType>();
+      for (const column of view.outputs) {
+        const tag = physicalToMergedJoinType(column.type);
+        if (tag !== undefined) types.set(column.name, tag);
+      }
+      columnTypes.set(view.name, types);
+    }
   for (const [name, binding] of viewSources(catalog).views) {
     views.set(name, binding.view.bodySql);
-    columns.set(name, binding.view.outputs?.slice(0, binding.count).map((c) => c.name) ?? []);
+    const outs = binding.view.outputs?.slice(0, binding.count) ?? [];
+    columns.set(
+      name,
+      outs.map((c) => c.name),
+    );
+    const types = new Map<string, MergedJoinType>();
+    for (const column of outs) {
+      const tag = physicalToMergedJoinType(column.type);
+      if (tag !== undefined) types.set(column.name, tag);
+    }
+    columnTypes.set(name, types);
   }
-  cached = { columns, keys, views };
+  cached = { columns, columnTypes, keys, views };
   facts.set(catalog, cached);
   return cached;
 }
@@ -86,7 +152,7 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
 /** Parses one statement with declared widths (C5, R17.4). */
 export function parseStatement(text: string): NativeStatement {
   installWindowInputs();
-  const parsed = compileWithDeclaredTypes(() => compileStatement(text));
+  const parsed = compileWithDeclaredTypes(() => compileNativeStatement(text));
   const drop = catalogDrop(parsed);
   return parsed.kind === "drop-table" && drop
     ? {
@@ -111,71 +177,221 @@ export function parseAny(
 }
 
 /** Parses a SELECT with declared widths. */
-export function parseQuery(text: string): CompiledQuery {
+export function parseQuery(text: string, options?: { readonly nested?: boolean }): CompiledQuery {
   installWindowInputs();
-  return compileWithDeclaredTypes(() => compileQuery(text));
+  if (options?.nested === true) {
+    return compileWithDeclaredTypes(() => {
+      const parsed = compileNativeQuery(text, { optimize: false });
+      if (parsed.preserveUnoptimizedShape === true) {
+        delete parsed.preserveUnoptimizedShape;
+        return parsed;
+      }
+      return optimizeNativePlan(parsed, { nested: true });
+    });
+  }
+  return compileWithDeclaredTypes(() => compileNativeQuery(text));
 }
 
 /**
  * Runs the catalog and shape passes over a parsed query, in the current engine's order; the
  * shape passes repeat the wildcard binding as `createPreparedColumnarQuery` does (a no-op then).
  */
-export function prepareQuery(parsed: CompiledQuery, catalog: CatalogView): CompiledQuery {
-  return compileWithDeclaredTypes(() => prepareTypedQuery(parsed, catalog));
+export function prepareQuery(
+  parsed: CompiledQuery,
+  catalog: CatalogView,
+  options?: { readonly nested?: boolean },
+): CompiledQuery {
+  return compileWithDeclaredTypes(() => prepareTypedQuery(parsed, catalog, options));
 }
 
 /** Bind quoted names by their original parts before legacy string-based qualification. */
 function bindQuotedIdentifiers(
   plan: CompiledQuery,
   columnsOf: (name: string) => readonly string[] | undefined,
+  outerSources: ReadonlyArray<typeof plan.base> = [],
 ): void {
-  forEachNestedBlock(plan, (nested) => bindQuotedIdentifiers(nested, columnsOf));
+  const bindSource = (
+    src: typeof plan.base,
+    inheritedOuter: ReadonlyArray<typeof plan.base>,
+  ): void => {
+    if (src.derived !== undefined) bindQuotedIdentifiers(src.derived, columnsOf, inheritedOuter);
+    if (src.union !== undefined) {
+      for (const member of src.union.blocks)
+        bindQuotedIdentifiers(member, columnsOf, inheritedOuter);
+    }
+    if (src.windowed !== undefined) {
+      bindQuotedIdentifiers(src.windowed.block, columnsOf, inheritedOuter);
+    }
+    if (src.recursive !== undefined) {
+      bindQuotedIdentifiers(src.recursive.base, columnsOf, inheritedOuter);
+      bindQuotedIdentifiers(src.recursive.step, columnsOf, inheritedOuter);
+    }
+  };
+  bindSource(plan.base, outerSources);
+  for (let i = 0; i < plan.joins.length; i++) {
+    const join = plan.joins[i];
+    if (join === undefined) continue;
+    const inherited =
+      join.lateral === true
+        ? [...outerSources, plan.base, ...plan.joins.slice(0, i)]
+        : outerSources;
+    bindSource(join, inherited);
+  }
   const sources = [plan.base, ...plan.joins];
-  const names = (source: typeof plan.base): readonly string[] | undefined =>
-    source.columnAliases ??
-    source.derived?.select.map((item) => item.alias) ??
-    source.union?.blocks[0]?.select.map((item) => item.alias) ??
-    source.windowed?.block.select.map((item) => item.alias) ??
-    columnsOf(source.table);
-  const visit = (expression: import("../../plan/model.js").Expression): void => {
+  const names = (source: typeof plan.base): readonly string[] | undefined => {
+    if (source.columnAliases !== undefined) return source.columnAliases;
+    if (source.derived !== undefined) return blockOutputColumns(source.derived, columnsOf);
+    if (source.union !== undefined) {
+      const first = source.union.blocks[0];
+      return first === undefined ? undefined : blockOutputColumns(first, columnsOf);
+    }
+    if (source.windowed !== undefined) {
+      const innerCols = blockOutputColumns(source.windowed.block, columnsOf);
+      return innerCols === undefined
+        ? undefined
+        : [...innerCols, ...source.windowed.windows.map((spec) => spec.alias)];
+    }
+    if (source.recursive !== undefined) return undefined;
+    if (source.noFrom === true) return [];
+    return columnsOf(source.table);
+  };
+  const outputAliases = new Set<string>();
+  for (const item of plan.select) {
+    if (isAnonymousExpressionItem(item)) continue;
+    const orig = orderVisibleOriginalAlias(item);
+    if (orig !== undefined) {
+      outputAliases.add(orig);
+      continue;
+    }
+    const sep = item.alias.indexOf(NUL);
+    outputAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
+  }
+  const visit = (
+    expression: Expression,
+    aliasMode: "none" | "fallback" | "prefer" = "none",
+  ): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      bindQuotedIdentifiers(expression.block, columnsOf, [...outerSources, ...sources]);
+      return;
+    }
     const source = identifierSource(expression);
     if (expression.kind === "column" && source !== undefined) {
+      if (isResolvedOrderTarget(expression) || renamedOrderTargetsOf(expression) !== undefined) {
+        return;
+      }
       const name = source.parts.at(-1) ?? "";
-      const candidates =
-        source.parts.length === 1
-          ? sources
-          : sources.filter(
-              (entry) =>
-                entry.alias === source.parts[0] ||
-                (!source.quoted[0] && entry.alias === source.parts[0]?.toLowerCase()),
+      if (aliasMode === "prefer" && source.parts.length === 1 && outputAliases.has(name)) {
+        return;
+      }
+      const matchAlias = (entry: typeof plan.base): boolean =>
+        entry.alias === source.parts[0] ||
+        (!source.quoted[0] && entry.alias === source.parts[0]?.toLowerCase());
+      const candidates = source.parts.length === 1 ? sources : sources.filter(matchAlias);
+      const findColumnOrdinals = (
+        columns: readonly string[] | undefined,
+        target: string,
+      ): number[] => {
+        if (columns === undefined) return [];
+        const found: number[] = [];
+        for (let ordinal = 0; ordinal < columns.length; ordinal++) {
+          const col = columns[ordinal];
+          if (col === undefined) continue;
+          const sep = col.indexOf(NUL);
+          const colName = sep > 0 ? col.slice(0, sep) : col;
+          if (colName === target) found.push(ordinal);
+        }
+        return found;
+      };
+      if (candidates.length === 0) {
+        if (source.parts.length >= 2 && outerSources.length > 0) {
+          const outerCandidates = outerSources.filter(matchAlias);
+          if (outerCandidates.length > 0) {
+            const outerMatches = outerCandidates.flatMap((entry) =>
+              findColumnOrdinals(names(entry), name).map((ordinal) => ({ entry, ordinal })),
             );
-      if (candidates.length === 0)
+            if (outerMatches.length > 1) {
+              throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
+            }
+            const outerMatch = outerMatches[0];
+            if (outerMatch !== undefined) {
+              expression.reference = `${outerMatch.entry.alias}.${name}`;
+              return;
+            }
+            if (outerCandidates.every((entry) => names(entry) !== undefined)) {
+              throw new PlanningError(`column "${name}" does not exist`, "42703");
+            }
+            return;
+          }
+        }
         throw new PlanningError(
           `missing FROM-clause entry for table "${source.parts[0] ?? ""}"`,
           "42P01",
         );
-      const matches = candidates.flatMap((entry) => {
-        const columns = names(entry);
-        const ordinal = columns?.indexOf(name) ?? -1;
-        return ordinal < 0 ? [] : [{ entry, ordinal }];
-      });
-      if (matches.length > 1)
+      }
+      const matches = candidates.flatMap((entry) =>
+        findColumnOrdinals(names(entry), name).map((ordinal) => ({ entry, ordinal })),
+      );
+      if (matches.length > 1) {
+        if (
+          source.parts.length === 1 &&
+          plan.joins.some((j) => j.using?.includes(name) === true || j.natural === true)
+        ) {
+          return;
+        }
         throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
+      }
+      const hasMergedWildcardSource = (src: CompiledQuery["base"]): boolean => {
+        if (src.derived === undefined) return false;
+        const block = src.derived;
+        const hasUnqualifiedStar = block.select.some(
+          (item) => item.expression.kind === "wildcard" && item.expression.table === undefined,
+        );
+        if (!hasUnqualifiedStar) return false;
+        if (block.joins.some((j) => j.using !== undefined || j.natural === true)) return true;
+        return [block.base, ...block.joins].some(hasMergedWildcardSource);
+      };
       const match = matches[0];
       if (match !== undefined) {
-        rememberRowField(expression, match.entry.alias, match.ordinal);
+        if (!hasMergedWildcardSource(match.entry) || name.includes(".")) {
+          rememberRowField(expression, match.entry.alias, match.ordinal);
+        }
         expression.reference = `${match.entry.alias}.${name}`;
-      } else if (candidates.every((entry) => names(entry) !== undefined))
+      } else if (
+        !(aliasMode === "fallback" && source.parts.length === 1 && outputAliases.has(name)) &&
+        !(
+          source.parts.length === 1 &&
+          outerSources.some((entry) => findColumnOrdinals(names(entry), name).length > 0)
+        ) &&
+        candidates.every((entry) => names(entry) !== undefined)
+      )
         throw new PlanningError(`column "${name}" does not exist`, "42703");
     }
-    childExpressions(expression).forEach(visit);
+    childExpressions(expression).forEach((child) => visit(child, "none"));
   };
-  forEachBlockExpression(plan, visit);
+  for (const item of plan.select) visit(item.expression, "none");
+  for (const predicate of plan.predicates) {
+    visit(predicate.left, "none");
+    visit(predicate.right, "none");
+  }
+  for (const join of plan.joins) {
+    if (join.on !== undefined) visit(join.on, "none");
+  }
+  for (const group of plan.groupBy) visit(group, "fallback");
+  for (const predicate of plan.having) {
+    visit(predicate.left, "none");
+    visit(predicate.right, "none");
+  }
+  for (const order of plan.orderBy) visit(order.expression, "prefer");
 }
 
-function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): CompiledQuery {
+function prepareTypedQuery(
+  parsed: CompiledQuery,
+  catalog: CatalogView,
+  options?: { readonly nested?: boolean },
+): CompiledQuery {
   const front = frontEndCatalog(catalog);
   const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
+  assertNoUnnamedParameterizedLateral(parsed, columnsOf);
   bindQuotedIdentifiers(parsed, columnsOf);
   let plan = foldIdentifierCase(parsed, front.columns);
   plan = expandRowReferences(plan, columnsOf);
@@ -192,7 +408,9 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
       if (projection) {
         // Bind before projecting the historical prefix. Alias lists would make later
         // projection pruning look like a schema-width change to the shared front end.
-        body = bindPendingSelectShapes(body, columnsOf);
+        body = bindNativePendingSelectShapes(body, columnsOf, undefined, (t, c) =>
+          front.columnTypes.get(t)?.get(c),
+        );
         const wrapper = parseQuery("SELECT 1");
         const alias = mint("view source");
         wrapper.base = {
@@ -212,25 +430,390 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
     }
     return body;
   };
-  if (front.views.size > 0) plan = expandViewSources(plan, viewBody);
+  const lockBodies = new Map<string, CompiledQuery>();
+  const lockViewBody = (name: string): CompiledQuery | undefined => {
+    const body = viewBody(name);
+    if (body !== undefined) lockBodies.set(name, body);
+    return body;
+  };
+  const preExpandPlan = plan;
+  if (front.views.size > 0) {
+    assertNoRankedLateralOverViews(plan, front.views, columnsOf);
+    plan = expandViewSources(plan, viewBody);
+  }
   bindQuotedIdentifiers(plan, columnsOf);
-  const rowLocking = expandedRowLock(
-    parsed,
-    bodies.values(),
-    front.views.size === 0 ? undefined : (body) => expandRowLockCteViews(body, viewBody),
-  );
+  validateRecordedJoinScopes(plan, front.columns, true);
+  // Compute row-locking intent only from live (non-dead-CASE / non-shadowed-COALESCE) view
+  // references; dead expression arms still expand above for binding, but never acquire locks.
+  const livePlanLock =
+    front.views.size === 0 ? undefined : expandRowLockCteViews(preExpandPlan, lockViewBody);
+  const rowLocking = strongestRowLock([
+    livePlanLock,
+    expandedRowLock(
+      parsed,
+      lockBodies.values(),
+      front.views.size === 0 ? undefined : (body) => expandRowLockCteViews(body, lockViewBody),
+    ),
+  ]);
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
   if (front.keys.size > 0)
     plan = extendGroupByWithKeyDependents(plan, (name) => front.keys.get(name), columnsOf);
-  plan = bindPendingSelectShapes(plan, columnsOf);
+  const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
+    front.columnTypes.get(tableName)?.get(columnName);
+  const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
+  plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption, typeOf);
   plan = expandRowReferences(plan, columnsOf);
-  plan = mergeJoinColumns(plan, columnsOf);
+  plan = mergeJoinColumns(plan, columnsOf, typeOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   if (blockHasSubqueries(plan))
-    plan = optimizePlan(qualifyCorrelatedReferences(plan, front.columns), { resolvedNames: true });
+    plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
+      resolvedNames: true,
+      tableColumns: front.columns,
+      ...nestedOption,
+    });
   checkHavingNames(plan, columnsOf);
-  return prepareColumnarShape(plan, columnsOf);
+  plan = prepareColumnarShape(plan, columnsOf, typeOf);
+  prepareDecorrelatedOrigins(plan, front, columnsOf, viewBody);
+  return plan;
+}
+
+/**
+ * Decorrelated subquery AST origins saved at parse time (before `prepareTypedQuery`) have not yet
+ * run view expansion, case folding, join-column merging, or shape passes. Prepare them lazily when
+ * present so `resolveDecorrelated` lowers views, NATURAL/USING joins, and nested subqueries cleanly.
+ */
+function prepareDecorrelatedOrigins(
+  root: CompiledQuery,
+  front: FrontEndCatalog,
+  columnsOf: (name: string) => readonly string[] | undefined,
+  viewBody: (name: string) => CompiledQuery | undefined,
+): void {
+  const prepared = new WeakSet<Expression>();
+  const prepareBlock = (origBlock: CompiledQuery): CompiledQuery => {
+    let b = foldIdentifierCase(origBlock, front.columns);
+    b = expandRowReferences(b, columnsOf);
+    const expandViewsDeep = (blk: CompiledQuery): CompiledQuery => {
+      const expanded = expandViewSources(blk, viewBody);
+      const visitSubExpr = (node: Expression): void => {
+        if (node.kind === "subquery" || node.kind === "exists") {
+          node.block = expandViewsDeep(node.block);
+          return;
+        }
+        for (const child of childExpressions(node)) visitSubExpr(child);
+      };
+      const visitSubBlock = (cur: CompiledQuery): void => {
+        for (const item of cur.select) visitSubExpr(item.expression);
+        for (const p of cur.predicates) {
+          visitSubExpr(p.left);
+          visitSubExpr(p.right);
+        }
+        for (const join of cur.joins) {
+          if (join.on !== undefined) visitSubExpr(join.on);
+        }
+        for (const g of cur.groupBy) visitSubExpr(g);
+        for (const p of cur.having) {
+          visitSubExpr(p.left);
+          visitSubExpr(p.right);
+        }
+        for (const o of cur.orderBy) visitSubExpr(o.expression);
+        forEachNestedBlock(cur, visitSubBlock);
+      };
+      visitSubBlock(expanded);
+      return expanded;
+    };
+    if (front.views.size > 0) b = expandViewsDeep(b);
+    if (front.keys.size > 0) {
+      b = extendGroupByWithKeyDependents(b, (name) => front.keys.get(name), columnsOf);
+    }
+    const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
+      front.columnTypes.get(tableName)?.get(columnName);
+    b = bindNativePendingSelectShapes(b, columnsOf, { nested: true }, typeOf);
+    b = expandRowReferences(b, columnsOf);
+    b = mergeJoinColumns(b, columnsOf, typeOf);
+    b = expandSourceColumnAliases(b, columnsOf);
+    b = expandNaturalJoins(b, columnsOf);
+    // Do NOT re-run optimizeNativePlan here: `b` may contain inner subqueries correlated to a
+    // grandparent scope that is not visible in `b`'s FROM list; `from.ts:applySubquery` already
+    // lowers any remaining correlated subqueries with the full outer scope chain.
+    // Wrap `b` as a derived source of a trivial shell so `prepareColumnarShape` runs every
+    // shape pass on `b` while skipping `assertTopLevelNamesResolve` on outer correlated columns.
+    const shell = parseQuery("SELECT 1");
+    shell.base = { table: mint("bound view"), alias: mint("view source"), derived: b };
+    const shaped = prepareColumnarShape(shell, columnsOf, typeOf);
+    const result = shaped.base.derived ?? b;
+    visitBlock(result);
+    return result;
+  };
+  const prepareOrigin = (origin: Expression): Expression => {
+    if (origin.kind === "subquery" || origin.kind === "exists") {
+      const preparedOrigin: Expression = { ...origin, block: prepareBlock(origin.block) };
+      prepared.add(preparedOrigin);
+      return preparedOrigin;
+    }
+    if (origin.kind === "condition" && origin.right.kind === "subquery") {
+      const leftShell = parseQuery("SELECT 1");
+      leftShell.select = [{ expression: origin.left, alias: "x" }];
+      const foldedLeft =
+        foldIdentifierCase(leftShell, front.columns).select[0]?.expression ?? origin.left;
+      const preparedOrigin: Expression = {
+        ...origin,
+        left: foldedLeft,
+        right: { ...origin.right, block: prepareBlock(origin.right.block) },
+      };
+      prepared.add(preparedOrigin);
+      visitExpr(preparedOrigin.left);
+      return preparedOrigin;
+    }
+    return origin;
+  };
+  const visitExpr = (expr: Expression): void => {
+    const origin = decorrelatedOriginOf(expr);
+    if (origin !== undefined && !prepared.has(origin)) {
+      prepared.add(origin);
+      rememberDecorrelatedOrigin(expr, prepareOrigin(origin));
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") {
+      visitBlock(expr.block);
+      return;
+    }
+    for (const child of childExpressions(expr)) visitExpr(child);
+  };
+  const visitBlock = (block: CompiledQuery): void => {
+    for (const item of block.select) visitExpr(item.expression);
+    for (const p of block.predicates) {
+      visitExpr(p.left);
+      visitExpr(p.right);
+    }
+    for (const join of block.joins) {
+      if (join.on !== undefined) visitExpr(join.on);
+    }
+    for (const g of block.groupBy) visitExpr(g);
+    for (const p of block.having) {
+      visitExpr(p.left);
+      visitExpr(p.right);
+    }
+    for (const o of block.orderBy) visitExpr(o.expression);
+    forEachNestedBlock(block, visitBlock);
+  };
+  visitBlock(root);
+}
+
+const LATERAL_RANKED_PREFIX = `${NUL}lateral ranked `;
+
+function sourceOutputColumns(
+  src: CompiledQuery["base"],
+  columnsOf: (name: string) => readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (src.columnAliases !== undefined) return src.columnAliases;
+  if (src.noFrom === true) return [];
+  if (src.derived !== undefined) return blockOutputColumns(src.derived, columnsOf);
+  if (src.union !== undefined) {
+    const first = src.union.blocks[0];
+    return first === undefined ? undefined : blockOutputColumns(first, columnsOf);
+  }
+  if (src.windowed !== undefined) return blockOutputColumns(src.windowed.block, columnsOf);
+  if (src.recursive !== undefined) return undefined;
+  return columnsOf(src.table);
+}
+
+function blockOutputColumns(
+  block: CompiledQuery,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (block.pendingOutputAliases !== undefined) return block.pendingOutputAliases.columns;
+  const cols: string[] = [];
+  for (const item of block.select) {
+    if (item.expression.kind === "wildcard") {
+      const target = item.expression.table;
+      if (target === undefined) {
+        const baseCols = sourceOutputColumns(block.base, columnsOf);
+        if (baseCols === undefined) return undefined;
+        let starCols = [...baseCols];
+        for (const join of block.joins) {
+          const joinCols = sourceOutputColumns(join, columnsOf);
+          if (joinCols === undefined) return undefined;
+          if (join.using !== undefined) {
+            const merged = join.using;
+            const mergedSet = new Set(merged);
+            starCols = [
+              ...merged,
+              ...starCols.filter((c) => !mergedSet.has(c)),
+              ...joinCols.filter((c) => !mergedSet.has(c)),
+            ];
+          } else if (join.natural === true) {
+            const rightSet = new Set(joinCols);
+            const merged: string[] = [];
+            const mergedSet = new Set<string>();
+            for (const col of starCols) {
+              if (rightSet.has(col) && !mergedSet.has(col)) {
+                merged.push(col);
+                mergedSet.add(col);
+              }
+            }
+            starCols = [
+              ...merged,
+              ...starCols.filter((c) => !mergedSet.has(c)),
+              ...joinCols.filter((c) => !mergedSet.has(c)),
+            ];
+          } else {
+            for (const c of joinCols) starCols.push(c);
+          }
+        }
+        for (const c of starCols) cols.push(c);
+      } else {
+        const sources = [block.base, ...block.joins].filter((s) => s.alias === target);
+        if (sources.length === 0) return undefined;
+        for (const s of sources) {
+          const sCols = sourceOutputColumns(s, columnsOf);
+          if (sCols === undefined) return undefined;
+          for (const c of sCols) cols.push(c);
+        }
+      }
+    } else {
+      cols.push(item.alias);
+    }
+  }
+  return cols;
+}
+
+function lateralMayBeCorrelated(
+  derived: CompiledQuery,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): boolean {
+  if (blockReferencesOutside(derived)) return true;
+  const inner =
+    transparentProjectionSource(derived, { allowMintedRenames: true })?.inner ?? derived;
+  const unqualified: string[] = [];
+  const collectUnqualified = (expr: Expression): boolean => {
+    if (expr.kind === "column" && !expr.reference.includes(".")) {
+      unqualified.push(expr.reference);
+      return false;
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") {
+      return blockReferencesOutside(expr.block);
+    }
+    return childExpressions(expr).some(collectUnqualified);
+  };
+  const hasCorrelatedSubquery =
+    inner.select.some((item) => collectUnqualified(item.expression)) ||
+    inner.predicates.some((p) => collectUnqualified(p.left) || collectUnqualified(p.right)) ||
+    inner.joins.some(
+      (j) =>
+        (j.on !== undefined && collectUnqualified(j.on)) ||
+        collectUnqualified(j.left) ||
+        collectUnqualified(j.right),
+    ) ||
+    inner.groupBy.some(collectUnqualified) ||
+    inner.having.some((p) => collectUnqualified(p.left) || collectUnqualified(p.right)) ||
+    inner.orderBy.some((o) => collectUnqualified(o.expression));
+  if (hasCorrelatedSubquery) return true;
+  if (unqualified.length === 0) return false;
+  const localColumns = new Set<string>(inner.select.map((item) => item.alias));
+  for (const src of [inner.base, ...inner.joins]) {
+    const cols = sourceOutputColumns(src, columnsOf);
+    if (cols === undefined) return true;
+    for (const col of cols) localColumns.add(col);
+  }
+  return unqualified.some((ref) => !localColumns.has(ref));
+}
+
+function assertNoUnnamedParameterizedLateral(
+  plan: CompiledQuery,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): void {
+  const visitBlock = (block: CompiledQuery): void => {
+    for (const join of block.joins) {
+      if (join.lateral !== true || join.derived === undefined) continue;
+      if (!lateralMayBeCorrelated(join.derived, columnsOf)) continue;
+      const inner =
+        transparentProjectionSource(join.derived, { allowMintedRenames: true })?.inner ??
+        join.derived;
+      if (inner.limitParameter === undefined && inner.offsetParameter === undefined) continue;
+      if (
+        block.select.some(isAnonymousExpressionItem) ||
+        join.derived.select.some(isAnonymousExpressionItem) ||
+        inner.select.some(isAnonymousExpressionItem)
+      ) {
+        throw new TypeError(
+          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with unnamed output expressions",
+        );
+      }
+    }
+    forEachNestedBlock(block, visitBlock);
+  };
+  visitBlock(plan);
+}
+
+function assertNoRankedLateralOverViews(
+  plan: CompiledQuery,
+  views: ReadonlyMap<string, string>,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): void {
+  const state = { hasRankedLateral: false, hasView: false };
+  const visitExpr = (expression: Expression): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      visitBlock(expression.block);
+      return;
+    }
+    for (const child of childExpressions(expression)) visitExpr(child);
+  };
+  const visitBlock = (block: CompiledQuery): void => {
+    for (const source of [block.base, ...block.joins]) {
+      if (source.table.startsWith(LATERAL_RANKED_PREFIX)) {
+        state.hasRankedLateral = true;
+      }
+      if (
+        source.lateral === true &&
+        source.derived !== undefined &&
+        lateralMayBeCorrelated(source.derived, columnsOf)
+      ) {
+        const inner =
+          transparentProjectionSource(source.derived, { allowMintedRenames: true })?.inner ??
+          source.derived;
+        if (
+          inner.limit !== undefined ||
+          inner.offset !== undefined ||
+          inner.limitParameter !== undefined ||
+          inner.offsetParameter !== undefined
+        ) {
+          state.hasRankedLateral = true;
+        }
+      }
+      if (
+        source.derived === undefined &&
+        source.union === undefined &&
+        source.recursive === undefined &&
+        source.windowed === undefined &&
+        views.has(source.table)
+      ) {
+        state.hasView = true;
+      }
+    }
+    for (const item of block.select) visitExpr(item.expression);
+    for (const predicate of block.predicates) {
+      visitExpr(predicate.left);
+      visitExpr(predicate.right);
+    }
+    for (const join of block.joins) {
+      if (join.on !== undefined) visitExpr(join.on);
+      visitExpr(join.left);
+      visitExpr(join.right);
+    }
+    for (const expr of block.groupBy) visitExpr(expr);
+    for (const predicate of block.having) {
+      visitExpr(predicate.left);
+      visitExpr(predicate.right);
+    }
+    for (const order of block.orderBy) visitExpr(order.expression);
+    forEachNestedBlock(block, visitBlock);
+  };
+  visitBlock(plan);
+  if (state.hasRankedLateral && state.hasView) {
+    throw new TypeError(
+      "Correlated LATERAL queries with LIMIT or OFFSET are not supported over views",
+    );
+  }
 }
 
 /**

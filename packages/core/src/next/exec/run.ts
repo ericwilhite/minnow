@@ -153,6 +153,18 @@ export class QueryRuntime {
   } | null = null;
   modifyOutput: ((writer: Operator) => Operator) | null = null;
   readonly counts = { inserted: 0, updated: 0, deleted: 0 };
+  sequenceLsn = 0;
+  #onSequenceLsn: ((lsn: number) => void) | null = null;
+  onSequenceLsn(listener: (lsn: number) => void): void {
+    this.#onSequenceLsn = listener;
+    if (this.sequenceLsn > 0) listener(this.sequenceLsn);
+  }
+  recordSequenceLsn(lsn: number): void {
+    if (lsn > this.sequenceLsn) {
+      this.sequenceLsn = lsn;
+      this.#onSequenceLsn?.(lsn);
+    }
+  }
   #phaseCapable = false;
   #handoff = false;
   #scope: ResourcePhase | null = null;
@@ -267,22 +279,93 @@ export class QueryRuntime {
   readonly #initPlanCleanups: Array<() => void> = [];
   readonly #pendingInitPlans = new Map<number, () => Promise<void>>();
   readonly #pendingInitSlotSet = new Set<number>();
+  #parentInitRuntime: QueryRuntime | null = null;
+  #inheritedSlotMap: readonly number[] = [];
+  #inheritedInitLocalSlots: readonly number[] = [];
+  #ftsSlotSet: ReadonlySet<number> | null | undefined = undefined;
+  #ownedParamSlots = false;
+  #initPlanRels: Map<number, Rel> | null = null;
+  #sharedInitPlanRels = false;
   readonly #initPlanInFlight = new Map<number, Promise<void>>();
   get hasPendingInitPlans(): boolean {
-    return this.#pendingInitSlotSet.size > 0;
+    return (
+      this.#pendingInitSlotSet.size > 0 || (this.#parentInitRuntime?.hasPendingInitPlans ?? false)
+    );
   }
-  registerPendingInitPlan(slot: number, runner: () => Promise<void>): void {
+  isPendingInitPlan(slot: number): boolean {
+    if (this.#pendingInitSlotSet.has(slot)) return true;
+    const parent = this.#parentInitRuntime;
+    if (parent === null) return false;
+    const parentSlot = this.#inheritedSlotMap[slot];
+    return parentSlot !== undefined && parent.isPendingInitPlan(parentSlot);
+  }
+  #activeInitPlans = 0;
+  enterInitPlan(): void {
+    this.#activeInitPlans++;
+  }
+  leaveInitPlan(): void {
+    if (this.#activeInitPlans > 0) this.#activeInitPlans--;
+  }
+  hasActiveInitPlans(): boolean {
+    return this.#activeInitPlans > 0;
+  }
+  #writeParamSlot(slot: number, vector: FlatVector): void {
+    if (this.params.slots.length > 0 || slot >= 0) {
+      if (!this.#ownedParamSlots) {
+        this.params.slots = [...this.params.slots];
+        this.#ownedParamSlots = true;
+      }
+      (this.params.slots as FlatVector[])[slot] = vector;
+    }
+  }
+  registerPendingInitPlan(slot: number, runner: () => Promise<void>, rel?: Rel): void {
     this.#pendingInitPlans.set(slot, runner);
     this.#pendingInitSlotSet.add(slot);
+    if (rel !== undefined) {
+      if (this.#sharedInitPlanRels) {
+        this.#initPlanRels = new Map(this.#initPlanRels);
+        this.#sharedInitPlanRels = false;
+      }
+      (this.#initPlanRels ??= new Map()).set(slot, rel);
+    }
     this.params.pendingInitSlots = this.#pendingInitSlotSet;
+  }
+  initPlanRel(slot: number): Rel | undefined {
+    return this.initPlanRelEntry(slot)?.rel;
+  }
+  initPlanRelEntry(slot: number): { readonly rel: Rel; readonly owner: QueryRuntime } | undefined {
+    const local = this.#initPlanRels?.get(slot);
+    if (local !== undefined) return { rel: local, owner: this };
+    const parent = this.#parentInitRuntime;
+    if (parent === null) return undefined;
+    const parentSlot = this.#inheritedSlotMap[slot];
+    return parentSlot === undefined ? undefined : parent.initPlanRelEntry(parentSlot);
+  }
+  initPlanValue(slot: number): InitPlanSlot | undefined {
+    const local = this.#initPlanSlots.get(slot);
+    if (local !== undefined) return local;
+    const parent = this.#parentInitRuntime;
+    if (parent === null) return undefined;
+    const parentSlot = this.#inheritedSlotMap[slot];
+    return parentSlot === undefined ? undefined : parent.initPlanValue(parentSlot);
   }
   resolveInitPlan(slot: number): Promise<void> {
     if (this.#initPlanSlots.has(slot)) return Promise.resolve();
     const existing = this.#initPlanInFlight.get(slot);
     if (existing !== undefined) return existing;
     const runner = this.#pendingInitPlans.get(slot);
-    if (runner === undefined)
+    if (runner === undefined) {
+      const parent = this.#parentInitRuntime;
+      const parentSlot = this.#inheritedSlotMap[slot];
+      if (parent !== null && parentSlot !== undefined) {
+        return parent.resolveInitPlan(parentSlot).then(() => {
+          this.#pendingInitSlotSet.delete(slot);
+          const resolved = parent.initPlanValue(parentSlot);
+          if (resolved !== undefined) this.#writeParamSlot(slot, resolved.vector);
+        });
+      }
       return Promise.reject(new RangeError(`InitPlan slot ${String(slot)} is not registered`));
+    }
     const work = runner().finally(() => {
       this.#initPlanInFlight.delete(slot);
       if (this.#initPlanSlots.has(slot)) {
@@ -300,11 +383,7 @@ export class QueryRuntime {
     this.#initPlanSlots.set(slot, value);
     this.#pendingInitPlans.delete(slot);
     this.#pendingInitSlotSet.delete(slot);
-    if (this.params.slots.length > 0 || slot >= 0) {
-      const next = [...this.params.slots];
-      next[slot] = value.vector;
-      this.params.slots = next;
-    }
+    this.#writeParamSlot(slot, value.vector);
     if (grant !== undefined) {
       this.#initPlanGrants.push(grant);
       this.#grants.push(grant);
@@ -314,15 +393,31 @@ export class QueryRuntime {
   copyInitPlanValues(source: ReadonlyMap<number, InitPlanSlot>): void {
     for (const [slot, value] of source) this.#initPlanSlots.set(slot, value);
   }
-  inheritInitPlans(parent: QueryRuntime): void {
-    this.copyInitPlanValues(parent.#initPlanSlots);
-    for (const slot of parent.#pendingInitPlans.keys()) {
-      if (this.#initPlanSlots.has(slot)) continue;
-      this.registerPendingInitPlan(slot, async () => {
-        await parent.resolveInitPlan(slot);
-        const resolved = parent.#initPlanSlots.get(slot);
-        if (resolved !== undefined) this.setInitPlanValue(slot, resolved);
-      });
+  #getFtsSlotSet(): ReadonlySet<number> | null {
+    if (this.#ftsSlotSet === undefined) {
+      const mappings = this.plan.ftsParameters;
+      this.#ftsSlotSet =
+        mappings !== undefined && mappings.length > 0 ? new Set(mappings.map((m) => m.slot)) : null;
+    }
+    return this.#ftsSlotSet;
+  }
+  inheritInitPlans(parent: QueryRuntime, referencedSlots: readonly number[] = []): void {
+    this.#parentInitRuntime = parent;
+    this.#inheritedSlotMap = referencedSlots;
+    const ftsSlots = parent.#getFtsSlotSet();
+    const initLocals: number[] = [];
+    for (let localSlot = 0; localSlot < referencedSlots.length; localSlot++) {
+      const parentSlot = referencedSlots[localSlot];
+      if (parentSlot === undefined || parentSlot < parent.plan.placeholderCount) continue;
+      if (parentSlot === parent.plan.clockSlot || ftsSlots?.has(parentSlot) === true) continue;
+      initLocals.push(localSlot);
+      if (parent.isPendingInitPlan(parentSlot)) {
+        this.#pendingInitSlotSet.add(localSlot);
+      }
+    }
+    this.#inheritedInitLocalSlots = initLocals;
+    if (this.#pendingInitSlotSet.size > 0) {
+      this.params.pendingInitSlots = this.#pendingInitSlotSet;
     }
   }
   #allocateResult: ResultAllocator | null = null;
@@ -1174,18 +1269,38 @@ export class QueryRuntime {
     let effectiveSlotBytes = binding.slotBytes;
     let effectiveLargest = binding.largestSlot;
     let effectiveLogical = binding.logicalBytes ?? binding.bytes;
-    if (this.#initPlanSlots.size > 0) {
+    if (
+      this.#initPlanSlots.size > 0 ||
+      (this.#parentInitRuntime !== null && this.#inheritedInitLocalSlots.length > 0)
+    ) {
       const slots = effectiveSlotBytes
         ? [...effectiveSlotBytes]
         : Array.from({ length: this.plan.parameters.length }, () => 512);
-      for (const [slot, entry] of this.#initPlanSlots) {
+      const applySlot = (slot: number, entry: InitPlanSlot) => {
         const prior = slots[slot] ?? 0;
         const next = Math.max(prior, entry.bytes);
         slots[slot] = next;
         effectiveLogical += next - prior;
         if (next > effectiveLargest) effectiveLargest = next;
+      };
+      let touched = false;
+      for (const [slot, entry] of this.#initPlanSlots) {
+        touched = true;
+        applySlot(slot, entry);
       }
-      effectiveSlotBytes = slots;
+      if (this.#parentInitRuntime !== null) {
+        for (const localSlot of this.#inheritedInitLocalSlots) {
+          if (this.#initPlanSlots.has(localSlot)) continue;
+          const parentSlot = this.#inheritedSlotMap[localSlot];
+          if (parentSlot === undefined) continue;
+          const entry = this.#parentInitRuntime.initPlanValue(parentSlot);
+          if (entry !== undefined) {
+            touched = true;
+            applySlot(localSlot, entry);
+          }
+        }
+      }
+      if (touched) effectiveSlotBytes = slots;
     }
     this.#parameterSlotBytes = effectiveSlotBytes;
     const jsonSizing = this.#jsonDocumentSizing;
@@ -1391,11 +1506,29 @@ export class QueryRuntime {
       const bound = binding.bind(parameterGrant, this.request.statementTime);
       this.dispose(() => parameterGrant.close());
       const attach = (slots: ParameterSlots) => {
+        this.#ownedParamSlots = false;
+        let merged: FlatVector[] | undefined;
         if (this.#initPlanSlots.size > 0) {
-          const merged = [...slots.slots];
+          merged = [...slots.slots];
+          this.#ownedParamSlots = true;
           for (const [slot, entry] of this.#initPlanSlots) merged[slot] = entry.vector;
-          this.params.slots = merged;
-        } else this.params.slots = slots.slots;
+        }
+        if (this.#parentInitRuntime !== null && this.#inheritedInitLocalSlots.length > 0) {
+          for (const localSlot of this.#inheritedInitLocalSlots) {
+            if (this.#initPlanSlots.has(localSlot)) continue;
+            const parentSlot = this.#inheritedSlotMap[localSlot];
+            if (parentSlot === undefined) continue;
+            const entry = this.#parentInitRuntime.initPlanValue(parentSlot);
+            if (entry !== undefined) {
+              if (merged === undefined) {
+                merged = [...slots.slots];
+                this.#ownedParamSlots = true;
+              }
+              merged[localSlot] = entry.vector;
+            }
+          }
+        }
+        this.params.slots = merged ?? slots.slots;
         for (const { entry, base, progress: lane, extra, capacity } of operators) {
           const sharedIndex = sharedParts.get(entry.rel.id);
           const share = phase(
@@ -1498,7 +1631,7 @@ export class QueryRuntime {
   /** Reservation pruning needs integer bounds before materializing any vectors. */
   boundParameter(slot: number): number | bigint | null {
     if (this.nativeParameters) return this.nativeParameters.boundParameter(slot);
-    const init = this.#initPlanSlots.get(slot);
+    const init = this.initPlanValue(slot);
     if (init !== undefined) {
       if (!isValidSlot(init.vector, 0)) return null;
       const data = init.vector.data;
@@ -1692,6 +1825,7 @@ export class QueryRuntime {
       if (!lane) throw new Error("Missing native phase result parts");
       target.parkIdle(this.governor, idleCredit, lane);
       this.params.slots = [];
+      this.#ownedParamSlots = false;
       await this.#releaseResources();
       this.#readStep = null;
       this.#readBytes = 0;
@@ -1759,6 +1893,7 @@ export class QueryRuntime {
     this.#bounds.clear();
     this.nativeInputTargets = null;
     this.params.slots = [];
+    this.#ownedParamSlots = false;
     const closeInitPlans = () => {
       for (const cleanup of this.#initPlanCleanups.splice(0).reverse()) cleanup();
       for (const grant of this.#initPlanGrants.splice(0).reverse()) grant.close();
@@ -1766,6 +1901,10 @@ export class QueryRuntime {
       this.#pendingInitPlans.clear();
       this.#pendingInitSlotSet.clear();
       this.#initPlanInFlight.clear();
+      this.#parentInitRuntime = null;
+      this.#inheritedSlotMap = [];
+      this.#inheritedInitLocalSlots = [];
+      delete this.params.pendingInitSlots;
     };
     const closeSources = () => {
       let first: unknown,
@@ -2169,7 +2308,7 @@ export class QueryExecution implements Execution {
       this.plan.columns.map((c) => c.type),
       grant,
       this.results,
-      runtime.view.observedLsn,
+      Math.max(runtime.view.observedLsn, runtime.sequenceLsn),
       { deferEnd: true, maxRows: this.request.resultFrameRows ?? null },
     );
     this.#bind(runtime, grant);
@@ -2286,6 +2425,7 @@ export class QueryExecution implements Execution {
   /** Connects a (fresh) runtime to this execution's result grant and sink. */
   #bind(runtime: QueryRuntime, grant: Grant): void {
     runtime.resultGrant(grant);
+    runtime.onSequenceLsn((lsn) => this.#sink?.requireLsn(lsn));
     runtime.resultAllocator((bytes) => {
       const sink = this.#sink;
       if (sink === null) throw new Error("Missing result sink");
@@ -2366,7 +2506,7 @@ export class QueryExecution implements Execution {
             ? this.#sink.rowCount
             : runtime.counts.inserted + runtime.counts.updated + runtime.counts.deleted,
         counts: { ...runtime.counts },
-        requiresLsn: runtime.view.observedLsn,
+        requiresLsn: Math.max(runtime.view.observedLsn, runtime.sequenceLsn),
         profile: runtime.summary(!this.#async),
       };
       this.#state = "executed";
@@ -2476,11 +2616,24 @@ function scopedProgress(ordinary: number, scoped: number | { complete: number })
  * enforcing PostgreSQL cardinality (0 rows -> NULL, 1 row -> value, >= 2 rows -> 21000)
  * and charging the buffered scalar value to the memory governor with zero leaked bytes.
  */
+/**
+ * Signals that a nested initPlan could not immediately admit its preparation buffers while an
+ * outer initPlan holds memory. The outer `runInitPlan` releases its buffers, resolves `slot`
+ * while holding nothing, and restarts cleanly without deadlocking the governor.
+ */
+class NestedInitPlanWouldWait extends Error {
+  constructor(readonly slot: number) {
+    super(`Nested initPlan slot ${String(slot)} requires outer initPlan memory release`);
+    this.name = "NestedInitPlanWouldWait";
+  }
+}
+
 export async function runInitPlan(
   parent: QueryRuntime,
   subPlan: PhysicalPlan,
   subProgram: Program,
   slot: number,
+  referencedSlots: readonly number[] = [],
 ): Promise<void> {
   parent.signal.throwIfAborted();
   const type = parent.plan.parameters[slot];
@@ -2496,19 +2649,33 @@ export async function runInitPlan(
   void _dropInput;
   void _dropStatement;
   void _dropSnapshot;
+  const subParameters: Array<ExecuteRequest["parameters"][number]> = [];
+  for (const parentSlot of referencedSlots) {
+    if (parentSlot < parent.plan.placeholderCount) {
+      const value = parent.request.parameters[parentSlot];
+      if (value !== undefined) subParameters.push(value);
+    }
+  }
   const subRequest: ExecuteRequest = {
     ...baseRequest,
+    parameters: subParameters,
     snapshot: parent.view,
     statement: null,
     signal: parent.signal,
   };
   const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;
-  const preparation = preparationGovernor(parent.request.governor, label);
-  const deferred = new DeferredGrant(`${label}/result`);
-  preparation?.besides(() => {
-    const outer = parent.waitingHoldings();
-    return { ...outer, grants: [...outer.grants, deferred] };
-  });
+  let deferred = new DeferredGrant(`${label}/result`);
+  const makePreparation = () => {
+    const prep = preparationGovernor(parent.request.governor, label, () =>
+      parent.hasActiveInitPlans(),
+    );
+    prep?.besides(() => {
+      const outer = parent.waitingHoldings();
+      return { ...outer, grants: [...outer.grants, deferred] };
+    });
+    return prep;
+  };
+  let preparation = makePreparation();
 
   const capture: {
     count: number;
@@ -2583,6 +2750,7 @@ export async function runInitPlan(
   let restartEpoch = macrotaskEpoch();
   let restarts = 0;
   let keepDeferred = false;
+  const resolvedNested = new Set<number>();
   try {
     for (;;) {
       parent.signal.throwIfAborted();
@@ -2594,14 +2762,40 @@ export async function runInitPlan(
         null,
         preparation ?? parent.request.governor,
       );
-      subRuntime.inheritInitPlans(parent);
+      subRuntime.inheritInitPlans(parent, referencedSlots);
       subRuntime.atomicResult(deferred, 0);
       subRuntime.resultGrant(deferred);
       try {
-        await subProgram(subRuntime, sink);
-        await pending;
+        parent.enterInitPlan();
+        try {
+          await subProgram(subRuntime, sink);
+          await pending;
+        } finally {
+          parent.leaveInitPlan();
+        }
         break;
       } catch (error) {
+        if (error instanceof NestedInitPlanWouldWait && !resolvedNested.has(error.slot)) {
+          resolvedNested.add(error.slot);
+          subRuntime.abort(error);
+          await pending.catch(() => undefined);
+          closeCaptured();
+          capture.count = 0;
+          capture.bytes = 512;
+          pending = Promise.resolve();
+          await subRuntime.close();
+          subRuntime = null;
+          preparation?.close();
+          deferred.close();
+          await sizingSettled(parent.signal);
+          await parent.resolveInitPlan(error.slot);
+          deferred = new DeferredGrant(`${label}/result`);
+          preparation = makePreparation();
+          continue;
+        }
+        if (error instanceof PreparationWouldWait && parent.hasActiveInitPlans()) {
+          throw new NestedInitPlanWouldWait(slot);
+        }
         if (
           !(error instanceof PreparationWouldWait) ||
           preparation === null ||
@@ -2634,13 +2828,24 @@ export async function runInitPlan(
     if (capture.count === 0) {
       closeCaptured();
       deferred.close();
-      const [nullGrant] = await admitWorkingSet(parent.request.governor, {
-        label: `${label}/scalar`,
-        includesProgress: true,
-        signal: parent.signal,
-        holdings: () => parent.waitingHoldings(),
-        grants: [{ label: `${label}/scalar`, minimumBytes: 512, spillable: false }],
-      });
+      let nullGrant: Grant | null = null;
+      if (parent.hasActiveInitPlans()) {
+        nullGrant = parent.request.governor.tryAdmit({
+          label: `${label}/scalar`,
+          minimumBytes: 512,
+          spillable: false,
+        });
+        if (nullGrant === null) throw new NestedInitPlanWouldWait(slot);
+      } else {
+        const [admitted] = await admitWorkingSet(parent.request.governor, {
+          label: `${label}/scalar`,
+          includesProgress: true,
+          signal: parent.signal,
+          holdings: () => parent.waitingHoldings(),
+          grants: [{ label: `${label}/scalar`, minimumBytes: 512, spillable: false }],
+        });
+        nullGrant = admitted ?? null;
+      }
       if (!nullGrant?.allocate(512)) {
         nullGrant?.close();
         throw new ExecutionError(
@@ -2705,7 +2910,10 @@ export async function runInitPlan(
     preparation?.close();
     if (subRuntime !== null) {
       subRuntime.abort(error);
+      await pending.catch(() => undefined);
       await Promise.resolve(subRuntime.close()).catch(() => undefined);
+    } else {
+      await pending.catch(() => undefined);
     }
     if (!keepDeferred) {
       closeCaptured();

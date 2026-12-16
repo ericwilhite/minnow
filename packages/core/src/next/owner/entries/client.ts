@@ -1,4 +1,4 @@
-/** Internal client-only entry. The release commit selects the public export map. */
+/** Public client-only entry: browser worker/local client with zero engine or storage code. */
 export { MinnowDatabaseClient } from "../database-client.js";
 export type {
   CheckIntegrityOptions,
@@ -7,10 +7,17 @@ export type {
   IntegrityReport,
   InvalidIndexReport,
   MemoryStats,
+  MigrationOptions,
   ReindexReport,
+  StorageStats,
+  WireMigrationPlan,
+  WireMigrationStep,
+  WritePathStats,
 } from "../database-client.js";
-export { connectNativeClient } from "../client-connect.js";
+export { connectNativeClient, subscribeClientStatus } from "../client-connect.js";
 export type { NativeClientConnectionOptions } from "../client-connect.js";
+export { classifyError } from "../classify-error.js";
+export type { ErrorClassification, ErrorKind } from "../classify-error.js";
 export { connectNativeWorkerClient } from "../client-worker-connect.js";
 export type { NativeWorkerClientOptions } from "../client-worker-connect.js";
 export { NativeLiveStore } from "../live-store.js";
@@ -40,17 +47,31 @@ export type {
   SqlExecutor,
   Transaction,
   TransactionOptions,
+  UpsertConflictOperator,
+  UpsertConflictWhere,
+  UpsertOptions,
   ValidityBytes,
   Value,
   WriteInput,
   WriteOptions,
 } from "../api.js";
 export type { MinnowSqlDriver, MinnowSqlExecutor } from "../sql-driver.js";
-export type { SnapshotApi, SnapshotExportOptions, SnapshotImportOptions } from "../snapshot-api.js";
+export type {
+  SnapshotApi,
+  SnapshotExportOptions,
+  SnapshotImportOptions,
+  SnapshotSummary,
+} from "../snapshot-api.js";
 
 export { AmbiguousResultColumnError } from "../result.js";
 
-export type { CatalogDescription, ExplainDescription } from "../inspection.js";
+export type {
+  CatalogColumnDescription,
+  CatalogDescription,
+  CatalogIndexDescription,
+  CatalogTableDescription,
+  ExplainDescription,
+} from "../inspection.js";
 
 export {
   DatetimeSyntaxError,
@@ -90,6 +111,7 @@ export {
   StatementWithoutResultError,
   StoreConflictError,
   StoreCorruptionError,
+  StoreLockedError,
   StoreQuotaError,
   SupersededError,
   TransactionIdleTimeoutError,

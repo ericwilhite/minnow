@@ -56,6 +56,7 @@ import {
   windowInputsOf,
 } from "./window-inputs.js";
 import {
+  intervalArithmeticSource,
   rememberIntervalArithmeticSource,
   copyIntervalArithmeticSource,
 } from "./interval-arithmetic-sources.js";
@@ -167,6 +168,7 @@ import {
   readUntypedText,
 } from "./sql-semantics.js";
 import { simpleScalarFunctions } from "./sql-functions.js";
+import { simpleScalarFunctionMeta } from "./sql-function-meta.js";
 import {
   decodeUnicodeString,
   quoteContinuation,
@@ -188,7 +190,12 @@ import {
   parseJsonPath,
   jsonDocumentOf,
 } from "./sql-json.js";
-import { optimizePlan, rewriteBoundCalendarEqualities } from "./optimizer.js";
+import {
+  optimizeNativePlan,
+  optimizePlan,
+  rewriteBoundCalendarEqualities,
+  type OptimizeOptions,
+} from "./optimizer.js";
 import {
   compareSqlValues as compareValues,
   compileLikePattern,
@@ -334,7 +341,7 @@ export const scalarFunctionNames: ReadonlySet<string> = new Set([
   "CURRVAL",
   "RANDOM",
   "GEN_RANDOM_UUID",
-  ...(Array.from(simpleScalarFunctions.keys()) as ScalarFunctionName[]),
+  ...(Array.from(simpleScalarFunctionMeta.keys()) as ScalarFunctionName[]),
 ] satisfies ScalarFunctionName[]);
 
 /** Functions whose answer can change without any catalog or input-row change. */
@@ -1487,7 +1494,416 @@ export interface ReturningItem {
   column?: string;
 }
 
+interface JsonTableColumnSpec {
+  readonly name: string;
+  readonly type: SqlColumnType;
+  readonly integer?: true;
+  readonly sqlDomain?: SqlDomain;
+  readonly declaredTypeName?: DeclaredNumericTypeName;
+  readonly declaredLength?: DeclaredTextLength;
+  readonly withoutTimeZone?: true;
+  readonly path: string;
+}
+
+interface LegacyParseHooks {
+  readonly evaluate: (expression: Expression) => unknown;
+  readonly resolveStatementExpression: (expression: Expression) => Expression;
+  readonly resolveStatementExactNumericConstants: (statement: CompiledStatement) => void;
+  readonly annotatePlanTimestampText: (plan: CompiledQuery) => void;
+  readonly annotatePlanIntegerDivision: (plan: CompiledQuery) => void;
+  readonly resolvePlanExactNumericConstants: (plan: CompiledQuery) => void;
+  readonly optimizePlan: (plan: CompiledQuery) => CompiledQuery;
+  readonly parseJsonPath: (path: unknown, caller: string) => unknown;
+  readonly exactNumericLiteral: (text: string) => string;
+  readonly exactNumericAsNumber: (tagged: string) => number | undefined;
+  readonly dateDomainValue: (text: string) => string | null;
+  readonly timeDomainValue: (text: string) => string | null;
+  readonly intervalDomainValue: (text: string) => string | null;
+  readonly timestampLiteral: (text: string) => Date;
+  readonly jsonTable: (
+    document: Expression,
+    rowPath: string,
+    columns: readonly JsonTableColumnSpec[],
+    nextDerivedSequence: () => number,
+  ) => CompiledQuery;
+}
+
+function legacyParseHooks(): LegacyParseHooks {
+  return {
+    evaluate: (expression) => evaluate(expression, {}),
+    resolveStatementExpression,
+    resolveStatementExactNumericConstants,
+    annotatePlanTimestampText,
+    annotatePlanIntegerDivision,
+    resolvePlanExactNumericConstants,
+    optimizePlan,
+    parseJsonPath,
+    exactNumericLiteral,
+    exactNumericAsNumber,
+    dateDomainValue,
+    timeDomainValue,
+    intervalDomainValue,
+    timestampLiteral,
+    jsonTable: legacyJsonTableBlock,
+  };
+}
+
+function legacyJsonTableBlock(
+  document: Expression,
+  rowPath: string,
+  columns: readonly JsonTableColumnSpec[],
+  nextDerivedSequence: () => number,
+): CompiledQuery {
+  const raw = externalSqlDomainValue(evaluate(document, {}));
+  if (typeof raw !== "string") throw new TypeError("JSON_TABLE document must be JSON text");
+  let parsed: unknown;
+  try {
+    parsed = parseJsonValue(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
+  }
+  const members =
+    rowPath === "$"
+      ? [parsed]
+      : rowPath === "$[*]" && Array.isArray(parsed)
+        ? parsed
+        : (() => {
+            throw new TypeError("JSON_TABLE row path supports $ and $[*]");
+          })();
+  const blockFor = (member: unknown, empty = false): CompiledQuery => ({
+    sql: "(json table row)",
+    base: noFromSource(),
+    joins: [],
+    select: columns.map((column) => {
+      const selected = jsonAtPath(boundedJsonText(member, false), column.path, "JSON_TABLE");
+      const value =
+        empty && recordDeclaredTypes
+          ? null
+          : empty
+            ? column.sqlDomain?.kind === "numeric"
+              ? jsonTableColumnValue(column, 0)
+              : column.type === "number"
+                ? 0
+                : column.type === "boolean"
+                  ? false
+                  : column.type === "datetime"
+                    ? new Date(0)
+                    : ""
+            : jsonTableColumnValue(column, selected.found ? selected.value : null);
+      const literal: Expression = {
+        kind: "literal",
+        value,
+        ...(column.sqlDomain === undefined
+          ? {}
+          : { internalSqlValue: true as const, sqlDomain: column.sqlDomain }),
+      };
+      if (!recordDeclaredTypes) return { expression: literal, alias: column.name };
+      return { expression: wrapJsonTableDeclaredCast(literal, column), alias: column.name };
+    }),
+    predicates: empty
+      ? [
+          {
+            left: { kind: "literal", value: false },
+            operator: "IS TRUE",
+            right: { kind: "literal", value: true },
+          },
+        ]
+      : [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  });
+  return assembleJsonTableDerived(members, blockFor, nextDerivedSequence);
+}
+
+function wrapJsonTableDeclaredCast(literal: Expression, column: JsonTableColumnSpec): Expression {
+  const domain = column.sqlDomain;
+  const target: Expression = {
+    kind: "literal",
+    value:
+      domain?.kind === "numeric"
+        ? `numeric:${String(domain.precision ?? "")}:${String(domain.scale ?? "")}`
+        : (domain?.kind ?? (column.integer === true ? "number-integer" : column.type)),
+    ...(column.declaredTypeName === undefined ? {} : { declaredTypeName: column.declaredTypeName }),
+    ...(column.declaredLength === undefined ? {} : { declaredLength: column.declaredLength }),
+    ...(column.withoutTimeZone === true ? { timestamp: true as const } : {}),
+  };
+  return { kind: "call", name: "CAST", arguments: [literal, target] };
+}
+
+function assembleJsonTableDerived(
+  members: readonly unknown[],
+  blockFor: (member: unknown, empty?: boolean) => CompiledQuery,
+  nextDerivedSequence: () => number,
+): CompiledQuery {
+  const blocks =
+    members.length === 0 ? [blockFor(null, true)] : members.map((member) => blockFor(member));
+  const firstBlock = blocks[0];
+  if (firstBlock === undefined) throw new TypeError("JSON_TABLE requires a row source");
+  return blocks.length === 1
+    ? firstBlock
+    : ({
+        sql: "(json table)",
+        base: {
+          table: mint("json table", nextDerivedSequence()),
+          alias: "json_table",
+          union: { blocks, ops: blocks.slice(1).map(() => "union all" as const) },
+        },
+        joins: [],
+        select: [{ expression: { kind: "wildcard" as const }, alias: "*" }],
+        predicates: [],
+        groupBy: [],
+        having: [],
+        orderBy: [],
+      } satisfies CompiledQuery);
+}
+
+const DOMAIN_TAG_PREFIX = "\u0000minnow-domain:";
+
+function tagDomainLiteral(kind: string, payload: string): string {
+  return `${DOMAIN_TAG_PREFIX}${kind}:${payload}`;
+}
+
+function nativeJsonTableDocumentText(expression: Expression): string {
+  if (expression.kind === "literal" && typeof expression.value === "string") {
+    const v = expression.value;
+    if (v.startsWith(DOMAIN_TAG_PREFIX)) {
+      const first = v.indexOf(":", DOMAIN_TAG_PREFIX.length);
+      return first === -1 ? v : v.slice(first + 1);
+    }
+    return v;
+  }
+  if (
+    expression.kind === "call" &&
+    expression.name === "CAST" &&
+    expression.arguments.length >= 2
+  ) {
+    const src = expression.arguments[0];
+    if (src !== undefined) return nativeJsonTableDocumentText(src);
+  }
+  if (expression.kind === "binary" && expression.operator === "||") {
+    return (
+      nativeJsonTableDocumentText(expression.left) + nativeJsonTableDocumentText(expression.right)
+    );
+  }
+  throw new TypeError("JSON_TABLE document must be JSON text");
+}
+
+function nativeJsonTableAtPath(member: unknown, path: string): { found: boolean; value?: unknown } {
+  const text = path.trim();
+  if (!text.startsWith("$")) throw new TypeError("JSON_TABLE paths start at $");
+  let current: unknown = member;
+  let cursor = 1;
+  while (cursor < text.length) {
+    if (text[cursor] === ".") {
+      cursor += 1;
+      const start = cursor;
+      while (cursor < text.length && /[A-Za-z0-9_]/.test(text[cursor] ?? "")) cursor += 1;
+      if (cursor === start) throw new TypeError("JSON_TABLE path expects a member name after .");
+      const name = text.slice(start, cursor);
+      if (
+        current === null ||
+        typeof current !== "object" ||
+        Array.isArray(current) ||
+        !Object.hasOwn(current, name)
+      )
+        return { found: false };
+      current = (current as Record<string, unknown>)[name];
+      continue;
+    }
+    if (text[cursor] === "[") {
+      const close = text.indexOf("]", cursor);
+      if (close === -1) throw new TypeError("JSON_TABLE path has an unclosed subscript");
+      const inner = text.slice(cursor + 1, close).trim();
+      cursor = close + 1;
+      if (/^\d+$/.test(inner)) {
+        const index = Number(inner);
+        if (!Array.isArray(current) || index >= current.length) return { found: false };
+        current = current[index];
+        continue;
+      }
+      const quoted = /^'(.*)'$/.exec(inner) ?? /^"(.*)"$/.exec(inner);
+      if (quoted?.[1] !== undefined) {
+        const name = quoted[1];
+        if (
+          current === null ||
+          typeof current !== "object" ||
+          Array.isArray(current) ||
+          !Object.hasOwn(current, name)
+        )
+          return { found: false };
+        current = (current as Record<string, unknown>)[name];
+        continue;
+      }
+      throw new TypeError(`JSON_TABLE paths take array indexes and member names, not: ${inner}`);
+    }
+    throw new TypeError(`JSON_TABLE path is not understood: ${text}`);
+  }
+  return { found: true, value: current };
+}
+
+function nativeJsonTableBlock(
+  document: Expression,
+  rowPath: string,
+  columns: readonly JsonTableColumnSpec[],
+  nextDerivedSequence: () => number,
+): CompiledQuery {
+  const raw = nativeJsonTableDocumentText(document);
+  let parsed: unknown;
+  try {
+    parsed = parseJson(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
+  }
+  const members =
+    rowPath === "$"
+      ? [parsed]
+      : rowPath === "$[*]" && Array.isArray(parsed)
+        ? parsed
+        : (() => {
+            throw new TypeError("JSON_TABLE row path supports $ and $[*]");
+          })();
+  const blockFor = (member: unknown, empty = false): CompiledQuery => ({
+    sql: "(json table row)",
+    base: noFromSource(),
+    joins: [],
+    select: columns.map((column) => {
+      const selected = empty ? { found: false } : nativeJsonTableAtPath(member, column.path);
+      const rawVal = selected.found ? selected.value : null;
+      let literal: Expression;
+      if (rawVal === null || rawVal === undefined) {
+        literal = {
+          kind: "literal",
+          value: null,
+          ...(column.sqlDomain === undefined
+            ? {}
+            : { internalSqlValue: true as const, sqlDomain: column.sqlDomain }),
+        };
+      } else if (column.sqlDomain?.kind === "json" || column.sqlDomain?.kind === "jsonb") {
+        literal = {
+          kind: "literal",
+          value: tagDomainLiteral(column.sqlDomain.kind, JSON.stringify(rawVal)),
+          internalSqlValue: true,
+          sqlDomain: column.sqlDomain,
+        };
+      } else if (column.sqlDomain !== undefined) {
+        const text = typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal);
+        literal = { kind: "literal", value: text };
+      } else if (column.type === "string") {
+        literal = {
+          kind: "literal",
+          value: typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal),
+        };
+      } else if (column.type === "boolean") {
+        if (typeof rawVal !== "boolean")
+          throw new TypeError("JSON_TABLE boolean column needs a boolean");
+        literal = { kind: "literal", value: rawVal };
+      } else if (column.type === "number") {
+        const num = typeof rawVal === "number" ? rawVal : Number(rawVal);
+        if (!Number.isFinite(num) || (column.integer === true && !Number.isSafeInteger(num))) {
+          throw new TypeError("JSON_TABLE numeric column has an invalid value");
+        }
+        literal = { kind: "literal", value: num };
+      } else {
+        const date =
+          typeof rawVal === "number"
+            ? new Date(rawVal)
+            : typeof rawVal === "string"
+              ? nativeTimestampLiteral(rawVal)
+              : null;
+        if (date === null || !Number.isFinite(dateMilliseconds(date))) {
+          throw new TypeError("JSON_TABLE datetime is invalid");
+        }
+        literal = { kind: "literal", value: date };
+      }
+      return { expression: wrapJsonTableDeclaredCast(literal, column), alias: column.name };
+    }),
+    predicates: empty
+      ? [
+          {
+            left: { kind: "literal", value: false },
+            operator: "IS TRUE",
+            right: { kind: "literal", value: true },
+          },
+        ]
+      : [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  });
+  return assembleJsonTableDerived(members, blockFor, nextDerivedSequence);
+}
+
+const NATIVE_TIMESTAMP_TEXT =
+  /^(\d{4,6})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?(?: ?([Zz]|[+-]\d{2}(?::?\d{2})?))?(?: ([Bb][Cc]))?$/;
+const NATIVE_MAX_DATE_MS = 8.64e15;
+
+function nativeTimestampLiteral(text: string): Date {
+  const match = NATIVE_TIMESTAMP_TEXT.exec(text.trim());
+  if (match === null) throw new TypeError(`Invalid TIMESTAMP literal: ${text}`);
+  const [
+    ,
+    yearText = "",
+    monthText = "",
+    dayText = "",
+    hour = "0",
+    minute = "0",
+    second = "0",
+    fraction = "",
+    zone = "Z",
+    era,
+  ] = match;
+  const bc = era !== undefined;
+  const written = Number(yearText);
+  const year = bc ? 1 - written : written;
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
+  if (written < 1 || day < 1 || day > monthDays) throw new TypeError(`Invalid TIMESTAMP: ${text}`);
+  const offset = /^[Zz]$/.test(zone) ? "" : zone.replace(":", "");
+  const offsetHours = offset === "" ? 0 : Number(offset.slice(1, 3));
+  const offsetMinutes = offset === "" ? 0 : Number(offset.slice(3, 5) || "0");
+  if (
+    Number(hour) > 23 ||
+    Number(minute) > 59 ||
+    Number(second) >= 60 ||
+    offsetHours > 15 ||
+    offsetMinutes > 59
+  ) {
+    throw new TypeError(`Invalid TIMESTAMP fields: ${text}`);
+  }
+  const offsetMs = (offset.startsWith("-") ? -1 : 1) * (offsetHours * 60 + offsetMinutes) * 60_000;
+  const ms =
+    daysFromCivil(year, month - 1, day) * 86_400_000 +
+    Number(hour) * 3_600_000 +
+    Number(minute) * 60_000 +
+    Number(second) * 1_000 +
+    Number(fraction.padEnd(3, "0").slice(0, 3)) -
+    offsetMs;
+  if (!(Math.abs(ms) <= NATIVE_MAX_DATE_MS)) throw new TypeError(`Invalid TIMESTAMP: ${text}`);
+  return new Date(ms);
+}
+
 export function compileQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
+  return compileQueryInternal(sql, options, legacyParseHooks());
+}
+
+/**
+ * Native 1.0 query parse entry: skips 0.x annotation/folding passes so 1.0 bundles tree-shake
+ * the 0.x scalar runtime completely.
+ */
+export function compileNativeQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
+  return compileQueryInternal(sql, options, undefined);
+}
+
+function compileQueryInternal(
+  sql: string,
+  options: CompileQueryOptions,
+  legacy: LegacyParseHooks | undefined,
+): CompiledQuery {
   validateSqlSource(sql);
   const { text, offset } = normalizeQuerySql(sql);
   if (text.length === 0) throw new SqlCompileError("Enter a SELECT query", offset, 0);
@@ -1496,7 +1912,7 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
   try {
     const tokens = tokenize(text);
     rejectSemicolons(tokens);
-    parser = new Parser(tokens, recordDeclaredTypes ? text : "");
+    parser = new Parser(tokens, recordDeclaredTypes ? text : "", false, legacy);
     plan = parser.parse(text);
   } catch (error) {
     throwLocated(error, offset, parser?.span ?? { start: 0, end: text.length });
@@ -1507,14 +1923,20 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
     // A derived source's alias used as a value (`json_agg(agg)`) expands here, where its
     // columns are already known; a plain table's alias waits for the catalog.
     plan = expandRowReferences(plan, () => undefined);
-    annotatePlanTimestampText(plan);
-    annotatePlanIntegerDivision(plan);
-    resolvePlanExactNumericConstants(plan);
+    if (legacy !== undefined) {
+      legacy.annotatePlanTimestampText(plan);
+      legacy.annotatePlanIntegerDivision(plan);
+      legacy.resolvePlanExactNumericConstants(plan);
+    }
     if (options.optimize === false && planHasPendingSelectShapes(plan)) {
       plan.preserveUnoptimizedShape = true;
     }
     compiled =
-      options.optimize === false || planHasPendingSelectShapes(plan) ? plan : optimizePlan(plan);
+      options.optimize === false || planHasPendingSelectShapes(plan)
+        ? plan
+        : legacy !== undefined
+          ? legacy.optimizePlan(plan)
+          : optimizeNativePlan(plan);
   } catch (error) {
     // Compile-time rewrites (for example decorrelation) reject unsupported shapes; those
     // errors locate on the statement like any other compile failure.
@@ -1714,6 +2136,8 @@ export type CompiledStatement =
       from?: MutationSources;
       /** TRUNCATE, marked only under `compileWithDeclaredTypes` (it is a DELETE elsewhere). */
       truncate?: true;
+      /** TRUNCATE … RESTART IDENTITY, marked only under `compileWithDeclaredTypes`. */
+      restartIdentity?: true;
       returning?: string[] | "*";
       /** RETURNING items that are not plain columns, evaluated over the affected rows. */
       returningItems?: ReturningItem[];
@@ -1987,7 +2411,9 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
   let index = 1;
   const upperAt = (at: number): string | undefined => {
     const word = words[at];
-    return word?.kind === "identifier" ? word.text.toUpperCase() : undefined;
+    return word?.kind === "identifier" && word.quoted !== true
+      ? word.text.toUpperCase()
+      : undefined;
   };
   if (upperAt(index) === "TABLE") index += 1;
   if (upperAt(index) === "ONLY") index += 1;
@@ -1997,10 +2423,12 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
   }
   index += 1;
   if (words[index]?.text === ",") throw new TypeError("TRUNCATE takes one table at a time");
+  let restartIdentity = false;
   if (upperAt(index) === "RESTART" || upperAt(index) === "CONTINUE") {
     if (upperAt(index + 1) !== "IDENTITY") {
       throw new TypeError(`Expected IDENTITY, found ${words[index + 1]?.text ?? "end of input"}`);
     }
+    restartIdentity = upperAt(index) === "RESTART";
     index += 2;
   }
   if (upperAt(index) === "CASCADE") {
@@ -2011,7 +2439,13 @@ function parseTruncateStatement(tokens: Token[]): CompiledStatement {
     throw new TypeError(`Unexpected input after TRUNCATE: ${words[index]?.text ?? ""}`);
   }
   return recordDeclaredTypes
-    ? { kind: "delete", table: table.text, predicates: [], truncate: true }
+    ? {
+        kind: "delete",
+        table: table.quoted === true ? table.text : table.text.toLowerCase(),
+        predicates: [],
+        truncate: true,
+        ...(restartIdentity ? { restartIdentity: true as const } : {}),
+      }
     : { kind: "delete", table: table.text, predicates: [] };
 }
 
@@ -2021,7 +2455,7 @@ function parseTransactionStatement(keyword: string, tokens: Token[]): CompiledSt
     if (token?.kind !== "identifier") {
       throw new TypeError(`Expected savepoint name, found ${token?.text ?? "end of input"}`);
     }
-    return token.text;
+    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
   };
   if (keyword === "SAVEPOINT") {
     const name = identifierAt(1);
@@ -2177,8 +2611,14 @@ export function isUpdateDefaultAssignment(expression: Expression): boolean {
  * was declared — into the expression an UPDATE's `SET column = DEFAULT` assigns.
  */
 export function compileDefaultExpression(sql: string): Expression {
-  const parser = new Parser(tokenize(sql), sql);
+  const parser = new Parser(tokenize(sql), sql, false, legacyParseHooks());
   return resolveExactNumericConstants(annotateTimestampText(parser.parseExpression()));
+}
+
+/** Native 1.0 default-expression parse entry (no 0.x constant folding or timestamp annotation). */
+export function compileNativeDefaultExpression(sql: string): Expression {
+  const parser = new Parser(tokenize(sql), sql);
+  return parser.parseExpression();
 }
 
 /**
@@ -2187,12 +2627,25 @@ export function compileDefaultExpression(sql: string): Expression {
  * row condition over this table's columns, with no aggregate, window, subquery, or parameter.
  */
 export function compileCheckExpression(sql: string, name: string): Expression {
-  const parser = new Parser(tokenize(sql), sql);
+  return compileCheckExpressionInternal(sql, name, legacyParseHooks());
+}
+
+/** Native 1.0 CHECK-constraint parse entry (no 0.x constant folding or timestamp annotation). */
+export function compileNativeCheckExpression(sql: string, name: string): Expression {
+  return compileCheckExpressionInternal(sql, name, undefined);
+}
+
+function compileCheckExpressionInternal(
+  sql: string,
+  name: string,
+  legacy: LegacyParseHooks | undefined,
+): Expression {
+  const parser = new Parser(tokenize(sql), sql, false, legacy);
   const expression = parser.parseExpression();
   if (hasAggregate(expression) || containsWindow(expression) || containsParameter(expression)) {
     throw new TypeError(`CHECK ${name} takes a row condition over this table's own columns`);
   }
-  return resolveExactNumericConstants(annotateTimestampText(expression));
+  return legacy !== undefined ? legacy.resolveStatementExpression(expression) : expression;
 }
 
 interface DefaultExpressionTarget {
@@ -2207,7 +2660,7 @@ interface DefaultExpressionTarget {
  * aggregates, windows, and subqueries are not.
  */
 export function validateDefaultExpression(sql: string, target: DefaultExpressionTarget): void {
-  const parser = new Parser(tokenize(sql), sql);
+  const parser = new Parser(tokenize(sql), sql, false, legacyParseHooks());
   const expression = parser.parseExpression();
   const hasSubquery = (value: Expression): boolean =>
     value.kind === "subquery" ||
@@ -2257,7 +2710,12 @@ export function validateDefaultExpression(sql: string, target: DefaultExpression
  * than a re-rendered plan: the catalog stores what was written, and every read compiles it
  * through the same route any other statement takes.
  */
-function parseCreateView(sql: string, tokens: Token[], orReplace: boolean): CompiledStatement {
+function parseCreateView(
+  sql: string,
+  tokens: Token[],
+  orReplace: boolean,
+  legacy: LegacyParseHooks | undefined,
+): CompiledStatement {
   const cursor = orReplace ? 3 : 1;
   const keywordAt = (index: number, word: string): boolean => {
     const token = tokens[index];
@@ -2275,14 +2733,18 @@ function parseCreateView(sql: string, tokens: Token[], orReplace: boolean): Comp
   const body = tokens[cursor + 3];
   if (body === undefined || body.kind === "eof")
     throw new TypeError("CREATE VIEW requires a query");
-  const view = name.text;
+  const view = recordDeclaredTypes && name.quoted !== true ? name.text.toLowerCase() : name.text;
   const text = sql.slice(body.start).trim();
   // Compiling now means a broken view fails where it is written, not on the first read.
-  compileQuery(text);
+  compileQueryInternal(text, {}, legacy);
   return { kind: "create-view", view, sql: text, ...(orReplace ? { orReplace: true } : {}) };
 }
 
-function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
+function parseCreateTrigger(
+  text: string,
+  tokens: Token[],
+  legacy: LegacyParseHooks | undefined,
+): CompiledStatement {
   let cursor = 2;
   const keywordAt = (index: number, keyword: string): boolean => {
     const token = tokens[index];
@@ -2294,7 +2756,7 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
     const token = tokens[cursor];
     if (token?.kind !== "identifier") throw new TypeError(`Expected ${what}`);
     cursor += 1;
-    return token.text;
+    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
   };
   const name = identifier("a trigger name");
   let timing: "before" | "after";
@@ -2369,7 +2831,7 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
       if (rewrite === undefined) continue;
       sql = `${sql.slice(0, rewrite.start - sliceStart)}?${sql.slice(rewrite.end - sliceStart)}`;
     }
-    const compiled = compileStatement(sql);
+    const compiled = compileStatementInternal(sql, legacy);
     if (compiled.kind !== "insert" && compiled.kind !== "update" && compiled.kind !== "delete") {
       throw new TypeError("Trigger bodies support INSERT, UPDATE, and DELETE statements");
     }
@@ -2399,6 +2861,21 @@ function parseCreateTrigger(text: string, tokens: Token[]): CompiledStatement {
  * leading keyword fails explicitly.
  */
 export function compileStatement(sql: string): CompiledStatement {
+  return compileStatementInternal(sql, legacyParseHooks());
+}
+
+/**
+ * Native 1.0 statement parse entry: avoids 0.x runtime hooks so 1.0 bundles tree-shake the 0.x
+ * scalar runtime completely.
+ */
+export function compileNativeStatement(sql: string): CompiledStatement {
+  return compileStatementInternal(sql, undefined);
+}
+
+function compileStatementInternal(
+  sql: string,
+  legacy: LegacyParseHooks | undefined,
+): CompiledStatement {
   validateSqlSource(sql);
   const { text, offset } = normalizeQuerySql(sql);
   if (text.length === 0) throw new SqlCompileError("Enter a SQL statement", offset, 0);
@@ -2445,19 +2922,19 @@ export function compileStatement(sql: string): CompiledStatement {
       return { kind: "show", name: setting };
     }
     if (keyword === "MERGE") {
-      parser = new Parser(tokens, text);
+      parser = new Parser(tokens, text, false, legacy);
       const statement = parser.parseMerge();
       if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
       return statement;
     }
     if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE") {
-      parser = new Parser(tokens);
+      parser = new Parser(tokens, "", false, legacy);
       const statement = parser.parseMutation(keyword);
       if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
       return statement;
     }
     if (keyword === "CREATE") {
-      if (isTriggerDdl) return parseCreateTrigger(text, tokens);
+      if (isTriggerDdl) return parseCreateTrigger(text, tokens, legacy);
       // TEMP, TEMPORARY, UNLOGGED, GLOBAL, LOCAL: every table here lives in one database with
       // one durability, so the persistence modifiers document intent and change nothing.
       while (
@@ -2505,13 +2982,16 @@ export function compileStatement(sql: string): CompiledStatement {
         if (tokens[3]?.kind !== "eof") {
           throw new TypeError("CREATE SEQUENCE options are not supported yet");
         }
-        return { kind: "create-sequence", name: name.text };
+        return {
+          kind: "create-sequence",
+          name: recordDeclaredTypes && name.quoted !== true ? name.text.toLowerCase() : name.text,
+        };
       }
       const viewAt = second?.text.toUpperCase() === "OR" ? 3 : 1;
       if (tokens[viewAt]?.kind === "identifier" && tokens[viewAt].text.toUpperCase() === "VIEW") {
-        return parseCreateView(text, tokens, viewAt === 3);
+        return parseCreateView(text, tokens, viewAt === 3, legacy);
       }
-      parser = new Parser(tokens, text);
+      parser = new Parser(tokens, text, false, legacy);
       if (
         second?.kind === "identifier" &&
         (second.text.toUpperCase() === "INDEX" || second.text.toUpperCase() === "UNIQUE")
@@ -2523,7 +3003,7 @@ export function compileStatement(sql: string): CompiledStatement {
       return statement;
     }
     if (keyword === "ALTER") {
-      parser = new Parser(tokens, text);
+      parser = new Parser(tokens, text, false, legacy);
       return parser.parseAlterTable();
     }
     if (keyword === "DROP") {
@@ -2538,13 +3018,13 @@ export function compileStatement(sql: string): CompiledStatement {
           named = tokens[at];
         if (named?.kind === "identifier" && named.quoted !== true)
           tokens[at] = { ...named, text: named.text.toLowerCase() };
-        parser = new Parser(tokens, text);
+        parser = new Parser(tokens, text, false, legacy);
         const statement = parser.parseDropTable();
         rememberCatalogDrop(statement, second.text.toUpperCase() === "TYPE" ? "type" : "sequence");
         return statement;
       }
       if (second?.kind === "identifier" && second.text.toUpperCase() === "VIEW") {
-        parser = new Parser(tokens);
+        parser = new Parser(tokens, "", false, legacy);
         return parser.parseDropView();
       }
       const name = tokens[2];
@@ -2552,17 +3032,17 @@ export function compileStatement(sql: string): CompiledStatement {
         return { kind: "drop-trigger", name: name.text };
       }
       if (second?.kind === "identifier" && second.text.toUpperCase() === "TABLE") {
-        parser = new Parser(tokens);
+        parser = new Parser(tokens, "", false, legacy);
         return parser.parseDropTable();
       }
       if (second?.kind === "identifier" && second.text.toUpperCase() === "INDEX") {
-        parser = new Parser(tokens);
+        parser = new Parser(tokens, "", false, legacy);
         return parser.parseDropIndex();
       }
       throw new TypeError("DROP supports: DROP TABLE, DROP VIEW, DROP INDEX, DROP TRIGGER");
     }
     if (keyword === "WITH") {
-      parser = new Parser(tokens);
+      parser = new Parser(tokens, "", false, legacy);
       const statement = parser.parseStatementWithCtes();
       if (statement !== undefined) {
         if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
@@ -2571,7 +3051,7 @@ export function compileStatement(sql: string): CompiledStatement {
       // Plain WITH ... SELECT: fall through to the ordinary query route below.
       parser = undefined;
     }
-    const plan = compileQuery(text);
+    const plan = compileQueryInternal(text, {}, legacy);
     return plan.parameterCount === undefined
       ? { kind: "select", sql: text }
       : { kind: "select", sql: text, parameterCount: plan.parameterCount };
@@ -2795,6 +3275,13 @@ export function blockHasSubqueries(plan: CompiledQuery): boolean {
     block.groupBy.some(expressionHas) ||
     [...block.predicates, ...block.having].some(
       (predicate) => expressionHas(predicate.left) || expressionHas(predicate.right),
+    ) ||
+    block.joins.some(
+      (join) =>
+        join.lateral === true ||
+        (join.on !== undefined && expressionHas(join.on)) ||
+        expressionHas(join.left) ||
+        expressionHas(join.right),
     ) ||
     block.orderBy.some((order) => expressionHas(order.expression)) ||
     someNestedBlock(block, blockHas);
@@ -3183,6 +3670,296 @@ function bitCount(mask: number): number {
   return count;
 }
 
+const discardedExistsByBlock = new WeakMap<object, CompiledQuery[]>();
+
+/** Records an EXISTS subquery whose projection or body was rewritten/shortcut by decorrelation
+ * so native lowering still binds and typechecks it without executing it. */
+export function recordDiscardedExists(owner: CompiledQuery, existsBlock: CompiledQuery): void {
+  if (!recordDeclaredTypes) return;
+  const list = discardedExistsByBlock.get(owner);
+  if (list === undefined) discardedExistsByBlock.set(owner, [existsBlock]);
+  else list.push(existsBlock);
+}
+
+export function discardedExistsOf(owner: CompiledQuery): readonly CompiledQuery[] {
+  return discardedExistsByBlock.get(owner) ?? [];
+}
+
+function copyDiscardedExists(source: object, target: object): void {
+  const list = discardedExistsByBlock.get(source);
+  if (list !== undefined) discardedExistsByBlock.set(target, [...list]);
+}
+
+const decorrelatedOriginByExpr = new WeakMap<object, Expression>();
+
+/** Records the original correlated subquery AST on a decorrelated replacement expression. */
+export function rememberDecorrelatedOrigin(expr: object, origin: Expression): void {
+  if (!recordDeclaredTypes) return;
+  decorrelatedOriginByExpr.set(expr, origin);
+}
+
+export function decorrelatedOriginOf(expr: object): Expression | undefined {
+  return decorrelatedOriginByExpr.get(expr);
+}
+
+function copyDecorrelatedOrigin(source: object, target: object, memo: Map<object, unknown>): void {
+  const origin = decorrelatedOriginByExpr.get(source);
+  if (origin !== undefined) {
+    decorrelatedOriginByExpr.set(target, cloneTreeValue(origin, memo) as Expression);
+  }
+}
+
+const explicitSourceAliases = new WeakSet();
+
+/** Marks a FROM/JOIN source whose SQL carried an explicit table alias (PG `rte->alias != NULL`). */
+export function markExplicitSourceAlias(source: object): void {
+  if (recordDeclaredTypes) explicitSourceAliases.add(source);
+}
+
+export function hasExplicitSourceAlias(source: object): boolean {
+  return explicitSourceAliases.has(source);
+}
+
+function copyExplicitSourceAlias(source: object, target: object): void {
+  if (explicitSourceAliases.has(source)) explicitSourceAliases.add(target);
+}
+
+const mutationBaseExcludedJoinsByBlock = new WeakMap<object, number>();
+
+/** Marks the first `count` joins of a synthetic UPDATE...FROM / DELETE...USING block so their
+ * JOIN ON clauses exclude the mutation target (`block.base`) from lexical scope, as in PostgreSQL. */
+export function markMutationBaseExcludedFromJoins(owner: CompiledQuery, count: number): void {
+  if (count > 0) mutationBaseExcludedJoinsByBlock.set(owner, count);
+}
+
+export function mutationBaseExcludedJoinCount(owner: CompiledQuery): number {
+  return mutationBaseExcludedJoinsByBlock.get(owner) ?? 0;
+}
+
+function copyMutationBaseExcludedJoins(source: object, target: object): void {
+  const count = mutationBaseExcludedJoinsByBlock.get(source);
+  if (count !== undefined) mutationBaseExcludedJoinsByBlock.set(target, count);
+}
+
+const commaJoinBoundaries = new WeakSet();
+
+/** Marks a CROSS JOIN that originated from a comma-separated FROM/USING item, which starts a
+ * fresh lexical join-tree scope in PostgreSQL (subsequent JOIN ON cannot see earlier items). */
+export function markCommaJoinBoundary(join: JoinPlan): void {
+  commaJoinBoundaries.add(join);
+}
+
+export function isCommaJoinBoundary(join: JoinPlan): boolean {
+  return commaJoinBoundaries.has(join);
+}
+
+function copyCommaJoinBoundary(source: object, target: object): void {
+  if (commaJoinBoundaries.has(source)) commaJoinBoundaries.add(target);
+}
+
+export interface RecordedJoinScope {
+  readonly expr: Expression;
+  readonly visibleAliases: readonly string[];
+  readonly hoisted?: true;
+}
+
+const recordedJoinScopesByOwner = new WeakMap<object, readonly RecordedJoinScope[]>();
+
+/** Records parse-time JOIN ON expressions with the exact FROM aliases visible before flattening. */
+export function recordJoinScopes(owner: object, scopes: readonly RecordedJoinScope[]): void {
+  if (scopes.length > 0) recordedJoinScopesByOwner.set(owner, scopes);
+}
+
+export function recordedJoinScopesOf(owner: object): readonly RecordedJoinScope[] {
+  return recordedJoinScopesByOwner.get(owner) ?? [];
+}
+
+function copyRecordedJoinScopes(source: object, target: object, memo: Map<object, unknown>): void {
+  const scopes = recordedJoinScopesByOwner.get(source);
+  if (scopes === undefined) return;
+  recordedJoinScopesByOwner.set(
+    target,
+    scopes.map((scope) => ({
+      expr: cloneTreeValue(scope.expr, memo) as Expression,
+      visibleAliases: [...scope.visibleAliases],
+      ...(scope.hoisted === true ? { hoisted: true as const } : {}),
+    })),
+  );
+}
+
+const joinLeftAliasesByJoin = new WeakMap<object, readonly string[]>();
+
+/** Records the exact left-operand aliases visible to a NATURAL or USING join at parse time
+ * (before parenthesized join flattening), so expansion never crosses paren or comma boundaries. */
+export function markJoinLeftAliases(join: JoinPlan, aliases: readonly string[]): void {
+  if (aliases.length > 0) joinLeftAliasesByJoin.set(join, aliases);
+}
+
+export function joinLeftAliasesOf(join: JoinPlan): readonly string[] | undefined {
+  return joinLeftAliasesByJoin.get(join);
+}
+
+function copyJoinLeftAliases(source: object, target: object): void {
+  const aliases = joinLeftAliasesByJoin.get(source);
+  if (aliases !== undefined) joinLeftAliasesByJoin.set(target, [...aliases]);
+}
+
+const scopedAliasesByNode = new WeakMap<object, readonly string[]>();
+
+/** Records the exact parse-time visible FROM aliases for a JOIN ON clause or hoisted predicate
+ * before parenthesized joins are flattened, surviving clones and AND-splitting. */
+export function markScopedAliases(node: object, aliases: readonly string[]): void {
+  if (aliases.length > 0) scopedAliasesByNode.set(node, [...aliases]);
+}
+
+export function scopedAliasesOf(node: object): readonly string[] | undefined {
+  return scopedAliasesByNode.get(node);
+}
+
+function copyScopedAliases(source: object, target: object): void {
+  const aliases = scopedAliasesByNode.get(source);
+  if (aliases !== undefined) scopedAliasesByNode.set(target, [...aliases]);
+}
+
+const mergedJoinColumnsByJoin = new WeakMap<object, readonly string[]>();
+const mergedJoinExprsByJoin = new WeakMap<
+  object,
+  ReadonlyMap<string, { readonly alias: string; readonly expr: Expression }>
+>();
+
+/** Preserves the merged column list of a FULL USING/NATURAL join after `mergeJoinColumns`
+ * rewrites it into an explicit `ON` condition so later correlation qualification still resolves
+ * bare outer references to `COALESCE(left, right)`. */
+export function markMergedJoinColumns(join: JoinPlan, names: readonly string[]): void {
+  if (names.length > 0) mergedJoinColumnsByJoin.set(join, [...names]);
+}
+
+export function mergedJoinColumnsOf(join: JoinPlan): readonly string[] | undefined {
+  return mergedJoinColumnsByJoin.get(join);
+}
+
+/** Records the resolved merged-column owner alias and expression computed by `mergeJoinColumns`
+ * so later correlation qualification binds bare outer references to the same widened/coerced
+ * expression as the outer query block. */
+export function markMergedJoinExprs(
+  join: JoinPlan,
+  exprs: ReadonlyMap<string, { readonly alias: string; readonly expr: Expression }>,
+): void {
+  if (exprs.size > 0) mergedJoinExprsByJoin.set(join, exprs);
+}
+
+export function mergedJoinExprOf(
+  join: JoinPlan,
+  column: string,
+): { readonly alias: string; readonly expr: Expression } | undefined {
+  return mergedJoinExprsByJoin.get(join)?.get(column);
+}
+
+function copyMergedJoinColumns(source: object, target: object): void {
+  const names = mergedJoinColumnsByJoin.get(source);
+  if (names !== undefined) mergedJoinColumnsByJoin.set(target, [...names]);
+  const exprs = mergedJoinExprsByJoin.get(source);
+  if (exprs !== undefined) {
+    const copied = new Map<string, { readonly alias: string; readonly expr: Expression }>();
+    for (const [k, v] of exprs) copied.set(k, { alias: v.alias, expr: copyLowered(v.expr) });
+    mergedJoinExprsByJoin.set(target, copied);
+  }
+}
+
+const lateralColumnAliased = new WeakSet();
+const anonymousExpressionItems = new WeakSet();
+const resolvedOrderTargets = new WeakSet();
+const nonOutputOrderColumns = new WeakSet<Expression>();
+const renamedOrderAliasTargets = new WeakMap<Expression, readonly string[]>();
+const groupingMaskLiterals = new WeakSet<Expression>();
+const explicitOrderDirections = new WeakSet();
+const unboundedVarcharNodes = new WeakSet();
+const orderVisibleAliases = new WeakMap<object, string>();
+
+export type SyntheticProbeBlockKind =
+  | "correlation-probes"
+  | "correlation-probes-filtered"
+  | "correlation-probe-filter"
+  | "correlated-scalar-input-rows";
+
+const syntheticProbeBlockKinds = new WeakMap<object, SyntheticProbeBlockKind>();
+
+export function markSyntheticProbeBlock<T extends CompiledQuery>(
+  block: T,
+  kind: SyntheticProbeBlockKind,
+): T {
+  syntheticProbeBlockKinds.set(block, kind);
+  return block;
+}
+
+export function syntheticProbeBlockKind(
+  block: CompiledQuery | undefined,
+): SyntheticProbeBlockKind | undefined {
+  return block === undefined ? undefined : syntheticProbeBlockKinds.get(block);
+}
+
+export function hasLateralColumnAliases(block: CompiledQuery): boolean {
+  return lateralColumnAliased.has(block);
+}
+
+export function isAnonymousExpressionItem(item: SelectItem): boolean {
+  return anonymousExpressionItems.has(item);
+}
+
+export function markAnonymousExpressionItem(item: SelectItem): void {
+  anonymousExpressionItems.add(item);
+}
+
+export function isResolvedOrderTarget(expression: Expression): boolean {
+  return resolvedOrderTargets.has(expression);
+}
+
+export function markResolvedOrderTarget(expression: Expression): void {
+  resolvedOrderTargets.add(expression);
+}
+
+export function isNonOutputOrderColumn(expression: Expression): boolean {
+  return nonOutputOrderColumns.has(expression);
+}
+
+export function renamedOrderTargetsOf(expression: Expression): readonly string[] | undefined {
+  return renamedOrderAliasTargets.get(expression);
+}
+
+export function hasExplicitOrderDirection(order: object): boolean {
+  return explicitOrderDirections.has(order);
+}
+
+export function isUnboundedVarcharNode(node: object): boolean {
+  return unboundedVarcharNodes.has(node);
+}
+
+export function orderVisibleOriginalAlias(item: SelectItem): string | undefined {
+  return orderVisibleAliases.get(item);
+}
+
+function copyLateralColumnAliases(source: object, target: object): void {
+  const probeKind = syntheticProbeBlockKinds.get(source);
+  if (probeKind !== undefined) syntheticProbeBlockKinds.set(target, probeKind);
+  if (lateralColumnAliased.has(source)) lateralColumnAliased.add(target);
+  if (anonymousExpressionItems.has(source)) anonymousExpressionItems.add(target);
+  if (resolvedOrderTargets.has(source)) resolvedOrderTargets.add(target);
+  if (nonOutputOrderColumns.has(source as Expression)) {
+    nonOutputOrderColumns.add(target as Expression);
+  }
+  const renamedTargets = renamedOrderAliasTargets.get(source as Expression);
+  if (renamedTargets !== undefined) {
+    renamedOrderAliasTargets.set(target as Expression, renamedTargets);
+  }
+  if (groupingMaskLiterals.has(source as Expression)) {
+    groupingMaskLiterals.add(target as Expression);
+  }
+  if (explicitOrderDirections.has(source)) explicitOrderDirections.add(target);
+  if (unboundedVarcharNodes.has(source)) unboundedVarcharNodes.add(target);
+  const originalAlias = orderVisibleAliases.get(source);
+  if (originalAlias !== undefined) orderVisibleAliases.set(target, originalAlias);
+}
+
 export function clonePlanRoot<T>(value: T): T {
   return asTransientCopy(() => clonePlanTree(value));
 }
@@ -3207,11 +3984,14 @@ function copyLoweredStructured<T>(value: T): T {
 /** Test-only count of whole-plan copies, which prepared executions are meant never to make. */
 export const planCloneStats = { clones: 0 };
 
-function cloneTreeValue(value: unknown): unknown {
+function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unknown {
   if (typeof value !== "object" || value === null) return value;
+  const existing = memo.get(value);
+  if (existing !== undefined) return existing;
   if (value instanceof Date) {
     chargeNode(value);
     const copy = copyDate(value);
+    memo.set(value, copy);
     if (recordDeclaredTypes) {
       const source = timestampLiteralSources.get(value);
       if (source !== undefined) timestampLiteralSources.set(copy, source);
@@ -3221,26 +4001,44 @@ function cloneTreeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     chargeNode(value);
     const copy = new Array<unknown>(value.length);
+    memo.set(value, copy);
     for (let index = 0; index < value.length; index += 1)
-      copy[index] = cloneTreeValue(value[index]);
+      copy[index] = cloneTreeValue(value[index], memo);
     return copy;
   }
   const prototype = Object.getPrototypeOf(value) as unknown;
   if (prototype !== Object.prototype && prototype !== null) {
     chargeSubtree(value);
-    return structuredClone(value);
+    const copy = structuredClone(value);
+    memo.set(value, copy);
+    return copy;
   }
   chargeNode(value);
   const copy: Record<string, unknown> = {};
+  memo.set(value, copy);
   for (const key of Object.keys(value)) {
-    copy[key] = cloneTreeValue((value as Record<string, unknown>)[key]);
+    copy[key] = cloneTreeValue((value as Record<string, unknown>)[key], memo);
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
-  if (recordDeclaredTypes) copyCatalogDeclarations(value, copy);
+  if (recordDeclaredTypes) {
+    copyCatalogDeclarations(value, copy);
+    copyDiscardedExists(value, copy);
+    copyDecorrelatedOrigin(value, copy, memo);
+    copyExplicitSourceAlias(value, copy);
+    if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
+  }
+  if (c11NumericCasts.has(value)) c11NumericCasts.add(copy);
+  copyMutationBaseExcludedJoins(value, copy);
+  copyCommaJoinBoundary(value, copy);
+  copyRecordedJoinScopes(value, copy, memo);
+  copyJoinLeftAliases(value, copy);
+  copyScopedAliases(value, copy);
+  copyMergedJoinColumns(value, copy);
+  copyLateralColumnAliases(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
-  mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);
+  mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression, memo) as Expression);
   copySeriesArgumentCount(value, copy);
   copyIntervalArithmeticSource(value, copy);
   return copy;
@@ -3789,9 +4587,11 @@ export function inferBlockSchema(
     if (expression.name === "MINNOW_ARRAY_AT") {
       const argument = expression.arguments[0];
       const domain = argument === undefined ? undefined : inferDomain(argument);
-      return domain?.kind === "array"
-        ? (createTableTypeNames.get(domain.element.toUpperCase()) ?? "string")
-        : "string";
+      if (domain?.kind !== "array") return "string";
+      const element = domain.element.toUpperCase();
+      return element === "DOUBLE PRECISION"
+        ? "number"
+        : (createTableTypeNames.get(element) ?? "string");
     }
     if (
       expression.name === "MINNOW_ARRAY_FROM_JSON" ||
@@ -4108,41 +4908,61 @@ function assertTopLevelNamesResolve(
 ): void {
   const sources = [plan.base, ...plan.joins];
   const aliases = sources.map((source) => source.alias);
-  const known = sources.map((source) => columnsOf(source.table));
+  const known = sources.map((source) => {
+    if (source.columnAliases !== undefined) return source.columnAliases;
+    const baseCols = sourceWildcardColumns(source, columnsOf);
+    if (baseCols === undefined) return undefined;
+    if (source.derived === undefined) return baseCols;
+    const names = new Set(baseCols);
+    for (const item of source.derived.select) {
+      const label = rowOutputName(item) ?? rowOutputName(item.expression);
+      if (label !== undefined) names.add(label);
+    }
+    return [...names];
+  });
   const outputs = new Set(plan.select.map((item) => item.alias));
   // One accumulator in depth-first order: a per-level flatMap would copy every descendant's
   // references again at each ancestor, quadratic in the expression depth.
-  const references = (expression: Expression, found: string[] = []): string[] => {
+  const collectColumns = (
+    expression: Expression,
+    found: Array<Extract<Expression, { kind: "column" }>> = [],
+  ): Array<Extract<Expression, { kind: "column" }>> => {
     if (expression.kind === "column") {
-      if (!recordDeclaredTypes || rowFieldSource(expression) === undefined)
-        found.push(expression.reference);
-    } else for (const child of childExpressions(expression)) references(child, found);
+      if (!recordDeclaredTypes || rowFieldSource(expression) === undefined) found.push(expression);
+    } else if (expression.kind !== "subquery" && expression.kind !== "exists") {
+      for (const child of childExpressions(expression)) collectColumns(child, found);
+    }
     return found;
   };
-  const check = (expression: Expression): void => {
-    for (const reference of references(expression)) {
-      const dot = reference.indexOf(".");
-      if (dot !== -1) {
-        const position = aliases.indexOf(reference.slice(0, dot));
+  const check = (expression: Expression, allowOutputAliases: boolean): void => {
+    for (const col of collectColumns(expression)) {
+      const parts = columnExprParts(col);
+      if (parts === undefined || isMinted(parts.column)) continue;
+      if (parts.qualifier !== undefined) {
+        if (isMinted(parts.qualifier)) continue;
+        const position = aliases.indexOf(parts.qualifier);
         if (position === -1)
-          throw new TypeError(`missing FROM-clause entry for table "${reference.slice(0, dot)}"`);
+          throw new TypeError(`missing FROM-clause entry for table "${parts.qualifier}"`);
         const columns = known[position];
-        if (columns !== undefined && !columns.includes(reference.slice(dot + 1)))
-          throw new TypeError(`column ${reference} does not exist`);
+        if (columns !== undefined && !columns.includes(parts.column))
+          throw new TypeError(`column ${parts.qualifier}.${parts.column} does not exist`);
       } else if (
-        !outputs.has(reference) &&
-        known.every((columns) => columns !== undefined && !columns.includes(reference))
-      )
-        throw new TypeError(`column "${reference}" does not exist`);
+        (!allowOutputAliases || !outputs.has(parts.column)) &&
+        !aliases.includes(parts.column) &&
+        known.every((columns) => columns !== undefined && !columns.includes(parts.column))
+      ) {
+        throw new TypeError(`column "${parts.column}" does not exist`);
+      }
     }
     assertWildcardSources(expression, aliases);
   };
-  for (const expression of plan.groupBy) check(expression);
+  for (const expression of plan.groupBy) check(expression, true);
   for (const predicate of plan.having) {
-    check(predicate.left);
-    check(predicate.right);
+    check(predicate.left, true);
+    check(predicate.right, true);
   }
-  for (const item of plan.select) if (item.expression.kind !== "wildcard") check(item.expression);
+  for (const item of plan.select)
+    if (item.expression.kind !== "wildcard") check(item.expression, false);
 }
 
 /**
@@ -4286,14 +5106,15 @@ export function createPreparedQuery(
 export function prepareColumnarShape(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
   const diagnostic = needsTypeAnalysis(plan);
-  plan = bindPendingSelectShapes(plan, columnsOf);
+  plan = bindNativePendingSelectShapes(plan, columnsOf, undefined, columnTypeOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   if (!diagnostic) plan = expandQualifiedWildcards(plan, columnsOf);
   plan = expandDistinctWildcard(plan, columnsOf);
-  plan = unifyPlanGroupedReferences(plan, columnsOf);
+  plan = unifyPlanGroupedReferences(plan, columnsOf, columnTypeOf);
   if (!diagnostic) {
     if (!isNoFromSource(plan.base)) assertTopLevelNamesResolve(plan, columnsOf);
     validateGrouping(plan);
@@ -4693,6 +5514,164 @@ export function childExpressions(expression: Expression): Expression[] {
   return [];
 }
 
+/* eslint-disable @typescript-eslint/prefer-for-of -- Hot AST walkers: indexed loops avoid V8 Ignition ArrayIterator allocations (native-preparation-scaling.test.ts). */
+/** Zero-allocation traversal over an expression's direct children (same set as `childExpressions`). */
+export function forEachChildExpression(
+  expression: Expression,
+  visit: (child: Expression) => void,
+): void {
+  switch (expression.kind) {
+    case "binary":
+    case "condition":
+    case "logical":
+      visit(expression.left);
+      visit(expression.right);
+      return;
+    case "call": {
+      const args = expression.arguments;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg !== undefined) visit(arg);
+      }
+      const orderBy = expression.aggregateOrderBy;
+      if (orderBy !== undefined) {
+        for (let i = 0; i < orderBy.length; i++) {
+          const order = orderBy[i];
+          if (order !== undefined) visit(order.expression);
+        }
+      }
+      return;
+    }
+    case "list": {
+      const items = expression.items;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item !== undefined) visit(item);
+      }
+      return;
+    }
+    case "not":
+      visit(expression.operand);
+      return;
+    case "case": {
+      const branches = expression.branches;
+      for (let i = 0; i < branches.length; i++) {
+        const branch = branches[i];
+        if (branch !== undefined) {
+          visit(branch.when);
+          visit(branch.then);
+        }
+      }
+      if (expression.otherwise !== undefined) visit(expression.otherwise);
+      return;
+    }
+    case "fts": {
+      const cols = expression.columns;
+      if (cols !== "*") {
+        for (let i = 0; i < cols.length; i++) {
+          const col = cols[i];
+          if (col !== undefined) visit(col);
+        }
+      }
+      return;
+    }
+    case "window": {
+      const inputs = windowInputsOf(expression);
+      const part = expression.partitionBy;
+      for (let i = 0; i < part.length; i++) {
+        const p = part[i];
+        if (p !== undefined) visit(p);
+      }
+      const orderBy = expression.orderBy;
+      for (let i = 0; i < orderBy.length; i++) {
+        const order = orderBy[i];
+        if (order !== undefined) visit(order.expression);
+      }
+      if (expression.argument !== undefined) visit(expression.argument);
+      if (inputs.offsetExpression !== undefined) visit(inputs.offsetExpression);
+      if (inputs.fallbackExpression !== undefined) visit(inputs.fallbackExpression);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+/** Zero-allocation short-circuiting predicate over an expression's direct children. */
+export function someChildExpression(
+  expression: Expression,
+  test: (child: Expression) => boolean,
+): boolean {
+  switch (expression.kind) {
+    case "binary":
+    case "condition":
+    case "logical":
+      return test(expression.left) || test(expression.right);
+    case "call": {
+      const args = expression.arguments;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg !== undefined && test(arg)) return true;
+      }
+      const orderBy = expression.aggregateOrderBy;
+      if (orderBy !== undefined) {
+        for (let i = 0; i < orderBy.length; i++) {
+          const order = orderBy[i];
+          if (order !== undefined && test(order.expression)) return true;
+        }
+      }
+      return false;
+    }
+    case "list": {
+      const items = expression.items;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item !== undefined && test(item)) return true;
+      }
+      return false;
+    }
+    case "not":
+      return test(expression.operand);
+    case "case": {
+      const branches = expression.branches;
+      for (let i = 0; i < branches.length; i++) {
+        const branch = branches[i];
+        if (branch !== undefined && (test(branch.when) || test(branch.then))) return true;
+      }
+      return expression.otherwise !== undefined && test(expression.otherwise);
+    }
+    case "fts": {
+      const cols = expression.columns;
+      if (cols !== "*") {
+        for (let i = 0; i < cols.length; i++) {
+          const col = cols[i];
+          if (col !== undefined && test(col)) return true;
+        }
+      }
+      return false;
+    }
+    case "window": {
+      const inputs = windowInputsOf(expression);
+      const part = expression.partitionBy;
+      for (let i = 0; i < part.length; i++) {
+        const p = part[i];
+        if (p !== undefined && test(p)) return true;
+      }
+      const orderBy = expression.orderBy;
+      for (let i = 0; i < orderBy.length; i++) {
+        const order = orderBy[i];
+        if (order !== undefined && test(order.expression)) return true;
+      }
+      if (expression.argument !== undefined && test(expression.argument)) return true;
+      if (inputs.offsetExpression !== undefined && test(inputs.offsetExpression)) return true;
+      if (inputs.fallbackExpression !== undefined && test(inputs.fallbackExpression)) return true;
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
 /**
  * `childExpressions` in reverse: the same node with each child replaced by `map(child)`. A node
  * with no children — or one whose children are positions this cannot rebuild, like a window's
@@ -4733,7 +5712,7 @@ export function mapChildExpressions(
     return mapped;
   }
   if (expression.kind === "case") {
-    return {
+    const mapped: Expression = {
       ...expression,
       branches: expression.branches.map((branch) => ({
         when: map(branch.when),
@@ -4741,6 +5720,8 @@ export function mapChildExpressions(
       })),
       ...(expression.otherwise === undefined ? {} : { otherwise: map(expression.otherwise) }),
     };
+    copyJsonCall(expression, mapped);
+    return mapped;
   }
   return expression;
 }
@@ -4755,17 +5736,64 @@ export function forEachBlockExpression(
   block: CompiledQuery,
   visit: (expression: Expression) => void,
 ): void {
-  for (const item of block.select) visit(item.expression);
-  for (const predicate of [...block.predicates, ...block.having]) {
-    visit(predicate.left);
-    visit(predicate.right);
+  const select = block.select;
+  for (let i = 0; i < select.length; i++) {
+    const item = select[i];
+    if (item !== undefined) visit(item.expression);
   }
-  block.groupBy.forEach(visit);
-  for (const order of block.orderBy) visit(order.expression);
-  for (const join of block.joins) {
-    visit(join.left);
-    visit(join.right);
-    if (join.on !== undefined) visit(join.on);
+  const predicates = block.predicates;
+  for (let i = 0; i < predicates.length; i++) {
+    const predicate = predicates[i];
+    if (predicate !== undefined) {
+      visit(predicate.left);
+      visit(predicate.right);
+    }
+  }
+  const having = block.having;
+  for (let i = 0; i < having.length; i++) {
+    const predicate = having[i];
+    if (predicate !== undefined) {
+      visit(predicate.left);
+      visit(predicate.right);
+    }
+  }
+  const groupBy = block.groupBy;
+  for (let i = 0; i < groupBy.length; i++) {
+    const group = groupBy[i];
+    if (group !== undefined) visit(group);
+  }
+  const orderBy = block.orderBy;
+  for (let i = 0; i < orderBy.length; i++) {
+    const order = orderBy[i];
+    if (order !== undefined) visit(order.expression);
+  }
+  const joins = block.joins;
+  for (let i = 0; i < joins.length; i++) {
+    const join = joins[i];
+    if (join !== undefined) {
+      visit(join.left);
+      visit(join.right);
+      if (join.on !== undefined) visit(join.on);
+    }
+  }
+}
+
+function visitNestedSourceBlocks(
+  source: TableSource,
+  visit: (nested: CompiledQuery) => void,
+): void {
+  if (source.derived !== undefined) visit(source.derived);
+  if (source.union !== undefined) {
+    const blocks = source.union.blocks;
+    for (let i = 0; i < blocks.length; i++) {
+      const member = blocks[i];
+      if (member !== undefined) visit(member);
+    }
+  }
+  if (source.windowed !== undefined) visit(source.windowed.block);
+  if (source.recursive !== undefined) {
+    visit(source.recursive.base);
+    visit(source.recursive.step);
   }
 }
 
@@ -4774,16 +5802,14 @@ export function forEachNestedBlock(
   block: CompiledQuery,
   visit: (nested: CompiledQuery) => void,
 ): void {
-  for (const source of [block.base, ...block.joins]) {
-    if (source.derived !== undefined) visit(source.derived);
-    if (source.union !== undefined) source.union.blocks.forEach(visit);
-    if (source.windowed !== undefined) visit(source.windowed.block);
-    if (source.recursive !== undefined) {
-      visit(source.recursive.base);
-      visit(source.recursive.step);
-    }
+  visitNestedSourceBlocks(block.base, visit);
+  const joins = block.joins;
+  for (let i = 0; i < joins.length; i++) {
+    const join = joins[i];
+    if (join !== undefined) visitNestedSourceBlocks(join, visit);
   }
 }
+/* eslint-enable @typescript-eslint/prefer-for-of */
 
 /** Whether any nested block of one block's sources passes `test`, in visiting order. */
 function someNestedBlock(block: CompiledQuery, test: (nested: CompiledQuery) => boolean): boolean {
@@ -5511,6 +6537,7 @@ function datetimeTypeKindOnce(
           return base === "local" || base === "date" ? "local" : undefined;
         }
         case "NULLIF":
+        case "MINNOW_SINGLE_VALUE":
           return first === undefined ? undefined : kind(first);
         case "COALESCE":
         case "GREATEST":
@@ -5519,12 +6546,11 @@ function datetimeTypeKindOnce(
         case "MAX":
         case "MODE":
         case "PERCENTILE_DISC":
-        case "MINNOW_SINGLE_VALUE":
           return unify(args);
         default:
           break;
       }
-      const simple = simpleScalarFunctions.get(name);
+      const simple = simpleScalarFunctionMeta.get(name);
       if (simple?.returns === "date" || simple?.returns === "interval") return simple.returns;
       if (simple?.returns === "argument") return first === undefined ? undefined : kind(first);
       return undefined;
@@ -5919,6 +6945,7 @@ export function foldIdentifierCase(
     if (pass.probing && pass.needed) return;
     forEachNestedBlock(block, rewriteBlock);
     const sources = [block.base, ...block.joins];
+    const aliasRenames = new Map<string, string>();
     for (const source of sources) {
       const plain =
         source.derived === undefined &&
@@ -5934,7 +6961,10 @@ export function foldIdentifierCase(
       }
       const aliasWasTable = source.alias === source.table;
       source.table = folded;
-      if (aliasWasTable) source.alias = folded;
+      if (aliasWasTable) {
+        aliasRenames.set(source.alias, folded);
+        source.alias = folded;
+      }
     }
     const foldReference = (reference: string): string | undefined => {
       const separator = reference.indexOf(".");
@@ -5964,11 +6994,22 @@ export function foldIdentifierCase(
     };
     // An ORDER BY name that is an output alias keeps that meaning, as it does in PostgreSQL:
     // `LOWER(name) AS NAME … ORDER BY NAME` orders by the alias, not the folded column.
-    const aliases = new Set(block.select.map((item) => item.alias));
+    const aliases = new Set(
+      block.select
+        .filter((item) => !isAnonymousExpressionItem(item))
+        .map((item) => {
+          const sep = item.alias.indexOf(NUL);
+          return sep > 0 ? item.alias.slice(0, sep) : item.alias;
+        }),
+    );
     const orderByAliases = new Set(
       block.orderBy
         .map((order) => order.expression)
-        .filter((expression) => expression.kind === "column" && aliases.has(expression.reference)),
+        .filter(
+          (expression) =>
+            expression.kind === "column" &&
+            (isResolvedOrderTarget(expression) || aliases.has(expression.reference)),
+        ),
     );
     // A bare column's written spelling, so an implicit output name can follow the fold.
     const writtenNames = block.select.map((item) =>
@@ -5977,7 +7018,10 @@ export function foldIdentifierCase(
           bareColumnName(item.expression.reference))
         : undefined,
     );
+    const foldedExprs = new WeakSet();
     const rewrite = (expression: Expression): void => {
+      if (foldedExprs.has(expression)) return;
+      foldedExprs.add(expression);
       if (expression.kind === "column") {
         if (
           orderByAliases.has(expression) ||
@@ -6009,6 +7053,57 @@ export function foldIdentifierCase(
       childExpressions(expression).forEach(rewrite);
     };
     forEachBlockExpression(block, rewrite);
+    for (const owner of [block, block.base]) {
+      const scopes = recordedJoinScopesOf(owner);
+      if (scopes.length === 0) continue;
+      for (const entry of scopes) rewrite(entry.expr);
+      if (!pass.probing && aliasRenames.size > 0) {
+        recordJoinScopes(
+          owner,
+          scopes.map((entry) => ({
+            expr: entry.expr,
+            visibleAliases: entry.visibleAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+            ...(entry.hoisted === true ? { hoisted: true as const } : {}),
+          })),
+        );
+      }
+    }
+    if (!pass.probing && aliasRenames.size > 0) {
+      for (const join of block.joins) {
+        const leftAliases = joinLeftAliasesOf(join);
+        if (leftAliases !== undefined) {
+          markJoinLeftAliases(
+            join,
+            leftAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+          );
+        }
+        const joinAliases = scopedAliasesOf(join);
+        if (joinAliases !== undefined) {
+          markScopedAliases(
+            join,
+            joinAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+          );
+        }
+        if (join.on !== undefined) {
+          const onAliases = scopedAliasesOf(join.on);
+          if (onAliases !== undefined) {
+            markScopedAliases(
+              join.on,
+              onAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+            );
+          }
+        }
+      }
+      for (const predicate of block.predicates) {
+        const predAliases = scopedAliasesOf(predicate);
+        if (predAliases !== undefined) {
+          markScopedAliases(
+            predicate,
+            predAliases.map((alias) => aliasRenames.get(alias) ?? alias),
+          );
+        }
+      }
+    }
     // A bare column's implicit output name is the folded name, as PostgreSQL's would be:
     // `SELECT ID` over `users` returns a column called `id`. A written alias (`a AS "A"`) is
     // the user's spelling and stays.
@@ -6167,11 +7262,45 @@ export function extendGroupByWithKeyDependents(
     if (block.groupBy.length === 0) return;
     const sources = [block.base, ...block.joins];
     const multipleSources = sources.length > 1;
-    const groupedColumns = new Set(
-      block.groupBy.flatMap((expression) =>
-        expression.kind === "column" ? [expression.reference] : [],
-      ),
+    const groupedIdentities = new Set(
+      block.groupBy.map((expression) => encodeQueryIdentity(expression)),
     );
+    let otherSourceColumns: Map<TableSource, ReadonlySet<string> | undefined> | undefined;
+    const unqualifiedColumnUniqueTo = (colName: string, target: TableSource): boolean => {
+      if (!multipleSources) return true;
+      if (otherSourceColumns === undefined) {
+        otherSourceColumns = new Map();
+        for (const s of sources) {
+          const cols = sourceWildcardColumns(s, tableColumns);
+          otherSourceColumns.set(s, cols === undefined ? undefined : new Set(cols));
+        }
+      }
+      for (const s of sources) {
+        if (s === target) continue;
+        const cols = otherSourceColumns.get(s);
+        if (cols === undefined || cols.has(colName)) return false;
+      }
+      return true;
+    };
+    const groupMatchesSourceColumn = (
+      expr: Expression,
+      source: TableSource,
+      columns: readonly string[],
+      colName: string,
+    ): boolean => {
+      if (expr.kind !== "column") return false;
+      const field = rowFieldSource(expr);
+      if (field !== undefined) {
+        return field.qualifier === source.alias && columns[field.ordinal] === colName;
+      }
+      const parts = columnExprParts(expr);
+      if (parts === undefined) return false;
+      if (parts.qualifier !== undefined) {
+        return parts.qualifier === source.alias && parts.column === colName;
+      }
+      return parts.column === colName && unqualifiedColumnUniqueTo(colName, source);
+    };
+    const selectAliases = new Set(block.select.map((item) => item.alias));
     const additions: Expression[] = [];
     for (const source of sources) {
       const plain =
@@ -6184,25 +7313,33 @@ export function extendGroupByWithKeyDependents(
       const key = keyColumns(source.table);
       if (key === undefined || key.length === 0) continue;
       const columns = tableColumns(source.table) ?? key;
-      const namesFor = (column: string): string[] =>
-        multipleSources ? [`${source.alias}.${column}`] : [column, `${source.alias}.${column}`];
       const keyGrouped = key.every((column) =>
-        namesFor(column).some((name) => groupedColumns.has(name)),
+        block.groupBy.some((expr) => groupMatchesSourceColumn(expr, source, columns, column)),
       );
       if (!keyGrouped) continue;
       // Every ungrouped plain column reference to this source, outside aggregates, is dependent.
-      const referenced = new Set<string>();
+      const referenced = new Map<string, Expression>();
       const collect = (expression: Expression, insideAggregate: boolean): void => {
         if (expression.kind === "column") {
-          if (insideAggregate || groupedColumns.has(expression.reference)) return;
-          const separator = expression.reference.indexOf(".");
-          const qualifier = separator === -1 ? undefined : expression.reference.slice(0, separator);
-          if (qualifier === undefined ? multipleSources : qualifier !== source.alias) return;
-          // Only a column of this table is dependent; an output alias (`ORDER BY n`) is not.
-          const name =
-            separator === -1 ? expression.reference : expression.reference.slice(separator + 1);
-          if (!columns.includes(name)) return;
-          referenced.add(expression.reference);
+          const idKey = encodeQueryIdentity(expression);
+          if (insideAggregate || groupedIdentities.has(idKey)) return;
+          const field = rowFieldSource(expression);
+          if (field !== undefined) {
+            if (field.qualifier !== source.alias) return;
+            const colName = columns[field.ordinal];
+            if (colName === undefined) return;
+            if (!referenced.has(idKey)) referenced.set(idKey, expression);
+            return;
+          }
+          const parts = columnExprParts(expression);
+          if (parts === undefined) return;
+          if (parts.qualifier !== undefined) {
+            if (parts.qualifier !== source.alias || !columns.includes(parts.column)) return;
+          } else {
+            if (!columns.includes(parts.column) || !unqualifiedColumnUniqueTo(parts.column, source))
+              return;
+          }
+          if (!referenced.has(idKey)) referenced.set(idKey, expression);
           return;
         }
         if (expression.kind === "subquery" || expression.kind === "exists") return;
@@ -6216,14 +7353,25 @@ export function extendGroupByWithKeyDependents(
         collect(predicate.left, false);
         collect(predicate.right, false);
       }
-      for (const order of block.orderBy) collect(order.expression, false);
-      for (const reference of referenced) {
+      for (const order of block.orderBy) {
+        if (order.expression.kind === "column") {
+          const parts = columnExprParts(order.expression);
+          if (
+            parts !== undefined &&
+            parts.qualifier === undefined &&
+            selectAliases.has(parts.column)
+          )
+            continue;
+        }
+        collect(order.expression, false);
+      }
+      for (const [idKey, expr] of referenced) {
         if (pass.probing) {
           pass.needed = true;
           return;
         }
-        groupedColumns.add(reference);
-        additions.push({ kind: "column", reference });
+        groupedIdentities.add(idKey);
+        additions.push(clonePlanTree(expr));
       }
     }
     if (additions.length > 0) block.groupBy = [...block.groupBy, ...additions];
@@ -6886,7 +8034,9 @@ export function executeRowQueryInternal(
     plan.predicates.every((predicate) => evaluatePredicate(predicate, context)),
   );
   const grouped =
-    plan.groupBy.length > 0 || plan.select.some((item) => hasAggregate(item.expression));
+    plan.groupBy.length > 0 ||
+    plan.having.length > 0 ||
+    plan.select.some((item) => hasAggregate(item.expression));
   let rows: QueryRow[];
   if (grouped) {
     const groups = new Map<string, RowContext[]>();
@@ -7787,7 +8937,7 @@ function generateSeriesSource(
     }
   }
   const step: Expression = given ?? { kind: "literal", value: 1 };
-  if (seriesStepIsZero(step) && !recordDeclaredTypes)
+  if (!recordDeclaredTypes && seriesStepIsZero(step))
     throw new TypeError("GENERATE_SERIES step size cannot equal zero");
   // PostgreSQL's timestamp series returns `timestamp` when both bounds are timestamps without
   // time zone, and `timestamp with time zone` otherwise; only the text of a value shows which.
@@ -8419,25 +9569,1514 @@ export function isAggregateCall(
  * of them, or every column it reads sits inside a subexpression that is one of them. PostgreSQL
  * accepts `FLOOR(amount / 25) * 25` grouped by `FLOOR(amount / 25)` on exactly this rule.
  */
-function groupedExpression(expression: Expression, grouped: ReadonlySet<string>): boolean {
-  if (grouped.has(encodeQueryIdentity(expression))) return true;
+function normalizeGroupingExpr(
+  expression: Expression,
+  singleAlias: string | undefined,
+): Expression {
+  if (singleAlias === undefined) return expression;
+  if (expression.kind === "column") {
+    const idSrc = identifierSource(expression);
+    let colName: string | undefined;
+    if (idSrc !== undefined) {
+      if (idSrc.parts.length === 1) colName = idSrc.parts[0];
+      else if (idSrc.parts.length === 2 && idSrc.parts[0] === singleAlias) colName = idSrc.parts[1];
+    } else if (rowFieldSource(expression) === undefined) {
+      const dot = expression.reference.indexOf(".");
+      if (dot === -1) colName = expression.reference;
+      else if (expression.reference.slice(0, dot) === singleAlias) {
+        colName = expression.reference.slice(dot + 1);
+      }
+    }
+    if (colName !== undefined) {
+      const normalized: Expression = { kind: "column", reference: colName };
+      if (colName.includes(".")) rememberIdentifierSource(normalized, [colName], [true]);
+      return normalized;
+    }
+    return expression;
+  }
+  return mapChildExpressions(expression, (child) => normalizeGroupingExpr(child, singleAlias));
+}
+
+function groupedExpression(
+  expression: Expression,
+  grouped: ReadonlySet<string>,
+  singleAlias: string | undefined,
+): boolean {
+  const stripped = stripC11NumericCasts(expression);
+  if (
+    grouped.has(encodeQueryIdentity(expression)) ||
+    (stripped !== expression && grouped.has(encodeQueryIdentity(stripped))) ||
+    (singleAlias !== undefined &&
+      (grouped.has(encodeQueryIdentity(normalizeGroupingExpr(expression, singleAlias))) ||
+        (stripped !== expression &&
+          grouped.has(encodeQueryIdentity(normalizeGroupingExpr(stripped, singleAlias))))))
+  ) {
+    return true;
+  }
   // A full-text node reads its row's searchable columns even when MATCH(*) lists none, so it
   // is only grouped when the GROUP BY names it outright.
   if (expression.kind === "column" || containsFtsExpression(expression)) return false;
   const children = childExpressions(expression);
   if (children.length === 0) return expressionColumns(expression).length === 0;
   return children.every(
-    (child) => expressionColumns(child).length === 0 || groupedExpression(child, grouped),
+    (child) =>
+      expressionColumns(child).length === 0 || groupedExpression(child, grouped, singleAlias),
+  );
+}
+
+function sourceEffectiveColumns(
+  source: TableSource,
+  lookupCols: (tableName: string) => readonly string[] | undefined,
+): readonly string[] | undefined {
+  const baseCols = sourceWildcardColumns(source, lookupCols);
+  if (source.columnAliases === undefined) return baseCols;
+  if (baseCols === undefined) return undefined;
+  return baseCols.map((col, index) => source.columnAliases?.[index] ?? col);
+}
+
+export type MergedJoinTypeTag =
+  | "int2"
+  | "int4"
+  | "int8"
+  | "numeric"
+  | "float4"
+  | "float8"
+  | "date"
+  | "timestamp"
+  | "timestamptz"
+  | "text";
+
+export interface MergedJoinType {
+  readonly tag: MergedJoinTypeTag;
+  /** Explicit numeric(p,s) typmod (`"p:s"`); absent means unconstrained (`atttypmod = -1`). */
+  readonly typmod?: string;
+  /**
+   * Set when PostgreSQL's type is unconstrained `numeric` (e.g. `AVG(int4)` / `AVG(int8)`),
+   * while Minnow's documented C11 rule executes it as `float8`. Merged joins follow PG ownership
+   * (`numeric`) and cast the selected `float8` value to `numeric` when emitting the merged column.
+   */
+  readonly runtimeFloat8?: true;
+}
+
+export type MergedJoinColumnTypeLookup = (
+  tableName: string,
+  columnName: string,
+) => MergedJoinType | undefined;
+
+const MERGED_NUMERIC_RANK: Readonly<Record<string, number>> = {
+  int2: 1,
+  int4: 2,
+  int8: 3,
+  numeric: 4,
+  float4: 5,
+  float8: 6,
+};
+
+const MERGED_TEMPORAL_RANK: Readonly<Record<string, number>> = {
+  date: 1,
+  timestamp: 2,
+  timestamptz: 3,
+};
+
+function stripRuntimeFloat8(type: MergedJoinType): MergedJoinType {
+  if (type.runtimeFloat8 !== true) return type;
+  return type.typmod === undefined ? { tag: type.tag } : { tag: type.tag, typmod: type.typmod };
+}
+
+function withRuntimeFloat8(tag: MergedJoinTypeTag, runtimeFloat8: boolean): MergedJoinType {
+  return runtimeFloat8 && tag === "numeric" ? { tag, runtimeFloat8: true } : { tag };
+}
+
+function qualifiedColumnExpr(alias: string, col: string): Extract<Expression, { kind: "column" }> {
+  const expr: Extract<Expression, { kind: "column" }> = {
+    kind: "column",
+    reference: `${alias}.${col}`,
+  };
+  if (alias.includes(".") || col.includes(".")) {
+    rememberIdentifierSource(expr, [alias, col], [alias.includes("."), col.includes(".")]);
+  }
+  return expr;
+}
+
+function mergedTypesEqual(
+  leftType: MergedJoinType | undefined,
+  rightType: MergedJoinType | undefined,
+): boolean {
+  if (leftType === undefined || rightType === undefined) return false;
+  return leftType.tag === rightType.tag && leftType.typmod === rightType.typmod;
+}
+
+/**
+ * PostgreSQL `select_common_type` + `select_common_typmod` over the implicit widening chains
+ * (`int2 < int4 < int8 < numeric < float4 < float8` and `date < timestamp < timestamptz`).
+ * Differing numeric typmods or mixed numeric+integer widen to unconstrained `numeric` (`typmod: undefined`).
+ */
+function commonMergedJoinType(
+  leftType: MergedJoinType | undefined,
+  rightType: MergedJoinType | undefined,
+): MergedJoinType | undefined {
+  if (leftType === undefined || rightType === undefined) return undefined;
+  if (leftType.tag === "text" || rightType.tag === "text") return undefined;
+  if (leftType.tag === rightType.tag) {
+    const rf =
+      leftType.tag === "numeric" &&
+      (leftType.runtimeFloat8 === true || rightType.runtimeFloat8 === true);
+    if (leftType.typmod === rightType.typmod) {
+      return {
+        tag: leftType.tag,
+        ...(leftType.typmod === undefined ? {} : { typmod: leftType.typmod }),
+        ...(rf ? { runtimeFloat8: true as const } : {}),
+      };
+    }
+    return withRuntimeFloat8(leftType.tag, rf);
+  }
+  const ln = MERGED_NUMERIC_RANK[leftType.tag];
+  const rn = MERGED_NUMERIC_RANK[rightType.tag];
+  if (ln !== undefined && rn !== undefined) {
+    const winner = rn > ln ? rightType : leftType;
+    return withRuntimeFloat8(winner.tag, winner.runtimeFloat8 === true);
+  }
+  const lt = MERGED_TEMPORAL_RANK[leftType.tag];
+  const rt = MERGED_TEMPORAL_RANK[rightType.tag];
+  if (lt !== undefined && rt !== undefined) {
+    return { tag: rt > lt ? rightType.tag : leftType.tag };
+  }
+  return undefined;
+}
+
+function widenMergedJoinType(
+  leftType: MergedJoinType | undefined,
+  rightType: MergedJoinType | undefined,
+): MergedJoinType | undefined {
+  if (leftType === undefined) return rightType;
+  if (rightType === undefined) return leftType;
+  if (leftType.tag === "text" && rightType.tag === "text") return { tag: "text" };
+  return commonMergedJoinType(leftType, rightType);
+}
+
+const c11NumericCasts = new WeakSet();
+
+export function isSyntheticDistinctSource(source: TableSource): boolean {
+  return (
+    source.derived !== undefined &&
+    isMinted(source.alias) &&
+    (source.alias === `${NUL}distinct${NUL}` || source.alias === `${NUL}distinct on${NUL}`)
+  );
+}
+
+export function isC11NumericCast(node: Expression): boolean {
+  return (
+    c11NumericCasts.has(node) ||
+    (node.kind === "call" &&
+      node.name === "CAST" &&
+      node.arguments[1] !== undefined &&
+      c11NumericCasts.has(node.arguments[1]))
+  );
+}
+
+export function hasC11NumericCast(expression: Expression): boolean {
+  if (isC11NumericCast(expression)) return true;
+  if (expression.kind === "subquery" || expression.kind === "exists") return false;
+  return childExpressions(expression).some(hasC11NumericCast);
+}
+
+export function stripC11NumericCasts(expression: Expression): Expression {
+  if (!hasC11NumericCast(expression)) return expression;
+  if (
+    isC11NumericCast(expression) &&
+    expression.kind === "call" &&
+    expression.arguments[0] !== undefined
+  ) {
+    return stripC11NumericCasts(expression.arguments[0]);
+  }
+  if (expression.kind === "subquery" || expression.kind === "exists") return expression;
+  return mapChildExpressions(expression, stripC11NumericCasts);
+}
+
+function makeC11NumericCast(expr: Expression): Expression {
+  const cast = castExprForMergedType(expr, { tag: "numeric" });
+  c11NumericCasts.add(cast);
+  if (cast.kind === "call" && cast.arguments[1] !== undefined) {
+    c11NumericCasts.add(cast.arguments[1]);
+  }
+  return cast;
+}
+
+function unwrapC11NumericCast(expr: Expression): Expression {
+  return isC11NumericCast(expr) && expr.kind === "call" && expr.arguments[0] !== undefined
+    ? expr.arguments[0]
+    : expr;
+}
+
+function castExprForMergedType(expr: Expression, target: MergedJoinType): Expression {
+  let targetLiteral: Extract<Expression, { kind: "literal" }>;
+  switch (target.tag) {
+    case "int2":
+      targetLiteral = { kind: "literal", value: "number-integer", declaredTypeName: "smallint" };
+      break;
+    case "int4":
+      targetLiteral = { kind: "literal", value: "number-integer", declaredTypeName: "integer" };
+      break;
+    case "int8":
+      targetLiteral = { kind: "literal", value: "number-integer", declaredTypeName: "bigint" };
+      break;
+    case "numeric":
+      targetLiteral = { kind: "literal", value: `numeric:${target.typmod ?? ":"}` };
+      break;
+    case "float4":
+      targetLiteral = { kind: "literal", value: "number", declaredTypeName: "real" };
+      break;
+    case "float8":
+      targetLiteral = { kind: "literal", value: "number", declaredTypeName: "double precision" };
+      break;
+    case "date":
+      targetLiteral = { kind: "literal", value: "date" };
+      break;
+    case "timestamp":
+      targetLiteral = { kind: "literal", value: "datetime", timestamp: true };
+      break;
+    case "timestamptz":
+      targetLiteral = { kind: "literal", value: "datetime" };
+      break;
+    case "text":
+      targetLiteral = { kind: "literal", value: "string" };
+      break;
+  }
+  return {
+    kind: "call",
+    name: "CAST",
+    arguments: [copyLowered(expr), targetLiteral],
+  };
+}
+
+function inferAggregateMergedType(
+  name: string,
+  argType: MergedJoinType | undefined,
+): MergedJoinType | undefined {
+  if (name === "COUNT") return { tag: "int8" };
+  if (name === "SUM") {
+    if (argType === undefined) return undefined;
+    if (argType.tag === "int2" || argType.tag === "int4") return { tag: "int8" };
+    if (argType.tag === "int8" || argType.tag === "numeric") {
+      return withRuntimeFloat8("numeric", argType.runtimeFloat8 === true);
+    }
+    if (argType.tag === "float4" || argType.tag === "float8") return { tag: argType.tag };
+    return undefined;
+  }
+  if (name === "AVG") {
+    if (argType === undefined) return undefined;
+    if (argType.tag === "int2" || argType.tag === "int4" || argType.tag === "int8") {
+      return { tag: "numeric", runtimeFloat8: true };
+    }
+    if (argType.tag === "numeric") {
+      return withRuntimeFloat8("numeric", argType.runtimeFloat8 === true);
+    }
+    if (argType.tag === "float4" || argType.tag === "float8") return { tag: "float8" };
+    return undefined;
+  }
+  if (name === "MIN" || name === "MAX") {
+    return argType === undefined
+      ? undefined
+      : withRuntimeFloat8(argType.tag, argType.runtimeFloat8 === true);
+  }
+  return undefined;
+}
+
+function isUntypedNullLiteral(expression: Expression): boolean {
+  if (expression.kind !== "literal") return false;
+  if (expression.value === null) return true;
+  // In PostgreSQL, bare string literals have type `unknown` (typmod -1), just like untyped NULL.
+  return (
+    typeof expression.value === "string" &&
+    expression.internalSqlValue !== true &&
+    expression.sqlDomain === undefined &&
+    expression.timestamp !== true
+  );
+}
+
+function isIntervalExpression(expression: Expression): boolean {
+  if (expression.kind === "literal") return expression.sqlDomain?.kind === "interval";
+  if (expression.kind === "binary" && isUnaryMinus(expression)) {
+    return isIntervalExpression(expression.right);
+  }
+  if (expression.kind === "call") {
+    const name: string = expression.name;
+    if (name === "CAST" && expression.arguments[1]?.kind === "literal") {
+      return expression.arguments[1].value === "interval";
+    }
+    return (
+      name === "MAKE_INTERVAL" ||
+      name === "AGE" ||
+      name === "JUSTIFY_DAYS" ||
+      name === "JUSTIFY_HOURS" ||
+      name === "JUSTIFY_INTERVAL"
+    );
+  }
+  return false;
+}
+
+function isTimeExpression(expression: Expression): boolean {
+  if (expression.kind === "literal") return expression.sqlDomain?.kind === "time";
+  if (expression.kind === "call") {
+    const name: string = expression.name;
+    if (name === "CAST" && expression.arguments[1]?.kind === "literal") {
+      return expression.arguments[1].value === "time";
+    }
+    return name === "CURRENT_TIME" || name === "LOCALTIME" || name === "MAKE_TIME";
+  }
+  return false;
+}
+
+function inferMergedExpressionType(
+  expression: Expression,
+  block: CompiledQuery | undefined,
+  lookupCols: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
+  depth = 0,
+): MergedJoinType | undefined {
+  if (depth > 16) return undefined;
+  if (expression.kind === "literal") {
+    if (expression.sqlDomain?.kind === "date") return { tag: "date" };
+    if (expression.timestamp === true) return { tag: "timestamp" };
+    if (expression.value instanceof Date) return { tag: "timestamptz" };
+    if (typeof expression.value === "bigint") return { tag: "int8" };
+    if (typeof expression.value === "number") {
+      if (expression.decimal === true || !Number.isInteger(expression.value)) {
+        return { tag: "numeric" };
+      }
+      return {
+        tag: expression.value >= -2147483648 && expression.value <= 2147483647 ? "int4" : "int8",
+      };
+    }
+    return undefined;
+  }
+  if (expression.kind === "binary" && isUnaryMinus(expression)) {
+    const inner = inferMergedExpressionType(
+      expression.right,
+      block,
+      lookupCols,
+      columnTypeOf,
+      depth + 1,
+    );
+    return inner === undefined || MERGED_NUMERIC_RANK[inner.tag] === undefined
+      ? undefined
+      : withRuntimeFloat8(inner.tag, inner.runtimeFloat8 === true);
+  }
+  if (expression.kind === "case") {
+    let common: MergedJoinType | undefined;
+    let hasUntypedNull = false;
+    for (const branch of expression.branches) {
+      if (isUntypedNullLiteral(branch.then)) {
+        hasUntypedNull = true;
+        continue;
+      }
+      const bt = inferMergedExpressionType(branch.then, block, lookupCols, columnTypeOf, depth + 1);
+      if (bt === undefined) return undefined;
+      common = widenMergedJoinType(common, bt);
+      if (common === undefined) return undefined;
+    }
+    if (expression.otherwise !== undefined) {
+      if (isUntypedNullLiteral(expression.otherwise)) {
+        hasUntypedNull = true;
+      } else {
+        const ot = inferMergedExpressionType(
+          expression.otherwise,
+          block,
+          lookupCols,
+          columnTypeOf,
+          depth + 1,
+        );
+        if (ot === undefined) return undefined;
+        common = widenMergedJoinType(common, ot);
+        if (common === undefined) return undefined;
+      }
+    } else {
+      // Omitted ELSE is semantically ELSE NULL, which strips typmod under PG select_common_typmod.
+      hasUntypedNull = true;
+    }
+    return common !== undefined && hasUntypedNull
+      ? withRuntimeFloat8(common.tag, common.runtimeFloat8 === true)
+      : common;
+  }
+  if (expression.kind === "window") {
+    if (
+      expression.name === "ROW_NUMBER" ||
+      expression.name === "RANK" ||
+      expression.name === "DENSE_RANK" ||
+      expression.name === "COUNT"
+    ) {
+      return { tag: "int8" };
+    }
+    if (expression.name === "NTILE") return { tag: "int4" };
+    if (expression.name === "PERCENT_RANK" || expression.name === "CUME_DIST") {
+      return { tag: "float8" };
+    }
+    const argType =
+      expression.argument === undefined
+        ? undefined
+        : inferMergedExpressionType(
+            expression.argument,
+            block,
+            lookupCols,
+            columnTypeOf,
+            depth + 1,
+          );
+    if (expression.name === "SUM" || expression.name === "AVG") {
+      return inferAggregateMergedType(expression.name, argType);
+    }
+    return argType === undefined
+      ? undefined
+      : withRuntimeFloat8(argType.tag, argType.runtimeFloat8 === true);
+  }
+  if (expression.kind === "subquery") {
+    const firstItem = expression.block.select[0];
+    return firstItem === undefined
+      ? undefined
+      : inferMergedExpressionType(
+          firstItem.expression,
+          expression.block,
+          lookupCols,
+          columnTypeOf,
+          depth + 1,
+        );
+  }
+  if (expression.kind === "call") {
+    const callName: string = expression.name;
+    if (callName === "CAST" && expression.arguments[1]?.kind === "literal") {
+      const target = expression.arguments[1];
+      if (target.declaredTypeName === "smallint") return { tag: "int2" };
+      if (target.declaredTypeName === "integer") return { tag: "int4" };
+      if (target.declaredTypeName === "bigint") return { tag: "int8" };
+      if (target.declaredTypeName === "real") return { tag: "float4" };
+      if (target.declaredTypeName === "double precision") return { tag: "float8" };
+      if (typeof target.value === "string") {
+        if (target.value.startsWith("numeric:")) {
+          const rest = target.value.slice("numeric:".length);
+          return rest !== ":" && rest !== "" && !rest.startsWith("!")
+            ? { tag: "numeric", typmod: rest }
+            : { tag: "numeric" };
+        }
+        if (target.value === "date") return { tag: "date" };
+        if (target.value === "datetime") {
+          return { tag: target.timestamp === true ? "timestamp" : "timestamptz" };
+        }
+        if (target.value === "string") return { tag: "text" };
+      }
+      return undefined;
+    }
+    if (
+      callName === "COUNT" ||
+      callName === "SUM" ||
+      callName === "AVG" ||
+      callName === "MIN" ||
+      callName === "MAX"
+    ) {
+      const argType =
+        expression.arguments[0] === undefined
+          ? undefined
+          : inferMergedExpressionType(
+              expression.arguments[0],
+              block,
+              lookupCols,
+              columnTypeOf,
+              depth + 1,
+            );
+      return inferAggregateMergedType(callName, argType);
+    }
+    const inferArg = (index: number): MergedJoinType | undefined => {
+      const arg = expression.arguments[index];
+      return arg === undefined
+        ? undefined
+        : inferMergedExpressionType(arg, block, lookupCols, columnTypeOf, depth + 1);
+    };
+    const isNumericType = (t: MergedJoinType | undefined): t is MergedJoinType =>
+      t !== undefined && MERGED_NUMERIC_RANK[t.tag] !== undefined;
+    const isExactNumericType = (t: MergedJoinType | undefined): t is MergedJoinType =>
+      t !== undefined &&
+      (t.tag === "int2" || t.tag === "int4" || t.tag === "int8" || t.tag === "numeric");
+    const isInt2OrInt4Type = (t: MergedJoinType | undefined): t is MergedJoinType =>
+      t !== undefined && (t.tag === "int2" || t.tag === "int4");
+    const isTextOrUnknownExpr = (
+      expr: Expression | undefined,
+      subDepth = 0,
+      ctxBlock: CompiledQuery | undefined = block,
+    ): boolean => {
+      if (expr === undefined || subDepth > 8) return false;
+      if (isUntypedNullLiteral(expr)) return true;
+      const inferred = inferMergedExpressionType(
+        expr,
+        ctxBlock,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
+      if (inferred !== undefined) return inferred.tag === "text";
+      if (expr.kind === "case") {
+        const branchesOk = expr.branches.every((b) =>
+          isTextOrUnknownExpr(b.then, subDepth + 1, ctxBlock),
+        );
+        const elseOk =
+          expr.otherwise === undefined ||
+          isTextOrUnknownExpr(expr.otherwise, subDepth + 1, ctxBlock);
+        return branchesOk && elseOk;
+      }
+      if (expr.kind === "binary" && expr.operator === "||") {
+        return (
+          isTextOrUnknownExpr(expr.left, subDepth + 1, ctxBlock) ||
+          isTextOrUnknownExpr(expr.right, subDepth + 1, ctxBlock)
+        );
+      }
+      if (expr.kind === "subquery") {
+        if (expr.block.select.length !== 1) return false;
+        const first = expr.block.select[0];
+        return (
+          first !== undefined && isTextOrUnknownExpr(first.expression, subDepth + 1, expr.block)
+        );
+      }
+      if (expr.kind === "call") {
+        const fn: string = expr.name;
+        if (
+          fn === "COALESCE" ||
+          fn === "NULLIF" ||
+          fn === "GREATEST" ||
+          fn === "LEAST" ||
+          fn === "MIN" ||
+          fn === "MAX"
+        ) {
+          return (
+            expr.arguments.length > 0 &&
+            expr.arguments.every((a) => isTextOrUnknownExpr(a, subDepth + 1, ctxBlock))
+          );
+        }
+      }
+      return false;
+    };
+    const isTextOrUnknownArg = (index: number): boolean =>
+      isTextOrUnknownExpr(expression.arguments[index]);
+    const isArrayArg = (index: number): boolean => {
+      const arg = expression.arguments[index];
+      if (arg === undefined) return false;
+      if (arg.kind === "call") {
+        const argName: string = arg.name;
+        if (argName === "ARRAY" || argName === "ARRAY_AGG") return true;
+        if (
+          arg.name === "CAST" &&
+          arg.arguments[1]?.kind === "literal" &&
+          typeof arg.arguments[1].value === "string" &&
+          arg.arguments[1].value.startsWith("array:")
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (
+      callName === "UPPER" ||
+      callName === "LOWER" ||
+      callName === "INITCAP" ||
+      callName === "TRIM" ||
+      callName === "LTRIM" ||
+      callName === "RTRIM" ||
+      callName === "BTRIM" ||
+      callName === "SUBSTRING" ||
+      callName === "SUBSTR" ||
+      callName === "LEFT" ||
+      callName === "RIGHT" ||
+      callName === "LPAD" ||
+      callName === "RPAD" ||
+      callName === "REPEAT" ||
+      callName === "REPLACE" ||
+      callName === "REVERSE" ||
+      callName === "TRANSLATE" ||
+      callName === "CHR" ||
+      callName === "CONCAT" ||
+      callName === "CONCAT_WS" ||
+      callName === "SPLIT_PART" ||
+      callName === "REGEXP_REPLACE" ||
+      callName === "REGEXP_SUBSTR" ||
+      callName === "MD5" ||
+      callName === "ENCODE" ||
+      callName === "FORMAT" ||
+      callName === "TO_CHAR" ||
+      callName === "QUOTE_IDENT" ||
+      callName === "QUOTE_LITERAL" ||
+      callName === "QUOTE_NULLABLE" ||
+      callName === "STRING_AGG" ||
+      callName === "MINNOW_JSON_GET_TEXT"
+    ) {
+      return { tag: "text" };
+    }
+    if (callName === "ABS") {
+      if (expression.arguments.length !== 1) return undefined;
+      const argType = inferArg(0);
+      return isNumericType(argType)
+        ? withRuntimeFloat8(argType.tag, argType.runtimeFloat8 === true)
+        : undefined;
+    }
+    if (
+      callName === "SIGN" ||
+      callName === "CEIL" ||
+      callName === "CEILING" ||
+      callName === "FLOOR" ||
+      callName === "TRUNC" ||
+      callName === "ROUND"
+    ) {
+      if (callName === "ROUND" || callName === "TRUNC") {
+        if (expression.arguments.length === 2) {
+          const l = inferArg(0);
+          const r = inferArg(1);
+          if (!isExactNumericType(l) || !isInt2OrInt4Type(r)) return undefined;
+          return withRuntimeFloat8("numeric", l.runtimeFloat8 === true);
+        }
+        if (expression.arguments.length !== 1) return undefined;
+      } else if (expression.arguments.length !== 1) {
+        return undefined;
+      }
+      const argType = inferArg(0);
+      if (!isNumericType(argType)) return undefined;
+      return argType.tag === "numeric"
+        ? withRuntimeFloat8("numeric", argType.runtimeFloat8 === true)
+        : { tag: "float8" };
+    }
+    if (callName === "MOD" || callName === "GCD" || callName === "LCM") {
+      if (expression.arguments.length !== 2) return undefined;
+      const l = inferArg(0);
+      const r = inferArg(1);
+      if (!isExactNumericType(l) || !isExactNumericType(r)) return undefined;
+      // PG has gcd/lcm(int4,int4), (int8,int8), (numeric,numeric); (int2,int2) raises 42725.
+      if ((callName === "GCD" || callName === "LCM") && l.tag === "int2" && r.tag === "int2") {
+        return undefined;
+      }
+      const common = commonMergedJoinType(l, r);
+      return common === undefined
+        ? undefined
+        : withRuntimeFloat8(common.tag, common.runtimeFloat8 === true);
+    }
+    if (callName === "DIV") {
+      if (expression.arguments.length !== 2) return undefined;
+      const l = inferArg(0);
+      const r = inferArg(1);
+      if (!isExactNumericType(l) || !isExactNumericType(r)) return undefined;
+      return withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true);
+    }
+    if (callName === "POWER") {
+      if (expression.arguments.length !== 2) return undefined;
+      const l = inferArg(0);
+      const r = inferArg(1);
+      if (!isNumericType(l) || !isNumericType(r)) return undefined;
+      if (l.tag === "float4" || l.tag === "float8" || r.tag === "float4" || r.tag === "float8") {
+        return { tag: "float8" };
+      }
+      return l.tag === "numeric" || r.tag === "numeric"
+        ? withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true)
+        : { tag: "float8" };
+    }
+    if (
+      callName === "SQRT" ||
+      callName === "LN" ||
+      callName === "LOG" ||
+      callName === "LOG10" ||
+      callName === "EXP"
+    ) {
+      if (callName === "LOG" && expression.arguments.length === 2) {
+        const l = inferArg(0);
+        const r = inferArg(1);
+        if (!isExactNumericType(l) || !isExactNumericType(r)) return undefined;
+        return withRuntimeFloat8("numeric", l.runtimeFloat8 === true || r.runtimeFloat8 === true);
+      }
+      if (expression.arguments.length !== 1) return undefined;
+      const argType = inferArg(0);
+      if (!isNumericType(argType)) return undefined;
+      return argType.tag === "numeric"
+        ? withRuntimeFloat8("numeric", argType.runtimeFloat8 === true)
+        : { tag: "float8" };
+    }
+    if (
+      callName === "SIN" ||
+      callName === "COS" ||
+      callName === "TAN" ||
+      callName === "ASIN" ||
+      callName === "ACOS" ||
+      callName === "ATAN" ||
+      callName === "CBRT" ||
+      callName === "DEGREES" ||
+      callName === "RADIANS"
+    ) {
+      return expression.arguments.length === 1 && isNumericType(inferArg(0))
+        ? { tag: "float8" }
+        : undefined;
+    }
+    if (callName === "ATAN2") {
+      return expression.arguments.length === 2 &&
+        isNumericType(inferArg(0)) &&
+        isNumericType(inferArg(1))
+        ? { tag: "float8" }
+        : undefined;
+    }
+    if (callName === "PI" || callName === "RANDOM") {
+      return expression.arguments.length === 0 ? { tag: "float8" } : undefined;
+    }
+    if (callName === "DATE_PART" || callName === "EXTRACT") {
+      if (expression.arguments.length !== 2 || !isTextOrUnknownArg(0)) return undefined;
+      const targetArg = expression.arguments[1];
+      if (targetArg === undefined) return undefined;
+      const targetType = inferArg(1);
+      const validTarget =
+        (targetType !== undefined && MERGED_TEMPORAL_RANK[targetType.tag] !== undefined) ||
+        isIntervalExpression(targetArg) ||
+        isTimeExpression(targetArg);
+      if (!validTarget) return undefined;
+      return callName === "EXTRACT" ? { tag: "numeric" } : { tag: "float8" };
+    }
+    if (callName === "WIDTH_BUCKET") {
+      return expression.arguments.length === 4 &&
+        isNumericType(inferArg(0)) &&
+        isNumericType(inferArg(1)) &&
+        isNumericType(inferArg(2)) &&
+        isInt2OrInt4Type(inferArg(3))
+        ? { tag: "int4" }
+        : undefined;
+    }
+    if (
+      callName === "LENGTH" ||
+      callName === "CHAR_LENGTH" ||
+      callName === "CHARACTER_LENGTH" ||
+      callName === "OCTET_LENGTH" ||
+      callName === "BIT_LENGTH" ||
+      callName === "ASCII"
+    ) {
+      return expression.arguments.length === 1 && isTextOrUnknownArg(0)
+        ? { tag: "int4" }
+        : undefined;
+    }
+    if (callName === "STRPOS" || callName === "INSTR" || callName === "POSITION") {
+      return expression.arguments.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
+        ? { tag: "int4" }
+        : undefined;
+    }
+    if (callName === "NUM_NULLS" || callName === "NUM_NONNULLS") {
+      return { tag: "int4" };
+    }
+    if (
+      callName === "CARDINALITY" ||
+      callName === "ARRAY_LENGTH" ||
+      callName === "ARRAY_UPPER" ||
+      callName === "ARRAY_LOWER" ||
+      callName === "ARRAY_NDIMS"
+    ) {
+      return isArrayArg(0) ? { tag: "int4" } : undefined;
+    }
+    if (callName === "NEXTVAL" || callName === "CURRVAL") {
+      return expression.arguments.length === 1 && isTextOrUnknownArg(0)
+        ? { tag: "int8" }
+        : undefined;
+    }
+    if (callName === "SETVAL") {
+      return (expression.arguments.length === 2 || expression.arguments.length === 3) &&
+        isTextOrUnknownArg(0) &&
+        isExactNumericType(inferArg(1))
+        ? { tag: "int8" }
+        : undefined;
+    }
+    if (callName === "CURRENT_DATE") {
+      return expression.arguments.length === 0 ? { tag: "date" } : undefined;
+    }
+    if (callName === "MAKE_DATE") {
+      return expression.arguments.length === 3 &&
+        isInt2OrInt4Type(inferArg(0)) &&
+        isInt2OrInt4Type(inferArg(1)) &&
+        isInt2OrInt4Type(inferArg(2))
+        ? { tag: "date" }
+        : undefined;
+    }
+    if (callName === "TO_DATE") {
+      return expression.arguments.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
+        ? { tag: "date" }
+        : undefined;
+    }
+    if (callName === "MAKE_TIMESTAMP") {
+      return expression.arguments.length === 6 &&
+        isInt2OrInt4Type(inferArg(0)) &&
+        isInt2OrInt4Type(inferArg(1)) &&
+        isInt2OrInt4Type(inferArg(2)) &&
+        isInt2OrInt4Type(inferArg(3)) &&
+        isInt2OrInt4Type(inferArg(4)) &&
+        isNumericType(inferArg(5))
+        ? { tag: "timestamp" }
+        : undefined;
+    }
+    if (callName === "CURRENT_TIMESTAMP") {
+      return expression.arguments.length <= 1 ? { tag: "timestamptz" } : undefined;
+    }
+    if (callName === "TO_TIMESTAMP") {
+      if (expression.arguments.length === 1) {
+        return isNumericType(inferArg(0)) ? { tag: "timestamptz" } : undefined;
+      }
+      if (expression.arguments.length === 2) {
+        return isTextOrUnknownArg(0) && isTextOrUnknownArg(1) ? { tag: "timestamptz" } : undefined;
+      }
+      return undefined;
+    }
+    if (callName === "DATE_ADD") {
+      const hasIntervalArith =
+        expression.arguments[2] !== undefined &&
+        intervalArithmeticSource(expression.arguments[2]) !== undefined;
+      const hasIntervalArg =
+        (expression.arguments.length === 2 || expression.arguments.length === 3) &&
+        expression.arguments[1] !== undefined &&
+        isIntervalExpression(expression.arguments[1]);
+      if (!hasIntervalArith && !hasIntervalArg) return undefined;
+      const target = inferArg(0);
+      if (target?.tag === "timestamptz") return { tag: "timestamptz" };
+      if (target?.tag === "date" || target?.tag === "timestamp") return { tag: "timestamp" };
+      return undefined;
+    }
+    if (callName === "DATE_TRUNC") {
+      if (
+        (expression.arguments.length !== 2 && expression.arguments.length !== 3) ||
+        !isTextOrUnknownArg(0) ||
+        (expression.arguments.length === 3 && !isTextOrUnknownArg(2))
+      ) {
+        return undefined;
+      }
+      const target = inferArg(1);
+      // PostgreSQL resolves `date_trunc(text, date)` to `date_trunc(text, timestamptz)`.
+      if (target?.tag === "timestamptz" || target?.tag === "date") return { tag: "timestamptz" };
+      if (target?.tag === "timestamp") return { tag: "timestamp" };
+      return undefined;
+    }
+    if (callName === "NULLIF") {
+      // PostgreSQL `transformAExprNullIf`: resolves `a = b` and returns the resolved left operand's
+      // type (preserving typmod when no coercion of `a` is needed; promoting `int` + `numeric` to
+      // `numeric`, and `int`/`numeric` + `float4`/`float8` to `float8`). Only an untyped NULL first
+      // argument adopts the second argument's type; an unrecognized first argument stays unknown.
+      const arg0 = expression.arguments[0];
+      const arg1 = expression.arguments[1];
+      const a = inferArg(0);
+      const b = inferArg(1);
+      if (a === undefined) {
+        if (arg0 !== undefined && isUntypedNullLiteral(arg0) && b !== undefined) {
+          return withRuntimeFloat8(b.tag, b.runtimeFloat8 === true);
+        }
+        return undefined;
+      }
+      if (b === undefined) {
+        if (arg1 !== undefined && isUntypedNullLiteral(arg1)) return a;
+        return undefined;
+      }
+      const bothNumeric =
+        MERGED_NUMERIC_RANK[a.tag] !== undefined && MERGED_NUMERIC_RANK[b.tag] !== undefined;
+      const bothTemporal =
+        MERGED_TEMPORAL_RANK[a.tag] !== undefined && MERGED_TEMPORAL_RANK[b.tag] !== undefined;
+      const bothText = a.tag === "text" && b.tag === "text";
+      if (!bothNumeric && !bothTemporal && !bothText) return undefined;
+      if (a.tag === "int2" || a.tag === "int4" || a.tag === "int8") {
+        if (b.tag === "numeric") return withRuntimeFloat8("numeric", b.runtimeFloat8 === true);
+        if (b.tag === "float4" || b.tag === "float8") return { tag: "float8" };
+        return a;
+      }
+      if (a.tag === "numeric") {
+        if (b.tag === "float4" || b.tag === "float8") return { tag: "float8" };
+        return a;
+      }
+      return a;
+    }
+    if (callName === "COALESCE" || callName === "GREATEST" || callName === "LEAST") {
+      let common: MergedJoinType | undefined;
+      let hasUntypedNull = false;
+      for (const arg of expression.arguments) {
+        if (isUntypedNullLiteral(arg)) {
+          hasUntypedNull = true;
+          continue;
+        }
+        const at = inferMergedExpressionType(arg, block, lookupCols, columnTypeOf, depth + 1);
+        if (at === undefined) return undefined;
+        common = widenMergedJoinType(common, at);
+        if (common === undefined) return undefined;
+      }
+      return common !== undefined && hasUntypedNull
+        ? withRuntimeFloat8(common.tag, common.runtimeFloat8 === true)
+        : common;
+    }
+    return undefined;
+  }
+  if (expression.kind === "binary") {
+    if (
+      expression.operator === "+" ||
+      expression.operator === "-" ||
+      expression.operator === "*" ||
+      expression.operator === "/" ||
+      expression.operator === "%"
+    ) {
+      const l = inferMergedExpressionType(
+        expression.left,
+        block,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
+      const r = inferMergedExpressionType(
+        expression.right,
+        block,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
+      // Temporal arithmetic (PostgreSQL 18.3):
+      // date - date -> int4; date +/- int -> date; date +/- interval|time -> timestamp;
+      // timestamp +/- interval -> timestamp; timestamptz +/- interval -> timestamptz;
+      // timestamp|timestamptz - timestamp|timestamptz -> interval (undefined).
+      if (expression.operator === "+" || expression.operator === "-") {
+        if (l?.tag === "date" && r?.tag === "date") {
+          return expression.operator === "-" ? { tag: "int4" } : undefined;
+        }
+        if (
+          (l?.tag === "timestamp" || l?.tag === "timestamptz") &&
+          (r?.tag === "timestamp" || r?.tag === "timestamptz" || r?.tag === "date")
+        ) {
+          return undefined;
+        }
+        if (l?.tag === "date") {
+          if (r?.tag === "int2" || r?.tag === "int4") return { tag: "date" };
+          if (isIntervalExpression(expression.right) || isTimeExpression(expression.right)) {
+            return { tag: "timestamp" };
+          }
+          return undefined;
+        }
+        if (r?.tag === "date") {
+          if (expression.operator !== "+") return undefined;
+          if (l?.tag === "int2" || l?.tag === "int4") return { tag: "date" };
+          if (isIntervalExpression(expression.left) || isTimeExpression(expression.left)) {
+            return { tag: "timestamp" };
+          }
+          return undefined;
+        }
+        if (l?.tag === "timestamp" || l?.tag === "timestamptz") {
+          return isIntervalExpression(expression.right) ? { tag: l.tag } : undefined;
+        }
+        if (r?.tag === "timestamp" || r?.tag === "timestamptz") {
+          return expression.operator === "+" && isIntervalExpression(expression.left)
+            ? { tag: r.tag }
+            : undefined;
+        }
+      }
+      if (l === undefined || r === undefined) return undefined;
+      if (MERGED_NUMERIC_RANK[l.tag] === undefined || MERGED_NUMERIC_RANK[r.tag] === undefined) {
+        return undefined;
+      }
+      if (
+        expression.operator === "%" &&
+        (l.tag === "float4" || l.tag === "float8" || r.tag === "float4" || r.tag === "float8")
+      ) {
+        return undefined;
+      }
+      if (
+        (l.tag === "float4" && r.tag !== "float4") ||
+        (r.tag === "float4" && l.tag !== "float4")
+      ) {
+        return { tag: "float8" };
+      }
+      const common = commonMergedJoinType(l, r);
+      return common === undefined
+        ? undefined
+        : withRuntimeFloat8(common.tag, l.runtimeFloat8 === true || r.runtimeFloat8 === true);
+    }
+    return undefined;
+  }
+  if (expression.kind === "column" && block !== undefined) {
+    const colParts = columnExprParts(expression);
+    if (colParts === undefined) return undefined;
+    const sources = [block.base, ...block.joins];
+    if (colParts.qualifier !== undefined) {
+      const source = sources.find((s) => s.alias === colParts.qualifier);
+      return source === undefined
+        ? undefined
+        : sourceMergedColumnType(source, colParts.column, lookupCols, columnTypeOf, depth + 1);
+    }
+    const ownership = sourceColumnOwnership(block.base, block.joins, lookupCols, columnTypeOf);
+    const mergedType = ownership?.typeOf(colParts.column);
+    if (mergedType !== undefined) return mergedType;
+    const ownerAlias = ownership?.ownerOf(colParts.column);
+    const owner =
+      ownerAlias === undefined ? undefined : sources.find((s) => s.alias === ownerAlias);
+    return owner === undefined
+      ? undefined
+      : sourceMergedColumnType(owner, colParts.column, lookupCols, columnTypeOf, depth + 1);
+  }
+  return undefined;
+}
+
+function sourceMergedColumnType(
+  source: TableSource,
+  columnName: string,
+  lookupCols: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
+  depth = 0,
+): MergedJoinType | undefined {
+  if (depth > 16) return undefined;
+  const cols = sourceEffectiveColumns(source, lookupCols);
+  const colIndex =
+    cols?.findIndex((c) => {
+      const sep = c.indexOf(NUL);
+      return (sep > 0 ? c.slice(0, sep) : c) === columnName;
+    }) ?? -1;
+  if (
+    source.derived?.base.union !== undefined &&
+    source.derived.select[0]?.expression.kind === "wildcard"
+  ) {
+    if (colIndex === -1) return undefined;
+    let common: MergedJoinType | undefined;
+    let hasUntypedNull = false;
+    for (const member of source.derived.base.union.blocks) {
+      const visible = member.select.filter((s) => !isMinted(s.alias));
+      const item = visible[colIndex];
+      if (item === undefined) continue;
+      if (isUntypedNullLiteral(item.expression)) {
+        hasUntypedNull = true;
+        continue;
+      }
+      const mt = inferMergedExpressionType(
+        item.expression,
+        member,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
+      if (mt === undefined) return undefined;
+      common = widenMergedJoinType(common, mt);
+      if (common === undefined) return undefined;
+    }
+    return common !== undefined && hasUntypedNull
+      ? withRuntimeFloat8(common.tag, common.runtimeFloat8 === true)
+      : common;
+  }
+  if (source.derived !== undefined) {
+    if (isMinted(columnName)) {
+      const direct = source.derived.select.find((s) => s.alias === columnName);
+      return direct === undefined
+        ? undefined
+        : inferMergedExpressionType(
+            direct.expression,
+            source.derived,
+            lookupCols,
+            columnTypeOf,
+            depth + 1,
+          );
+    }
+    if (colIndex === -1) return undefined;
+    if (
+      source.derived.select.length === 1 &&
+      source.derived.select[0]?.expression.kind === "wildcard" &&
+      source.derived.select[0].expression.table === undefined
+    ) {
+      const innerCols = sourceWildcardColumns(source, lookupCols);
+      const rawInnerCol = innerCols?.[colIndex];
+      if (rawInnerCol === undefined) return undefined;
+      const sep = rawInnerCol.indexOf(NUL);
+      const innerCol = sep > 0 ? rawInnerCol.slice(0, sep) : rawInnerCol;
+      if (source.derived.joins.length === 0) {
+        return sourceMergedColumnType(
+          source.derived.base,
+          innerCol,
+          lookupCols,
+          columnTypeOf,
+          depth + 1,
+        );
+      }
+      const ownership = sourceColumnOwnership(
+        source.derived.base,
+        source.derived.joins,
+        lookupCols,
+        columnTypeOf,
+      );
+      const mergedType = ownership?.typeOf(innerCol);
+      if (mergedType !== undefined) return mergedType;
+      const ownerAlias = ownership?.ownerOf(innerCol);
+      const owner =
+        ownerAlias === undefined
+          ? undefined
+          : [source.derived.base, ...source.derived.joins].find((s) => s.alias === ownerAlias);
+      return owner === undefined
+        ? undefined
+        : sourceMergedColumnType(owner, innerCol, lookupCols, columnTypeOf, depth + 1);
+    }
+    const visible = source.derived.select.filter((s) => !isMinted(s.alias));
+    const item = visible[colIndex];
+    return item === undefined
+      ? undefined
+      : inferMergedExpressionType(
+          item.expression,
+          source.derived,
+          lookupCols,
+          columnTypeOf,
+          depth + 1,
+        );
+  }
+  if (source.union !== undefined) {
+    if (colIndex === -1) return undefined;
+    let common: MergedJoinType | undefined;
+    let hasUntypedNull = false;
+    for (const member of source.union.blocks) {
+      const visible = member.select.filter((s) => !isMinted(s.alias));
+      const item = visible[colIndex];
+      if (item === undefined) continue;
+      if (isUntypedNullLiteral(item.expression)) {
+        hasUntypedNull = true;
+        continue;
+      }
+      const mt = inferMergedExpressionType(
+        item.expression,
+        member,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
+      if (mt === undefined) return undefined;
+      common = widenMergedJoinType(common, mt);
+      if (common === undefined) return undefined;
+    }
+    return common !== undefined && hasUntypedNull
+      ? withRuntimeFloat8(common.tag, common.runtimeFloat8 === true)
+      : common;
+  }
+  if (source.windowed !== undefined) {
+    const windowSpecType = (win: WindowSpec): MergedJoinType | undefined => {
+      if (
+        win.name === "ROW_NUMBER" ||
+        win.name === "RANK" ||
+        win.name === "DENSE_RANK" ||
+        win.name === "COUNT"
+      ) {
+        return { tag: "int8" };
+      }
+      if (win.name === "NTILE") return { tag: "int4" };
+      if (win.name === "PERCENT_RANK" || win.name === "CUME_DIST") return { tag: "float8" };
+      const argItem =
+        win.argumentAlias === undefined
+          ? undefined
+          : source.windowed?.block.select.find((s) => s.alias === win.argumentAlias);
+      const argType =
+        argItem === undefined
+          ? undefined
+          : inferMergedExpressionType(
+              argItem.expression,
+              source.windowed?.block,
+              lookupCols,
+              columnTypeOf,
+              depth + 1,
+            );
+      if (win.name === "SUM" || win.name === "AVG") {
+        return inferAggregateMergedType(win.name, argType);
+      }
+      return argType === undefined
+        ? undefined
+        : withRuntimeFloat8(argType.tag, argType.runtimeFloat8 === true);
+    };
+    if (isMinted(columnName)) {
+      const directWin = source.windowed.windows.find((w) => w.alias === columnName);
+      if (directWin !== undefined) return windowSpecType(directWin);
+      const directItem = source.windowed.block.select.find((s) => s.alias === columnName);
+      return directItem === undefined
+        ? undefined
+        : inferMergedExpressionType(
+            directItem.expression,
+            source.windowed.block,
+            lookupCols,
+            columnTypeOf,
+            depth + 1,
+          );
+    }
+    if (colIndex === -1) return undefined;
+    const visibleSelect = source.windowed.block.select.filter((s) => !isMinted(s.alias));
+    if (colIndex < visibleSelect.length) {
+      const item = visibleSelect[colIndex];
+      return item === undefined
+        ? undefined
+        : inferMergedExpressionType(
+            item.expression,
+            source.windowed.block,
+            lookupCols,
+            columnTypeOf,
+            depth + 1,
+          );
+    }
+    const visibleWindows = source.windowed.windows.filter((w) => !isMinted(w.alias));
+    const win = visibleWindows[colIndex - visibleSelect.length];
+    return win === undefined ? undefined : windowSpecType(win);
+  }
+  if (source.recursive !== undefined) {
+    if (colIndex === -1) return undefined;
+    const visible = source.recursive.base.select.filter((s) => !isMinted(s.alias));
+    const item = visible[colIndex];
+    return item === undefined
+      ? undefined
+      : inferMergedExpressionType(
+          item.expression,
+          source.recursive.base,
+          lookupCols,
+          columnTypeOf,
+          depth + 1,
+        );
+  }
+  const physicalCol =
+    source.columnAliases !== undefined && colIndex !== -1
+      ? (sourceWildcardColumns(source, lookupCols)?.[colIndex] ?? columnName)
+      : columnName;
+  return columnTypeOf?.(source.table, physicalCol);
+}
+
+interface SourceColumnOwnership {
+  /** Uncoerced unique owner alias (only when unqualified `col` IS bare `owner.col`). */
+  readonly ownerOf: (column: string) => string | undefined;
+  /** Coerced merged expression (e.g. `CAST(a.id AS bigint)`), when merged `col` is not bare. */
+  readonly mergedExprOf: (column: string) => Expression | undefined;
+  /** Current effective merged type of `col` (tracks coerced types across chained joins). */
+  readonly typeOf: (column: string) => MergedJoinType | undefined;
+  readonly ambiguous: ReadonlySet<string>;
+  readonly known: ReadonlySet<string>;
+  readonly allKnown: boolean;
+}
+
+function sourceColumnOwnership(
+  base: TableSource,
+  joins: readonly JoinPlan[],
+  columnsOf?: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
+): SourceColumnOwnership | undefined {
+  const lookupCols = columnsOf ?? ((): undefined => undefined);
+  if (joins.length === 0) {
+    if (isNoFromSource(base)) return undefined;
+    const cols = sourceEffectiveColumns(base, lookupCols);
+    const ambiguous = new Set<string>();
+    const known = new Set<string>();
+    if (cols !== undefined) {
+      for (const col of cols) {
+        const sep = col.indexOf(NUL);
+        const name = sep > 0 ? col.slice(0, sep) : col;
+        if (known.has(name)) ambiguous.add(name);
+        else known.add(name);
+      }
+    }
+    return {
+      ownerOf: (column: string) => (ambiguous.has(column) ? undefined : base.alias),
+      mergedExprOf: () => undefined,
+      typeOf: (column: string) =>
+        ambiguous.has(column)
+          ? undefined
+          : sourceMergedColumnType(base, column, lookupCols, columnTypeOf),
+      ambiguous,
+      known,
+      allKnown: cols !== undefined,
+    };
+  }
+  const baseCols = sourceEffectiveColumns(base, lookupCols);
+  if (baseCols === undefined) return undefined;
+  const ownerByColumn = new Map<string, string | null>();
+  const mergedExprByColumn = new Map<string, Expression>();
+  const typeByColumn = new Map<string, MergedJoinType | undefined>();
+  const ambiguous = new Set<string>();
+  const known = new Set<string>();
+  const colExpr = (alias: string, col: string): Expression => {
+    const node: Expression = { kind: "column", reference: `${alias}.${col}` };
+    if (alias.includes(".") || col.includes(".")) {
+      rememberIdentifierSource(node, [alias, col], [alias.includes("."), col.includes(".")]);
+    }
+    return node;
+  };
+  for (const col of baseCols) {
+    const sep = col.indexOf(NUL);
+    const name = sep > 0 ? col.slice(0, sep) : col;
+    if (known.has(name)) {
+      ownerByColumn.set(name, null);
+      typeByColumn.set(name, undefined);
+      ambiguous.add(name);
+    } else {
+      known.add(name);
+      ownerByColumn.set(name, base.alias);
+      typeByColumn.set(name, sourceMergedColumnType(base, name, lookupCols, columnTypeOf));
+    }
+  }
+  for (const join of joins) {
+    const rightCols = sourceEffectiveColumns(join, lookupCols);
+    if (rightCols === undefined) return undefined;
+    const rightCounts = new Map<string, number>();
+    for (const col of rightCols) {
+      const sep = col.indexOf(NUL);
+      const name = sep > 0 ? col.slice(0, sep) : col;
+      rightCounts.set(name, (rightCounts.get(name) ?? 0) + 1);
+    }
+    const mergedNames =
+      join.using !== undefined
+        ? new Set(join.using)
+        : join.natural === true
+          ? new Set([...rightCounts.keys()].filter((name) => known.has(name)))
+          : new Set<string>();
+    for (const [name, count] of rightCounts) {
+      if (mergedNames.has(name) && count === 1 && !ambiguous.has(name)) {
+        known.add(name);
+        const leftType = typeByColumn.get(name);
+        const rightType = sourceMergedColumnType(join, name, lookupCols, columnTypeOf);
+        if (
+          recordDeclaredTypes &&
+          columnTypeOf === undefined &&
+          (leftType === undefined || rightType === undefined)
+        ) {
+          // Defer merged-key ownership until bind time when either side's type depends on
+          // catalog column metadata; otherwise parse-time grouping unification could rewrite
+          // `a.id` to bare `id` before bind-time type widening discovers `b` owns `id`.
+          ownerByColumn.set(name, null);
+          mergedExprByColumn.delete(name);
+          typeByColumn.set(name, undefined);
+          continue;
+        }
+        const common = commonMergedJoinType(leftType, rightType);
+        const leftOwnerAlias = ownerByColumn.get(name);
+        const currentLeftExpr =
+          mergedExprByColumn.get(name) ??
+          (leftOwnerAlias !== undefined && leftOwnerAlias !== null
+            ? colExpr(leftOwnerAlias, name)
+            : undefined);
+        if (join.full === true || (join.kind !== "inner" && join.kind !== "left")) {
+          ownerByColumn.set(name, null);
+          mergedExprByColumn.delete(name);
+          typeByColumn.set(name, common ?? leftType ?? rightType);
+        } else if (join.kind === "inner") {
+          if (common !== undefined && !mergedTypesEqual(leftType, common)) {
+            if (mergedTypesEqual(rightType, common)) {
+              if (rightType?.runtimeFloat8 === true && common.tag === "numeric") {
+                ownerByColumn.set(name, null);
+                mergedExprByColumn.set(name, makeC11NumericCast(colExpr(join.alias, name)));
+                typeByColumn.set(name, { tag: "numeric" });
+              } else {
+                ownerByColumn.set(name, join.alias);
+                mergedExprByColumn.delete(name);
+                typeByColumn.set(name, rightType);
+              }
+            } else {
+              ownerByColumn.set(name, null);
+              if (currentLeftExpr !== undefined) {
+                mergedExprByColumn.set(
+                  name,
+                  castExprForMergedType(currentLeftExpr, stripRuntimeFloat8(common)),
+                );
+              }
+              typeByColumn.set(name, stripRuntimeFloat8(common));
+            }
+          } else if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
+            ownerByColumn.set(name, null);
+            if (currentLeftExpr !== undefined) {
+              mergedExprByColumn.set(name, makeC11NumericCast(currentLeftExpr));
+            }
+            typeByColumn.set(name, { tag: "numeric" });
+          }
+        } else {
+          // LEFT USING/NATURAL (and mirrored RIGHT joins): coerce left to common type if needed.
+          if (common !== undefined && !mergedTypesEqual(leftType, common)) {
+            ownerByColumn.set(name, null);
+            if (currentLeftExpr !== undefined) {
+              mergedExprByColumn.set(
+                name,
+                castExprForMergedType(currentLeftExpr, stripRuntimeFloat8(common)),
+              );
+            }
+            typeByColumn.set(name, stripRuntimeFloat8(common));
+          } else if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
+            ownerByColumn.set(name, null);
+            if (currentLeftExpr !== undefined) {
+              mergedExprByColumn.set(name, makeC11NumericCast(currentLeftExpr));
+            }
+            typeByColumn.set(name, { tag: "numeric" });
+          }
+        }
+      } else {
+        if (known.has(name) || count > 1) {
+          ownerByColumn.set(name, null);
+          mergedExprByColumn.delete(name);
+          typeByColumn.set(name, undefined);
+          ambiguous.add(name);
+        } else {
+          ownerByColumn.set(name, join.alias);
+          typeByColumn.set(name, sourceMergedColumnType(join, name, lookupCols, columnTypeOf));
+        }
+        known.add(name);
+      }
+    }
+  }
+  return {
+    ownerOf: (column: string) => ownerByColumn.get(column) ?? undefined,
+    mergedExprOf: (column: string) => mergedExprByColumn.get(column),
+    typeOf: (column: string) => typeByColumn.get(column),
+    ambiguous,
+    known,
+    allKnown: true,
+  };
+}
+
+function normalizeBlockGroupingExpr(
+  expression: Expression,
+  ownership: SourceColumnOwnership | undefined,
+  sourceAliases: ReadonlySet<string>,
+): Expression {
+  if (ownership === undefined) return expression;
+  if (
+    isC11NumericCast(expression) &&
+    expression.kind === "call" &&
+    expression.arguments[0] !== undefined
+  ) {
+    return normalizeBlockGroupingExpr(expression.arguments[0], ownership, sourceAliases);
+  }
+  if (expression.kind === "column") {
+    const colParts = columnExprParts(expression);
+    if (colParts === undefined) return expression;
+    let qualifier = colParts.qualifier;
+    if (qualifier === undefined) {
+      const coerced = ownership.mergedExprOf(colParts.column);
+      if (coerced !== undefined) {
+        return normalizeBlockGroupingExpr(unwrapC11NumericCast(coerced), ownership, sourceAliases);
+      }
+      qualifier = ownership.ownerOf(colParts.column);
+      if (qualifier === undefined) return expression;
+    } else if (!sourceAliases.has(qualifier)) {
+      return expression;
+    }
+    const normalized: Expression = {
+      kind: "column",
+      reference: `${qualifier}.${colParts.column}`,
+    };
+    if (qualifier.includes(".") || colParts.column.includes(".")) {
+      rememberIdentifierSource(
+        normalized,
+        [qualifier, colParts.column],
+        [qualifier.includes("."), colParts.column.includes(".")],
+      );
+    }
+    return normalized;
+  }
+  if (expression.kind === "subquery" || expression.kind === "exists") return expression;
+  return mapChildExpressions(expression, (child) =>
+    normalizeBlockGroupingExpr(child, ownership, sourceAliases),
   );
 }
 
 function validateGrouping(plan: CompiledQuery): void {
   const grouped =
-    plan.groupBy.length > 0 || plan.select.some((item) => hasAggregate(item.expression));
+    plan.groupBy.length > 0 ||
+    plan.having.length > 0 ||
+    plan.select.some((item) => hasAggregate(item.expression));
   if (!grouped) return;
-  const groupExpressions = new Set(
-    plan.groupBy.map((expression) => encodeQueryIdentity(expression)),
-  );
+  const singleAlias = plan.joins.length === 0 ? plan.base.alias : undefined;
+  const groupExpressions = new Set<string>();
+  for (const expression of plan.groupBy) {
+    groupExpressions.add(encodeQueryIdentity(expression));
+    const stripped = stripC11NumericCasts(expression);
+    if (stripped !== expression) groupExpressions.add(encodeQueryIdentity(stripped));
+    if (singleAlias !== undefined) {
+      groupExpressions.add(encodeQueryIdentity(normalizeGroupingExpr(expression, singleAlias)));
+      if (stripped !== expression) {
+        groupExpressions.add(encodeQueryIdentity(normalizeGroupingExpr(stripped, singleAlias)));
+      }
+    }
+  }
   for (const item of plan.select) {
     if (hasAggregate(item.expression)) continue;
     // A constant expression is the same for every group, as PostgreSQL allows. A full-text
@@ -8449,14 +11088,14 @@ function validateGrouping(plan: CompiledQuery): void {
     ) {
       continue;
     }
-    if (!groupedExpression(item.expression, groupExpressions)) {
+    if (!groupedExpression(item.expression, groupExpressions, singleAlias)) {
       throw new TypeError(`Selected column must appear in GROUP BY: ${item.alias}`);
     }
   }
   for (const predicate of plan.having) {
     for (const side of [predicate.left, predicate.right]) {
       if (hasAggregate(side) || expressionColumns(side).length === 0) continue;
-      if (!groupedExpression(side, groupExpressions)) {
+      if (!groupedExpression(side, groupExpressions, singleAlias)) {
         throw new TypeError(
           "HAVING conditions must use aggregates, literals, or GROUP BY expressions",
         );
@@ -8488,11 +11127,22 @@ export function expressionColumns(expression: Expression): string[] {
 }
 
 export function expressionAliases(expression: Expression): Set<string> {
-  return new Set(
-    expressionColumns(expression).flatMap((reference) =>
-      reference.includes(".") ? [reference.split(".")[0] ?? ""] : [],
-    ),
-  );
+  const aliases = new Set<string>();
+  const visit = (node: Expression): void => {
+    if (node.kind === "column") {
+      const idSrc = identifierSource(node);
+      if (idSrc !== undefined) {
+        if (idSrc.parts.length >= 2 && idSrc.parts[0] !== undefined) aliases.add(idSrc.parts[0]);
+      } else {
+        const dot = node.reference.indexOf(".");
+        if (dot !== -1) aliases.add(node.reference.slice(0, dot));
+      }
+      return;
+    }
+    for (const child of childExpressions(node)) visit(child);
+  };
+  visit(expression);
+  return aliases;
 }
 
 export function comparable(value: unknown): unknown {
@@ -8715,7 +11365,6 @@ class Parser {
   readonly #cteReferences = new WeakSet<CompiledQuery>();
   /** Named windows of the block being parsed: `WINDOW w AS (...)`, referenced by `OVER w`. */
   #namedWindows = new Map<string, { start: number; end: number }>();
-  readonly #ctesInProgress = new Set<string>();
   readonly #recursiveCtes = new Map<string, RecursiveCte>();
   readonly #recursiveUses = new Set<string>();
   #recursiveCandidate: { name: string; reference: string } | undefined;
@@ -8726,6 +11375,7 @@ class Parser {
     private readonly tokens: Token[],
     text = "",
     private readonly parsingTypeModifiers = false,
+    private readonly legacy?: LegacyParseHooks,
   ) {
     this.text = text;
   }
@@ -8739,11 +11389,13 @@ class Parser {
       this.#keyword("RECURSIVE");
       recursive = true;
     }
+    const seen = new Set<string>();
     for (;;) {
       const name = this.#identifier();
-      if (this.#ctes.has(name) || this.#ctesInProgress.has(name) || this.#recursiveCtes.has(name)) {
+      if (seen.has(name)) {
         throw new TypeError(`Duplicate CTE name: ${name}`);
       }
+      seen.add(name);
       // `WITH months(month) AS (…)`: the CTE names its own output columns, whatever the block
       // inside called them. A recursive CTE takes the names before its step member parses,
       // because the step refers to the working set by these names and not by the base's.
@@ -8762,13 +11414,15 @@ class Parser {
       this.rowLocking = undefined;
       this.rowLockingCtes = [];
       if (recursive) {
+        this.#ctes.delete(name);
         this.#recursiveCte(name, columns);
       } else {
-        this.#ctesInProgress.add(name);
+        // Non-recursive CTEs are not in scope inside their own body, so references to the same
+        // name resolve to an outer CTE or underlying base table (or fail as unknown relation).
         const block = this.#queryExpression("(cte)");
-        this.#ctesInProgress.delete(name);
         this.#expectPunctuation(")");
         if (columns !== undefined) renameBlockOutputs(block, columns, name);
+        this.#recursiveCtes.delete(name);
         this.#ctes.set(name, block);
       }
       const recursiveBody = this.#recursiveCtes.get(name);
@@ -8803,16 +11457,27 @@ class Parser {
     }
   }
 
-  /** A deferred cast error can be in an unused CTE. Retain every declaration on that path so
-   * normal binding, including FROM and earlier expressions, decides which error comes first. */
+  /** A deferred cast error or unused CTE must still be bound against the catalog so normal
+   * binding, including missing relations (42P01) and earlier expressions, runs before execution. */
   #publishDeclarations(query: object): void {
     const ordered = this.#hasInvalidNumericTarget;
     if (ordered) requireTypeAnalysis(query);
     const scopes = this.#declarationScopes;
     if (scopes === undefined) return;
-    if (ordered && !scopes.has(query)) scopes.set(query, []);
+    let hasAnyUnused = false;
+    for (const [, declarations] of scopes) {
+      if (declarations.some((body) => (this.#cteRefCounts.get(body) ?? 0) === 0)) {
+        hasAnyUnused = true;
+        break;
+      }
+    }
+    if ((ordered || hasAnyUnused) && !scopes.has(query)) {
+      retainCatalogDeclarations(query);
+      scopes.set(query, []);
+    }
     for (const [block, declarations] of scopes) {
       if (ordered) requireTypeAnalysis(block);
+      const hasUnused = declarations.some((body) => (this.#cteRefCounts.get(body) ?? 0) === 0);
       rememberCatalogDeclarations(
         block,
         () =>
@@ -8832,7 +11497,7 @@ class Parser {
                   }
                 : { table: mint("catalog subquery"), alias: mint("catalog alias"), derived: body };
             }),
-        ordered,
+        ordered || hasUnused || (hasAnyUnused && block === query),
       );
     }
   }
@@ -8856,12 +11521,12 @@ class Parser {
    * which the caller routes through the query pipeline.
    */
   parseStatementWithCtes(): CompiledStatement | undefined {
-    this.#withClause();
+    const declarations = this.#withClause();
     const token = this.#peek();
     const keyword =
       token.kind === "identifier" && token.quoted !== true ? token.text.toUpperCase() : "";
     if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE")
-      return this.parseMutation(keyword);
+      return this.parseMutation(keyword, declarations);
     return undefined;
   }
 
@@ -8884,6 +11549,7 @@ class Parser {
       // T122: a nested WITH belongs to its own query expression only, so the outer names are
       // restored afterwards and an inner CTE cannot leak out of the subquery that declared it.
       const outer = new Map(this.#ctes);
+      const outerRecursive = new Map(this.#recursiveCtes);
       try {
         const declarations = this.#withClause();
         const plan = this.#queryExpression(sql);
@@ -8892,6 +11558,8 @@ class Parser {
       } finally {
         this.#ctes.clear();
         for (const [name, block] of outer) this.#ctes.set(name, block);
+        this.#recursiveCtes.clear();
+        for (const [name, cte] of outerRecursive) this.#recursiveCtes.set(name, cte);
       }
     }
     // INTERSECT binds tighter than UNION and EXCEPT, matching PostgreSQL.
@@ -9049,6 +11717,8 @@ class Parser {
       this.#keyword("EXISTS");
       ifNotExists = true;
     }
+    const tableToken = this.#peek();
+    const tableQuoted = tableToken.quoted === true;
     const table = this.#identifier();
     if (this.#isKeyword("AS")) {
       // T172: CREATE TABLE name AS SELECT ... takes its columns from the query's own schema.
@@ -9073,6 +11743,7 @@ class Parser {
       defaultValue?: ColumnDefault;
       generatedValue?: ColumnGenerated;
     }> = [];
+    const columnQuoted: boolean[] = [];
     const checks: Array<{ name: string; sql: string }> = [];
     const foreignKeys: ForeignKeyDefinition[] = [];
     const uniqueConstraints: UniqueConstraintDefinition[] = [];
@@ -9141,8 +11812,12 @@ class Parser {
         if (!this.#punctuation(",")) break;
         continue;
       }
+      const colToken = this.#peek();
       const name = this.#identifier();
-      const { serial, ...columnType } = this.#columnType();
+      columnQuoted.push(colToken.quoted === true);
+      const parsedColumnType = this.#columnType();
+      const { serial, ...columnType } = parsedColumnType;
+      const columnIsUnboundedVarchar = unboundedVarcharNodes.has(parsedColumnType);
       let nullable = serial !== true;
       let defaultValue: ColumnDefault | undefined =
         serial === true ? { kind: "autoincrement" } : undefined;
@@ -9151,7 +11826,7 @@ class Parser {
         explicitNull = false;
       for (;;) {
         if (this.#isKeyword("DEFAULT")) {
-          if (recordDeclaredTypes && identityDeclared)
+          if (recordDeclaredTypes && (identityDeclared || serial === true))
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           // PostgreSQL-compatible variable-free scalar expression, retained in the catalog.
           this.#keyword("DEFAULT");
@@ -9256,7 +11931,7 @@ class Parser {
         }
         if (this.#isKeyword("NULL")) {
           this.#keyword("NULL");
-          if (recordDeclaredTypes && identityDeclared)
+          if (recordDeclaredTypes && (identityDeclared || serial === true))
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           explicitNull = true;
           nullable = true;
@@ -9264,13 +11939,15 @@ class Parser {
         }
         break;
       }
-      columns.push({
+      const colEntry = {
         name,
         ...columnType,
         ...(nullable ? { nullable: true } : {}),
         ...(defaultValue === undefined ? {} : { defaultValue }),
         ...(generatedValue === undefined ? {} : { generatedValue }),
-      });
+      };
+      if (columnIsUnboundedVarchar) unboundedVarcharNodes.add(colEntry);
+      columns.push(colEntry);
       if (!this.#punctuation(",")) break;
     }
     this.#expectPunctuation(")");
@@ -9287,7 +11964,7 @@ class Parser {
     }
     for (const check of checks) {
       for (const reference of expressionColumnNames(
-        compileCheckExpression(check.sql, check.name),
+        compileCheckExpressionInternal(check.sql, check.name, this.legacy),
       )) {
         const column = reference.split(".").at(-1) ?? reference;
         if (!declared.has(column)) {
@@ -9302,9 +11979,10 @@ class Parser {
         throw new TypeError(`Generated column ${column.name} cannot also have a DEFAULT`);
       }
       if (column.generatedValue === undefined) continue;
-      const expression = compileCheckExpression(
+      const expression = compileCheckExpressionInternal(
         column.generatedValue.sql,
         `generated ${table}.${column.name}`,
+        this.legacy,
       );
       const exactNames = (node: Expression): string[] =>
         node.kind === "column"
@@ -9341,14 +12019,17 @@ class Parser {
         : undefined;
     const uniqueKey = primaryKey?.length === 1 ? primaryKey[0] : promotedUnique?.columns[0];
     const primaryNames = new Set(primaryKey ?? []);
-    return {
+    const created: CompiledStatement = {
       kind: "create-table",
       table,
-      columns: columns.map((column) =>
-        column.name === uniqueKey || primaryNames.has(column.name)
-          ? { ...column, nullable: false }
-          : column,
-      ),
+      columns: columns.map((column) => {
+        if (column.name === uniqueKey || primaryNames.has(column.name)) {
+          const updated = { ...column, nullable: false };
+          if (unboundedVarcharNodes.has(column)) unboundedVarcharNodes.add(updated);
+          return updated;
+        }
+        return column;
+      }),
       ...(uniqueKey === undefined ? {} : { uniqueKey }),
       ...(primaryKey === undefined || primaryKey.length < 2
         ? {}
@@ -9358,6 +12039,14 @@ class Parser {
       ...(foreignKeys.length === 0 ? {} : { foreignKeys }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
+    if (recordDeclaredTypes) {
+      rememberIdentifierSource(
+        created,
+        [table, ...columns.map((column) => column.name)],
+        [tableQuoted, ...columnQuoted],
+      );
+    }
+    return created;
   }
 
   /**
@@ -9646,6 +12335,8 @@ class Parser {
   parseAlterTable(): CompiledStatement {
     this.#keyword("ALTER");
     this.#keyword("TABLE");
+    const tableToken = this.#peek();
+    const tableQuoted = tableToken.quoted === true;
     const table = this.#identifier();
     if (this.#isKeyword("RENAME")) {
       this.#keyword("RENAME");
@@ -9697,14 +12388,46 @@ class Parser {
       this.#keyword("EXISTS");
       ifNotExists = true;
     }
+    const colToken = this.#peek();
+    const colQuoted = colToken.quoted === true;
     const name = this.#identifier();
-    const columnType = this.#columnType();
-    let nullable = true;
-    let defaultValue: ColumnDefault | undefined;
+    const parsedType = this.#columnType();
+    const serial = recordDeclaredTypes && parsedType.serial === true;
+    const columnType = recordDeclaredTypes
+      ? (({ serial: _serial, ...rest }) => {
+          void _serial;
+          return rest;
+        })(parsedType)
+      : parsedType;
+    let nullable = !serial;
+    let defaultValue: ColumnDefault | undefined = serial ? { kind: "autoincrement" } : undefined;
+    let generatedValue: ColumnGenerated | undefined;
+    let identityDeclared = false;
+    let explicitNull = false;
     for (;;) {
       if (this.#isKeyword("DEFAULT")) {
+        if (recordDeclaredTypes && (identityDeclared || serial))
+          throw new TypeError(`Conflicting identity declarations for column ${name}`);
         this.#keyword("DEFAULT");
         defaultValue = this.#columnDefault(columnType.sqlDomain);
+        continue;
+      }
+      if (recordDeclaredTypes && this.#isKeyword("GENERATED")) {
+        const identity = this.#identityClause();
+        if (identity) {
+          if (defaultValue !== undefined || generatedValue !== undefined || explicitNull)
+            throw new TypeError(`Conflicting identity declarations for column ${name}`);
+          identityDeclared = true;
+          defaultValue = { kind: "autoincrement" };
+          if (identity.mode === "always") rememberAlwaysIdentity(defaultValue);
+          if (identity.optionsText !== undefined)
+            rememberIdentityOptionsText(defaultValue, identity.optionsText);
+          nullable = false;
+          continue;
+        }
+        if (identityDeclared)
+          throw new TypeError(`Conflicting identity declarations for column ${name}`);
+        generatedValue = this.#generatedColumn();
         continue;
       }
       if (this.#isKeyword("NOT")) {
@@ -9715,6 +12438,9 @@ class Parser {
       }
       if (this.#isKeyword("NULL")) {
         this.#keyword("NULL");
+        if (recordDeclaredTypes && (identityDeclared || serial))
+          throw new TypeError(`Conflicting identity declarations for column ${name}`);
+        explicitNull = true;
         nullable = true;
         continue;
       }
@@ -9725,19 +12451,25 @@ class Parser {
     // also what lets the column be NOT NULL. An expression default (NOW(), nextval) is evaluated
     // per write, so it fills only the rows written afterwards.
     const backfill = defaultValue?.kind === "literal" ? defaultValue.value : undefined;
-    return {
+    const addedColumn = {
+      name,
+      ...columnType,
+      ...(nullable ? { nullable: true } : {}),
+      ...(defaultValue === undefined ? {} : { defaultValue }),
+      ...(generatedValue === undefined ? {} : { generatedValue }),
+      ...(backfill === undefined ? {} : { backfill }),
+    };
+    if (unboundedVarcharNodes.has(parsedType)) unboundedVarcharNodes.add(addedColumn);
+    const added: CompiledStatement = {
       kind: "add-column",
       table,
-      column: {
-        name,
-        ...columnType,
-        ...(nullable ? { nullable: true } : {}),
-        ...(defaultValue === undefined ? {} : { defaultValue }),
-        ...(backfill === undefined ? {} : { backfill }),
-      },
+      column: addedColumn,
       ...(backfill === undefined ? {} : { allowNonNullableWithBackfill: true }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
+    if (recordDeclaredTypes)
+      rememberIdentifierSource(added, [table, name], [tableQuoted, colQuoted]);
+    return added;
   }
 
   /** A type name's precision, scale, or width: plain digits, as PostgreSQL requires there. */
@@ -9767,7 +12499,9 @@ class Parser {
     // Parse the whole modifier list before resolving it: IF NOT EXISTS skips type resolution,
     // but never skips SQL syntax. The separate parser keeps placeholders and function flags
     // inside the modifier list out of the surrounding statement.
-    const syntax = this.parsingTypeModifiers ? this : new Parser(this.tokens, this.text, true);
+    const syntax = this.parsingTypeModifiers
+      ? this
+      : new Parser(this.tokens, this.text, true, this.legacy);
     syntax.#index = this.#index;
     const modifiers: Array<string | null> = [];
     let end: number;
@@ -9829,6 +12563,17 @@ class Parser {
     const { value, ...declared } = this.#castTarget();
     if (declared.declaredTypeName !== undefined || declared.declaredLength !== undefined)
       return { kind: "literal", value, ...declared };
+    if (value === "string") {
+      const lit: Extract<Expression, { kind: "literal" }> = { kind: "literal", value };
+      if (recordDeclaredTypes) {
+        const head = this.tokens[start]?.text.toUpperCase();
+        const second = this.tokens[start + 1]?.text.toUpperCase();
+        if (head === "VARCHAR" || (head === "CHARACTER" && second === "VARYING")) {
+          unboundedVarcharNodes.add(lit);
+        }
+      }
+      return lit;
+    }
     if (value !== "datetime") return { kind: "literal", value };
     const words = this.tokens
       .slice(start, this.#index)
@@ -9958,18 +12703,43 @@ class Parser {
       };
     }
     if (word === "NUMERIC" || word === "DECIMAL") {
+      const numericDomain = this.#numericType();
+      if (this.#punctuation("[")) {
+        this.#expectPunctuation("]");
+        const modifierError = typeModifierError(numericDomain);
+        if (modifierError !== undefined) {
+          const arrayDomain: SqlDomain = { kind: "array", element: word };
+          rememberTypeModifierError(arrayDomain, modifierError);
+          return { type: "string", sqlDomain: arrayDomain };
+        }
+        if (numericDomain.precision !== undefined || numericDomain.scale !== undefined) {
+          throw new TypeError(`Parameterized ${word} array types are not supported`);
+        }
+        return { type: "string", sqlDomain: { kind: "array", element: word } };
+      }
       return {
         type: "string",
-        sqlDomain: this.#numericType(),
+        sqlDomain: numericDomain,
       };
     }
     if (["JSON", "JSONB", "UUID", "DATE", "TIME", "INTERVAL"].includes(word)) {
       // `TIME WITH TIME ZONE` stays the TIME domain: the zone tail is read with the type name.
       this.#multiWordTypeTail(word);
+      if (this.#punctuation("[")) {
+        this.#expectPunctuation("]");
+        if (word === "JSON" || word === "JSONB") {
+          throw new TypeError(`${word}[] array types are not supported`);
+        }
+        return { type: "string", sqlDomain: { kind: "array", element: word } };
+      }
       return { type: "string", sqlDomain: { kind: word.toLowerCase() as "json" } };
     }
     if (word === "DOUBLE") {
       this.#keyword("PRECISION");
+      if (this.#punctuation("[")) {
+        this.#expectPunctuation("]");
+        return { type: "string", sqlDomain: { kind: "array", element: "DOUBLE PRECISION" } };
+      }
       return { type: "number", ...declaredType(word) };
     }
     const mapped = createTableTypeNames.get(word);
@@ -10004,9 +12774,39 @@ class Parser {
       }
     }
     if (mapped === "datetime") declaredType(word, width, multiWord);
-    if (!multiWord && this.#punctuation("[")) {
+    if (this.#punctuation("[")) {
       this.#expectPunctuation("]");
-      return { type: "string", sqlDomain: { kind: "array", element: word } };
+      const isVaryingChar = word === "VARCHAR" || (word === "CHARACTER" && multiWord);
+      const isFixedChar = word === "CHAR" || (word === "CHARACTER" && !multiWord);
+      if (isVaryingChar || isFixedChar) {
+        if (width !== undefined && width < 1) {
+          throw new SqlTypeModifierError(
+            `length for type ${isVaryingChar ? "varchar" : "char"} must be at least 1`,
+            typeToken.start,
+            0,
+            "22023",
+          );
+        }
+        if (isFixedChar) {
+          throw new TypeError(`Fixed-length ${word}[] array types are not supported`);
+        }
+        if (width !== undefined) {
+          throw new TypeError(
+            `Parameterized ${multiWord ? "CHARACTER VARYING" : word}(n)[] array types are not supported`,
+          );
+        }
+      }
+      const element =
+        mapped === "datetime"
+          ? word === "TIMESTAMPTZ" || zone === "with"
+            ? "TIMESTAMPTZ"
+            : "TIMESTAMP"
+          : isVaryingChar
+            ? "VARCHAR"
+            : word === "FLOAT" && width !== undefined && width <= 24
+              ? "REAL"
+              : word;
+      return { type: "string", sqlDomain: { kind: "array", element } };
     }
     if (mapped === "datetime") {
       // TIMESTAMP and TIMESTAMP WITHOUT TIME ZONE are PostgreSQL's `timestamp`, whose text has no
@@ -10015,14 +12815,26 @@ class Parser {
       const zoned = word === "TIMESTAMPTZ" || zone === "with";
       return zoned ? { type: mapped } : { type: mapped, withoutTimeZone: true };
     }
-    return {
+    const result = {
       type: mapped,
-      ...(integerTypeNames.has(word) ? { integer: true } : {}),
+      ...(integerTypeNames.has(word) ? { integer: true as const } : {}),
       ...declaredType(word, width, multiWord),
     };
+    if (
+      recordDeclaredTypes &&
+      mapped === "string" &&
+      width === undefined &&
+      (word === "VARCHAR" || (word === "CHARACTER" && multiWord))
+    ) {
+      unboundedVarcharNodes.add(result);
+    }
+    return result;
   }
 
-  parseMutation(keyword: "INSERT" | "UPDATE" | "DELETE"): CompiledStatement {
+  parseMutation(
+    keyword: "INSERT" | "UPDATE" | "DELETE",
+    declarations: readonly CompiledQuery[] = [],
+  ): CompiledStatement {
     const statement =
       keyword === "INSERT"
         ? this.#insertStatement()
@@ -10030,8 +12842,14 @@ class Parser {
           ? this.#updateStatement()
           : this.#deleteStatement();
     this.#take("eof");
+    if (recordDeclaredTypes && declarations.length > 0) {
+      retainCatalogDeclarations(statement);
+      const scopes = (this.#declarationScopes ??= new Map());
+      const inner = scopes.get(statement);
+      scopes.set(statement, inner === undefined ? declarations : [...declarations, ...inner]);
+    }
     this.#publishDeclarations(statement);
-    resolveStatementExactNumericConstants(statement);
+    this.legacy?.resolveStatementExactNumericConstants(statement);
     return statement;
   }
 
@@ -10077,12 +12895,16 @@ class Parser {
       // parenthesized member; ON CONFLICT then applies to the produced rows as it does to VALUES.
       const insertSource = this.#queryExpression("(insert select)");
       if (this.#hasInvalidNumericTarget) requireTypeAnalysis(insertSource);
-      annotatePlanTimestampText(insertSource);
-      annotatePlanIntegerDivision(insertSource);
-      resolvePlanExactNumericConstants(insertSource);
+      if (this.legacy !== undefined) {
+        this.legacy.annotatePlanTimestampText(insertSource);
+        this.legacy.annotatePlanIntegerDivision(insertSource);
+        this.legacy.resolvePlanExactNumericConstants(insertSource);
+      }
       const query = planHasPendingSelectShapes(insertSource)
         ? insertSource
-        : optimizePlan(insertSource);
+        : this.legacy !== undefined
+          ? this.legacy.optimizePlan(insertSource)
+          : optimizeNativePlan(insertSource, { nested: true });
       if (recordDeclaredTypes) copyCatalogDeclarations(insertSource, query);
       // A set operation or VALUES source projects `*` over its members until execution; the
       // materialized result is checked against the column list then, like every other source.
@@ -10450,7 +13272,7 @@ class Parser {
     }
     this.#take("eof");
     const statement: CompiledStatement = { kind: "merge", table, alias, source, on, branches };
-    resolveStatementExactNumericConstants(statement);
+    this.legacy?.resolveStatementExactNumericConstants(statement);
     return statement;
   }
 
@@ -10541,7 +13363,9 @@ class Parser {
     if (!this.#isKeyword(keyword)) return undefined;
     this.#keyword(keyword);
     const groupConditions: Expression[] = [];
-    const { base, joins } = this.#joinedSources([], groupConditions);
+    const recordedScopes: RecordedJoinScope[] = [];
+    const { base, joins } = this.#joinedSources([], groupConditions, recordedScopes);
+    recordJoinScopes(base, recordedScopes);
     return { base, joins, predicates: groupConditions.flatMap(splitCondition) };
   }
 
@@ -10624,14 +13448,21 @@ class Parser {
       recordDeclaredTypes &&
       expressionColumns(expression).length === 0 &&
       !hasAggregate(expression)
-    )
-      return { expression: resolveStatementExpression(expression) };
+    ) {
+      return {
+        expression:
+          this.legacy !== undefined
+            ? this.legacy.resolveStatementExpression(expression)
+            : expression,
+      };
+    }
     if (containsParameter(expression)) {
       throw new TypeError(`${label} take a bare ? placeholder or a constant expression`);
     }
     if (hasAggregate(expression) || expressionColumns(expression).length > 0) {
       throw new TypeError(`${label} must be constant expressions`);
     }
+    if (this.legacy === undefined) return { expression };
     // A scalar subquery is a value the statement reads when it runs, like the statement clock.
     const needsExecution = (value: Expression): boolean =>
       value.kind === "subquery" ||
@@ -10643,9 +13474,9 @@ class Parser {
           volatileScalarFunctionNames.has(value.name))) ||
       childExpressions(value).some(needsExecution);
     if (needsExecution(expression)) {
-      return { expression: resolveStatementExpression(expression) };
+      return { expression: this.legacy.resolveStatementExpression(expression) };
     }
-    return asQueryValue(evaluate(resolveStatementExpression(expression), {}));
+    return asQueryValue(this.legacy.evaluate(this.legacy.resolveStatementExpression(expression)));
   }
 
   #unionMember(
@@ -10672,10 +13503,15 @@ class Parser {
       for (;;) {
         const expression = this.#expression();
         let direction: "asc" | "desc" = "asc";
+        let explicitDirection = false;
         if (this.#isKeyword("DESC")) {
           this.#keyword("DESC");
           direction = "desc";
-        } else if (this.#isKeyword("ASC")) this.#keyword("ASC");
+          explicitDirection = true;
+        } else if (this.#isKeyword("ASC")) {
+          this.#keyword("ASC");
+          explicitDirection = true;
+        }
         let nulls: "first" | "last" | undefined;
         if (this.#isKeyword("NULLS")) {
           this.#keyword("NULLS");
@@ -10687,7 +13523,9 @@ class Parser {
             nulls = "last";
           }
         }
-        orderBy.push({ expression, direction, ...(nulls === undefined ? {} : { nulls }) });
+        const entry = { expression, direction, ...(nulls === undefined ? {} : { nulls }) };
+        if (explicitDirection) explicitOrderDirections.add(entry);
+        orderBy.push(entry);
         if (!this.#punctuation(",")) break;
       }
     }
@@ -10915,9 +13753,11 @@ class Parser {
     // ON conditions that join a parenthesized join group to the sources before it. An inner
     // join's condition filters the product, so they become WHERE predicates.
     const groupConditions: Expression[] = [];
+    const recordedScopes: RecordedJoinScope[] = [];
     if (this.#isKeyword("FROM")) {
       this.#keyword("FROM");
-      ({ base, joins } = this.#joinedSources(select, groupConditions));
+      ({ base, joins } = this.#joinedSources(select, groupConditions, recordedScopes));
+      recordJoinScopes(base, recordedScopes);
     } else {
       // A FROM-less SELECT evaluates its expressions over the one-row dual source.
       if (select.some((item) => item.expression.kind === "wildcard")) {
@@ -11200,11 +14040,23 @@ class Parser {
   #joinedSources(
     select: readonly SelectItem[],
     groupConditions: Expression[],
+    recordedScopes: RecordedJoinScope[],
   ): { base: TableSource; joins: JoinPlan[]; rightJoins: number } {
-    const first = this.#joinOperand(select, groupConditions);
+    const first = this.#joinOperand(select, groupConditions, recordedScopes);
     let base = first.base;
     const joins: JoinPlan[] = [...first.joins];
     let rightJoins = first.rightJoins;
+    let windowBase = first.base;
+    let windowAliases = [base.alias, ...first.joins.map((join) => join.alias)];
+    let hasComma = false;
+    const rejectRightNestedOuter = (operand: {
+      joins: readonly JoinPlan[];
+      rightJoins: number;
+    }): void => {
+      if (operand.joins.some((join) => join.full === true) || operand.rightJoins > 0) {
+        throw new TypeError("Right-nested FULL or RIGHT JOIN is not supported");
+      }
+    };
     while (
       this.#peek().text === "," ||
       this.#isKeyword("NATURAL") ||
@@ -11216,18 +14068,27 @@ class Parser {
       this.#isKeyword("CROSS")
     ) {
       if (this.#punctuation(",")) {
-        // F041-07: a comma between table references is a cross join.
-        const operand = this.#joinOperand(select, groupConditions);
-        joins.push(crossJoinPlan(operand.base), ...operand.joins);
+        // F041-07: a comma between table references is a cross join, and in PostgreSQL starts a
+        // fresh FROM-item scope (subsequent JOIN ... ON cannot see items before the comma).
+        hasComma = true;
+        const operand = this.#joinOperand(select, groupConditions, recordedScopes);
+        rejectRightNestedOuter(operand);
+        const entry = crossJoinPlan(operand.base);
+        markCommaJoinBoundary(entry);
+        joins.push(entry, ...operand.joins);
         rightJoins += operand.rightJoins;
+        windowBase = operand.base;
+        windowAliases = [operand.base.alias, ...operand.joins.map((join) => join.alias)];
         continue;
       }
       if (this.#isKeyword("CROSS")) {
         this.#keyword("CROSS");
         this.#keyword("JOIN");
-        const operand = this.#joinOperand(select, groupConditions);
+        const operand = this.#joinOperand(select, groupConditions, recordedScopes);
+        rejectRightNestedOuter(operand);
         joins.push(crossJoinPlan(operand.base), ...operand.joins);
         rightJoins += operand.rightJoins;
+        windowAliases.push(operand.base.alias, ...operand.joins.map((join) => join.alias));
         continue;
       }
       let kind: JoinPlan["kind"] = "inner";
@@ -11255,7 +14116,15 @@ class Parser {
       }
       if (this.#isKeyword("OUTER")) this.#keyword("OUTER");
       this.#keyword("JOIN");
-      const operand = this.#joinOperand(select, groupConditions);
+      if (hasComma && (full || right)) {
+        throw new TypeError("Right-nested FULL or RIGHT JOIN is not supported");
+      }
+      if (groupConditions.length > 0 && (full || right)) {
+        throw new TypeError(
+          "FULL or RIGHT JOIN after a parenthesized join with ON is not supported",
+        );
+      }
+      const operand = this.#joinOperand(select, groupConditions, recordedScopes);
       if (operand.group) {
         // Flattening keeps an inner join's answer: its ON filters the product. An outer,
         // NATURAL, or USING join reads the group as one side, which a flat chain cannot say.
@@ -11264,16 +14133,27 @@ class Parser {
             "A parenthesized join can only follow a comma, CROSS JOIN, or INNER JOIN",
           );
         }
+        rejectRightNestedOuter(operand);
         if (this.#isKeyword("USING")) {
           throw new TypeError("A parenthesized join takes an ON condition, not USING");
         }
         this.#keyword("ON");
-        groupConditions.push(this.#expression());
+        const onCondition = this.#expression();
+        windowAliases.push(operand.base.alias, ...operand.joins.map((join) => join.alias));
+        recordedScopes.push({
+          expr: onCondition,
+          visibleAliases: [...windowAliases],
+          hoisted: true,
+        });
+        markScopedAliases(onCondition, windowAliases);
+        groupConditions.push(onCondition);
         joins.push(crossJoinPlan(operand.base), ...operand.joins);
         rightJoins += operand.rightJoins;
         continue;
       }
       const source = operand.base;
+      const leftOperandAliases = [...windowAliases];
+      windowAliases.push(source.alias);
       if (natural) {
         if (this.#isKeyword("ON") || this.#isKeyword("USING")) {
           throw new TypeError("A NATURAL join takes no ON or USING clause");
@@ -11283,34 +14163,44 @@ class Parser {
           // has to see; a natural right join would resolve against the wrong side.
           throw new TypeError("NATURAL RIGHT JOIN is not supported; write it as a LEFT join");
         }
-        joins.push({
+        const naturalJoin: JoinPlan = {
           ...source,
           kind,
           left: { kind: "literal", value: null },
           right: { kind: "literal", value: null },
           natural: true,
           ...(full ? { full } : {}),
-        });
+        };
+        markJoinLeftAliases(naturalJoin, leftOperandAliases);
+        joins.push(naturalJoin);
         continue;
       }
       const using = this.#isKeyword("USING") ? this.#usingColumns() : undefined;
       const condition =
         using === undefined
           ? (this.#keyword("ON"), this.#expression())
-          : usingCondition(base.alias, source.alias, using);
+          : usingCondition(windowBase.alias, source.alias, using);
+      if (using === undefined) {
+        recordedScopes.push({
+          expr: condition,
+          visibleAliases: [...windowAliases],
+        });
+        markScopedAliases(condition, windowAliases);
+      }
       const merged = using === undefined ? {} : { using };
+      let addedJoin: JoinPlan;
       if (condition.kind === "condition" && condition.operator === "=") {
-        joins.push({
+        addedJoin = {
           ...source,
           kind,
           left: condition.left,
           right: condition.right,
           ...(full ? { full } : {}),
           ...merged,
-        });
+        };
       } else {
         // Any other boolean condition becomes a nested-loop join.
-        joins.push({
+        addedJoin = {
           ...source,
           kind,
           left: { kind: "literal", value: null },
@@ -11318,8 +14208,11 @@ class Parser {
           on: condition,
           ...(full ? { full } : {}),
           ...merged,
-        });
+        };
       }
+      if (using === undefined) markScopedAliases(addedJoin, windowAliases);
+      if (using !== undefined) markJoinLeftAliases(addedJoin, leftOperandAliases);
+      joins.push(addedJoin);
       if (right) {
         // A RIGHT JOIN is the mirrored LEFT JOIN; with a single join the sources just swap.
         if (joins.length !== 1 || rightJoins !== 1) {
@@ -11336,7 +14229,7 @@ class Parser {
           base = joinSource;
           // The merged USING columns are the right side's values, which is now the base: the
           // marker stays on the join, whose left owner binding finds in the new base.
-          joins[0] = {
+          const mirrored: JoinPlan = {
             ...previousBase,
             kind: "left",
             left,
@@ -11344,6 +14237,8 @@ class Parser {
             ...(only.on === undefined ? {} : { on: only.on }),
             ...(using === undefined ? {} : { using }),
           };
+          if (using === undefined) markScopedAliases(mirrored, windowAliases);
+          joins[0] = mirrored;
         }
       }
     }
@@ -11359,11 +14254,12 @@ class Parser {
   #joinOperand(
     select: readonly SelectItem[],
     groupConditions: Expression[],
+    recordedScopes: RecordedJoinScope[],
   ): { base: TableSource; joins: JoinPlan[]; rightJoins: number; group: boolean } {
     const next = this.#peek();
     if (next.kind === "punctuation" && next.text === "(" && this.#parenthesizedJoinAhead()) {
       this.#expectPunctuation("(");
-      const inner = this.#joinedSources(select, groupConditions);
+      const inner = this.#joinedSources(select, groupConditions, recordedScopes);
       this.#expectPunctuation(")");
       // PostgreSQL lets an alias rename a whole group; the flat chain has no name for one.
       if (this.#sourceAlias() !== undefined) {
@@ -11426,16 +14322,22 @@ class Parser {
         recordDeclaredTypes &&
         expression.kind === "column" &&
         (identifierSource(expression)?.quoted.at(-1) ?? false);
+      let explicitAlias = false;
       if (this.#isKeyword("AS")) {
         this.#keyword("AS");
         quotedLabel = recordDeclaredTypes && this.#peek().quoted === true;
         alias = this.#identifier();
+        explicitAlias = true;
       } else if (this.#bareLabelAhead()) {
         // `SELECT amount total`: a label needs no AS, as in PostgreSQL and SQLite.
         quotedLabel = recordDeclaredTypes && this.#peek().quoted === true;
         alias = this.#identifier();
+        explicitAlias = true;
       }
       const item = { expression, alias };
+      if (!explicitAlias && alias === "expression" && expression.kind !== "column") {
+        anonymousExpressionItems.add(item);
+      }
       if (recordDeclaredTypes) {
         const label = quotedLabel ? alias : alias.toLowerCase();
         rememberRowOutputName(expression, label);
@@ -11653,14 +14555,18 @@ class Parser {
       if (this.#punctuation("(")) this.#applyColumnAliases(derived);
       return this.#derivedSource(derived, alias);
     }
+    const tableToken = this.#peek();
     const table = this.#identifier();
-    if (table.toUpperCase() === "LATERAL") {
+    if (tableToken.quoted !== true && table.toUpperCase() === "LATERAL") {
       this.#expectPunctuation("(");
       const derived = this.#queryExpression("(lateral)");
       this.#expectPunctuation(")");
       const alias = this.#sourceAlias();
       if (alias === undefined) throw new TypeError("A LATERAL derived table requires an alias");
-      if (this.#punctuation("(")) this.#applyColumnAliases(derived);
+      if (this.#punctuation("(")) {
+        this.#applyColumnAliases(derived);
+        lateralColumnAliased.add(derived);
+      }
       return { ...this.#derivedSource(derived, alias), lateral: true };
     }
     if (this.#peek().text === "(") {
@@ -11777,128 +14683,27 @@ class Parser {
         this.#expectPunctuation(")");
         const alias = this.#sourceAlias();
         if (alias === undefined) throw new TypeError("JSON_TABLE requires an alias");
-        const raw = externalSqlDomainValue(evaluate(document, {}));
-        if (typeof raw !== "string") throw new TypeError("JSON_TABLE document must be JSON text");
-        let parsed: unknown;
-        try {
-          parsed = parseJsonValue(raw);
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error;
-          throw new TypeError("JSON_TABLE document is invalid JSON", { cause: error });
-        }
-        const members =
-          rowPath === "$"
-            ? [parsed]
-            : rowPath === "$[*]" && Array.isArray(parsed)
-              ? parsed
-              : (() => {
-                  throw new TypeError("JSON_TABLE row path supports $ and $[*]");
-                })();
-        const blockFor = (member: unknown, empty = false): CompiledQuery => ({
-          sql: "(json table row)",
-          base: noFromSource(),
-          joins: [],
-          select: columns.map((column) => {
-            const selected = jsonAtPath(boundedJsonText(member, false), column.path, "JSON_TABLE");
-            const value =
-              empty && recordDeclaredTypes
-                ? null
-                : empty
-                  ? column.sqlDomain?.kind === "numeric"
-                    ? jsonTableColumnValue(column, 0)
-                    : column.type === "number"
-                      ? 0
-                      : column.type === "boolean"
-                        ? false
-                        : column.type === "datetime"
-                          ? new Date(0)
-                          : ""
-                  : jsonTableColumnValue(column, selected.found ? selected.value : null);
-            const literal: Expression = {
-              kind: "literal",
-              value,
-              ...(column.sqlDomain === undefined
-                ? {}
-                : { internalSqlValue: true as const, sqlDomain: column.sqlDomain }),
-            };
-            if (!recordDeclaredTypes) return { expression: literal, alias: column.name };
-            // JSON_TABLE declarations type every member, including NULL-only prefixes.
-            // Keep that provenance for lowering rather than resolving the UNION ALL's
-            // synthesized NULL literals as independent, unknown-typed SELECT expressions.
-            const domain = column.sqlDomain;
-            const target: Expression = {
-              kind: "literal",
-              value:
-                domain?.kind === "numeric"
-                  ? `numeric:${String(domain.precision ?? "")}:${String(domain.scale ?? "")}`
-                  : (domain?.kind ?? (column.integer === true ? "number-integer" : column.type)),
-              ...(column.declaredTypeName === undefined
-                ? {}
-                : { declaredTypeName: column.declaredTypeName }),
-              ...(column.declaredLength === undefined
-                ? {}
-                : { declaredLength: column.declaredLength }),
-              ...(column.withoutTimeZone === true ? { timestamp: true as const } : {}),
-            };
-            return {
-              expression: {
-                kind: "call" as const,
-                name: "CAST" as const,
-                arguments: [literal, target],
-              },
-              alias: column.name,
-            };
-          }),
-          predicates: empty
-            ? [
-                {
-                  left: { kind: "literal", value: false },
-                  operator: "IS TRUE",
-                  right: { kind: "literal", value: true },
-                },
-              ]
-            : [],
-          groupBy: [],
-          having: [],
-          orderBy: [],
-        });
-        const blocks =
-          members.length === 0 ? [blockFor(null, true)] : members.map((member) => blockFor(member));
-        const firstBlock = blocks[0];
-        if (firstBlock === undefined) throw new TypeError("JSON_TABLE requires a row source");
         const derived =
-          blocks.length === 1
-            ? firstBlock
-            : ({
-                sql: "(json table)",
-                base: {
-                  table: mint("json table", this.nextDerivedSequence()),
-                  alias: "json_table",
-                  union: { blocks, ops: blocks.slice(1).map(() => "union all" as const) },
-                },
-                joins: [],
-                select: [{ expression: { kind: "wildcard" as const }, alias: "*" }],
-                predicates: [],
-                groupBy: [],
-                having: [],
-                orderBy: [],
-              } satisfies CompiledQuery);
+          this.legacy !== undefined
+            ? this.legacy.jsonTable(document, rowPath, columns, this.nextDerivedSequence)
+            : nativeJsonTableBlock(document, rowPath, columns, this.nextDerivedSequence);
         return this.#derivedSource(derived, alias);
       }
     }
     const candidate = this.#recursiveCandidate;
     if (candidate?.name === table) {
       this.#recursiveUses.add(table);
-      return {
+      const parsedAlias = this.#sourceAlias();
+      const recSource: TableSource = {
         table: candidate.reference,
-        alias: this.#sourceAlias() ?? table,
+        alias: parsedAlias ?? table,
         ...(recordDeclaredTypes ? { workTable: true as const } : {}),
       };
+      if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
+      return recSource;
     }
-    if (this.#ctesInProgress.has(table)) {
-      throw new TypeError(`Recursive CTE references require WITH RECURSIVE: ${table}`);
-    }
-    const alias = this.#sourceAlias() ?? table;
+    const parsedAlias = this.#sourceAlias();
+    const alias = parsedAlias ?? table;
     const cte = this.#ctes.get(table);
     if (cte !== undefined) {
       this.#cteRefCounts.set(cte, (this.#cteRefCounts.get(cte) ?? 0) + 1);
@@ -11909,7 +14714,9 @@ class Parser {
         this.#expectPunctuation("(");
         this.#applyColumnAliases(source);
       }
-      return this.#derivedSource(source, alias);
+      const derived = this.#derivedSource(source, alias);
+      if (parsedAlias !== undefined) markExplicitSourceAlias(derived);
+      return derived;
     }
     const recursive = this.#recursiveCtes.get(table);
     if (recursive !== undefined) {
@@ -11919,11 +14726,13 @@ class Parser {
         recursive.base.rowLocking,
         recursive.step.rowLocking,
       ]);
-      return {
+      const recSource: TableSource = {
         table: mint("recursive source", this.nextDerivedSequence(), table),
         alias,
         recursive: clonePlanTree(recursive),
       };
+      if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
+      return recSource;
     }
     if (this.#peek().text === "(") {
       // E051-09: `FROM t AS y(a, b)` renames the table's columns positionally. The names are
@@ -11935,9 +14744,13 @@ class Parser {
         if (!this.#punctuation(",")) break;
       }
       this.#expectPunctuation(")");
-      return { table, alias, columnAliases };
+      const aliasedSource: TableSource = { table, alias, columnAliases };
+      if (parsedAlias !== undefined) markExplicitSourceAlias(aliasedSource);
+      return aliasedSource;
     }
-    return { table, alias };
+    const plainSource: TableSource = { table, alias };
+    if (parsedAlias !== undefined) markExplicitSourceAlias(plainSource);
+    return plainSource;
   }
 
   /** A column label written without AS: an identifier that no clause or operator can claim. */
@@ -12565,9 +15378,28 @@ class Parser {
       if (!/[.eE]/.test(token.text) && Number.isSafeInteger(value)) {
         return { kind: "literal", value };
       }
+      if (this.legacy === undefined) {
+        if (!/^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/u.test(token.text)) {
+          throw new SqlCompileError(
+            `Invalid number: ${token.text}`,
+            token.start,
+            token.end - token.start,
+          );
+        }
+        if (/[.eE]/u.test(token.text) && Number.isFinite(value)) {
+          return { kind: "literal", value, exactText: token.text, decimal: true };
+        }
+        return {
+          kind: "literal",
+          value: tagDomainLiteral("numeric", token.text),
+          internalSqlValue: true,
+          sqlDomain: { kind: "numeric" },
+          exactText: token.text,
+        };
+      }
       let tagged: string;
       try {
-        tagged = exactNumericLiteral(token.text);
+        tagged = this.legacy.exactNumericLiteral(token.text);
       } catch (error) {
         throw new SqlCompileError(
           error instanceof Error ? error.message : `Invalid number: ${token.text}`,
@@ -12575,7 +15407,7 @@ class Parser {
           token.end - token.start,
         );
       }
-      const fits = exactNumericAsNumber(tagged);
+      const fits = this.legacy.exactNumericAsNumber(tagged);
       if (fits !== undefined) {
         return { kind: "literal", value: fits, exactText: token.text, decimal: true };
       }
@@ -12927,31 +15759,46 @@ class Parser {
       return { kind: "literal", value: null };
     }
     if (upper === "DATE" && this.#peek().kind === "string") {
+      const text = this.#take("string").text;
       return {
         kind: "literal",
-        value: dateDomainValue(this.#take("string").text),
+        value:
+          this.legacy !== undefined
+            ? this.legacy.dateDomainValue(text)
+            : tagDomainLiteral("date", text),
         internalSqlValue: true,
         sqlDomain: { kind: "date" },
       };
     }
     if ((upper === "TIMESTAMP" || upper === "DATETIME") && this.#peek().kind === "string") {
       const text = this.#take("string").text;
-      const value = timestampLiteral(text);
+      const value =
+        this.legacy !== undefined
+          ? this.legacy.timestampLiteral(text)
+          : nativeTimestampLiteral(text);
       if (recordDeclaredTypes) timestampLiteralSources.set(value, text.trim());
       return { kind: "literal", value, timestamp: true };
     }
     if (upper === "TIME" && this.#peek().kind === "string") {
+      const text = this.#take("string").text;
       return {
         kind: "literal",
-        value: timeDomainValue(this.#take("string").text),
+        value:
+          this.legacy !== undefined
+            ? this.legacy.timeDomainValue(text)
+            : tagDomainLiteral("time", text),
         internalSqlValue: true,
         sqlDomain: { kind: "time" },
       };
     }
     if (upper === "INTERVAL" && this.#peek().kind === "string") {
+      const text = this.#take("string").text;
       return {
         kind: "literal",
-        value: intervalDomainValue(this.#take("string").text),
+        value:
+          this.legacy !== undefined
+            ? this.legacy.intervalDomainValue(text)
+            : tagDomainLiteral("interval", text),
         internalSqlValue: true,
         sqlDomain: { kind: "interval" },
       };
@@ -13085,7 +15932,10 @@ class Parser {
           ) {
             throw new TypeError(`${upper} ${label} must be a constant`);
           }
-          return asQueryValue(evaluate(expression, {}));
+          if (this.legacy === undefined) {
+            throw new TypeError(`${upper} ${label} must be a constant`);
+          }
+          return asQueryValue(this.legacy.evaluate(expression));
         };
         const offsetExpression = lagArgs[1];
         let offset = 1;
@@ -13237,7 +16087,7 @@ class Parser {
       if (name === "JSON_ARRAYAGG" && args[0]?.kind === "wildcard") {
         throw new TypeError("JSON_ARRAYAGG requires a scalar value expression");
       }
-      const simple = simpleScalarFunctions.get(name);
+      const simple = simpleScalarFunctionMeta.get(name);
       if (simple !== undefined) {
         if (name === "AGE" && args.length === 1) {
           // AGE(x) is AGE(CURRENT_DATE, x): the statement clock, resolved once per statement.
@@ -13310,8 +16160,13 @@ class Parser {
       // The path is fixed at compile time, so a malformed one fails here rather than per row.
       if (name === "JSON_VALUE" || name === "JSON_QUERY" || name === "JSON_EXISTS") {
         const path = args[1];
-        if (!recordDeclaredTypes && path?.kind === "literal" && typeof path.value === "string") {
-          parseJsonPath(path.value, name);
+        if (
+          this.legacy !== undefined &&
+          !recordDeclaredTypes &&
+          path?.kind === "literal" &&
+          typeof path.value === "string"
+        ) {
+          this.legacy.parseJsonPath(path.value, name);
         }
       }
       if (
@@ -13933,7 +16788,8 @@ class Parser {
   }
 
   #identifier(): string {
-    return this.#take("identifier").text;
+    const token = this.#take("identifier");
+    return recordDeclaredTypes && token.quoted !== true ? token.text.toLowerCase() : token.text;
   }
 
   #isKeyword(value: string): boolean {
@@ -14017,6 +16873,8 @@ interface SelectBlockParts {
   groupingSets?: Expression[][];
   /** GROUP BY ordinals and aliases are already resolved (resolveGroupByReferences). */
   groupByResolved?: true;
+  /** ORDER BY integer ordinals are already resolved (resolveOrderByOrdinals). */
+  orderByOrdinalsResolved?: true;
 }
 
 /**
@@ -14025,7 +16883,12 @@ interface SelectBlockParts {
  * expression's type through schema inference. GROUPING() becomes one constant bitmask per member
  * block, distinguishing columns aggregated away by the set from data NULLs.
  */
-function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number): CompiledQuery {
+function desugarGroupingSets(
+  parts: SelectBlockParts,
+  nextSequence: () => number,
+  columnsOf?: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
+): CompiledQuery {
   const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
   const sets = groupingSets ?? [];
   if (parts.distinct) {
@@ -14047,9 +16910,306 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     // reference, and each member lowers them again into its own IR.
     if (sets.length > 1) chargeSubtree(blockParts, sets.length - 1);
   }
+  const sources = [blockParts.base, ...blockParts.joins];
+  const sourceAliases = new Set(sources.map((source) => source.alias));
+  const ownership = sourceColumnOwnership(
+    blockParts.base,
+    blockParts.joins,
+    columnsOf,
+    columnTypeOf,
+  );
+  const sigOfNormalized = (expression: Expression): string =>
+    signatureOf(normalizeBlockGroupingExpr(expression, ownership, sourceAliases));
   const universe = new Set(sets.flat().map(signatureOf));
+  const universeNormalized = new Set(sets.flat().map(sigOfNormalized));
+  const universeExprBySig = new Map<string, Expression>();
+  for (const expr of sets.flat()) {
+    const raw = signatureOf(expr);
+    if (!universeExprBySig.has(raw)) universeExprBySig.set(raw, expr);
+    if (ownership !== undefined) {
+      const norm = sigOfNormalized(expr);
+      if (!universeExprBySig.has(norm)) universeExprBySig.set(norm, expr);
+    }
+  }
+  const lookupCols = columnsOf ?? ((): undefined => undefined);
+  const subqueryReferencesRolledUp = (
+    expression: Expression,
+    setNorm: ReadonlySet<string>,
+  ): boolean => {
+    const checkBlock = (
+      sub: CompiledQuery,
+      innerAliases: ReadonlySet<string>,
+      innerCols: ReadonlySet<string>,
+    ): boolean => {
+      const subSources = [sub.base, ...sub.joins];
+      const localAliases = new Set([...innerAliases, ...subSources.map((s) => s.alias)]);
+      const localCols = new Set(innerCols);
+      for (const s of subSources) {
+        const cols = s.columnAliases ?? sourceWildcardColumns(s, lookupCols);
+        if (cols !== undefined) {
+          for (const c of cols) localCols.add(c);
+        }
+      }
+      const subOutputAliases = new Set(sub.select.map((item) => item.alias));
+      const checkExpr = (node: Expression, allowOutputAlias = false): boolean => {
+        if (node.kind === "column") {
+          if (allowOutputAlias && isResolvedOrderTarget(node)) return false;
+          const colParts = columnExprParts(node);
+          if (colParts?.qualifier !== undefined) {
+            if (localAliases.has(colParts.qualifier)) return false;
+          } else if (colParts !== undefined) {
+            if (localCols.has(colParts.column)) return false;
+            if (allowOutputAlias && subOutputAliases.has(colParts.column)) return false;
+          }
+          const sig = sigOfNormalized(node);
+          return universeNormalized.has(sig) && !setNorm.has(sig);
+        }
+        if (node.kind === "subquery" || node.kind === "exists") {
+          return checkBlock(node.block, localAliases, localCols);
+        }
+        return childExpressions(node).some((child) => checkExpr(child, false));
+      };
+      for (const item of sub.select) if (checkExpr(item.expression)) return true;
+      for (const p of sub.predicates) if (checkExpr(p.left) || checkExpr(p.right)) return true;
+      for (const p of sub.having) if (checkExpr(p.left) || checkExpr(p.right)) return true;
+      for (const g of sub.groupBy) if (checkExpr(g)) return true;
+      for (const o of sub.orderBy) if (checkExpr(o.expression, true)) return true;
+      for (const j of sub.joins) {
+        if (checkExpr(j.left) || checkExpr(j.right) || (j.on !== undefined && checkExpr(j.on)))
+          return true;
+      }
+      for (const s of subSources) {
+        if (s.derived !== undefined && checkBlock(s.derived, innerAliases, innerCols)) return true;
+        if (s.union?.blocks.some((m) => checkBlock(m, innerAliases, innerCols)) === true)
+          return true;
+        if (s.windowed !== undefined && checkBlock(s.windowed.block, innerAliases, innerCols))
+          return true;
+        if (
+          s.recursive !== undefined &&
+          (checkBlock(s.recursive.base, innerAliases, innerCols) ||
+            checkBlock(s.recursive.step, innerAliases, innerCols))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const visit = (node: Expression): boolean => {
+      if (node.kind === "subquery" || node.kind === "exists") {
+        return checkBlock(node.block, new Set(), new Set());
+      }
+      return childExpressions(node).some(visit);
+    };
+    return visit(expression);
+  };
+  const baseAliasOf = (alias: string): string => {
+    const sep = alias.indexOf(NUL);
+    return sep > 0 ? alias.slice(0, sep) : alias;
+  };
+  const aliasIndices = new Map<string, number[]>();
+  blockParts.select.forEach((item, index) => {
+    if (isAnonymousExpressionItem(item)) return;
+    const baseName = baseAliasOf(item.alias);
+    const list = aliasIndices.get(baseName);
+    if (list !== undefined) list.push(index);
+    else aliasIndices.set(baseName, [index]);
+  });
+  const selectAliases = new Set(aliasIndices.keys());
+  const selectByExpr = new Map<string, number | string>();
+  blockParts.select.forEach((item, index) => {
+    const rawSig = signatureOf(item.expression);
+    if (!selectByExpr.has(rawSig)) selectByExpr.set(rawSig, index);
+    if (ownership !== undefined) {
+      const normSig = sigOfNormalized(item.expression);
+      if (!selectByExpr.has(normSig)) selectByExpr.set(normSig, index);
+    }
+  });
+  const hiddenOrderItems: SelectItem[] = [];
+  let hasDuplicateOrderAlias = false;
+  const rewriteOrderForUnion = (expr: Expression, isTopLevel: boolean): Expression => {
+    if (expr.kind === "column") {
+      if (isResolvedOrderTarget(expr)) {
+        const exactItem = blockParts.select.find((item) => item.alias === expr.reference);
+        if (
+          exactItem !== undefined &&
+          (aliasIndices.get(baseAliasOf(exactItem.alias))?.length ?? 0) > 1
+        ) {
+          hasDuplicateOrderAlias = true;
+        }
+        return expr;
+      }
+      if (isTopLevel) {
+        const colParts = columnExprParts(expr);
+        if (
+          colParts !== undefined &&
+          colParts.qualifier === undefined &&
+          selectAliases.has(colParts.column)
+        ) {
+          const indices = aliasIndices.get(colParts.column);
+          if (indices !== undefined && indices.length > 1) {
+            const firstItem = blockParts.select[indices[0] ?? 0];
+            if (firstItem !== undefined) {
+              const firstSig = sigOfNormalized(firstItem.expression);
+              const allSame = indices.every((idx) => {
+                const candidateItem = blockParts.select[idx];
+                return (
+                  candidateItem !== undefined &&
+                  sigOfNormalized(candidateItem.expression) === firstSig
+                );
+              });
+              if (!allSame) {
+                throw new TypeError(`ORDER BY "${colParts.column}" is ambiguous`);
+              }
+              hasDuplicateOrderAlias = true;
+            }
+          }
+          return expr;
+        }
+      }
+    }
+    const rawSig = signatureOf(expr);
+    const normSig = ownership !== undefined ? sigOfNormalized(expr) : undefined;
+    const matched =
+      selectByExpr.get(rawSig) ?? (normSig !== undefined ? selectByExpr.get(normSig) : undefined);
+    if (matched !== undefined) {
+      const matchedAlias =
+        typeof matched === "number" ? (blockParts.select[matched]?.alias ?? "") : matched;
+      if (
+        typeof matched === "number" &&
+        (aliasIndices.get(baseAliasOf(matchedAlias))?.length ?? 0) > 1
+      ) {
+        hasDuplicateOrderAlias = true;
+      }
+      const rewritten: Expression = { kind: "column", reference: matchedAlias };
+      resolvedOrderTargets.add(rewritten);
+      if (matchedAlias.includes(".")) {
+        rememberIdentifierSource(rewritten, [matchedAlias], [true]);
+      }
+      return rewritten;
+    }
+    if (sets.length > 1 && expr.kind === "column" && ownership !== undefined) {
+      const colParts = columnExprParts(expr);
+      if (colParts !== undefined && colParts.qualifier === undefined) {
+        const coerced = ownership.mergedExprOf(colParts.column);
+        if (coerced !== undefined) {
+          const alias = mint("order", hiddenOrderItems.length + 1);
+          hiddenOrderItems.push({ alias, expression: copyLowered(coerced) });
+          selectByExpr.set(rawSig, alias);
+          if (normSig !== undefined) selectByExpr.set(normSig, alias);
+          const rewritten: Expression = { kind: "column", reference: alias };
+          resolvedOrderTargets.add(rewritten);
+          return rewritten;
+        }
+      }
+    }
+    if (
+      sets.length > 1 &&
+      (universe.has(rawSig) ||
+        (normSig !== undefined && universeNormalized.has(normSig)) ||
+        isAggregateCall(expr) ||
+        (expr.kind === "call" && expr.name === "GROUPING"))
+    ) {
+      const canonical =
+        universeExprBySig.get(rawSig) ??
+        (normSig !== undefined ? universeExprBySig.get(normSig) : undefined) ??
+        expr;
+      const alias = mint("order", hiddenOrderItems.length + 1);
+      hiddenOrderItems.push({ alias, expression: copyLowered(canonical) });
+      selectByExpr.set(rawSig, alias);
+      if (normSig !== undefined) selectByExpr.set(normSig, alias);
+      const rewritten: Expression = { kind: "column", reference: alias };
+      resolvedOrderTargets.add(rewritten);
+      return rewritten;
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") return expr;
+    return mapChildExpressions(expr, (child) => rewriteOrderForUnion(child, false));
+  };
+  const rewrittenOrderBy =
+    sets.length > 1
+      ? parts.orderBy.map((order) => ({
+          ...order,
+          expression: rewriteOrderForUnion(order.expression, true),
+        }))
+      : parts.orderBy;
+  const hasHiddenOrder = hiddenOrderItems.length > 0;
+  const needsVisibleProjection = hasHiddenOrder || hasDuplicateOrderAlias;
+  const visibleInner = needsVisibleProjection
+    ? blockParts.select.map((item, index) => {
+        const baseName = baseAliasOf(item.alias);
+        const renamed = item.alias.includes(".") || (aliasIndices.get(baseName)?.length ?? 0) > 1;
+        const innerAlias = renamed ? mint("order visible", index + 1) : item.alias;
+        const mapped = renamed
+          ? rowSelectItem(item, { alias: innerAlias }, innerAlias)
+          : rowSelectItem(item, { alias: innerAlias });
+        if (renamed) {
+          orderVisibleAliases.set(mapped, baseName);
+        }
+        return mapped;
+      })
+    : blockParts.select;
+  const visibleAliasMap = needsVisibleProjection
+    ? new Map(
+        blockParts.select.map(
+          (item, index) => [item.alias, visibleInner[index]?.alias ?? item.alias] as const,
+        ),
+      )
+    : undefined;
+  const remapVisibleOrderExpr = (expr: Expression, isTopLevel: boolean): Expression => {
+    if (visibleAliasMap === undefined) return expr;
+    if (expr.kind === "column") {
+      if (isTopLevel && !isResolvedOrderTarget(expr)) {
+        const colParts = columnExprParts(expr);
+        if (colParts !== undefined && colParts.qualifier === undefined) {
+          const indices = aliasIndices.get(colParts.column);
+          if (indices !== undefined && indices.length > 0) {
+            if (indices.length > 1) {
+              const firstItem = blockParts.select[indices[0] ?? 0];
+              if (firstItem !== undefined) {
+                const firstSig = sigOfNormalized(firstItem.expression);
+                const allSame = indices.every((idx) => {
+                  const candidateItem = blockParts.select[idx];
+                  return (
+                    candidateItem !== undefined &&
+                    sigOfNormalized(candidateItem.expression) === firstSig
+                  );
+                });
+                if (!allSame) {
+                  throw new TypeError(`ORDER BY "${colParts.column}" is ambiguous`);
+                }
+              }
+            }
+            const targetAlias = visibleInner[indices[0] ?? 0]?.alias;
+            if (targetAlias !== undefined && targetAlias !== expr.reference) {
+              const rewritten: Expression = { kind: "column", reference: targetAlias };
+              resolvedOrderTargets.add(rewritten);
+              return rewritten;
+            }
+            return expr;
+          }
+        }
+      }
+      const mapped = visibleAliasMap.get(expr.reference);
+      if (mapped !== undefined && mapped !== expr.reference) {
+        const rewritten: Expression = { kind: "column", reference: mapped };
+        if (isResolvedOrderTarget(expr)) resolvedOrderTargets.add(rewritten);
+        return rewritten;
+      }
+      return expr;
+    }
+    if (expr.kind === "subquery" || expr.kind === "exists") return expr;
+    return mapChildExpressions(expr, (child) => remapVisibleOrderExpr(child, false));
+  };
+  const unionOrderBy =
+    visibleAliasMap !== undefined
+      ? rewrittenOrderBy.map((order) => ({
+          ...order,
+          expression: remapVisibleOrderExpr(order.expression, true),
+        }))
+      : rewrittenOrderBy;
+  const memberSelectTemplate = [...visibleInner, ...hiddenOrderItems];
   const members = sets.map((set) => {
     const setSignatures = new Set(set.map(signatureOf));
+    const setNormalized = new Set(set.map(sigOfNormalized));
     /**
      * T433: GROUPING(a, b, ...) is a bitmask saying which of its arguments this grouping set
      * aggregated away — constant per member block, so it folds to a literal here rather than
@@ -14063,31 +17223,48 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
         let mask = 0;
         for (const argument of expression.arguments) {
           const signature = signatureOf(argument);
-          if (!universe.has(signature)) {
+          const normSig = sigOfNormalized(argument);
+          if (!universe.has(signature) && !universeNormalized.has(normSig)) {
             throw new TypeError("GROUPING arguments must appear in the GROUP BY clause");
           }
-          mask = mask * 2 + (setSignatures.has(signature) ? 0 : 1);
+          const inSet = setSignatures.has(signature) || setNormalized.has(normSig);
+          mask = mask * 2 + (inSet ? 0 : 1);
         }
-        // MIN over the constant, not the bare constant: the mask is the same either way, and
-        // being an aggregate keeps the member block grouped. A literal-only select list over
-        // the empty grouping set would otherwise degenerate into one row per input row.
-        return {
-          kind: "call",
-          name: "MIN",
-          arguments: [{ kind: "literal", value: mask }],
-        };
+        // Emit the bare integer constant mask rather than MIN(mask): MIN(mask) evaluates to
+        // NULL over empty input (`WHERE false`), whereas PostgreSQL returns the integer mask
+        // for the empty grouping set. Empty grouping sets without another aggregate stay
+        // grouped via the synthetic `HAVING COUNT(*) >= 0` predicate below.
+        const literal: Expression = { kind: "literal", value: mask };
+        groupingMaskLiterals.add(literal);
+        return literal;
       }
       return mapChildExpressions(expression, resolveGrouping);
     };
-    const select = blockParts.select
-      .map((item) => ({
-        alias: item.alias,
-        expression: resolveGrouping(item.expression),
-      }))
+    const select = memberSelectTemplate
+      .map((item) => {
+        const cloned = copyLowered(item.expression);
+        if (
+          setNormalized.size < universeNormalized.size &&
+          subqueryReferencesRolledUp(cloned, setNormalized)
+        ) {
+          throw new TypeError(
+            "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
+          );
+        }
+        return {
+          alias: item.alias,
+          expression: resolveGrouping(cloned),
+        };
+      })
       .map((item) => {
         if (hasAggregate(item.expression)) return item;
         const signature = signatureOf(item.expression);
-        if (setSignatures.has(signature) || expressionColumns(item.expression).length === 0) {
+        const normSig = sigOfNormalized(item.expression);
+        if (
+          setSignatures.has(signature) ||
+          setNormalized.has(normSig) ||
+          expressionColumns(item.expression).length === 0
+        ) {
           return item;
         }
         // A grouping expression this set aggregated away is NULL in every one of its groups.
@@ -14098,7 +17275,11 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
         const away = { count: 0 };
         const nullify = (expression: Expression): Expression => {
           const inner = signatureOf(expression);
-          if (universe.has(inner) && !setSignatures.has(inner)) {
+          const innerNorm = sigOfNormalized(expression);
+          if (
+            (universe.has(inner) && !setSignatures.has(inner)) ||
+            (universeNormalized.has(innerNorm) && !setNormalized.has(innerNorm))
+          ) {
             away.count += 1;
             const synth: Expression = {
               kind: "call",
@@ -14107,6 +17288,15 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
             };
             if (recordDeclaredTypes) rememberRewrite(5, synth);
             return synth;
+          }
+          if (expression.kind === "column" && ownership !== undefined) {
+            const colParts = columnExprParts(expression);
+            if (colParts !== undefined && colParts.qualifier === undefined) {
+              const coerced = ownership.mergedExprOf(colParts.column);
+              if (coerced !== undefined) {
+                return nullify(copyLowered(coerced));
+              }
+            }
           }
           return mapChildExpressions(expression, nullify);
         };
@@ -14119,25 +17309,56 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
           expression: wrapped,
         };
       });
+    const hasMemberAggregate =
+      select.some((item) => hasAggregate(item.expression)) ||
+      blockParts.having.some((p) => hasAggregate(p.left) || hasAggregate(p.right));
+    const memberHaving: Predicate[] =
+      set.length === 0 && !hasMemberAggregate
+        ? [
+            ...copyLowered(blockParts.having),
+            {
+              left: { kind: "call", name: "COUNT", arguments: [{ kind: "wildcard" }] },
+              operator: ">=",
+              right: { kind: "literal", value: 0 },
+            },
+          ]
+        : copyLowered(blockParts.having);
+    const memberOrderBy =
+      sets.length === 1
+        ? parts.orderBy.map((order) =>
+            containsGrouping(order.expression)
+              ? { ...order, expression: resolveGrouping(copyLowered(order.expression)) }
+              : order,
+          )
+        : [];
     return assembleSelectBlock(
       {
         ...blockParts,
-        sql: "(grouping set)",
+        sql: sets.length === 1 ? parts.sql : "(grouping set)",
         select,
+        having: memberHaving,
         groupBy: copyLowered(set),
-        orderBy: [],
+        orderBy: memberOrderBy,
+        ...(sets.length === 1
+          ? {
+              ...(limit === undefined ? {} : { limit }),
+              ...(offset === undefined ? {} : { offset }),
+              ...(limitParameter === undefined ? {} : { limitParameter }),
+              ...(offsetParameter === undefined ? {} : { offsetParameter }),
+            }
+          : {}),
       },
       nextSequence,
     );
   });
   const first = members[0];
   if (members.length === 1 && first !== undefined) return first;
-  return compoundSelectBlock(
+  const compound = compoundSelectBlock(
     parts.sql,
     members,
     members.slice(1).map(() => "union all" as const),
     {
-      orderBy: parts.orderBy,
+      orderBy: unionOrderBy,
       ...(limit === undefined ? {} : { limit }),
       ...(offset === undefined ? {} : { offset }),
       ...(limitParameter === undefined ? {} : { limitParameter }),
@@ -14145,6 +17366,18 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     },
     nextSequence,
   );
+  if (!needsVisibleProjection) return compound;
+  return {
+    ...compound,
+    select: blockParts.select.map((item, index) =>
+      rowSelectItem(item, {
+        expression: {
+          kind: "column",
+          reference: visibleInner[index]?.alias ?? item.alias,
+        } satisfies Expression,
+      }),
+    ),
+  };
 }
 
 /** Validates and assembles one select block, applying every parser desugar. */
@@ -14165,7 +17398,12 @@ function resolveOrderByOrdinals(
     if (item === undefined) {
       throw new TypeError(`ORDER BY ordinal is out of range: ${String(ordinal)}`);
     }
-    return { ...order, expression: { kind: "column" as const, reference: item.alias } };
+    const expression: Expression = { kind: "column", reference: item.alias };
+    resolvedOrderTargets.add(expression);
+    if (item.alias.includes(".")) {
+      rememberIdentifierSource(expression, [item.alias], [true]);
+    }
+    return { ...order, expression };
   });
 }
 
@@ -14204,32 +17442,47 @@ function resolveOrderQualifiers(
   return orderBy.map((order) => {
     const expression = order.expression;
     if (expression.kind !== "column") return order;
-    const separator = expression.reference.indexOf(".");
-    if (separator === -1) return order;
+    if (isResolvedOrderTarget(expression)) return order;
+    const exprParts = columnExprParts(expression);
+    if (exprParts?.qualifier === undefined) return order;
     // A selected column referenced exactly as written orders by that output column: a wildcard
     // expansion reads `p.name` but names the output `name`.
-    const exact = select.find(
-      (item) =>
-        item.expression.kind === "column" && item.expression.reference === expression.reference,
-    );
+    const exact = select.find((item) => {
+      if (item.expression.kind !== "column") return false;
+      const itemParts = columnExprParts(item.expression);
+      return (
+        itemParts !== undefined &&
+        itemParts.qualifier === exprParts.qualifier &&
+        itemParts.column === exprParts.column
+      );
+    });
     if (exact !== undefined) {
-      return exact.alias === expression.reference
-        ? order
-        : { ...order, expression: { kind: "column", reference: exact.alias } };
+      const rewritten: Expression = { kind: "column", reference: exact.alias };
+      resolvedOrderTargets.add(rewritten);
+      if (exact.alias.includes(".")) {
+        rememberIdentifierSource(rewritten, [exact.alias], [true]);
+      }
+      return { ...order, expression: rewritten };
     }
-    const qualifier = expression.reference.slice(0, separator);
-    const column = expression.reference.slice(separator + 1);
+    const qualifier = exprParts.qualifier;
+    const column = exprParts.column;
     if (natural || !sourceAliases.includes(qualifier)) return order;
     if (merged.has(column) && qualifier !== owner) return order;
-    const matches = select.filter(
-      (item) =>
-        item.expression.kind === "column" &&
-        !item.expression.reference.includes(".") &&
-        item.expression.reference === column,
-    );
+    const matches = select.filter((item) => {
+      if (item.expression.kind !== "column") return false;
+      const itemParts = columnExprParts(item.expression);
+      return (
+        itemParts !== undefined && itemParts.qualifier === undefined && itemParts.column === column
+      );
+    });
     const match = matches.length === 1 ? matches[0] : undefined;
     if (match === undefined) return order;
-    return { ...order, expression: { kind: "column", reference: match.alias } };
+    const rewritten: Expression = { kind: "column", reference: match.alias };
+    resolvedOrderTargets.add(rewritten);
+    if (match.alias.includes(".")) {
+      rememberIdentifierSource(rewritten, [match.alias], [true]);
+    }
+    return { ...order, expression: rewritten };
   });
 }
 
@@ -14264,11 +17517,17 @@ function resolveGroupByReferences(
       resolved.push(copyLowered(item.expression));
       continue;
     }
-    if (expression.kind !== "column" || expression.reference.includes(".")) {
+    if (expression.kind !== "column") {
       resolved.push(expression);
       continue;
     }
-    const aliased = select.filter((item) => item.alias === expression.reference);
+    const parts = columnExprParts(expression);
+    if (parts === undefined || parts.qualifier !== undefined) {
+      resolved.push(expression);
+      continue;
+    }
+    const colName = parts.column;
+    const aliased = select.filter((item) => item.alias === colName);
     const item = aliased.length === 1 ? aliased[0] : undefined;
     if (
       item === undefined ||
@@ -14276,12 +17535,13 @@ function resolveGroupByReferences(
       hasAggregate(item.expression) ||
       containsWindow(item.expression) ||
       // `SELECT region … GROUP BY region` names the same column either way.
-      (item.expression.kind === "column" && item.expression.reference === expression.reference)
+      (item.expression.kind === "column" &&
+        encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression))
     ) {
       resolved.push(expression);
       continue;
     }
-    const inputColumn = sourceHasColumn(expression.reference);
+    const inputColumn = sourceHasColumn(colName);
     if (inputColumn === undefined) return undefined;
     resolved.push(inputColumn ? expression : copyLowered(item.expression));
   }
@@ -14317,52 +17577,123 @@ function sourceColumnPresence(
  * when the block cannot tell: an outer reference, or an unqualified name across several sources
  * before the schemas are known. Returns the same object when nothing needed respelling.
  */
+function columnExprParts(
+  expression: Extract<Expression, { kind: "column" }>,
+): { qualifier?: string; column: string } | undefined {
+  const idSrc = identifierSource(expression);
+  if (idSrc !== undefined) {
+    const [first, second] = idSrc.parts;
+    if (idSrc.parts.length === 1 && first !== undefined) return { column: first };
+    if (idSrc.parts.length === 2 && first !== undefined && second !== undefined) {
+      return { qualifier: first, column: second };
+    }
+    return undefined;
+  }
+  const separator = expression.reference.indexOf(".");
+  if (separator === -1) return { column: expression.reference };
+  return {
+    qualifier: expression.reference.slice(0, separator),
+    column: expression.reference.slice(separator + 1),
+  };
+}
+
 function unifyGroupedReferences<
   T extends Pick<CompiledQuery, "select" | "groupBy" | "having" | "orderBy"> & {
     groupingSets?: Expression[][];
   },
->(block: T, resolve: (reference: string) => string | undefined): T {
+>(
+  block: T,
+  resolve: (expression: Extract<Expression, { kind: "column" }>) => string | undefined,
+): T {
   if (copyMeterActive() && block.groupingSets !== undefined)
     chargeSlotArrays([3 * (block.groupBy.length + groupingSetSlots(block.groupingSets))]);
-  const groupingReferences = [...block.groupBy, ...(block.groupingSets ?? []).flat()].flatMap(
-    (expression) => (expression.kind === "column" ? [expression.reference] : []),
-  );
-  if (groupingReferences.length === 0) return block;
+  const groupingColumns: Array<Extract<Expression, { kind: "column" }>> = [];
+  const collectGroupingColumns = (expression: Expression): void => {
+    if (expression.kind === "column") {
+      groupingColumns.push(expression);
+      return;
+    }
+    if (expression.kind === "subquery" || expression.kind === "exists") return;
+    if (expression.kind === "window") {
+      if (expression.argument !== undefined) collectGroupingColumns(expression.argument);
+      for (const p of expression.partitionBy) collectGroupingColumns(p);
+      for (const o of expression.orderBy) collectGroupingColumns(o.expression);
+      return;
+    }
+    for (const child of childExpressions(expression)) collectGroupingColumns(child);
+  };
+  for (const expression of block.groupBy) collectGroupingColumns(expression);
+  for (const set of block.groupingSets ?? []) {
+    for (const expression of set) collectGroupingColumns(expression);
+  }
+  if (groupingColumns.length === 0) return block;
   // Syntax alone says whether any reference could be another spelling of a grouped column:
   // one outside the GROUP BY spellings whose bare name a grouping reference shares. Nothing to
   // do is the common case, and it must not cost a schema lookup or a rebuilt tree.
-  const spelled = new Set(groupingReferences);
-  const bareNames = new Set(groupingReferences.map(bareColumnName));
-  const candidate = (expression: Expression): boolean =>
-    expressionColumns(expression).some(
-      (reference) => !spelled.has(reference) && bareNames.has(bareColumnName(reference)),
-    );
+  const spelled = new Set<string>();
+  const bareNames = new Set<string>();
+  let duplicateGroupBareName = false;
+  for (const col of groupingColumns) {
+    const id = encodeQueryIdentity(col);
+    const isNew = !spelled.has(id);
+    spelled.add(id);
+    const parts = columnExprParts(col);
+    const bare = parts?.column ?? bareColumnName(col.reference);
+    if (isNew && bareNames.has(bare)) duplicateGroupBareName = true;
+    bareNames.add(bare);
+  }
+  const candidate = (expression: Expression): boolean => {
+    if (expression.kind === "column") {
+      if (spelled.has(encodeQueryIdentity(expression))) return false;
+      if (rowFieldSource(expression) !== undefined) return true;
+      const parts = columnExprParts(expression);
+      return parts !== undefined && bareNames.has(parts.column);
+    }
+    if (expression.kind === "subquery" || expression.kind === "exists") return false;
+    if (expression.kind === "window") {
+      return (
+        (expression.argument !== undefined && candidate(expression.argument)) ||
+        expression.partitionBy.some(candidate) ||
+        expression.orderBy.some((order) => candidate(order.expression))
+      );
+    }
+    return childExpressions(expression).some(candidate);
+  };
   const aliases = new Set(block.select.map((item) => item.alias));
-  const orderCandidates = block.orderBy.filter(
-    (order) => !(order.expression.kind === "column" && aliases.has(order.expression.reference)),
-  );
+  const isOrderAlias = (expression: Expression): boolean => {
+    if (expression.kind !== "column") return false;
+    if (isResolvedOrderTarget(expression)) return true;
+    const parts = columnExprParts(expression);
+    return parts !== undefined && parts.qualifier === undefined && aliases.has(parts.column);
+  };
+  const orderCandidates = block.orderBy.filter((order) => !isOrderAlias(order.expression));
   if (
+    !duplicateGroupBareName &&
     !block.select.some((item) => candidate(item.expression)) &&
     !block.having.some((predicate) => candidate(predicate.left) || candidate(predicate.right)) &&
-    !orderCandidates.some((order) => candidate(order.expression)) &&
-    !groupingReferences.some((reference) => !spelled.has(reference))
+    !orderCandidates.some((order) => candidate(order.expression))
   ) {
     return block;
   }
-  const spellings = new Map<string, string>();
-  for (const reference of groupingReferences) {
-    const column = resolve(reference);
-    if (column !== undefined && !spellings.has(column)) spellings.set(column, reference);
+  const spellings = new Map<string, Extract<Expression, { kind: "column" }>>();
+  for (const col of groupingColumns) {
+    const column = resolve(col);
+    if (column !== undefined && !spellings.has(column)) spellings.set(column, col);
   }
   if (spellings.size === 0) return block;
   let respelled = 0;
   const respell = (expression: Expression): Expression => {
     if (expression.kind === "column") {
-      const column = resolve(expression.reference);
+      const column = resolve(expression);
       const spelling = column === undefined ? undefined : spellings.get(column);
-      if (spelling === undefined || spelling === expression.reference) return expression;
+      if (
+        spelling === undefined ||
+        encodeQueryIdentity(spelling) === encodeQueryIdentity(expression)
+      ) {
+        return expression;
+      }
       respelled += 1;
-      return { ...expression, reference: spelling };
+      return clonePlanTree(spelling);
     }
     if (expression.kind === "subquery" || expression.kind === "exists") return expression;
     if (expression.kind === "window") {
@@ -14381,11 +17712,23 @@ function unifyGroupedReferences<
       left: respell(predicate.left),
       right: respell(predicate.right),
     })),
-    orderBy: block.orderBy.map((order) =>
-      order.expression.kind === "column" && aliases.has(order.expression.reference)
-        ? order
-        : { ...order, expression: respell(order.expression) },
-    ),
+    orderBy: block.orderBy.map((order) => {
+      if (isOrderAlias(order.expression)) return order;
+      if (order.expression.kind === "column") {
+        const origParts = columnExprParts(order.expression);
+        if (origParts?.qualifier !== undefined) {
+          const column = resolve(order.expression);
+          const spelling = column === undefined ? undefined : spellings.get(column);
+          if (spelling !== undefined) {
+            const spellParts = columnExprParts(spelling);
+            if (spellParts?.qualifier === undefined && aliases.has(spellParts?.column ?? "")) {
+              return order;
+            }
+          }
+        }
+      }
+      return { ...order, expression: respell(order.expression) };
+    }),
     ...(block.groupingSets === undefined
       ? {}
       : { groupingSets: chargedSets(block.groupingSets).map((set) => set.map(respell)) }),
@@ -14404,13 +17747,25 @@ function bareColumnName(reference: string): string {
  * for unifyPlanGroupedReferences at an execution entry, where the schemas say which source an
  * unqualified name belongs to.
  */
-function unifyBlockGroupedReferences(parts: SelectBlockParts): SelectBlockParts {
-  if (parts.joins.length > 0 || isNoFromSource(parts.base)) return parts;
-  const alias = parts.base.alias;
-  return unifyGroupedReferences(parts, (reference) => {
-    const separator = reference.indexOf(".");
-    if (separator === -1) return `${alias}.${reference}`;
-    return reference.slice(0, separator) === alias ? reference : undefined;
+function unifyBlockGroupedReferences(
+  parts: SelectBlockParts,
+  columnsOf?: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
+): SelectBlockParts {
+  const ownership = sourceColumnOwnership(parts.base, parts.joins, columnsOf, columnTypeOf);
+  if (ownership === undefined) return parts;
+  const sources = [parts.base, ...parts.joins];
+  const sourceAliases = new Set(sources.map((source) => source.alias));
+  return unifyGroupedReferences(parts, (expression) => {
+    const colParts = columnExprParts(expression);
+    if (colParts === undefined) return undefined;
+    if (colParts.qualifier !== undefined) {
+      return sourceAliases.has(colParts.qualifier)
+        ? `${colParts.qualifier}\0${colParts.column}`
+        : undefined;
+    }
+    const owner = ownership.ownerOf(colParts.column);
+    return owner === undefined ? undefined : `${owner}\0${colParts.column}`;
   });
 }
 
@@ -14421,27 +17776,42 @@ function unifyBlockGroupedReferences(parts: SelectBlockParts): SelectBlockParts 
 export function unifyPlanGroupedReferences(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
   if (plan.joins.length === 0 || plan.groupBy.length === 0) return plan;
   const sources = [plan.base, ...plan.joins];
   const aliases = new Set(sources.map((source) => source.alias));
-  let columnsBySource: Map<string, ReadonlySet<string>> | undefined;
-  return unifyGroupedReferences(plan, (reference) => {
-    const separator = reference.indexOf(".");
-    if (separator !== -1) return aliases.has(reference.slice(0, separator)) ? reference : undefined;
+  let columnsBySource: Map<string, readonly string[]> | undefined;
+  let ownership: SourceColumnOwnership | undefined;
+  let ownershipLoaded = false;
+  const loadColumns = (): Map<string, readonly string[]> => {
     columnsBySource ??= new Map(
-      sources.map((source) => [
-        source.alias,
-        new Set(sourceWildcardColumns(source, columnsOf) ?? []),
-      ]),
+      sources.map((source) => [source.alias, sourceEffectiveColumns(source, columnsOf) ?? []]),
     );
-    let owner: string | undefined;
-    for (const [alias, columns] of columnsBySource) {
-      if (!columns.has(reference)) continue;
-      if (owner !== undefined) return undefined;
-      owner = alias;
+    return columnsBySource;
+  };
+  const loadOwnership = (): SourceColumnOwnership | undefined => {
+    if (!ownershipLoaded) {
+      ownership = sourceColumnOwnership(plan.base, plan.joins, columnsOf, columnTypeOf);
+      ownershipLoaded = true;
     }
-    return owner === undefined ? undefined : `${owner}.${reference}`;
+    return ownership;
+  };
+  return unifyGroupedReferences(plan, (expression) => {
+    const field = rowFieldSource(expression);
+    if (field !== undefined) {
+      const colName = loadColumns().get(field.qualifier)?.[field.ordinal];
+      return colName === undefined ? undefined : `${field.qualifier}\0${colName}`;
+    }
+    const colParts = columnExprParts(expression);
+    if (colParts === undefined) return undefined;
+    if (colParts.qualifier !== undefined) {
+      return aliases.has(colParts.qualifier)
+        ? `${colParts.qualifier}\0${colParts.column}`
+        : undefined;
+    }
+    const owner = loadOwnership()?.ownerOf(colParts.column);
+    return owner === undefined ? undefined : `${owner}\0${colParts.column}`;
   });
 }
 
@@ -14808,6 +18178,7 @@ function lowerSelectBlock(
   parts: SelectBlockParts,
   nextSequence: () => number,
   columnsOf: ((tableName: string) => readonly string[] | undefined) | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
   if (parts.select.some((item) => item.expression.kind === "wildcard")) {
     // A wildcard's width and names come from source schemas, but ordinals, hidden ORDER BY
@@ -14838,22 +18209,187 @@ function lowerSelectBlock(
       groupByResolved: true,
     };
   }
+  if (parts.orderByOrdinalsResolved !== true) {
+    parts = {
+      ...parts,
+      orderBy: resolveOrderByOrdinals(parts.orderBy, parts.select),
+      orderByOrdinalsResolved: true,
+    };
+  }
   parts = {
     ...parts,
-    orderBy: resolveOrderQualifiers(
-      resolveOrderByOrdinals(parts.orderBy, parts.select),
-      parts.select,
-      parts.base,
-      parts.joins,
-    ),
+    orderBy: resolveOrderQualifiers(parts.orderBy, parts.select, parts.base, parts.joins),
   };
-  parts = unifyBlockGroupedReferences(parts);
+  if (
+    recordDeclaredTypes &&
+    columnsOf === undefined &&
+    parts.groupingSets !== undefined &&
+    parts.groupingSets.length > 0 &&
+    parts.joins.some((join) => join.using !== undefined || join.natural === true)
+  ) {
+    return pendingSelectBlock(parts);
+  }
+  parts = unifyBlockGroupedReferences(parts, columnsOf, columnTypeOf);
   // Typed lowering has a native FULL join; only the shipped execution path needs its UNION desugar.
   if (!recordDeclaredTypes && parts.joins.some((join) => join.full === true)) {
     return desugarFullJoin(parts, nextSequence);
   }
   if (parts.groupingSets !== undefined && parts.groupingSets.length > 0) {
-    return desugarGroupingSets(parts, nextSequence);
+    const sources = [parts.base, ...parts.joins];
+    const sourceAliases = new Set(sources.map((source) => source.alias));
+    const ownership = sourceColumnOwnership(parts.base, parts.joins, columnsOf, columnTypeOf);
+    if (columnsOf === undefined && parts.joins.length > 0 && ownership === undefined) {
+      return pendingSelectBlock(parts);
+    }
+    const sourceByAlias = new Map(sources.map((source) => [source.alias, source]));
+    const selectAliases = new Set(
+      parts.select
+        .filter((item) => !isAnonymousExpressionItem(item))
+        .map((item) => {
+          const sep = item.alias.indexOf(NUL);
+          return sep > 0 ? item.alias.slice(0, sep) : item.alias;
+        }),
+    );
+    const lookupCols = columnsOf ?? ((): undefined => undefined);
+    if (columnsOf === undefined && parts.groupingSets.length > 1) {
+      const subBlockNeedsSchema = (sub: CompiledQuery): boolean => {
+        for (const s of [sub.base, ...sub.joins]) {
+          if (s.columnAliases === undefined && sourceWildcardColumns(s, lookupCols) === undefined) {
+            return true;
+          }
+          if (s.derived !== undefined && subBlockNeedsSchema(s.derived)) return true;
+          if (s.union?.blocks.some(subBlockNeedsSchema) === true) return true;
+          if (s.windowed !== undefined && subBlockNeedsSchema(s.windowed.block)) return true;
+          if (
+            s.recursive !== undefined &&
+            (subBlockNeedsSchema(s.recursive.base) || subBlockNeedsSchema(s.recursive.step))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      const exprNeedsSubquerySchema = (expr: Expression): boolean => {
+        if (expr.kind === "subquery" || expr.kind === "exists") {
+          return subBlockNeedsSchema(expr.block);
+        }
+        return childExpressions(expr).some(exprNeedsSubquerySchema);
+      };
+      if (parts.select.some((item) => exprNeedsSubquerySchema(item.expression))) {
+        return pendingSelectBlock(parts);
+      }
+    }
+    // PostgreSQL analyzes GROUP BY before ORDER BY: an ambiguous unqualified column in
+    // GROUPING SETS / ROLLUP / CUBE must raise 42702 before ORDER BY checks raise 42803.
+    if (ownership !== undefined && ownership.ambiguous.size > 0) {
+      const checkGroupingAmbiguous = (expr: Expression): void => {
+        if (expr.kind === "column") {
+          const colParts = columnExprParts(expr);
+          if (
+            colParts !== undefined &&
+            colParts.qualifier === undefined &&
+            ownership.ambiguous.has(colParts.column)
+          ) {
+            throw new TypeError(`column reference "${colParts.column}" is ambiguous`);
+          }
+          return;
+        }
+        if (expr.kind === "subquery" || expr.kind === "exists") return;
+        for (const child of childExpressions(expr)) checkGroupingAmbiguous(child);
+      };
+      for (const expr of parts.groupingSets.flat()) checkGroupingAmbiguous(expr);
+    }
+    const universe = new Set<string>();
+    for (const expr of parts.groupingSets.flat()) {
+      universe.add(encodeQueryIdentity(expr));
+      const stripped = stripC11NumericCasts(expr);
+      if (stripped !== expr) universe.add(encodeQueryIdentity(stripped));
+      if (ownership !== undefined) {
+        universe.add(
+          encodeQueryIdentity(normalizeBlockGroupingExpr(expr, ownership, sourceAliases)),
+        );
+      }
+    }
+    const checkOrderExpr = (expr: Expression, isTopLevel: boolean): "ok" | "defer" => {
+      if (isAggregateCall(expr)) return "ok";
+      const stripped = stripC11NumericCasts(expr);
+      if (
+        universe.has(encodeQueryIdentity(expr)) ||
+        (stripped !== expr && universe.has(encodeQueryIdentity(stripped))) ||
+        (ownership !== undefined &&
+          universe.has(
+            encodeQueryIdentity(normalizeBlockGroupingExpr(expr, ownership, sourceAliases)),
+          ))
+      ) {
+        return "ok";
+      }
+      if (expr.kind === "column") {
+        if (isResolvedOrderTarget(expr)) return "ok";
+        const colParts = columnExprParts(expr);
+        if (colParts === undefined) return "ok";
+        if (colParts.qualifier === undefined) {
+          if (isTopLevel && selectAliases.has(colParts.column)) return "ok";
+          const coerced = ownership?.mergedExprOf(colParts.column);
+          if (coerced !== undefined) {
+            return checkOrderExpr(coerced, false);
+          }
+          if (ownership !== undefined) {
+            if (ownership.ambiguous.has(colParts.column)) {
+              throw new TypeError(`column reference "${colParts.column}" is ambiguous`);
+            }
+            if (ownership.known.has(colParts.column)) {
+              throw new TypeError(`Selected column must appear in GROUP BY: ${colParts.column}`);
+            }
+            if (!ownership.allKnown) return "defer";
+            throw new TypeError(`column "${colParts.column}" does not exist`);
+          }
+          let hasUnknown = false;
+          let exists = false;
+          for (const source of sources) {
+            const cols = sourceEffectiveColumns(source, lookupCols);
+            if (cols === undefined) hasUnknown = true;
+            else if (
+              cols.some(
+                (c) => (c.includes(NUL) ? c.slice(0, c.indexOf(NUL)) : c) === colParts.column,
+              )
+            ) {
+              exists = true;
+            }
+          }
+          if (!exists && hasUnknown) return "defer";
+          if (!exists) throw new TypeError(`column "${colParts.column}" does not exist`);
+          throw new TypeError(`Selected column must appear in GROUP BY: ${colParts.column}`);
+        }
+        const source = sourceByAlias.get(colParts.qualifier);
+        if (source === undefined) return "ok";
+        const cols = sourceEffectiveColumns(source, lookupCols);
+        if (cols === undefined) return "defer";
+        let matchCount = 0;
+        for (const col of cols) {
+          const sep = col.indexOf(NUL);
+          const name = sep > 0 ? col.slice(0, sep) : col;
+          if (name === colParts.column) matchCount += 1;
+        }
+        if (matchCount === 0) {
+          throw new TypeError(`column ${colParts.qualifier}.${colParts.column} does not exist`);
+        }
+        if (matchCount > 1) {
+          throw new TypeError(`column reference "${colParts.column}" is ambiguous`);
+        }
+        throw new TypeError(`Selected column must appear in GROUP BY: ${expr.reference}`);
+      }
+      if (expr.kind === "subquery" || expr.kind === "exists") return "ok";
+      for (const child of childExpressions(expr)) {
+        if (checkOrderExpr(child, false) === "defer") return "defer";
+      }
+      return "ok";
+    };
+    for (const order of parts.orderBy) {
+      if (checkOrderExpr(order.expression, true) === "defer") {
+        return pendingSelectBlock(parts);
+      }
+    }
+    return desugarGroupingSets(parts, nextSequence, columnsOf, columnTypeOf);
   }
   if (parts.select.some((item) => containsGrouping(item.expression))) {
     // Only the grouping-sets desugar can answer GROUPING, and it has already run above.
@@ -14919,7 +18455,9 @@ function lowerSelectBlock(
   }
   if (having.length > 0) {
     const grouped =
-      parts.groupBy.length > 0 || select.some((item) => hasAggregate(item.expression));
+      parts.groupBy.length > 0 ||
+      select.some((item) => hasAggregate(item.expression)) ||
+      having.some((predicate) => hasAggregate(predicate.left) || hasAggregate(predicate.right));
     if (!grouped) throw new TypeError("HAVING requires GROUP BY or aggregate functions");
     // Whether each HAVING side is grouped is checked with the select list once the catalog
     // is known (validateGrouping): a primary key in GROUP BY makes its row's other columns
@@ -15024,7 +18562,11 @@ function expandDistinctWildcard(
  * the parser records the names and this pass — one per execution entry — applies them.
  */
 /** Whether any block of the plan reads a table accepted by the supplied catalog predicate. */
-export function planReadsTable(plan: CompiledQuery, matches: (name: string) => boolean): boolean {
+export function planReadsTable(
+  plan: CompiledQuery,
+  matches: (name: string) => boolean,
+  includeExpressions = true,
+): boolean {
   if (
     [plan.base, ...plan.joins].some(
       (source) =>
@@ -15034,11 +18576,22 @@ export function planReadsTable(plan: CompiledQuery, matches: (name: string) => b
     )
   )
     return true;
-  let nested = false;
+  const state = { nested: false };
   forEachNestedBlock(plan, (inner) => {
-    nested ||= planReadsTable(inner, matches);
+    if (!state.nested && planReadsTable(inner, matches, includeExpressions)) state.nested = true;
   });
-  return nested;
+  if (includeExpressions && !state.nested) {
+    const visitExpr = (expr: Expression): void => {
+      if (state.nested) return;
+      if (expr.kind === "subquery" || expr.kind === "exists") {
+        if (planReadsTable(expr.block, matches, true)) state.nested = true;
+        return;
+      }
+      forEachChildExpression(expr, visitExpr);
+    };
+    forEachBlockExpression(plan, visitExpr);
+  }
+  return state.nested;
 }
 
 function catalogSource(source: TableSource): boolean {
@@ -15053,8 +18606,12 @@ function catalogSource(source: TableSource): boolean {
 }
 
 /** Whether any block of the plan reads a table name the catalog answers with a view. */
-export function planReadsViews(plan: CompiledQuery, isView: (name: string) => boolean): boolean {
-  return planReadsTable(plan, isView);
+export function planReadsViews(
+  plan: CompiledQuery,
+  isView: (name: string) => boolean,
+  includeExpressions = true,
+): boolean {
+  return planReadsTable(plan, isView, includeExpressions);
 }
 
 /**
@@ -15067,9 +18624,10 @@ export function expandViewSources(
   plan: CompiledQuery,
   viewFor: (tableName: string) => CompiledQuery | undefined,
   maxDepth = 16,
+  expandExpressions = true,
 ): CompiledQuery {
   const isView = (name: string): boolean => viewFor(name) !== undefined;
-  if (!planReadsViews(plan, isView)) return plan;
+  if (!planReadsViews(plan, isView, expandExpressions)) return plan;
   let sequence = 0;
   const nextSequence = (): number => {
     sequence += 1;
@@ -15091,10 +18649,75 @@ export function expandViewSources(
     forEachNestedBlock(block, (inner) => {
       expandBlock(inner, depth);
     });
+    if (expandExpressions) {
+      const visitExpr = (expr: Expression): void => {
+        if (expr.kind === "subquery" || expr.kind === "exists") {
+          expandBlock(expr.block, depth);
+          return;
+        }
+        forEachChildExpression(expr, visitExpr);
+      };
+      forEachBlockExpression(block, visitExpr);
+    }
   };
   const resolved = clonePlanRoot(plan);
   expandBlock(resolved, 0);
   return resolved;
+}
+
+function knownPlanningBoolean(node: Expression): boolean | null | undefined {
+  if (node.kind === "literal") {
+    if (node.value === null) return null;
+    if (typeof node.value === "boolean") return node.value;
+    return undefined;
+  }
+  if (node.kind === "not") {
+    const inner = knownPlanningBoolean(node.operand);
+    return inner === undefined || inner === null ? inner : !inner;
+  }
+  if (node.kind === "logical") {
+    const left = knownPlanningBoolean(node.left);
+    if (node.operator === "and") {
+      if (left === false) return false;
+      const right = knownPlanningBoolean(node.right);
+      if (right === false) return false;
+      if (left === undefined || right === undefined) return undefined;
+      return left === true && right === true ? true : null;
+    }
+    if (left === true) return true;
+    const right = knownPlanningBoolean(node.right);
+    if (right === true) return true;
+    if (left === undefined || right === undefined) return undefined;
+    return left === false && right === false ? false : null;
+  }
+  if (node.kind === "condition") {
+    const op = node.operator;
+    if (op === "IS TRUE") return knownPlanningBoolean(node.left);
+    if (node.left.kind !== "literal") return undefined;
+    const lv = node.left.value;
+    if (typeof lv === "number" && !Number.isSafeInteger(lv)) return undefined;
+    if (op === "IS NULL") return lv === null;
+    if (op === "IS NOT NULL") return lv !== null;
+    if (node.right.kind !== "literal") return undefined;
+    const rv = node.right.value;
+    if (typeof rv === "number" && !Number.isSafeInteger(rv)) return undefined;
+    if (op === "IS NOT DISTINCT FROM") return lv === rv;
+    if (op === "IS DISTINCT FROM") return lv !== rv;
+    if (lv === null || rv === null) return null;
+    if (
+      typeof lv !== typeof rv ||
+      (typeof lv !== "number" && typeof lv !== "string" && typeof lv !== "boolean")
+    )
+      return undefined;
+    if (op === "=") return lv === rv;
+    if (op === "!=" || op === "<>") return lv !== rv;
+    if (op === "<") return lv < rv;
+    if (op === "<=") return lv <= rv;
+    if (op === ">") return lv > rv;
+    if (op === ">=") return lv >= rv;
+    return undefined;
+  }
+  return undefined;
 }
 
 /** Admission inspects planned expression subqueries too; it never executes these bodies.
@@ -15110,19 +18733,7 @@ export function expandRowLockCteViews(
     else if (node.kind === "case") {
       for (const branch of node.branches) {
         expression(branch.when);
-        let known: boolean | null | undefined;
-        try {
-          known = evaluateBooleanExpression(branch.when, (value) => {
-            if (
-              value.kind !== "literal" ||
-              (typeof value.value === "number" && !Number.isSafeInteger(value.value))
-            )
-              throw new TypeError("not a known planning constant");
-            return value.value;
-          });
-        } catch {
-          /* Keep every arm when the condition is not a known constant. */
-        }
+        const known = knownPlanningBoolean(branch.when);
         if (known === false || known === null) continue;
         expression(branch.then);
         if (known === true) return;
@@ -15137,7 +18748,7 @@ export function expandRowLockCteViews(
   };
   const block = (query: CompiledQuery): void => {
     lock = strongestRowLock([lock, query.rowLocking]);
-    if (viewFor !== undefined) expandViewSources(query, viewFor);
+    if (viewFor !== undefined) expandViewSources(query, viewFor, 16, false);
     forEachNestedBlock(query, block);
     forEachBlockExpression(query, expression);
   };
@@ -15220,24 +18831,38 @@ function sourceWildcardColumns(
     source.derived?.base.union !== undefined &&
     source.derived.select[0]?.expression.kind === "wildcard"
   ) {
-    return source.derived.base.union.blocks[0]?.select
-      .map((item) => item.alias)
-      .filter((name) => !isMinted(name));
+    const firstSelect = source.derived.base.union.blocks[0]?.select;
+    if (
+      firstSelect === undefined ||
+      firstSelect.some((item) => item.expression.kind === "wildcard")
+    )
+      return undefined;
+    return firstSelect.map((item) => item.alias).filter((name) => !isMinted(name));
   }
-  if (source.derived !== undefined)
+  if (source.derived !== undefined) {
+    if (source.derived.select.some((item) => item.expression.kind === "wildcard")) return undefined;
     return source.derived.select.map((item) => item.alias).filter((name) => !isMinted(name));
+  }
   if (source.union !== undefined) {
-    return source.union.blocks[0]?.select
-      .map((item) => item.alias)
-      .filter((name) => !isMinted(name));
+    const firstSelect = source.union.blocks[0]?.select;
+    if (
+      firstSelect === undefined ||
+      firstSelect.some((item) => item.expression.kind === "wildcard")
+    )
+      return undefined;
+    return firstSelect.map((item) => item.alias).filter((name) => !isMinted(name));
   }
   if (source.windowed !== undefined) {
+    if (source.windowed.block.select.some((item) => item.expression.kind === "wildcard"))
+      return undefined;
     return [
       ...source.windowed.block.select.map((item) => item.alias),
       ...source.windowed.windows.map((window) => window.alias),
     ].filter((name) => !isMinted(name));
   }
   if (source.recursive !== undefined) {
+    if (source.recursive.base.select.some((item) => item.expression.kind === "wildcard"))
+      return undefined;
     return source.recursive.base.select.map((item) => item.alias).filter((name) => !isMinted(name));
   }
   return columnsOf(source.table)?.filter((name) => !isMinted(name));
@@ -15250,6 +18875,11 @@ function rowSelectItem(
   renamed?: string,
 ): SelectItem {
   const mapped = { ...item, ...changes };
+  if (renamed === undefined) {
+    if (anonymousExpressionItems.has(item)) anonymousExpressionItems.add(mapped);
+    const originalAlias = orderVisibleAliases.get(item);
+    if (originalAlias !== undefined) orderVisibleAliases.set(mapped, originalAlias);
+  }
   if (!recordDeclaredTypes) return mapped;
   const name = renamed ?? rowOutputName(item) ?? rowOutputName(item.expression);
   if (name !== undefined) {
@@ -15295,6 +18925,19 @@ function rowWildcardItem(
   }
   const item = { expression, alias };
   if (recordDeclaredTypes) rememberRowOutputName(item, rowOutputName(expression) ?? alias);
+  if (source.columnAliases === undefined) {
+    const srcSelect =
+      source.union !== undefined
+        ? setOutputSelect(source.union.blocks[0])
+        : source.derived !== undefined
+          ? setOutputSelect(source.derived)
+          : source.windowed?.block.select;
+    const srcVisible = srcSelect?.filter((entry) => !isMinted(entry.alias));
+    const srcItem = srcVisible?.[ordinal];
+    if (srcItem !== undefined && anonymousExpressionItems.has(srcItem)) {
+      anonymousExpressionItems.add(item);
+    }
+  }
   return item;
 }
 
@@ -15331,6 +18974,30 @@ export function planHasPendingSelectShapes(plan: CompiledQuery): boolean {
 export function bindPendingSelectShapes(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
+): CompiledQuery {
+  return bindPendingSelectShapesInternal(plan, columnsOf, optimizePlan);
+}
+
+/** Native 1.0 wildcard-binding entry (uses `optimizeNativePlan` to avoid 0.x constant folding). */
+export function bindNativePendingSelectShapes(
+  plan: CompiledQuery,
+  columnsOf: (tableName: string) => readonly string[] | undefined,
+  options?: OptimizeOptions,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
+): CompiledQuery {
+  return bindPendingSelectShapesInternal(
+    plan,
+    columnsOf,
+    (next) => optimizeNativePlan(next, options),
+    columnTypeOf,
+  );
+}
+
+function bindPendingSelectShapesInternal(
+  plan: CompiledQuery,
+  columnsOf: (tableName: string) => readonly string[] | undefined,
+  optimize: (plan: CompiledQuery) => CompiledQuery,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
   if (!planHasPendingSelectShapes(plan)) return plan;
   const bound = clonePlanRoot(plan);
@@ -15398,6 +19065,8 @@ export function bindPendingSelectShapes(
     const merged = mergedWildcardColumns(
       block,
       (source) => source.columnAliases ?? sourceWildcardColumns(source, columnsOf),
+      columnsOf,
+      columnTypeOf,
     );
     if (merged !== undefined) return mergedWildcardSelect(block, merged, shaped, columnsOf);
     // Wildcard outputs keep their bare column names, as PostgreSQL returns them; only a name
@@ -15438,6 +19107,7 @@ export function bindPendingSelectShapes(
 
   const carryPlanFlags = (from: CompiledQuery, to: CompiledQuery): void => {
     if (recordDeclaredTypes) copyCatalogDeclarations(from, to);
+    copyLateralColumnAliases(from, to);
     for (const key of [
       "parameterCount",
       "usesStatementDatetime",
@@ -15482,6 +19152,7 @@ export function bindPendingSelectShapes(
         },
         nextSequence,
         columnsOf,
+        columnTypeOf,
       );
       carryPlanFlags(block, lowered);
     }
@@ -15502,7 +19173,7 @@ export function bindPendingSelectShapes(
   }
 
   const lowered = bindBlock(bound);
-  return preserveUnoptimizedShape ? lowered : optimizePlan(lowered);
+  return preserveUnoptimizedShape ? lowered : optimize(lowered);
 }
 
 /** Whether any block of the plan still carries an unresolved NATURAL join marker. */
@@ -15538,7 +19209,11 @@ export function expandNaturalJoins(
       };
       // One prefix per NATURAL join: quadratic in the join count, so metered first.
       if (copyMeterActive()) chargeSlotArrays([index + 1]);
-      const preceding = sources.slice(0, index + 1);
+      const leftAliases = joinLeftAliasesOf(join);
+      const preceding =
+        leftAliases === undefined
+          ? sources.slice(0, index + 1)
+          : sources.slice(0, index + 1).filter((source) => leftAliases.includes(source.alias));
       const shared: Array<{ left: string; name: string }> = [];
       for (const name of columnsFor(join)) {
         const owner = preceding.find((source) => columnsFor(source).includes(name));
@@ -15554,8 +19229,8 @@ export function expandNaturalJoins(
       const conditions = shared.map<Expression>(({ left, name }) => ({
         kind: "condition",
         operator: "=",
-        left: { kind: "column", reference: `${left}.${name}` },
-        right: { kind: "column", reference: `${join.alias}.${name}` },
+        left: qualifiedColumnExpr(left, name),
+        right: qualifiedColumnExpr(join.alias, name),
       }));
       const [first] = conditions;
       if (conditions.length === 1 && first?.kind === "condition") {
@@ -15608,10 +19283,12 @@ export function expandSourceColumnAliases(
       sql: "(column aliases)",
       base: inner,
       joins: [],
-      select: names.map((name, index) => ({
-        expression: { kind: "column" as const, reference: columns[index] ?? name },
-        alias: name,
-      })),
+      select: names.map((name, index) => {
+        const col = columns[index] ?? name;
+        const expression: Expression = { kind: "column", reference: col };
+        if (col.includes(".")) rememberIdentifierSource(expression, [col], [true]);
+        return { expression, alias: name };
+      }),
       predicates: [],
       groupBy: [],
       having: [],
@@ -15691,7 +19368,12 @@ function expandQualifiedWildcards(
  */
 function mergedWildcardSelect(
   block: CompiledQuery,
-  merged: ReadonlyArray<{ name: string; reference: string; qualifier?: string }>,
+  merged: ReadonlyArray<{
+    name: string;
+    reference: string;
+    qualifier?: string;
+    expr?: Expression;
+  }>,
   shaped: ReadonlyArray<{ source: TableSource; columns: readonly string[] | undefined }>,
   columnsOf: (tableName: string) => readonly string[] | undefined,
 ): SelectItem[] {
@@ -15711,7 +19393,12 @@ function mergedWildcardSelect(
     if (selected.length === 0) throw new TypeError(`Unknown table for ${table}.*: ${table}`);
     return selected.flatMap(({ source, columns }) =>
       (columns ?? []).map((name) => ({
-        column: { name, reference: `${source.alias}.${name}`, qualifier: source.alias },
+        column: {
+          name,
+          reference: `${source.alias}.${name}`,
+          qualifier: source.alias,
+          ...(recordDeclaredTypes ? { expr: qualifiedColumnExpr(source.alias, name) } : {}),
+        },
       })),
     );
   });
@@ -15724,8 +19411,12 @@ function mergedWildcardSelect(
   const items = expanded.flat().map((entry): SelectItem => {
     if ("item" in entry) return entry.item;
     const { name, reference, qualifier } = entry.column;
+    const expr = "expr" in entry.column ? entry.column.expr : undefined;
     const item: SelectItem = {
-      expression: { kind: "column", reference },
+      expression:
+        recordDeclaredTypes && expr !== undefined
+          ? copyLowered(expr)
+          : { kind: "column", reference },
       alias:
         (contributed.get(name) ?? 0) > 1
           ? qualifier === undefined
@@ -15808,17 +19499,55 @@ export function compoundSelectBlock(
  * its source that it does not return, and hiding it is how this engine keeps the value
  * available to the sort without returning it.
  */
+const deferredDistinctOrderErrors = new WeakSet();
+
+export function hasDeferredDistinctOrderError(block: CompiledQuery): boolean {
+  return deferredDistinctOrderErrors.has(block);
+}
+
 function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts): boolean {
   if (expression.kind !== "column") return true;
   if (parts.select.some((item) => item.expression.kind === "wildcard")) return false;
+  if (isResolvedOrderTarget(expression)) return false;
   const reference = expression.reference;
+  if (isMinted(reference)) {
+    return !parts.select.some((item) => item.alias === reference);
+  }
+  const idSource = identifierSource(expression);
+  const isUnqualified =
+    idSource !== undefined ? idSource.parts.length === 1 : !reference.includes(".");
   // An output alias answers only an unqualified name: `ORDER BY c.id` under
   // `SELECT o.id, c.name` sorts by c's column, not by the output named `id` (PostgreSQL).
-  return !parts.select.some(
-    (item) =>
-      item.alias === reference ||
-      (item.expression.kind === "column" && item.expression.reference === reference),
-  );
+  return !parts.select.some((item) => {
+    if (isUnqualified) {
+      if (isAnonymousExpressionItem(item)) return false;
+      const original = orderVisibleAliases.get(item);
+      if (original !== undefined) return original === reference;
+      const sep = item.alias.indexOf(NUL);
+      const base = sep > 0 ? item.alias.slice(0, sep) : item.alias;
+      return base === reference;
+    }
+    return (
+      item.expression.kind === "column" &&
+      identifierSource(item.expression)?.parts.length !== 1 &&
+      item.expression.reference === reference
+    );
+  });
+}
+
+/**
+ * Structural expression signature that preserves single-part vs qualified `identifierSource`
+ * distinctions (e.g. quoted column `"b.v"` vs qualified `b.v`).
+ */
+export function expressionSignatureWithIdentifiers(expression: Expression): string {
+  const id = encodeQueryIdentity(expression);
+  if (expression.kind === "column") {
+    const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
+    return `${id}${NUL}id:${parts.join(NUL)}`;
+  }
+  const children = childExpressions(expression);
+  if (children.length === 0) return id;
+  return `${id}${NUL}[${children.map(expressionSignatureWithIdentifiers).join(",")}]`;
 }
 
 function assembleOrderByExpressionBlock(
@@ -15830,28 +19559,34 @@ function assembleOrderByExpressionBlock(
       "ORDER BY expressions require a named select list; SELECT * orders by column names only",
     );
   }
-  if (parts.distinct) {
-    throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
-  }
   for (const order of parts.orderBy) {
     if (!orderNeedsHiddenColumn(order.expression, parts)) continue;
     // A bare literal is almost always a SQL ordinal (ORDER BY 2); sorting by a constant would
     // silently do nothing. Valid ordinals have already resolved; a remaining literal is invalid.
-    if (order.expression.kind === "literal") {
+    if (order.expression.kind === "literal" && !groupingMaskLiterals.has(order.expression)) {
       throw new TypeError("ORDER BY position is outside the select list");
     }
   }
-  const selectSignatures = new Map(
-    parts.select.map((item) => [encodeQueryIdentity(item.expression), item.alias] as const),
-  );
+  const selectSignatures = new Map<string, string>();
+  for (const item of parts.select) {
+    const sig = expressionSignatureWithIdentifiers(item.expression);
+    if (!selectSignatures.has(sig)) selectSignatures.set(sig, item.alias);
+  }
   const hiddenItems: SelectItem[] = [];
   const rewrittenOrder = parts.orderBy.map((order) => {
     if (!orderNeedsHiddenColumn(order.expression, parts)) return order;
-    const existingAlias = selectSignatures.get(encodeQueryIdentity(order.expression));
+    const existingAlias = selectSignatures.get(
+      expressionSignatureWithIdentifiers(order.expression),
+    );
     if (existingAlias !== undefined) {
+      const rewritten: Expression = { kind: "column", reference: existingAlias };
+      resolvedOrderTargets.add(rewritten);
+      if (existingAlias.includes(".")) {
+        rememberIdentifierSource(rewritten, [existingAlias], [true]);
+      }
       return {
         ...order,
-        expression: { kind: "column", reference: existingAlias } satisfies Expression,
+        expression: rewritten,
       };
     }
     const alias = mint("order", hiddenItems.length + 1);
@@ -15865,28 +19600,67 @@ function assembleOrderByExpressionBlock(
   if (hiddenItems.length === 0) {
     return assembleSelectBlock({ ...parts, orderBy: rewrittenOrder }, nextSequence);
   }
+  if (parts.distinct) {
+    if (!recordDeclaredTypes) {
+      throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
+    }
+    const block = assembleSelectBlock({ ...parts, orderBy: [] }, nextSequence);
+    deferredDistinctOrderErrors.add(block);
+    return block;
+  }
   // Once hidden columns exist, the visible projection is wrapped in a derived table. Visible
   // output names such as `people.id` are legal result labels but are not legal internal column
   // references there — the dot would be read as the vanished `people` source qualifier. Carry
   // every visible value through a private dot-free name and restore its public label outside.
-  const visibleInner = parts.select.map((item, index) =>
-    rowSelectItem(item, {
-      alias: item.alias.includes(".") ? mint("order visible", index + 1) : item.alias,
-    }),
-  );
+  const visibleInner = parts.select.map((item, index) => {
+    const renamed = item.alias.includes(".");
+    const mapped = rowSelectItem(item, {
+      alias: renamed ? mint("order visible", index + 1) : item.alias,
+    });
+    if (renamed) {
+      const sep = item.alias.indexOf(NUL);
+      orderVisibleAliases.set(mapped, sep > 0 ? item.alias.slice(0, sep) : item.alias);
+    }
+    return mapped;
+  });
   const visibleAlias = new Map(
     parts.select.map(
       (item, index) => [item.alias, visibleInner[index]?.alias ?? item.alias] as const,
     ),
   );
   const innerOrder = rewrittenOrder.map((order) => {
-    if (order.expression.kind !== "column" || order.expression.reference.includes(".")) {
-      return order;
+    const orderExpr = order.expression;
+    if (orderExpr.kind !== "column") return order;
+    if (isResolvedOrderTarget(orderExpr) || isMinted(orderExpr.reference)) {
+      const alias = visibleAlias.get(orderExpr.reference);
+      if (alias === undefined || alias === orderExpr.reference) return order;
+      const rewritten: Expression = { kind: "column", reference: alias };
+      resolvedOrderTargets.add(rewritten);
+      return { ...order, expression: rewritten };
     }
-    const alias = visibleAlias.get(order.expression.reference);
-    return alias === undefined
-      ? order
-      : { ...order, expression: { kind: "column" as const, reference: alias } };
+    const idSource = identifierSource(orderExpr);
+    const isUnqualified =
+      idSource !== undefined ? idSource.parts.length === 1 : !orderExpr.reference.includes(".");
+    if (!isUnqualified) return order;
+    const matchIndices: number[] = [];
+    for (let i = 0; i < parts.select.length; i++) {
+      const item = parts.select[i];
+      if (item === undefined || isAnonymousExpressionItem(item)) continue;
+      const sep = item.alias.indexOf(NUL);
+      const base = sep > 0 ? item.alias.slice(0, sep) : item.alias;
+      if (base === orderExpr.reference) matchIndices.push(i);
+    }
+    if (matchIndices.length === 1 && matchIndices[0] !== undefined) {
+      const alias = visibleInner[matchIndices[0]]?.alias;
+      if (alias === undefined || alias === orderExpr.reference) return order;
+      const rewritten: Expression = { kind: "column", reference: alias };
+      resolvedOrderTargets.add(rewritten);
+      return { ...order, expression: rewritten };
+    }
+    // Leave duplicate aliases (including dotted aliases whose original base name is preserved in
+    // `orderVisibleAliases`) for post-binding `resolveOrderByAliases` so `id` vs `t.id` compares
+    // after qualification and before constant folding.
+    return order;
   });
   const inner = assembleSelectBlock(
     { ...parts, select: [...visibleInner, ...hiddenItems], orderBy: innerOrder },
@@ -15937,6 +19711,7 @@ export function blockHasRowWindow(block: CompiledQuery): boolean {
  */
 export function transparentProjectionSource(
   plan: CompiledQuery,
+  options?: { readonly allowMintedRenames?: boolean },
 ): { inner: CompiledQuery; aliases: string[] } | undefined {
   if (
     plan.joins.length > 0 ||
@@ -15959,13 +19734,15 @@ export function transparentProjectionSource(
   }
   if (inner.select[0]?.expression.kind === "wildcard") return undefined;
   const innerAliases = new Set(inner.select.map((item) => item.alias));
+  const allowMintedRenames = options?.allowMintedRenames === true;
   const aliases: string[] = [];
   for (const item of plan.select) {
-    if (
-      item.expression.kind !== "column" ||
-      item.expression.reference !== item.alias ||
-      !innerAliases.has(item.alias)
-    ) {
+    if (item.expression.kind !== "column") return undefined;
+    const reference = item.expression.reference;
+    const matchesSameName = reference === item.alias && innerAliases.has(item.alias);
+    const matchesMintedRename =
+      allowMintedRenames && isMinted(reference) && innerAliases.has(reference);
+    if (!matchesSameName && !matchesMintedRename) {
       return undefined;
     }
     aliases.push(item.alias);
@@ -16013,6 +19790,80 @@ export function validateLimit(limit: number): number {
  * the count has to match; a wildcard has no names to replace until its input schema is known,
  * which is later than this.
  */
+function remapRenamedOrderBy(
+  block: CompiledQuery,
+  oldSelect: readonly SelectItem[],
+  newSelect: readonly SelectItem[],
+): void {
+  if (block.orderBy.length === 0) return;
+  const baseAliasOf = (alias: string): string => {
+    const sep = alias.indexOf(NUL);
+    return sep > 0 ? alias.slice(0, sep) : alias;
+  };
+  const remapResolvedTargets = (node: Expression): Expression => {
+    if (node.kind === "column") {
+      if (!isResolvedOrderTarget(node)) return node;
+      const idx = oldSelect.findIndex((item) => item.alias === node.reference);
+      if (idx === -1) return node;
+      const nextAlias = newSelect[idx]?.alias;
+      if (nextAlias === undefined || nextAlias === node.reference) return node;
+      const rewritten: Expression = { kind: "column", reference: nextAlias };
+      resolvedOrderTargets.add(rewritten);
+      if (nextAlias.includes(".")) rememberIdentifierSource(rewritten, [nextAlias], [true]);
+      return rewritten;
+    }
+    if (node.kind === "subquery" || node.kind === "exists") return node;
+    return mapChildExpressions(node, remapResolvedTargets);
+  };
+  block.orderBy = block.orderBy.map((order) => {
+    const expr = order.expression;
+    if (expr.kind !== "column") {
+      return { ...order, expression: remapResolvedTargets(expr) };
+    }
+    const prevTargets = renamedOrderAliasTargets.get(expr);
+    if (prevTargets !== undefined) {
+      const remapped = prevTargets.map((oldAlias) => {
+        const idx = oldSelect.findIndex((item) => item.alias === oldAlias);
+        return idx === -1 ? oldAlias : (newSelect[idx]?.alias ?? oldAlias);
+      });
+      renamedOrderAliasTargets.set(expr, remapped);
+      return order;
+    }
+    if (nonOutputOrderColumns.has(expr)) return order;
+    if (isResolvedOrderTarget(expr)) {
+      return { ...order, expression: remapResolvedTargets(expr) };
+    }
+    if (isMinted(expr.reference)) return order;
+    const colParts = columnExprParts(expr);
+    if (colParts === undefined || colParts.qualifier !== undefined) return order;
+    const oldIndices: number[] = [];
+    oldSelect.forEach((item, idx) => {
+      if (!isAnonymousExpressionItem(item) && baseAliasOf(item.alias) === colParts.column) {
+        oldIndices.push(idx);
+      }
+    });
+    if (oldIndices.length === 0) {
+      nonOutputOrderColumns.add(expr);
+      return order;
+    }
+    if (oldIndices.length > 1) {
+      // Defer duplicate-alias equivalence to typed lowering (`sameOrderExpression`), storing the
+      // renamed output alias names so projection pruning cannot invalidate positional indices.
+      const targetAliases = oldIndices
+        .map((idx) => newSelect[idx]?.alias)
+        .filter((alias): alias is string => alias !== undefined);
+      if (targetAliases.length > 1) renamedOrderAliasTargets.set(expr, targetAliases);
+      return order;
+    }
+    const nextAlias = newSelect[oldIndices[0] ?? 0]?.alias;
+    if (nextAlias === undefined) return order;
+    const rewritten: Expression = { kind: "column", reference: nextAlias };
+    resolvedOrderTargets.add(rewritten);
+    if (nextAlias.includes(".")) rememberIdentifierSource(rewritten, [nextAlias], [true]);
+    return { ...order, expression: rewritten };
+  });
+}
+
 function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], name: string): void {
   // Set-operation output names come from the first member. Its width may itself be pending on a
   // wildcard, so preserve the alias list on the compound until all members have schema-bound.
@@ -16022,7 +19873,9 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
       block.pendingOutputAliases = { columns: [...columns], sourceName: name };
       return;
     }
+    const oldSelect = first.select;
     renameBlockOutputs(first, columns, name);
+    remapRenamedOrderBy(block, oldSelect, first.select);
     return;
   }
   if (block.pendingSelectShape !== undefined) {
@@ -16040,15 +19893,26 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
       `CTE ${name} declares ${String(columns.length)} columns but selects ${String(block.select.length)}`,
     );
   }
-  block.select = block.select.map((item, index) =>
-    rowSelectItem(
+  const oldSelect = block.select;
+  const seenAliases = new Set<string>();
+  block.select = oldSelect.map((item, index) => {
+    const base = columns[index] ?? item.alias;
+    let uniqueAlias = base;
+    if (seenAliases.has(uniqueAlias)) {
+      let suffix = 2;
+      while (seenAliases.has(numbered(base, suffix))) suffix += 1;
+      uniqueAlias = numbered(base, suffix);
+    }
+    seenAliases.add(uniqueAlias);
+    return rowSelectItem(
       item,
       {
-        alias: columns[index] ?? item.alias,
+        alias: uniqueAlias,
       },
-      columns[index] ?? item.alias,
-    ),
-  );
+      base,
+    );
+  });
+  remapRenamedOrderBy(block, oldSelect, block.select);
 }
 
 /**
@@ -16197,7 +20061,7 @@ function desugarWindows(
 
   /** A name for one more column the inner block computes for the wrapper to read back. */
   const hide = (expression: Expression): string => {
-    const key = repeatable(expression) ? encodeQueryIdentity(expression) : undefined;
+    const key = repeatable(expression) ? expressionSignatureWithIdentifiers(expression) : undefined;
     const existing = key === undefined ? undefined : hiddenExpressions.get(key);
     if (existing !== undefined) return existing;
     hidden += 1;
@@ -16233,11 +20097,15 @@ function desugarWindows(
           alias,
           name: expression.name,
           partitionAliases: expression.partitionBy.map(hide),
-          orderAliases: expression.orderBy.map((order) => ({
-            alias: hide(order.expression),
-            direction: order.direction,
-            ...(order.nulls === undefined ? {} : { nulls: order.nulls }),
-          })),
+          orderAliases: expression.orderBy.map((order) => {
+            const mapped = {
+              alias: hide(order.expression),
+              direction: order.direction,
+              ...(order.nulls === undefined ? {} : { nulls: order.nulls }),
+            };
+            if (explicitOrderDirections.has(order)) explicitOrderDirections.add(mapped);
+            return mapped;
+          }),
           ...(expression.argument === undefined
             ? {}
             : { argumentAlias: hide(expression.argument) }),
@@ -16313,25 +20181,30 @@ function desugarWindows(
   const windowTail: SelectTail = {
     ...tail,
     orderBy: tail.orderBy.map((order) => {
-      if (order.expression.kind !== "column") return order;
-      const reference = order.expression.reference;
+      const orderExpr = order.expression;
+      if (orderExpr.kind !== "column") return order;
+      if (isResolvedOrderTarget(orderExpr)) return order;
+      const reference = orderExpr.reference;
+      const idSource = identifierSource(orderExpr);
+      const isUnqualified =
+        idSource !== undefined ? idSource.parts.length === 1 : !reference.includes(".");
+      if (isUnqualified) return order;
       const bare = reference.split(".").at(-1) ?? reference;
       const selectedIndex = select.findIndex(
         (item) =>
-          item.alias === reference ||
-          item.alias === bare ||
-          (item.expression.kind === "column" && item.expression.reference === reference),
+          (item.expression.kind === "column" &&
+            identifierSource(item.expression)?.parts.length !== 1 &&
+            item.expression.reference === reference) ||
+          (!isAnonymousExpressionItem(item) && item.alias === bare),
       );
       const selected = selectedIndex < 0 ? undefined : select[selectedIndex];
       const projected = selectedIndex < 0 ? undefined : projections[selectedIndex];
       const internalReference =
         projected?.expression.kind === "column" ? projected.expression.reference : selected?.alias;
-      return selected === undefined || internalReference === undefined
-        ? order
-        : {
-            ...order,
-            expression: { kind: "column" as const, reference: internalReference },
-          };
+      if (selected === undefined || internalReference === undefined) return order;
+      const rewritten: Expression = { kind: "column", reference: internalReference };
+      if (internalReference === selected.alias) resolvedOrderTargets.add(rewritten);
+      return { ...order, expression: rewritten };
     }),
   };
   const inner: CompiledQuery = {
@@ -16367,20 +20240,27 @@ function desugarWindows(
  * boolean expression becomes a single IS TRUE predicate evaluated with three-valued logic.
  */
 export function splitCondition(expression: Expression): Predicate[] {
+  const aliases = scopedAliasesOf(expression);
+  const tag = (predicates: Predicate[]): Predicate[] => {
+    if (aliases !== undefined) {
+      for (const predicate of predicates) markScopedAliases(predicate, aliases);
+    }
+    return predicates;
+  };
   if (expression.kind === "logical" && expression.operator === "and") {
-    return [...splitCondition(expression.left), ...splitCondition(expression.right)];
+    return tag([...splitCondition(expression.left), ...splitCondition(expression.right)]);
   }
   if (expression.kind === "condition") {
-    return [
+    return tag([
       {
         left: expression.left,
         operator: expression.operator,
         right: expression.right,
         ...(expression.escape === undefined ? {} : { escape: expression.escape }),
       },
-    ];
+    ]);
   }
-  return [{ left: expression, operator: "IS TRUE", right: { kind: "literal", value: null } }];
+  return tag([{ left: expression, operator: "IS TRUE", right: { kind: "literal", value: null } }]);
 }
 
 /**
@@ -16389,33 +20269,65 @@ export function splitCondition(expression: Expression): Predicate[] {
  */
 function rewriteMergedReferences(
   parts: Pick<CompiledQuery, "select" | "predicates" | "groupBy" | "having" | "orderBy" | "joins">,
-  replacements: ReadonlyMap<string, Expression>,
+  blockReplacements: ReadonlyMap<string, Expression>,
+  joinReplacements?: ReadonlyArray<ReadonlyMap<string, Expression>>,
 ): void {
-  const rewrite = (expression: Expression): Expression => {
-    if (expression.kind === "column") {
-      const replacement = expression.reference.includes(".")
-        ? undefined
-        : replacements.get(expression.reference);
-      return replacement === undefined ? expression : copyLowered(replacement);
-    }
-    if (expression.kind === "subquery" || expression.kind === "exists") return expression;
-    return mapChildExpressions(expression, rewrite);
+  const makeRewrite = (map: ReadonlyMap<string, Expression>) => {
+    const rewrite = (expression: Expression): Expression => {
+      if (expression.kind === "column") {
+        const colParts = columnExprParts(expression);
+        const replacement =
+          colParts !== undefined && colParts.qualifier === undefined
+            ? map.get(colParts.column)
+            : undefined;
+        return replacement === undefined ? expression : copyLowered(replacement);
+      }
+      if (expression.kind === "subquery" || expression.kind === "exists") return expression;
+      return mapChildExpressions(expression, rewrite);
+    };
+    return rewrite;
   };
-  const aliases = new Set(parts.select.map((item) => item.alias));
-  for (const item of parts.select) {
-    if (item.expression.kind !== "wildcard") item.expression = rewrite(item.expression);
+  if (blockReplacements.size > 0) {
+    const rewrite = makeRewrite(blockReplacements);
+    const aliases = new Set(
+      parts.select
+        .filter((item) => !isAnonymousExpressionItem(item))
+        .map((item) => {
+          const orig = orderVisibleOriginalAlias(item);
+          if (orig !== undefined) return orig;
+          const sep = item.alias.indexOf(NUL);
+          return sep > 0 ? item.alias.slice(0, sep) : item.alias;
+        }),
+    );
+    for (const item of parts.select) {
+      if (item.expression.kind !== "wildcard") item.expression = rewrite(item.expression);
+    }
+    for (const predicate of [...parts.predicates, ...parts.having]) {
+      predicate.left = rewrite(predicate.left);
+      predicate.right = rewrite(predicate.right);
+    }
+    parts.groupBy = parts.groupBy.map(rewrite);
+    for (const order of parts.orderBy) {
+      const expression = order.expression;
+      if (expression.kind === "column" && !isNonOutputOrderColumn(expression)) {
+        const colParts = columnExprParts(expression);
+        if (
+          colParts !== undefined &&
+          colParts.qualifier === undefined &&
+          aliases.has(colParts.column)
+        ) {
+          continue;
+        }
+      }
+      order.expression = rewrite(expression);
+    }
   }
-  for (const predicate of [...parts.predicates, ...parts.having]) {
-    predicate.left = rewrite(predicate.left);
-    predicate.right = rewrite(predicate.right);
-  }
-  parts.groupBy = parts.groupBy.map(rewrite);
-  for (const order of parts.orderBy) {
-    const expression = order.expression;
-    if (expression.kind === "column" && aliases.has(expression.reference)) continue;
-    order.expression = rewrite(expression);
-  }
-  for (const join of parts.joins) {
+  for (let i = 0; i < parts.joins.length; i++) {
+    const join = parts.joins[i];
+    if (join === undefined) continue;
+    const map = joinReplacements !== undefined ? joinReplacements[i] : blockReplacements;
+    if (map === undefined || map.size === 0) continue;
+    const rewrite = makeRewrite(map);
     join.left = rewrite(join.left);
     join.right = rewrite(join.right);
     if (join.on !== undefined) join.on = rewrite(join.on);
@@ -16478,7 +20390,11 @@ function joinMergedNames(
   if (join.using !== undefined) return join.using;
   if (join.natural !== true) return [];
   if (copyMeterActive()) chargeSlotArrays([index]);
-  const preceding = sources.slice(0, index);
+  const leftAliases = joinLeftAliasesOf(join);
+  const preceding =
+    leftAliases === undefined
+      ? sources.slice(0, index)
+      : sources.slice(0, index).filter((source) => leftAliases.includes(source.alias));
   return (columnsFor(join) ?? []).filter((name) =>
     preceding.some((source) => columnsFor(source)?.includes(name) === true),
   );
@@ -16492,44 +20408,160 @@ function joinMergedNames(
 function mergedWildcardColumns(
   block: Pick<CompiledQuery, "base" | "joins">,
   columnsFor: (source: TableSource) => readonly string[] | undefined,
-): Array<{ name: string; reference: string; qualifier?: string }> | undefined {
+  columnsOf?: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
+):
+  | Array<{
+      name: string;
+      reference: string;
+      qualifier?: string;
+      expr?: Expression;
+      type?: MergedJoinType;
+    }>
+  | undefined {
   if (!block.joins.some((join) => join.using !== undefined || join.natural === true)) {
     return undefined;
   }
   const sources = [block.base, ...block.joins];
-  const own = (
-    source: TableSource,
-  ): Array<{ name: string; reference: string; qualifier?: string }> =>
-    (columnsFor(source) ?? []).map((name) => ({
-      name,
-      reference: `${source.alias}.${name}`,
-      qualifier: source.alias,
-    }));
-  let columns = own(block.base);
+  const lookupCols = columnsOf ?? (() => undefined);
+  interface WildcardCol {
+    name: string;
+    reference: string;
+    qualifier?: string;
+    expr?: Expression;
+    type?: MergedJoinType;
+  }
+  const own = (source: TableSource): WildcardCol[] =>
+    (columnsFor(source) ?? []).map((name) => {
+      const reference = `${source.alias}.${name}`;
+      const type = recordDeclaredTypes
+        ? sourceMergedColumnType(source, name, lookupCols, columnTypeOf)
+        : undefined;
+      return {
+        name,
+        reference,
+        qualifier: source.alias,
+        ...(recordDeclaredTypes ? { expr: qualifiedColumnExpr(source.alias, name) } : {}),
+        ...(type === undefined ? {} : { type }),
+      };
+    });
+  let committed: WildcardCol[] = [];
+  let windowCols = own(block.base);
+  const hasFull = recordDeclaredTypes && block.joins.some((item) => item.full === true);
   block.joins.forEach((join, index) => {
     const right = own(join);
-    const names = joinMergedNames(sources, index + 1, columnsFor);
-    if (names.length === 0) {
-      columns = [...columns, ...right];
+    if (isCommaJoinBoundary(join)) {
+      committed = [...committed, ...windowCols];
+      windowCols = right;
       return;
     }
-    const merged = names.flatMap((name) => {
-      const column = columns.find((candidate) => candidate.name === name);
-      return column === undefined
+    const names = joinMergedNames(sources, index + 1, columnsFor);
+    if (names.length === 0) {
+      windowCols = [...windowCols, ...right];
+      return;
+    }
+    const leftAliases = joinLeftAliasesOf(join);
+    const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
+    const untouched =
+      leftSet === null
         ? []
-        : [
-            recordDeclaredTypes && block.joins.some((item) => item.full === true)
-              ? { name, reference: name }
-              : column,
+        : windowCols.filter((col) => col.qualifier === undefined || !leftSet.has(col.qualifier));
+    const leftPart =
+      leftSet === null
+        ? windowCols
+        : windowCols.filter((col) => col.qualifier !== undefined && leftSet.has(col.qualifier));
+    const merged = names.flatMap((name): WildcardCol[] => {
+      const column = leftPart.find((candidate) => candidate.name === name);
+      if (column === undefined) return [];
+      if (hasFull) {
+        const expr: Expression = { kind: "column", reference: name };
+        if (name.includes(".")) rememberIdentifierSource(expr, [name], [true]);
+        return [{ name, reference: name, expr }];
+      }
+      if (!recordDeclaredTypes) return [column];
+      const leftExpr: Expression =
+        column.expr ??
+        (column.qualifier === undefined
+          ? { kind: "column", reference: column.reference }
+          : qualifiedColumnExpr(column.qualifier, name));
+      const rightRef = `${join.alias}.${name}`;
+      const rightExpr: Expression = qualifiedColumnExpr(join.alias, name);
+      const leftType = column.type;
+      const rightType = sourceMergedColumnType(join, name, lookupCols, columnTypeOf);
+      const common = commonMergedJoinType(leftType, rightType);
+      if (join.kind === "inner") {
+        if (common !== undefined && !mergedTypesEqual(leftType, common)) {
+          if (mergedTypesEqual(rightType, common)) {
+            if (rightType?.runtimeFloat8 === true && common.tag === "numeric") {
+              return [
+                {
+                  name,
+                  reference: rightRef,
+                  qualifier: join.alias,
+                  expr: makeC11NumericCast(rightExpr),
+                  type: { tag: "numeric" },
+                },
+              ];
+            }
+            return [
+              {
+                name,
+                reference: rightRef,
+                qualifier: join.alias,
+                expr: rightExpr,
+                ...(rightType === undefined ? {} : { type: rightType }),
+              },
+            ];
+          }
+          const target = stripRuntimeFloat8(common);
+          return [
+            {
+              ...column,
+              expr: castExprForMergedType(leftExpr, target),
+              type: target,
+            },
           ];
+        }
+        if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
+          return [
+            {
+              ...column,
+              expr: makeC11NumericCast(leftExpr),
+              type: { tag: "numeric" },
+            },
+          ];
+        }
+        return [column];
+      }
+      if (common !== undefined && !mergedTypesEqual(leftType, common)) {
+        const target = stripRuntimeFloat8(common);
+        return [
+          {
+            ...column,
+            expr: castExprForMergedType(leftExpr, target),
+            type: target,
+          },
+        ];
+      }
+      if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
+        return [
+          {
+            ...column,
+            expr: makeC11NumericCast(leftExpr),
+            type: { tag: "numeric" },
+          },
+        ];
+      }
+      return [column];
     });
-    columns = [
+    windowCols = [
+      ...untouched,
       ...merged,
-      ...columns.filter((column) => !names.includes(column.name)),
+      ...leftPart.filter((column) => !names.includes(column.name)),
       ...right.filter((column) => !names.includes(column.name)),
     ];
   });
-  return columns;
+  return [...committed, ...windowCols];
 }
 
 /**
@@ -16542,6 +20574,7 @@ function mergedWildcardColumns(
 export function mergeJoinColumns(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
+  columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
   if (!planHasMergedJoins(plan)) return plan;
   const columnsFor = (source: TableSource): readonly string[] | undefined =>
@@ -16557,37 +20590,165 @@ export function mergeJoinColumns(
     };
     forEachBlockExpression(block, nested);
     const sources = [block.base, ...block.joins];
-    const replacements = new Map<string, Expression>();
+    const excludedBaseJoins = mutationBaseExcludedJoinCount(block);
     const nativeFull = recordDeclaredTypes && block.joins.some((join) => join.full === true);
+    interface SurvivingOwner {
+      alias: string;
+      expr: Expression;
+      merged: boolean;
+      type: MergedJoinType | undefined;
+    }
+    const ownersByCol = new Map<string, SurvivingOwner[]>();
+    for (const col of columnsFor(block.base) ?? []) {
+      ownersByCol.set(col, [
+        {
+          alias: block.base.alias,
+          expr: qualifiedColumnExpr(block.base.alias, col),
+          merged: false,
+          type: sourceMergedColumnType(block.base, col, columnsOf, columnTypeOf),
+        },
+      ]);
+    }
+    const joinReplacements: Array<Map<string, Expression>> = [];
+    let commaWindowStart = -1;
     block.joins.forEach((join, index) => {
-      if (join.using === undefined && join.natural !== true) return;
+      if (isCommaJoinBoundary(join)) commaWindowStart = index;
+      const joinCols = columnsFor(join) ?? [];
+      const isMerged = join.using !== undefined || join.natural === true;
+      if (!isMerged) {
+        for (const col of joinCols) {
+          const list = ownersByCol.get(col) ?? [];
+          list.push({
+            alias: join.alias,
+            expr: qualifiedColumnExpr(join.alias, col),
+            merged: false,
+            type: sourceMergedColumnType(join, col, columnsOf, columnTypeOf),
+          });
+          ownersByCol.set(col, list);
+        }
+        const visibleSources =
+          commaWindowStart >= 0
+            ? block.joins.slice(commaWindowStart, index + 1)
+            : index < excludedBaseJoins
+              ? block.joins.slice(0, index + 1)
+              : [block.base, ...block.joins.slice(0, index + 1)];
+        const visibleAliases = new Set(visibleSources.map((source) => source.alias));
+        const map = new Map<string, Expression>();
+        for (const [col, list] of ownersByCol) {
+          const visible = list.filter((entry) => visibleAliases.has(entry.alias));
+          if (visible.length === 1 && visible[0]?.merged === true) {
+            map.set(col, visible[0].expr);
+          }
+        }
+        joinReplacements.push(map);
+        return;
+      }
+      joinReplacements.push(new Map());
       const names = joinMergedNames(sources, index + 1, columnsFor);
+      const mergedSet = new Set(names);
       const conditions: Expression[] | null = nativeFull ? [] : null;
       // One prefix per merged name per join: metered before each is built.
       if (copyMeterActive()) chargeSlotArrays(names.map(() => index + 1));
+      const leftAliases = joinLeftAliasesOf(join);
+      const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
+      const perJoinMergedExprs = new Map<
+        string,
+        { readonly alias: string; readonly expr: Expression }
+      >();
       const owners = names.map((name) => {
-        const owner = sources
-          .slice(0, index + 1)
-          .find((source) => columnsFor(source)?.includes(name) === true);
-        if (owner === undefined) {
+        const list = ownersByCol.get(name) ?? [];
+        const leftOwners = list.filter((entry) => leftSet === null || leftSet.has(entry.alias));
+        const [leftEntry] = leftOwners;
+        if (leftEntry === undefined) {
           throw new TypeError(`Join column ${name} is not a column of the join's left side`);
         }
-        if (columnsFor(join)?.includes(name) !== true) {
+        if (leftOwners.length > 1) {
+          throw new TypeError(`column reference "${name}" is ambiguous`);
+        }
+        if (!joinCols.includes(name)) {
           throw new TypeError(`Join column ${name} is not a column of ${join.alias}`);
         }
-        let left = replacements.get(name);
-        if (left === undefined) {
-          left = { kind: "column", reference: `${owner.alias}.${name}` };
-          replacements.set(name, left);
+        const left = leftEntry.expr;
+        const leftOwnerSource =
+          sources.find((source) => source.alias === leftEntry.alias) ?? block.base;
+        const right: Expression = qualifiedColumnExpr(join.alias, name);
+        const leftType =
+          leftEntry.type ?? sourceMergedColumnType(leftOwnerSource, name, columnsOf, columnTypeOf);
+        const rightType = sourceMergedColumnType(join, name, columnsOf, columnTypeOf);
+        const common = commonMergedJoinType(leftType, rightType);
+        leftEntry.merged = true;
+        if (join.full === true) {
+          if (conditions !== null) {
+            const cLeft =
+              leftType?.runtimeFloat8 === true && common?.tag === "numeric"
+                ? makeC11NumericCast(left)
+                : left;
+            const cRight =
+              rightType?.runtimeFloat8 === true && common?.tag === "numeric"
+                ? makeC11NumericCast(right)
+                : right;
+            leftEntry.expr = { kind: "call", name: "COALESCE", arguments: [cLeft, cRight] };
+          }
+          leftEntry.type =
+            common?.tag === "numeric"
+              ? stripRuntimeFloat8(common)
+              : (common ?? leftType ?? rightType);
+        } else if (join.kind === "inner") {
+          if (common !== undefined && !mergedTypesEqual(leftType, common)) {
+            if (mergedTypesEqual(rightType, common)) {
+              leftEntry.alias = join.alias;
+              if (rightType?.runtimeFloat8 === true && common.tag === "numeric") {
+                leftEntry.expr = makeC11NumericCast(right);
+                leftEntry.type = { tag: "numeric" };
+              } else {
+                leftEntry.expr = right;
+                leftEntry.type = rightType;
+              }
+            } else {
+              const target = stripRuntimeFloat8(common);
+              leftEntry.expr = castExprForMergedType(left, target);
+              leftEntry.type = target;
+            }
+          } else if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
+            leftEntry.expr = makeC11NumericCast(left);
+            leftEntry.type = { tag: "numeric" };
+          } else {
+            leftEntry.type = leftType;
+          }
+        } else {
+          // LEFT USING/NATURAL (and mirrored RIGHT joins): coerce left to common type if needed.
+          if (common !== undefined && !mergedTypesEqual(leftType, common)) {
+            const target = stripRuntimeFloat8(common);
+            leftEntry.expr = castExprForMergedType(left, target);
+            leftEntry.type = target;
+          } else if (leftType?.runtimeFloat8 === true && common?.tag === "numeric") {
+            leftEntry.expr = makeC11NumericCast(left);
+            leftEntry.type = { tag: "numeric" };
+          } else {
+            leftEntry.type = leftType;
+          }
         }
+        perJoinMergedExprs.set(name, {
+          alias: leftEntry.alias,
+          expr: copyLowered(leftEntry.expr),
+        });
         if (conditions !== null) {
-          const right: Expression = { kind: "column", reference: `${join.alias}.${name}` };
-          if (join.full === true)
-            replacements.set(name, { kind: "call", name: "COALESCE", arguments: [left, right] });
           conditions.push({ kind: "condition", operator: "=", left, right });
         }
-        return owner;
+        return { owner: leftOwnerSource, leftExpr: left, name };
       });
+      markMergedJoinExprs(join, perJoinMergedExprs);
+      for (const col of joinCols) {
+        if (mergedSet.has(col)) continue;
+        const list = ownersByCol.get(col) ?? [];
+        list.push({
+          alias: join.alias,
+          expr: qualifiedColumnExpr(join.alias, col),
+          merged: false,
+          type: sourceMergedColumnType(join, col, columnsOf, columnTypeOf),
+        });
+        ownersByCol.set(col, list);
+      }
       if (conditions !== null) {
         // These conditions use the merged left value at this join, before later FULL joins
         // extend it. The final replacement is only for the block's unqualified references.
@@ -16597,29 +20758,48 @@ export function mergeJoinColumns(
           (left, right) => ({ kind: "logical", operator: "and", left, right }),
           { kind: "literal", value: true },
         );
+        markMergedJoinColumns(join, names);
         delete join.using;
         delete join.natural;
         return;
       }
-      if (join.using !== undefined && owners.some((owner) => owner !== block.base)) {
-        const condition = usingCondition(
-          "",
-          join.alias,
-          names,
-          owners.map((owner) => owner.alias),
-        );
-        if (condition.kind === "condition") {
-          join.left = condition.left;
-          join.right = condition.right;
+      if (
+        (join.using !== undefined || (join.natural === true && owners.length > 0)) &&
+        (owners.some((entry) => entry.owner !== block.base) ||
+          owners.some((entry) => entry.leftExpr.kind !== "column"))
+      ) {
+        const [only] = owners;
+        if (owners.length === 1 && only !== undefined) {
+          join.left = copyLowered(only.leftExpr);
+          join.right = qualifiedColumnExpr(join.alias, only.name);
           delete join.on;
         } else {
           join.left = { kind: "literal", value: null };
           join.right = { kind: "literal", value: null };
-          join.on = condition;
+          join.on = owners
+            .map<Expression>((entry) => ({
+              kind: "condition",
+              operator: "=",
+              left: copyLowered(entry.leftExpr),
+              right: qualifiedColumnExpr(join.alias, entry.name),
+            }))
+            .reduce((left, right) => ({ kind: "logical", operator: "and", left, right }));
+        }
+        if (join.natural === true) {
+          markMergedJoinColumns(join, names);
+          delete join.natural;
         }
       }
     });
-    if (replacements.size > 0) rewriteMergedReferences(block, replacements);
+    const blockReplacements = new Map<string, Expression>();
+    for (const [col, list] of ownersByCol) {
+      if (list.length === 1 && list[0]?.merged === true) {
+        blockReplacements.set(col, list[0].expr);
+      }
+    }
+    if (blockReplacements.size > 0 || joinReplacements.some((map) => map.size > 0)) {
+      rewriteMergedReferences(block, blockReplacements, joinReplacements);
+    }
   };
   const merged = clonePlanRoot(plan);
   mergeBlock(merged);
@@ -16641,8 +20821,8 @@ function usingCondition(
     .map<Expression>((name, index) => ({
       kind: "condition",
       operator: "=",
-      left: { kind: "column", reference: `${leftAliases?.[index] ?? leftAlias}.${name}` },
-      right: { kind: "column", reference: `${rightAlias}.${name}` },
+      left: qualifiedColumnExpr(leftAliases?.[index] ?? leftAlias, name),
+      right: qualifiedColumnExpr(rightAlias, name),
     }))
     .reduce((accumulated, condition) => ({
       kind: "logical",
@@ -16659,12 +20839,19 @@ function usingCondition(
  * becomes `c_2`, `c_3`, … — the rule unnamed expressions (`expression`, `expression_2`) follow.
  */
 function numberRepeatedOutputs(items: readonly SelectItem[]): void {
+  const explicitBases = recordDeclaredTypes
+    ? new Set(items.filter((item) => !anonymousExpressionItems.has(item)).map((item) => item.alias))
+    : undefined;
   const aliases = new Set<string>();
   for (const item of items) {
     // Native display labels survive collision numbering; the 0.x binding/output ids stay identical.
     if (recordDeclaredTypes && rowOutputName(item) === undefined)
       rememberRowOutputName(item, item.alias);
-    if (aliases.has(item.alias)) {
+    const mustDeferAnonymous =
+      explicitBases !== undefined &&
+      anonymousExpressionItems.has(item) &&
+      explicitBases.has(item.alias);
+    if (mustDeferAnonymous || aliases.has(item.alias)) {
       const base = item.alias;
       let suffix = 2;
       while (aliases.has(numbered(base, suffix))) suffix++;

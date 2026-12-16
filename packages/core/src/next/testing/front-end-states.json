@@ -36,8 +36,128 @@
   },
   {
     "file": "optimizer.ts",
+    "message": "column reference \"X\" is ambiguous",
+    "state": "42702"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "missing FROM-clause entry for table \"X\"",
+    "state": "42P01"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "column X does not exist",
+    "state": "42703"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "column \"X\" does not exist",
+    "state": "42703"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated outer column \"X\" shadowed by inner alias \"X\" is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated LATERAL aggregates without GROUP BY cannot use LIMIT or OFFSET",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Volatile or sequence expressions are not supported in correlated LATERAL queries with LIMIT or OFFSET",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated LATERAL queries with LIMIT or OFFSET are not supported with derived column alias lists",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated LATERAL queries with LIMIT or OFFSET are not supported when an anonymous expression precedes an explicit expression alias",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated LATERAL queries with parameterized LIMIT or OFFSET are supported only for simple top-level single-table queries with CROSS JOIN or ON TRUE",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with unnamed output expressions",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with duplicate output column names",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated subqueries with OFFSET and WITH TIES are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "ORDER BY \"X\" is ambiguous",
+    "state": "42702"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated subqueries cannot be nested inside an aggregate (not supported)",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated quantified subqueries over aggregate expressions are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated subquery column must appear in GROUP BY: X",
+    "state": "42803"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated subqueries with volatile or sequence expressions are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated scalar subqueries with volatile or sequence expressions are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated scalar subqueries with outer-level aggregates are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated scalar or aggregate subqueries with FULL JOIN are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
     "message": "A correlated scalar subquery cannot use GROUP BY or HAVING",
     "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Nested parameterized LIMIT or OFFSET inside a correlated scalar subquery is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "column \"X\" must appear in GROUP BY",
+    "state": "42803"
   },
   {
     "file": "optimizer.ts",
@@ -51,7 +171,32 @@
   },
   {
     "file": "optimizer.ts",
+    "message": "Nested DISTINCT ORDER BY with parameterized LIMIT or OFFSET inside a correlated scalar subquery is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
     "message": "A range-correlated scalar aggregate cannot use aggregate ORDER BY",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated outer references in JOIN ON with FULL JOIN of a subquery are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated subqueries over volatile or sequence FROM sources are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated outer references in LEFT or FULL JOIN ON of a subquery are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated references inside a derived FROM source of X are not supported",
     "state": "0A000"
   },
   {
@@ -66,7 +211,32 @@
   },
   {
     "file": "optimizer.ts",
+    "message": "Correlated EXISTS subqueries cannot use OFFSET or parameterized LIMIT/OFFSET",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated aggregate EXISTS subqueries are supported only as top-level WHERE conditions",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated aggregate EXISTS subqueries cannot use ORDER BY",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated aggregate EXISTS subqueries are supported only with a single select expression",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
     "message": "Correlated X subqueries cannot use GROUP BY or HAVING",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "Correlated X subqueries cannot use LIMIT or OFFSET",
     "state": "0A000"
   },
   {
@@ -151,7 +321,7 @@
   },
   {
     "file": "query.ts",
-    "message": "column X does not exist",
+    "message": "column X.X does not exist",
     "state": "42703"
   },
   {
@@ -246,6 +416,26 @@
   },
   {
     "file": "query.ts",
+    "message": "Parameterized X array types are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "X[] array types are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Fixed-length X[] array types are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Parameterized X(n)[] array types are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "ON CONFLICT ON CONSTRAINT is not supported; name the constraint's columns: ON CONFLICT (column, …)",
     "state": "0A000"
   },
@@ -262,6 +452,16 @@
   {
     "file": "query.ts",
     "message": "UPDATE SET (columns) = (SELECT …) is not supported; assign each column its own scalar subquery",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Right-nested FULL or RIGHT JOIN is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "FULL or RIGHT JOIN after a parenthesized join with ON is not supported",
     "state": "0A000"
   },
   {
@@ -446,6 +646,21 @@
   },
   {
     "file": "query.ts",
+    "message": "ORDER BY \"X\" is ambiguous",
+    "state": "42702"
+  },
+  {
+    "file": "query.ts",
+    "message": "GROUPING arguments must appear in the GROUP BY clause",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "NATURAL FULL JOIN is not supported; name the shared columns: FULL JOIN … USING (columns)",
     "state": "0A000"
   },
@@ -453,6 +668,11 @@
     "file": "query.ts",
     "message": "FULL JOIN is only supported as the sole join",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "column reference \"X\" is ambiguous",
+    "state": "42702"
   },
   {
     "file": "query.ts",

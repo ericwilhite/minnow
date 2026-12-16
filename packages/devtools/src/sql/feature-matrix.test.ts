@@ -72,7 +72,7 @@ describe("the generated unsupported-features module", () => {
   it("explains the failures that a devtools user is most likely to hit", () => {
     const index = buildFailureIndex(unsupportedFeatures);
     for (const message of [
-      "UPDATE requires a table with a unique key",
+      'type "bytea" does not exist',
       // SET is a statement now; SERIALIZABLE is what a user still cannot ask for.
       "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE is not supported: the engine has one isolation level",
       "Expected SELECT, found GRANT",

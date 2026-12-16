@@ -653,7 +653,7 @@ export interface ExtentSpace extends ExtentReader {
    * ownership transition, reservation or physical write changes the epoch, including when a raced
    * check failed. Throws `Error("Extent audit: …")` for a stable difference. Tests only.
    */
-  audit(): Promise<void>;
+  audit(signal?: AbortSignal): Promise<void>;
   /** Stops new work, drains accepted publication/writer/mutation work, then returns cache memory.
    * Does not close the session. Idempotent. Late pin releases perform no backend work.
    */

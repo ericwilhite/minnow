@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -337,6 +338,85 @@ it("refuses a 1.x publisher before registry access, even for a dry run", () => {
   expect(existsSync(called)).toBe(false);
 });
 
+it("enforces CPU-aware baselineLoad1 and maxLoad1 qualification bounds without rounding", () => {
+  const base = validRecord();
+  // 2-vCPU dedicated VM (e.g. t3box): baseline <= 1.0, in-flight <= 4.0
+  expect(
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "linux",
+        cpus: 2,
+        baselineLoad1: 1,
+        maxLoad1: 4,
+        sampleCount: 40,
+      },
+    }).qualification.cpus,
+  ).toBe(2);
+  expect(() =>
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "linux",
+        cpus: 2,
+        baselineLoad1: 1.0001,
+        maxLoad1: 2.5,
+        sampleCount: 40,
+      },
+    }),
+  ).toThrow("baseline");
+  expect(() =>
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "linux",
+        cpus: 2,
+        baselineLoad1: 0.4,
+        maxLoad1: 4.0001,
+        sampleCount: 40,
+      },
+    }),
+  ).toThrow("host-load");
+
+  // 12-core workstation: baseline <= 6.0, in-flight <= 9.0
+  expect(
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "darwin",
+        cpus: 12,
+        baselineLoad1: 6,
+        maxLoad1: 9,
+        sampleCount: 40,
+      },
+    }).qualification.maxLoad1,
+  ).toBe(9);
+  expect(() =>
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "darwin",
+        cpus: 12,
+        baselineLoad1: 6.0001,
+        maxLoad1: 7,
+        sampleCount: 40,
+      },
+    }),
+  ).toThrow("baseline");
+  expect(() =>
+    parseR6Acceptance({
+      ...base,
+      qualification: {
+        platform: "darwin",
+        cpus: 12,
+        baselineLoad1: 2,
+        maxLoad1: 9.0001,
+        sampleCount: 40,
+      },
+    }),
+  ).toThrow("host-load");
+});
+
 it("cannot generate an acceptance record from a failed or incomplete quiet run", () => {
   expect(() =>
     acceptanceFromQuietRun({ status: "targets-missed" }, [{ load: [0, 0, 0] }], "linux"),
@@ -345,4 +425,122 @@ it("cannot generate an acceptance record from a failed or incomplete quiet run",
     expect(() =>
       acceptanceFromQuietRun({ status: "pass", records }, [{ load: [0, 0, 0] }], "linux"),
     ).toThrow("incomplete browser");
+});
+
+it("orders prerelease dependency floors strictly in version:check", () => {
+  const root = fixture("1.0.0-beta.1");
+  mkdirSync(join(root, "packages/kysely"), { recursive: true });
+  writeFileSync(
+    join(root, "packages/kysely/package.json"),
+    JSON.stringify({
+      name: "@minnowdb/kysely",
+      version: "1.0.0-beta.1",
+      dependencies: { "@minnowdb/core": ">=1.0.0-beta.2 <2.0.0" },
+    }),
+  );
+  writeFileSync(
+    join(root, "apps/site/content/docs/changelog.mdx"),
+    "## 1.0.0-beta.1 — test\n\n`@minnowdb/core@1.0.0-beta.1`, `@minnowdb/kysely@1.0.0-beta.1`\n",
+  );
+  git(root, "init", "--quiet");
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "fixture");
+  const record = { ...validRecord(), commit: git(root, "rev-parse", "HEAD") };
+  writeFileSync(join(root, "packages/core/r6-acceptance.json"), JSON.stringify(record));
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "acceptance");
+
+  const tooHigh = check(root);
+  expect(tooHigh.status).not.toBe(0);
+  expect(tooHigh.stderr).toContain("requires @minnowdb/core@>=1.0.0-beta.2 <2.0.0");
+
+  writeFileSync(
+    join(root, "packages/kysely/package.json"),
+    JSON.stringify({
+      name: "@minnowdb/kysely",
+      version: "1.0.0-beta.1",
+      dependencies: { "@minnowdb/core": ">=1.0.0-beta.1 <2.0.0" },
+    }),
+  );
+  expect(check(root).status).toBe(0);
+});
+
+it("publishes prereleases under their channel dist-tag without clobbering latest", () => {
+  const runPublish = (version: string) => {
+    const root = fixture(version);
+    copyFileSync(
+      new URL("./publish-packages.mts", import.meta.url),
+      join(root, "scripts/publish-packages.mts"),
+    );
+    git(root, "init", "--quiet");
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "fixture");
+    const record = { ...validRecord(), commit: git(root, "rev-parse", "HEAD") };
+    writeFileSync(join(root, "packages/core/r6-acceptance.json"), JSON.stringify(record));
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "acceptance");
+
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    const logFile = join(root, "npm-calls.json");
+    writeFileSync(logFile, "[]");
+    const npm = join(bin, "npm");
+    writeFileSync(
+      npm,
+      `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const log = JSON.parse(readFileSync(${JSON.stringify(logFile)}, "utf8"));
+log.push(args);
+writeFileSync(${JSON.stringify(logFile)}, JSON.stringify(log));
+if (args[0] === "view") {
+  process.stderr.write("E404 Not Found\\n");
+  process.exit(1);
+}
+if (args[0] === "pack") {
+  process.stdout.write(JSON.stringify([{ files: [{ path: "dist/index.js" }] }]));
+  process.exit(0);
+}
+process.exit(0);
+`,
+    );
+    chmodSync(npm, 0o755);
+    const result = spawnSync(
+      process.execPath,
+      [join(root, "scripts/publish-packages.mts"), "--dry-run"],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...cleanGitEnv(), PATH: `${bin}:${process.env.PATH ?? ""}` },
+      },
+    );
+    return {
+      result,
+      calls: JSON.parse(readFileSync(logFile, "utf8")) as string[][],
+    };
+  };
+
+  const beta = runPublish("1.0.0-beta.1");
+  expect(beta.result.status, beta.result.stderr).toBe(0);
+  expect(beta.calls.find((c) => c[0] === "publish")).toEqual([
+    "publish",
+    "--access",
+    "public",
+    "--tag",
+    "beta",
+    "--dry-run",
+  ]);
+
+  const stable = runPublish("1.0.0");
+  expect(stable.result.status, stable.result.stderr).toBe(0);
+  expect(stable.calls.find((c) => c[0] === "publish")).toEqual([
+    "publish",
+    "--access",
+    "public",
+    "--dry-run",
+  ]);
+
+  const badNumeric = runPublish("1.0.0-0");
+  expect(badNumeric.result.status).not.toBe(0);
+  expect(badNumeric.result.stderr).toContain("alphabetic dist-tag channel");
 });

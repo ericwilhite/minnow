@@ -1,4 +1,4 @@
 {
-  "title": "Extensions",
-  "pages": ["index", "live-queries", "react", "exports"]
+  "title": "Live, React & Exports",
+  "pages": ["live-queries", "react", "exports"]
 }

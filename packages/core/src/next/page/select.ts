@@ -398,7 +398,7 @@ export function selectPage(
     case ValueTag.i32:
       if (view.kind === PageEncoding.plain) {
         const values = view.plain as Int32Array;
-        const ranges = numberRanges(compiled, 0n, -(2n ** 31n), 2n ** 31n - 1n);
+        const ranges = i32PlainRanges(compiled);
         return rangeKernel(context, rows, from, to, out, at, values, ranges, 0);
       }
       if (view.kind === PageEncoding.frameOfReference && view.checkpoints === null)
@@ -416,6 +416,16 @@ export function selectPage(
     default:
       return decodedPage(context, rows, from, to, out, at);
   }
+}
+
+const i32PlainRangesCache = new WeakMap<CompiledPredicate, NumberRanges>();
+function i32PlainRanges(compiled: CompiledPredicate): NumberRanges {
+  let cached = i32PlainRangesCache.get(compiled);
+  if (cached === undefined) {
+    cached = numberRanges(compiled, 0n, -(2n ** 31n), 2n ** 31n - 1n);
+    i32PlainRangesCache.set(compiled, cached);
+  }
+  return cached;
 }
 
 /** One loop for a value array against number ranges: the hot path of plain and FOR pages. */
@@ -465,6 +475,7 @@ function rangeKernel(
   return count;
 }
 
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style -- [from, to) is within typed-array bounds */
 function scan8(
   values: Uint8Array,
   from: number,
@@ -475,18 +486,26 @@ function scan8(
   at: number,
   first: number,
 ): number {
-  let count = 0;
+  let w = at;
   if (low === high) {
     for (let row = from; row < to; row++) {
-      if (values[row] === low) out[at + count++] = first + row;
+      if ((values[row] as number) === low) out[w++] = first + row;
     }
-    return count;
+    return w - at;
+  }
+  if (low <= 0) {
+    for (let row = from; row < to; row++) {
+      out[w] = first + row;
+      w += (values[row] as number) <= high ? 1 : 0;
+    }
+    return w - at;
   }
   for (let row = from; row < to; row++) {
-    const value = values[row] ?? 0;
-    if (value >= low && value <= high) out[at + count++] = first + row;
+    const value = values[row] as number;
+    out[w] = first + row;
+    w += value >= low && value <= high ? 1 : 0;
   }
-  return count;
+  return w - at;
 }
 function scan16(
   values: Uint16Array,
@@ -498,18 +517,26 @@ function scan16(
   at: number,
   first: number,
 ): number {
-  let count = 0;
+  let w = at;
   if (low === high) {
     for (let row = from; row < to; row++) {
-      if (values[row] === low) out[at + count++] = first + row;
+      if ((values[row] as number) === low) out[w++] = first + row;
     }
-    return count;
+    return w - at;
+  }
+  if (low <= 0) {
+    for (let row = from; row < to; row++) {
+      out[w] = first + row;
+      w += (values[row] as number) <= high ? 1 : 0;
+    }
+    return w - at;
   }
   for (let row = from; row < to; row++) {
-    const value = values[row] ?? 0;
-    if (value >= low && value <= high) out[at + count++] = first + row;
+    const value = values[row] as number;
+    out[w] = first + row;
+    w += value >= low && value <= high ? 1 : 0;
   }
-  return count;
+  return w - at;
 }
 function scan32(
   values: Uint32Array,
@@ -521,18 +548,26 @@ function scan32(
   at: number,
   first: number,
 ): number {
-  let count = 0;
+  let w = at;
   if (low === high) {
     for (let row = from; row < to; row++) {
-      if (values[row] === low) out[at + count++] = first + row;
+      if ((values[row] as number) === low) out[w++] = first + row;
     }
-    return count;
+    return w - at;
+  }
+  if (low <= 0) {
+    for (let row = from; row < to; row++) {
+      out[w] = first + row;
+      w += (values[row] as number) <= high ? 1 : 0;
+    }
+    return w - at;
   }
   for (let row = from; row < to; row++) {
-    const value = values[row] ?? 0;
-    if (value >= low && value <= high) out[at + count++] = first + row;
+    const value = values[row] as number;
+    out[w] = first + row;
+    w += value >= low && value <= high ? 1 : 0;
   }
-  return count;
+  return w - at;
 }
 function scanI32(
   values: Int32Array,
@@ -544,19 +579,35 @@ function scanI32(
   at: number,
   first: number,
 ): number {
-  let count = 0;
+  let w = at;
   if (low === high) {
     for (let row = from; row < to; row++) {
-      if (values[row] === low) out[at + count++] = first + row;
+      if ((values[row] as number) === low) out[w++] = first + row;
     }
-    return count;
+    return w - at;
+  }
+  if (low <= -2147483648) {
+    for (let row = from; row < to; row++) {
+      out[w] = first + row;
+      w += (values[row] as number) <= high ? 1 : 0;
+    }
+    return w - at;
+  }
+  if (high >= 2147483647) {
+    for (let row = from; row < to; row++) {
+      out[w] = first + row;
+      w += (values[row] as number) >= low ? 1 : 0;
+    }
+    return w - at;
   }
   for (let row = from; row < to; row++) {
-    const value = values[row] ?? 0;
-    if (value >= low && value <= high) out[at + count++] = first + row;
+    const value = values[row] as number;
+    out[w] = first + row;
+    w += value >= low && value <= high ? 1 : 0;
   }
-  return count;
+  return w - at;
 }
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 
 /** Frame of reference: value = base + delta; the bounds move into delta space once. */
 function forPage(

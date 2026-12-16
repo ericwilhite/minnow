@@ -1,4 +1,4 @@
-import type { Catalog, ColumnDefinition, QueryResult, TableDefinition } from "@minnowdb/core";
+import type { Catalog, ColumnDefinition, QueryResult, TableDefinition } from "../types.js";
 import type { ColumnType } from "../sql/literal.js";
 import type { DevtoolsCatalogDescription } from "../target.js";
 

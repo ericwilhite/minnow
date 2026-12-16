@@ -35,6 +35,7 @@ interface StatusSnapshot {
 export type SettledLiveSnapshot<TSnapshot> = Exclude<TSnapshot, { readonly status: "loading" }>;
 
 const refreshes = new WeakMap<object, Promise<void>>();
+const refreshErrors = new WeakMap<object, unknown>();
 
 function refreshOnce(store: RefreshableLiveExternalStore<unknown>): Promise<void> {
   const key = store as object;
@@ -45,9 +46,19 @@ function refreshOnce(store: RefreshableLiveExternalStore<unknown>): Promise<void
   void refresh.then(
     () => {
       if (refreshes.get(key) === refresh) refreshes.delete(key);
+      refreshErrors.delete(key);
     },
-    () => {
+    (error: unknown) => {
       if (refreshes.get(key) === refresh) refreshes.delete(key);
+      let status: StatusSnapshot["status"] | undefined;
+      try {
+        status = (store.getSnapshot() as StatusSnapshot | null)?.status;
+      } catch {
+        status = "loading";
+      }
+      if (status === "loading") {
+        refreshErrors.set(key, error);
+      }
     },
   );
   return refresh;
@@ -62,9 +73,12 @@ export function useLiveQuery<TSnapshot>(
   options: UseLiveQueryOptions = {},
 ): TSnapshot {
   const previous = useRef<TSnapshot | undefined>(undefined);
-  const snapshot = useSyncExternalStore(query.subscribe, query.getSnapshot, query.getSnapshot);
+  const subscribe = useCallback((listener: () => void) => query.subscribe(listener), [query]);
+  const getSnapshot = useCallback(() => query.getSnapshot(), [query]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const status = (snapshot as StatusSnapshot | null)?.status;
   if (status !== "loading") {
+    refreshErrors.delete(query);
     previous.current = snapshot;
     return snapshot;
   }
@@ -72,8 +86,25 @@ export function useLiveQuery<TSnapshot>(
     return previous.current;
   }
   if (options.suspense === true) {
+    if (refreshErrors.has(query)) {
+      const error = refreshErrors.get(query);
+      const retry = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
+      if (typeof retry === "function") {
+        // Trigger a deduplicated background retry so a transiently failed custom store can clear
+        // `refreshErrors` for a subsequent ErrorBoundary reset, while throwing synchronously keeps
+        // React's immediate retry bounded (preventing infinite loops on permanently closed stores).
+        try {
+          void refreshOnce(query as RefreshableLiveExternalStore<unknown>).catch(() => undefined);
+        } catch {
+          // Synchronous refresh errors stay masked by the cached rejection thrown below.
+        }
+      }
+      // Rethrow terminal refresh rejection synchronously so React's ErrorBoundary catches it
+      // instead of re-suspending in an infinite render loop (e.g. after db.close()/store.close()).
+      throw error;
+    }
     const refresh = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
-    if (refresh === undefined) {
+    if (typeof refresh !== "function") {
       throw new TypeError("A suspense live query must provide refresh()");
     }
     // React Suspense consumes the thrown promise and retries this component when it settles.
@@ -123,5 +154,6 @@ export function useLiveSelector<TSnapshot, TSelected>(
     cache.current = { snapshot, select, selected };
     return selected;
   }, [query, select, isEqual]);
-  return useSyncExternalStore(query.subscribe, getSelected, getSelected);
+  const subscribe = useCallback((listener: () => void) => query.subscribe(listener), [query]);
+  return useSyncExternalStore(subscribe, getSelected, getSelected);
 }

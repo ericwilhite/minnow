@@ -9,9 +9,8 @@
  */
 import sqlFeatureMatrix from "@minnowdb/core/sql-feature-matrix.json";
 import { loadDuckdb, loadPglite, loadSqlite } from "../engines/vendored";
-import { bindPlanParameters, compileQuery, executeQuery } from "@minnowdb/core/query";
-import { MinnowDatabase, type DatabaseRow } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MinnowDatabase } from "@minnowdb/core";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { engineIds, engineNames } from "../protocol";
 import type {
   EngineId,
@@ -34,21 +33,6 @@ interface MatrixFeature {
 }
 
 const matrix = sqlFeatureMatrix as { version: number; features: MatrixFeature[] };
-
-const fixtureRows: DatabaseRow[] = [
-  { region: "west", amount: 10, active: true, joined: new Date("2026-01-02T00:00:00.000Z") },
-  { region: "west", amount: 6, active: false, joined: new Date("2025-12-30T00:00:00.000Z") },
-  { region: "east", amount: 3, active: true, joined: new Date("2026-02-01T00:00:00.000Z") },
-  { region: null, amount: 8, active: true, joined: null },
-];
-const fixtureDims: DatabaseRow[] = [
-  { region: "west", label: "West Coast", amount: 1 },
-  { region: "north", label: "North", amount: 2 },
-];
-const fixtureTables = new Map([
-  ["rows", fixtureRows],
-  ["dims", fixtureDims],
-]);
 
 function usesDatabase(feature: MatrixFeature): boolean {
   return (
@@ -193,7 +177,7 @@ async function createRunner(engine: EngineId): Promise<FeatureRunner> {
     // share the in-process runner.
     case "minnow":
     case "minnow-opfs":
-      return Promise.resolve(minnowRunner());
+      return minnowRunner();
     case "sqlite":
       return sqliteRunner();
     case "pglite":
@@ -203,47 +187,58 @@ async function createRunner(engine: EngineId): Promise<FeatureRunner> {
   }
 }
 
-function minnowRunner(): FeatureRunner {
+async function minnowRunner(): Promise<FeatureRunner> {
+  const baseDb = await seededMinnowDatabase();
   return {
     async execute(feature) {
-      if (usesDatabase(feature)) {
+      if (usesDatabase(feature) || (feature.setup?.length ?? 0) > 0) {
         const database = await keyedDatabase();
-        for (const statement of feature.setup ?? []) await database.execute(statement);
-        await database.execute(feature.example, feature.params);
+        try {
+          for (const statement of feature.setup ?? []) await database.execute(statement);
+          await database.execute(feature.example, feature.params);
+        } finally {
+          await database.close();
+        }
         return;
       }
-      executeQuery(
-        bindPlanParameters(compileQuery(feature.example), feature.params),
-        fixtureTables,
-      );
+      await baseDb.query(feature.example, feature.params);
     },
-    close: () => Promise.resolve(),
+    close: () => baseDb.close(),
   };
+}
+
+async function seededMinnowDatabase(): Promise<MinnowDatabase> {
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  for (const statement of fixtureDdl) await database.execute(statement);
+  return database;
 }
 
 /** Mirrors the fixture the engine's own conformance test seeds for mutation examples. */
 async function keyedDatabase(): Promise<MinnowDatabase> {
-  const database = new MinnowDatabase(new MemoryBlockStore(), { rowsPerBlock: 8 });
-  await database.createTable({
-    name: "keyed",
-    uniqueKey: "name",
-    columns: [
-      { name: "name", type: "string" },
-      { name: "score", type: "number" },
-      { name: "bonus", type: "number", nullable: true },
-    ],
-  });
-  await database.insertBatch("keyed", {
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await database.execute(
+    'CREATE TABLE "keyed" ("name" TEXT PRIMARY KEY, "score" DOUBLE PRECISION NOT NULL, "bonus" DOUBLE PRECISION)',
+  );
+  await database.insert("keyed", {
     columns: { name: ["x", "y"], score: [1, -1], bonus: [null, null] },
   });
-  await database.createTable({
-    name: "rows",
-    columns: [
-      { name: "region", type: "string", nullable: true },
-      { name: "amount", type: "number" },
-    ],
+  await database.execute(
+    'CREATE TABLE "rows" ("region" TEXT, "amount" DOUBLE PRECISION NOT NULL, "active" BOOLEAN, "joined" TIMESTAMPTZ)',
+  );
+  await database.insert("rows", {
+    columns: {
+      region: ["west", "east"],
+      amount: [1, 2],
+      active: [true, false],
+      joined: [new Date("2026-01-02T00:00:00.000Z"), new Date("2026-02-01T00:00:00.000Z")],
+    },
   });
-  await database.insertBatch("rows", { columns: { region: ["west", "east"], amount: [1, 2] } });
+  await database.execute(
+    'CREATE TABLE "dims" ("region" TEXT, "label" TEXT, "amount" DOUBLE PRECISION)',
+  );
+  await database.insert("dims", {
+    columns: { region: ["west", "north"], label: ["West Coast", "North"], amount: [1, 2] },
+  });
   return database;
 }
 

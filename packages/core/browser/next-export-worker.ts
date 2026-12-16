@@ -65,7 +65,6 @@ export type ExportRequest =
       readonly ownerAPI?: boolean;
       readonly poolTrace?: boolean;
       readonly outputClasses?: boolean;
-      readonly dictionarySizing?: "baseline" | "candidate";
       readonly verifyBytes?: boolean;
       readonly readaheadKiB: number;
       /** Row-window readahead across all columns (export-stream.ts `windowBytes`); 0: per column. */
@@ -616,13 +615,6 @@ async function seriesPass(
   if (!active || active.busy) throw new Error("No idle export series");
   if (request.mode !== "scan" || request.passes !== 1 || (!request.ownerAPI && !request.resultPort))
     throw new Error("Series requires one production scan and a fresh result port");
-  if (request.dictionarySizing) {
-    const select = (
-      globalThis as typeof globalThis & { __minnowDictionarySizing?: (variant: string) => void }
-    ).__minnowDictionarySizing;
-    if (!select) throw new Error("Dictionary comparison selector missing");
-    select(request.dictionarySizing);
-  }
   active.busy = true;
   const { space } = active.opened,
     { governor } = active;

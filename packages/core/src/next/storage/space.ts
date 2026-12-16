@@ -1754,9 +1754,10 @@ class Space implements ExtentSpace {
 
   // ── Audit ────────────────────────────────────────────────────────────────────────────────────
 
-  async audit(): Promise<void> {
+  async audit(signal?: AbortSignal): Promise<void> {
     this.cleanupAllowed();
-    const run = this.#auditing.run(() => this.#auditLoop());
+    signal?.throwIfAborted();
+    const run = this.#auditing.run(() => this.#auditLoop(signal));
     this.#audits.add(run);
     void run.then(
       () => this.#audits.delete(run),
@@ -1764,8 +1765,9 @@ class Space implements ExtentSpace {
     );
     return run;
   }
-  async #auditLoop(): Promise<void> {
+  async #auditLoop(signal?: AbortSignal): Promise<void> {
     for (;;) {
+      signal?.throwIfAborted();
       const turn = pauseIfDue();
       if (turn !== undefined) await turn;
       if (this.#activeWrites > 0) {
@@ -1778,9 +1780,12 @@ class Space implements ExtentSpace {
       }
       const epoch = this.#mutationEpoch;
       try {
-        await this.#auditNow(epoch);
+        await this.#auditNow(epoch, signal);
       } catch (error) {
-        if (!this.#sameEpoch(epoch)) continue;
+        if (signal?.aborted === true || !this.#sameEpoch(epoch)) {
+          if (signal?.aborted === true) throw error;
+          continue;
+        }
         throw error;
       }
       if (this.#sameEpoch(epoch)) return;
@@ -1795,11 +1800,13 @@ class Space implements ExtentSpace {
     );
   }
 
-  async #auditNow(epoch: number): Promise<void> {
+  async #auditNow(epoch: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     await this.settled();
+    signal?.throwIfAborted();
     // Physical audit gets W alone, before any frame phase. It never awaits a caller callback.
     await this.#metadata.run(async () => {
-      await this.#session.audit?.();
+      await this.#session.audit?.(signal);
       await this.#ensureInitialSnapshots();
     });
     const captured = await this.#metadata.run(() =>

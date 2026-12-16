@@ -3,7 +3,7 @@
  * engine's copy of a dataset. Each driver lives in its own module so an engine's wasm
  * loads only when that engine is actually used.
  */
-import type { LogicalType } from "@minnowdb/core/block-format";
+import type { LogicalType } from "../benchmark";
 import type { DatasetRecord, EngineId, EngineMaterialization } from "../protocol";
 
 export interface PreparedStatement {

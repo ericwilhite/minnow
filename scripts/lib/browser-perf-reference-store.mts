@@ -62,7 +62,7 @@ export function referenceKey(id: string): string {
     "scripts/browser-perf/page/wide-data.ts",
   ]);
   const generator = sourceHash([
-    "package-lock.json",
+    "pnpm-lock.yaml",
     "scripts/browser-perf/postgres-reference.mts",
     "scripts/lib/browser-perf-float.mts",
     "scripts/lib/browser-perf-reference-order.mts",

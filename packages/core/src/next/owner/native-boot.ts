@@ -15,6 +15,7 @@ import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import type { Grant, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
+import { openBackendSession } from "../storage/session-accounting.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
 import { openWritePath, WritePathImpl } from "../write/engine.js";
@@ -57,12 +58,19 @@ export interface NativeBootOptions {
   /** Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (128 MiB). */
   readonly memoryLimitBytes?: number;
   readonly durability?: "strict" | "relaxed";
+  /** Optional IndexedDB backend configuration threaded to `chooseBackend` / backend factories. */
+  readonly indexeddb?: {
+    readonly durability?: "strict" | "relaxed";
+  };
   readonly transactionIdleTimeoutMs?: number;
   readonly signal?: AbortSignal;
 }
 interface ResolvedNativeBootOptions {
   readonly memoryLimitBytes: number;
   readonly durability?: "strict" | "relaxed";
+  readonly indexeddb?: {
+    readonly durability?: "strict" | "relaxed";
+  };
   readonly transactionIdleTimeoutMs?: number;
   readonly signal?: AbortSignal;
 }
@@ -72,6 +80,17 @@ function checkLease(lease: OwnerLease): void {
 function validateDurability(value: unknown): void {
   if (value !== undefined && value !== "strict" && value !== "relaxed")
     throw new TypeError("durability must be strict or relaxed");
+}
+function validateIndexedDbOptions(
+  value: unknown,
+): { readonly durability?: "strict" | "relaxed" } | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new TypeError("indexeddb must be an object");
+  const durability = (value as { readonly durability?: unknown }).durability;
+  if (durability !== undefined && durability !== "strict" && durability !== "relaxed")
+    throw new TypeError("indexeddb.durability must be strict or relaxed");
+  return durability === undefined ? {} : { durability };
 }
 function resolveMemoryLimit(value: unknown): number {
   if (value === undefined) return DEFAULT_MEMORY_LIMIT_BYTES;
@@ -83,6 +102,7 @@ function resolveMemoryLimit(value: unknown): number {
 function validate(options: Omit<NativeBootOptions, "backend">): ResolvedNativeBootOptions {
   const memoryLimitBytes = resolveMemoryLimit(options.memoryLimitBytes);
   validateDurability(options.durability);
+  const indexeddb = validateIndexedDbOptions(options.indexeddb);
   if (
     options.transactionIdleTimeoutMs !== undefined &&
     (!Number.isSafeInteger(options.transactionIdleTimeoutMs) ||
@@ -93,6 +113,7 @@ function validate(options: Omit<NativeBootOptions, "backend">): ResolvedNativeBo
   return {
     memoryLimitBytes,
     ...(options.durability === undefined ? {} : { durability: options.durability }),
+    ...(indexeddb === undefined ? {} : { indexeddb }),
     ...(options.transactionIdleTimeoutMs === undefined
       ? {}
       : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
@@ -338,6 +359,7 @@ async function openResources(
 ): Promise<Resources> {
   const governor = new Governor(options.memoryLimitBytes);
   let session: StoreSession | null = null,
+    sessionMemory: CacheMemory | null = null,
     startup: Grant | null = null,
     scratchControl: Grant | null = null,
     unregisterScratch: (() => void) | null = null,
@@ -376,18 +398,45 @@ async function openResources(
       notifyIfFailed();
     }, 0);
   };
+  const openSession = async () => {
+    const memory = governor.registerCache({
+      label: "storage session",
+      evictableBytes: 0,
+      evict: () => 0,
+    });
+    sessionMemory = memory;
+    try {
+      return watchSession(
+        await openBackendSession(backend, lease, {
+          memory,
+          registerCache: (cache) => governor.registerCache(cache),
+        }),
+        scheduleHealthCheck,
+      );
+    } catch (error) {
+      sessionMemory = null;
+      memory.unregister();
+      throw error;
+    }
+  };
   const closeSessionStorage = async () => {
     const currentSpace = space,
       currentStartup = startup,
-      currentSession = session;
+      currentSession = session,
+      currentSessionMemory = sessionMemory;
     space = null;
     startup = null;
     session = null;
+    sessionMemory = null;
     try {
       await currentSpace?.close();
     } finally {
       currentStartup?.close();
-      await currentSession?.close();
+      try {
+        await currentSession?.close();
+      } finally {
+        currentSessionMemory?.unregister?.();
+      }
     }
   };
   const closeStorage = () =>
@@ -407,7 +456,7 @@ async function openResources(
     ]));
   const reopen = async (kept: readonly Grant[] = [], signal?: AbortSignal) => {
     await closeSessionStorage();
-    session = watchSession(await backend.open(lease), scheduleHealthCheck);
+    session = await openSession();
     startup = await governor.admit({
       label: "owner startup",
       minimumBytes: 0,
@@ -441,7 +490,7 @@ async function openResources(
   try {
     options.signal?.throwIfAborted();
     checkLease(lease);
-    session = watchSession(await backend.open(lease), scheduleHealthCheck);
+    session = await openSession();
     startup = await governor.admit({
       label: "owner startup",
       minimumBytes: 0,
@@ -804,7 +853,10 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
  * machinery. Entry-point side effects and exported worker barrels remain a cutover step. */
 export async function startNativeOwnerHost(
   init: OwnerHostInit,
-  backendFor: (database: string) => StorageBackend | Promise<StorageBackend>,
+  backendFor: (
+    database: string,
+    options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } },
+  ) => StorageBackend | Promise<StorageBackend>,
   options: Omit<NativeBootOptions, "backend" | "signal">,
   deps: OwnerHostDeps,
 ) {
@@ -818,6 +870,11 @@ export async function startNativeOwnerHost(
   const durability = Object.hasOwn(supplied, "durability")
     ? supplied.durability
     : defaults.durability;
+  const rawIndexedDb =
+    Object.hasOwn(supplied, "indexeddb") && supplied.indexeddb !== undefined
+      ? supplied.indexeddb
+      : defaults.indexeddb;
+  const indexeddb = validateIndexedDbOptions(rawIndexedDb);
   const idle = Object.hasOwn(supplied, "transactionIdleTimeoutMs")
     ? supplied.transactionIdleTimeoutMs
     : defaults.transactionIdleTimeoutMs;
@@ -828,6 +885,7 @@ export async function startNativeOwnerHost(
   const settings = validate({
     memoryLimitBytes,
     ...(durability === undefined ? {} : { durability }),
+    ...(indexeddb === undefined ? {} : { indexeddb }),
     ...(idle === undefined ? {} : { transactionIdleTimeoutMs: idle }),
   }); // Refuse bad settings before the first mutation-authority acquisition.
   interface Fence {
@@ -836,9 +894,26 @@ export async function startNativeOwnerHost(
     resources: Resources | null;
   }
   const factory: OwnerEngineFactory<Fence> = {
-    async openFence(database) {
-      const backend = await backendFor(database);
-      return { backend, lease: await backend.acquire(), resources: null };
+    async openFence(database, acquireOptions) {
+      const startedAt = Date.now();
+      const backend =
+        settings.indexeddb === undefined
+          ? await backendFor(database)
+          : await backendFor(database, { indexeddb: settings.indexeddb });
+      let leaseTimeoutMs: number | undefined;
+      if (acquireOptions?.timeoutMs !== undefined) {
+        const remaining = acquireOptions.timeoutMs - (Date.now() - startedAt);
+        // Leave a small cushion before the outer acquireFenced deadline so a specific inner
+        // refusal (such as StoreLockedError on an orphan OPFS handle) surfaces instead of being
+        // raced out by the outer OwnerUnresponsiveError timer.
+        const cushion = Math.min(50, Math.floor(Math.max(0, remaining) / 5));
+        leaseTimeoutMs = Math.max(1, remaining - cushion);
+      }
+      const lease =
+        leaseTimeoutMs === undefined
+          ? await backend.acquire()
+          : await backend.acquire({ timeoutMs: leaseTimeoutMs });
+      return { backend, lease, resources: null };
     },
     async open(fence) {
       const resources = await openResources(fence.backend, fence.lease, settings);

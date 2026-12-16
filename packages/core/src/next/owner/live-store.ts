@@ -24,10 +24,21 @@ import {
 import { MemoryAdmissionError } from "../memory-values.js";
 import { prepareLiveError } from "../live/errors.js";
 import { LIVE_ERROR_SCRATCH_BYTES } from "../live/constants.js";
-import { DatabaseReplacedError, fromWireError, ownerErrorRegistry } from "./errors.js";
+import {
+  ClientClosedError,
+  DatabaseReplacedError,
+  fromWireError,
+  ownerErrorRegistry,
+} from "./errors.js";
 const CLIENT_LIVE_CAP = 64 * 1048576;
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
 const accounts = new WeakMap<ProtocolClient, { used: number }>();
+
+function liveStoreClosedError(): ClientClosedError {
+  const error = new ClientClosedError();
+  error.message = "Live store is closed";
+  return error;
+}
 
 export interface NativeLiveOptions<R extends object> {
   readonly key?: LiveKeyOf<R>;
@@ -156,6 +167,9 @@ export class NativeLiveStore<R extends object = Row> {
   get usedBytes(): number {
     return this.#used;
   }
+  #isClosed(): boolean {
+    return this.#closed;
+  }
   /** Call at user-code boundaries: callbacks and cloning may reenter close/refresh. */
   #current(token = this.#token, signal?: AbortSignal): boolean {
     return !this.#closed && this.#replacement === null && token === this.#token && !signal?.aborted;
@@ -194,7 +208,7 @@ export class NativeLiveStore<R extends object = Row> {
     return this.#snapshot ?? cell;
   };
   readonly subscribe = (listener: () => void): (() => void) => {
-    if (this.#closed) throw new Error("Live store is closed");
+    if (this.#closed) throw liveStoreClosedError();
     const stop = this.#state.subscribe(() => {
       if (!this.#closed) listener();
     });
@@ -342,14 +356,15 @@ export class NativeLiveStore<R extends object = Row> {
     delivery: Parameters<ClientLiveOptions["onResult"]>[3],
   ): Promise<void> {
     if (!this.#current(token, signal)) return;
-    // Reserve decoding's vectors, strings, row objects and owned copies BEFORE materializing.
+    // Reserve decoding's vectors, strings, row objects and owned copies BEFORE materializing;
+    // excess headroom is returned once actual decoded `required` bytes are measured below.
     let bytes =
       4096 +
       6 * liveValueBytes(input.columns) +
       delivery.keyChanges.reduce((sum, effect) => sum + 16 * effect.bytes, 0) +
       input.frames.reduce(
         (sum, frame) =>
-          sum + 32 * payloadBytes(frame) + frame.rowCount * (input.columns.length + 1) * 1024,
+          sum + 32 * payloadBytes(frame) + frame.rowCount * (input.columns.length + 1) * 128,
         0,
       );
     if (!this.#allocate(bytes)) throw new MemoryAdmissionError("live client decode", bytes, 0);
@@ -390,6 +405,9 @@ export class NativeLiveStore<R extends object = Row> {
       if (required > bytes) {
         if (!this.#allocate(required - bytes))
           throw new MemoryAdmissionError("live transformed rows", required, 0);
+        bytes = required;
+      } else if (required < bytes) {
+        this.#free(bytes - required);
         bytes = required;
       }
       if (!this.#current(token, signal)) return;
@@ -481,7 +499,7 @@ export class NativeLiveStore<R extends object = Row> {
     }
   }
   readonly refresh = (): Promise<void> => {
-    if (this.#closed) return Promise.reject(new Error("Live store is closed"));
+    if (this.#closed) return Promise.reject(liveStoreClosedError());
     if (this.#wait !== null) return this.#wait.promise;
     let resolve!: () => void;
     const promise = new Promise<void>((done) => {
@@ -497,7 +515,7 @@ export class NativeLiveStore<R extends object = Row> {
     return promise;
   };
   [Symbol.asyncIterator](): AsyncIterator<NativeStoreSnapshot<R>, undefined> {
-    if (this.#closed) throw new Error("Live store is closed");
+    if (this.#closed) throw liveStoreClosedError();
     if (!this.#allocate(1024)) throw new MemoryAdmissionError("live iterator", 1024, 0);
     let stopped = false,
       dirty = true,
@@ -553,7 +571,8 @@ export class NativeLiveStore<R extends object = Row> {
       pending = null;
     };
     this.#iterators.add(finish);
-    if (!this.#current()) finish();
+    // `subscribe()` above can reentrantly close this store (e.g. a listener closing on mount).
+    if (this.#isClosed()) finish();
     return {
       next: () => {
         if (stopped || this.#closed) return Promise.resolve(done);

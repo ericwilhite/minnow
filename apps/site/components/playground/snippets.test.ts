@@ -6,7 +6,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import * as core from "@minnowdb/core";
 import { MinnowDatabase } from "@minnowdb/core";
 import * as coreClient from "@minnowdb/core/client";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { createKysely, search } from "@minnowdb/kysely";
 import { sql } from "kysely";
 import { retailBatches, retailDefinition, retailSchema } from "@/lib/dataset/retail";
@@ -128,11 +128,11 @@ describe("the console's declarations", () => {
   it("rejects value imports that have declarations but no runtime module", () => {
     const compilerOptions = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext };
     const valueImport = ts.transpileModule(
-      'import { MemoryBlockStore } from "@minnowdb/core/storage/memory"; void MemoryBlockStore;',
+      'import { MemoryBackend } from "@minnowdb/core/storage/memory"; void MemoryBackend;',
       { compilerOptions },
     ).outputText;
     const typeImport = ts.transpileModule(
-      'import type { MemoryBlockStore } from "@minnowdb/core/storage/memory"; void 0;',
+      'import type { MemoryBackend } from "@minnowdb/core/storage/memory"; void 0;',
       { compilerOptions },
     ).outputText;
     expect(unsupportedRuntimeImports(valueImport, PLAYGROUND_RUNTIME_MODULES)).toEqual([
@@ -152,26 +152,19 @@ describe("the console's declarations", () => {
       'const row = await db.selectFrom("stores").select(["city"]).executeTakeFirstOrThrow();',
       "const city: string = row.city;",
       "void city;",
-      "void database.listTables();",
+      "void database.describeCatalog();",
     ].join("\n");
     expect(diagnose(probe)).toEqual([]);
   });
 
-  it("type the engine by the same declaration: rows, keys, guards and reads by table name", () => {
+  it("type the 1.0 client and shipped schema declaration", () => {
     const probe = [
-      'const stores = await database.readTable("stores", { columns: ["store_id", "city"] });',
-      "const city: string = stores[0]!.city;",
-      'const orders = await database.readTable("orders");',
-      "const total: number = orders[0]!.total;",
-      'const [store] = await database.readTable("stores");',
-      'await database.upsert("stores", { ...store!, code: "X" }, {',
-      '  conflictWhere: { column: "city", operator: "=", value: city },',
-      "});",
-      'await database.update("orders", orders[0]!.order_id, { status: "completed" });',
-      "void total;",
-      // The declaration itself is importable, as the setup snippet says.
+      'const result = await database.query("SELECT store_id, city FROM stores LIMIT 1");',
+      "const rows = result.rows();",
+      "const catalog = await database.describeCatalog();",
+      "const stats = await database.storageStats();",
       'import { retailDefinition } from "./schema";',
-      "void retailDefinition.tables.length;",
+      "void [rows, catalog.tables.length, stats.appliedLsn, retailDefinition.tables.length];",
     ].join("\n");
     expect(diagnose(probe)).toEqual([]);
   });
@@ -179,16 +172,9 @@ describe("the console's declarations", () => {
   it("reject a column the playground's schema does not have", () => {
     expect(diagnose('db.selectFrom("orders").select(["nmae"]);').join(" ")).toMatch(/nmae/);
     expect(diagnose('db.selectFrom("ordrs").selectAll();').join(" ")).toMatch(/ordrs/);
-    expect(diagnose('await database.insertBatch("stroes", []);').join(" ")).toMatch(/"stores"/);
-    expect(diagnose('await database.insertBatch("stores", [{ store_id: 1 }]);').join(" ")).toMatch(
-      /code/,
+    expect(diagnose('db.selectFrom("stores").where("store_id", "=", "bad");').join(" ")).toMatch(
+      /not assignable/i,
     );
-    expect(
-      diagnose('await database.update("orders", "1", { status: "completed" });').join(" "),
-    ).toMatch(/number/);
-    expect(
-      diagnose('await database.readTable("orders", { columns: ["nmae"] });').join(" "),
-    ).toMatch(/nmae/);
   });
 
   it("infers the complete aggregate sample without output generics", () => {
@@ -196,7 +182,7 @@ describe("the console's declarations", () => {
     if (aggregate === undefined) throw new Error("Missing revenue aggregate snippet");
     expect(
       diagnose(
-        `${aggregate.code}\nconst inferred: { month: Date; orders: number; revenue: number } = rows[0]!;\nvoid inferred;`,
+        `${aggregate.code}\nconst inferred: { month: string; orders: number; revenue: number } = rows[0]!;\nvoid inferred;`,
       ),
     ).toEqual([]);
   });
@@ -222,10 +208,10 @@ describe("running every snippet", () => {
   let scope: Parameters<typeof runSnippet>[1];
 
   beforeAll(async () => {
-    const engine = new MinnowDatabase(new MemoryBlockStore());
+    const engine = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await engine.migrate(retailDefinition);
     for (const batch of retailBatches({ scale: 0.05 })) {
-      await engine.insertBatch(batch.table, batch.rows);
+      await engine.insert(batch.table, batch.rows);
     }
     const modules = {
       kysely: { sql },

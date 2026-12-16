@@ -6,6 +6,23 @@ import { bindParameters, checkParameterType } from "./parameters.js";
 import { compilePlan, type CompileOptions } from "./plan.js";
 import { QueryExecution } from "./run.js";
 
+function planUsesSequences(value: unknown, seen = new Set<object>()): boolean {
+  if (typeof value !== "object" || value === null || ArrayBuffer.isView(value) || seen.has(value))
+    return false;
+  seen.add(value);
+  if (Array.isArray(value)) return value.some((item: unknown) => planUsesSequences(item, seen));
+  const node = value as Record<string, unknown>;
+  if (
+    node.op === "call" &&
+    (node.fn === "nextval" ||
+      node.fn === "setval" ||
+      node.fn === "currval" ||
+      node.fn === "lastval")
+  )
+    return true;
+  return Object.values(node).some((item) => planUsesSequences(item, seen));
+}
+
 export function createExecutor(options: CompileOptions = {}): Executor {
   return {
     prepare(source: PhysicalPlan): PreparedPlan {
@@ -17,7 +34,7 @@ export function createExecutor(options: CompileOptions = {}): Executor {
         plan,
         columns: plan.columns,
         kind: plan.root.op === "modify" ? ("modify" as const) : ("query" as const),
-        usesSequences: false,
+        usesSequences: planUsesSequences(plan),
         bind: (values: readonly ParameterValue[], grant: Grant) =>
           bindParameters(plan, values, grant),
         execute: (request: ExecuteRequest) => new QueryExecution(plan, request, program),

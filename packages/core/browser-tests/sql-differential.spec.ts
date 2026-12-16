@@ -112,19 +112,19 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       // or routing one around execution a visible review change instead of silently weakening CI.
       expect(result.matrix).toEqual({
         entries: 395,
-        supported: 329,
-        compatibleReadsCompared: 220,
+        supported: 336,
+        compatibleReadsCompared: 234,
         compatibleReadAcceptance: 1,
-        nonportableReadsAccepted: 30,
-        compatibleMutationsCompared: 31,
-        compatibleWritesAccepted: 39,
-        nonportableWritesAccepted: 8,
+        nonportableReadsAccepted: 17,
+        compatibleMutationsCompared: 34,
+        compatibleWritesAccepted: 44,
+        nonportableWritesAccepted: 6,
         // Fixed, independently authored postconditions overlay the acceptance categories above.
         // They cover mutation targets, triggers, transactions, and the highest-risk catalog DDL.
-        behaviorProbedFeatures: 80,
-        behaviorProbeSteps: 165,
-        behaviorProbeOracleComparisons: 3,
-        unsupportedRejected: 66,
+        behaviorProbedFeatures: 71,
+        behaviorProbeSteps: 166,
+        behaviorProbeOracleComparisons: 2,
+        unsupportedRejected: 59,
       });
       expect(result.matrix.supported + result.matrix.unsupportedRejected).toBe(
         result.matrix.entries,

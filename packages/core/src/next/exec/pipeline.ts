@@ -208,6 +208,8 @@ class Driver {
   /** A pulled item not pushed yet (`undefined`: nothing pulled). */
   #item: SourceItem | null | undefined = undefined;
   #finished = false;
+  /** Guarantee at least one source pull after a cooperative yield so clock jitter cannot livelock. */
+  #justYielded = false;
 
   constructor(
     readonly source: BatchSource,
@@ -251,10 +253,13 @@ class Driver {
       this.signal?.throwIfAborted();
       if (this.#finished) return null;
       if (this.#item === undefined) {
-        if (this.#clock.due(this.#interval))
+        if (!this.#justYielded && this.#clock.due(this.#interval)) {
+          this.#justYielded = true;
           return yieldTask().then(() => {
             afterYield(this.#clock);
           });
+        }
+        this.#justYielded = false;
         const next = this.source.next();
         if (isPromise(next))
           return next.then((item) => {

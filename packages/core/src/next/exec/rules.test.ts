@@ -60,14 +60,21 @@ describe("compileTableRules", () => {
     }).not.toThrow();
   });
 
-  it("accepts expressions that match the table", () => {
+  it("accepts expressions that match the table and tracks their column dependencies", () => {
     const def = table([column(1), column(2, "c1 * 2")], [check]);
-    expect(() =>
-      compileTableRules(def, 3, {
-        checks: [{ checkId: 9, condition: positive(0) }],
-        generated: [{ columnId: 2, expr: col(0) }],
-      }),
-    ).not.toThrow();
+    const rules = compileTableRules(def, 3, {
+      checks: [{ checkId: 9, condition: positive(0) }],
+      generated: [{ columnId: 2, expr: col(0) }],
+    });
+    const batch = { length: 1, columns: [], selection: null };
+    // Unbound compiled rules skip untouched columns and require a binding when triggered.
+    expect(() => {
+      rules.generate(batch, [2]);
+    }).not.toThrow();
+    expect(() => {
+      rules.generate(batch, [1]);
+    }).toThrow("row rules require an execution binding");
+    expect(() => rules.check(batch, [1])).toThrow("row rules require an execution binding");
   });
 
   it("skips checks that read none of the written columns", () => {

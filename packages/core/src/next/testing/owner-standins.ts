@@ -75,6 +75,7 @@ import type {
   PlannerContext,
   StatementPlanner,
 } from "../owner/planner.js";
+import { YIELD_INTERVAL_MS } from "../task.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import type { FlatVector, Int64Values } from "../vector/vector.js";
@@ -639,7 +640,7 @@ interface Program {
 }
 
 /** The executor yields at least this often (B4 `YIELD_INTERVAL_MS`). */
-export const YIELD_SLICE_MS = 4;
+export const YIELD_SLICE_MS = YIELD_INTERVAL_MS;
 
 /** A task boundary (a message, not a timer: no clamping). */
 function yieldTask(): Promise<void> {
@@ -1440,6 +1441,8 @@ function* rowsOf(rel: Rel, context: Context): Evaluation<Tuple[]> {
       return out;
     }
     case "keyLookup": {
+      if (rel.arrayKeys !== undefined)
+        throw new UnsupportedPlanError("keyLookup arrayKeys in the stand-in executor");
       const { def, rows } = tableOf(context, rel.tableId);
       const index = def.indexes.find((candidate) => candidate.id === rel.indexId);
       if (index === undefined)

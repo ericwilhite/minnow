@@ -18,15 +18,16 @@ import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
-import { isAggregateCall, isUnaryMinus } from "../../engine/query.js";
-import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
 import {
-  intervalDomainParts,
-  intervalDomainValue,
-  externalSqlDomainValue,
-} from "../../engine/sql-domains.js";
+  decorrelatedOriginOf,
+  isAggregateCall,
+  isC11NumericCast,
+  isUnaryMinus,
+  isUnboundedVarcharNode,
+} from "../../engine/query.js";
+import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
 import { timestampLiteralSources } from "../../date-value.js";
-import { parseDate, timestampFromDate } from "../temporal.js";
+import { parseDate, parseIntervalFields, timestampFromDate } from "../temporal.js";
 import { parseTimestampLiteral } from "./timestamp-literals.js";
 import {
   baseType,
@@ -35,8 +36,12 @@ import {
   commonType,
   comparisonType,
   listCommonType,
+  markC11LoweredCast,
   nameOf,
   operandName,
+  rememberOrderCastTag,
+  rememberOrderOrigin,
+  rememberUnfoldedExpr,
   resolveFunction,
   settle,
   type ParameterTypes,
@@ -52,6 +57,7 @@ import {
   integerLiteral,
   integerLiteralValue,
   intervalLiteral,
+  nullLiteral,
   parseDecimalText,
   textLiteral,
   timestampLiteral,
@@ -109,6 +115,8 @@ export interface ExpressionState {
   /** Stable explicit casts are legal in queries/defaults but not stored generation. */
   stable?: boolean;
   sequences: boolean;
+  /** Set when any expression lowered in the current query block carries a decorrelated origin. */
+  sawDecorrelated?: boolean;
   /**
    * Subqueries in scopes that cannot attach one (HAVING, grouped select lists, DML
    * expressions): uncorrelated ones become init plans; anything else is refused.
@@ -361,7 +369,7 @@ function signedNumberLiteral(expression: Expression): Typed | null {
       const text = sign(operand.exactText);
       return numberLiteral(Number(text), text, false);
     }
-    const parsed = parseDecimalText(String(externalSqlDomainValue(operand.value)));
+    const parsed = parseDecimalText(String(stripDomainPrefix(operand.value)));
     if (parsed !== null)
       return {
         expr: decimalLiteral(negative ? -parsed.coefficient : parsed.coefficient, parsed.scale),
@@ -372,11 +380,43 @@ function signedNumberLiteral(expression: Expression): Typed | null {
   return null;
 }
 
-function nativeInterval(fields: readonly [number, number, number]): ScalarExpr {
-  const [months, days, micros] = fields;
-  if (months < -2147483648 || months > 2147483647 || days < -2147483648 || days > 2147483647)
-    throw new PlanningError("interval out of range", "22015");
-  return intervalLiteral(months, days, BigInt(micros));
+const DOMAIN_PREFIX = "\u0000minnow-domain:";
+
+function stripDomainPrefix(value: unknown): unknown {
+  if (typeof value !== "string" || !value.startsWith(DOMAIN_PREFIX)) return value;
+  const body = value.slice(DOMAIN_PREFIX.length);
+  const sep = body.indexOf(":");
+  if (sep === -1) return value;
+  const kind = body.slice(0, sep);
+  const rest = body.slice(sep + 1);
+  if (kind === "numeric") {
+    const colon = rest.indexOf(":");
+    return colon === -1 ? rest : rest.slice(colon + 1);
+  }
+  return rest;
+}
+
+function parseNativeInterval(text: string): ScalarExpr {
+  const fields = parseIntervalFields(text);
+  if (fields === "overflow") throw new PlanningError("interval out of range", "22015");
+  return intervalLiteral(fields.months, fields.days, fields.micros);
+}
+
+function parseIntervalFromDomainValue(value: unknown): ScalarExpr {
+  if (typeof value === "string" && value.startsWith(`${DOMAIN_PREFIX}interval:`)) {
+    const body = value.slice(`${DOMAIN_PREFIX}interval:`.length);
+    const tagged = /^(-?\d+),(-?\d+),(-?\d+)$/u.exec(body);
+    if (tagged !== null) {
+      const months = Number(tagged[1]);
+      const days = Number(tagged[2]);
+      const micros = BigInt(tagged[3] ?? "0");
+      if (months < -2147483648 || months > 2147483647 || days < -2147483648 || days > 2147483647)
+        throw new PlanningError("interval out of range", "22015");
+      return intervalLiteral(months, days, micros);
+    }
+    return parseNativeInterval(body);
+  }
+  return parseNativeInterval(String(stripDomainPrefix(value)));
 }
 
 function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typed {
@@ -393,7 +433,7 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
     return { expr: timestampLiteral(micros, zoned), nullable: false, big: false };
   }
   if (expression.internalSqlValue === true && expression.sqlDomain !== undefined) {
-    const text = String(externalSqlDomainValue(value));
+    const text = String(stripDomainPrefix(value));
     const domain = expression.sqlDomain;
     switch (domain.kind) {
       case "numeric": {
@@ -416,9 +456,7 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
         // normalizer. It cannot supply their original number spelling to the raw JSON core.
         throw unsupported("function", "front-end materialized JSON without source spelling");
       case "interval": {
-        const fields = intervalDomainParts(value);
-        if (fields === undefined) throw unsupported("function", "interval without exact fields");
-        return { expr: nativeInterval(fields), nullable: false, big: false };
+        return { expr: parseIntervalFromDomainValue(value), nullable: false, big: false };
       }
       case "time":
       case "uuid": {
@@ -473,10 +511,23 @@ export function callFunction(
     args: coerced.map((arg) => arg.expr),
     type: resolved.result,
   };
+  const folded = foldConstant(expr);
+  if (folded !== null) rememberUnfoldedExpr(folded, expr);
+  const firstKnown =
+    (fn === "coalesce" || fn === "greatest" || fn === "least") &&
+    resolved.result.kind === "text" &&
+    resolved.result.fixed !== true
+      ? args.find((arg) => arg.pending === undefined)
+      : undefined;
+  const preserveVarchar =
+    firstKnown?.expr.type.kind === "text" &&
+    firstKnown.expr.type.fixed !== true &&
+    (firstKnown.varchar === true || firstKnown.expr.type.maxLength !== undefined);
   return {
-    expr: foldConstant(expr) ?? expr,
+    expr: folded ?? expr,
     nullable: nullable ?? anyNullable,
     big: resolved.result.kind === "int64" && coerced.some((arg) => arg.big),
+    ...(preserveVarchar ? { varchar: true as const } : {}),
   };
 }
 
@@ -510,15 +561,21 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
     left !== right &&
     ((INTEGER_FAMILY.has(left) && INTEGER_FAMILY.has(right)) ||
       (FLOAT_FAMILY.has(left) && FLOAT_FAMILY.has(right)));
+  const resultType: PhysicalType =
+    common.kind === "decimal" && a.pending === undefined && a.expr.type.kind === "decimal"
+      ? a.expr.type
+      : common.kind === "text" && common.fixed !== true
+        ? { kind: "text" }
+        : common;
   const call: Typed = {
     expr: {
       op: "call",
       fn: "nullif",
       args: coerced,
-      type: common,
+      type: resultType,
     },
     nullable: true,
-    big: common.kind === "int64" && first.big,
+    big: resultType.kind === "int64" && first.big,
   };
   // Widening an integer (or a float4) and back is exact, so the value is the first argument's.
   return sameFamily ? coerce(call, a.expr.type, "explicit", state.parameters) : call;
@@ -790,11 +847,15 @@ export function lowerCondition(
       quantified.cmp,
     );
     const coercedLeft = coerce(l, common, "implicit", state.parameters);
+    const collation = collationOf([l, r]);
+    const args: ScalarExpr[] = [coercedLeft.expr, r.expr, textLiteral(quantified.cmp)];
+    if (collation !== null && collation !== "C" && collation !== "default")
+      args.push(textLiteral(collation));
     return {
       expr: {
         op: "call",
         fn: quantified.quantifier === "any" ? "array_any" : "array_all",
-        args: [coercedLeft.expr, r.expr, textLiteral(quantified.cmp)],
+        args,
         type: BOOL,
       },
       nullable: true,
@@ -928,11 +989,15 @@ export function lowerCondition(
         const elemType = (multiArray.expr.type as Extract<PhysicalType, { kind: "array" }>).element;
         const common = comparisonType([arg, typedAs(elemType)], state.parameters, cmp);
         const coercedLeft = coerce(arg, common, "implicit", state.parameters);
+        const collation = collationOf([arg, ...items]);
+        const args: ScalarExpr[] = [coercedLeft.expr, multiArray.expr, textLiteral(cmp)];
+        if (collation !== null && collation !== "C" && collation !== "default")
+          args.push(textLiteral(collation));
         return {
           expr: {
             op: "call",
             fn: operator === "IN" ? "array_any" : "array_all",
-            args: [coercedLeft.expr, multiArray.expr, textLiteral(cmp)],
+            args,
             type: BOOL,
           },
           nullable: true,
@@ -1073,10 +1138,23 @@ export function lowerJsonValue(
     const field = rowFieldSource(expression);
     if (field !== undefined) {
       const value = scope.rowField?.(field.qualifier, field.ordinal);
-      if (value !== undefined) return value;
+      if (value?.record) return value;
+    } else {
+      const source = identifierSource(expression);
+      const dot = expression.reference.indexOf(".");
+      const value =
+        scope.columnParts !== undefined
+          ? source !== undefined
+            ? scope.columnParts(source.parts)
+            : dot !== -1
+              ? scope.columnParts([
+                  expression.reference.slice(0, dot),
+                  expression.reference.slice(dot + 1),
+                ])
+              : scope.column(expression.reference)
+          : scope.column(expression.reference);
+      if (value?.record) return value;
     }
-    const value = scope.column(expression.reference);
-    if (value?.record) return value;
   }
 
   if (
@@ -1214,13 +1292,11 @@ function lowerCall(
       const source = elapsed === undefined ? undefined : intervalArithmeticSource(elapsed);
       if (source === undefined || value === undefined)
         throw unsupported("function", "date_add without operator provenance");
-      const fields = intervalDomainParts(intervalDomainValue(source.text));
-      if (fields === undefined) throw unsupported("function", "interval without exact fields");
       return callFunction(
         source.subtract ? "sub" : "add",
         [
           lowerExpression(value, scope, state),
-          { expr: nativeInterval(fields), nullable: false, big: false },
+          { expr: parseNativeInterval(source.text), nullable: false, big: false },
         ],
         state,
       );
@@ -1234,7 +1310,54 @@ function lowerCall(
       // enum_out can change after a label rename. Assignment coercion is distinct:
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;
-      return coerce(input, type, "explicit", state.parameters);
+      const targetIsVarchar =
+        type.kind === "text" &&
+        type.fixed !== true &&
+        (type.maxLength !== undefined || isUnboundedVarcharNode(target));
+      const targetIsPlainText =
+        type.kind === "text" &&
+        type.fixed !== true &&
+        type.maxLength === undefined &&
+        !isUnboundedVarcharNode(target);
+      const inputIsVarchar =
+        input.pending === undefined &&
+        input.expr.type.kind === "text" &&
+        input.expr.type.fixed !== true &&
+        (input.varchar === true || input.expr.type.maxLength !== undefined);
+      const result = coerce(input, type, "explicit", state.parameters);
+      if (isC11NumericCast(target) && result.expr.op === "cast") {
+        markC11LoweredCast(result.expr);
+      }
+      if (targetIsVarchar) {
+        if (type.maxLength === undefined) {
+          if (inputIsVarchar && input.expr.type.maxLength === undefined) {
+            return { ...result, varchar: true };
+          }
+          const expr = result.expr === input.expr ? { ...result.expr } : result.expr;
+          rememberOrderCastTag(
+            expr,
+            "varchar",
+            input.pending === undefined ? input.expr : undefined,
+          );
+          return { ...result, expr, varchar: true };
+        }
+        return { ...result, varchar: true };
+      }
+      if (targetIsPlainText) {
+        if (inputIsVarchar) {
+          const expr = result.expr === input.expr ? { ...result.expr } : result.expr;
+          rememberOrderCastTag(expr, "text", input.expr);
+          const { varchar: _ignored, ...plain } = result;
+          void _ignored;
+          return { ...plain, expr };
+        }
+        if (result.varchar === true) {
+          const { varchar: _ignored, ...plain } = result;
+          void _ignored;
+          return plain;
+        }
+      }
+      return result;
     }
     case "ARRAY": {
       if (args.length === 0)
@@ -1381,13 +1504,37 @@ function lowerCall(
       };
     case "NEXTVAL":
     case "CURRVAL": {
-      const [nameArg] = args;
+      if (args.length !== 1)
+        throw new PlanningError(`${name.toLowerCase()} takes one argument`, "42883");
+      let nameArg = args[0];
+      while (
+        nameArg?.kind === "call" &&
+        nameArg.name === "CAST" &&
+        nameArg.arguments.length === 2 &&
+        nameArg.arguments[1]?.kind === "literal" &&
+        (nameArg.arguments[1].value === "enum:regclass" || nameArg.arguments[1].value === "string")
+      ) {
+        nameArg = nameArg.arguments[0];
+      }
+      if (nameArg?.kind === "literal" && nameArg.value === null) {
+        return {
+          expr: nullLiteral({ kind: "int64" }),
+          nullable: true,
+          big: true,
+        };
+      }
       if (nameArg?.kind !== "literal" || typeof nameArg.value !== "string")
         throw unsupported("function", `${name} of a computed sequence name`);
-      const sequenceName = nameArg.value;
-      const sequence = state.catalog.sequences.find((candidate) => candidate.name === sequenceName);
+      const sequenceName = parseRegclassSequenceName(nameArg.value);
+      const sequence =
+        sequenceName === null
+          ? undefined
+          : state.catalog.sequences.find((candidate) => candidate.name === sequenceName);
       if (sequence === undefined)
-        throw new PlanningError(`relation "${sequenceName}" does not exist`, "42P01");
+        throw new PlanningError(
+          `relation "${sequenceName ?? nameArg.value}" does not exist`,
+          "42P01",
+        );
       state.sequences = true;
       if (name === "NEXTVAL") state.volatile = true;
       const id = integerLiteral(BigInt(sequence.id), { kind: "int64" });
@@ -1458,6 +1605,20 @@ export function lowerExpression(
   scope: Scope,
   state: ExpressionState,
 ): Collated {
+  const result = lowerExpressionBody(expression, scope, state);
+  const decorrelated = decorrelatedOriginOf(expression);
+  if (decorrelated !== undefined) {
+    state.sawDecorrelated = true;
+    rememberOrderOrigin(result.expr, { __decorrelatedExpr: decorrelated });
+  }
+  return result;
+}
+
+function lowerExpressionBody(
+  expression: Expression,
+  scope: Scope,
+  state: ExpressionState,
+): Collated {
   const matched = scope.match?.(expression);
   if (matched !== undefined) return matched;
   switch (expression.kind) {
@@ -1485,15 +1646,22 @@ export function lowerExpression(
     case "column": {
       const field = rowFieldSource(expression);
       const source = identifierSource(expression);
+      const dot = expression.reference.indexOf(".");
       const resolved =
         (field === undefined ? undefined : scope.rowField?.(field.qualifier, field.ordinal)) ??
-        (source !== undefined && scope.columnParts !== undefined
-          ? scope.columnParts(source.parts)
+        (scope.columnParts !== undefined
+          ? source !== undefined
+            ? scope.columnParts(source.parts)
+            : dot !== -1
+              ? scope.columnParts([
+                  expression.reference.slice(0, dot),
+                  expression.reference.slice(dot + 1),
+                ])
+              : scope.column(expression.reference)
           : scope.column(expression.reference));
       if (resolved?.record)
         throw unsupported("function", "composite value outside a JSON consumer");
       if (resolved !== undefined) return resolved;
-      const dot = expression.reference.indexOf(".");
       const qualifier =
         source === undefined
           ? dot === -1
@@ -1613,7 +1781,23 @@ export function lowerExpression(
           ? null
           : lowerExpression(expression.otherwise, scope, state);
       // PostgreSQL resolves the ELSE result first (transformCaseExpr), then the THEN results.
-      const ordered = unify(otherwise === null ? thens : [otherwise, ...thens], state, "CASE");
+      // An omitted ELSE is an implicit untyped NULL, which drops numeric/varchar typmods.
+      const branchInputs: readonly Typed[] =
+        otherwise === null
+          ? [
+              {
+                expr: nullLiteral({ kind: "text" }),
+                nullable: true,
+                big: false,
+                pending: { kind: "null" },
+              },
+              ...thens,
+            ]
+          : [otherwise, ...thens];
+      const type = commonType(branchInputs, "CASE");
+      const ordered = (otherwise === null ? thens : [otherwise, ...thens]).map((value) =>
+        coerce(value, type, "implicit", state.parameters),
+      );
       const [resolvedElse] = ordered;
       const results =
         otherwise === null || resolvedElse === undefined
@@ -1621,7 +1805,16 @@ export function lowerExpression(
           : [...ordered.slice(1), resolvedElse];
       const values = otherwise === null ? results : results.slice(0, -1);
       const last = otherwise === null ? null : (results.at(-1) ?? null);
-      const type = results[0]?.expr.type ?? { kind: "text" };
+      const firstKnownBranch =
+        type.kind === "text" && type.fixed !== true
+          ? (otherwise === null ? thens : [otherwise, ...thens]).find(
+              (branch) => branch.pending === undefined,
+            )
+          : undefined;
+      const caseVarchar =
+        firstKnownBranch?.expr.type.kind === "text" &&
+        firstKnownBranch.expr.type.fixed !== true &&
+        (firstKnownBranch.varchar === true || firstKnownBranch.expr.type.maxLength !== undefined);
       return {
         expr: {
           op: "case",
@@ -1634,6 +1827,7 @@ export function lowerExpression(
         },
         nullable: last === null || results.some((result) => result.nullable),
         big: type.kind === "int64" && results.some((result) => result.big),
+        ...(caseVarchar ? { varchar: true as const } : {}),
       };
     }
     case "list":
@@ -1653,4 +1847,70 @@ export function lowerExpression(
       if (scope.fts) return scope.fts(expression, scope);
       throw unsupported("fullTextSearch", "full-text search in this scope");
   }
+}
+
+/**
+ * Parses PostgreSQL `regclass` identifier syntax for `nextval`/`currval`:
+ * optional `public.` schema qualifier, unquoted ASCII lowercasing, and
+ * double-quoted case preservation (`""` -> `"`). Returns `null` when a
+ * non-`public` schema is named (so the caller raises SQLSTATE 42P01).
+ */
+function parseRegclassSequenceName(raw: string): string | null {
+  const s = raw.trim();
+  if (s.length === 0) throw new PlanningError(`invalid name syntax`, "42602");
+  const parts: string[] = [];
+  let pos = 0;
+  const skipWs = (): void => {
+    while (pos < s.length && /\s/u.test(s[pos] ?? "")) pos += 1;
+  };
+  for (;;) {
+    skipWs();
+    if (pos >= s.length) throw new PlanningError(`invalid name syntax`, "42602");
+    if (s[pos] === '"') {
+      pos += 1;
+      let ident = "";
+      let closed = false;
+      while (pos < s.length) {
+        const ch = s[pos] ?? "";
+        if (ch === '"') {
+          if (s[pos + 1] === '"') {
+            ident += '"';
+            pos += 2;
+            continue;
+          }
+          pos += 1;
+          closed = true;
+          break;
+        }
+        ident += ch;
+        pos += 1;
+      }
+      if (!closed) throw new PlanningError(`invalid name syntax`, "42602");
+      if (ident.length === 0) throw new PlanningError(`relation "" does not exist`, "42P01");
+      parts.push(ident);
+    } else {
+      const start = pos;
+      while (pos < s.length && s[pos] !== "." && s[pos] !== '"' && !/\s/u.test(s[pos] ?? "")) {
+        pos += 1;
+      }
+      if (pos === start) throw new PlanningError(`invalid name syntax`, "42602");
+      parts.push(s.slice(start, pos).toLowerCase());
+    }
+    skipWs();
+    if (pos >= s.length) break;
+    if (s[pos] === ".") {
+      pos += 1;
+      continue;
+    }
+    throw new PlanningError(`invalid name syntax`, "42602");
+  }
+  if (parts.length === 1) return parts[0] ?? null;
+  if (parts.length === 2) {
+    const [schema, name] = parts;
+    return schema === "public" ? (name ?? null) : null;
+  }
+  if (parts.length === 3) {
+    throw new PlanningError(`cross-database references are not implemented: ${raw}`, "0A000");
+  }
+  throw new PlanningError(`improper qualified name (too many dotted names): ${raw}`, "42602");
 }

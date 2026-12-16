@@ -143,8 +143,8 @@ it("streamed moving-frame scans bound modeled comparison work between genuine ta
   try {
     await drive(new ArraySource(input), op);
     await op.closed;
-    expect(peak).toBeGreaterThanOrEqual(4000);
-    expect(peak).toBeLessThanOrEqual(6144);
+    expect(peak).toBeGreaterThanOrEqual(pipeline.YIELD_INTERVAL_MS * 1000);
+    expect(peak).toBeLessThanOrEqual(pipeline.YIELD_INTERVAL_MS * 1000 + 2144);
     expect(yielded).toHaveBeenCalled();
     expect(sink.rows.at(-1)?.[2]).toBe(count - 1 - 8192);
     expect(governor.usedBytes).toBe(0);

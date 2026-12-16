@@ -986,9 +986,16 @@ function compileArrayQuantified(
   args: readonly Compiled[],
   arena: OutputArena,
 ): Compiled {
-  const [leftArg, arrArg, cmpArg] = args;
+  const [leftArg, arrArg, cmpArg, collationArg] = args;
   if (leftArg === undefined || arrArg === undefined || cmpArg === undefined)
     throw new TypeError("array_any/array_all expects 3 arguments");
+  if (collationArg !== undefined) {
+    const colVec = collationArg.evaluate({ length: 1, columns: [], selection: null }, null);
+    const colText =
+      isValidSlot(colVec, 0) && colVec.form !== "dictionary" ? readText(colVec, 0) : "non-default";
+    if (colText !== "C" && colText !== "default")
+      throw new UnsupportedPlanError(`comparison under collation ${colText}`);
+  }
   if (arrArg.type.kind !== "array")
     throw new TypeError("array_any/array_all requires an array operand");
   const elemType = arrArg.type.element;

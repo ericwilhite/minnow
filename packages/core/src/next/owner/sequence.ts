@@ -108,6 +108,9 @@ export function isResendable(
       // Portable handles and a replacement finish belong to one connection generation.
       // A lost reply must never replay an import or bind a stream to a different snapshot.
       if (request.op?.startsWith("snapshot") === true) return false;
+      // Mutating DDL/index admin commands are not recorded in the request ledger, so resending
+      // them on a new connection would execute them twice instead of reporting unknown outcome.
+      if (request.op === "migrate" || request.op === "reindex") return false;
       // Inspection reads session 0 only when no transaction state can have changed.
       return (
         request.session === undefined ||

@@ -44,6 +44,13 @@ export function VersionPicker() {
     ? known
     : [...known, buildVersion];
 
+  const currentTag = (() => {
+    const dash = list.current.version.indexOf("-");
+    if (dash < 0) return "latest";
+    const channel = list.current.version.slice(dash + 1).split(".")[0] ?? "";
+    return channel.length > 0 ? channel : "beta";
+  })();
+
   return (
     <div className="flex flex-col gap-1.5">
       <select
@@ -58,7 +65,7 @@ export function VersionPicker() {
         {options.map((version) => (
           <option key={version.path} value={version.path}>
             {version.label}
-            {version.path === list.current.path ? " (latest)" : ""}
+            {version.path === list.current.path ? ` (${currentTag})` : ""}
           </option>
         ))}
       </select>

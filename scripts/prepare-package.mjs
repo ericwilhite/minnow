@@ -131,17 +131,21 @@ export function compactEmbeddedStyles(source) {
 }
 
 /**
- * Stripping rewrites only JavaScript a tarball can ship. Tests, specs and the unexported rebuild
- * core (`dist/next/`) are excluded by every package's `files` list and are over half of core's
- * compiled JavaScript, so rewriting them only slowed every pack. If this ever skips a shipped
- * file, package-shape.test.ts fails on the comments left in the tarball.
+ * Stripping rewrites only JavaScript a tarball can ship. Tests, specs and test harnesses
+ * (`dist/next/testing/`, `dist/testing/`) are excluded by every package's `files` list, so
+ * rewriting them only slowed every pack. If this ever skips a shipped file, package-shape.test.ts
+ * fails on the comments left in the tarball.
  * @param {string} dist
  * @param {string} file
  */
 function shipsJavaScript(dist, file) {
   if (!file.endsWith(".js")) return false;
   const path = relative(dist, file).split(sep).join("/");
-  return !path.startsWith("next/") && !/\.(?:test|spec)\.js$/u.test(path);
+  return (
+    !path.startsWith("next/testing/") &&
+    !path.startsWith("testing/") &&
+    !/\.(?:test|spec)\.js$/u.test(path)
+  );
 }
 
 /**

@@ -1,5 +1,7 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
-import { isMinted, mint } from "../../engine/minted-names.js";
+import { hasExplicitSourceAlias, syntheticProbeBlockKind } from "../../engine/query.js";
+import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
+import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
 import { viewSources } from "./view-sources.js";
 /**
@@ -36,16 +38,31 @@ import { viewSources } from "./view-sources.js";
  * - An uncorrelated scalar subquery is an init plan (query.ts `installSubqueries`).
  */
 import { FullTextScope } from "./fts.js";
+import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
 import { seriesArgumentCount } from "../../engine/series-sources.js";
 import { constantRows } from "./constant-rows.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
 import { accessPath, selectivityOf } from "./access-path.js";
-import { baseType, coerce, commonType, comparisonType, settle, type Typed } from "./coerce.js";
+import {
+  baseType,
+  canonicalizeRelForOrder,
+  coerce,
+  commonType,
+  comparisonType,
+  orderCastTagOf,
+  orderOriginOf,
+  rememberOrderCastTag,
+  rememberOrderOrigin,
+  rememberUnfoldedExpr,
+  settle,
+  unfoldedScalarExpr,
+  type Typed,
+} from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   asBool,
@@ -93,6 +110,12 @@ export const sourceOf = (index: number): number => Math.floor(index / SOURCE_STR
 export type OuterResolver = ((reference: string) => Typed | undefined) & {
   /** Whether an enclosing query has a FROM entry of this name (Scope.knowsQualifier). */
   knowsQualifier?: (qualifier: string) => boolean;
+  /** Structured identifier resolution preserving quoted vs qualified parts. */
+  columnParts?: (parts: readonly string[]) => Typed | undefined;
+  /** Read-only resolution for order-origin canonicalization without mutating `apply` bindings. */
+  peek?: (reference: string) => Typed | undefined;
+  /** Read-only structured identifier resolution without mutating `apply` bindings. */
+  peekParts?: (parts: readonly string[]) => Typed | undefined;
 };
 
 /** Lowers a whole block (query.ts), passed in so this module needs no import of it. */
@@ -120,6 +143,8 @@ type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
 interface Resolved {
   readonly label?: string;
   readonly record?: true;
+  readonly varchar?: true;
+  readonly orderOrigin?: unknown;
   readonly local: number;
   readonly type: PhysicalType;
   readonly nullable: boolean;
@@ -143,11 +168,16 @@ interface Entry {
   readonly read?: TableRead;
   /** Distinct estimate of a local column, for join estimates. */
   distinct(local: number): number | null;
+  /** True when `local` is the leading column of an index on this table. */
+  indexedColumn?(local: number): boolean;
+  /** Semantic ORDER BY equivalence metadata for derived/union/windowed/recursive sources. */
+  readonly orderMeta?: unknown;
 }
 
 interface Conjunct {
   readonly typed: Typed;
   readonly sources: ReadonlySet<number>;
+  readonly order: number;
   used: boolean;
 }
 
@@ -192,6 +222,8 @@ function relationEntry(
           type: found.type,
           nullable: found.nullable,
           big: found.big,
+          ...(found.varchar ? { varchar: true as const } : {}),
+          ...(found.orderOrigin === undefined ? {} : { orderOrigin: found.orderOrigin }),
           ...(found.record ? { record: true as const } : {}),
           ...(found.collation === undefined ? {} : { collation: found.collation }),
         };
@@ -201,6 +233,9 @@ function relationEntry(
     kind,
     qualifiers,
     nullSupplied,
+    ...(inner.orderMeta !== undefined || inner.orderExprs !== undefined
+      ? { orderMeta: inner.orderMeta ?? inner.orderExprs }
+      : {}),
     resolve: (name) => field(columns.findIndex((candidate) => candidate.name === name)),
     field: (ordinal) => {
       visible ??= columns.flatMap((c, i) => (isMinted(c.name) ? [] : [i]));
@@ -242,6 +277,12 @@ function tableEntry(
 ): Entry {
   const read = new TableRead(table, alias);
   let fields: typeof table.columns | null = null;
+  const isVarcharDef = (def: TableDef["columns"][number]): boolean => {
+    if (def.type.kind !== "text" || def.type.fixed === true) return false;
+    if (def.type.maxLength !== undefined) return true;
+    const decl = def.declared.declaredTypeName?.toLowerCase();
+    return decl === "varchar" || decl === "character varying";
+  };
   return {
     source,
     kind,
@@ -257,6 +298,7 @@ function tableEntry(
         type: def.type,
         nullable: def.nullable,
         big: def.type.kind === "int64",
+        ...(isVarcharDef(def) ? { varchar: true as const } : {}),
       };
     },
     field: (ordinal) => {
@@ -269,12 +311,20 @@ function tableEntry(
             type: def.type,
             nullable: def.nullable,
             big: def.type.kind === "int64",
+            ...(isVarcharDef(def) ? { varchar: true as const } : {}),
           };
     },
     names: () => table.columns.map((def) => def.name),
     build: (pushed, locator) => {
       builder.read(table);
-      const access = accessPath(read, pushed, builder, locator);
+      const firstConstErr = pushed.findIndex((c) => analyzeZeroSourceBool(c.expr).hasConstError);
+      const access = accessPath(
+        read,
+        pushed,
+        builder,
+        locator,
+        firstConstErr === -1 ? undefined : firstConstErr + 1,
+      );
       const output = read.output(locator);
       return {
         rel: access.rel,
@@ -299,6 +349,11 @@ function tableEntry(
       );
       return unique ? builder.rowsOf(table.id) : null;
     },
+    indexedColumn: (local) => {
+      const columnId = read.columns[local];
+      if (columnId === undefined) return false;
+      return table.indexes.some((index) => index.columnIds[0] === columnId);
+    },
   };
 }
 
@@ -312,6 +367,8 @@ export interface FromClause {
   locator(entry: number): number;
   /** The entry ids, in FROM order. */
   readonly sources: readonly number[];
+  /** Semantic ORDER BY equivalence metadata per FROM entry (undefined for plain tables). */
+  readonly sourceOrderMeta: readonly unknown[];
   /** The table read of a table entry (by FROM position), or undefined. */
   tableRead(position: number): TableRead | undefined;
   /** Names an entry's `*` covers (by FROM position), as `[virtual index, name]`. */
@@ -405,13 +462,18 @@ export function lowerFrom(
       throw new PlanningError(`relation "${source.table}" does not exist`, "42P01");
     return tableEntry(id, kind, nullSupplied, table, source.alias, builder);
   });
-  const typedOf = (entry: Entry, found: Resolved): Typed => ({
-    expr: column(virtual(entry.source, found.local), found.type),
-    nullable: found.nullable || entry.nullSupplied,
-    big: found.big,
-    ...(found.record ? { record: true as const } : {}),
-    ...(found.collation === undefined ? {} : { collation: found.collation }),
-  });
+  const typedOf = (entry: Entry, found: Resolved): Typed => {
+    const expr = column(virtual(entry.source, found.local), found.type);
+    if (found.orderOrigin !== undefined) rememberOrderOrigin(expr, found.orderOrigin);
+    return {
+      expr,
+      nullable: found.nullable || entry.nullSupplied,
+      big: found.big,
+      ...(found.varchar ? { varchar: true as const } : {}),
+      ...(found.record ? { record: true as const } : {}),
+      ...(found.collation === undefined ? {} : { collation: found.collation }),
+    };
+  };
   const attachments: Attachment[] = [];
 
   const rowMarkers = new Set<number>();
@@ -465,13 +527,41 @@ export function lowerFrom(
           big: false,
         };
       },
+      columnParts: (parts) => {
+        const outerParts = (): Typed | undefined =>
+          options.outer?.columnParts !== undefined
+            ? options.outer.columnParts(parts)
+            : options.outer?.(parts.join("."));
+        if (parts.length > 1) {
+          const qualified = subsetByQualifier(parts[0] ?? "");
+          const name = parts.slice(1).join(".");
+          if (qualified.length > 0) {
+            for (const entry of qualified) {
+              const found = entry.resolve(name);
+              if (found !== undefined) return typedOf(entry, found);
+            }
+          }
+          return outerParts();
+        }
+        const name = parts[0] ?? "";
+        const matches = subset.flatMap((entry) => {
+          const found = entry.resolve(name);
+          return found === undefined ? [] : [typedOf(entry, found)];
+        });
+        if (matches.length > 1)
+          throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
+        return matches[0] ?? outerParts();
+      },
       column: (reference) => {
         const dot = reference.indexOf(".");
         if (dot !== -1) {
           const qualified = subsetByQualifier(reference.slice(0, dot));
-          for (const entry of qualified) {
-            const found = entry.resolve(reference.slice(dot + 1));
-            if (found !== undefined) return typedOf(entry, found);
+          if (qualified.length > 0) {
+            for (const entry of qualified) {
+              const found = entry.resolve(reference.slice(dot + 1));
+              if (found !== undefined) return typedOf(entry, found);
+            }
+            return options.outer?.(reference);
           }
         }
         const matches = subset.flatMap((entry) => {
@@ -496,12 +586,25 @@ export function lowerFrom(
     const mark = request.kind === "quantified" ? markJoin(request) : null;
     if (mark !== null) return mark;
     const bindings: Array<{ readonly slot: number; readonly typed: Typed }> = [];
+    const byRef = new Map<string, { readonly slot: number; readonly typed: Typed }>();
+    const extraSlots = new Map<number, ScalarExpr>();
+    const extraByRef = new Map<string, { readonly slot: number; readonly typed: Typed }>();
     const resolver: OuterResolver = Object.assign(
       (reference: string): Typed | undefined => {
+        const cached = byRef.get(reference);
+        if (cached !== undefined) {
+          return {
+            expr: { op: "param", slot: cached.slot, type: cached.typed.expr.type },
+            nullable: cached.typed.nullable,
+            big: cached.typed.big,
+          };
+        }
         const outer = activeScope.column(reference);
         if (outer === undefined) return undefined;
         const slot = builder.slot(outer.expr.type);
-        bindings.push({ slot, typed: outer });
+        const entry = { slot, typed: outer };
+        byRef.set(reference, entry);
+        bindings.push(entry);
         return {
           expr: { op: "param", slot, type: outer.expr.type },
           nullable: outer.nullable,
@@ -510,6 +613,69 @@ export function lowerFrom(
       },
       {
         knowsQualifier: (qualifier: string) => activeScope.knowsQualifier?.(qualifier) ?? false,
+        columnParts: (parts: readonly string[]): Typed | undefined => {
+          const key = `${String(parts.length)}${NUL}${parts.join(NUL)}`;
+          const cached = byRef.get(key);
+          if (cached !== undefined) {
+            return {
+              expr: { op: "param", slot: cached.slot, type: cached.typed.expr.type },
+              nullable: cached.typed.nullable,
+              big: cached.typed.big,
+            };
+          }
+          const outer = activeScope.columnParts?.(parts);
+          if (outer === undefined) return undefined;
+          const slot = builder.slot(outer.expr.type);
+          const entry = { slot, typed: outer };
+          byRef.set(key, entry);
+          bindings.push(entry);
+          return {
+            expr: { op: "param", slot, type: outer.expr.type },
+            nullable: outer.nullable,
+            big: outer.big,
+          };
+        },
+        peek: (reference: string): Typed | undefined => {
+          const cached = byRef.get(reference) ?? extraByRef.get(reference);
+          if (cached !== undefined) {
+            return {
+              expr: { op: "param", slot: cached.slot, type: cached.typed.expr.type },
+              nullable: cached.typed.nullable,
+              big: cached.typed.big,
+            };
+          }
+          const outer = activeScope.column(reference);
+          if (outer === undefined) return undefined;
+          const slot = -(extraSlots.size + 1);
+          extraSlots.set(slot, outer.expr);
+          extraByRef.set(reference, { slot, typed: outer });
+          return {
+            expr: { op: "param", slot, type: outer.expr.type },
+            nullable: outer.nullable,
+            big: outer.big,
+          };
+        },
+        peekParts: (parts: readonly string[]): Typed | undefined => {
+          const key = `${String(parts.length)}${NUL}${parts.join(NUL)}`;
+          const cached = byRef.get(key) ?? extraByRef.get(key);
+          if (cached !== undefined) {
+            return {
+              expr: { op: "param", slot: cached.slot, type: cached.typed.expr.type },
+              nullable: cached.typed.nullable,
+              big: cached.typed.big,
+            };
+          }
+          const outer = activeScope.columnParts?.(parts);
+          if (outer === undefined) return undefined;
+          const slot = -(extraSlots.size + 1);
+          extraSlots.set(slot, outer.expr);
+          extraByRef.set(key, { slot, typed: outer });
+          return {
+            expr: { op: "param", slot, type: outer.expr.type },
+            nullable: outer.nullable,
+            big: outer.big,
+          };
+        },
       },
     );
     const state = builder.state;
@@ -520,7 +686,16 @@ export function lowerFrom(
     state.volatile ||= wasVolatile;
     if (request.kind !== "exists" && inner.columns.length !== 1)
       throw new PlanningError("subquery must return only one column", "42601");
-    if (request.kind === "scalar" && bindings.length === 0) return builder.initPlan(inner);
+    if (request.kind === "scalar" && bindings.length === 0) {
+      const init = builder.initPlan(inner);
+      rememberOrderOrigin(init.expr, {
+        __subquery: request.kind,
+        rel: canonicalizeRelForOrder(inner.rel, new Map()),
+        orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, new Map()),
+        labels: inner.columns.map((c) => c.label ?? c.name),
+      });
+      return init;
+    }
     const id = builder.source();
     const innerColumn = inner.columns[0];
     let innerRel = inner.rel;
@@ -566,6 +741,7 @@ export function lowerFrom(
             type: innerColumn?.type ?? { kind: "text" },
             nullable: true,
             big: innerColumn?.big ?? false,
+            ...(innerColumn?.varchar ? { varchar: true as const } : {}),
           }
         : {
             name: mint("subquery"),
@@ -843,13 +1019,39 @@ export function lowerFrom(
         };
       },
     });
+    const colExpr = column(virtual(id, 0), result.type);
+    const expr: ScalarExpr =
+      directIn && request.quantifier === "all"
+        ? { op: "not", arg: colExpr, type: { kind: "bool" } }
+        : colExpr;
+    const slotMap = new Map<number, ScalarExpr>([
+      ...bindings.map((b) => [b.slot, b.typed.expr] as const),
+      ...extraSlots,
+    ]);
+    rememberOrderOrigin(
+      expr,
+      request.kind === "quantified"
+        ? {
+            __subquery: request.kind,
+            rel: canonicalizeRelForOrder(inner.rel, slotMap),
+            orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotMap),
+            labels: inner.columns.map((c) => c.label ?? c.name),
+            test: { __pendingOuter: request.test.expr },
+            cmp: request.cmp,
+            quantifier: request.quantifier,
+          }
+        : {
+            __subquery: request.kind,
+            rel: canonicalizeRelForOrder(inner.rel, slotMap),
+            orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotMap),
+            labels: inner.columns.map((c) => c.label ?? c.name),
+          },
+    );
     return {
-      expr:
-        directIn && request.quantifier === "all"
-          ? { op: "not", arg: column(virtual(id, 0), result.type), type: { kind: "bool" } }
-          : column(virtual(id, 0), result.type),
+      expr,
       nullable: result.nullable,
       big: result.big,
+      ...(result.varchar ? { varchar: true as const } : {}),
     };
   }
 
@@ -871,7 +1073,10 @@ export function lowerFrom(
     if (!simple) return null;
     // Outer references are typed directly (virtual ids are statement-wide): conditions over both.
     const inner = lowerFrom(block.base, block.joins, builder, {
-      outer: (reference) => scope.column(reference),
+      outer: Object.assign((reference: string) => scope.column(reference), {
+        knowsQualifier: (qualifier: string) => scope.knowsQualifier?.(qualifier) ?? false,
+        columnParts: (parts: readonly string[]) => scope.columnParts?.(parts),
+      }),
       lowerBlock: lowerInner,
     });
     const state = builder.state;
@@ -981,8 +1186,87 @@ export function lowerFrom(
       },
     });
     const mark: ScalarExpr = column(virtual(id, 0), result.type);
+    const expr: ScalarExpr =
+      request.quantifier === "all" ? { op: "not", arg: mark, type: { kind: "bool" } } : mark;
+    const buildPositions = new Map(build.layout.map((idx, pos) => [idx, pos]));
+    const markOrderExpr = (e: ScalarExpr): unknown => {
+      if (e.op === "column" && !innerSources.has(sourceOf(e.index))) {
+        return { __pendingOuter: e };
+      }
+      const mapped = (() => {
+        switch (e.op) {
+          case "column":
+            return { ...e, index: buildPositions.get(e.index) ?? e.index };
+          case "literal":
+          case "param":
+            return e;
+          case "cast":
+            return { ...e, input: markOrderExpr(e.input) };
+          case "call":
+          case "and":
+          case "or":
+            return { ...e, args: e.args.map(markOrderExpr) };
+          case "compare":
+          case "distinctFrom":
+            return { ...e, left: markOrderExpr(e.left), right: markOrderExpr(e.right) };
+          case "not":
+          case "isNull":
+            return { ...e, arg: markOrderExpr(e.arg) };
+          case "case":
+            return {
+              ...e,
+              branches: e.branches.map((branch) => ({
+                when: markOrderExpr(branch.when),
+                then: markOrderExpr(branch.then),
+              })),
+              otherwise: e.otherwise === null ? null : markOrderExpr(e.otherwise),
+            };
+          case "inList":
+            return { ...e, arg: markOrderExpr(e.arg), list: e.list.map(markOrderExpr) };
+          case "like":
+            return { ...e, arg: markOrderExpr(e.arg), pattern: markOrderExpr(e.pattern) };
+        }
+      })();
+      if (mapped !== e) {
+        const sOut = mapped as ScalarExpr;
+        const tag = orderCastTagOf(e);
+        if (tag !== undefined) {
+          rememberOrderCastTag(
+            sOut,
+            tag.tag,
+            tag.inner === undefined ? undefined : (markOrderExpr(tag.inner) as ScalarExpr),
+          );
+        }
+        const unf = unfoldedScalarExpr(e);
+        if (unf !== e) rememberUnfoldedExpr(sOut, markOrderExpr(unf) as ScalarExpr);
+        const orig = orderOriginOf(e);
+        if (orig !== undefined) rememberOrderOrigin(sOut, orig);
+      }
+      return mapped;
+    };
+    rememberOrderOrigin(expr, {
+      __markSubquery: request.kind,
+      rel: canonicalizeRelForOrder(build.rel, new Map()),
+      selected: markOrderExpr(tested.expr),
+      label: selected.alias,
+      where: where.map((w) => markOrderExpr(w.expr)),
+      sources: [block.base, ...block.joins].map((s, i) => ({
+        alias: isMinted(s.alias) ? NUL : s.alias,
+        ...(hasExplicitSourceAlias(s) ? { explicitAlias: true as const } : {}),
+        ...(s.columnAliases === undefined ? {} : { columnAliases: s.columnAliases }),
+        ...(inner.sourceOrderMeta[i] === undefined ? {} : { inner: inner.sourceOrderMeta[i] }),
+      })),
+      correlated: correlated.map((k) => ({
+        probe: { __pendingOuter: k.probe },
+        build: markOrderExpr(k.build),
+      })),
+      filter: filter.map(markOrderExpr),
+      test: { __pendingOuter: request.test.expr },
+      cmp: request.cmp,
+      quantifier: request.quantifier,
+    });
     return {
-      expr: request.quantifier === "all" ? { op: "not", arg: mark, type: { kind: "bool" } } : mark,
+      expr,
       nullable: true,
       big: false,
     };
@@ -1042,8 +1326,11 @@ export function lowerFrom(
         }
         for (const condition of conjunctsOf(
           asBool(lowerExpression(join.on, onScope, builder.state), builder.state),
-        ))
+        )) {
           conditions.push(condition);
+          const info = analyzeZeroSourceBool(condition.expr);
+          if (!info.hasCol && info.hasVolatile !== true && info.value === false) break;
+        }
       }
     }
     joinConditions.set(entry.source, conditions);
@@ -1062,6 +1349,7 @@ export function lowerFrom(
       return makeScope(entry === undefined ? [] : [entry]);
     },
     sources,
+    sourceOrderMeta: entries.map((entry) => entry.orderMeta),
     locator: (position) => virtual(entries[position]?.source ?? -1, LOCATOR_LOCAL),
     tableRead: (position) => entries[position]?.read,
     columnsOf: (position) => {
@@ -1084,10 +1372,12 @@ export function lowerFrom(
         )
         .flatMap((entry) =>
           entry.names().map((name): Expression => {
+            const qualifierName = entry.qualifiers[0] ?? "";
             const expression: Expression = {
               kind: "column",
-              reference: `${entry.qualifiers[0] ?? ""}.${name}`,
+              reference: `${qualifierName}.${name}`,
             };
+            rememberIdentifierSource(expression, [qualifierName, name], [true, true]);
             rememberRowOutputName(expression, entry.resolve(name)?.label ?? name);
             return expression;
           }),
@@ -1096,48 +1386,225 @@ export function lowerFrom(
       const fullTextWhere = fullText.used ? where : [];
       if (fullText.used) where = [];
       const pool: Conjunct[] = [];
+      let nextOrder = 0;
       const add = (typed: Typed) => {
         for (const part of conjunctsOf(typed))
-          pool.push({ typed: part, sources: sourcesOf(part.expr), used: false });
+          pool.push({
+            typed: part,
+            sources: sourcesOf(part.expr),
+            order: nextOrder++,
+            used: false,
+          });
       };
       // WHERE sees the completed outer-join tree. Any conjunct reading a null-supplied
       // source stays above every barrier, even if an earlier inner group already covers it.
       const nullableSources = new Set(
         entries.filter((entry) => entry.nullSupplied).map((entry) => entry.source),
       );
-      const deferred: Typed[] = [];
-      for (const typed of where)
+      const deferred: Array<{ readonly typed: Typed; readonly order: number }> = [];
+      const isCorrelatedProbeBlock = syntheticProbeBlockKind(base.derived) === "correlation-probes";
+      const isGuardedConstFalse = (expr: ScalarExpr): boolean => {
+        if (!isCorrelatedProbeBlock || expr.op !== "distinctFrom" || !expr.negated) return false;
+        const isTrueLit = (e: ScalarExpr): boolean =>
+          e.op === "literal" &&
+          e.value.validity === null &&
+          e.value.data.layout === "bool" &&
+          e.value.data.values[0] !== 0;
+        const caseSide = isTrueLit(expr.right)
+          ? expr.left
+          : isTrueLit(expr.left)
+            ? expr.right
+            : null;
+        if (caseSide?.op !== "case" || caseSide.branches.length !== 1) return false;
+        const branch = at(caseSide.branches, 0);
+        const isSelfAnchor =
+          branch.when.op === "distinctFrom" &&
+          branch.when.negated &&
+          branch.when.left.op === "column" &&
+          branch.when.right.op === "column" &&
+          branch.when.left.index === branch.when.right.index;
+        if (!isSelfAnchor) return false;
+        const isConstFalseOrNull = (e: ScalarExpr): boolean => {
+          const info = analyzeZeroSourceBool(e);
+          return (
+            !info.hasCol &&
+            info.hasVolatile !== true &&
+            (info.value === false || info.value === null)
+          );
+        };
+        return (
+          isConstFalseOrNull(branch.then) &&
+          (caseSide.otherwise === null || isConstFalseOrNull(caseSide.otherwise))
+        );
+      };
+      for (const typed of where) {
+        let shortCircuited = false;
         for (const part of conjunctsOf(typed)) {
           if ([...sourcesOf(part.expr)].some((source) => nullableSources.has(source)))
-            deferred.push(part);
+            deferred.push({ typed: part, order: nextOrder++ });
           else add(part);
+          if (isGuardedConstFalse(part.expr)) {
+            shortCircuited = true;
+            break;
+          }
         }
+        if (shortCircuited) break;
+      }
+      const initialInitSlots =
+        builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
+      promoteZeroSourceErrors(pool, initialInitSlots);
+      const derivedEquivalences = deriveSameSourceEquivalences(entries, pool, joinConditions);
       const unitOf = (entry: Entry, extra: readonly Typed[]): Unit => {
         const initSlots =
           builder.initPlans.length === 0
             ? null
             : new Set(builder.initPlans.map((item) => item.slot));
-        const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
-        const pushed: Typed[] = [...extra];
+        const hasConstantFalse = pool.some(
+          (c) =>
+            !c.used &&
+            (isConstantFalseExpr(c.typed.expr) ||
+              (c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false)),
+        );
+        const hasProvenFalse = pool.some(
+          (c) =>
+            !c.used && c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false,
+        );
+        const pushed: Typed[] = [...(derivedEquivalences.get(entry.source) ?? []), ...extra];
         if (!entry.nullSupplied) {
-          let priorZeroSource = false;
+          let priorNonVolatileZeroSource = false;
+          let priorVolatileNonZero = false;
+          let pushedHasVolatile = pushed.some((p) => exprMayBeVolatile(p.expr));
+          let priorZeroBarrier = false;
+          let priorZeroFalse = false;
+          let priorZeroMayBeFalse = false;
+          let priorZeroInitPlan = false;
+          let priorZeroNull = false;
+          const leadingZeroGuards: Typed[] = [];
+          let leadingZeroHasVolatile = false;
+          let leadingZeroHasInitPlan = false;
+          let guardsPrepended = 0;
+          const isIndexedColInitEq = (expr: ScalarExpr): boolean => {
+            if (expr.op !== "compare" || expr.cmp !== "=" || entry.indexedColumn === undefined) {
+              return false;
+            }
+            const unwrapCast = (e: ScalarExpr): ScalarExpr => {
+              let cur = e;
+              while (cur.op === "cast") cur = cur.input;
+              return cur;
+            };
+            const check = (colSide: ScalarExpr, valSide: ScalarExpr): boolean => {
+              const col = unwrapCast(colSide);
+              if (
+                col.op !== "column" ||
+                sourceOf(col.index) !== entry.source ||
+                entry.indexedColumn?.(col.index % SOURCE_STRIDE) !== true
+              ) {
+                return false;
+              }
+              const target = unwrapCast(valSide);
+              return target.op === "param" && initSlots?.has(target.slot) === true;
+            };
+            return check(expr.left, expr.right) || check(expr.right, expr.left);
+          };
           for (const conjunct of pool) {
-            if (!conjunct.used && conjunct.sources.size === 0) {
-              priorZeroSource = true;
+            if (conjunct.used) continue;
+            const conjunctVolatile = exprMayBeVolatile(conjunct.typed.expr);
+            if (conjunct.sources.size === 0) {
+              const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+              const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
+              const isHardBarrier =
+                analysis.value === false ||
+                (analysis.mayError && (!conjunctVolatile || analysis.hasConstError));
+              if (!conjunctVolatile || analysis.hasConstError) {
+                priorNonVolatileZeroSource = true;
+              }
+              if (analysis.value === false) {
+                priorZeroFalse = true;
+                priorZeroBarrier = true;
+                priorZeroMayBeFalse = true;
+              } else if (isHardBarrier) {
+                priorZeroBarrier = true;
+              } else if (conjunctVolatile) {
+                priorZeroMayBeFalse = true;
+              }
+              if (analysis.value === null) {
+                priorZeroNull = true;
+              } else if (analysis.value === undefined) {
+                if (usesInit && !conjunctVolatile) priorZeroInitPlan = true;
+                else priorZeroMayBeFalse = true;
+              }
+              if (!priorZeroFalse && analysis.value !== true && analysis.value !== null) {
+                leadingZeroGuards.push(conjunct.typed);
+                leadingZeroHasVolatile ||= conjunctVolatile;
+                leadingZeroHasInitPlan ||= usesInit;
+              }
               continue;
             }
-            if (
-              !conjunct.used &&
-              conjunct.sources.size === 1 &&
-              conjunct.sources.has(entry.source) &&
-              !(
-                (priorZeroSource || hasConstantFalse) &&
-                exprUsesInitPlan(conjunct.typed.expr, initSlots)
-              )
-            ) {
-              conjunct.used = true;
-              pushed.push(conjunct.typed);
+            if (conjunct.sources.size !== 1 || !conjunct.sources.has(entry.source)) {
+              if (conjunctVolatile) priorVolatileNonZero = true;
+              continue;
             }
+            const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+            const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
+            if (
+              usesInit &&
+              (priorNonVolatileZeroSource ||
+                hasConstantFalse ||
+                (entries.length > 1 &&
+                  (priorVolatileNonZero || pushedHasVolatile) &&
+                  !isIndexedColInitEq(conjunct.typed.expr)))
+            ) {
+              if (conjunctVolatile) priorVolatileNonZero = true;
+              continue;
+            }
+            if (hasProvenFalse && analysis.mayError && !analysis.hasConstError) {
+              if (conjunctVolatile) priorVolatileNonZero = true;
+              continue;
+            }
+            if (priorZeroFalse) {
+              if (conjunctVolatile) priorVolatileNonZero = true;
+              continue;
+            }
+            if (priorZeroNull && analysis.mayError && !analysis.hasConstError) {
+              if (conjunctVolatile) priorVolatileNonZero = true;
+              continue;
+            }
+            const blockedByInitPlan =
+              priorZeroInitPlan && analysis.mayError && !analysis.hasConstError;
+            if (
+              priorZeroBarrier ||
+              (priorZeroMayBeFalse && analysis.mayError) ||
+              blockedByInitPlan
+            ) {
+              // On multi-table queries where leading zero-source predicates (e.g. `(SELECT TRUE)`,
+              // `(SELECT FALSE)`, `ABS(1)=1`, `'a' LIKE 'a'`, `2 IN (1,2)`) precede a fallible
+              // single-source predicate, prepend any newly accumulated zero-source guards to this
+              // unit's filter so FALSE short-circuits at runtime while TRUE still evaluates the
+              // fallible filter before nonmatching joins.
+              if (
+                entries.length > 1 &&
+                analysis.mayError &&
+                leadingZeroGuards.length > 0 &&
+                !leadingZeroHasVolatile &&
+                (!leadingZeroHasInitPlan || (!priorVolatileNonZero && !pushedHasVolatile))
+              ) {
+                if (guardsPrepended < leadingZeroGuards.length) {
+                  for (let i = guardsPrepended; i < leadingZeroGuards.length; i++) {
+                    pushed.push(at(leadingZeroGuards, i));
+                  }
+                  guardsPrepended = leadingZeroGuards.length;
+                }
+                conjunct.used = true;
+                pushed.push(conjunct.typed);
+                pushedHasVolatile ||= conjunctVolatile;
+              }
+              if (conjunctVolatile) priorVolatileNonZero = true;
+              continue;
+            }
+            conjunct.used = true;
+            pushed.push(conjunct.typed);
+            pushedHasVolatile ||= conjunctVolatile;
+            if (conjunctVolatile) priorVolatileNonZero = true;
           }
         }
         const local = pushed.map((typed) => ({
@@ -1165,7 +1632,8 @@ export function lowerFrom(
       };
       let acc: Unit | null = null;
       let group: Unit[] = [];
-      for (const entry of entries) {
+      for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
+        const entry = at(entries, entryIndex);
         if (entry.kind === "base" || entry.kind === "inner") {
           // An INNER ON belongs to this group. A later one-sided condition must not filter
           // the input of an earlier FULL/LEFT join before that join supplies its NULL rows.
@@ -1173,7 +1641,14 @@ export function lowerFrom(
           group.push(unitOf(entry, []));
           continue;
         }
-        acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries);
+        const hasLaterFullJoin = entries.slice(entryIndex).some((item) => item.kind === "full");
+        acc = orderInner(
+          acc === null ? group : [acc, ...group],
+          pool,
+          builder,
+          entries,
+          !hasLaterFullJoin,
+        );
         group = [];
         const conditions = joinConditions.get(entry.source) ?? [];
         const own = conditions.filter(
@@ -1184,7 +1659,7 @@ export function lowerFrom(
         const rest = conditions.filter((typed) => !own.includes(typed));
         acc = outerJoin(acc, unit, entry.kind, rest, builder);
       }
-      acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries);
+      acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries, true);
       for (const attachment of attachments) {
         const current: Unit = acc;
         const position = positionIn(current.layout);
@@ -1199,11 +1674,22 @@ export function lowerFrom(
       }
       const remaining = pool.filter((conjunct) => !conjunct.used);
       for (const conjunct of remaining) conjunct.used = true;
-      const result = filterUnit(
-        acc,
-        [...remaining.map((conjunct) => conjunct.typed), ...deferred],
-        builder,
-      );
+      const deferredConstErr: Array<{ readonly typed: Typed; readonly order: number }> = [];
+      const deferredRowOnly: Typed[] = [];
+      for (const item of deferred) {
+        if (analyzeZeroSourceBool(item.typed.expr).hasConstError) {
+          deferredConstErr.push(item);
+        } else {
+          deferredRowOnly.push(item.typed);
+        }
+      }
+      const orderedPrefix = [
+        ...remaining.map((conjunct) => ({ typed: conjunct.typed, order: conjunct.order })),
+        ...deferredConstErr,
+      ]
+        .sort((a, b) => a.order - b.order)
+        .map((entry) => entry.typed);
+      const result = filterUnit(acc, [...orderedPrefix, ...deferredRowOnly], builder);
       return fullText.used ? fullText.finish(result, fullTextWhere) : result;
     },
   };
@@ -1262,12 +1748,1112 @@ function positionIn(layout: readonly number[]): (index: number) => number {
   };
 }
 
+const UTF8_DECODER_KEEP_BOM = new TextDecoder("utf-8", { ignoreBOM: true });
+const LOWER_BOOL_TRUE = new Set(["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"]);
+const LOWER_BOOL_FALSE = new Set(["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"]);
+
+function isAsciiWhitespaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x0d
+  );
+}
+
+function trimAsciiSpaceLinear(raw: string): string {
+  let start = 0;
+  let end = raw.length;
+  while (start < end && isAsciiWhitespaceCode(raw.charCodeAt(start))) start++;
+  while (end > start && isAsciiWhitespaceCode(raw.charCodeAt(end - 1))) end--;
+  return start === 0 && end === raw.length ? raw : raw.slice(start, end);
+}
+
+type ScalarLiteralValue =
+  | { readonly kind: "null" }
+  | { readonly kind: "bool"; readonly value: boolean }
+  | { readonly kind: "int"; readonly value: bigint }
+  | { readonly kind: "float"; readonly value: number }
+  | { readonly kind: "decimal"; readonly coeff: bigint; readonly scale: number }
+  | { readonly kind: "text"; readonly bytes: Uint8Array };
+
+/** O(1) reader for a bare `"literal"` IR leaf (never recurses into child expressions). */
+function readBareScalarLiteral(
+  expr: Extract<ScalarExpr, { op: "literal" }>,
+): ScalarLiteralValue | undefined {
+  const { validity, data } = expr.value;
+  if (validity !== null) return { kind: "null" };
+  switch (data.layout) {
+    case "bool":
+      return { kind: "bool", value: data.values[0] !== 0 };
+    case "i32":
+      return { kind: "int", value: BigInt(data.values[0] ?? 0) };
+    case "int64":
+      return {
+        kind: "int",
+        value:
+          data.values.repr === "safe"
+            ? BigInt(Math.trunc(data.values.values[0] ?? 0))
+            : (data.values.values[0] ?? 0n),
+      };
+    case "f64":
+    case "f32":
+      return { kind: "float", value: data.values[0] ?? 0 };
+    case "decimal": {
+      if (data.specials !== null && (data.specials[0] ?? 0) !== 0) return undefined;
+      return {
+        kind: "decimal",
+        coeff: coefficientAt(data, 0),
+        scale: scaleAt(data, 0),
+      };
+    }
+    case "varlen": {
+      const start = data.offsets[0] ?? 0;
+      const end = data.offsets[1] ?? start;
+      return { kind: "text", bytes: data.bytes.subarray(start, end) };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function compareDecimals(
+  aCoeff: bigint,
+  aScale: number,
+  bCoeff: bigint,
+  bScale: number,
+): number | undefined {
+  if (aCoeff === 0n && bCoeff === 0n) return 0;
+  if (aCoeff === 0n) return bCoeff > 0n ? -1 : 1;
+  if (bCoeff === 0n) return aCoeff > 0n ? 1 : -1;
+  if (aCoeff < 0n && bCoeff > 0n) return -1;
+  if (aCoeff > 0n && bCoeff < 0n) return 1;
+  const diff = aScale - bScale;
+  if (Math.abs(diff) <= 1000) {
+    const lhs = diff < 0 ? aCoeff * 10n ** BigInt(-diff) : aCoeff;
+    const rhs = diff > 0 ? bCoeff * 10n ** BigInt(diff) : bCoeff;
+    return lhs === rhs ? 0 : lhs < rhs ? -1 : 1;
+  }
+  const neg = aCoeff < 0n;
+  const aAbs = neg ? -aCoeff : aCoeff;
+  const bAbs = neg ? -bCoeff : bCoeff;
+  const aMag = aAbs.toString().length - aScale;
+  const bMag = bAbs.toString().length - bScale;
+  if (aMag !== bMag) return (aMag < bMag ? -1 : 1) * (neg ? -1 : 1);
+  return undefined;
+}
+
+function compareConstantLiterals(l: ScalarLiteralValue, r: ScalarLiteralValue): number | undefined {
+  if (l.kind === "null" || r.kind === "null") return undefined;
+  if (l.kind === "bool" && r.kind === "bool") return Number(l.value) - Number(r.value);
+  if (l.kind === "int" && r.kind === "int") {
+    return l.value === r.value ? 0 : l.value < r.value ? -1 : 1;
+  }
+  if (l.kind === "decimal" && r.kind === "decimal") {
+    return compareDecimals(l.coeff, l.scale, r.coeff, r.scale);
+  }
+  if (l.kind === "float" && r.kind === "float") {
+    if (Number.isNaN(l.value) || Number.isNaN(r.value)) return undefined;
+    return l.value === r.value ? 0 : l.value < r.value ? -1 : 1;
+  }
+  if (l.kind === "text" && r.kind === "text") {
+    // UTF-8 byte order equals Unicode code-point order and preserves leading U+FEFF.
+    const len = Math.min(l.bytes.length, r.bytes.length);
+    for (let i = 0; i < len; i++) {
+      const diff = (l.bytes[i] ?? 0) - (r.bytes[i] ?? 0);
+      if (diff !== 0) return diff < 0 ? -1 : 1;
+    }
+    return l.bytes.length === r.bytes.length ? 0 : l.bytes.length < r.bytes.length ? -1 : 1;
+  }
+  return undefined;
+}
+
+interface ZeroSourceBoolAnalysis {
+  readonly value: boolean | null | undefined;
+  readonly mayError: boolean;
+  readonly hasCol: boolean;
+  readonly hasConstError: boolean;
+  readonly hasVolatile?: boolean;
+  readonly literal?: ScalarLiteralValue | undefined;
+}
+
+function hasTrailingLikeEscape(lit: ScalarLiteralValue | undefined): boolean {
+  if (lit?.kind !== "text") return false;
+  let slashes = 0;
+  for (let i = lit.bytes.length - 1; i >= 0 && lit.bytes[i] === 0x5c; i--) {
+    slashes++;
+  }
+  return slashes % 2 === 1;
+}
+
+/**
+ * Single-pass O(N) analyzer returning the constant SQL 3-valued boolean result (when provably
+ * error-free), whether evaluating `expr` left-to-right may raise an error, whether `expr` reads
+ * any column/parameter, whether `expr` contains a column/parameter-free subexpression that may
+ * error, and (when foldable bottom-up in O(1)) its scalar literal value.
+ */
+function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
+  switch (expr.op) {
+    case "literal": {
+      const literal = readBareScalarLiteral(expr);
+      if (expr.value.validity !== null) {
+        return { value: null, mayError: false, hasCol: false, hasConstError: false, literal };
+      }
+      if (expr.value.data.layout === "bool") {
+        return {
+          value: expr.value.data.values[0] !== 0,
+          mayError: false,
+          hasCol: false,
+          hasConstError: false,
+          literal,
+        };
+      }
+      return { value: undefined, mayError: false, hasCol: false, hasConstError: false, literal };
+    }
+    case "param":
+      return { value: undefined, mayError: false, hasCol: true, hasConstError: false };
+    case "column":
+      return { value: undefined, mayError: false, hasCol: true, hasConstError: false };
+    case "call": {
+      if (expr.fn === "coalesce") {
+        let sawUnknown = false;
+        let sawError = false;
+        let hasCol = false;
+        let hasConstError = false;
+        let hasVolatile = false;
+        for (const arg of expr.args) {
+          const a = analyzeZeroSourceBool(arg);
+          hasCol ||= a.hasCol;
+          hasConstError ||= a.hasConstError;
+          hasVolatile ||= a.hasVolatile === true;
+          if (a.mayError) {
+            sawError = true;
+            if (!a.hasCol && !a.hasVolatile) hasConstError = true;
+            continue;
+          }
+          if (sawError || sawUnknown) continue;
+          if (a.value === null) continue;
+          if (a.value === true || a.value === false) {
+            return { value: a.value, mayError: false, hasCol, hasConstError, hasVolatile };
+          }
+          sawUnknown = true;
+        }
+        if (sawError) {
+          return {
+            value: undefined,
+            mayError: true,
+            hasCol,
+            hasConstError: hasConstError || (!hasCol && !hasVolatile),
+            hasVolatile,
+          };
+        }
+        return {
+          value: sawUnknown ? undefined : null,
+          mayError: false,
+          hasCol,
+          hasConstError,
+          hasVolatile,
+        };
+      }
+      if (expr.fn === "abs" && expr.args.length === 1 && expr.args[0] !== undefined) {
+        const a = analyzeZeroSourceBool(expr.args[0]);
+        if (!a.mayError && a.literal !== undefined) {
+          if (a.literal.kind === "null") {
+            return {
+              value: null,
+              mayError: false,
+              hasCol: false,
+              hasConstError: false,
+              literal: { kind: "null" },
+            };
+          }
+          if (a.literal.kind === "int") {
+            const minInt =
+              expr.type.kind === "int64"
+                ? -9223372036854775808n
+                : expr.type.kind === "int32"
+                  ? expr.type.bits === 16
+                    ? -32768n
+                    : -2147483648n
+                  : null;
+            if (minInt !== null && a.literal.value !== minInt) {
+              return {
+                value: undefined,
+                mayError: false,
+                hasCol: false,
+                hasConstError: false,
+                literal: {
+                  kind: "int",
+                  value: a.literal.value < 0n ? -a.literal.value : a.literal.value,
+                },
+              };
+            }
+          } else if (a.literal.kind === "decimal") {
+            return {
+              value: undefined,
+              mayError: false,
+              hasCol: false,
+              hasConstError: false,
+              literal: {
+                kind: "decimal",
+                coeff: a.literal.coeff < 0n ? -a.literal.coeff : a.literal.coeff,
+                scale: a.literal.scale,
+              },
+            };
+          } else if (a.literal.kind === "float") {
+            return {
+              value: undefined,
+              mayError: false,
+              hasCol: false,
+              hasConstError: false,
+              literal: { kind: "float", value: Math.abs(a.literal.value) },
+            };
+          }
+        }
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: a.hasCol,
+          hasConstError: a.hasConstError || (!a.hasCol && !a.hasVolatile),
+          hasVolatile: a.hasVolatile === true,
+        };
+      }
+      if (
+        expr.fn === "div" &&
+        expr.args.length === 2 &&
+        expr.args[0] !== undefined &&
+        expr.args[1] !== undefined
+      ) {
+        const a = analyzeZeroSourceBool(expr.args[0]);
+        const b = analyzeZeroSourceBool(expr.args[1]);
+        const hasCol = a.hasCol || b.hasCol;
+        const hasConstError = a.hasConstError || b.hasConstError;
+        const hasVolatile = a.hasVolatile === true || b.hasVolatile === true;
+        if (!a.mayError && !b.mayError && a.literal !== undefined && b.literal !== undefined) {
+          if (a.literal.kind === "null" || b.literal.kind === "null") {
+            return {
+              value: null,
+              mayError: false,
+              hasCol: false,
+              hasConstError: false,
+              literal: { kind: "null" },
+            };
+          }
+          if (a.literal.kind === "int" && b.literal.kind === "int" && b.literal.value !== 0n) {
+            const minInt =
+              expr.type.kind === "int64"
+                ? -9223372036854775808n
+                : expr.type.kind === "int32"
+                  ? expr.type.bits === 16
+                    ? -32768n
+                    : -2147483648n
+                  : null;
+            if (minInt !== null && !(a.literal.value === minInt && b.literal.value === -1n)) {
+              return {
+                value: undefined,
+                mayError: false,
+                hasCol: false,
+                hasConstError: false,
+                literal: { kind: "int", value: a.literal.value / b.literal.value },
+              };
+            }
+          }
+        }
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
+        };
+      }
+      if (
+        expr.fn === "int_div" &&
+        expr.args.length === 2 &&
+        expr.args[0] !== undefined &&
+        expr.args[1] !== undefined
+      ) {
+        const a = analyzeZeroSourceBool(expr.args[0]);
+        const b = analyzeZeroSourceBool(expr.args[1]);
+        const hasCol = a.hasCol || b.hasCol;
+        const hasConstError = a.hasConstError || b.hasConstError;
+        const hasVolatile = a.hasVolatile === true || b.hasVolatile === true;
+        if (!a.mayError && !b.mayError && a.literal !== undefined && b.literal !== undefined) {
+          if (a.literal.kind === "null" || b.literal.kind === "null") {
+            return {
+              value: null,
+              mayError: false,
+              hasCol: false,
+              hasConstError: false,
+              literal: { kind: "null" },
+            };
+          }
+          if (
+            a.literal.kind === "decimal" &&
+            b.literal.kind === "decimal" &&
+            b.literal.coeff !== 0n
+          ) {
+            const diff = a.literal.scale - b.literal.scale;
+            if (Math.abs(diff) <= 1000 && a.literal.coeff.toString().length <= 1000) {
+              const lhs = diff < 0 ? a.literal.coeff * 10n ** BigInt(-diff) : a.literal.coeff;
+              const rhs = diff > 0 ? b.literal.coeff * 10n ** BigInt(diff) : b.literal.coeff;
+              return {
+                value: undefined,
+                mayError: false,
+                hasCol: false,
+                hasConstError: false,
+                literal: { kind: "decimal", coeff: lhs / rhs, scale: 0 },
+              };
+            }
+          }
+        }
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
+        };
+      }
+      if (VOLATILE_LOWER_FNS.has(expr.fn)) {
+        let hasCol = false;
+        let hasConstError = false;
+        for (const arg of expr.args) {
+          const a = analyzeZeroSourceBool(arg);
+          hasCol ||= a.hasCol;
+          hasConstError ||= a.hasConstError;
+        }
+        return { value: undefined, mayError: true, hasCol, hasConstError, hasVolatile: true };
+      }
+      let hasCol = false;
+      let hasConstError = false;
+      let hasVolatile = false;
+      for (const arg of expr.args) {
+        const a = analyzeZeroSourceBool(arg);
+        hasCol ||= a.hasCol;
+        hasConstError ||= a.hasConstError;
+        hasVolatile ||= a.hasVolatile === true;
+      }
+      return {
+        value: undefined,
+        mayError: true,
+        hasCol,
+        hasConstError: hasConstError || (!hasCol && !hasVolatile),
+        hasVolatile,
+      };
+    }
+    case "not": {
+      const inner = analyzeZeroSourceBool(expr.arg);
+      if (inner.mayError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
+        };
+      }
+      return {
+        value: inner.value === undefined ? undefined : inner.value === null ? null : !inner.value,
+        mayError: false,
+        hasCol: inner.hasCol,
+        hasConstError: inner.hasConstError,
+        hasVolatile: inner.hasVolatile === true,
+      };
+    }
+    case "and": {
+      let sawNull = false;
+      let sawUnknown = false;
+      let sawError = false;
+      let hasCol = false;
+      let hasConstError = false;
+      let hasVolatile = false;
+      for (const arg of expr.args) {
+        const a = analyzeZeroSourceBool(arg);
+        hasCol ||= a.hasCol;
+        hasConstError ||= a.hasConstError;
+        hasVolatile ||= a.hasVolatile === true;
+        if (a.mayError) {
+          sawError = true;
+          if (!a.hasCol && !a.hasVolatile) hasConstError = true;
+          continue;
+        }
+        if (!sawError && a.value === false) {
+          return { value: false, mayError: false, hasCol, hasConstError, hasVolatile };
+        }
+        if (a.value === undefined) sawUnknown = true;
+        else if (a.value === null) sawNull = true;
+      }
+      if (sawError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
+        };
+      }
+      return {
+        value: sawUnknown ? undefined : sawNull ? null : true,
+        mayError: false,
+        hasCol,
+        hasConstError,
+        hasVolatile,
+      };
+    }
+    case "or": {
+      let sawNull = false;
+      let sawUnknown = false;
+      let sawError = false;
+      let hasCol = false;
+      let hasConstError = false;
+      let hasVolatile = false;
+      for (const arg of expr.args) {
+        const a = analyzeZeroSourceBool(arg);
+        hasCol ||= a.hasCol;
+        hasConstError ||= a.hasConstError;
+        hasVolatile ||= a.hasVolatile === true;
+        if (a.mayError) {
+          sawError = true;
+          if (!a.hasCol && !a.hasVolatile) hasConstError = true;
+          continue;
+        }
+        if (!sawError && a.value === true) {
+          return { value: true, mayError: false, hasCol, hasConstError, hasVolatile };
+        }
+        if (a.value === undefined) sawUnknown = true;
+        else if (a.value === null) sawNull = true;
+      }
+      if (sawError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
+        };
+      }
+      return {
+        value: sawUnknown ? undefined : sawNull ? null : false,
+        mayError: false,
+        hasCol,
+        hasConstError,
+        hasVolatile,
+      };
+    }
+    case "cast": {
+      const inner = analyzeZeroSourceBool(expr.input);
+      if (inner.mayError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError || (!inner.hasCol && !inner.hasVolatile),
+          hasVolatile: inner.hasVolatile === true,
+        };
+      }
+      if (expr.type.kind !== "bool") {
+        const lit = inner.literal;
+        if (lit !== undefined) {
+          if (lit.kind === "null") {
+            return {
+              value: null,
+              mayError: false,
+              hasCol: false,
+              hasConstError: false,
+              literal: { kind: "null" },
+            };
+          }
+          const unboundedText = expr.type.kind === "text" && expr.type.maxLength === undefined;
+          const unboundedDecimal =
+            expr.type.kind === "decimal" &&
+            expr.type.precision === null &&
+            expr.type.scale === null;
+          const fitsBoundedDecimal =
+            expr.type.kind === "decimal" &&
+            expr.type.precision !== null &&
+            expr.type.scale !== null &&
+            expr.type.precision >= 1 &&
+            expr.type.scale >= 0 &&
+            expr.type.precision >= expr.type.scale &&
+            lit.kind === "int" &&
+            (lit.value === 0n ||
+              (lit.value < 0n ? -lit.value : lit.value).toString().length <=
+                expr.type.precision - expr.type.scale);
+          if (
+            (lit.kind === "int" &&
+              (expr.type.kind === "int64" ||
+                expr.type.kind === "float64" ||
+                unboundedDecimal ||
+                fitsBoundedDecimal ||
+                unboundedText)) ||
+            (lit.kind === "float" && (expr.type.kind === "float64" || unboundedText)) ||
+            (lit.kind === "bool" && unboundedText)
+          ) {
+            return { value: undefined, mayError: false, hasCol: false, hasConstError: false };
+          }
+          if (
+            lit.kind === "text" &&
+            (expr.type.kind === "date" || expr.type.kind === "timestamp")
+          ) {
+            const text = trimAsciiSpaceLinear(UTF8_DECODER_KEEP_BOM.decode(lit.bytes));
+            const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?$/.exec(text);
+            if (match !== null) {
+              const year = Number(match[1]);
+              const month = Number(match[2]);
+              const day = Number(match[3]);
+              const d = new Date(Date.UTC(year, month - 1, day));
+              const validDate =
+                year >= 1 &&
+                month >= 1 &&
+                month <= 12 &&
+                day >= 1 &&
+                day <= 31 &&
+                d.getUTCFullYear() === year &&
+                d.getUTCMonth() === month - 1 &&
+                d.getUTCDate() === day;
+              const validTime =
+                match[4] === undefined ||
+                (Number(match[4]) <= 23 && Number(match[5]) <= 59 && Number(match[6]) <= 59);
+              if (validDate && validTime) {
+                return { value: undefined, mayError: false, hasCol: false, hasConstError: false };
+              }
+            }
+          }
+        }
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError || (!inner.hasCol && !inner.hasVolatile),
+          hasVolatile: inner.hasVolatile === true,
+        };
+      }
+      if (inner.value !== undefined) {
+        return {
+          value: inner.value,
+          mayError: false,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
+        };
+      }
+      const lit = inner.literal;
+      if (lit === undefined) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError || (!inner.hasCol && !inner.hasVolatile),
+          hasVolatile: inner.hasVolatile === true,
+        };
+      }
+      if (lit.kind === "null") {
+        return {
+          value: null,
+          mayError: false,
+          hasCol: false,
+          hasConstError: false,
+          literal: { kind: "null" },
+        };
+      }
+      if (lit.kind === "text") {
+        const text = UTF8_DECODER_KEEP_BOM.decode(lit.bytes);
+        const s = trimAsciiSpaceLinear(text).toLowerCase();
+        if (LOWER_BOOL_TRUE.has(s)) {
+          return {
+            value: true,
+            mayError: false,
+            hasCol: false,
+            hasConstError: false,
+            literal: { kind: "bool", value: true },
+          };
+        }
+        if (LOWER_BOOL_FALSE.has(s)) {
+          return {
+            value: false,
+            mayError: false,
+            hasCol: false,
+            hasConstError: false,
+            literal: { kind: "bool", value: false },
+          };
+        }
+      }
+      return { value: undefined, mayError: true, hasCol: false, hasConstError: true };
+    }
+    case "isNull": {
+      const inner = analyzeZeroSourceBool(expr.arg);
+      if (inner.mayError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
+        };
+      }
+      if (inner.value !== undefined) {
+        return {
+          value: expr.negated ? inner.value !== null : inner.value === null,
+          mayError: false,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
+        };
+      }
+      const lit = inner.literal;
+      if (lit === undefined) {
+        return {
+          value: undefined,
+          mayError: false,
+          hasCol: inner.hasCol,
+          hasConstError: inner.hasConstError,
+          hasVolatile: inner.hasVolatile === true,
+        };
+      }
+      return {
+        value: expr.negated ? lit.kind !== "null" : lit.kind === "null",
+        mayError: false,
+        hasCol: false,
+        hasConstError: false,
+      };
+    }
+    case "distinctFrom": {
+      const l = analyzeZeroSourceBool(expr.left);
+      const r = analyzeZeroSourceBool(expr.right);
+      const hasCol = l.hasCol || r.hasCol;
+      const hasConstError = l.hasConstError || r.hasConstError;
+      const hasVolatile = l.hasVolatile === true || r.hasVolatile === true;
+      if (l.mayError || r.mayError) {
+        return { value: undefined, mayError: true, hasCol, hasConstError, hasVolatile };
+      }
+      if (l.value !== undefined && r.value !== undefined) {
+        const eq = l.value === r.value;
+        return {
+          value: expr.negated ? eq : !eq,
+          mayError: false,
+          hasCol,
+          hasConstError,
+          hasVolatile,
+        };
+      }
+      const lLit = l.literal;
+      const rLit = r.literal;
+      if (lLit === undefined || rLit === undefined) {
+        return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
+      }
+      let eq: boolean | undefined;
+      if (lLit.kind === "null" && rLit.kind === "null") eq = true;
+      else if (lLit.kind === "null" || rLit.kind === "null") eq = false;
+      else {
+        const cmp = compareConstantLiterals(lLit, rLit);
+        if (cmp !== undefined) eq = cmp === 0;
+      }
+      if (eq === undefined)
+        return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
+      return {
+        value: expr.negated ? eq : !eq,
+        mayError: false,
+        hasCol,
+        hasConstError,
+        hasVolatile,
+      };
+    }
+    case "compare": {
+      const l = analyzeZeroSourceBool(expr.left);
+      const r = analyzeZeroSourceBool(expr.right);
+      const hasCol = l.hasCol || r.hasCol;
+      const hasConstError = l.hasConstError || r.hasConstError;
+      const hasVolatile = l.hasVolatile === true || r.hasVolatile === true;
+      if (l.mayError || r.mayError) {
+        return { value: undefined, mayError: true, hasCol, hasConstError, hasVolatile };
+      }
+      let cmp: number | undefined;
+      if (l.value !== undefined && r.value !== undefined) {
+        if (l.value === null || r.value === null) {
+          return { value: null, mayError: false, hasCol, hasConstError, hasVolatile };
+        }
+        cmp = Number(l.value) - Number(r.value);
+      } else {
+        const lLit = l.literal;
+        const rLit = r.literal;
+        if (lLit === undefined || rLit === undefined) {
+          return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
+        }
+        if (lLit.kind === "null" || rLit.kind === "null") {
+          return { value: null, mayError: false, hasCol, hasConstError, hasVolatile };
+        }
+        if (
+          lLit.kind === "text" &&
+          expr.collation !== null &&
+          expr.collation !== "C" &&
+          expr.collation !== "default"
+        ) {
+          return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
+        }
+        cmp = compareConstantLiterals(lLit, rLit);
+      }
+      if (cmp === undefined)
+        return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
+      switch (expr.cmp) {
+        case "=":
+          return { value: cmp === 0, mayError: false, hasCol, hasConstError, hasVolatile };
+        case "<>":
+          return { value: cmp !== 0, mayError: false, hasCol, hasConstError, hasVolatile };
+        case "<":
+          return { value: cmp < 0, mayError: false, hasCol, hasConstError, hasVolatile };
+        case "<=":
+          return { value: cmp <= 0, mayError: false, hasCol, hasConstError, hasVolatile };
+        case ">":
+          return { value: cmp > 0, mayError: false, hasCol, hasConstError, hasVolatile };
+        case ">=":
+          return { value: cmp >= 0, mayError: false, hasCol, hasConstError, hasVolatile };
+        default:
+          return { value: undefined, mayError: false, hasCol, hasConstError, hasVolatile };
+      }
+    }
+    case "case": {
+      let sawUnknownWhen = false;
+      let sawError = false;
+      let hasCol = false;
+      let hasConstError = false;
+      let hasVolatile = false;
+      let hitAlwaysTrue = false;
+      for (const branch of expr.branches) {
+        const w = analyzeZeroSourceBool(branch.when);
+        hasCol ||= w.hasCol;
+        hasConstError ||= w.hasConstError;
+        hasVolatile ||= w.hasVolatile === true;
+        if (w.mayError) {
+          sawError = true;
+          if (!w.hasCol && !w.hasVolatile) hasConstError = true;
+        }
+        if (!sawError && (w.value === false || w.value === null)) continue;
+        const t = analyzeZeroSourceBool(branch.then);
+        hasCol ||= t.hasCol;
+        hasConstError ||= t.hasConstError;
+        hasVolatile ||= t.hasVolatile === true;
+        if (!sawError && w.value === true && !sawUnknownWhen) {
+          return {
+            value: t.value,
+            mayError: t.mayError,
+            hasCol,
+            hasConstError: hasConstError || (!hasCol && !hasVolatile && t.mayError),
+            hasVolatile,
+          };
+        }
+        if (t.mayError) {
+          sawError = true;
+          if (!t.hasCol && !t.hasVolatile) hasConstError = true;
+        }
+        if (!sawError && w.value === true) {
+          hitAlwaysTrue = true;
+          break;
+        }
+        sawUnknownWhen = true;
+      }
+      if (!hitAlwaysTrue && expr.otherwise !== null) {
+        const o = analyzeZeroSourceBool(expr.otherwise);
+        hasCol ||= o.hasCol;
+        hasConstError ||= o.hasConstError;
+        hasVolatile ||= o.hasVolatile === true;
+        if (o.mayError) {
+          sawError = true;
+          if (!o.hasCol && !o.hasVolatile) hasConstError = true;
+        }
+        if (!sawError && !sawUnknownWhen) {
+          return {
+            value: o.value,
+            mayError: o.mayError,
+            hasCol,
+            hasConstError: hasConstError || (!hasCol && !hasVolatile && o.mayError),
+            hasVolatile,
+          };
+        }
+      }
+      if (sawError) {
+        return {
+          value: undefined,
+          mayError: true,
+          hasCol,
+          hasConstError: hasConstError || (!hasCol && !hasVolatile),
+          hasVolatile,
+        };
+      }
+      return {
+        value: sawUnknownWhen ? undefined : null,
+        mayError: false,
+        hasCol,
+        hasConstError,
+        hasVolatile,
+      };
+    }
+    case "like": {
+      const a = analyzeZeroSourceBool(expr.arg);
+      const p = analyzeZeroSourceBool(expr.pattern);
+      const trailingEscape = hasTrailingLikeEscape(p.literal);
+      const hasCol = a.hasCol || p.hasCol;
+      const hasVolatile = a.hasVolatile === true || p.hasVolatile === true;
+      const mayError = a.mayError || p.mayError || trailingEscape;
+      return {
+        value: undefined,
+        mayError,
+        hasCol,
+        hasConstError:
+          a.hasConstError || p.hasConstError || (!hasCol && !hasVolatile && trailingEscape),
+        hasVolatile,
+      };
+    }
+    case "inList": {
+      const a = analyzeZeroSourceBool(expr.arg);
+      let hasCol = a.hasCol;
+      let hasConstError = a.hasConstError;
+      let hasVolatile = a.hasVolatile === true;
+      let mayError = a.mayError;
+      for (const item of expr.list) {
+        const r = analyzeZeroSourceBool(item);
+        hasCol ||= r.hasCol;
+        hasConstError ||= r.hasConstError;
+        hasVolatile ||= r.hasVolatile === true;
+        mayError ||= r.mayError;
+      }
+      return { value: undefined, mayError, hasCol, hasConstError, hasVolatile };
+    }
+    default:
+      return { value: undefined, mayError: true, hasCol: false, hasConstError: true };
+  }
+}
+
 function isConstantFalseExpr(expr: ScalarExpr): boolean {
   return (
     expr.op === "literal" &&
     (expr.value.validity !== null ||
       (expr.value.data.layout === "bool" && expr.value.data.values[0] === 0))
   );
+}
+
+/**
+ * Derives same-source implied column equalities (`c.v = c.id` from `b.id = c.v AND b.id = c.id`)
+ * across non-null-supplied inner/base sources via byte-collated equivalence classes, matching
+ * PostgreSQL's EquivalenceClass closure. Skipped if any conjunct in the group has a constant error
+ * so derived row filters cannot suppress plan-time constant errors.
+ */
+function deriveSameSourceEquivalences(
+  entries: readonly Entry[],
+  pool: readonly Conjunct[],
+  joinConditions: ReadonlyMap<number, readonly Typed[]>,
+): Map<number, Typed[]> {
+  const result = new Map<number, Typed[]>();
+  const nonNullSources = new Set(
+    entries
+      .filter((e) => !e.nullSupplied && (e.kind === "base" || e.kind === "inner"))
+      .map((e) => e.source),
+  );
+  if (nonNullSources.size < 2) return result;
+  const all: Typed[] = [];
+  for (const c of pool) {
+    if (!c.used) all.push(c.typed);
+  }
+  for (const source of nonNullSources) {
+    for (const c of joinConditions.get(source) ?? []) all.push(c);
+  }
+  if (all.some((c) => analyzeZeroSourceBool(c.expr).hasConstError)) return result;
+
+  const parent = new Map<number, number>();
+  const colExpr = new Map<number, Extract<ScalarExpr, { op: "column" }>>();
+  const existingPairs = new Set<string>();
+  const find = (x: number): number => {
+    let r = x;
+    while (parent.get(r) !== r) r = parent.get(r) ?? r;
+    let cur = x;
+    while (cur !== r) {
+      const next = parent.get(cur) ?? r;
+      parent.set(cur, r);
+      cur = next;
+    }
+    return r;
+  };
+  for (const c of all) {
+    const e = c.expr;
+    if (
+      e.op === "compare" &&
+      e.cmp === "=" &&
+      byteCollation(e.collation) &&
+      e.left.op === "column" &&
+      e.right.op === "column" &&
+      e.left.index !== e.right.index &&
+      samePhysicalType(e.left.type, e.right.type) &&
+      nonNullSources.has(sourceOf(e.left.index)) &&
+      nonNullSources.has(sourceOf(e.right.index))
+    ) {
+      const lo = Math.min(e.left.index, e.right.index);
+      const hi = Math.max(e.left.index, e.right.index);
+      existingPairs.add(`${String(lo)}:${String(hi)}`);
+      if (!parent.has(e.left.index)) {
+        parent.set(e.left.index, e.left.index);
+        colExpr.set(e.left.index, e.left);
+      }
+      if (!parent.has(e.right.index)) {
+        parent.set(e.right.index, e.right.index);
+        colExpr.set(e.right.index, e.right);
+      }
+      const ra = find(e.left.index);
+      const rb = find(e.right.index);
+      if (ra !== rb) parent.set(ra, rb);
+    }
+  }
+  if (parent.size === 0) return result;
+
+  const classes = new Map<number, number[]>();
+  for (const idx of parent.keys()) {
+    const root = find(idx);
+    const list = classes.get(root);
+    if (list === undefined) classes.set(root, [idx]);
+    else list.push(idx);
+  }
+  for (const members of classes.values()) {
+    const bySource = new Map<number, number[]>();
+    for (const idx of members) {
+      const src = sourceOf(idx);
+      const list = bySource.get(src);
+      if (list === undefined) bySource.set(src, [idx]);
+      else list.push(idx);
+    }
+    for (const [src, cols] of bySource) {
+      if (cols.length < 2) continue;
+      cols.sort((a, b) => a - b);
+      const firstIdx = at(cols, 0);
+      const first = colExpr.get(firstIdx);
+      if (first === undefined) continue;
+      const derived = result.get(src) ?? [];
+      for (let i = 1; i < cols.length; i++) {
+        const otherIdx = at(cols, i);
+        if (existingPairs.has(`${String(firstIdx)}:${String(otherIdx)}`)) continue;
+        const other = colExpr.get(otherIdx);
+        if (other === undefined || !samePhysicalType(first.type, other.type)) continue;
+        derived.push({
+          expr: {
+            op: "compare",
+            cmp: "=",
+            left: first,
+            right: other,
+            collation: null,
+            type: { kind: "bool" },
+          },
+          nullable: true,
+          big: false,
+        });
+      }
+      if (derived.length > 0) result.set(src, derived);
+    }
+  }
+  return result;
+}
+
+/**
+ * Promotes unused zero-source conjuncts up through the last zero-source error candidate before any
+ * constant-FALSE, init-plan, or column-bearing constant-error barrier to the front of `pool`,
+ * preserving their exact left-to-right SQL order. Skips known TRUE and NULL constants so
+ * `FilterOperator` never drops rows on NULL before a promoted error executes.
+ */
+function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number> | null): void {
+  let firstBarrierIdx = -1;
+  let lastErrIdx = -1;
+  for (let i = 0; i < pool.length; i++) {
+    const c = pool[i];
+    if (c === undefined || c.used) continue;
+    if (c.sources.size > 0) {
+      if (
+        analyzeZeroSourceBool(c.typed.expr).hasConstError ||
+        exprUsesInitPlan(c.typed.expr, initSlots)
+      ) {
+        firstBarrierIdx = i;
+        break;
+      }
+      continue;
+    }
+    if (exprUsesInitPlan(c.typed.expr, initSlots) || exprMayBeVolatile(c.typed.expr)) {
+      firstBarrierIdx = i;
+      break;
+    }
+    const analysis = analyzeZeroSourceBool(c.typed.expr);
+    if (analysis.value === false) {
+      firstBarrierIdx = i;
+      break;
+    }
+    if (analysis.mayError) {
+      lastErrIdx = i;
+    }
+  }
+  if (lastErrIdx === -1) return;
+  const promoted: Conjunct[] = [];
+  const rest: Conjunct[] = [];
+  for (let i = 0; i < pool.length; i++) {
+    const c = pool[i];
+    if (c === undefined) continue;
+    const withinWindow = i <= lastErrIdx && (firstBarrierIdx === -1 || i < firstBarrierIdx);
+    if (
+      withinWindow &&
+      !c.used &&
+      c.sources.size === 0 &&
+      !exprUsesInitPlan(c.typed.expr, initSlots)
+    ) {
+      const analysis = analyzeZeroSourceBool(c.typed.expr);
+      if (analysis.mayError || analysis.value === undefined) {
+        promoted.push(c);
+        continue;
+      }
+    }
+    rest.push(c);
+  }
+  if (promoted.length === 0) return;
+  pool.length = 0;
+  for (const c of promoted) pool.push(c);
+  for (const c of rest) pool.push(c);
+}
+
+const VOLATILE_LOWER_FNS = new Set([
+  "nextval",
+  "currval",
+  "lastval",
+  "setval",
+  "random",
+  "gen_random_uuid",
+  "clock_timestamp",
+  "timeofday",
+]);
+
+function exprMayBeVolatile(expr: ScalarExpr): boolean {
+  switch (expr.op) {
+    case "literal":
+    case "param":
+    case "column":
+      return false;
+    case "not":
+    case "isNull":
+      return exprMayBeVolatile(expr.arg);
+    case "cast":
+      return exprMayBeVolatile(expr.input);
+    case "compare":
+    case "distinctFrom":
+      return exprMayBeVolatile(expr.left) || exprMayBeVolatile(expr.right);
+    case "and":
+    case "or":
+      return expr.args.some(exprMayBeVolatile);
+    case "call":
+      return VOLATILE_LOWER_FNS.has(expr.fn) || expr.args.some(exprMayBeVolatile);
+    case "case":
+      return (
+        expr.branches.some((b) => exprMayBeVolatile(b.when) || exprMayBeVolatile(b.then)) ||
+        (expr.otherwise !== null && exprMayBeVolatile(expr.otherwise))
+      );
+    case "inList":
+      return exprMayBeVolatile(expr.arg) || expr.list.some(exprMayBeVolatile);
+    case "like":
+      return exprMayBeVolatile(expr.arg) || exprMayBeVolatile(expr.pattern);
+  }
 }
 
 function exprUsesInitPlan(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
@@ -1310,12 +2896,25 @@ function exprUsesInitPlan(expr: ScalarExpr, initSlots: ReadonlySet<number> | nul
 function filterUnit(unit: Unit, conjuncts: readonly Typed[], builder: PlanBuilder): Unit {
   if (conjuncts.length === 0) return unit;
   const position = positionIn(unit.layout);
-  const ordered = conjuncts.some((c) => isConstantFalseExpr(c.expr))
-    ? [
-        ...conjuncts.filter((c) => isConstantFalseExpr(c.expr)),
-        ...conjuncts.filter((c) => !isConstantFalseExpr(c.expr)),
-      ]
-    : conjuncts;
+  const front: Typed[] = [];
+  const rest: Typed[] = [];
+  let hasPriorConstError = false;
+  let hasPriorMayError = false;
+  for (const c of conjuncts) {
+    const analysis = analyzeZeroSourceBool(c.expr);
+    if (!hasPriorConstError && !analysis.hasCol && analysis.value === false) {
+      front.push(c);
+      continue;
+    }
+    if (!hasPriorMayError && isConstantFalseExpr(c.expr)) {
+      front.push(c);
+      continue;
+    }
+    if (analysis.hasConstError) hasPriorConstError = true;
+    if (analysis.mayError) hasPriorMayError = true;
+    rest.push(c);
+  }
+  const ordered = front.length > 0 ? [...front, ...rest] : conjuncts;
   const predicate = andOf(
     ordered.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, position) })),
   );
@@ -1366,6 +2965,688 @@ const JOIN_KINDS = {
 /** Per input column of one join: position-map entries, layout slots, column and output records. */
 const JOIN_COLUMN_BYTES = 512;
 
+function isSafeSkipProbeExpr(expr: ScalarExpr, initSlots: ReadonlySet<number> | null): boolean {
+  return !exprMayBeVolatile(expr) && !exprUsesInitPlan(expr, initSlots);
+}
+
+/**
+ * True when `rel` is a simple scan/filter/project pipeline with no volatile expressions or
+ * initPlans, so an inner/semi hash join with an empty build side can skip probing `rel` after
+ * validating reachable pure-constant subexpressions (matching PostgreSQL's `ExecHashJoinImpl`
+ * empty-inner shortcut without hiding plan-time constant errors).
+ */
+function isSimpleSafeProbeRel(rel: Rel, initSlots: ReadonlySet<number> | null): boolean {
+  const safeExpr = (expr: ScalarExpr) => isSafeSkipProbeExpr(expr, initSlots);
+  switch (rel.op) {
+    case "scan":
+      return rel.filter === null || safeExpr(rel.filter);
+    case "filter":
+      return safeExpr(rel.predicate) && isSimpleSafeProbeRel(rel.input, initSlots);
+    case "project":
+      return rel.exprs.every(safeExpr) && isSimpleSafeProbeRel(rel.input, initSlots);
+    default:
+      return false;
+  }
+}
+
+/** True when `expr` contains an AND-conjunct that mixes both a volatile call and an initPlan. */
+function exprHasSameConjunctVolatileInit(
+  expr: ScalarExpr,
+  initSlots: ReadonlySet<number>,
+): boolean {
+  if (expr.op === "and") {
+    return expr.args.some((arg) => exprHasSameConjunctVolatileInit(arg, initSlots));
+  }
+  return exprMayBeVolatile(expr) && exprUsesInitPlan(expr, initSlots);
+}
+
+/**
+ * True when `rel` is a simple scan/filter/project pipeline with a single conjunct carrying both a
+ * volatile call and an initPlan (e.g. `b.id + (SELECT 0) = nextval('s')`). PostgreSQL prices that
+ * combined filter above an indexed or selective peer and skips probing it when the peer is empty.
+ */
+function hasSameConjunctVolatileInit(rel: Rel, initSlots: ReadonlySet<number> | null): boolean {
+  if (initSlots === null || initSlots.size === 0) return false;
+  let found = false;
+  let cur: Rel = rel;
+  for (;;) {
+    switch (cur.op) {
+      case "scan":
+        if (cur.filter !== null && exprHasSameConjunctVolatileInit(cur.filter, initSlots)) {
+          found = true;
+        }
+        return found;
+      case "filter":
+        if (exprHasSameConjunctVolatileInit(cur.predicate, initSlots)) found = true;
+        cur = cur.input;
+        break;
+      case "project":
+        for (const expr of cur.exprs) {
+          if (exprHasSameConjunctVolatileInit(expr, initSlots)) found = true;
+        }
+        cur = cur.input;
+        break;
+      default:
+        return false;
+    }
+  }
+}
+
+/** True when `rel` is a scan/filter/project pipeline (eligible for empty-build probe skipping). */
+function isSimpleScanPipeline(rel: Rel): boolean {
+  let cur: Rel = rel;
+  for (;;) {
+    switch (cur.op) {
+      case "scan":
+        return true;
+      case "filter":
+      case "project":
+        cur = cur.input;
+        break;
+      default:
+        return false;
+    }
+  }
+}
+
+/** True when `rel` is a single-key indexed point-lookup (`keyLookup` with 1 key and no arrayKeys). */
+function isSinglePointLookupRel(rel: Rel): boolean {
+  let cur: Rel = rel;
+  for (;;) {
+    switch (cur.op) {
+      case "keyLookup":
+        return cur.keys.length === 1 && cur.arrayKeys === undefined;
+      case "filter":
+      case "project":
+        cur = cur.input;
+        break;
+      default:
+        return false;
+    }
+  }
+}
+
+/**
+ * Estimates whether a scan/filter/project probe produces strictly more than 1 row under
+ * PostgreSQL's unanalyzed default selectivity constants (`selfuncs.h`: 2260 rows, `=` 0.005,
+ * unique `=` 1/2260, single-sided inequality 1/3, two-sided same-column range 0.005, `IN` k*0.005).
+ * When > 1, a single-key point-lookup peer (`rows = 1`) beats this scan in PostgreSQL's NestLoop.
+ */
+function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
+  const PG_DEFAULT_ROWS = 2260;
+  const DEFAULT_EQ_SEL = 0.005;
+  const DEFAULT_INEQ_SEL = 1 / 3;
+  const DEFAULT_RANGE_INEQ_SEL = 0.005;
+  const filters: ScalarExpr[] = [];
+  let scan: Extract<Rel, { op: "scan" }> | null = null;
+  let cur: Rel = rel;
+  for (;;) {
+    if (cur.op === "scan") {
+      scan = cur;
+      if (cur.filter !== null) filters.push(cur.filter);
+      break;
+    }
+    if (cur.op === "filter") {
+      filters.push(cur.predicate);
+      cur = cur.input;
+      continue;
+    }
+    if (cur.op === "project") {
+      cur = cur.input;
+      continue;
+    }
+    return false;
+  }
+  const uniqueColIds = new Set<number>();
+  const table = builder.catalog.table(scan.tableId);
+  if (table !== undefined) {
+    for (const idx of table.indexes) {
+      if (idx.unique && idx.columnIds.length === 1) {
+        const colId = idx.columnIds[0];
+        if (colId !== undefined) uniqueColIds.add(colId);
+      }
+    }
+  }
+  const colIndexOf = (expr: ScalarExpr): number | null => {
+    let e = expr;
+    while (e.op === "cast") e = e.input;
+    return e.op === "column" ? e.index : null;
+  };
+  const isUniqueCol = (idx: number | null): boolean => {
+    if (idx === null) return false;
+    const colId = scan.columns[idx];
+    return colId !== undefined && uniqueColIds.has(colId);
+  };
+  const negateCompare = (
+    cmp: "=" | "<>" | "<" | "<=" | ">" | ">=",
+  ): "=" | "<>" | "<" | "<=" | ">" | ">=" => {
+    switch (cmp) {
+      case "=":
+        return "<>";
+      case "<>":
+        return "=";
+      case "<":
+        return ">=";
+      case "<=":
+        return ">";
+      case ">":
+        return "<=";
+      case ">=":
+        return "<";
+    }
+  };
+  const boolLiteralValue = (expr: ScalarExpr): boolean | null => {
+    if (
+      expr.op === "literal" &&
+      expr.value.validity === null &&
+      expr.value.data.layout === "bool"
+    ) {
+      return expr.value.data.values[0] !== 0;
+    }
+    return null;
+  };
+  const normalizeExpr = (expr: ScalarExpr): ScalarExpr => {
+    let cur = expr;
+    let negated = false;
+    for (;;) {
+      if (cur.op === "not") {
+        negated = !negated;
+        cur = cur.arg;
+        continue;
+      }
+      // Unwrap `IS [NOT] DISTINCT FROM TRUE/FALSE` wrappers emitted by `asBool` for OR/CASE/etc.
+      if (
+        cur.op === "distinctFrom" &&
+        cur.left.type.kind === "bool" &&
+        cur.right.type.kind === "bool"
+      ) {
+        const rb = boolLiteralValue(cur.right);
+        const lb = rb === null ? boolLiteralValue(cur.left) : null;
+        const boolVal = rb ?? lb;
+        if (boolVal !== null) {
+          const inner = rb !== null ? cur.left : cur.right;
+          if (cur.negated !== boolVal) negated = !negated;
+          cur = inner;
+          continue;
+        }
+      }
+      break;
+    }
+    if (!negated) return cur;
+    if (cur.op === "compare") return { ...cur, cmp: negateCompare(cur.cmp) };
+    if (
+      cur.op === "isNull" ||
+      cur.op === "inList" ||
+      cur.op === "distinctFrom" ||
+      cur.op === "like"
+    )
+      return { ...cur, negated: !cur.negated };
+    return { op: "not", arg: cur, type: expr.type };
+  };
+  const hasColumnRef = (expr: ScalarExpr): boolean => {
+    switch (expr.op) {
+      case "column":
+        return true;
+      case "literal":
+      case "param":
+        return false;
+      case "not":
+      case "isNull":
+        return hasColumnRef(expr.arg);
+      case "cast":
+        return hasColumnRef(expr.input);
+      case "compare":
+      case "distinctFrom":
+        return hasColumnRef(expr.left) || hasColumnRef(expr.right);
+      case "and":
+      case "or":
+      case "call":
+        return expr.args.some(hasColumnRef);
+      case "inList":
+        return hasColumnRef(expr.arg) || expr.list.some(hasColumnRef);
+      case "like":
+        return hasColumnRef(expr.arg) || hasColumnRef(expr.pattern);
+      case "case":
+        return (
+          expr.branches.some((b) => hasColumnRef(b.when) || hasColumnRef(b.then)) ||
+          (expr.otherwise !== null && hasColumnRef(expr.otherwise))
+        );
+    }
+  };
+  const isPseudoConstant = (expr: ScalarExpr): boolean =>
+    !hasColumnRef(expr) && !exprMayBeVolatile(expr);
+  const typeTag = (t: PhysicalType): string => {
+    switch (t.kind) {
+      case "int32":
+        return `int${String(t.bits)}`;
+      case "decimal":
+        return `dec(${String(t.precision)},${String(t.scale)})`;
+      case "timestamp":
+        return t.zoned ? "timestamptz" : "timestamp";
+      case "text":
+        return t.maxLength === undefined
+          ? "text"
+          : `${t.fixed === true ? "char" : "varchar"}(${String(t.maxLength)})`;
+      case "json":
+        return t.binary ? "jsonb" : "json";
+      case "enum":
+        return `enum:${JSON.stringify(t.name)}`;
+      case "array":
+        return `array(${typeTag(t.element)})`;
+      case "locator":
+        return `locator:${String(t.tableId)}`;
+      case "bool":
+      case "int64":
+      case "float64":
+      case "float32":
+      case "date":
+      case "time":
+      case "interval":
+      case "bytes":
+      case "uuid":
+        return t.kind;
+    }
+  };
+  const isCrossTypeImplicitCast = (from: ScalarExpr["type"], to: ScalarExpr["type"]): boolean => {
+    const isInt = (k: string) => k === "int32" || k === "int64";
+    const isFlt = (k: string) => k === "float32" || k === "float64";
+    return (
+      (isInt(from.kind) && isInt(to.kind)) ||
+      (isFlt(from.kind) && isFlt(to.kind)) ||
+      (from.kind === "date" && to.kind === "timestamp")
+    );
+  };
+  const isNullLiteralExpr = (expr: ScalarExpr): boolean =>
+    expr.op === "literal" &&
+    expr.value.validity !== null &&
+    ((expr.value.validity[0] ?? 0) & 1) === 0;
+  const bytesHex = (bytes: Uint8Array, start: number, end: number): string => {
+    let hex = "";
+    for (let i = start; i < end; i++) {
+      hex += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+    }
+    return hex;
+  };
+  const literalKey = (expr: Extract<ScalarExpr, { op: "literal" }>): string => {
+    const tag = typeTag(expr.type);
+    if (isNullLiteralExpr(expr)) return `null:${tag}`;
+    const d = expr.value.data;
+    switch (d.layout) {
+      case "bool":
+      case "i32":
+        return `lit:${tag}:${String(d.values[0])}`;
+      case "f32":
+      case "f64": {
+        const n = d.values[0] ?? 0;
+        return `lit:${tag}:${Object.is(n, -0) ? "-0" : String(n)}`;
+      }
+      case "int64":
+        return `lit:${tag}:${String(d.values.values[0])}`;
+      case "decimal":
+        return `lit:${tag}:${String(specialAt(d, 0))}:${String(scaleAt(d, 0))}:${String(coefficientAt(d, 0))}`;
+      case "varlen": {
+        const s = d.offsets[0] ?? 0;
+        const e = d.offsets[1] ?? s;
+        return `lit:${tag}:${bytesHex(d.bytes, s, e)}`;
+      }
+      case "fixed16":
+        return `lit:${tag}:${bytesHex(d.bytes, 0, Math.min(16, d.bytes.length))}`;
+      case "interval":
+        return `lit:${tag}:${String(d.months[0])}:${String(d.days[0])}:${String(d.micros.values[0])}`;
+    }
+  };
+  const normalizeLikePattern = (pattern: string, escape: string | null): string | null => {
+    if (escape === null || escape === "\\") return pattern;
+    if (escape.length === 0) return pattern.replaceAll("\\", "\\\\");
+    const escChars = Array.from(escape);
+    if (escChars.length !== 1) return null;
+    const esc = escChars[0] ?? "";
+    const chars = Array.from(pattern);
+    let out = "";
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i] ?? "";
+      if (ch === esc) {
+        if (i + 1 >= chars.length) {
+          out += "\\";
+        } else {
+          out += `\\${chars[i + 1] ?? ""}`;
+          i += 1;
+        }
+      } else if (ch === "\\") {
+        out += "\\\\";
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  };
+  const exprKey = (expr: ScalarExpr): string => {
+    switch (expr.op) {
+      case "column":
+        return `c:${String(expr.index)}`;
+      case "param":
+        return `p:${String(expr.slot)}`;
+      case "literal":
+        return literalKey(expr);
+      case "cast":
+        if (expr.implicit === true && isCrossTypeImplicitCast(expr.input.type, expr.type)) {
+          return exprKey(expr.input);
+        }
+        return `cast:${typeTag(expr.type)}:${expr.assignment === true ? "1" : "0"}(${exprKey(expr.input)})`;
+      case "call":
+        return `call:${expr.fn}:${typeTag(expr.type)}(${expr.args.map(exprKey).join(",")})`;
+      case "not":
+        return `not(${exprKey(expr.arg)})`;
+      case "isNull":
+        return `isNull:${expr.negated ? "1" : "0"}(${exprKey(expr.arg)})`;
+      case "compare":
+        return `cmp:${expr.cmp}:${JSON.stringify(expr.collation)}(${exprKey(expr.left)},${exprKey(expr.right)})`;
+      case "distinctFrom":
+        return `df:${expr.negated ? "1" : "0"}(${exprKey(expr.left)},${exprKey(expr.right)})`;
+      case "and":
+      case "or":
+        return `${expr.op}(${expr.args.map(exprKey).join(",")})`;
+      case "inList":
+        return `in:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation)}(${exprKey(expr.arg)};${expr.list.map(exprKey).join(",")})`;
+      case "like": {
+        if (
+          expr.mode !== "similar" &&
+          expr.pattern.op === "literal" &&
+          expr.pattern.value.validity === null &&
+          expr.pattern.value.data.layout === "varlen"
+        ) {
+          const s = expr.pattern.value.data.offsets[0] ?? 0;
+          const e = expr.pattern.value.data.offsets[1] ?? s;
+          const rawPat = UTF8_DECODER_KEEP_BOM.decode(expr.pattern.value.data.bytes.subarray(s, e));
+          const normPat = normalizeLikePattern(rawPat, expr.escape);
+          if (normPat !== null) {
+            return `like:${expr.mode}:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation ?? null)}:norm(${exprKey(expr.arg)},${JSON.stringify(normPat)})`;
+          }
+        }
+        return `like:${expr.mode}:${expr.negated ? "1" : "0"}:${JSON.stringify(expr.collation ?? null)}:${JSON.stringify(expr.escape)}(${exprKey(expr.arg)},${exprKey(expr.pattern)})`;
+      }
+      case "case":
+        return `case(${expr.branches.map((b) => `${exprKey(b.when)}=>${exprKey(b.then)}`).join(",")};${expr.otherwise === null ? "" : exprKey(expr.otherwise)})`;
+    }
+  };
+  const rangeKeyOf = (expr: ScalarExpr): string | null =>
+    hasColumnRef(expr) && !exprMayBeVolatile(expr) ? exprKey(expr) : null;
+  const likeSelectivity = (
+    pattern: string,
+    escape: string | null,
+    caseInsensitive: boolean,
+  ): number => {
+    const esc = escape ?? "\\";
+    let sel = 1;
+    let pos = 0;
+    let hasPrefix = false;
+    while (pos < pattern.length) {
+      const ch = pattern[pos] ?? "";
+      if (ch === esc && pos + 1 < pattern.length) {
+        const escaped = pattern[pos + 1] ?? "";
+        if (caseInsensitive && escaped.toLowerCase() !== escaped.toUpperCase()) break;
+        hasPrefix = true;
+        pos += 2;
+        continue;
+      }
+      if (ch === "%" || ch === "_") break;
+      if (caseInsensitive && ch.toLowerCase() !== ch.toUpperCase()) break;
+      hasPrefix = true;
+      pos += 1;
+    }
+    if (hasPrefix) sel *= DEFAULT_MATCH_SEL;
+    while (pos < pattern.length && (pattern[pos] === "%" || pattern[pos] === "_")) {
+      pos += 1;
+    }
+    let tail = 1;
+    while (pos < pattern.length) {
+      const ch = pattern[pos];
+      if (ch === esc && pos + 1 < pattern.length) {
+        tail *= 0.2;
+        pos += 2;
+      } else if (ch === "%") {
+        tail *= 5.0;
+        pos += 1;
+      } else if (ch === "_") {
+        tail *= 0.9;
+        pos += 1;
+      } else {
+        tail *= 0.2;
+        pos += 1;
+      }
+    }
+    return Math.min(1, sel * Math.min(1, tail));
+  };
+  const DEFAULT_UNK_SEL = 0.005;
+  const DEFAULT_MATCH_SEL = 0.005;
+  const DEFAULT_BOOL_SEL = 0.5;
+  const estimateClauseSel = (raw: ScalarExpr): number => {
+    const expr = normalizeExpr(raw);
+    switch (expr.op) {
+      case "and":
+        return estimateAndSel(expr.args);
+      case "or": {
+        let complement = 1;
+        for (const arg of expr.args) complement *= 1 - estimateClauseSel(arg);
+        return 1 - complement;
+      }
+      case "not":
+        return 1 - estimateClauseSel(expr.arg);
+      case "compare": {
+        const eqSel =
+          isUniqueCol(colIndexOf(expr.left)) || isUniqueCol(colIndexOf(expr.right))
+            ? 1 / PG_DEFAULT_ROWS
+            : DEFAULT_EQ_SEL;
+        if (expr.cmp === "=") return eqSel;
+        if (expr.cmp === "<>") return 1 - eqSel;
+        return DEFAULT_INEQ_SEL;
+      }
+      case "distinctFrom": {
+        const eqSel =
+          isUniqueCol(colIndexOf(expr.left)) || isUniqueCol(colIndexOf(expr.right))
+            ? 1 / PG_DEFAULT_ROWS
+            : DEFAULT_EQ_SEL;
+        return expr.negated ? eqSel : 1 - eqSel;
+      }
+      case "isNull":
+        return expr.negated ? 1 - DEFAULT_UNK_SEL : DEFAULT_UNK_SEL;
+      case "inList": {
+        const eqSel = isUniqueCol(colIndexOf(expr.arg)) ? 1 / PG_DEFAULT_ROWS : DEFAULT_EQ_SEL;
+        let nonNullCount = 0;
+        let hasNull = false;
+        for (const item of expr.list) {
+          if (isNullLiteralExpr(item)) hasNull = true;
+          else nonNullCount += 1;
+        }
+        const sumSel = nonNullCount * eqSel;
+        if (expr.negated) {
+          if (hasNull) return 0;
+          return sumSel < 1 ? 1 - sumSel : Math.pow(1 - eqSel, nonNullCount);
+        }
+        return sumSel < 1 ? sumSel : 1 - Math.pow(1 - eqSel, nonNullCount);
+      }
+      case "like": {
+        let matchSel = DEFAULT_MATCH_SEL;
+        if (
+          expr.mode !== "similar" &&
+          expr.pattern.op === "literal" &&
+          expr.pattern.value.validity === null &&
+          expr.pattern.value.data.layout === "varlen"
+        ) {
+          const start = expr.pattern.value.data.offsets[0] ?? 0;
+          const end = expr.pattern.value.data.offsets[1] ?? start;
+          const pattern = UTF8_DECODER_KEEP_BOM.decode(
+            expr.pattern.value.data.bytes.subarray(start, end),
+          );
+          matchSel = likeSelectivity(pattern, expr.escape, expr.mode === "ilike");
+        }
+        return expr.negated ? 1 - matchSel : matchSel;
+      }
+      case "literal":
+        return expr.value.validity === null &&
+          expr.value.data.layout === "bool" &&
+          expr.value.data.values[0] !== 0
+          ? 1
+          : 0;
+      default:
+        return DEFAULT_BOOL_SEL;
+    }
+  };
+  const estimateAndSel = (roots: readonly ScalarExpr[]): number => {
+    const conjuncts: ScalarExpr[] = [];
+    const collect = (raw: ScalarExpr): void => {
+      const expr = normalizeExpr(raw);
+      if (expr.op === "and") {
+        for (const arg of expr.args) collect(arg);
+      } else {
+        conjuncts.push(expr);
+      }
+    };
+    for (const root of roots) collect(root);
+    // Match PostgreSQL's `clauselist_selectivity_ext` RangeQuery grouping: only pseudoconstant
+    // bounds (no column refs, no volatile calls) on the exact same LHS expression (including casts)
+    // combine into one RangeQuery (`DEFAULT_RANGE_INEQ_SEL` when both sides bounded, else `1/3`).
+    const lowerBoundKeys = new Set<string>();
+    const upperBoundKeys = new Set<string>();
+    const rangeExprs = new Set<ScalarExpr>();
+    for (const expr of conjuncts) {
+      if (expr.op !== "compare") continue;
+      const lk = rangeKeyOf(expr.left);
+      const rk = rangeKeyOf(expr.right);
+      if (lk !== null && isPseudoConstant(expr.right)) {
+        if (expr.cmp === ">" || expr.cmp === ">=") {
+          lowerBoundKeys.add(lk);
+          rangeExprs.add(expr);
+        } else if (expr.cmp === "<" || expr.cmp === "<=") {
+          upperBoundKeys.add(lk);
+          rangeExprs.add(expr);
+        }
+      } else if (rk !== null && isPseudoConstant(expr.left)) {
+        if (expr.cmp === "<" || expr.cmp === "<=") {
+          lowerBoundKeys.add(rk);
+          rangeExprs.add(expr);
+        } else if (expr.cmp === ">" || expr.cmp === ">=") {
+          upperBoundKeys.add(rk);
+          rangeExprs.add(expr);
+        }
+      }
+    }
+    let sel = 1;
+    const boundedKeys = new Set<string>([...lowerBoundKeys, ...upperBoundKeys]);
+    for (const key of boundedKeys) {
+      sel *=
+        lowerBoundKeys.has(key) && upperBoundKeys.has(key)
+          ? DEFAULT_RANGE_INEQ_SEL
+          : DEFAULT_INEQ_SEL;
+    }
+    for (const expr of conjuncts) {
+      if (rangeExprs.has(expr)) continue;
+      sel *= estimateClauseSel(expr);
+    }
+    return sel;
+  };
+  return Math.round(PG_DEFAULT_ROWS * estimateAndSel(filters)) > 1;
+}
+
+function minSourceOf(sources: ReadonlySet<number>): number {
+  let min = Infinity;
+  for (const s of sources) {
+    if (s < min) min = s;
+  }
+  return min;
+}
+
+const LATERAL_KEY_PREFIX = `${NUL}lateral key `;
+
+function relHasWindowOrAggregate(rel: Rel): boolean {
+  switch (rel.op) {
+    case "window":
+    case "aggregate":
+      return true;
+    case "filter":
+    case "project":
+    case "sort":
+    case "limit":
+    case "distinct":
+    case "fetch":
+    case "series":
+      return relHasWindowOrAggregate(rel.input);
+    case "join":
+      return relHasWindowOrAggregate(rel.left) || relHasWindowOrAggregate(rel.right);
+    case "setOp":
+      return rel.inputs.some(relHasWindowOrAggregate);
+    case "apply":
+      return relHasWindowOrAggregate(rel.outer) || relHasWindowOrAggregate(rel.inner);
+    case "recursive":
+      return relHasWindowOrAggregate(rel.base) || relHasWindowOrAggregate(rel.step);
+    default:
+      return false;
+  }
+}
+
+function sameLateralPartitionKeyType(a: PhysicalType, b: PhysicalType): boolean {
+  if ((a.kind === "int32" || a.kind === "int64") && (b.kind === "int32" || b.kind === "int64")) {
+    return true;
+  }
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "text" && b.kind === "text") return a.fixed === b.fixed;
+  if (a.kind === "timestamp" && b.kind === "timestamp") return a.zoned === b.zoned;
+  if (a.kind === "enum" && b.kind === "enum") return a.name === b.name;
+  if (a.kind === "json" && b.kind === "json") return a.binary === b.binary;
+  if (a.kind === "array" && b.kind === "array") {
+    return sameLateralPartitionKeyType(a.element, b.element);
+  }
+  return true;
+}
+
+function unwrapScalarCast(expr: ScalarExpr): ScalarExpr {
+  return expr.op === "cast" ? unwrapScalarCast(expr.input) : expr;
+}
+
+function assertSafeLateralCorrelationKeys(
+  left: Unit,
+  right: Unit,
+  conditions: readonly Typed[],
+): void {
+  const partitionedKeys = new Set<number>();
+  for (const unit of [left, right]) {
+    if (!relHasWindowOrAggregate(unit.rel)) continue;
+    for (let i = 0; i < unit.columns.length; i += 1) {
+      const col = unit.columns[i];
+      const v = unit.layout[i];
+      if (col !== undefined && v !== undefined && col.name.startsWith(LATERAL_KEY_PREFIX)) {
+        partitionedKeys.add(v);
+      }
+    }
+  }
+  if (partitionedKeys.size === 0) return;
+  for (const typed of conditions) {
+    let touchesKey = false;
+    for (const v of columnsIn(typed.expr)) {
+      if (partitionedKeys.has(v)) {
+        touchesKey = true;
+        break;
+      }
+    }
+    if (!touchesKey) continue;
+    const expr = typed.expr;
+    if (
+      expr.op !== "compare" ||
+      expr.cmp !== "=" ||
+      !byteCollation(expr.collation) ||
+      !sameLateralPartitionKeyType(
+        unwrapScalarCast(expr.left).type,
+        unwrapScalarCast(expr.right).type,
+      )
+    ) {
+      throw unsupported(
+        "lateral",
+        "Correlated LATERAL queries with grouping, ORDER BY, or LIMIT across mixed correlation key types or non-byte collations",
+      );
+    }
+  }
+}
+
 function joinUnits(
   left: Unit,
   right: Unit,
@@ -1374,6 +3655,7 @@ function joinUnits(
   rows: number,
   builder: PlanBuilder,
 ): Unit {
+  assertSafeLateralCorrelationKeys(left, right, conditions);
   // Every join node lists every column of its inputs (layouts, position maps, output schema),
   // so a left-deep chain's plan grows with joins x columns. Under a preparation meter
   // (engine/copy-meter.ts) charge this join's per-column share before building it.
@@ -1393,6 +3675,18 @@ function joinUnits(
         ...nullable(left.columns, kind === "full"),
         ...nullable(right.columns, kind === "left" || kind === "full"),
       ];
+  const initSlots =
+    builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
+  const leftKeys = keys.map((key) => mapColumns(key.left, leftPosition));
+  const rightKeys = keys.map((key) => mapColumns(key.right, rightPosition));
+  const skipEmptyProbe =
+    (kind === "inner" || kind === "semi") &&
+    ((keys.length > 0 && isSimpleSafeProbeRel(left.rel, initSlots)) ||
+      hasSameConjunctVolatileInit(left.rel, initSlots) ||
+      (isSinglePointLookupRel(right.rel) &&
+        isSimpleScanPipeline(left.rel) &&
+        (minSourceOf(right.sources) < minSourceOf(left.sources) ||
+          probeExceedsSingleLookupRows(left.rel, builder))));
   return {
     rel: {
       op: "join",
@@ -1401,9 +3695,10 @@ function joinUnits(
       algorithm: keys.length > 0 ? "hash" : "nestedLoop",
       left: left.rel,
       right: right.rel,
-      leftKeys: keys.map((key) => mapColumns(key.left, leftPosition)),
-      rightKeys: keys.map((key) => mapColumns(key.right, rightPosition)),
+      leftKeys,
+      rightKeys,
       nullSafe: keys.map(() => false),
+      ...(skipEmptyProbe ? { skipEmptyProbe: true as const } : {}),
       residual,
       publishes: [],
       output: outputColumns(columns),
@@ -1478,6 +3773,7 @@ function orderInner(
   pool: Conjunct[],
   builder: PlanBuilder,
   entries: readonly Entry[],
+  allowZeroAttach: boolean,
 ): Unit {
   if (units.length === 0) throw new PlanningError("empty FROM", "XX000");
   // Units read disjoint sources, so each source names at most one unit. Conjuncts are matched to
@@ -1499,21 +3795,143 @@ function orderInner(
   // A conjunct whose sources one unit covers filters that unit, in pool order.
   const initSlots =
     builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
-  const hasConstantFalse = pool.some((c) => !c.used && isConstantFalseExpr(c.typed.expr));
+  promoteZeroSourceErrors(pool, initSlots);
+  const hasConstantFalse = pool.some(
+    (c) =>
+      !c.used &&
+      (isConstantFalseExpr(c.typed.expr) ||
+        (c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false)),
+  );
+  const hasProvenFalse = pool.some(
+    (c) => !c.used && c.sources.size === 0 && analyzeZeroSourceBool(c.typed.expr).value === false,
+  );
   const coveredBy: Typed[][] = units.map(() => []);
-  let priorZeroSource = false;
+  let priorNonVolatileZeroSource = false;
+  let priorVolatileNonZero = false;
+  let priorZeroBarrier = false;
+  let priorUnattachedZeroBarrier = false;
+  let priorZeroMayBeFalse = false;
+  let priorUnattachedZeroMayBeFalse = false;
+  let priorUnattachedInitPlanZero = false;
+  let priorZeroNull = false;
+  let priorUnattachedZeroNull = false;
+  let seenNonZero = false;
+  const unattachedInitGuards: Typed[] = [];
+  const initGuardsPrepended = units.map(() => 0);
+  const unitHasVolatile = units.map(() => false);
   for (const conjunct of pool) {
-    if (conjunct.used) continue;
-    if (conjunct.sources.size === 0) {
-      priorZeroSource = true;
+    const conjunctVolatile = exprMayBeVolatile(conjunct.typed.expr);
+    if (conjunct.used) {
+      if (conjunct.sources.size > 0) {
+        seenNonZero = true;
+        if (conjunctVolatile) priorVolatileNonZero = true;
+      }
       continue;
     }
-    if ((priorZeroSource || hasConstantFalse) && exprUsesInitPlan(conjunct.typed.expr, initSlots))
+    if (conjunct.sources.size === 0) {
+      const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+      const usesInit = exprUsesInitPlan(conjunct.typed.expr, initSlots);
+      const isHardBarrier =
+        analysis.value === false ||
+        (analysis.mayError && (!conjunctVolatile || analysis.hasConstError));
+      if (!conjunctVolatile || analysis.hasConstError) {
+        priorNonVolatileZeroSource = true;
+      }
+      const attach =
+        allowZeroAttach &&
+        units.length > 1 &&
+        !seenNonZero &&
+        analysis.value !== null &&
+        !usesInit &&
+        !conjunctVolatile;
+      if (attach) {
+        conjunct.used = true;
+        at(coveredBy, 0).push(conjunct.typed);
+      }
+      if (isHardBarrier) {
+        priorZeroBarrier = true;
+        if (!attach) priorUnattachedZeroBarrier = true;
+      } else if (conjunctVolatile) {
+        priorZeroMayBeFalse = true;
+        if (!attach) priorUnattachedZeroMayBeFalse = true;
+      }
+      if (analysis.value === null) {
+        priorZeroNull = true;
+        if (!attach) priorUnattachedZeroNull = true;
+      } else if (analysis.value === false || analysis.value === undefined) {
+        if (usesInit && !conjunctVolatile) {
+          priorUnattachedInitPlanZero = true;
+          unattachedInitGuards.push(conjunct.typed);
+        } else {
+          priorZeroMayBeFalse = true;
+          if (!attach) priorUnattachedZeroMayBeFalse = true;
+        }
+      }
       continue;
+    }
     const unit = unitIndexCovering(conjunct.sources);
-    if (unit === undefined) continue;
+    if (
+      (priorNonVolatileZeroSource ||
+        hasConstantFalse ||
+        (units.length > 1 &&
+          (priorVolatileNonZero || (unit !== undefined && at(unitHasVolatile, unit))))) &&
+      exprUsesInitPlan(conjunct.typed.expr, initSlots)
+    ) {
+      seenNonZero = true;
+      if (conjunctVolatile) priorVolatileNonZero = true;
+      continue;
+    }
+    const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+    const blockedByProvenFalse = hasProvenFalse && analysis.mayError && !analysis.hasConstError;
+    const blockedByBarrier =
+      priorUnattachedZeroBarrier ||
+      (priorZeroBarrier &&
+        (units.length === 1 || unit !== 0 || (seenNonZero && analysis.mayError)));
+    const blockedByUncertainOrNull =
+      analysis.mayError &&
+      (priorUnattachedZeroMayBeFalse ||
+        (priorZeroMayBeFalse && (units.length === 1 || unit !== 0 || seenNonZero)) ||
+        (!analysis.hasConstError &&
+          (priorUnattachedZeroNull || (priorZeroNull && (units.length === 1 || unit !== 0)))));
+    if (
+      unit === undefined ||
+      blockedByProvenFalse ||
+      blockedByBarrier ||
+      blockedByUncertainOrNull
+    ) {
+      seenNonZero = true;
+      if (conjunctVolatile) priorVolatileNonZero = true;
+      continue;
+    }
+    if (priorUnattachedInitPlanZero && analysis.mayError && !analysis.hasConstError) {
+      if (
+        units.length > 1 &&
+        unattachedInitGuards.length > 0 &&
+        !priorVolatileNonZero &&
+        !at(unitHasVolatile, unit)
+      ) {
+        const already = at(initGuardsPrepended, unit);
+        if (already < unattachedInitGuards.length) {
+          const target = at(coveredBy, unit);
+          for (let i = already; i < unattachedInitGuards.length; i++) {
+            target.push(at(unattachedInitGuards, i));
+          }
+          initGuardsPrepended[unit] = unattachedInitGuards.length;
+        }
+        conjunct.used = true;
+        at(coveredBy, unit).push(conjunct.typed);
+      } else {
+        seenNonZero = true;
+      }
+      if (conjunctVolatile) priorVolatileNonZero = true;
+      continue;
+    }
     conjunct.used = true;
     at(coveredBy, unit).push(conjunct.typed);
+    if (conjunctVolatile) {
+      unitHasVolatile[unit] = true;
+      priorVolatileNonZero = true;
+    }
   }
   const ready = units.map((unit, index) => filterUnit(unit, at(coveredBy, index), builder));
   if (ready.length === 1) return at(ready, 0);
@@ -1541,8 +3959,29 @@ function orderInner(
   const open: Array<{ readonly conjunct: Conjunct; readonly position: number; units: number[] }> =
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
+  let priorZeroBarrierOpen = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
+    if (conjunct.sources.size === 0) {
+      const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+      if (analysis.mayError || analysis.value !== true) {
+        priorZeroBarrierOpen = true;
+      }
+      continue;
+    }
+    if (hasProvenFalse) {
+      const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
+      if (analysis.mayError && !analysis.hasConstError) continue;
+    }
+    if (priorZeroBarrierOpen) {
+      const expr = conjunct.typed.expr;
+      const isSimpleColEq =
+        expr.op === "compare" &&
+        expr.cmp === "=" &&
+        expr.left.op === "column" &&
+        expr.right.op === "column";
+      if (!isSimpleColEq) continue;
+    }
     const units = unitsOf(conjunct.sources);
     if (units === null) continue;
     if (units.length > 0) {
@@ -1587,11 +4026,21 @@ function orderInner(
     }
     covered.sort((a, b) => a.position - b.position);
     const conditions = covered.map((item) => item.conjunct.typed);
-    // The smaller estimate is the build side (IR `right`).
-    acc =
-      unit.rows <= acc.rows
-        ? joinUnits(acc, unit, "inner", conditions, step.rows, builder)
-        : joinUnits(unit, acc, "inner", conditions, step.rows, builder);
+    // Prefer placing a single-key indexed point-lookup or non-volatile peer on build (IR `right`)
+    // when paired with a scan/volatile+initPlan probe so an empty peer skips probing; else smaller.
+    const accLookup = isSinglePointLookupRel(acc.rel);
+    const unitLookup = isSinglePointLookupRel(unit.rel);
+    const accVolInit = hasSameConjunctVolatileInit(acc.rel, initSlots);
+    const unitVolInit = hasSameConjunctVolatileInit(unit.rel, initSlots);
+    const rightIsUnit =
+      accLookup !== unitLookup
+        ? unitLookup
+        : accVolInit !== unitVolInit
+          ? !unitVolInit
+          : unit.rows <= acc.rows;
+    acc = rightIsUnit
+      ? joinUnits(acc, unit, "inner", conditions, step.rows, builder)
+      : joinUnits(unit, acc, "inner", conditions, step.rows, builder);
   }
   return acc;
 }
@@ -1850,11 +4299,30 @@ export function lowerSetOperation(
     };
     const left = conform(acc);
     const right = conform(next);
-    const columns = left.columns.map((col, position) => ({
-      ...col,
-      nullable: col.nullable || (right.columns[position]?.nullable ?? true),
-      big: col.big || (right.columns[position]?.big ?? false),
-    }));
+    const columns = left.columns.map((col, position) => {
+      const leftSide = side(acc, position);
+      const rightSide = side(next, position);
+      const firstKnown =
+        leftSide.pending === undefined
+          ? acc.columns[position]
+          : rightSide.pending === undefined
+            ? next.columns[position]
+            : undefined;
+      const unifiedType = types[position] ?? col.type;
+      const isVarchar =
+        unifiedType.kind === "text" &&
+        unifiedType.fixed !== true &&
+        (unifiedType.maxLength !== undefined || firstKnown?.varchar === true);
+      const { varchar: _ignored, ...baseCol } = col;
+      void _ignored;
+      return {
+        ...baseCol,
+        type: unifiedType,
+        nullable: col.nullable || (right.columns[position]?.nullable ?? true),
+        big: col.big || (right.columns[position]?.big ?? false),
+        ...(isVarchar ? { varchar: true as const } : {}),
+      };
+    });
     const [kind, all] = op.split(" ") as ["union" | "intersect" | "except", string | undefined];
     // Every set operation but UNION ALL compares rows, and json has no equality operator.
     if (
@@ -1877,10 +4345,18 @@ export function lowerSetOperation(
         (kind === "union" ? (right.rows ?? DEFAULT_TABLE_ROWS) : 0),
     };
   }
+  const orderMeta = {
+    __setOp: union.ops,
+    branches: [first, ...rest].map((member) => member.orderMeta ?? member.orderExprs),
+  };
   const rows = constantRows(acc.rel);
   return rows === null
-    ? acc
-    : { ...acc, rel: { op: "values", id: builder.id(), rows, output: outputColumns(acc.columns) } };
+    ? { ...acc, orderMeta }
+    : {
+        ...acc,
+        rel: { op: "values", id: builder.id(), rows, output: outputColumns(acc.columns) },
+        orderMeta,
+      };
 }
 
 /** WITH RECURSIVE (and GENERATE_SERIES): base, then the step over the work table, to a fixpoint. */
@@ -1969,5 +4445,10 @@ export function lowerRecursive(
       output: outputColumns(columns),
     },
     columns,
+    orderMeta: {
+      __recursive: recursive.all,
+      base: base.orderMeta ?? base.orderExprs,
+      step: step.orderMeta ?? step.orderExprs,
+    },
   };
 }

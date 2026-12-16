@@ -1,0 +1,64 @@
+---
+title: Triggers
+description: Run automatic row-level SQL logic before or after INSERT, UPDATE, and DELETE.
+---
+
+Triggers let you stamp audit rows or keep summary tables in sync whenever a table changes — using inline SQL `BEGIN ... END` bodies (no `CREATE FUNCTION` or PL/pgSQL required).
+
+## Creating a trigger
+
+```sql
+CREATE TRIGGER audit_order_status
+AFTER UPDATE ON orders
+FOR EACH ROW
+BEGIN
+  INSERT INTO order_audit (order_id, old_status, new_status, changed_at)
+  VALUES (NEW.order_id, OLD.status, NEW.status, CURRENT_TIMESTAMP);
+END
+```
+
+You can also update or delete rows in another keyed table inside the trigger body:
+
+```sql
+CREATE TRIGGER update_customer_totals
+AFTER INSERT ON orders
+FOR EACH ROW
+BEGIN
+  UPDATE customer_stats
+  SET order_count = order_count + 1,
+      total_spent = total_spent + NEW.total
+  WHERE customer_id = NEW.customer_id;
+END
+```
+
+### Supported syntax and rules
+
+- **Timing:** `BEFORE` or `AFTER`.
+- **Event:** one of `INSERT`, `UPDATE`, or `DELETE` per trigger.
+- **Granularity:** `FOR EACH ROW` (optional — all triggers run per row).
+- **Row references:** `NEW.<column>` on `INSERT` and `UPDATE`; `OLD.<column>` on `UPDATE` and `DELETE`.
+- **Body statements:** one or more semicolon-separated `INSERT ... VALUES`, `UPDATE`, or `DELETE` statements inside `BEGIN ... END` (no `$1` query parameters, `ON CONFLICT`, `RETURNING`, `FROM`/`USING`, or `SAVEPOINT`).
+- **Target table rules:** a trigger cannot write to its own table (SQLSTATE `0A000`). Trigger `INSERT ... VALUES` targets a keyless table (such as an append-only audit log); trigger `UPDATE` and `DELETE` target keyed tables (tables with a `PRIMARY KEY`).
+
+## Execution order & foreign-key actions
+
+Minnow follows PostgreSQL's trigger and referential-action ordering:
+
+1. `BEFORE` triggers fire in alphabetical (UTF-8 byte) order by trigger name.
+2. The row write happens and constraints (`NOT NULL`, `CHECK`, `UNIQUE`, `PRIMARY KEY`) are checked.
+3. `AFTER` triggers and foreign-key referential actions (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT` / `NO ACTION`) run in the PostgreSQL `AFTER` queue, ordered by trigger name (`RI_ConstraintTrigger_*` for foreign keys).
+4. Trigger names starting with `RI_ConstraintTrigger_` are reserved by the engine (attempting to create one fails with SQLSTATE `42939`).
+
+## Nesting depth & safety
+
+Triggers can fire other triggers (for example, an `AFTER INSERT` writing to a summary table that itself has a trigger), up to a bounded depth so runaway recursion stops cleanly with SQLSTATE `54001`.
+
+If a trigger statement fails any constraint or raises an error, the entire enclosing DML statement rolls back atomically.
+
+## Dropping a trigger
+
+```sql
+DROP TRIGGER audit_order_status
+```
+
+Triggers are preserved automatically when exporting and importing [portable snapshots](/docs/storage/snapshots) — they do **not** fire during snapshot import, and resume firing normally on subsequent writes.

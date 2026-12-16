@@ -26,6 +26,7 @@ import { SMALL_COMMIT_BYTES, type BufferAllocator } from "./commit-buffers.js";
 import {
   CatalogChangeError,
   type CatalogChange,
+  type ForeignKeyDef,
   type IndexDef,
   type TableDef,
 } from "../access/catalog.js";
@@ -60,6 +61,7 @@ import {
   type CommitReceipt,
   type CommitRequest,
   type Savepoint,
+  type SequenceAccess,
   type WriteTransaction,
 } from "../access/write-path.js";
 import type { BodyEffect } from "../format/log-frame.js";
@@ -84,6 +86,7 @@ import { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
 import { FTS_ROW_UNDO_BYTES, type RowPlan, type StepTable } from "./step-charge.js";
 import { readRows } from "./rows.js";
+import type { TxSequenceOverlay } from "./sequences.js";
 import { validateAlterNullability } from "./alter-validation.js";
 import type { GroupDeletes, Shared, ViewPinSpace, WriteState } from "./state.js";
 import {
@@ -174,6 +177,19 @@ export interface EngineHooks {
    */
   truncateTableState(tableId: number, seq: number): unknown;
   restoreTableState(tableId: number, replaced: unknown): void;
+  /** Transaction-local sequence overlays for TRUNCATE … RESTART IDENTITY and newly created sequences. */
+  beginSequenceReset(
+    owner: object,
+    sequenceId: number,
+    start: bigint,
+    emit?: boolean,
+  ): TxSequenceOverlay | undefined;
+  undoSequenceReset(sequenceId: number, previous: TxSequenceOverlay | undefined): void;
+  txSequenceResets(): ReadonlyArray<{
+    readonly sequenceId: number;
+    readonly reservedThrough: bigint;
+  }>;
+  transactionSequences(owner: object): SequenceAccess;
   /** Adds an index's delta to the table's live memtable (createIndex). */
   addIndexDelta(tableId: number, indexId: number): Memtable;
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
@@ -292,6 +308,13 @@ export type Undo =
       readonly statement: number;
       readonly tableId: number;
       readonly replaced: unknown;
+    }
+  | {
+      /** Transactional sequence overlay: undone by restoring the prior overlay. */
+      readonly kind: "sequenceReset";
+      readonly statement: number;
+      readonly sequenceId: number;
+      readonly previous: TxSequenceOverlay | undefined;
     };
 
 /** What a commit's `publishedRows` effect names for one table (the engine's staging). */
@@ -385,6 +408,7 @@ export class TransactionImpl implements WriteTransaction {
   }
   /** Requested on the transaction by the engine at commit. */
   readonly hooks: EngineHooks;
+  readonly sequences: SequenceAccess;
   get holderChain(): HolderChain {
     return this.hooks.shared.holderChain;
   }
@@ -392,6 +416,7 @@ export class TransactionImpl implements WriteTransaction {
   constructor(hooks: EngineHooks, baseLsn: number) {
     this.hooks = hooks;
     this.baseLsn = baseLsn;
+    this.sequences = hooks.transactionSequences(this);
     this.catalog = hooks.committedCatalog();
   }
 
@@ -670,6 +695,13 @@ export class TransactionImpl implements WriteTransaction {
       need(columnLists[spans[k] ?? 0]).push(scratch.bytes.subarray(spans[k + 1], spans[k + 2]));
     for (const mutation of ftsMutationScan(this)) if (mutation !== null) effects.push(mutation);
     if (this.ftsEffect) effects.push(this.ftsEffect);
+    for (const reset of this.hooks.txSequenceResets()) {
+      effects.push({
+        kind: "sequence",
+        sequenceId: reset.sequenceId,
+        reservedThrough: reset.reservedThrough,
+      });
+    }
     return effects;
   }
 
@@ -830,6 +862,9 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
       break;
     case "truncate":
       tx.hooks.restoreTableState(entry.tableId, entry.replaced);
+      break;
+    case "sequenceReset":
+      tx.hooks.undoSequenceReset(entry.sequenceId, entry.previous);
       break;
   }
 }
@@ -1457,14 +1492,12 @@ export class StatementImpl implements Statement {
       this.checkLegacyWrite();
       this.beginMutation();
       const before = this.tx.catalog;
-      const { catalog, logged, id } = before.change(change, this.tx.hooks.nextCatalogVersion());
+      const { catalog, logged, id } = before.change(change, this.tx.hooks.nextCatalogVersion(), {
+        validateForeignKeys: true,
+      });
       const validate =
         change.kind === "alterTable"
-          ? validateAlterNullability(
-              this.current().internalTable(change.tableId),
-              need(catalog.table(change.tableId)),
-              () => this.#checkOpen(),
-            )
+          ? this.#validateAlter(before, catalog, change.tableId)
           : undefined;
       return settle(validate, () =>
         settle(this.tx.hooks.prepareCatalog(catalog), () =>
@@ -1480,6 +1513,36 @@ export class StatementImpl implements Statement {
             for (const entry of logged) {
               if (entry.op === "createTable")
                 this.tx.hooks.createTableState(entry.table, entry.table.id);
+              if (entry.op === "createTable" || entry.op === "alterTable") {
+                for (const seq of entry.sequences) {
+                  const previous = this.tx.hooks.beginSequenceReset(
+                    this.tx,
+                    seq.id,
+                    seq.start,
+                    false,
+                  );
+                  this.tx.undo.push({
+                    kind: "sequenceReset",
+                    statement: this.ordinal,
+                    sequenceId: seq.id,
+                    previous,
+                  });
+                }
+              }
+              if (entry.op === "putSequence" && before.sequence(entry.sequence.id) === undefined) {
+                const previous = this.tx.hooks.beginSequenceReset(
+                  this.tx,
+                  entry.sequence.id,
+                  entry.sequence.start,
+                  false,
+                );
+                this.tx.undo.push({
+                  kind: "sequenceReset",
+                  statement: this.ordinal,
+                  sequenceId: entry.sequence.id,
+                  previous,
+                });
+              }
               if (entry.op === "truncateTable") {
                 const replaced = this.tx.hooks.truncateTableState(
                   entry.tableId,
@@ -1493,6 +1556,18 @@ export class StatementImpl implements Statement {
                   tableId: entry.tableId,
                   replaced,
                 });
+                if (change.kind === "truncateTable" && change.restartIdentity === true) {
+                  for (const seq of catalog.sequences) {
+                    if (seq.ownedBy?.tableId !== entry.tableId) continue;
+                    const previous = this.tx.hooks.beginSequenceReset(this.tx, seq.id, seq.start);
+                    this.tx.undo.push({
+                      kind: "sequenceReset",
+                      statement: this.ordinal,
+                      sequenceId: seq.id,
+                      previous,
+                    });
+                  }
+                }
                 (this.#truncated ??= new Set()).add(entry.tableId);
                 // The table's rows so far are gone, so their foreign-key checks go too: checks run
                 // against the statement's final rows (access/modify.ts; #88 r2 review P3). Rows
@@ -1509,6 +1584,47 @@ export class StatementImpl implements Statement {
         ),
       );
     });
+  }
+
+  #validateAlter(before: Catalog, next: Catalog, tableId: number): MaybePromise<void> {
+    const beforeTable = before.table(tableId);
+    const nextTable = need(next.table(tableId));
+    const currentTable = this.current().internalTable(tableId);
+    const nullCheck = validateAlterNullability(currentTable, nextTable, () => this.#checkOpen());
+    const addedEnforcedFks = nextTable.foreignKeys.filter(
+      (fk) => fk.enforced && !beforeTable?.foreignKeys.some((prior) => prior.id === fk.id),
+    );
+    if (addedEnforcedFks.length === 0) return nullCheck;
+    return settle(nullCheck, () =>
+      this.#validateAlterForeignKeys(currentTable, nextTable, next, addedEnforcedFks),
+    );
+  }
+
+  async #validateAlterForeignKeys(
+    table: TableSnapshotImpl,
+    nextTable: TableDef,
+    nextCatalog: Catalog,
+    addedFks: readonly ForeignKeyDef[],
+  ): Promise<void> {
+    const rowIds: number[] = [];
+    for (const segment of table.segments) {
+      this.#checkOpen();
+      if (segment.liveRowCount === 0) continue;
+      const deletions = await this.readWithBudget(() => segment.deletions());
+      for (let position = 0; position < segment.rowCount; position++)
+        if (!deletions?.isDeleted(position))
+          rowIds.push(table.rowId(segment.index * 65_536 + position));
+    }
+    if (rowIds.length === 0) return;
+    const current = this.current();
+    const writer = new TableWriterImpl(this, table.def, {});
+    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
+      this.#checkOpen();
+      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+      const vectors = await this.readRows(table, ids);
+      await writer.validateForeignKeys(addedFks, vectors, nextCatalog, current, nextTable.id);
+    }
+    this.#checkOpen();
   }
 
   /** Index entries for every live row of a table that gains an index in this statement. */
@@ -2621,6 +2737,35 @@ export class TableWriterImpl implements TableWriter {
       // between statements, and a live step's charge sizes its growth from there
       // (LIVE_KEY_BATCH_UNADMITTED_GROWTH, `liveKeyBatchBytes`).
       keys.writer.reset();
+    }
+  }
+
+  async validateForeignKeys(
+    fks: readonly ForeignKeyDef[],
+    columns: readonly Vector[],
+    catalog: Catalog,
+    current: SnapshotImpl,
+    childTableId: number,
+  ): Promise<void> {
+    const count = columns[0]?.length ?? 0;
+    if (count === 0) return;
+    for (const fk of fks) {
+      const parent = catalog.table(fk.parentTableId);
+      const parentIndex = parent?.indexes.find((index) => index.id === fk.parentIndexId);
+      if (parentIndex === undefined) continue;
+      const parentSnapshot = current.internalTable(fk.parentTableId);
+      const parentView = new ViewIndex(nonUnique(parentIndex), parentSnapshot);
+      const index: IndexDef = { ...parentIndex, tableId: childTableId, columnIds: fk.columnIds };
+      for (const { keys, offset, count: part } of this.#encode(index, columns, null, count)) {
+        for (let k = 0; k < part; k++) {
+          const row = offset + k;
+          if (this.#hasNullKey(index, columns, row)) continue;
+          const key = keys.key(k);
+          if ((await parentView.countRange(key, 0, key.length)) === 0) {
+            throw new ForeignKeyViolationError(childTableId, fk.id, "missingParent", key.slice());
+          }
+        }
+      }
     }
   }
 

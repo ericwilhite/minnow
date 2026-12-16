@@ -1,318 +1,71 @@
 ---
 title: Live queries
-description: Type-safe reactive SQL through Kysely, workers, keyed changes, and bounded windows.
+description: Subscribe to SQL queries and get automatic updates whenever underlying tables change — even across tabs.
 ---
 
-Live queries re-run a SELECT only when a durable commit can affect it. The public typed primitive
-is adapter-neutral: Minnow tracks the SQL statement and its table dependencies, while the query
-adapter executes it. That split preserves the adapter's inferred row type and result plugins.
+A live query keeps a `SELECT` result fresh automatically. Whenever any tab commits a change to a table your query reads, Minnow re-runs the query on the owner worker and pushes the updated snapshot to every subscriber.
 
-For Kysely, install the adapter and create one shared live-query manager. Pass the Kysely
-instance as `db`: the wrapper then decodes results the engine delivers the way the dialect would,
-its result decoding and every plugin's `transformResult` included, instead of executing the
-statement a second time after each change.
+## Creating a live query
 
 ```ts
-import { createKyselyLiveQueries } from "@minnowdb/kysely";
+const pending = db.liveQuery<{ order_id: number; total: string }>(
+  `SELECT order_id, total FROM orders WHERE status = $1 ORDER BY placed_at DESC LIMIT 50`,
+  ["pending"],
+);
 
-const live = createKyselyLiveQueries({ driver: database, db });
-
-const openOrders = db
-  .selectFrom("orders")
-  .select(["order_id", "customer_id", "total"])
-  .where("status", "=", "open")
-  .orderBy("order_id")
-  .$call(live);
-
-const unsubscribe = openOrders.subscribe(() => {
-  const snapshot = openOrders.getSnapshot();
-  if (snapshot.status === "ready") render(snapshot.rows);
+const unsubscribe = pending.subscribe(() => {
+  const snap = pending.getSnapshot();
+  if (snap.status === "ready") {
+    console.log("Pending orders:", snap.rows);
+  } else if (snap.status === "error") {
+    console.error("Query failed:", snap.error);
+  }
 });
+
+// Later, when you're done:
+unsubscribe();
+await pending.close();
 ```
 
-`typeof openOrders.$inferRow` is the inferred Kysely row. A snapshot is one of:
+Every `NativeLiveStore` implements React's `useSyncExternalStore` contract (`getSnapshot()` + `subscribe()`), so you can pass it straight into [`@minnowdb/react`](/docs/extensions/react) with zero wrapper code.
 
-- `loading`, with an empty or last-known `rows` array;
-- `ready`, with immutable `rows` and the manifest `version` that invalidated it;
-- `error`, with the error and the last good rows retained.
+## Snapshot lifecycle
 
-`getSnapshot()` keeps the same object identity until state changes, and `subscribe()` returns a
-synchronous cleanup function. Within a snapshot, a row that did not change keeps the object it had
-in the previous snapshot, and when no row changed the `rows` array itself is kept. A renderer that
-compares by identity — a memoized list item, a selector — therefore re-renders only what moved.
-The same object works with framework external-store APIs and as an async iterable:
+`store.getSnapshot()` always returns a stable object with one of three statuses:
+
+| Status      | Fields                                   | Meaning                                                                                     |
+| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                 |
+| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes`, `patch`, `keyChanges` when keyed).  |
+| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database). |
+
+## Keyed updates & structural sharing
+
+Pass `{ key: "order_id" }` (a column property name whose value is `string | number | boolean | bigint | Date`) when your rows have a stable ID. Minnow preserves object references for unchanged rows so UI lists only re-render rows that actually changed:
 
 ```ts
-for await (const snapshot of openOrders) {
-  if (snapshot.status === "ready") console.log(snapshot.rows);
+const ordersLive = db.liveQuery<{ order_id: number; status: string; total: string }>(
+  `SELECT order_id, status, total FROM orders ORDER BY placed_at DESC LIMIT 100`,
+  [],
+  { key: "order_id" },
+);
+```
+
+## Async iteration
+
+Outside React, you can consume snapshots with `for await`:
+
+```ts
+for await (const snap of pending) {
+  if (snap.status === "ready") {
+    renderTable(snap.rows);
+  }
 }
 ```
 
-Close individual queries when their owner goes away and close the manager at application teardown:
+## Bounds, refresh, and failover
 
-```ts
-unsubscribe();
-openOrders.close();
-await live.close();
-```
-
-## Why the wrapper, not `$call` in core
-
-`$call` is Kysely's composition method; it is not a shared query-builder standard. The reusable
-piece is the callable wrapper: `live(query)` and `query.$call(live)` are equivalent. A Drizzle or
-another query-library adapter can expose the same `live(query)` shape by supplying:
-
-- the compiled SQL and parameters used for dependency tracking;
-- an `execute(signal)` function returning that library's inferred rows.
-
-`@minnowdb/core/live` exports `LiveQuerySource`, `LiveQueryManager`, and `createLiveQueryManager`
-for that purpose. The adapter continues to execute its own query, so name mapping and other result
-transforms are not bypassed. A source may also supply `decode(result)`, which maps a result the
-engine delivers to the adapter's rows; with it, the engine delivers changed results itself and
-`execute` is never called after registration. A library-specific composition helper may call the
-wrapper, but is not required.
-
-## Keyed changes
-
-When a UI needs patches rather than a replacement array, select a unique, non-null result key:
-
-```ts
-const orderChanges = live.changes(
-  db.selectFrom("orders").select(["order_id", "status", "total"]).orderBy("order_id"),
-  { key: "order_id" },
-);
-
-orderChanges.subscribe(() => {
-  const snapshot = orderChanges.getSnapshot();
-  if (snapshot.status !== "ready") return;
-  for (const change of snapshot.changes) {
-    // insert | update | delete | move | rekey — all fully typed
-  }
-});
-```
-
-Key types are restricted at compile time to non-null string, number, boolean, or `Date` columns.
-Duplicate or null keys fail at runtime instead of producing an ambiguous diff. Diffing is exact and
-linear in the current row count: the previous snapshot's key index is retained, so each snapshot
-is indexed once. A row whose values did not change keeps its previous object in `rows`, and the
-`update` record for a changed row carries both objects.
-
-Name the table whose primary key the result key is, and a row that table rekeyed comes through
-as one `rekey` change — `{ type: "rekey", from, key, row, previous, previousIndex, index }` —
-instead of a `delete` of the old key and an `insert` of the new one, so a list can keep the row's
-component and its selection:
-
-```ts
-live.changes(db.selectFrom("orders").select(["order_id", "status"]), {
-  key: "order_id",
-  table: "orders",
-});
-```
-
-Without `table`, a rekey shows as the delete and insert it looks like: a key value alone cannot say
-which table's rekey it was. See [Offline sync and rekeying](/docs/engine/rekeying).
-
-## Ordered, bounded windows
-
-Large reactive result sets cost query time, comparison time, and worker transfer time. Prefer a
-bounded window for lists and dashboards:
-
-```ts
-const newestOrders = live.window(
-  db
-    .selectFrom("orders")
-    .select(["order_id", "placed_at", "total"])
-    .orderBy("placed_at", "desc")
-    .orderBy("order_id"),
-  { key: "order_id", limit: 100 },
-);
-```
-
-`window()` requires a top-level `ORDER BY`, applies `LIMIT` and optional `OFFSET`, and refuses a
-result above the declared limit. When the primary ordering can tie, include the unique result key
-as the final ordering term so window membership and `move` patches are deterministic.
-
-## How invalidation works
-
-Low-level subscriptions capture parameters and compiled plans when registration starts, including
-a private copy of Date parameters. Changing an input afterwards does not change the registered
-query; create a new subscription to use different parameters.
-
-Broadcast messages are only latency hints. Every sweep reads the store's durable manifest and
-catalog probe, unions the tables changed by missed commits, and looks only at the subscriptions
-that read one of those tables: a commit to one table costs the subscriptions on that table, not a
-pass over every subscription in the set. The engine can also use block statistics to prove that
-some same-table inserts cannot affect a predicate. Equal low-level SQL subscriptions share
-execution and dependency work. Typed adapters share dependency/invalidation work; each typed store
-still executes through its own adapter so different result-plugin stacks cannot be merged
-incorrectly.
-
-A sweep hands out its results together. Every subscription a commit changed gets its new result
-in the same synchronous turn, after the last affected query has run, and a worker sends them to
-its client as one message. A component that reads several queries therefore renders once per
-commit, never a state where some show the commit and others do not. This covers low-level
-subscriptions and typed queries whose adapter decodes the engine's result — the Kysely wrapper
-given its `db`. A typed query that re-executes itself instead updates when its own execution
-finishes.
-
-The cost is that a quick query waits for the slowest query the same commit changed. Measured on
-the memory store, a small maintained query that re-renders in about 2 ms waits about 20 ms beside
-a window-function query over 20,000 rows, and about 100 ms beside one over 100,000. Keep queries
-that must stay quick in a live set of their own: each set sweeps and delivers independently.
-
-A subscriber whose callback throws hears it through its own `onError`; the rest of the sweep is
-still delivered. If a sweep fails partway, what it already settled is delivered before the rest
-retries. The low-level `liveQueries({ onSweepDelivered })` option is called right after a sweep's
-last delivery.
-
-Deliveries that follow a rekey carry `keyChanges`, one entry per rekey the commits made, in commit
-order: `[{ table, from, to }]`, with a composite key given as an array. A row rekeyed twice shows
-as two steps. Typed snapshots carry the same
-list, gathered across every delivery the snapshot stands for. It is read from the stored key
-forwards, so a tab that missed every cross-tab notification still reports it on its next sweep.
-
-Query deliveries alone are not a complete key-change feed: a rekey can leave a query's result
-unchanged. Use `await client.onKeyChanges(listener, { onError })` for future rekeys across all
-tables, even without queries. It deduplicates overlapping live sets. The first observing set includes its notices before its
-results in one worker batch; other sets sweep independently. Re-register after reopening the client. Engine-side
-sets offer `await live.subscribeKeyChanges(listener)`; close its returned subscription when done.
-
-In the 1.0 rebuild there are no stored key forwards, and `onKeyChanges` and
-`subscribeKeyChanges` are not offered ([the 1.0 cutover](/docs/engine/rekeying#10-cutover-no-key-forwarding)). Deliveries still carry `keyChanges` for rekeys the
-current owner session saw; when that history cannot cover the gap, the delivery is a reset
-instead.
-See [keys held in application state](/docs/engine/rekeying#following-keys-held-in-application-state)
-for startup, retention, polling, and synchronous-cache limits.
-
-A typed query asks the engine to compare before anything reaches it. On a relevant commit the
-engine brings the statement's result up to date where the data is, compares it with the rows it
-delivered last, and delivers only when they differ. An adapter that can decode the engine's result
-— the Kysely wrapper, given its `db` — receives that result directly: one execution or patch in
-the engine, one transfer over a worker channel, and no round trip back to execute again. A commit
-that changes a table without changing the query's rows costs one patch or execution inside the
-engine and nothing else: nothing crosses the channel, no rows are rebuilt on the main thread, and
-no component re-renders.
-
-## Incremental maintenance
-
-A statement over one table with a unique key — filters, projections, `ORDER BY`, `LIMIT` and
-`OFFSET`, but no `DISTINCT`, window functions, or subqueries — is not
-re-executed when its table changes. The engine records which keys every commit touched; on a
-relevant commit it re-evaluates exactly those keys through the ordinary executor, so predicates,
-expressions, and ordering keep their SQL meaning, and patches them into the retained result: rows
-that left are removed, rows that entered or changed are merged in order, and every untouched row
-keeps its object. A commit that touches one row in a table of a million costs one keyed lookup
-per subscription, not one scan.
-
-Most subscriptions can skip even that lookup. A statement that pins its key — `WHERE id = 5`, or
-`id IN (…)` — ignores commits to every other key. And an update that writes none of the columns
-a statement's `WHERE` and `ORDER BY` read (every column it reads, for an aggregate) cannot move a
-row in or out of its result or change its place, so it costs nothing unless it touched a row the
-result holds: editing one card's title runs one patch for the list that shows it, not one per
-list on the board. Two hundred per-row detail queries on one table answer a one-row commit in
-about the time one does.
-
-A window (`ORDER BY … LIMIT n`) keeps a margin of rows beyond its visible edge, so a member that
-is deleted or edited out of the window is replaced from rows already held. The statement runs in
-full only when a patch would have to reach past what is held — the margin ran dry, an `OFFSET`
-window's start moved, a commit changed more than 2,048 rows, or history no surviving segment
-accounts for — and that execution refills the margin. `LiveQueryStats.maintained` counts patched
-re-runs beside `reruns`; `liveQueries({ incremental: false })` turns patching off for a set.
-
-Whether a statement is maintained is decided from its shape, and the engine says so. `explain()`
-ends with `-- live: maintained incrementally on change` or `-- live: re-executes on change:`
-followed by the reason in plain terms ("2 joins; incremental maintenance supports one inner or
-left join to a unique key", "subquery or EXISTS", "window function", "orders has no unique key").
-`stats.groups` carries the same per statement — `maintainable`, `reasons`, and its own `reruns`,
-`maintained`, and `fallbacks` counts — through the worker client, and the devtools Plan tab
-shows the `-- live:` line, so a statement that re-executes on every commit is visible rather
-than merely slow.
-
-`COUNT`, `SUM`, and `AVG` can maintain per-key contributions, including grouped results. Exact
-`NUMERIC` inputs retain decimal semantics. Plain numbers qualify for SUM/AVG only while their
-integer values and absolute sum remain safely representable; other floating-point aggregates
-re-execute so incremental rounding cannot change an answer. DISTINCT aggregates and other
-aggregate functions re-execute.
-
-Aggregate patches stage only changed contributions and publish them after result evaluation and
-memory admission succeed. A failed patch or an over-limit result leaves the previous contributions
-intact for retry. Contribution updates and their byte accounting do not scan every input row.
-A grouped query keeps every group's output row in `ORDER BY` order. A commit evaluates `HAVING`
-and the select list only for the groups it touched, and moves those rows to their new places. So
-`GROUP BY customer ORDER BY total DESC LIMIT 10` over a hundred thousand customers answers a
-one-row commit in about a millisecond. A grouped result without `LIMIT` still delivers every
-group, so its cost grows with the number of groups. If a commit touches more than an eighth of
-the groups, the engine sorts them all again. So does a statement with `FETCH … WITH TIES`, a
-statement datetime, or a `LIMIT` or `OFFSET` bound to a parameter. Ordered maintenance keeps
-SQL-domain values until comparison is complete, including exact NUMERIC ordering.
-
-One inner or left join to a unique lookup key can patch base-table changes. A lookup-table change
-runs the statement again. More general joins also re-execute. The zone-map proofs above still
-spare these queries inserts that cannot match.
-
-## Memory
-
-The engine retains one result per distinct statement, a key-position index, ordering values,
-and at most 64 margin rows for a bounded window. Aggregate maintenance also retains per-key
-contributions and one output row per group, so a small aggregate result can retain state
-proportional to its input and to its number of groups.
-
-`liveQueries({ maxRetainedBytes })` bounds modeled resident results and maintenance state per
-set; the default is 64 MiB. `stats.retainedBytes` reports that accounting. An over-limit opening
-fails; a later over-limit result reports an error and keeps the previous good result. Closing
-subscriptions releases their group's accounting. This is a modeled payload limit, not a browser
-heap measurement.
-
-Full immutable result arrays still require work proportional to the retained rows. Prefer
-`LIMIT` and `live.window()` for scrolling lists. `subscribePatches(query, { onPatch })` delivers
-an initial reset and then changed row payloads plus a retained-position map, avoiding a private
-full row-array copy per patched subscriber. Full executions deliver resets. Worker patch
-subscriptions transfer only changed rows and retained positions after the reset, reducing wire
-payload as well as consumer copying. Ordinary `subscribe()` and typed snapshots still deliver full
-results. A patch consumer owns its reconstructed rows; the client keeps no additional full baseline.
-A set executes at most eight statements at once.
-
-Adapters without a decoder can reuse accepted maintained results from the ordinary result memo.
-Publication requires an unchanged durable probe and obeys the buffer pool and per-result caps;
-if a commit races publication or the result does not fit, the adapter executes normally. Supplying
-a decoder remains preferable because it avoids that extra request and memo copy.
-
-Subscribing is cheap enough to do per component. A new statement resolves its dependencies and
-runs once; it needs no sweep, because the probe its dependencies were resolved under is what a
-sweep would read. Subscriptions opened in the same turn — a page mounting many components — share
-the two probe reads between them, and a set runs at most eight statements at once so a burst of
-subscriptions never exhausts the engine's read admission.
-
-Catalog-only changes, including replacing a view, refresh dependencies before execution. A failed
-query remains dirty so `refresh()` retries without requiring another commit. Results are compared
-exactly, row by row, and an unchanged result is never delivered.
-
-Established subscriptions treat `OpfsCoordinationError` as temporary unavailability: they keep
-the last good rows, suppress `onError` for that failure, and retry automatically without another
-commit or resubscription. One timer per set backs off from 100 milliseconds to a maximum of five
-seconds; poll and commit hints coalesce during the wait. Closing the set cancels the retry.
-This also covers failures while refreshing dependencies or executing a changed query. Query,
-schema, corruption, and uncertain mutation errors still reach `onError`. Initial registration
-can reject with the typed coordination error because it has no successful snapshot to retain.
-
-Built-in IndexedDB and OPFS stores derive a cross-tab channel name from the database name. Set
-`channelName` explicitly only to coordinate a custom store or naming scheme, and use
-`pollIntervalMs` when an environment needs a bounded fallback without BroadcastChannel hints.
-
-The low-level `database.liveQueries()` / `client.liveQueries()` API remains available for raw SQL
-callbacks. Each `onChange` receives a private copy of the result; a set created with
-`sharedResults: true` hands every subscriber the set's retained result instead, which the worker
-host uses because it encodes the result for the channel synchronously. Its `observe()` form
-reports invalidations without delivering rows; with `suppressUnchanged: true` the set executes the
-statement itself and invalidates only when the rows changed, which is what typed adapters use.
-
-A decoded typed query can load through `refresh()` before any listener subscribes, including
-React Suspense's first render. The engine subscription that loaded it stays open for the first
-subscriber, so the component that commits afterwards takes over the delivered result instead of
-the engine running the query and sending the whole result again. If nobody subscribes within 30
-seconds (a render that was abandoned, for example), the subscription is released. When the last
-subscriber leaves, the subscription is released on the next task, so an immediate unsubscribe
-and subscribe — React StrictMode does this on mount — also keeps it.
-Decoder output is checked before reusing retained rows, so reordering and cross-row transforms
-cannot attach a newer version to stale values. Consumer error and completion callbacks are
-isolated so one throwing callback cannot stop other subscriptions or later sweeps.
+- **Memory bounds:** Pass `maxRows` or `memoryBytes` in `liveQuery` options to bound how much memory a single subscription can retain.
+- **Manual refresh:** Call `await store.refresh()` if you ever want to force an immediate re-evaluation.
+- **Cross-tab & worker failover:** Live subscriptions survive owner-worker failover automatically — when a new tab takes over ownership, Minnow re-subscribes behind the scenes.
+- **Snapshot replacement:** If another tab imports a full portable snapshot (`importSnapshot`), live queries receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your app knows the entire dataset changed and can reload cleanly.

@@ -44,7 +44,7 @@ export function renderUnsupportedFeatures(features: readonly MatrixFeature[]): s
 }
 
 function format(source: string): string {
-  return execFileSync("npx", ["prettier", "--stdin-filepath", outputPath], {
+  return execFileSync("pnpm", ["exec", "prettier", "--stdin-filepath", outputPath], {
     input: source,
     encoding: "utf8",
     cwd: root,
@@ -62,7 +62,7 @@ if (mode === "check") {
     // Missing is stale.
   }
   if (current !== rendered) {
-    console.error(`${outputPath} is stale; run npm run devtools:matrix`);
+    console.error(`${outputPath} is stale; run pnpm run devtools:matrix`);
     process.exit(1);
   }
   console.log("devtools unsupported-features module is current");

@@ -15,14 +15,19 @@ import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import {
   blockHasSubqueries,
+  discardedExistsOf,
   isDefaultInsertValue,
   isDeferredInsertExpression,
   isUpdateDefaultAssignment,
+  markMutationBaseExcludedFromJoins,
+  recordedJoinScopesOf,
+  recordJoinScopes,
   type CompiledStatement,
   type InsertValue,
   type MutationSources,
   type ReturningItem,
 } from "../../engine/query.js";
+import { qualifyCorrelatedReferences, validateRecordedJoinScopes } from "../../engine/optimizer.js";
 import { isMergeNothingAction } from "../../engine/catalog-ddl-sources.js";
 import type {
   CompiledQuery,
@@ -41,7 +46,7 @@ import {
   type ExpressionState,
   type Scope,
 } from "./expressions.js";
-import { parseQuery, prepareQuery } from "./frontend.js";
+import { frontEndCatalog, parseQuery, prepareQuery } from "./frontend.js";
 import { lowerFrom, SOURCE_STRIDE, sourceOf, virtual, type FromClause } from "./from.js";
 import {
   mapColumns,
@@ -50,7 +55,7 @@ import {
   type RelColumn,
   type TableRead,
 } from "./plan.js";
-import { lowerBlock } from "./query.js";
+import { lowerBlock, validateDiscardedExists } from "./query.js";
 import { defaultValue, generatedValue, rowScope, ruleColumns, tableRowScope } from "./rules.js";
 import { nullLiteral } from "./literals.js";
 import { snapshotReturningParameters } from "./returning-input.js";
@@ -271,6 +276,7 @@ function repeatedDefault(def: ColumnDef, state: ExpressionState): Typed {
 }
 
 export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWrite {
+  builder.catalogDeclarations?.(statement as unknown as CompiledQuery);
   const table = targetTable(statement.table, builder);
   const explicitColumns = statement.columns.length > 0;
   const names = explicitColumns ? statement.columns : table.columns.map((def) => def.name);
@@ -283,7 +289,10 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
   let supplied: (def: ColumnDef) => Typed | undefined;
   let activeTargets: readonly ColumnDef[] = targets;
   if (statement.query !== undefined) {
-    const query = lowerBlock(prepareQuery(statement.query, builder.catalog), builder);
+    const query = lowerBlock(
+      prepareQuery(statement.query, builder.catalog, { nested: true }),
+      builder,
+    );
     if (query.columns.length > targets.length)
       throw new PlanningError("INSERT has more expressions than target columns", "42601");
     if (query.columns.length < targets.length && explicitColumns)
@@ -627,60 +636,135 @@ function returningWithSources(
   };
 }
 
-export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWrite {
-  const table = targetTable(statement.table, builder);
-  let updatePredicates: readonly Predicate[] = statement.predicates;
-  let updateFrom = statement.from;
-  let updateAssignments = statement.assignments;
-  let extraJoins: readonly JoinPlan[] = [];
-  const assignmentSubqueryCheck: CompiledQuery = {
-    sql: "(update)",
-    base: { table: table.name, alias: statement.alias ?? table.name },
-    joins: [],
-    select: statement.assignments.map((assignment, index) => ({
-      expression: isUpdateDefaultAssignment(assignment.expression)
-        ? { kind: "literal", value: null }
-        : assignment.expression,
-      alias: `u${String(index)}`,
-    })),
-    predicates: [],
+function prepareMutationSubqueries(
+  table: TableDef,
+  alias: string | undefined,
+  predicates: readonly Predicate[],
+  sources: MutationSources | undefined,
+  builder: PlanBuilder,
+  assignments: ReadonlyArray<Update["assignments"][number]> = [],
+): {
+  readonly predicates: readonly Predicate[];
+  readonly sources: MutationSources | undefined;
+  readonly extraJoins: readonly JoinPlan[];
+  readonly assignments: ReadonlyArray<Update["assignments"][number]>;
+  readonly discardedExists: readonly CompiledQuery[];
+} {
+  if (sources?.joins.some((join) => join.full === true) === true) {
+    throw new PlanningError(
+      "FULL JOIN directly in UPDATE FROM / DELETE USING is not supported; wrap it in a subquery",
+      "0A000",
+    );
+  }
+  const baseJoins: JoinPlan[] =
+    sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
+  const synthetic: CompiledQuery = {
+    sql: "(modify)",
+    base: { table: table.name, alias: alias ?? table.name },
+    joins: baseJoins,
+    select:
+      assignments.length === 0
+        ? [{ expression: { kind: "literal", value: 1 }, alias: "u0" }]
+        : assignments.map((assignment, index) => ({
+            expression: isUpdateDefaultAssignment(assignment.expression)
+              ? { kind: "literal", value: null }
+              : assignment.expression,
+            alias: `u${String(index)}`,
+          })),
+    predicates: [...predicates, ...(sources?.predicates ?? [])],
     groupBy: [],
     having: [],
     orderBy: [],
   };
-  if (blockHasSubqueries(assignmentSubqueryCheck)) {
-    const synthetic: CompiledQuery = {
-      ...assignmentSubqueryCheck,
-      joins:
-        statement.from === undefined
-          ? []
-          : [crossJoinPlan(statement.from.base), ...statement.from.joins],
-      predicates: [...statement.predicates, ...(statement.from?.predicates ?? [])],
-    };
-    const prepared = prepareQuery(synthetic, builder.catalog);
-    const baseJoinCount = synthetic.joins.length;
-    updatePredicates = prepared.predicates;
-    if (updateFrom !== undefined) {
-      updateFrom = { ...updateFrom, predicates: [] };
+  const hasDerivedOrNatural =
+    sources !== undefined &&
+    ([sources.base, ...sources.joins].some(
+      (source) =>
+        source.derived !== undefined ||
+        source.union !== undefined ||
+        source.windowed !== undefined ||
+        source.recursive !== undefined,
+    ) ||
+      sources.joins.some((join) => join.natural === true));
+  const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedOrNatural;
+  const catalogColumns = frontEndCatalog(builder.catalog).columns;
+  if (sources !== undefined) {
+    recordJoinScopes(synthetic, recordedJoinScopesOf(sources.base));
+  }
+  if (sources !== undefined && sources.joins.length > 0) {
+    markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
+    // Validate parse-time FROM/USING JOIN ON lexical scopes (excluding the mutation target) and
+    // qualify unambiguous bare columns in hoisted parenthesized ON expressions before cloning.
+    validateRecordedJoinScopes(synthetic, catalogColumns, true);
+    const scoped = qualifyCorrelatedReferences(synthetic, catalogColumns);
+    if (!needsPrepare) {
+      return {
+        predicates: scoped.predicates,
+        sources: undefined,
+        extraJoins: scoped.joins,
+        assignments,
+        discardedExists: [],
+      };
     }
-    extraJoins = prepared.joins.slice(baseJoinCount);
-    updateAssignments = statement.assignments.map((assignment, index) =>
+    const prepared = prepareQuery(scoped, builder.catalog, { nested: true });
+    return {
+      predicates: prepared.predicates,
+      sources: undefined,
+      extraJoins: prepared.joins,
+      assignments: assignments.map((assignment, index) =>
+        isUpdateDefaultAssignment(assignment.expression)
+          ? assignment
+          : {
+              column: assignment.column,
+              expression: prepared.select[index]?.expression ?? assignment.expression,
+            },
+      ),
+      discardedExists: discardedExistsOf(prepared),
+    };
+  }
+  if (!needsPrepare) {
+    validateRecordedJoinScopes(synthetic, catalogColumns, true);
+    return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
+  }
+  markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
+  const prepared = prepareQuery(synthetic, builder.catalog, { nested: true });
+  return {
+    predicates: prepared.predicates,
+    sources: undefined,
+    extraJoins: prepared.joins,
+    assignments: assignments.map((assignment, index) =>
       isUpdateDefaultAssignment(assignment.expression)
         ? assignment
         : {
             column: assignment.column,
             expression: prepared.select[index]?.expression ?? assignment.expression,
           },
-    );
-  }
+    ),
+    discardedExists: discardedExistsOf(prepared),
+  };
+}
+
+export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWrite {
+  builder.catalogDeclarations?.(statement as unknown as CompiledQuery);
+  const table = targetTable(statement.table, builder);
+  const prepared = prepareMutationSubqueries(
+    table,
+    statement.alias,
+    statement.predicates,
+    statement.from,
+    builder,
+    statement.assignments,
+  );
+  const updateAssignments = prepared.assignments;
   const target = targetRows(
     table,
     statement.alias,
-    updatePredicates,
-    updateFrom,
+    prepared.predicates,
+    prepared.sources,
     builder,
-    extraJoins,
+    prepared.extraJoins,
   );
+  validateDiscardedExists(prepared.discardedExists, target.scope, builder);
   const scope = target.scope;
   const assigned: Array<{ def: ColumnDef; value: Typed }> = [];
   for (const assignment of updateAssignments) {
@@ -805,9 +889,26 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
 }
 
 export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWrite {
+  builder.catalogDeclarations?.(statement as unknown as CompiledQuery);
   const table = targetTable(statement.table, builder);
-  if (statement.truncate === true) return lowerTruncate(table, builder);
-  const target = targetRows(table, statement.alias, statement.predicates, statement.from, builder);
+  if (statement.truncate === true)
+    return lowerTruncate(table, builder, statement.restartIdentity === true);
+  const prepared = prepareMutationSubqueries(
+    table,
+    statement.alias,
+    statement.predicates,
+    statement.from,
+    builder,
+  );
+  const target = targetRows(
+    table,
+    statement.alias,
+    prepared.predicates,
+    prepared.sources,
+    builder,
+    prepared.extraJoins,
+  );
+  validateDiscardedExists(prepared.discardedExists, target.scope, builder);
   const { returning, passthrough } = returningWithSources(statement, table, target, builder);
   const oldRow =
     returning === null
@@ -884,7 +985,11 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
       ? {
           table: mint("merge source"),
           alias: statement.source.alias,
-          derived: prepareQuery(parseQuery(statement.source.sql), builder.catalog),
+          derived: prepareQuery(
+            parseQuery(statement.source.sql, { nested: true }),
+            builder.catalog,
+            { nested: true },
+          ),
         }
       : builder.catalog.tableByName(statement.source.table ?? "") !== undefined
         ? { table: statement.source.table ?? "", alias: statement.source.alias }
@@ -892,8 +997,14 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
             table: mint("merge source"),
             alias: statement.source.alias,
             derived: prepareQuery(
-              parseQuery(`SELECT * FROM "${(statement.source.table ?? "").replaceAll('"', '""')}"`),
+              parseQuery(
+                `SELECT * FROM "${(statement.source.table ?? "").replaceAll('"', '""')}"`,
+                {
+                  nested: true,
+                },
+              ),
               builder.catalog,
+              { nested: true },
             ),
           };
   const targetJoin: JoinPlan = {
@@ -1281,7 +1392,11 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
  * TRUNCATE: the `truncate` modify kind (ir.ts), which removes every row. A table another table's
  * foreign key references is refused as PostgreSQL refuses it without CASCADE (0A000).
  */
-function lowerTruncate(table: TableDef, builder: PlanBuilder): LoweredWrite {
+function lowerTruncate(
+  table: TableDef,
+  builder: PlanBuilder,
+  restartIdentity: boolean,
+): LoweredWrite {
   const referenced = builder.catalog.tables.find(
     (other) =>
       other.id !== table.id && other.foreignKeys.some((key) => key.parentTableId === table.id),
@@ -1292,6 +1407,7 @@ function lowerTruncate(table: TableDef, builder: PlanBuilder): LoweredWrite {
       "0A000",
     );
   builder.read(table);
+  if (restartIdentity) builder.state.sequences = true;
   return {
     rel: {
       op: "modify",
@@ -1303,6 +1419,7 @@ function lowerTruncate(table: TableDef, builder: PlanBuilder): LoweredWrite {
       onRepeat: "error",
       onConflict: null,
       returning: null,
+      ...(restartIdentity ? { restartIdentity: true } : {}),
       output: [],
     },
     columns: [],

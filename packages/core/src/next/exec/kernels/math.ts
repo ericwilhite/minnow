@@ -15,14 +15,22 @@ import {
   INT64_MAX,
   INT64_MIN,
   decimalToFloat,
-  roundDecimalCoefficient,
 } from "../../types.js";
+import {
+  numericExp,
+  numericLn,
+  numericLog10,
+  numericLogBase,
+  numericPower,
+  numericSqrt,
+  type DecimalResult,
+  type NumericMathOutcome,
+} from "../../../numeric-math.js";
 import { MAX_SAFE } from "../../vector/int64.js";
 import type { Batch, FlatVector, Int64Values, Selection, Vector } from "../../vector/vector.js";
 import { bigintBytes } from "../../memory/governor.js";
 import { DivisionByZeroError, ExecutionError, NumericOutOfRangeError } from "../errors.js";
 import {
-  NUMERIC_MAX_INTEGER_DIGITS,
   bigAt,
   checkNumericRange,
   coefficientAt,
@@ -41,10 +49,8 @@ import {
 } from "./vectors.js";
 
 const SAFE_BIG = BigInt(MAX_SAFE);
-const NUMERIC_MAX_SCALE = 16383;
-const NUMERIC_MIN_SIG_DIGITS = 16;
 const SCRATCH_BYTES = 256 * 1024;
-const LN10 = Math.LN10;
+const RADIANS_PER_DEGREE = 0.017453292519943295;
 
 /** Round half to even (C's rint, PostgreSQL's float8 round). */
 function rint(x: number): number {
@@ -56,439 +62,15 @@ function invalidArg(message: string, state: "2201E" | "2201F" | "2201G" | "22023
   throw new ExecutionError(message, "MINNOW_INVALID_ARGUMENT", state);
 }
 
-// --- Arbitrary-precision BigInt decimal helpers for NUMERIC transcendentals ----------------
-
-interface DecimalResult {
-  readonly coefficient: bigint;
-  readonly scale: number;
-  readonly special: number;
-}
-
 const DEC_NAN: DecimalResult = { coefficient: 0n, scale: 0, special: 1 };
 const DEC_POS_INF: DecimalResult = { coefficient: 0n, scale: 0, special: 2 };
 const DEC_NEG_INF: DecimalResult = { coefficient: 0n, scale: 0, special: 3 };
 
-function decimalDigitCount(value: bigint): number {
-  const abs = value < 0n ? -value : value;
-  return abs.toString().length;
-}
-
-/** Exact integer square root floor(sqrt(n)) for n >= 0. */
-function bigISqrt(n: bigint): bigint {
-  if (n < 0n) invalidArg("cannot take square root of a negative number", "2201F");
-  if (n < 2n) return n;
-  const bits = n.toString(2).length;
-  let x = 1n << BigInt((bits + 1) >> 1);
-  for (;;) {
-    const next = (x + n / x) >> 1n;
-    if (next >= x) return x;
-    x = next;
-  }
-}
-
-/** Fixed-point ln(10) scaled by 10^prec (exact to < 1 ULP). */
-const ln10Cache = new Map<number, bigint>();
-function fixedLn10(prec: number): bigint {
-  const cached = ln10Cache.get(prec);
-  if (cached !== undefined) return cached;
-  const work = prec + 12;
-  const one = 10n ** BigInt(work);
-  // ln(10) = 2 * ln(2) + ln(2.5), using atanh series:
-  // ln(2) = 2 * atanh(1/3), ln(5/2) = 2 * atanh(3/7) ... better:
-  // ln(10) = 10*atanh(1/19) ... or 2*ln(2) + ln(5/2):
-  // ln(2) = 2*(atanh(1/7) + atanh(1/5))? Wait: (1+1/7)/(1-1/7) = 8/6 = 4/3; (1+1/5)/(1-1/5) = 6/4 = 3/2; product = 2!
-  // ln(5/4) = 2*atanh(1/9) -> ln(10) = 3*ln(2) + ln(5/4)!
-  const atanhRecip = (den: bigint): bigint => {
-    const den2 = den * den;
-    let term = one / den;
-    let sum = term;
-    for (let k = 3n; term !== 0n; k += 2n) {
-      term /= den2;
-      sum += term / k;
-    }
-    return sum;
-  };
-  const ln2 = 2n * (atanhRecip(7n) + atanhRecip(5n));
-  const ln5over4 = 2n * atanhRecip(9n);
-  const val = 3n * ln2 + ln5over4;
-  const rounded = roundDecimalCoefficient(val, work, prec);
-  if (ln10Cache.size < 32) ln10Cache.set(prec, rounded);
-  return rounded;
-}
-
-/** Fixed-point ln(c * 10^(-s)) scaled by 10^prec, for c > 0. */
-function fixedLn(c: bigint, s: number, prec: number): bigint {
-  // Scale c * 10^(-s) into [1, 10) by adjusting power of 10:
-  const digits = decimalDigitCount(c);
-  const exp10 = digits - 1 - s; // c * 10^(-s) = y * 10^exp10 with y in [1, 10)
-  const expGuard = Math.ceil(Math.log10(Math.abs(exp10) + 1)) + 4;
-  const work = prec + Math.max(16, expGuard + 16);
-  const one = 10n ** BigInt(work);
-  // Represent y scaled by 10^work:
-  const shift = work - (digits - 1);
-  let y = shift >= 0 ? c * 10n ** BigInt(shift) : roundDecimalCoefficient(c, -shift, 0);
-  // Apply sqrt m times until y is close to 1 (|y - 1| < 1e-3):
-  let m = 0;
-  const thresh = one + one / 1000n;
-  while (y > thresh) {
-    y = bigISqrt(y * one);
-    m++;
-  }
-  // ln(y) = 2 * (t + t^3/3 + t^5/5 + ...) where t = (y - 1) / (y + 1)
-  const num = (y - one) * one;
-  const den = y + one;
-  const t = num / den;
-  const t2 = (t * t) / one;
-  let term = t;
-  let sum = term;
-  for (let k = 3n; term !== 0n; k += 2n) {
-    term = (term * t2) / one;
-    sum += term / k;
-  }
-  const lnY = (2n * sum) << BigInt(m);
-  const total = lnY + BigInt(exp10) * fixedLn10(work);
-  return roundDecimalCoefficient(total, work, prec);
-}
-
-/** Fixed-point exp(x) where x = c * 10^(-s), returning value scaled by 10^prec. */
-function fixedExp(c: bigint, s: number, prec: number): bigint {
-  if (c === 0n) return 10n ** BigInt(prec);
-  const approx = decimalToFloat(c, s);
-  if (approx > NUMERIC_MAX_INTEGER_DIGITS * LN10 + 10)
-    throw new NumericOutOfRangeError("value overflows numeric format");
-  if (approx < -(prec + 10) * LN10) return 0n;
-  // Choose working precision: extra guard digits for squaring + series (never cap below intDigits).
-  const absApprox = Math.abs(approx);
-  const m = absApprox > 1e-3 ? Math.max(0, Math.ceil(Math.log2(absApprox * 1000))) : 0;
-  const intDigits = approx > 0 ? Math.ceil(approx / LN10) + 4 : 4;
-  const work = prec + m + intDigits + 24;
-  const one = 10n ** BigInt(work);
-  // u = x / 2^m scaled by 10^work:
-  const xScaled = work >= s ? c * 10n ** BigInt(work - s) : roundDecimalCoefficient(c, s - work, 0);
-  const u = xScaled / (1n << BigInt(m));
-  // exp(u) = 1 + u + u^2/2! + ...
-  let term = one;
-  let sum = one;
-  for (let k = 1n; term !== 0n; k++) {
-    term = (term * u) / (one * k);
-    sum += term;
-  }
-  for (let i = 0; i < m; i++) sum = (sum * sum) / one;
-  return roundDecimalCoefficient(sum, work, prec);
-}
-
-const NUMERIC_MAX_DISPLAY_SCALE = 1000;
-const RADIANS_PER_DEGREE = 0.017453292519943295;
-const PG_EXP_OVERFLOW_LN = 6000;
-
-/** Approximate base-10 log of positive `c * 10^(-s)` without float overflow. */
-function approxLog10(c: bigint, s: number): number {
-  const digits = decimalDigitCount(c);
-  const lead = digits <= 15 ? Number(c) : Number(c / 10n ** BigInt(digits - 15));
-  const leadDigits = Math.min(digits, 15);
-  return Math.log10(lead) + (digits - leadDigits - s);
-}
-
-/** PostgreSQL estimate_ln_dweight: decimal digit weight of ln(c * 10^(-s)). */
-function estimateLnDweight(c: bigint, s: number): number {
-  const scalePow = 10n ** BigInt(s);
-  if (c * 10n >= 9n * scalePow && c * 10n <= 11n * scalePow) {
-    if (c === scalePow) return 0;
-    const diff = c > scalePow ? c - scalePow : scalePow - c;
-    return decimalDigitCount(diff) - s - 1;
-  }
-  // PostgreSQL estimate_ln_dweight inspects only the first two base-10000 digits.
-  const msdPos = decimalDigitCount(c) - s - 1;
-  const nweight = Math.floor(msdPos / 4);
-  const shift = 4 * (nweight - 1) + s;
-  const top = shift >= 0 ? c / 10n ** BigInt(shift) : c * 10n ** BigInt(-shift);
-  const lnVar = Math.log(Number(top) / 10000) + nweight * Math.log(10000);
-  if (!Number.isFinite(lnVar) || lnVar === 0) return 0;
-  return Math.trunc(Math.log10(Math.abs(lnVar)));
-}
-
-/** PostgreSQL display rscale for transcendental numeric results: clamp(max(16 - trunc(log10|res|), s1, s2), 0, 1000). */
-function pgDisplayScale(estLog10Abs: number, scale1: number, scale2 = 0): number {
-  const dweight = Number.isFinite(estLog10Abs) ? Math.trunc(estLog10Abs) : 0;
-  const target = Math.max(NUMERIC_MIN_SIG_DIGITS - dweight, scale1, scale2);
-  return Math.min(NUMERIC_MAX_DISPLAY_SCALE, Math.max(0, target));
-}
-
-/** Strips trailing fractional zeros from positive `(c, s)` without changing value. */
-function stripTrailingZeros(c: bigint, s: number): readonly [bigint, number] {
-  let coeff = c;
-  let scale = s;
-  while (scale > 0 && coeff % 10n === 0n) {
-    coeff /= 10n;
-    scale--;
-  }
-  return [coeff, scale];
-}
-
-/** Fixed-point positive integer exponentiation by squaring at `work` fractional digits. */
-function fixedPowInt(c: bigint, s: number, exp: bigint, work: number): bigint {
-  const one = 10n ** BigInt(work);
-  let base = work >= s ? c * 10n ** BigInt(work - s) : roundDecimalCoefficient(c, s, work);
-  let res = one;
-  let e = exp;
-  while (e > 0n) {
-    if ((e & 1n) !== 0n) res = (res * base) / one;
-    e >>= 1n;
-    if (e > 0n) base = (base * base) / one;
-  }
-  return res;
-}
-
-function numericSqrt(c: bigint, s: number, special: number): DecimalResult {
-  if (special === 1) return DEC_NAN;
-  if (special === 2) return DEC_POS_INF;
-  if (special === 3 || c < 0n) invalidArg("cannot take square root of a negative number", "2201F");
-  if (c === 0n) return { coefficient: 0n, scale: Math.max(15, s), special: 0 };
-  const digits = decimalDigitCount(c);
-  const weight = Math.floor((digits - s - 1) / 4);
-  const rscale = Math.min(NUMERIC_MAX_SCALE, Math.max(0, s, 15 - 2 * weight));
-  const shift = 2 * (rscale + 1) - s;
-  const scaled = shift >= 0 ? c * 10n ** BigInt(shift) : c / 10n ** BigInt(-shift);
-  const root = bigISqrt(scaled);
-  const rounded = (root + 5n) / 10n;
-  checkNumericRange(rounded, rscale);
-  return { coefficient: rounded, scale: rscale, special: 0 };
-}
-
-function numericExp(c: bigint, s: number, special: number): DecimalResult {
-  if (special === 1) return DEC_NAN;
-  if (special === 2) return DEC_POS_INF;
-  if (special === 3) return { coefficient: 0n, scale: 0, special: 0 };
-  const approx = decimalToFloat(c, s);
-  if (approx >= PG_EXP_OVERFLOW_LN)
-    throw new NumericOutOfRangeError("value overflows numeric format");
-  const rscale = pgDisplayScale(approx / LN10, s);
-  if (approx < -PG_EXP_OVERFLOW_LN) return { coefficient: 0n, scale: rscale, special: 0 };
-  const val = fixedExp(c, s, rscale);
-  checkNumericRange(val, rscale);
-  return { coefficient: val, scale: rscale, special: 0 };
-}
-
-function numericLn(c: bigint, s: number, special: number): DecimalResult {
-  if (special === 1) return DEC_NAN;
-  if (special === 2) return DEC_POS_INF;
-  if (special === 3 || c < 0n) invalidArg("cannot take logarithm of a negative number", "2201E");
-  if (c === 0n) invalidArg("cannot take logarithm of zero", "2201E");
-  const dweight = estimateLnDweight(c, s);
-  const rscale = Math.min(
-    NUMERIC_MAX_DISPLAY_SCALE,
-    Math.max(0, NUMERIC_MIN_SIG_DIGITS - dweight, s),
-  );
-  const val = fixedLn(c, s, rscale);
-  checkNumericRange(val, rscale);
-  return { coefficient: val, scale: rscale, special: 0 };
-}
-
-function numericLog10(c: bigint, s: number, special: number): DecimalResult {
-  if (special === 1) return DEC_NAN;
-  if (special === 2) return DEC_POS_INF;
-  if (special === 3 || c < 0n) invalidArg("cannot take logarithm of a negative number", "2201E");
-  if (c === 0n) invalidArg("cannot take logarithm of zero", "2201E");
-  const dweight = estimateLnDweight(c, s);
-  const rscale = Math.min(
-    NUMERIC_MAX_DISPLAY_SCALE,
-    Math.max(0, NUMERIC_MIN_SIG_DIGITS - dweight, s),
-  );
-  const work = rscale + 16;
-  const lnX = fixedLn(c, s, work);
-  const ln10 = fixedLn10(work);
-  const scaled = (lnX * 10n ** BigInt(work)) / ln10;
-  const val = roundDecimalCoefficient(scaled, work, rscale);
-  checkNumericRange(val, rscale);
-  return { coefficient: val, scale: rscale, special: 0 };
-}
-
-function numericLogBase(
-  bc: bigint,
-  bs: number,
-  bsp: number,
-  xc: bigint,
-  xs: number,
-  xsp: number,
-): DecimalResult {
-  if (bsp === 1 || xsp === 1) return DEC_NAN;
-  if (bsp === 3 || (bsp === 0 && bc < 0n))
-    invalidArg("cannot take logarithm of a negative number", "2201E");
-  if (bsp === 0 && bc === 0n) invalidArg("cannot take logarithm of zero", "2201E");
-  if (xsp === 3 || (xsp === 0 && xc < 0n))
-    invalidArg("cannot take logarithm of a negative number", "2201E");
-  if (xsp === 0 && xc === 0n) invalidArg("cannot take logarithm of zero", "2201E");
-  // Check base == 1
-  if (bsp === 0 && bc === 10n ** BigInt(bs)) throw new DivisionByZeroError();
-  if (bsp === 2 && xsp === 2) return DEC_NAN;
-  if (bsp === 2) return { coefficient: 0n, scale: 0, special: 0 };
-  if (xsp === 2) {
-    const baseLt1 = bc < 10n ** BigInt(bs);
-    return baseLt1 ? DEC_NEG_INF : DEC_POS_INF;
-  }
-  const sweight = estimateLnDweight(xc, xs) - estimateLnDweight(bc, bs);
-  const rscale = Math.min(
-    NUMERIC_MAX_DISPLAY_SCALE,
-    Math.max(0, NUMERIC_MIN_SIG_DIGITS - sweight, bs, xs),
-  );
-  const work = rscale + 20;
-  const lnX = fixedLn(xc, xs, work);
-  const lnB = fixedLn(bc, bs, work);
-  if (lnB === 0n) throw new DivisionByZeroError();
-  // Exact division with rounding:
-  const q = (lnX * 10n ** BigInt(work + 2)) / lnB;
-  const val = roundDecimalCoefficient(q, work + 2, rscale);
-  checkNumericRange(val, rscale);
-  return { coefficient: val, scale: rscale, special: 0 };
-}
-
-function numericIsInteger(c: bigint, s: number): boolean {
-  if (s === 0) return true;
-  return c % 10n ** BigInt(s) === 0n;
-}
-
-function numericPower(
-  ac: bigint,
-  as: number,
-  asp: number,
-  bc: bigint,
-  bs: number,
-  bsp: number,
-): DecimalResult {
-  // Special cases matching PostgreSQL numeric_power:
-  if (asp === 1 || bsp === 1) {
-    // PG: 1 ^ NaN = 1, NaN ^ 0 = 1
-    if (asp === 0 && ac === 10n ** BigInt(as)) return { coefficient: 1n, scale: 0, special: 0 };
-    if (bsp === 0 && bc === 0n) return { coefficient: 1n, scale: 0, special: 0 };
-    return DEC_NAN;
-  }
-  if (bsp === 0 && bc === 0n) {
-    if (asp !== 0) return { coefficient: 1n, scale: 0, special: 0 };
-    return {
-      coefficient: 10n ** BigInt(NUMERIC_MIN_SIG_DIGITS),
-      scale: NUMERIC_MIN_SIG_DIGITS,
-      special: 0,
-    };
-  }
-  if (asp === 0 && ac === 0n) {
-    if (bsp === 3 || (bsp === 0 && bc < 0n))
-      invalidArg("zero raised to a negative power is undefined", "2201F");
-    return {
-      coefficient: 0n,
-      scale: bsp === 2 ? 0 : NUMERIC_MIN_SIG_DIGITS,
-      special: 0,
-    };
-  }
-  if (asp === 0 && ac === 10n ** BigInt(as)) {
-    if (bsp !== 0) return { coefficient: 1n, scale: 0, special: 0 };
-    const rscale = Math.min(NUMERIC_MAX_DISPLAY_SCALE, Math.max(NUMERIC_MIN_SIG_DIGITS, as, bs));
-    return { coefficient: 10n ** BigInt(rscale), scale: rscale, special: 0 };
-  }
-  // Infinite operands (POSIX / PostgreSQL numeric_power rules):
-  if (asp !== 0 || bsp !== 0) {
-    if (bsp === 2 || bsp === 3) {
-      if (asp === 2 || asp === 3) {
-        return bsp === 2 ? DEC_POS_INF : { coefficient: 0n, scale: 0, special: 0 };
-      }
-      const absA = ac < 0n ? -ac : ac;
-      const one = 10n ** BigInt(as);
-      if (absA === one) return { coefficient: 1n, scale: 0, special: 0 };
-      const gt1 = absA > one;
-      return (bsp === 2 ? gt1 : !gt1) ? DEC_POS_INF : { coefficient: 0n, scale: 0, special: 0 };
-    }
-    if (asp === 2) {
-      return bc > 0n ? DEC_POS_INF : { coefficient: 0n, scale: 0, special: 0 };
-    }
-    // asp === 3 (-Infinity) with finite non-zero exponent:
-    if (!numericIsInteger(bc, bs))
-      invalidArg(
-        "a negative number raised to a non-integer power yields a complex result",
-        "2201F",
-      );
-    if (bc < 0n) return { coefficient: 0n, scale: 0, special: 0 };
-    const intExp = bc / 10n ** BigInt(bs);
-    return (intExp & 1n) !== 0n ? DEC_NEG_INF : DEC_POS_INF;
-  }
-  let negative = false;
-  let absA = ac;
-  const isIntExp = numericIsInteger(bc, bs);
-  if (ac < 0n) {
-    if (!isIntExp)
-      invalidArg(
-        "a negative number raised to a non-integer power yields a complex result",
-        "2201F",
-      );
-    const intExp = bc / 10n ** BigInt(bs);
-    negative = (intExp & 1n) !== 0n;
-    absA = -ac;
-  }
-  const bFloat = decimalToFloat(bc, bs);
-  const estLog10 = bFloat * approxLog10(absA, as);
-  const estLn = estLog10 * LN10;
-  if (estLog10 > NUMERIC_MAX_INTEGER_DIGITS + 1)
-    throw new NumericOutOfRangeError("value overflows numeric format");
-  const rscale = pgDisplayScale(estLog10, as, bs);
-  // Fast integer exponentiation by squaring (matches PG power_var_int — O(log exp), no 6000 ln cap):
-  if (isIntExp) {
-    const intExp = bc / 10n ** BigInt(bs);
-    if (intExp === 0n) {
-      return { coefficient: 10n ** BigInt(rscale), scale: rscale, special: 0 };
-    }
-    const [effA, effS] = stripTrailingZeros(absA, as);
-    const absExp = intExp < 0n ? -intExp : intExp;
-    // Fast underflow to 0 when result is far below display scale:
-    if (estLog10 < -(rscale + 2)) return { coefficient: 0n, scale: rscale, special: 0 };
-    if (intExp > 0n && effS === 0) {
-      let base = effA;
-      let exp = absExp;
-      let res = 1n;
-      while (exp > 0n) {
-        if ((exp & 1n) !== 0n) res *= base;
-        exp >>= 1n;
-        if (exp > 0n) base *= base;
-      }
-      let coeff = rscale > 0 ? res * 10n ** BigInt(rscale) : res;
-      if (negative) coeff = -coeff;
-      checkNumericRange(coeff, rscale);
-      return { coefficient: coeff, scale: rscale, special: 0 };
-    }
-    if (absExp <= 2_147_483_647n) {
-      // Size working fractional precision by result weight so large outputs keep full accuracy
-      // across squaring/multiplication (matches PostgreSQL power_var_int).
-      const resIntDigits = Math.max(0, Math.ceil(estLog10));
-      const work = rscale + resIntDigits + Math.ceil(Math.log10(Number(absExp) + 2)) + 24;
-      let raw: bigint;
-      if (intExp > 0n) {
-        raw = fixedPowInt(effA, effS, absExp, work);
-      } else {
-        // Compute (1 / a)^absExp directly at `work` fractional digits so |a| < 1 never underflows
-        // the denominator and |a| > 1 retains full precision.
-        const num = 10n ** BigInt(work + effS);
-        const recip = (2n * num + effA) / (2n * effA);
-        raw = fixedPowInt(recip, work, absExp, work);
-      }
-      let coeff = roundDecimalCoefficient(raw, work, rscale);
-      if (negative) coeff = -coeff;
-      checkNumericRange(coeff, rscale);
-      return { coefficient: coeff, scale: rscale, special: 0 };
-    }
-  }
-  // Non-integer exponent uses ln/exp with PostgreSQL's 6000 natural-log overflow guard:
-  if (estLn >= PG_EXP_OVERFLOW_LN)
-    throw new NumericOutOfRangeError("value overflows numeric format");
-  if (estLn < -PG_EXP_OVERFLOW_LN) return { coefficient: 0n, scale: rscale, special: 0 };
-  // Account for result integer digits and exponent magnitude so exp(b * ln(a)) retains full accuracy.
-  const resIntDigits = estLog10 > 0 ? Math.ceil(estLog10) + 2 : 0;
-  const expIntDigits = Math.max(0, decimalDigitCount(bc < 0n ? -bc : bc) - bs);
-  const work = rscale + resIntDigits + expIntDigits + 24;
-  const lnA = fixedLn(absA, as, work);
-  const bScaled =
-    work >= bs ? bc * 10n ** BigInt(work - bs) : roundDecimalCoefficient(bc, bs - work, 0);
-  const prod = (lnA * bScaled) / 10n ** BigInt(work);
-  let val = fixedExp(prod, work, rscale);
-  if (negative) val = -val;
-  checkNumericRange(val, rscale);
-  return { coefficient: val, scale: rscale, special: 0 };
+function unwrapNumericMath(res: NumericMathOutcome): DecimalResult {
+  if (res.ok) return res;
+  if (res.sqlState === "22003") throw new NumericOutOfRangeError(res.message);
+  if (res.sqlState === "22012") throw new DivisionByZeroError();
+  throw new ExecutionError(res.message, "MINNOW_INVALID_ARGUMENT", res.sqlState);
 }
 
 function bigGcd(a: bigint, b: bigint): bigint {
@@ -884,14 +466,14 @@ class NumericMathNode implements Compiled {
         return { coefficient: out, scale: 0, special: 0 };
       }
       case "sqrt":
-        return numericSqrt(c, s, sp);
+        return unwrapNumericMath(numericSqrt(c, s, sp));
       case "exp":
-        return numericExp(c, s, sp);
+        return unwrapNumericMath(numericExp(c, s, sp));
       case "ln":
-        return numericLn(c, s, sp);
+        return unwrapNumericMath(numericLn(c, s, sp));
       case "log":
       case "log10":
-        return numericLog10(c, s, sp);
+        return unwrapNumericMath(numericLog10(c, s, sp));
       default:
         throw new TypeError(`Unknown unary numeric math function ${this.fn}`);
     }
@@ -906,9 +488,9 @@ class NumericMathNode implements Compiled {
   ): DecimalResult {
     switch (this.fn) {
       case "log":
-        return numericLogBase(ac, as, asp, bc, bs, bsp);
+        return unwrapNumericMath(numericLogBase(ac, as, asp, bc, bs, bsp));
       case "power":
-        return numericPower(ac, as, asp, bc, bs, bsp);
+        return unwrapNumericMath(numericPower(ac, as, asp, bc, bs, bsp));
       case "int_div": {
         if (asp === 1 || bsp === 1) return DEC_NAN;
         if (bsp === 0 && bc === 0n) throw new DivisionByZeroError();

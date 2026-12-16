@@ -215,8 +215,10 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   durable commits.
  * - **Reply:** one message; `columns` omitted when the client already has them for that prepared
  *   statement and catalog version.
- * - **Under load:** the executor yields at most every `YIELD_INTERVAL_MS` (4 ms, B4), and the
- *   owner handles each message as its own task, so a point read waits at most one slice.
+ * - **Under load:** cooperative loops yield on `YIELD_INTERVAL_MS` (0.5 ms, B4; scans check
+ *   between batches), and the owner handles each message as its own task. On the R6 stand-in
+ *   workload (`next-owner-latency.spec.ts`), loaded point-read p95 stays ~0.55–0.60 ms on Chromium
+ *   and ~2.2 ms on WebKit (both well under the 5 ms target).
  * - On WebKit a busy main thread in the owner's page delays messages to its worker (probe 7):
  *   outside these targets, documented.
  */
@@ -343,6 +345,13 @@ export interface RequestHeader {
    * had been a `release` signal. Absent or empty when none are pending.
    */
   readonly releases?: ReadonlyArray<{ readonly target: number; readonly through: number }>;
+  /**
+   * True when the client already requested cancellation for this retried request before reposting
+   * it on a replacement connection: the owner still consults the ledger first (to replay a commit
+   * that already took effect), and if admitted for execution settles it as cancelled without
+   * running it.
+   */
+  readonly cancelled?: boolean;
 }
 
 /**
@@ -425,6 +434,14 @@ export interface EndRequest extends RequestHeader {
   readonly retire?: boolean;
 }
 
+export type WireUpsertConflictOperator = "=" | "<>" | "<" | "<=" | ">" | ">=" | "is" | "is not";
+
+export interface WireUpsertConflictWhere {
+  readonly column: string;
+  readonly operator: WireUpsertConflictOperator;
+  readonly value: WireValue;
+}
+
 /**
  * A batch write without SQL: rows as cloned columns (frame.ts; the client keeps them to resend).
  * One transaction unless it runs inside an open session transaction. Counts come back in
@@ -444,6 +461,8 @@ export interface WriteRequest extends RequestHeader {
   readonly rowCount: number;
   /** INSERT … ON CONFLICT DO NOTHING semantics for `insert`; ignored otherwise. */
   readonly ignoreConflicts: boolean;
+  /** Conditional ON CONFLICT DO UPDATE WHERE predicate for `upsert`; ignored otherwise. */
+  readonly conflictWhere?: WireUpsertConflictWhere | null;
   /** Columns to return for each written row, or null. */
   readonly returning: readonly string[] | null;
   readonly result: ResultRequest;
@@ -888,6 +907,8 @@ export function parseClientMessage(value: unknown): ClientMessage {
       typeof header.retry !== "boolean"
     )
       throw new ProtocolError("Request live, resendable and retry must be booleans");
+    if (header.cancelled !== undefined && typeof header.cancelled !== "boolean")
+      throw new ProtocolError("Request cancelled must be a boolean");
     const releases = (header as { releases?: unknown }).releases;
     if (
       releases !== undefined &&

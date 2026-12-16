@@ -1,7 +1,7 @@
-import { OpfsBlockStore } from "@minnowdb/core/storage/opfs";
-import { serializeError } from "@minnowdb/core/worker-protocol";
-import { OpfsTree } from "../dist/storage/opfs/files.js";
-import { decodeSyncCheckpoint } from "../dist/storage/toolkit/wire.js";
+import { OpfsBlockStore } from "../src/storage/opfs/index.js";
+import { serializeError } from "../src/worker-protocol/index.js";
+import { OpfsTree } from "../src/storage/opfs/files.js";
+import { decodeSyncCheckpoint } from "../src/storage/toolkit/wire.js";
 
 type Mode = "renew" | "append" | "mirror";
 interface Request {

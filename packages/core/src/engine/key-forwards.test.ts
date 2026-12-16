@@ -5,10 +5,8 @@
  */
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { KEY_FORWARDS_RECORD_ID } from "../storage/types.js";
 import {
   CommittedKeyForwards,
-  KEY_FORWARDS_TABLE_ID,
   storageKeyToken,
   type KeyForward,
   type KeyForwardChange,
@@ -145,9 +143,5 @@ describe("layered key forwards", () => {
     expect(generation.get("a", storageKeyToken(3))?.to).toBe(1003);
     // Forty generations on, the first is past the walkable history: the caller compares whole.
     expect(generation.writtenSince(first)).toBeUndefined();
-  });
-
-  it("names the internal table by the ID every store reserves for it", () => {
-    expect(KEY_FORWARDS_TABLE_ID).toBe(KEY_FORWARDS_RECORD_ID);
   });
 });

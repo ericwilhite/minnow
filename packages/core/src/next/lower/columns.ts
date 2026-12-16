@@ -6,7 +6,7 @@ import type { CatalogView } from "../access/catalog.js";
  * DECISIONS.md C5: a numeric column without its declared width is a lowering bug, never int64 or
  * float64 by accident.
  */
-import type { CompiledStatement } from "../../engine/query.js";
+import { isUnboundedVarcharNode, type CompiledStatement } from "../../engine/query.js";
 import { typeModifierError } from "../../engine/catalog-ddl-sources.js";
 import { numericTypmodError } from "../../numeric-input.js";
 import {
@@ -55,7 +55,11 @@ export function declaredColumnType(
     ...(column.sqlDomain === undefined ? {} : { sqlDomain: column.sqlDomain }),
     ...(column.withoutTimeZone === true ? { withoutTimeZone: true as const } : {}),
     ...(column.enumValues === undefined ? {} : { enumValues: column.enumValues }),
-    ...(column.declaredTypeName === undefined ? {} : { declaredTypeName: column.declaredTypeName }),
+    ...(column.declaredTypeName === undefined
+      ? isUnboundedVarcharNode(column)
+        ? { declaredTypeName: "varchar" }
+        : {}
+      : { declaredTypeName: column.declaredTypeName }),
     ...(column.declaredLength === undefined ? {} : { declaredLength: column.declaredLength }),
   };
   requireDeclaredWidths(declared, context);

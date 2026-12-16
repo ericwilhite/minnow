@@ -48,18 +48,26 @@ import type {
   Result,
   Row,
   TransactionOptions,
+  UpsertConflictOperator,
+  UpsertConflictWhere,
+  UpsertOptions,
   WriteInput,
   WriteOptions,
   ClientStatus,
   SqlExecutor,
 } from "./api.js";
+export type { UpsertConflictOperator, UpsertConflictWhere, UpsertOptions };
 import { resultColumn } from "./api.js";
 import { ProtocolClient, type ProtocolTask } from "./client.js";
 import { callResult, callTask, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
 import { writeColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
-import { DEFAULT_RESULT_WINDOW_BYTES, type WireValue } from "./protocol.js";
+import {
+  DEFAULT_RESULT_WINDOW_BYTES,
+  type WireUpsertConflictWhere,
+  type WireValue,
+} from "./protocol.js";
 import { NativeLiveStore, type NativeLiveOptions } from "./live-store.js";
 
 const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
@@ -194,6 +202,7 @@ function encodeSchemaForWire(
 export interface ClientLifecycle {
   readonly ready: Promise<void>;
   status?(): ClientStatus;
+  subscribeStatus?(listener: (status: ClientStatus) => void): () => void;
   close?(): Promise<void>;
 }
 interface Shared {
@@ -205,11 +214,71 @@ interface Shared {
 }
 interface Scope {
   active: boolean;
+  readonly session: number;
+  rolledBack: boolean;
   readonly preparations: Set<PreparedStatement>;
   readonly calls: Set<Promise<unknown>>;
   readonly cursors: Set<Cursor<unknown>>;
   failure: { error: unknown } | null;
 }
+const UPSERT_CONFLICT_OPERATORS = new Set<string>([
+  "=",
+  "<>",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "is",
+  "is not",
+]);
+
+function isWireValue(value: unknown): value is WireValue {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "bigint" ||
+    typeof value === "string" ||
+    value instanceof Date ||
+    value instanceof Uint8Array
+  )
+    return true;
+  if (Array.isArray(value)) return value.every(isWireValue);
+  return false;
+}
+
+function cloneWireValue(value: WireValue): WireValue {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof Date) return new Date(value.getTime());
+  if (Array.isArray(value)) return value.map(cloneWireValue);
+  return value;
+}
+
+function normalizeConflictWhere(raw: unknown): WireUpsertConflictWhere {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    throw new TypeError("upsert conflictWhere must be an object");
+  const candidate = raw as { column?: unknown; operator?: unknown; value?: unknown };
+  if (typeof candidate.column !== "string" || candidate.column.length === 0)
+    throw new TypeError("upsert conflictWhere.column must be a non-empty string");
+  if (typeof candidate.operator !== "string" || !UPSERT_CONFLICT_OPERATORS.has(candidate.operator))
+    throw new TypeError(`Invalid upsert conflictWhere operator: ${String(candidate.operator)}`);
+  if (!isWireValue(candidate.value))
+    throw new TypeError("upsert conflictWhere.value must be a valid parameter value");
+  if (
+    (candidate.operator === "is" || candidate.operator === "is not") &&
+    candidate.value !== null &&
+    typeof candidate.value !== "boolean"
+  )
+    throw new TypeError(
+      `upsert conflictWhere operator "${candidate.operator}" requires null or a boolean value`,
+    );
+  return {
+    column: candidate.column,
+    operator: candidate.operator as UpsertConflictOperator,
+    value: cloneWireValue(candidate.value),
+  };
+}
+
 class ClientSql implements SqlExecutor {
   constructor(
     protected readonly shared: Shared,
@@ -381,10 +450,20 @@ class ClientSql implements SqlExecutor {
     op: "insert" | "upsert" | "update" | "delete",
     table: string,
     rows: WriteInput,
-    options: InsertOptions,
+    options: InsertOptions & UpsertOptions,
   ): Promise<Result> {
     this.check();
     options.signal?.throwIfAborted();
+    if (op !== "upsert" && options.conflictWhere !== undefined) {
+      throw new TypeError("conflictWhere is only supported on upsert()");
+    }
+    if (op !== "insert" && options.ignoreConflicts === true) {
+      throw new TypeError("ignoreConflicts is only supported on insert()");
+    }
+    const conflictWhere =
+      op === "upsert" && options.conflictWhere !== undefined
+        ? normalizeConflictWhere(options.conflictWhere)
+        : undefined;
     return this.request(
       {
         t: "write",
@@ -394,6 +473,7 @@ class ClientSql implements SqlExecutor {
         ...writeColumns(rows),
         returning: options.returning ?? null,
         ignoreConflicts: options.ignoreConflicts ?? false,
+        ...(conflictWhere === undefined ? {} : { conflictWhere }),
         result: {
           windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
           frameRows: null,
@@ -407,7 +487,7 @@ class ClientSql implements SqlExecutor {
   insert(table: string, rows: WriteInput, options: InsertOptions = {}): Promise<Result> {
     return this.write("insert", table, rows, options);
   }
-  upsert(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
+  upsert(table: string, rows: WriteInput, options: UpsertOptions = {}): Promise<Result> {
     return this.write("upsert", table, rows, options);
   }
   update(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
@@ -420,6 +500,7 @@ class ClientSql implements SqlExecutor {
 export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
   readonly #liveStores = new Set<{ close(): Promise<void> }>();
   readonly #snapshotStreams = new Set<{ close(): Promise<void> }>();
+  readonly #activeTransactions = new Set<Scope>();
   liveQuery<R extends object = Row>(
     sql: string,
     params: readonly Param[] = [],
@@ -455,6 +536,12 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
       ? "closed"
       : (this.#lifecycle.status?.() ?? (this.shared.protocol.connected ? "ready" : "connecting"));
   }
+  onStatusChange(listener: (status: ClientStatus) => void): () => void {
+    if (this.shared.closing || this.#lifecycle.subscribeStatus === undefined) {
+      return () => undefined;
+    }
+    return this.#lifecycle.subscribeStatus(listener);
+  }
   async ready(): Promise<void> {
     this.check();
     await this.#lifecycle.ready;
@@ -473,14 +560,18 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
     const session = ++this.shared.nextSession;
     const scope: Scope = {
       active: true,
+      session,
+      rolledBack: false,
       calls: new Set(),
       cursors: new Set(),
       preparations: new Set(),
       failure: null,
     };
     const tx = new ClientSql(this.shared, session, scope, signal);
+    this.#activeTransactions.add(scope);
     const run = async () => {
       let begin: ProtocolTask | null = null;
+      let failed = false;
       try {
         begin = this.shared.protocol.send(
           { t: "begin", session, readOnly },
@@ -493,6 +584,7 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
         await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
         await Promise.allSettled([...scope.calls]);
         scope.active = false;
+        this.#activeTransactions.delete(scope);
         signal?.throwIfAborted();
         this.check();
         const committed = await this.track(
@@ -510,13 +602,16 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
         }
         return value;
       } catch (error) {
+        failed = true;
         scope.active = false;
+        this.#activeTransactions.delete(scope);
         await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
         await Promise.allSettled([...scope.calls]);
         // A BEGIN no owner saw opened nothing there: no ROLLBACK to send, nor a reply to wait for
         // from an owner that may never connect (#84 round 4 review: cancelled before the first
         // connection, the transaction stayed pending on its ROLLBACK).
-        if (begin === null || begin.sent())
+        if (!scope.rolledBack && (begin === null || begin.sent())) {
+          scope.rolledBack = true;
           try {
             await this.track(
               this.shared.protocol.send({ t: "rollback", session, retire: true }).promise,
@@ -524,11 +619,23 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
           } catch {
             /* Preserve terminal cause, including unknown effect. */
           }
+        }
         throw error;
       } finally {
         scope.active = false;
-        for (const prepared of scope.preparations) prepared.close();
-        this.shared.protocol.retireSession(session);
+        this.#activeTransactions.delete(scope);
+        for (const prepared of scope.preparations) {
+          if (failed) {
+            try {
+              prepared.close();
+            } catch {
+              /* Cleanup must not mask the transaction's terminal failure. */
+            }
+          } else prepared.close();
+        }
+        if (failed) {
+          this.shared.protocol.retireSession(session, { force: true });
+        } else this.shared.protocol.retireSession(session);
       }
     };
     // User callbacks may await close(). Only actual requests/cursors are teardown
@@ -606,11 +713,16 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
     const task = await this.track(
       callTask(
         this.shared.protocol,
-        this.shared.protocol.send({
-          t: "admin",
-          op: "reindex",
-          args: [tableName ?? null, indexName ?? null],
-        }),
+        this.shared.protocol.send(
+          {
+            t: "admin",
+            op: "reindex",
+            args: [tableName ?? null, indexName ?? null],
+          },
+          options.signal === undefined
+            ? { mutation: true }
+            : { signal: options.signal, mutation: true },
+        ),
         options.signal,
       ),
     );
@@ -753,7 +865,27 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
   ): Promise<void> {
     this.check();
     options.signal?.throwIfAborted();
-    return this.track(this.shared.protocol.importSnapshotStream(source, options));
+    const closeAbort = ownedController();
+    const linked =
+      options.signal === undefined ? null : linkSignals([options.signal, closeAbort.signal]);
+    const signal = linked === null ? closeAbort.signal : linked.signal;
+    const streams = this.#snapshotStreams;
+    let work: Promise<void> | null = null;
+    const handle = {
+      close: async () => {
+        streams.delete(handle);
+        closeAbort.abort(new ClientClosedError());
+        await work?.catch(() => undefined);
+      },
+    };
+    streams.add(handle);
+    work = this.track(
+      this.shared.protocol.importSnapshotStream(source, { ...options, signal }).finally(() => {
+        streams.delete(handle);
+        linked?.release();
+      }),
+    );
+    return work;
   }
   close(): Promise<void> {
     if (this.#close !== null) return this.#close;
@@ -765,7 +897,32 @@ export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
         await Promise.allSettled([...this.#liveStores].map((store) => store.close()));
         await Promise.allSettled([...this.#snapshotStreams].map((stream) => stream.close()));
         await Promise.allSettled([...this.shared.cursors].map((cursor) => cursor.close()));
-        await Promise.allSettled([...this.shared.calls]);
+        // Roll back any locally held uncommitted transactions before draining independent calls:
+        // once closing begins, no further COMMIT can run, so rolling them back immediately
+        // releases any held writer turn and lets independent or queued writes finish cleanly
+        // without closing the protocol beneath them or deadlocking.
+        const rollbacks: Array<Promise<unknown>> = [];
+        if (this.shared.protocol.connected) {
+          for (const scope of [...this.#activeTransactions]) {
+            scope.active = false;
+            if (!scope.rolledBack) {
+              scope.rolledBack = true;
+              rollbacks.push(
+                this.shared.protocol
+                  .send({ t: "rollback", session: scope.session, retire: true })
+                  .promise.catch(() => undefined),
+              );
+            }
+          }
+          if (this.shared.protocol.hasOpenDefaultTransaction) {
+            rollbacks.push(
+              this.shared.protocol
+                .send({ t: "rollback", session: 0 })
+                .promise.catch(() => undefined),
+            );
+          }
+        }
+        await Promise.allSettled([...rollbacks, ...this.shared.calls]);
       } finally {
         this.shared.protocol.close();
         await this.#lifecycle.close?.();

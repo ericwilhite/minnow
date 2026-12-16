@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import type { QueryResult } from "@minnowdb/core";
+import type { QueryResult } from "./types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConfirmLayer, ConfirmRequest } from "./confirm.js";
 import { createConsole, rowCap } from "./console.js";

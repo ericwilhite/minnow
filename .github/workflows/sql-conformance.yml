@@ -18,12 +18,13 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
-      - run: npm run test:sql:full
+      - run: pnpm run test:sql:full
 
   simulator:
     name: Long deterministic simulator
@@ -31,12 +32,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
-      - run: npm run test:simulator:full
+      - run: pnpm run test:simulator:full
 
   native-write-large:
     # 20,000-row native trigger writes against PostgreSQL, too slow for a unit shard (about six
@@ -46,12 +48,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
-      - run: npm run test:native-write:large
+      - run: pnpm run test:native-write:large
 
   browser-conformance:
     name: Full browser conformance (${{ matrix.browser }})
@@ -77,10 +80,11 @@ jobs:
             cache_path: ~/Library/Caches/ms-playwright
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
       - name: Resolve Playwright version
         id: playwright
@@ -91,14 +95,14 @@ jobs:
           path: ${{ matrix.cache_path }}
           key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ steps.playwright.outputs.version }}
       - name: Install browser
-        run: npx playwright install ${{ matrix.browser }}
+        run: pnpm exec playwright install ${{ matrix.browser }}
         if: steps.browser.outputs.cache-hit != 'true'
       - name: Install browser system dependencies
-        run: npx playwright install-deps ${{ matrix.browser }}
+        run: pnpm exec playwright install-deps ${{ matrix.browser }}
         if: runner.os == 'Linux'
       # The run number advances the scheduled frontier and is printed in each plan attachment, so
       # every failure can be replayed exactly. Each engine runs that frontier over both real stores.
-      - run: npm run test:browser:conformance -- --project ${{ matrix.browser }}
+      - run: pnpm run test:browser:conformance --project ${{ matrix.browser }}
         env:
           MINNOW_BROWSER_INTERACTION_SEED_BASE: ${{ github.run_number }}
           MINNOW_SEED: ${{ github.run_number }}
@@ -118,18 +122,19 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
+          cache: pnpm
       - run: bash scripts/ci-install.sh
       # Some soaked suites import the built packages (packages/kysely/next imports core/dist), so
       # build them first, as the unit-test jobs do. Without it every scheduled soak since 5fa5fbb5
       # failed at next-native-kysely-live with ERR_MODULE_NOT_FOUND, skipping every suite after it.
-      - run: npm run test:prepare
+      - run: pnpm run test:prepare
       # Merge tests replay every recorded regression seed. This scheduled frontier deliberately
       # tries seeds that are not in that corpus yet across SQL semantics, mutation semantics,
       # differential execution, cross-client simulation, and both compaction state machines.
       # A failure prints the exact suite and seed so it can be committed to regression-seeds.json
       # and replayed on every later change.
-      - run: npm run soak -- --rounds 5
+      - run: pnpm run soak --rounds 5

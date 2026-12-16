@@ -8,7 +8,7 @@ import { Governor } from "../memory/governor.js";
 import { TableScan } from "../exec/table-scan.js";
 import { QueryRuntime } from "../exec/run.js";
 import * as reads from "../page/read-bounds.js";
-import { taskClock } from "../task.js";
+import { YIELD_INTERVAL_MS, taskClock } from "../task.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 // eslint-disable-next-line @typescript-eslint/unbound-method -- receiver supplied at invocation
@@ -95,7 +95,13 @@ it.each(seedsFor("hash-result-progress", [0xb7c3, 0xb7c4]))(
                 small = false;
               const prepare = core.executor.prepare.bind(core.executor);
               try {
-                mocks.push(vi.spyOn(taskClock, "now").mockImplementation(() => ++tick));
+                const tickStep = YIELD_INTERVAL_MS / 4;
+                mocks.push(
+                  vi.spyOn(taskClock, "now").mockImplementation(() => {
+                    tick += tickStep;
+                    return tick;
+                  }),
+                );
                 taskClock.begin();
                 if (legacy)
                   mocks.push(

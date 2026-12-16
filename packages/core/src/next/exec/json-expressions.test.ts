@@ -240,3 +240,73 @@ it.each(seedsFor("next-json-projection", [0xb64c, 0xb64d]))(
   },
   120000,
 );
+
+it("stops delivery without pushing to downstream when aborted during resolveInitPlan", async () => {
+  const INT4: PhysicalType = { kind: "int32", bits: 32 };
+  let held = 0;
+  const arena = new OutputArena(
+    {
+      allocate: (bytes) => {
+        held += bytes;
+        return true;
+      },
+      free: (bytes) => {
+        held -= bytes;
+        expect(held).toBeGreaterThanOrEqual(0);
+      },
+    },
+    32,
+  );
+  const pendingSlots = new Set<number>([0]);
+  const params: { slots: Array<ReturnType<typeof texts>>; pendingInitSlots: Set<number> } = {
+    slots: [],
+    pendingInitSlots: pendingSlots,
+  };
+  const delivered: unknown[] = [];
+  const sink: Operator = {
+    push: (batch) => {
+      const row = batch.selection?.rows[0] ?? 0;
+      delivered.push(batch.columns.map((column) => valueAt(column, row)));
+      return "ready";
+    },
+    ready: () => Promise.resolve(),
+    finish: () => undefined,
+    abort: () => undefined,
+  };
+  let releaseInitPlan!: () => void;
+  let initPlanStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    initPlanStarted = resolve;
+  });
+  const operator = new JsonExpressions(
+    [get, { op: "param", slot: 0, type: TEXT }],
+    {
+      arena,
+      input: [JSON_TYPE],
+      params,
+      resolveInitPlan: async (slot) => {
+        expect(slot).toBe(0);
+        initPlanStarted();
+        await new Promise<void>((resolve) => {
+          releaseInitPlan = resolve;
+        });
+        params.slots = [texts(["resolved"])];
+        pendingSlots.delete(0);
+      },
+    },
+    { bytes: 64 },
+    sink,
+  );
+  const abortError = new Error("aborted while resolving initPlan");
+  operator.push(batchOf([texts([JSON.stringify({ n: "a" })], JSON_TYPE)]));
+  const ready = operator.ready();
+  await started;
+  operator.abort(abortError);
+  releaseInitPlan();
+  await expect(ready).rejects.toBe(abortError);
+  expect(delivered).toEqual([]);
+  await operator.closed;
+  arena.close();
+  expect(held).toBe(0);
+  void INT4;
+});

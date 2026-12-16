@@ -259,8 +259,11 @@ export class FtsPlan {
     const plan = this.plan;
     if (plan.ftsQueries?.length) {
       const queries = plan.ftsQueries;
-      const originalQuerySlot = (slot: number) =>
-        plan.ftsParameters?.find((mapping) => mapping.slot === slot)?.source ?? slot;
+      const ftsSourceBySlot =
+        plan.ftsParameters !== undefined && plan.ftsParameters.length > 0
+          ? new Map(plan.ftsParameters.map((mapping) => [mapping.slot, mapping.source]))
+          : null;
+      const originalQuerySlot = (slot: number) => ftsSourceBySlot?.get(slot) ?? slot;
       const validation: OperatorIdentity = { id: nextPhysicalId(), op: "fts" };
       return Object.assign(
         async (runtime: QueryRuntime, sink: ProgramSink) => {

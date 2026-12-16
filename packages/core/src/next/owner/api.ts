@@ -229,7 +229,7 @@ export interface SqlExecutor {
   /** Opaque preparation. The bounded owner cache may re-plan after eviction or reconnection. */
   prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;
   insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;
-  upsert(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;
+  upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;
   /** Rows carry the primary key plus the columns to set. */
   update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;
   /** Rows carry the primary key columns only. */
@@ -280,6 +280,23 @@ export interface WriteOptions extends CallOptions {
 export interface InsertOptions extends WriteOptions {
   /** `ON CONFLICT DO NOTHING`. */
   readonly ignoreConflicts?: boolean;
+}
+
+export type UpsertConflictOperator = "=" | "<>" | "<" | "<=" | ">" | ">=" | "is" | "is not";
+
+export interface UpsertConflictWhere {
+  readonly column: string;
+  readonly operator: UpsertConflictOperator;
+  readonly value: Param;
+}
+
+export interface UpsertOptions extends WriteOptions {
+  /**
+   * Conditional guard evaluated against the existing stored row on primary-key conflict
+   * (`ON CONFLICT DO UPDATE SET ... WHERE target."column" <operator> $value`).
+   * Non-conflicting rows still insert; conflicting rows failing the guard are left unchanged.
+   */
+  readonly conflictWhere?: UpsertConflictWhere;
 }
 
 export interface TransactionOptions extends CallOptions {
@@ -351,6 +368,8 @@ export interface ClientOptions {
 
 export interface MinnowClient extends SqlExecutor, SnapshotApi {
   readonly status: ClientStatus;
+  /** Subscribes to status transitions (`connecting`, `ready`, `reconnecting`, `unresponsive`, `superseded`, `closed`). */
+  onStatusChange?(listener: (status: ClientStatus) => void): () => void;
   /** Resolves when connected to an owner (electing this page if needed). */
   ready(): Promise<void>;
   /** Commits when `body` resolves, rolls back when it rejects. Pins one snapshot throughout. */

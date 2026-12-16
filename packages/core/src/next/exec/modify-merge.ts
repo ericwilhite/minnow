@@ -8,7 +8,12 @@ import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Vector } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
-import { compileExpr, DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
+import {
+  compileExpr,
+  DeferredInitPlanError,
+  PendingSequenceError,
+  type CompileContext,
+} from "./kernels/compile.js";
 import {
   ExpressionMemoryError,
   flatOf,
@@ -122,6 +127,7 @@ export class MergeWriter implements Operator {
   readonly #assignedStores = new Map<number, ColumnStore>();
   readonly #locator: ReturnType<CompileContext["arena"]["flat"]>;
   readonly #kernels: MergeExpressions;
+  readonly #sequenceAttempt = { value: 0 };
   readonly #rowHost: RowExpressionHost | undefined;
   readonly #columnIds: readonly number[];
   readonly #columnPositions = new Map<number, number>();
@@ -154,7 +160,10 @@ export class MergeWriter implements Operator {
     });
     this.#rowHost = rowHost;
     this.#hooks = mergeHooksFor(statement);
-    this.#kernels = new MergeExpressions(rel, context);
+    this.#kernels = new MergeExpressions(rel, {
+      ...context,
+      sequenceAttempt: this.#sequenceAttempt,
+    });
     for (const [index, action] of this.#kernels.actions.entries()) {
       if (action.kind === "update") {
         this.#updates.set(
@@ -185,6 +194,7 @@ export class MergeWriter implements Operator {
   }
 
   async #evalCondition(kernel: Compiled, batch: Batch): Promise<boolean> {
+    this.#sequenceAttempt.value += 1;
     const guard = retryGuard("merge condition");
     let need = 0;
     for (;;) {
@@ -200,6 +210,10 @@ export class MergeWriter implements Operator {
         this.context.arena.retireVarlen();
         if (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) {
           await this.context.resolveInitPlan(error.slot);
+          continue;
+        }
+        if (error instanceof PendingSequenceError) {
+          await error.wait;
           continue;
         }
         if (!(error instanceof ExpressionMemoryError)) throw error;
@@ -219,6 +233,7 @@ export class MergeWriter implements Operator {
     const baseWidth = row.length;
     const values: Vector[] = [...row, ...action.values.map(() => this.#locator.vector)];
     const evalBatch: Batch = { length: 1, selection: null, columns: values };
+    this.#sequenceAttempt.value += 1;
     const guard = retryGuard("merge values");
     let need = 0;
     for (;;) {
@@ -234,6 +249,10 @@ export class MergeWriter implements Operator {
         this.context.arena.retireVarlen();
         if (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) {
           await this.context.resolveInitPlan(error.slot);
+          continue;
+        }
+        if (error instanceof PendingSequenceError) {
+          await error.wait;
           continue;
         }
         if (!(error instanceof ExpressionMemoryError)) throw error;

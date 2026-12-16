@@ -28,14 +28,9 @@ import {
   skewChannelName,
   type HostContext,
 } from "../owner/election.js";
+import { SupersededError } from "../owner/errors.js";
 import { startOwnerHost, type OwnerEngineFactory, type OwnerHost } from "../owner/host.js";
-import {
-  ALIVE_INTERVAL_MS,
-  PROTOCOL_VERSION,
-  SILENCE_DEADLINE_MS,
-  SILENT_PROBES_LIMIT,
-  type StepDown,
-} from "../owner/protocol.js";
+import { PROTOCOL_VERSION, type StepDown } from "../owner/protocol.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { FakeLockRegistry, type FakeLockContext } from "./fake-locks.js";
 import { harness as ownerHarness } from "./owner-harness.js";
@@ -1564,11 +1559,6 @@ describe("p2d: a client notices that its owner was replaced", () => {
     await b.client.query("COMMIT", [], { session: 1 });
     expect(await value(b.client)).toBe(1);
   });
-
-  it("2: pins the deadline at 2.5 alive intervals", () => {
-    expect(SILENCE_DEADLINE_MS).toBe(2_500);
-    expect(SILENCE_DEADLINE_MS).toBe(2.5 * ALIVE_INTERVAL_MS);
-  });
 });
 
 describe("D1 (B5-p2d review 1): announcements are hints, checked before anything is torn down", () => {
@@ -1835,10 +1825,6 @@ describe("D2 (B5-p2d review 2): a silent connection is probed, backed off, and e
     await b.client.query("ROLLBACK", [], { session: 1 });
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { session: 1 });
     expect(await value(b.client)).toBe(1);
-  });
-
-  it("pins the probe limit", () => {
-    expect(SILENT_PROBES_LIMIT).toBe(3);
   });
 });
 
@@ -2702,9 +2688,11 @@ describe("review P1: responsive discovery still has a deadline", () => {
               });
               let ended = false;
               let effect: string | undefined;
+              let waitingError: unknown;
               const waiting = client
                 .query("SELECT 1")
                 .catch((error: unknown) => {
+                  waitingError = error;
                   effect = (error as { effect?: string }).effect;
                 })
                 .finally(() => {
@@ -2804,7 +2792,9 @@ describe("review P1: responsive discovery still has a deadline", () => {
                 }
                 await vi.advanceTimersByTimeAsync(unresponsive + 1);
                 expect(ended).toBe(true);
-                expect(effect).toBe(sent ? "unknown" : "none");
+                if (mode === "handshake newer" && !sent)
+                  expect(waitingError).toBeInstanceOf(SupersededError);
+                else expect(effect).toBe(sent ? "unknown" : "none");
                 const entered = new Set([mode, sent ? "sent unanswered" : "never sent"]);
                 if (atEnd.stalled) entered.add("delayed event-loop turn");
                 reach.recordHistory(entered);

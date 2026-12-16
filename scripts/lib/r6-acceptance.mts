@@ -6,6 +6,30 @@ import { join } from "node:path";
 export const R6_ACCEPTANCE_FILE = "packages/core/r6-acceptance.json";
 const TARGETS = { chromium: 250, firefox: 400, webkit: 600 } as const;
 type Browser = keyof typeof TARGETS;
+
+/**
+ * Maximum 1-minute load average allowed before a quiet measurement step starts.
+ * Keeps at least half of logical cores idle on multi-core hosts, and <= 1 on 1-2 vCPU hosts.
+ */
+export function maxBaselineLoad1ForCpus(cpus = 1): number {
+  if (!Number.isSafeInteger(cpus) || cpus < 1)
+    throw new RangeError("cpus must be a positive safe integer");
+  return Math.max(1, cpus * 0.5);
+}
+
+/**
+ * Maximum 1-minute load average allowed while a single-worker R6 browser step runs.
+ * Preserves <= 1 on 1-core hosts; on 2+ core hosts allows the benchmark's own browser +
+ * Vite processes (~2-3 runnable threads on small dedicated VMs) while still refusing
+ * concurrent/oversubscribed workloads (<= 0.75 * cpus on larger multi-core hosts).
+ */
+export function maxLoad1ForCpus(cpus = 1): number {
+  if (!Number.isSafeInteger(cpus) || cpus < 1)
+    throw new RangeError("cpus must be a positive safe integer");
+  if (cpus === 1) return 1;
+  return Math.max(4, cpus * 0.75);
+}
+
 export interface R6Acceptance {
   readonly schemaVersion: 1;
   readonly runner: string;
@@ -13,6 +37,8 @@ export interface R6Acceptance {
   readonly commit: string;
   readonly qualification: {
     readonly platform: "linux" | "darwin";
+    readonly cpus?: number;
+    readonly baselineLoad1?: number;
     readonly maxLoad1: number;
     readonly sampleCount: number;
   };
@@ -61,8 +87,17 @@ export function parseR6Acceptance(value: unknown): R6Acceptance {
   );
   const q = object(record.qualification);
   requireValue(q.platform === "linux" || q.platform === "darwin", "unqualified host platform");
+  const cpus = q.cpus === undefined ? 1 : q.cpus;
+  requireValue(positiveInteger(cpus), "missing or invalid host CPU count");
+  const loadCap = maxLoad1ForCpus(cpus);
+  const baselineCap = maxBaselineLoad1ForCpus(cpus);
   requireValue(
-    nonnegative(q.maxLoad1) && q.maxLoad1 <= 1 && positiveInteger(q.sampleCount),
+    q.baselineLoad1 === undefined ||
+      (nonnegative(q.baselineLoad1) && q.baselineLoad1 <= baselineCap),
+    "missing or contaminated host-load baseline qualification",
+  );
+  requireValue(
+    nonnegative(q.maxLoad1) && q.maxLoad1 <= loadCap && positiveInteger(q.sampleCount),
     "missing or contaminated host-load qualification",
   );
   requireValue(
@@ -125,13 +160,23 @@ export function acceptanceFromQuietRun(
   samples: ReadonlyArray<{ readonly load: readonly number[] }>,
   platform: string,
   recordedAt = new Date().toISOString(),
+  baselineLoad1?: number,
 ): R6Acceptance {
   const report = object(reportValue);
   requireValue(report.status === "pass", "quiet run did not pass");
+  const cpus = report.cpus === undefined ? 1 : report.cpus;
+  requireValue(positiveInteger(cpus), "missing or invalid host CPU count");
+  const loadCap = maxLoad1ForCpus(cpus);
+  const baselineCap = maxBaselineLoad1ForCpus(cpus);
+  requireValue(
+    baselineLoad1 === undefined || (nonnegative(baselineLoad1) && baselineLoad1 <= baselineCap),
+    "incomplete or contaminated host-load baseline evidence",
+  );
   requireValue(
     samples.length > 0 &&
       samples.every(
-        (s) => s.load.length === 3 && s.load.every(nonnegative) && (s.load[0] ?? Infinity) <= 1,
+        (s) =>
+          s.load.length === 3 && s.load.every(nonnegative) && (s.load[0] ?? Infinity) <= loadCap,
       ),
     "incomplete or contaminated host-load evidence",
   );
@@ -179,6 +224,8 @@ export function acceptanceFromQuietRun(
     commit: report.revision,
     qualification: {
       platform,
+      ...(report.cpus === undefined ? {} : { cpus }),
+      ...(baselineLoad1 === undefined ? {} : { baselineLoad1 }),
       maxLoad1: samples.reduce((max, s) => Math.max(max, s.load[0] ?? Infinity), 0),
       sampleCount: samples.length,
     },

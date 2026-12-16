@@ -1,6 +1,6 @@
-import { IndexedDbBlockStore, OpfsBlockStore } from "@minnowdb/core/storage";
-import { deleteOpfsDatabase } from "@minnowdb/core/storage/opfs";
-import { runFaultSweep, type FaultSweepStore } from "../dist/testing/fault-sweep.js";
+import { IndexedDbBlockStore, OpfsBlockStore } from "../src/storage/index.js";
+import { deleteOpfsDatabase } from "../src/storage/opfs/index.js";
+import { runFaultSweep, type FaultSweepStore } from "../src/testing/fault-sweep.js";
 
 self.addEventListener("message", (event: MessageEvent<"indexeddb" | "opfs">) => {
   void runFaultSweep(async (): Promise<FaultSweepStore> => {

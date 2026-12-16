@@ -1,6 +1,6 @@
-import { column, schema, table } from "@minnowdb/core";
-import type { KeyChange } from "@minnowdb/core/live";
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { column, schema, table } from "../src/index.js";
+import type { KeyChange } from "../src/engine/live.js";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
 
 /** The complete offline-identity flow over the published worker and durable adapters. */
 export async function runOfflineIdentity(kind: "indexeddb" | "opfs") {
@@ -24,7 +24,7 @@ export async function runOfflineIdentity(kind: "indexeddb" | "opfs") {
   ]);
   const open = () =>
     new MinnowDatabaseClient(
-      new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" }),
+      new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
       { store },
     );
   const client = open();

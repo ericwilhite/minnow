@@ -1,4 +1,4 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { describe, expect, it } from "vitest";
 import { describeValue, formatForInput } from "../values.js";
 import { rowToJson, toCsv, toInsertSql, toJson } from "./serialize.js";
@@ -90,7 +90,7 @@ describe("toInsertSql", () => {
         [{ id: 1, when: new Date(0), "x y": "it's" }],
       ),
     ).toBe(
-      `INSERT INTO "odd names" (id, when, "x y") VALUES (1, TIMESTAMP '1970-01-01T00:00:00.000Z', 'it''s');`,
+      `INSERT INTO "odd names" (id, "when", "x y") VALUES (1, TIMESTAMP '1970-01-01T00:00:00.000Z', 'it''s');`,
     );
     expect(toInsertSql("t", ["a"], [{ a: null }, { a: false }])).toBe(
       "INSERT INTO t (a) VALUES (NULL);\nINSERT INTO t (a) VALUES (FALSE);",
@@ -99,7 +99,7 @@ describe("toInsertSql", () => {
 
   it("emits exact integer, BYTEA hex, and ARRAY literals for 1.0 values", () => {
     expect(toInsertSql("events", nextColumns, [nextRow])).toBe(
-      "INSERT INTO events (big, neg, bin, emptyBin, arr, emptyArr) VALUES (9007199254740993, -9223372036854775808, '\\x000fdeadbeef'::bytea, '\\x'::bytea, ARRAY[ARRAY[1, 9007199254740993], ARRAY[NULL, '\\xdead'::bytea], ARRAY['it''s', TRUE]], '{}');",
+      `INSERT INTO events (big, neg, bin, "emptyBin", arr, "emptyArr") VALUES (9007199254740993, -9223372036854775808, '\\x000fdeadbeef', '\\x', ARRAY[ARRAY[1, 9007199254740993], ARRAY[NULL, '\\xdead'], ARRAY['it''s', TRUE]], '{}');`,
     );
   });
 });

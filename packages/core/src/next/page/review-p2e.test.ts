@@ -11,7 +11,7 @@ import type { BlobRef, CacheMemory } from "../storage/extents.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { ENTRY_OVERHEAD } from "../storage/page-cache.js";
 import { countingBudget, countingMemory, openOver } from "../storage/space-test-support.js";
-import { CachedBytesWrittenError, VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
+import { CachedBytesWrittenError } from "../storage/verify-cached.js";
 import { UNLIMITED } from "./memory-extents.js";
 import { compilePredicate } from "./predicate.js";
 import {
@@ -164,10 +164,6 @@ describe("review B2-p2e #1: descriptors are charged continuously, pinned or not"
 });
 
 describe("review B2-p2e #2: a consumer that writes into cached bytes fails loudly in tests", () => {
-  it("is on in every suite", () => {
-    expect(VERIFY_CACHED_BYTES).toBe(true);
-  });
-
   it("refuses a written lease at its release, on the space's page cache", async () => {
     const { space, budget, refs } = await table(countingMemory(Number.POSITIVE_INFINITY));
     const lease = await space.read(refs.slice(0, 1), { budget });

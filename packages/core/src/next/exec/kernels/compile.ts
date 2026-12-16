@@ -18,15 +18,18 @@ import { compileCalendarAdd } from "./calendar-add.js";
 import type { ScalarExpr } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
 import type { MaybePromise } from "../../access/key-index.js";
+import { SequenceExhaustedError, type SequenceAccess } from "../../access/write-path.js";
 import { samePhysicalType } from "../../types.js";
 import {
   allocateFlat,
   type Batch,
   type FlatVector,
+  type Int64Values,
   type Selection,
   type Vector,
 } from "../../vector/vector.js";
 import { UnsupportedPlanError } from "../errors.js";
+import type { SequenceSession } from "../executor.js";
 import { compileArithmetic, compileNegate, type ArithOp } from "./arith.js";
 import { bindCall } from "./bindings.js";
 import { compileCase, compileCoalesce } from "./case.js";
@@ -60,6 +63,14 @@ export class DeferredInitPlanError extends Error {
   }
 }
 
+/** Raised by `nextval` when a sequence block reservation waits for log queue drain. */
+export class PendingSequenceError extends Error {
+  constructor(readonly wait: Promise<void>) {
+    super("Pending sequence reservation");
+    this.name = "PendingSequenceError";
+  }
+}
+
 export interface CompileContext {
   /** The execution owns every helper operator's cancellation and pending borrow fence,
    * including sort/join keys and recursive steps, not only top-level relational stages. */
@@ -75,6 +86,54 @@ export interface CompileContext {
   readonly resolveCall?: CallResolver;
   /** Resolves a lazily scheduled initPlan parameter slot on first evaluation. */
   readonly resolveInitPlan?: (slot: number) => Promise<void>;
+  /** Sequence allocator for `nextval` (owner wires read-only guard on query-only paths). */
+  readonly sequences?: SequenceAccess | null;
+  /** Session state for `currval` and recording `nextval` results. */
+  readonly sequenceSession?: SequenceSession | null;
+  /** Records the durability LSN of any reserved sequence block on the current execution. */
+  readonly recordSequenceLsn?: (lsn: number) => void;
+  /** Monotonic per-batch/per-row attempt id so async retries never double-advance completed sequence calls. */
+  readonly sequenceAttempt?: { value: number };
+  /** True only during `measureCompilerBuffers()` sizing probes. */
+  readonly measuring?: boolean;
+}
+
+function walkSequenceCalls(expr: ScalarExpr, counts: { total: number; nextval: number }): void {
+  if (expr.op === "call" && (expr.fn === "nextval" || expr.fn === "currval")) {
+    counts.total += 1;
+    if (expr.fn === "nextval") counts.nextval += 1;
+  }
+  for (const value of Object.values(expr)) {
+    if (value === null || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item === null || typeof item !== "object") continue;
+        if ("op" in item) walkSequenceCalls(item as ScalarExpr, counts);
+        else if ("when" in item && "then" in item) {
+          walkSequenceCalls((item as { when: ScalarExpr }).when, counts);
+          walkSequenceCalls((item as { then: ScalarExpr }).then, counts);
+        }
+      }
+    } else if ("op" in value) {
+      walkSequenceCalls(value as ScalarExpr, counts);
+    }
+  }
+}
+
+/** Counts `nextval` / `currval` calls across one or more scalar expressions. */
+export function countSequenceCalls(exprs: ScalarExpr | readonly ScalarExpr[]): number {
+  const counts = { total: 0, nextval: 0 };
+  if ("op" in exprs) walkSequenceCalls(exprs, counts);
+  else for (const expr of exprs) walkSequenceCalls(expr, counts);
+  return counts.total;
+}
+
+/** Returns true if any expression calls `nextval`. */
+export function hasNextvalCall(exprs: ScalarExpr | readonly ScalarExpr[]): boolean {
+  const counts = { total: 0, nextval: 0 };
+  if ("op" in exprs) walkSequenceCalls(exprs, counts);
+  else for (const expr of exprs) walkSequenceCalls(expr, counts);
+  return counts.nextval > 0;
 }
 
 export type CallResolver = (
@@ -200,6 +259,249 @@ function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Co
   throw new TypeError(`Unknown volatile kernel ${fn}`);
 }
 
+function sequenceIdAt(vector: Vector, row: number): number | null {
+  let flat: FlatVector;
+  let slot: number;
+  if (vector.form === "flat") {
+    flat = vector;
+    slot = row;
+  } else if (vector.form === "constant") {
+    flat = vector.value;
+    slot = 0;
+  } else {
+    if (vector.validity !== null && ((vector.validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0)
+      return null;
+    flat = vector.dictionary;
+    slot = vector.codes[row] ?? 0;
+  }
+  if (flat.validity !== null && ((flat.validity[slot >>> 5] ?? 0) & (1 << (slot & 31))) === 0)
+    return null;
+  if (flat.data.layout === "int64") {
+    const vals = flat.data.values;
+    return vals.repr === "safe" ? (vals.values[slot] ?? 0) : Number(vals.values[slot] ?? 0n);
+  }
+  if (flat.data.layout === "i32") return flat.data.values[slot] ?? 0;
+  throw new TypeError(`Sequence id must be integer, got ${flat.data.layout}`);
+}
+
+function makeInt64Output(arena: OutputArena): {
+  vector: FlatVector;
+  validity: Uint32Array;
+  values: { repr: "int64"; values: BigInt64Array };
+} {
+  const out = arena.flat({ kind: "int64" });
+  const existing = (out.vector.data as { layout: "int64"; values: Int64Values }).values;
+  if (existing.repr === "int64") {
+    return { vector: out.vector, validity: out.validity, values: existing };
+  }
+  const values = { repr: "int64" as const, values: new BigInt64Array(arena.capacity) };
+  (out.vector as { data: unknown }).data = { layout: "int64" as const, values };
+  return { vector: out.vector, validity: out.validity, values };
+}
+
+function compileSequence(
+  fn: string,
+  type: PhysicalType,
+  args: readonly Compiled[],
+  context: CompileContext,
+): Compiled {
+  const arg = args[0];
+  if (arg === undefined) throw new TypeError(`${fn} takes one sequence id argument`);
+  const sequences = context.sequences ?? null;
+  const session = context.sequenceSession ?? null;
+  if (!context.measuring && (sequences === null || session === null)) {
+    throw new UnsupportedPlanError(`${fn}(int8): sequences (come with DML)`, {
+      construct: "function",
+    });
+  }
+  const out = makeInt64Output(context.arena);
+  const outValues = out.values;
+  const scratch = fn === "nextval" ? makeInt64Output(context.arena) : null;
+  const scratchValues = scratch === null ? null : scratch.values;
+  const recordLsn = context.recordSequenceLsn;
+  const attemptRef = context.sequenceAttempt;
+  let completedAttempt = -1;
+  let completedHasNull = false;
+  let pending: {
+    readonly count: number;
+    readonly direct: boolean;
+    readonly hasNull: boolean;
+  } | null = null;
+  return {
+    type,
+    evaluate(batch, rows) {
+      if (sequences === null || session === null) {
+        throw new UnsupportedPlanError(`${fn}(int8): sequences (come with DML)`, {
+          construct: "function",
+        });
+      }
+      const count = rows === null ? batch.length : rows.count;
+      out.vector.length = batch.length;
+      if (count === 0) {
+        out.vector.validity = null;
+        return out.vector;
+      }
+      if (attemptRef?.value === completedAttempt) {
+        out.vector.validity = completedHasNull ? out.validity : null;
+        return out.vector;
+      }
+      if (pending !== null) {
+        const ready = pending;
+        pending = null;
+        if (!ready.direct && rows !== null && scratchValues !== null) {
+          const target = outValues.values;
+          const src = scratchValues.values;
+          const indices = rows.rows;
+          for (let k = 0; k < ready.count; k++) target[indices[k] ?? 0] = src[k] ?? 0n;
+        }
+        if (attemptRef !== undefined) {
+          completedAttempt = attemptRef.value;
+          completedHasNull = ready.hasNull;
+        }
+        out.vector.validity = ready.hasNull ? out.validity : null;
+        return out.vector;
+      }
+      const idVec = arg.evaluate(batch, rows);
+      if (fn === "currval") {
+        const target = outValues.values;
+        let hasNull = false;
+        out.validity.fill(0);
+        for (let k = 0; k < count; k++) {
+          const i = rows === null ? k : (rows.rows[k] ?? 0);
+          const id = sequenceIdAt(idVec, i);
+          if (id === null) {
+            hasNull = true;
+            continue;
+          }
+          target[i] = session.current(id);
+          out.validity[i >>> 5] = (out.validity[i >>> 5] ?? 0) | (1 << (i & 31));
+        }
+        if (attemptRef !== undefined) {
+          completedAttempt = attemptRef.value;
+          completedHasNull = hasNull;
+        }
+        out.vector.validity = hasNull ? out.validity : null;
+        return out.vector;
+      }
+      if (fn !== "nextval") throw new TypeError(`Unknown sequence kernel ${fn}`);
+      // Fast path: constant or single-sequence id across all active rows.
+      const firstRow = rows === null ? 0 : (rows.rows[0] ?? 0);
+      const firstId = sequenceIdAt(idVec, firstRow);
+      let uniform = firstId !== null;
+      if (uniform && idVec.form !== "constant") {
+        for (let k = 1; k < count; k++) {
+          const i = rows === null ? k : (rows.rows[k] ?? 0);
+          if (sequenceIdAt(idVec, i) !== firstId) {
+            uniform = false;
+            break;
+          }
+        }
+      }
+      if (uniform && firstId !== null) {
+        const direct = rows === null;
+        const buf = direct || scratchValues === null ? outValues : scratchValues;
+        let exhaustedMidBatch = false;
+        let res: MaybePromise<number> | undefined;
+        try {
+          res = sequences.next(firstId, count, buf, 0);
+        } catch (error) {
+          if (count > 1 && error instanceof SequenceExhaustedError) {
+            // Bulk reservation is all-or-nothing; fall back to row-by-row so values up to
+            // MAXVALUE/MINVALUE are consumed before raising 2200H, matching PostgreSQL.
+            exhaustedMidBatch = true;
+          } else {
+            throw error;
+          }
+        }
+        if (!exhaustedMidBatch && res !== undefined) {
+          if (res instanceof Promise) {
+            const wait = res.then(
+              (lsn) => {
+                recordLsn?.(lsn);
+                session.record(firstId, buf.values[count - 1] ?? 0n);
+                pending = { count, direct, hasNull: false };
+              },
+              async (error: unknown) => {
+                if (count > 1 && error instanceof SequenceExhaustedError) {
+                  const target = outValues.values;
+                  for (let m = 0; m < count; m++) {
+                    const rowIdx = rows === null ? m : (rows.rows[m] ?? 0);
+                    const nextLsn = await sequences.next(firstId, 1, outValues, rowIdx);
+                    recordLsn?.(nextLsn);
+                    session.record(firstId, target[rowIdx] ?? 0n);
+                  }
+                  pending = { count, direct: true, hasNull: false };
+                  return;
+                }
+                throw error;
+              },
+            );
+            throw new PendingSequenceError(wait);
+          }
+          recordLsn?.(res);
+          session.record(firstId, buf.values[count - 1] ?? 0n);
+          if (!direct) {
+            const target = outValues.values;
+            const src = buf.values;
+            const indices = rows.rows;
+            for (let k = 0; k < count; k++) target[indices[k] ?? 0] = src[k] ?? 0n;
+          }
+          if (attemptRef !== undefined) {
+            completedAttempt = attemptRef.value;
+            completedHasNull = false;
+          }
+          out.vector.validity = null;
+          return out.vector;
+        }
+      }
+      // General path: mixed sequence ids, NULLs, or mid-batch exhaustion.
+      const target = outValues.values;
+      let hasNull = false;
+      out.validity.fill(0);
+      for (let k = 0; k < count; k++) {
+        const i = rows === null ? k : (rows.rows[k] ?? 0);
+        const id = sequenceIdAt(idVec, i);
+        if (id === null) {
+          hasNull = true;
+          continue;
+        }
+        const res = sequences.next(id, 1, outValues, i);
+        if (res instanceof Promise) {
+          const wait = (async () => {
+            const firstLsn = await res;
+            recordLsn?.(firstLsn);
+            session.record(id, target[i] ?? 0n);
+            out.validity[i >>> 5] = (out.validity[i >>> 5] ?? 0) | (1 << (i & 31));
+            for (let m = k + 1; m < count; m++) {
+              const rowIdx = rows === null ? m : (rows.rows[m] ?? 0);
+              const nextId = sequenceIdAt(idVec, rowIdx);
+              if (nextId === null) {
+                hasNull = true;
+                continue;
+              }
+              const nextLsn = await sequences.next(nextId, 1, outValues, rowIdx);
+              recordLsn?.(nextLsn);
+              session.record(nextId, target[rowIdx] ?? 0n);
+              out.validity[rowIdx >>> 5] = (out.validity[rowIdx >>> 5] ?? 0) | (1 << (rowIdx & 31));
+            }
+            pending = { count, direct: true, hasNull };
+          })();
+          throw new PendingSequenceError(wait);
+        }
+        recordLsn?.(res);
+        session.record(id, target[i] ?? 0n);
+        out.validity[i >>> 5] = (out.validity[i >>> 5] ?? 0) | (1 << (i & 31));
+      }
+      if (attemptRef !== undefined) {
+        completedAttempt = attemptRef.value;
+        completedHasNull = hasNull;
+      }
+      out.vector.validity = hasNull ? out.validity : null;
+      return out.vector;
+    },
+  };
+}
+
 export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled {
   const { arena } = context;
   const sub = (child: ScalarExpr) => compileExpr(child, context);
@@ -319,6 +621,8 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       return compileTemporalFunction(expr.fn, expr.type, args, arena);
     case "volatile":
       return compileVolatile(expr.fn, expr.type, arena);
+    case "sequence":
+      return compileSequence(expr.fn, expr.type, args, context);
     case "math":
       return compileMath(expr.fn, expr.type, args, arena);
     case "text":

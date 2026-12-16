@@ -1,5 +1,5 @@
 // Page side of index-takeover.spec.ts: one engine per tab, in its own dedicated worker.
-import { rehydrateError, type SerializedError } from "@minnowdb/core/worker-protocol";
+import { rehydrateError, type SerializedError } from "../src/worker-protocol/index.js";
 
 interface Reply {
   id?: number;

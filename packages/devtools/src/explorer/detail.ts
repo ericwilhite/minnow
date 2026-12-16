@@ -1,7 +1,7 @@
 import { parseJson } from "@minnowdb/core/json";
-import type { QueryRow, QueryValue } from "@minnowdb/core";
+import type { QueryRow, QueryValue } from "../types.js";
 import { button, el, iconButton, icons } from "../dom.js";
-import { dateIsoString } from "../date-value.js";
+import { dateIsoString, dateMilliseconds } from "../date-value.js";
 import { rowToJson, toInsertSql } from "../results/serialize.js";
 import { byteaHex, formatArrayValue } from "../values.js";
 import { foreignKeyFor, type ForeignKeyInfo, type TableInfo } from "./catalog.js";
@@ -25,7 +25,8 @@ export interface RowDetailDeps {
 export function detailText(value: QueryValue): string {
   const raw: unknown = value;
   if (raw === null || raw === undefined) return "NULL";
-  if (raw instanceof Date) return dateIsoString(raw);
+  if (raw instanceof Date)
+    return Number.isFinite(dateMilliseconds(raw)) ? dateIsoString(raw) : "Invalid Date";
   if (raw instanceof Uint8Array) return byteaHex(raw);
   if (Array.isArray(raw)) return formatArrayValue(raw);
   if (typeof raw === "bigint") return raw.toString();

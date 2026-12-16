@@ -51,6 +51,22 @@ describe("splitStatements", () => {
   it("runs an unterminated quote to the end rather than splitting inside it", () => {
     expect(texts("SELECT 'open; SELECT 2")).toEqual(["SELECT 'open; SELECT 2"]);
   });
+
+  it("handles PostgreSQL dollar-quoted strings and E'...' backslash-escaped strings", () => {
+    expect(texts("SELECT $$a;b$$; SELECT 2")).toEqual(["SELECT $$a;b$$", "SELECT 2"]);
+    expect(texts("SELECT $tag$a; $$still inside$$; b$tag$; SELECT 2")).toEqual([
+      "SELECT $tag$a; $$still inside$$; b$tag$",
+      "SELECT 2",
+    ]);
+    expect(texts("SELECT $1 + $2; SELECT 3")).toEqual(["SELECT $1 + $2", "SELECT 3"]);
+    expect(texts("SELECT E'a\\';b'; SELECT e'x\\\\'; SELECT 2")).toEqual([
+      "SELECT E'a\\';b'",
+      "SELECT e'x\\\\'",
+      "SELECT 2",
+    ]);
+    expect(texts("SELECT E'it''s; ok'; SELECT 2")).toEqual(["SELECT E'it''s; ok'", "SELECT 2"]);
+    expect(texts("SELECT $$unterminated; SELECT 2")).toEqual(["SELECT $$unterminated; SELECT 2"]);
+  });
 });
 
 describe("withAppendedClause", () => {

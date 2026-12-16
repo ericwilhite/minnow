@@ -4,9 +4,74 @@ description: Release notes, migration steps, and storage compatibility for every
 ---
 
 Release notes are listed newest first. Each entry names the packages published from that release
-commit; an omitted package did not change. Minnow is still in 0.x, so read an entry's migration
-notes before changing a pinned version. The [versioning guide](/docs/reference/versioning) explains the
-compatibility policy and release process.
+commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
+for the semver and stored-format compatibility policy.
+
+## 1.0.0-beta.1 — December 15, 2026
+
+Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.1`,
+`@minnowdb/kysely@1.0.0-beta.1`, `@minnowdb/react@1.0.0-beta.1`,
+`@minnowdb/devtools@1.0.0-beta.1`, `@minnowdb/export@1.0.0-beta.1`.
+
+Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` stays on `0.x` until
+`1.0.0` GA).
+
+- **New 1.0 columnar engine & unified extent-space storage:** Replaces the 0.x block-store engine
+  with a single elected owner worker + SharedWorker broker, WAL + dual checksummed root and
+  log-header slots across OPFS (default) and IndexedDB (automatic fallback), lock-free MVCC
+  concurrent reads across and within tabs, automatic failover with an on-disk exactly-once request
+  ledger, and a single `memoryLimitBytes` governor (128 MiB default) with automatic disk spilling
+  for sorts, joins, aggregates, and windows.
+- **Expanded PostgreSQL 18.3 SQL parity (336 supported matrix forms, 59 explicitly unsupported):**
+  Added full `MERGE INTO`, `TRUNCATE TABLE`, `CREATE TABLE ... AS SELECT`, transactional DDL,
+  `ALTER TABLE ... ALTER COLUMN`, keyless SQL `UPDATE`/`DELETE`, `VARCHAR(n)` length enforcement,
+  POSIX regex & `SIMILAR TO`, SQL/JSON 2023 (`JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`,
+  `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`), arrays with 1-based subscripts,
+  `||` concatenation, O(1) `= ANY($1)` / `> ALL($1)` with dynamic index lookups (`keyLookup`) on
+  parameterized `col = ANY($1)` predicates over primary-key and secondary indexes, `GROUPING SETS`
+  / `ROLLUP` / `CUBE`, general recursive CTEs, ordered-set aggregates, `SERIAL` / `IDENTITY` /
+  `nextval` / `currval` sequences (including `ALTER TABLE … ADD COLUMN` on empty tables; non-empty
+  tables return `0A000`), consistent PostgreSQL lowercase folding for unquoted SQL identifiers
+  across DDL and DML (quoted identifiers match exact case — double-quote mixed-case Schema DSL
+  identifiers in raw SQL), and PostgreSQL-verified math, text, cast, and temporal/timezone
+  functions.
+- **Stored-format reset & beta notice (breaking):** 1.0 starts a new stored-format chain. Opening a
+  0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`)
+  without mutating the 0.x store. During the 1.0 beta, the stored format may still change between
+  beta builds; automatic on-open upgrades lock in starting with `1.0.0` GA.
+- **Columnar-first `Result` & exact JS types (breaking):** `query()` / `execute()` take positional
+  `params` as the second argument and return `Result` (`.rows()`, `.tuples()`, `.column()`).
+  `BIGINT` returns `bigint` (`COUNT(*)` returns `number`), `TIMESTAMP`/`TIMESTAMPTZ` returns
+  microsecond ISO 8601 `string`, `BYTEA` (declared via `column.bytea()` in the schema DSL) returns
+  `Uint8Array`, and SQL arrays return JS arrays.
+- **Direct batch CRUD, triggers, integrity, deletion & snapshots:** Added vectorized `insert` /
+  `upsert` / `update` / `delete` batch methods with `ColumnarInput` and guarded
+  `upsert(..., { conflictWhere })`, single-pass circular foreign-key creation and multi-table
+  co-flushing in `migrate()`, correlated `WHERE` subquery decorrelation in `UPDATE` and `DELETE`,
+  constant-prefix `LIKE` index range pushdown, synchronous fast-path `JSONB` field extraction,
+  inline `BEGIN ... END` row triggers with PostgreSQL `AFTER` - FK ordering, live `checkIntegrity()`
+  (storage audit + streaming checksum verification of all live table data blobs + logical index
+  verification), single-root corruption refusal without WAL wipe, online atomic `reindex()`,
+  `memoryStats()`, `storageStats()`, wire-serialized `migrate()`, `onStatusChange()` client status
+  subscriptions, `classifyError()`, `SupersededError` delivery (including active live queries),
+  `StoreLockedError` (including `deleteDatabase()` while open), optional IndexedDB
+  `durability: "relaxed"`, `ensureOriginPersistence` (`@minnowdb/core/storage/persistence`),
+  streaming portable snapshots (`exportSnapshot`/`importSnapshot` with Safari `ReadableStream`
+  `getReader()` support + O(1) `readSnapshotSummary()`), and lock-coordinated 1.0 storage helpers
+  (`listDatabases`, `deleteDatabase`, `deleteLegacyDatabase`, `deleteOpfsDatabase`,
+  `deleteIndexedDbDatabase`) plus bidirectional OPFS↔IndexedDB `StoreConflictError` protection and
+  bfcache-safe `pagehide`/`freeze` lifecycle handoff. `@minnowdb/kysely` adds
+  `jsonBuildNullableObject`, optional deduplicated/idle-TTL live queries (`dedupe`, `idleTimeoutMs`
+  with a 1 s mount-handoff grace window), draining `destroy()`, accurate `SUM(BIGINT)` decoding, and
+  exported SQL function-name unions. `@minnowdb/react` breaks Suspense close loops cleanly into
+  `ErrorBoundary`, and `@minnowdb/devtools` adds runnable `BYTEA`/non-finite float paging, quoting,
+  and statement splitting.
+- **Clean 1.0 exports & removed 0.x features:** Retired 0.x-only subpaths and `keyForwardRetentionMs`
+  / `mergeKey` / `resolveKey` — `UPDATE` on primary keys still cascades declared foreign keys
+  atomically — and removed manual 0.x compaction/GC configuration knobs. Added parser-only
+  `@minnowdb/core/query` for client-side SQL syntax diagnostics.
+
+---
 
 ## 0.20.1 — December 10, 2026
 

@@ -95,6 +95,7 @@ import {
   OwnerUnresponsiveError,
   StoreConflictError,
   StoreCorruptionError,
+  StoreLockedError,
   fromWireError,
   ownerErrorRegistry,
 } from "./errors.js";
@@ -119,6 +120,7 @@ function isTerminalStartupError(error: unknown): error is Error {
     error instanceof LegacyDataError ||
     error instanceof StoreCorruptionError ||
     error instanceof StoreConflictError ||
+    error instanceof StoreLockedError ||
     error instanceof LogCorruptionError ||
     error instanceof ManifestCorruptionError ||
     error instanceof DurableFormatError
@@ -292,6 +294,13 @@ export class OwnerConnector {
   #attachOwnerGone = false;
   /** Non-retryable startup refusal hit on the latest attempt: suppress automatic retries. */
   #terminalStartup = false;
+  /** Page is frozen or hiding (`freeze` / `pagehide`): suppress auto-restart until resumed or new activity. */
+  #suspended = false;
+  /** Page is hidden (`visibilityState === "hidden"`): suppress auto-restart on idle `hidden` step-down. */
+  #hidden = false;
+  #suspendedPending = 0;
+  #suspendedLive = 0;
+  readonly #stateListeners = new Set<() => void>();
   #everConnected = false;
   #watch: { readonly gone: AbortSignal; stop(): void } | null = null;
   #watchIdle: ReturnType<typeof setTimeout> | null = null;
@@ -337,6 +346,24 @@ export class OwnerConnector {
     return this.#status;
   }
 
+  /** Subscribes to connector status / unresponsiveness transitions; returns an unsubscribe function. */
+  subscribeState(listener: () => void): () => void {
+    this.#stateListeners.add(listener);
+    return () => {
+      this.#stateListeners.delete(listener);
+    };
+  }
+
+  #notifyState(): void {
+    for (const listener of [...this.#stateListeners]) {
+      try {
+        listener();
+      } catch {
+        // Isolate subscriber errors so one bad listener cannot disrupt the connector or others.
+      }
+    }
+  }
+
   /** Whether this context runs the owner. */
   get hosting(): boolean {
     return this.#hosting !== null;
@@ -345,6 +372,7 @@ export class OwnerConnector {
   /** Connects (electing this context if needed). Idempotent while a connection attempt runs. */
   start(): Promise<void> {
     if (this.#connecting !== null) return this.#connecting;
+    this.#suspended = false;
     const attempt = ownedController();
     this.#attempt = attempt;
     this.#attemptWait = new Promise<never>((_, reject) => {
@@ -382,6 +410,7 @@ export class OwnerConnector {
             this.#disarmUnresponsive();
             this.#lastFailure = detail;
             this.#client.giveUp(error.message, error);
+            this.#notifyState();
             this.#options.onUnreachable?.(detail);
             throw error;
           }
@@ -394,6 +423,7 @@ export class OwnerConnector {
           this.#status = "unreachable";
           this.#lastFailure = failure;
           this.#armUnresponsive();
+          this.#notifyState();
           this.#options.onUnreachable?.(failure);
           throw failure;
         }
@@ -502,6 +532,7 @@ export class OwnerConnector {
           (last === null ? "" : `; the last attempt failed: ${last.detail}`),
         new OwnerUnresponsiveError(ms),
       );
+      this.#notifyState();
     }, wait);
   }
 
@@ -519,6 +550,14 @@ export class OwnerConnector {
   /** Relays a page lifecycle event to the owner this context hosts. */
   lifecycle(event: LifecycleEvent): void {
     if (event === "freeze" || event === "pagehide") {
+      this.#suspended = true;
+      this.#suspendedPending = this.#client.pendingCount;
+      this.#suspendedLive = this.#client.liveCount;
+      this.#stopWatch();
+      if (this.#silenceTimer !== null) {
+        clearTimeout(this.#silenceTimer);
+        this.#silenceTimer = null;
+      }
       // A worker can already own storage while its ready message is still pending. Retire the
       // pending election synchronously, then let that worker release before terminating it.
       const starting = this.#starting;
@@ -534,7 +573,26 @@ export class OwnerConnector {
       this.#hosting = null;
       if (hosting !== null) this.#stepDown(hosting, event);
       else starting?.lock?.release();
+      if (this.#status === "connected") {
+        this.#status = "connecting";
+        this.#notifyState();
+      }
       return;
+    }
+    if (event === "hidden") {
+      this.#hidden = true;
+    } else {
+      if (event === "visible") this.#hidden = false;
+      const wasSuspended = this.#suspended;
+      this.#suspended = false;
+      if (
+        (wasSuspended || (event === "visible" && this.#connecting === null)) &&
+        this.#status !== "closed" &&
+        this.#status !== "superseded" &&
+        this.#status !== "connected" &&
+        !this.#terminalStartup
+      )
+        void this.start().catch(() => undefined);
     }
     const hosting = this.#hosting;
     if (hosting === null) return;
@@ -598,6 +656,8 @@ export class OwnerConnector {
     if (hosting !== null) this.#stepDown(hosting, "closing");
     this.#broker?.close();
     for (const port of this.#oldBrokers.splice(0)) port.close();
+    this.#notifyState();
+    this.#stateListeners.clear();
   }
 
   // ---- connecting ----
@@ -621,7 +681,10 @@ export class OwnerConnector {
     for (;;) {
       this.#throwIfClosed();
       if (this.#status === "superseded") return;
-      this.#status = "connecting";
+      if (this.#status !== "connecting") {
+        this.#status = "connecting";
+        this.#notifyState();
+      }
       const registeredEpoch = this.#registeredEpoch;
       const answer =
         this.#options.openBroker === null
@@ -643,6 +706,7 @@ export class OwnerConnector {
           // The next deadline counts from now, with the backoff the rounds have reached: a resume
           // is not an answer (B5-p2d review 2, D2).
           this.#silence.roundAt = Date.now();
+          this.#notifyState();
           this.#activity();
           return;
         }
@@ -736,6 +800,7 @@ export class OwnerConnector {
         probeAt: null,
       };
       this.#status = "connected";
+      this.#notifyState();
       this.#activity();
       return true;
     } catch (error) {
@@ -751,11 +816,11 @@ export class OwnerConnector {
           await this.#nextRegistration(this.#options.retryMs ?? 1_000);
           return false;
         }
-        this.#superseded();
+        this.#superseded(error.ownerProtocol);
         return true;
       }
       if (error.reason === "superseded") {
-        this.#superseded();
+        this.#superseded(error.ownerProtocol);
         return true;
       }
       // steppingDown or staleGeneration: try again.
@@ -801,11 +866,16 @@ export class OwnerConnector {
       lock = await webLocks(this.#options.locks).request(hostLockName(database), {
         signal: waiting.signal,
       });
-    } catch {
+    } catch (error) {
       if (this.#starting === starting) this.#starting = null;
       if (waiting.signal.reason === unreachable) {
         this.#throwIfClosed();
         throw unreachable;
+      }
+      this.#throwIfClosed();
+      if (!waiting.signal.aborted) {
+        const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        throw new OwnerUnreachableError(`host lock request failed (${detail})`);
       }
       return false; // another context registered while we queued, or closed
     } finally {
@@ -1121,10 +1191,10 @@ export class OwnerConnector {
     if (owner === null || signal.aborted || this.#status === "closed") return;
     const relation = compareProtocol(this.#client.protocol, owner);
     if (relation === "clientNewer") this.#supersedeOlderOwner();
-    else if (relation === "clientOlder") this.#superseded();
+    else if (relation === "clientOlder") this.#superseded(owner);
   }
 
-  #superseded(): void {
+  #superseded(ownerProtocol: number): void {
     if (this.#status === "superseded") return;
     this.#status = "superseded";
     this.#stopWatch();
@@ -1133,8 +1203,8 @@ export class OwnerConnector {
     this.#disarmUnresponsive();
     // A reload prompt is not completion of queued SQL. Preserve sent/never-sent effects even
     // when no compatible connection can ever be made by this client version.
-    const detail = "a newer database owner superseded this client; reload this page";
-    this.#client.giveUp(detail, new OwnerUnreachableError(detail));
+    this.#client.markSuperseded(ownerProtocol);
+    this.#notifyState();
     this.#options.onSuperseded?.();
   }
 
@@ -1144,15 +1214,58 @@ export class OwnerConnector {
     if (this.#status === "closed" || this.#status === "superseded") return;
     // An owner of our own protocol stepping aside for a newer build: we are the older build.
     if (reason === "superseded" && this.#ownerProtocol === this.#client.protocol) {
-      this.#superseded();
+      this.#superseded(this.#client.protocol + 1);
       return;
     }
     this.#stopWatch();
+    if (this.#silenceTimer !== null) {
+      clearTimeout(this.#silenceTimer);
+      this.#silenceTimer = null;
+    }
     this.#status = "connecting";
+    this.#notifyState();
+    if (this.#suspended) return;
+    if (
+      reason === "hidden" &&
+      this.#hidden &&
+      this.#client.pendingCount === 0 &&
+      this.#client.liveCount === 0 &&
+      !this.#client.hasPins
+    )
+      return;
     void this.start().catch(() => undefined);
   }
 
   #activity(): void {
+    const pending = this.#client.pendingCount;
+    const live = this.#client.liveCount;
+    if (this.#suspended) {
+      if (pending < this.#suspendedPending) this.#suspendedPending = pending;
+      if (live < this.#suspendedLive) this.#suspendedLive = live;
+      if (pending > this.#suspendedPending || live > this.#suspendedLive) {
+        this.#suspended = false;
+        if (
+          this.#status !== "closed" &&
+          this.#status !== "superseded" &&
+          this.#status !== "connected" &&
+          !this.#terminalStartup
+        )
+          void this.start().catch(() => undefined);
+      } else {
+        this.#updateWatch();
+        this.#updateLiveness();
+        this.#updateSilence();
+        return;
+      }
+    } else if (
+      this.#hidden &&
+      this.#status === "connecting" &&
+      this.#connecting === null &&
+      !this.#terminalStartup &&
+      (pending > 0 || live > 0)
+    ) {
+      void this.start().catch(() => undefined);
+    }
     // A new request while connecting had given up: try again (bounded, as always), except after a
     // non-retryable terminal startup refusal where respawning on every request would thrash.
     if (!this.#terminalStartup) this.#retryIfUnreachable();
@@ -1549,19 +1662,29 @@ export function relayPageLifecycle(
   const freeze = () => {
     connector.lifecycle("freeze");
   };
+  const resume = () => {
+    connector.lifecycle("resume");
+  };
   const pagehide = () => {
     connector.lifecycle("pagehide");
+  };
+  const pageshow = () => {
+    connector.lifecycle("pageshow");
   };
   const visibility = () => {
     connector.lifecycle(target.document.visibilityState === "hidden" ? "hidden" : "visible");
   };
-  // Page Lifecycle: `freeze` fires on the document, `pagehide` on the window.
+  // Page Lifecycle: `freeze`/`resume` fire on the document, `pagehide`/`pageshow` on the window.
   target.document.addEventListener("freeze", freeze);
+  target.document.addEventListener("resume", resume);
   target.addEventListener("pagehide", pagehide);
+  target.addEventListener("pageshow", pageshow);
   target.document.addEventListener("visibilitychange", visibility);
   return () => {
     target.document.removeEventListener("freeze", freeze);
+    target.document.removeEventListener("resume", resume);
     target.removeEventListener("pagehide", pagehide);
+    target.removeEventListener("pageshow", pageshow);
     target.document.removeEventListener("visibilitychange", visibility);
   };
 }

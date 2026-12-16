@@ -1,5 +1,5 @@
 /** Tightening checks only live validity bits; large values are never decoded for NOT NULL. */
-import type { TableDef } from "../access/catalog.js";
+import { CatalogChangeError, type TableDef } from "../access/catalog.js";
 import { NotNullViolationError } from "../access/modify.js";
 import type { ColumnChunk } from "../format/manifest.js";
 import { ChunkReader, PageBudgetError } from "../page/reader.js";
@@ -57,6 +57,11 @@ export async function validateAlterNullability(
           }
         };
         if (!table.columns.some((prior) => prior.id === column.id)) {
+          if (column.identitySequence !== null)
+            throw new CatalogChangeError(
+              "ALTER TABLE cannot add a serial or identity column to a non-empty table without rewriting existing rows",
+              "0A000",
+            );
           if (isNullAt(missingScalar(column), 0)) fail(-1);
         } else if (segment.kind === "group") {
           await segment.root();

@@ -1,7 +1,7 @@
 import { MinnowDatabase } from "@minnowdb/core";
-import { MemoryBlockStore } from "@minnowdb/core/storage/memory";
+import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { describe, expect, it } from "vitest";
-import { toCatalog, type TableInfo } from "./catalog.js";
+import { toCatalog, toCatalogFromDescription, type TableInfo } from "./catalog.js";
 import {
   describeFilter,
   isComplete,
@@ -104,31 +104,31 @@ describe("substring filters", () => {
  */
 describe("substring filters against the engine", () => {
   async function seeded(): Promise<{ database: MinnowDatabase; table: TableInfo }> {
-    const database = new MinnowDatabase(new MemoryBlockStore());
-    await database.createTable({
-      name: "events",
-      uniqueKey: "id",
-      columns: [
-        { name: "id", type: "number" },
-        { name: "kind", type: "string" },
-      ],
-    });
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await database.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL)");
     const kinds = ["created", "paid", "cancelled", "re_created", "CREATED", "it's here"];
-    for (const [id, kind] of kinds.entries()) await database.insert("events", { id, kind });
-    const [table] = toCatalog(await database.listTables());
+    await database.insert(
+      "events",
+      kinds.map((kind, id) => ({ id, kind })),
+    );
+    const [table] = toCatalogFromDescription(await database.describeCatalog());
     if (table === undefined) throw new Error("missing table");
     return { database, table };
   }
 
   async function search(operator: Filter["operator"], value: string): Promise<string[]> {
     const { database, table } = await seeded();
-    const where = renderFilters(table.name, [
-      { column: "kind", type: "string", operator, values: [value] },
-    ]);
-    const result = await database.query(
-      `SELECT * FROM events${where === undefined ? "" : ` WHERE ${where}`} ORDER BY events.id`,
-    );
-    return result.rows.map((row) => String(row.kind));
+    try {
+      const where = renderFilters(table.name, [
+        { column: "kind", type: "string", operator, values: [value] },
+      ]);
+      const result = await database.query(
+        `SELECT * FROM events${where === undefined ? "" : ` WHERE ${where}`} ORDER BY events.id`,
+      );
+      return result.rows().map((row) => String(row.kind));
+    } finally {
+      await database.close();
+    }
   }
 
   it("finds the substring a bare LIKE misses — the reported case", async () => {

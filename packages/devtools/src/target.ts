@@ -8,14 +8,12 @@ import type {
   QueryOptions,
   QueryResult,
   QueryRow,
+  SnapshotExportProgress,
+  SnapshotLoadProgress,
   TableDefinition,
   UpdateBatchInput,
   UpdateBatchResult,
-} from "@minnowdb/core";
-import type {
-  SnapshotExportProgress,
-  SnapshotLoadProgress,
-} from "@minnowdb/core/storage/snapshots";
+} from "./types.js";
 import type { LiveSet } from "./live.js";
 
 /** Diagnostic lowered plan returned by 1.0 `explain()`. */
@@ -748,42 +746,64 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
         nativeRow[column] = toNativeParam(value);
       }
       const result = await native.insert(tableName, [nativeRow]);
-      return { rowCount: result.affectedRows ?? 1, version: 0 } as unknown as InsertBatchResult;
+      return { rowCount: result.affectedRows ?? 1, version: 0 };
     };
     target.updateBatch = async (
       tableName: string,
       input: UpdateBatchInput,
     ): Promise<UpdateBatchResult> => {
       if (typeof native.update !== "function") throw new TypeError("update is unavailable");
-      const keyName = primaryKeys.get(tableName);
+      let keyName = primaryKeys.get(tableName);
+      if (keyName === undefined) {
+        await target.listTables();
+        keyName = primaryKeys.get(tableName);
+      }
       if (keyName === undefined) {
         throw new TypeError(`Cannot update ${tableName} without a single-column primary key`);
       }
       const changedColumns = Object.entries(input.changes);
       // Editing the primary key itself cannot go through `native.update()` (which locates rows by
-      // the primary key field in the row payload); execute a parameterized SQL UPDATE instead.
+      // the primary key field in the row payload); execute parameterized SQL UPDATEs atomically.
       if (Object.prototype.hasOwnProperty.call(input.changes, keyName)) {
-        let updatedRowCount = 0;
         const quotedTable = quoteIdentifier(tableName);
         const quotedKey = quoteIdentifier(keyName);
-        for (let index = 0; index < input.keys.length; index += 1) {
-          const oldKey = toNativeParam(input.keys[index]);
-          const params: NativeParam[] = [];
-          const assignments = changedColumns.map(([column, values]) => {
-            params.push(toNativeParam(values[index] ?? null));
-            return `${quoteIdentifier(column)} = $${String(params.length)}`;
-          });
-          params.push(oldKey);
-          const result = await native.execute(
-            `UPDATE ${quotedTable} SET ${assignments.join(", ")} WHERE ${quotedKey} = $${String(params.length)}`,
-            params,
-          );
-          updatedRowCount += result.affectedRows ?? 0;
-        }
+        const runUpdates = async (
+          exec: (sql: string, params?: readonly NativeParam[]) => Promise<DevtoolsNativeResult>,
+        ): Promise<number> => {
+          let updatedRowCount = 0;
+          for (let index = 0; index < input.keys.length; index += 1) {
+            const oldKey = toNativeParam(input.keys[index]);
+            const params: NativeParam[] = [];
+            const assignments = changedColumns.map(([column, values]) => {
+              params.push(toNativeParam(values[index] ?? null));
+              return `${quoteIdentifier(column)} = $${String(params.length)}`;
+            });
+            params.push(oldKey);
+            const result = await exec(
+              `UPDATE ${quotedTable} SET ${assignments.join(", ")} WHERE ${quotedKey} = $${String(params.length)}`,
+              params,
+            );
+            updatedRowCount += result.affectedRows ?? 0;
+          }
+          return updatedRowCount;
+        };
+        const transactional = native as NativeDevtoolsAttachable & {
+          transaction?: <T>(
+            fn: (tx: {
+              execute(sql: string, params?: readonly NativeParam[]): Promise<DevtoolsNativeResult>;
+            }) => Promise<T>,
+          ) => Promise<T>;
+        };
+        const updatedRowCount =
+          typeof transactional.transaction === "function"
+            ? await transactional.transaction((tx) =>
+                runUpdates((sql, params) => tx.execute(sql, params)),
+              )
+            : await runUpdates((sql, params) => native.execute(sql, params));
         return {
           updatedRowCount,
           version: 0,
-        } as unknown as UpdateBatchResult;
+        };
       }
       const rows = input.keys.map((key, index) => {
         const row: Record<string, NativeParam> = {
@@ -798,7 +818,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       return {
         updatedRowCount: result.affectedRows ?? rows.length,
         version: 0,
-      } as unknown as UpdateBatchResult;
+      };
     };
     target.deleteBatch = async (
       tableName: string,
@@ -816,12 +836,13 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       return {
         deletedRowCount: result.affectedRows ?? keys.length,
         version: 0,
-      } as unknown as DeleteBatchResult;
+      };
     };
   }
   // An in-page 1.0 `MinnowDatabase` subclasses `MinnowDatabaseClient` and inherits `ready()`,
   // so only expose `ready` on worker-hosted clients (which actually run off the main thread).
   const isInPageNative =
+    Boolean((native as unknown as Record<symbol, unknown>)[Symbol.for("minnow.inPageDatabase")]) ||
     (native as { constructor?: { name?: string } }).constructor?.name === "MinnowDatabase";
   if (typeof native.ready === "function" && !isInPageNative) {
     target.ready = async () => {

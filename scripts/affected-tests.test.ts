@@ -69,10 +69,11 @@ describe("selectTests", () => {
     const unions = Object.values(REACH_UNIONS).map(({ union }) => node(union));
     const nodes = [node("a.test.ts"), ...unions];
     const all = nodes.map((n) => n.file).sort();
-    expect(selectTests(nodes, ["package-lock.json"])).toMatchObject({
+    expect(selectTests(nodes, ["pnpm-lock.yaml"])).toMatchObject({
       files: all,
-      global: "package-lock.json",
+      global: "pnpm-lock.yaml",
     });
+    expect(selectTests(nodes, ["pnpm-workspace.yaml"]).global).toBe("pnpm-workspace.yaml");
     expect(selectTests(nodes, ["packages/react/package.json"]).global).toBe(
       "packages/react/package.json",
     );
@@ -81,7 +82,7 @@ describe("selectTests", () => {
       global: null,
     });
     // Running everything still needs every declared union.
-    expect(() => selectTests([node("a.test.ts")], ["package-lock.json"])).toThrow(/declares/u);
+    expect(() => selectTests([node("a.test.ts")], ["pnpm-lock.yaml"])).toThrow(/declares/u);
   });
 });
 

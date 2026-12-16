@@ -10,6 +10,7 @@ import type { AggregateCall } from "../../ir/ir.js";
 import { layoutOf, type PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type { Batch, FlatVector, Vector } from "../../vector/vector.js";
+import { IDENTITY } from "../kernels/vectors.js";
 import { Charged, grownCapacity } from "./groups.js";
 import { accumulatorFor, type Accumulator } from "./states.js";
 
@@ -20,8 +21,35 @@ interface Member {
   readonly offset: number;
 }
 const EMPTY_NUMERIC = new Float64Array(0);
+const SAFE_FLOAT_BOUND = 2 ** 400;
 const STRIDE = 32,
   MAX_GROUPS = 1024;
+
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style -- certified batch bounds */
+function allSafeFloatDense(vals: Float64Array, count: number): boolean {
+  let row = 0;
+  for (; row + 3 < count; row += 4) {
+    if (!(
+      Math.abs(vals[row] as number) <= SAFE_FLOAT_BOUND &&
+      Math.abs(vals[row + 1] as number) <= SAFE_FLOAT_BOUND &&
+      Math.abs(vals[row + 2] as number) <= SAFE_FLOAT_BOUND &&
+      Math.abs(vals[row + 3] as number) <= SAFE_FLOAT_BOUND
+    ))
+      return false;
+  }
+  for (; row < count; row++) {
+    if (!(Math.abs(vals[row] as number) <= SAFE_FLOAT_BOUND)) return false;
+  }
+  return true;
+}
+
+function allSafeFloatSparse(vals: Float64Array, rows: Uint16Array, count: number): boolean {
+  for (let k = 0; k < count; k++) {
+    if (!(Math.abs(vals[rows[k] as number] as number) <= SAFE_FLOAT_BOUND)) return false;
+  }
+  return true;
+}
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 /** A reusable family kernel: 5 int sums, 5 float averages, numeric extrema,
  * 2 float sums, an int average, two counts and a safe int64 maximum. Text and
  * all other aggregates remain ordinary members of the same operator. */
@@ -220,14 +248,69 @@ export class TypedLayout {
           this.#fallback = true;
           return false;
         }
-        if (d.layout === "f64")
-          for (let k = 0; k < count; k++)
-            if (!(Math.abs(d.values[rows[k] ?? 0] ?? 0) <= 2 ** 400)) {
-              this.#fallback = true;
-              return false;
-            }
+        if (d.layout === "f64") {
+          const ok =
+            rows === IDENTITY
+              ? allSafeFloatDense(d.values, count)
+              : allSafeFloatSparse(d.values, rows, count);
+          if (!ok) {
+            this.#fallback = true;
+            return false;
+          }
+        }
       }
-      record(this.#state, arrays, nullable, gids, rows, count);
+      if (rows === IDENTITY) {
+        recordDense(
+          this.#state,
+          arrays[1] as Int32Array,
+          arrays[2] as Int32Array,
+          arrays[3] as Int32Array,
+          arrays[4] as Int32Array,
+          arrays[5] as Int32Array,
+          arrays[6] as Float64Array,
+          arrays[7] as Float64Array,
+          arrays[8] as Float64Array,
+          arrays[9] as Float64Array,
+          arrays[10] as Float64Array,
+          arrays[16] as Float64Array,
+          arrays[17] as Float64Array,
+          arrays[18] as Int32Array,
+          arrays[19] as Int32Array,
+          arrays[20] as Float64Array,
+          arrays[21] as Float64Array,
+          arrays[22] as Int32Array,
+          arrays[24] as Float64Array,
+          nullable,
+          gids,
+          count,
+        );
+      } else {
+        recordSparse(
+          this.#state,
+          arrays[1] as Int32Array,
+          arrays[2] as Int32Array,
+          arrays[3] as Int32Array,
+          arrays[4] as Int32Array,
+          arrays[5] as Int32Array,
+          arrays[6] as Float64Array,
+          arrays[7] as Float64Array,
+          arrays[8] as Float64Array,
+          arrays[9] as Float64Array,
+          arrays[10] as Float64Array,
+          arrays[16] as Float64Array,
+          arrays[17] as Float64Array,
+          arrays[18] as Int32Array,
+          arrays[19] as Int32Array,
+          arrays[20] as Float64Array,
+          arrays[21] as Float64Array,
+          arrays[22] as Int32Array,
+          arrays[24] as Float64Array,
+          nullable,
+          gids,
+          rows,
+          count,
+        );
+      }
       this.#seen += count;
       this.fusedRows += count;
       return true;
@@ -276,98 +359,214 @@ export class TypedLayout {
 }
 
 /** Arrays are certified dense and all-valid; rows/gids come from GroupTable.
- * Every addressed 32-field record was charged and grown before this call. */
+ * Every addressed 32-field record was charged and grown before this call.
+ * Monomorphic typed-array parameters avoid per-load element-kind checks in V8, and merging the
+ * `before === 0` check eliminates 5 redundant branches and divisions on first-seen groups while
+ * staying 100% IEEE-754 bit-identical to PostgreSQL `float8_accum`. */
 /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style -- certified kernel bounds */
-function record(
+function recordDense(
   state: Float64Array,
-  arrays: ReadonlyArray<Int32Array | Float64Array>,
+  i0: Int32Array,
+  i1: Int32Array,
+  i2: Int32Array,
+  i3: Int32Array,
+  i4: Int32Array,
+  a0: Float64Array,
+  a1: Float64Array,
+  a2: Float64Array,
+  a3: Float64Array,
+  a4: Float64Array,
+  mnf: Float64Array,
+  mxf: Float64Array,
+  mni: Int32Array,
+  mxi: Int32Array,
+  s0: Float64Array,
+  s1: Float64Array,
+  ai: Int32Array,
+  ts: Float64Array,
   validity: Uint32Array | null,
   gids: Int32Array,
-  rows: Uint16Array,
   count: number,
 ): void {
-  const i0 = arrays[1] as Int32Array | Float64Array,
-    i1 = arrays[2] as Int32Array | Float64Array,
-    i2 = arrays[3] as Int32Array | Float64Array,
-    i3 = arrays[4] as Int32Array | Float64Array,
-    i4 = arrays[5] as Int32Array | Float64Array,
-    a0 = arrays[6] as Int32Array | Float64Array,
-    a1 = arrays[7] as Int32Array | Float64Array,
-    a2 = arrays[8] as Int32Array | Float64Array,
-    a3 = arrays[9] as Int32Array | Float64Array,
-    a4 = arrays[10] as Int32Array | Float64Array,
-    mnf = arrays[16] as Int32Array | Float64Array,
-    mxf = arrays[17] as Int32Array | Float64Array,
-    mni = arrays[18] as Int32Array | Float64Array,
-    mxi = arrays[19] as Int32Array | Float64Array,
-    s0 = arrays[20] as Int32Array | Float64Array,
-    s1 = arrays[21] as Int32Array | Float64Array,
-    ai = arrays[22] as Int32Array | Float64Array,
-    ts = arrays[24] as Int32Array | Float64Array;
-  for (let k = 0; k < count; k++) {
-    const row = rows[k] as number,
-      at = (gids[row] as number) << 5,
+  for (let row = 0; row < count; row++) {
+    const at = (gids[row] as number) << 5,
       before = state[at] as number,
-      n = before + 1,
-      denominator = n * before;
+      n = before + 1;
     state[at] = n;
     state[at + 1] = (state[at + 1] as number) + (i0[row] as number);
     state[at + 2] = (state[at + 2] as number) + (i1[row] as number);
     state[at + 3] = (state[at + 3] as number) + (i2[row] as number);
     state[at + 4] = (state[at + 4] as number) + (i3[row] as number);
     state[at + 5] = (state[at + 5] as number) + (i4[row] as number);
-    {
-      const v = a0[row] as number,
-        sum = (state[at + 6] as number) + v,
-        t = v * n - sum;
-      state[at + 11] = before > 0 ? (state[at + 11] as number) + (t * t) / denominator : 0;
-      state[at + 6] = sum;
-    }
-    {
-      const v = a1[row] as number,
-        sum = (state[at + 7] as number) + v,
-        t = v * n - sum;
-      state[at + 12] = before > 0 ? (state[at + 12] as number) + (t * t) / denominator : 0;
-      state[at + 7] = sum;
-    }
-    {
-      const v = a2[row] as number,
-        sum = (state[at + 8] as number) + v,
-        t = v * n - sum;
-      state[at + 13] = before > 0 ? (state[at + 13] as number) + (t * t) / denominator : 0;
-      state[at + 8] = sum;
-    }
-    {
-      const v = a3[row] as number,
-        sum = (state[at + 9] as number) + v,
-        t = v * n - sum;
-      state[at + 14] = before > 0 ? (state[at + 14] as number) + (t * t) / denominator : 0;
-      state[at + 9] = sum;
-    }
-    {
-      const v = a4[row] as number,
-        sum = (state[at + 10] as number) + v,
-        t = v * n - sum;
-      state[at + 15] = before > 0 ? (state[at + 15] as number) + (t * t) / denominator : 0;
-      state[at + 10] = sum;
-    }
     if (before === 0) {
+      state[at + 6] = (state[at + 6] as number) + (a0[row] as number);
+      state[at + 7] = (state[at + 7] as number) + (a1[row] as number);
+      state[at + 8] = (state[at + 8] as number) + (a2[row] as number);
+      state[at + 9] = (state[at + 9] as number) + (a3[row] as number);
+      state[at + 10] = (state[at + 10] as number) + (a4[row] as number);
+      state[at + 11] = 0;
+      state[at + 12] = 0;
+      state[at + 13] = 0;
+      state[at + 14] = 0;
+      state[at + 15] = 0;
       state[at + 16] = mnf[row] as number;
       state[at + 17] = mxf[row] as number;
       state[at + 18] = mni[row] as number;
       state[at + 19] = mxi[row] as number;
-      state[at + 20] = -0;
-      state[at + 21] = -0;
+      state[at + 20] = -0 + (s0[row] as number);
+      state[at + 21] = -0 + (s1[row] as number);
       state[at + 24] = ts[row] as number;
     } else {
+      const denominator = n * before;
+      {
+        const v = a0[row] as number,
+          sum = (state[at + 6] as number) + v,
+          t = v * n - sum;
+        state[at + 11] = (state[at + 11] as number) + (t * t) / denominator;
+        state[at + 6] = sum;
+      }
+      {
+        const v = a1[row] as number,
+          sum = (state[at + 7] as number) + v,
+          t = v * n - sum;
+        state[at + 12] = (state[at + 12] as number) + (t * t) / denominator;
+        state[at + 7] = sum;
+      }
+      {
+        const v = a2[row] as number,
+          sum = (state[at + 8] as number) + v,
+          t = v * n - sum;
+        state[at + 13] = (state[at + 13] as number) + (t * t) / denominator;
+        state[at + 8] = sum;
+      }
+      {
+        const v = a3[row] as number,
+          sum = (state[at + 9] as number) + v,
+          t = v * n - sum;
+        state[at + 14] = (state[at + 14] as number) + (t * t) / denominator;
+        state[at + 9] = sum;
+      }
+      {
+        const v = a4[row] as number,
+          sum = (state[at + 10] as number) + v,
+          t = v * n - sum;
+        state[at + 15] = (state[at + 15] as number) + (t * t) / denominator;
+        state[at + 10] = sum;
+      }
       if (!((state[at + 16] as number) < (mnf[row] as number))) state[at + 16] = mnf[row] as number;
       if (!((state[at + 17] as number) > (mxf[row] as number))) state[at + 17] = mxf[row] as number;
       if (!((state[at + 18] as number) < (mni[row] as number))) state[at + 18] = mni[row] as number;
       if (!((state[at + 19] as number) > (mxi[row] as number))) state[at + 19] = mxi[row] as number;
+      state[at + 20] = (state[at + 20] as number) + (s0[row] as number);
+      state[at + 21] = (state[at + 21] as number) + (s1[row] as number);
       if (!((state[at + 24] as number) > (ts[row] as number))) state[at + 24] = ts[row] as number;
     }
-    state[at + 20] = (state[at + 20] as number) + (s0[row] as number);
-    state[at + 21] = (state[at + 21] as number) + (s1[row] as number);
+    state[at + 22] = (state[at + 22] as number) + (ai[row] as number);
+    state[at + 23] =
+      (state[at + 23] as number) +
+      (validity === null || ((validity[row >>> 5] as number) & (1 << (row & 31))) !== 0 ? 1 : 0);
+  }
+}
+
+function recordSparse(
+  state: Float64Array,
+  i0: Int32Array,
+  i1: Int32Array,
+  i2: Int32Array,
+  i3: Int32Array,
+  i4: Int32Array,
+  a0: Float64Array,
+  a1: Float64Array,
+  a2: Float64Array,
+  a3: Float64Array,
+  a4: Float64Array,
+  mnf: Float64Array,
+  mxf: Float64Array,
+  mni: Int32Array,
+  mxi: Int32Array,
+  s0: Float64Array,
+  s1: Float64Array,
+  ai: Int32Array,
+  ts: Float64Array,
+  validity: Uint32Array | null,
+  gids: Int32Array,
+  rows: Uint16Array,
+  count: number,
+): void {
+  for (let k = 0; k < count; k++) {
+    const row = rows[k] as number,
+      at = (gids[row] as number) << 5,
+      before = state[at] as number,
+      n = before + 1;
+    state[at] = n;
+    state[at + 1] = (state[at + 1] as number) + (i0[row] as number);
+    state[at + 2] = (state[at + 2] as number) + (i1[row] as number);
+    state[at + 3] = (state[at + 3] as number) + (i2[row] as number);
+    state[at + 4] = (state[at + 4] as number) + (i3[row] as number);
+    state[at + 5] = (state[at + 5] as number) + (i4[row] as number);
+    if (before === 0) {
+      state[at + 6] = (state[at + 6] as number) + (a0[row] as number);
+      state[at + 7] = (state[at + 7] as number) + (a1[row] as number);
+      state[at + 8] = (state[at + 8] as number) + (a2[row] as number);
+      state[at + 9] = (state[at + 9] as number) + (a3[row] as number);
+      state[at + 10] = (state[at + 10] as number) + (a4[row] as number);
+      state[at + 11] = 0;
+      state[at + 12] = 0;
+      state[at + 13] = 0;
+      state[at + 14] = 0;
+      state[at + 15] = 0;
+      state[at + 16] = mnf[row] as number;
+      state[at + 17] = mxf[row] as number;
+      state[at + 18] = mni[row] as number;
+      state[at + 19] = mxi[row] as number;
+      state[at + 20] = -0 + (s0[row] as number);
+      state[at + 21] = -0 + (s1[row] as number);
+      state[at + 24] = ts[row] as number;
+    } else {
+      const denominator = n * before;
+      {
+        const v = a0[row] as number,
+          sum = (state[at + 6] as number) + v,
+          t = v * n - sum;
+        state[at + 11] = (state[at + 11] as number) + (t * t) / denominator;
+        state[at + 6] = sum;
+      }
+      {
+        const v = a1[row] as number,
+          sum = (state[at + 7] as number) + v,
+          t = v * n - sum;
+        state[at + 12] = (state[at + 12] as number) + (t * t) / denominator;
+        state[at + 7] = sum;
+      }
+      {
+        const v = a2[row] as number,
+          sum = (state[at + 8] as number) + v,
+          t = v * n - sum;
+        state[at + 13] = (state[at + 13] as number) + (t * t) / denominator;
+        state[at + 8] = sum;
+      }
+      {
+        const v = a3[row] as number,
+          sum = (state[at + 9] as number) + v,
+          t = v * n - sum;
+        state[at + 14] = (state[at + 14] as number) + (t * t) / denominator;
+        state[at + 9] = sum;
+      }
+      {
+        const v = a4[row] as number,
+          sum = (state[at + 10] as number) + v,
+          t = v * n - sum;
+        state[at + 15] = (state[at + 15] as number) + (t * t) / denominator;
+        state[at + 10] = sum;
+      }
+      if (!((state[at + 16] as number) < (mnf[row] as number))) state[at + 16] = mnf[row] as number;
+      if (!((state[at + 17] as number) > (mxf[row] as number))) state[at + 17] = mxf[row] as number;
+      if (!((state[at + 18] as number) < (mni[row] as number))) state[at + 18] = mni[row] as number;
+      if (!((state[at + 19] as number) > (mxi[row] as number))) state[at + 19] = mxi[row] as number;
+      state[at + 20] = (state[at + 20] as number) + (s0[row] as number);
+      state[at + 21] = (state[at + 21] as number) + (s1[row] as number);
+      if (!((state[at + 24] as number) > (ts[row] as number))) state[at + 24] = ts[row] as number;
+    }
     state[at + 22] = (state[at + 22] as number) + (ai[row] as number);
     state[at + 23] =
       (state[at + 23] as number) +

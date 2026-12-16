@@ -1,5 +1,5 @@
-import type { QueryRow, QueryValue } from "@minnowdb/core";
-import { findColumn, type TableInfo } from "../explorer/catalog.js";
+import type { QueryRow, QueryValue } from "../types.js";
+import { findColumn, type ColumnInfo, type TableInfo } from "../explorer/catalog.js";
 import { renderFilters, type Filter } from "../explorer/filters.js";
 import { sqlColumn, sqlIdentifier, sqlLiteral } from "./literal.js";
 
@@ -31,19 +31,32 @@ export interface PageRequest {
  */
 export type PagingMode = "keyset" | "offset";
 
+function isByteaColumn(column: ColumnInfo | undefined): boolean {
+  return column?.typeLabel?.trim().toUpperCase() === "BYTEA";
+}
+
+function hasUncursorableValue(cursor: Cursor): boolean {
+  return cursor.some(
+    (value) =>
+      value instanceof Uint8Array || (typeof value === "number" && !Number.isFinite(value)),
+  );
+}
+
 /**
- * A cursor can only address a row exactly when two things hold: the table has a unique key to
- * break ties, and the sort column has no NULLs, since every comparison against NULL is unknown and
- * would silently drop those rows from every page after the first. Every column type compares
- * exactly — a datetime literal carries its milliseconds — so the type never decides.
+ * A cursor can only address a row exactly when the table has a non-BYTEA unique key to break ties,
+ * the sort column is non-nullable and non-BYTEA, and any cursor values are finite non-binary values
+ * (NULL, BYTEA, and non-finite floats fall back to offset paging).
  */
-export function pagingMode(table: TableInfo, sort?: Sort): PagingMode {
+export function pagingMode(table: TableInfo, sort?: Sort, cursor?: Cursor): PagingMode {
   const key = table.uniqueKey;
   if (key === undefined) return "offset";
+  const keyColumn = findColumn(table, key);
+  if (isByteaColumn(keyColumn)) return "offset";
+  if (cursor !== undefined && hasUncursorableValue(cursor)) return "offset";
   if (sort === undefined || sort.column === key) return "keyset";
   const column = findColumn(table, sort.column);
-  if (column === undefined) return "offset";
-  return column.nullable ? "offset" : "keyset";
+  if (column === undefined || column.nullable || isByteaColumn(column)) return "offset";
+  return "keyset";
 }
 
 /** The ordering actually sent: the chosen column, then the key so the order is total. */
@@ -103,7 +116,7 @@ function orderClause(table: string, order: readonly Sort[]): string {
 /** The statement for one page of rows. Every value in it went through the literal encoder. */
 export function buildPageQuery(request: PageRequest): string {
   const { table, filters, sort, limit } = request;
-  const mode = pagingMode(table, sort);
+  const mode = pagingMode(table, sort, request.cursor);
   const order = orderColumns(table, sort);
   const filterSql = renderFilters(table.name, filters, table);
   const cursorSql =

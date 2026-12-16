@@ -1,10 +1,10 @@
-import { crc32 } from "@minnowdb/core/block-format";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
+import { crc32 } from "../src/block-format/index.js";
+import { IndexedDbBlockStore } from "../src/storage/indexeddb.js";
 import {
   manifestRecordRetainedReservationBytes,
   type Manifest,
   type StorageIntegrityReport,
-} from "@minnowdb/core/storage/contracts";
+} from "../src/storage/types.js";
 
 const NOW = "2026-09-14T12:00:00.000Z";
 

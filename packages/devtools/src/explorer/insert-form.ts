@@ -1,4 +1,4 @@
-import type { QueryValue } from "@minnowdb/core";
+import type { QueryValue } from "../types.js";
 import { button, el } from "../dom.js";
 import { formatForInput, inputHint, parseInput } from "../values.js";
 import type { ColumnInfo, TableInfo } from "./catalog.js";
@@ -26,7 +26,9 @@ export function fieldFor(column: ColumnInfo): HTMLInputElement | HTMLSelectEleme
       attrs: { spellcheck: "false", "aria-label": column.name },
     });
     input.placeholder =
-      column.hasDefault === true ? "set automatically" : inputHint(column.type, column.nullable);
+      column.hasDefault === true
+        ? "set automatically"
+        : inputHint(column.type, column.nullable, column.typeLabel);
     return input;
   }
   const select = el("select", { class: "insert-input", attrs: { "aria-label": column.name } });
@@ -92,7 +94,13 @@ export function createInsertForm(deps: InsertFormDeps): InsertForm {
       // A column the engine fills is left out of the row entirely when blank, rather than being
       // sent as NULL — that is what lets it choose the value.
       if (column.hasDefault === true && input.value.trim().length === 0) continue;
-      const parsed = parseInput(input.value, column.type, column.nullable, column.enumValues);
+      const parsed = parseInput(
+        input.value,
+        column.type,
+        column.nullable,
+        column.enumValues,
+        column.typeLabel,
+      );
       if (!parsed.ok) {
         error.textContent = `${column.name}: ${parsed.message}`;
         error.hidden = false;

@@ -1,195 +1,70 @@
 ---
-title: The database API
-description: MinnowDatabase, batch writes, and the options that shape a database.
+title: Batch writes & options
+description: Load thousands of rows fast with typed batch CRUD and configure engine memory and durability options.
 ---
 
-`MinnowDatabase` is the engine. It takes a [block store](/docs/storage) and exposes everything
-else — SQL, batch writes, the catalog, and maintenance.
+In addition to SQL `INSERT`/`UPDATE`/`DELETE`, every `MinnowDatabaseClient` and `MinnowDatabase` exposes direct batch write methods that skip SQL parsing while still enforcing every constraint, default, generated column, trigger, and full-text index.
+
+## Batch CRUD methods
 
 ```ts
-import { MinnowDatabase } from "@minnowdb/core";
-import { IndexedDbBlockStore } from "@minnowdb/core/storage/indexeddb";
-
-const store = await IndexedDbBlockStore.open({ name: "shop" });
-const db = new MinnowDatabase(store, {
-  compression: "gzip",
-  bufferPoolBytes: 64 * 1024 * 1024,
-});
-```
-
-When the engine [runs in a worker](/docs/engine/workers), `MinnowDatabaseClient` offers the same
-query, write, catalog, index, migration, live-query, snapshot, and maintenance calls on the main
-thread, including the direct view, secondary-index, and full-text-index helpers.
-
-## Catalog
-
-```ts
-await db.createTable({
-  name: "orders",
-  uniqueKey: "order_id",
-  columns: [
-    { name: "order_id", type: "number" },
-    { name: "total", type: "number" },
-    { name: "note", type: "string", nullable: true },
-  ],
-});
-
-await db.listTables();
-```
-
-`createTable` is the direct API form of [`CREATE TABLE`](/docs/sql/ddl). The schema builder and
-SQL can declare defaults too; use whichever form fits the rest of your setup.
-
-## Bulk writes
-
-Parsing an `INSERT` per row is the wrong shape for loading data. The batch APIs take rows
-directly:
-
-```ts
-await db.insertBatch("orders", [
-  { order_id: 1, total: 24.5, note: null },
-  { order_id: 2, total: 88.0, note: "gift wrap" },
+// Insert an array of row objects
+await db.insert("products", [
+  { product_id: 1, sku: "MUG-1", name: "Travel Mug", unit_price: "24.00" },
+  { product_id: 2, sku: "KTL-1", name: "Gooseneck Kettle", unit_price: "89.00" },
 ]);
+
+// Skip conflicts (like ON CONFLICT DO NOTHING)
+await db.insert("products", incomingRows, { ignoreConflicts: true });
+
+// Upsert by primary key
+await db.upsert("products", incomingRows);
+
+// Partial updates (each row includes the primary key + changed columns)
+await db.update("products", [
+  { product_id: 1, unit_price: "26.00" },
+  { product_id: 2, unit_price: "92.00" },
+]);
+
+// Delete by primary key
+await db.delete("products", [{ product_id: 1 }]);
 ```
 
-Construct the database with `{ schema }` and these calls are typed by the declaration: the
-rows above must carry `orders`' required columns, and a misspelled table or column will not
-compile. See [typed batch writes](/docs/schema#typed-batch-writes).
-
-Or columns, when you already hold them that way — which skips the pivot the engine would
-otherwise do:
+Every batch method supports `returning` (an array of column names to return) and `{ signal?: AbortSignal }`, and returns a standard `Result` with `.affectedRows` and `.rows()`:
 
 ```ts
-await db.insertBatch("orders", {
+const res = await db.upsert("products", incomingRows, {
+  returning: ["product_id", "sku"],
+});
+console.log(res.affectedRows, res.rows());
+```
+
+## Columnar batch input (fastest bulk loads)
+
+When importing tens of thousands of rows, pass `ColumnarInput` instead of building thousands of row objects:
+
+```ts
+await db.insert("metrics", {
   columns: {
-    order_id: [1, 2],
-    total: [24.5, 88.0],
-    note: [null, "gift wrap"],
+    metric_id: new Int32Array(ids),
+    value: new Float64Array(values),
+    label: labels,
   },
 });
 ```
 
-The full set:
+Each column in `columns` must have the same length and can be a plain `Param[]` array, a typed array (`Int32Array`, `Float64Array`, or `BigInt64Array`), or `{ values, validity }` with a packed bitmask `Uint8Array` for nullable typed-array columns. Batch inputs stream through the engine in bounded batches, yield cooperatively so concurrent reads stay responsive, and never blow past your `memoryLimitBytes` cap.
 
-| Call                                      | Effect                                               |
-| ----------------------------------------- | ---------------------------------------------------- |
-| `insertBatch(table, input)`               | Append rows. A duplicate key throws.                 |
-| `upsertBatch(table, input, options?)`     | Insert, replacing an allowed row with the same key.  |
-| `updateBatch(table, { keys, changes })`   | Change named columns on rows addressed by key.       |
-| `deleteBatch(table, { keys })`            | Remove rows by key.                                  |
-| `insert` / `upsert` / `update` / `delete` | Single-row convenience wrappers over the same paths. |
+## Engine options
 
-Each returns what it did — `rowCount`, `blockCount`, `storedBytes`, and the published `version` —
-which is enough to drive a progress bar over a large load without a second query. `blockCount` and
-`storedBytes` count the blocks storage keeps. A small write to a table of two or more columns
-stores all its columns as one packed block, so it reports one block, not one per column.
+Minnow 1.0 keeps configuration intentionally small — no manual compaction knobs or separate buffer pools to tune:
 
-`upsertBatch` and `upsert` accept the same target-row guard as SQL's
-`ON CONFLICT ... DO UPDATE ... WHERE`:
+| Option                     | Default                 | What it controls                                                                                                                                                                                  |
+| -------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `memoryLimitBytes`         | `134_217_728` (128 MiB) | Single working-memory cap shared across memtables, page caches, query operators, and live stores. See [Memory & cancellation](/docs/engine/memory).                                               |
+| `durability`               | `"strict"`              | `"strict"` flushes every commit to durable storage before resolving; `"relaxed"` batches flushes for higher throughput when losing the last few milliseconds on a sudden tab crash is acceptable. |
+| `transactionIdleTimeoutMs` | `30_000` (30 s)         | Rolls back an open transaction that sits idle without activity so one forgotten transaction can't hold the writer slot forever (SQLSTATE `25P03`).                                                |
 
-```ts
-const result = await db.upsertBatch("orders", incoming, {
-  conflictWhere: { column: "_synced", operator: "=", value: true },
-});
-```
+## Closing cleanly
 
-Fresh keys are always inserted. A conflicting key updates only when its existing row satisfies
-the predicate. The result distinguishes `requestedRowCount`, written `rowCount`, and
-`skippedRowCount`; an entirely skipped batch writes no blocks and returns `segmentId: null`. The
-guard stays on the columnar batch path and is re-evaluated if another tab commits first.
-
-## Query results
-
-Every query and cursor page returns aligned column metadata beside its rows:
-
-```ts
-const result = await db.query("SELECT payload, JSON_OBJECT('id', order_id) AS summary FROM orders");
-
-result.columns; // ["payload", "summary"]
-result.columnDomains; // [{ kind: "jsonb" }, { kind: "json" }]
-result.rows; // JSON values remain validated JSON text
-```
-
-`columnDomains[index]` describes `columns[index]`. It is `null` for an ordinary primitive and a
-`SqlDomain` for `json`, `jsonb`, `uuid`, `date`, `time`, `numeric`, arrays, intervals, enums, and
-collated text. Domains are inferred for both declared columns and ad-hoc projections, so a generic
-consumer can parse JSON without knowing which query produced the alias.
-
-One batch is one commit. To make several land together, wrap them in a
-[write scope](/docs/engine/transactions).
-
-### Buffered writing
-
-For a stream of small writes — telemetry, edits as a user types — a buffered writer combines them
-into blocks worth committing:
-
-```ts
-const writer = db.bufferedWriter("events", { maxRows: 5_000, maxAgeMs: 250 });
-await writer.add({ event_id: id, kind: "click", at: new Date() });
-await writer.flush();
-```
-
-`flush()` joins earlier queued `add()` calls and any in-flight flush, then commits the accepted
-rows still waiting. `attachLifecycleFlush` requests a flush on hidden visibility and page-hide
-events. These events are best effort and cannot make an uncommitted buffer crash-safe. Await a
-strict committed write before acknowledging a sale.
-
-## Options
-
-| Option                        | Default               | What it does                                                                                                                                                                                                                                                                                                                                 |
-| ----------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema`                      | none                  | The `schema([...])` declaration this database is typed against. Every batch method is then keyed by table name (see [typed batch writes](/docs/schema#typed-batch-writes)), and a bare `migrate()` applies it.                                                                                                                               |
-| `compression`                 | `"gzip"`              | Block encoding. `"raw"` writes faster; `gzip` usually uses about half the storage and can make a cold read faster because the browser fetches fewer bytes.                                                                                                                                                                                   |
-| `rowsPerBlock`                | `65536`               | Maximum rows in an ordinary write block, up to the format ceiling of 1,048,576. Smaller blocks can help narrow reads but add more work to broad scans.                                                                                                                                                                                       |
-| `targetBlockBytes`            | 2 MiB                 | Target uncompressed bytes in each ordinary write block. Every column uses the same row boundaries. One value may exceed the target, up to the format's 64 MiB hard limit.                                                                                                                                                                    |
-| `bufferPoolBytes`             | 64 MiB                | Space kept for decoded blocks and reusable query work. `0` disables the cache. Cached data is tied to the exact block or table version, so an old entry is never used for new data.                                                                                                                                                          |
-| `ftsAutoIndexRows`            | `4096`                | Row count above which `MATCH` can schedule a background index build for a column that does not have one yet.                                                                                                                                                                                                                                 |
-| `maxCommitRetries`            | `8`                   | How many times a single-statement write restarts after a writer that did not take a turn publishes first, or after its own lease lapsed while the tab was suspended.                                                                                                                                                                         |
-| `spillOwnerLeaseMs`           | `60000`               | How long temporary query files stay claimed between renewals while a query is running.                                                                                                                                                                                                                                                       |
-| `transactionOwnerLeaseMs`     | `30000`               | Durable active-writer deadline, renewed while a write waits or works. Expired crashed writers are aborted and reclaimed by collection. A statement or fold that outlives it while suspended starts again.                                                                                                                                    |
-| `transactionIdleTimeoutMs`    | `30000`               | How long an untouched `BEGIN` transaction may remain open before Minnow rolls it back. Later statements fail with `TransactionExpiredError` until `ROLLBACK` or a new `BEGIN`.                                                                                                                                                               |
-| `keyForwardRetentionMs`       | `864000000` (10 days) | How long a primary key retired by a [rekey](/docs/engine/rekeying) keeps reading and writing its row and stays reserved. Fixed on each forward when it is written. Background maintenance deletes expired forwards. 0.x only: the 1.0 rebuild has no key forwarding ([the 1.0 cutover](/docs/engine/rekeying#10-cutover-no-key-forwarding)). |
-| `autoCompact`                 | `true`                | Whether Minnow combines fragmented tables in the background; see [compaction](/docs/storage/maintenance).                                                                                                                                                                                                                                    |
-| `autoCollect`                 | `true`                | Whether Minnow removes replaced blocks, abandoned state, and old versions in the background; independent of `autoCompact`. See [garbage collection](/docs/storage/maintenance#garbage-collection).                                                                                                                                           |
-| `autoCollectDebtLimitCommits` | `4096`                | Maximum commits allowed to accumulate behind collection. At the ceiling, a writer assists collection before starting and refuses atomically with `MaintenanceBacklogError` if the assisted pass reclaims nothing.                                                                                                                            |
-| `executionMemoryBudgetBytes`  | 64 MiB                | Default modeled memory ceiling for every statement and internal query path. Eligible work spills; `null` explicitly opts into unbounded mode.                                                                                                                                                                                                |
-| `compaction`                  | `{}`                  | Defaults for every compaction job, including background work. `partitionRows` defaults to 16,384. See [partitioned folds](/docs/storage/maintenance#partitioned-folds).                                                                                                                                                                      |
-
-The stock worker accepts the cloneable options in its startup message, including `compression`,
-block sizing, retry and buffer limits, `executionMemoryBudgetBytes`, `transactionOwnerLeaseMs`,
-`transactionIdleTimeoutMs`, `keyForwardRetentionMs`, `autoCompact`, `autoCollect`, and
-`autoCollectDebtLimitCommits`.
-Function-valued seams remain worker-side. A
-[custom worker entry](/docs/engine/workers#custom-worker-entries) can construct
-`MinnowDatabase` with the full option set.
-
-## Errors
-
-Errors are classes, so they can be caught by kind rather than by matching a message:
-
-```ts
-import { SqlCompileError, UniqueConstraintError, UnknownTableError } from "@minnowdb/core";
-import { WriteConflictError } from "@minnowdb/core/storage/contracts";
-```
-
-`SqlCompileError` carries the `offset` and `length` of the offending span, which is what the
-devtools editor underlines. `WriteConflictError` means a writer that did not take a turn — an
-older build in another tab, say — committed first; writers that take turns never see it. Plain
-writes restart up to `maxCommitRetries`; an explicit scope fails without replaying its callback.
-See [writer turns](/docs/engine/transactions#conflicts).
-`UnknownTableError` carries `tableName`, including across the worker boundary, so schema self-heal
-can use `instanceof` instead of matching error text.
-
-## Closing
-
-```ts
-await db.close();
-store.close();
-```
-
-`db.close()` rejects new work, cancels open write/snapshot callbacks and an open `BEGIN`, closes cursors and export iterators, stops live-query polling and background scheduling,
-releases the engine's reader lease, and drops resident caches. `MinnowDatabase` does not take
-ownership of the injected store, so close it second. Admitted storage work and lease cleanup are
-joined before close returns; a callback resumed afterward cannot publish. A `MinnowDatabaseClient` performs both steps
-when you call `await client.close()`; pass `{ terminateWorker: true }` when its dedicated worker
-has no other job.
+Always call `await db.close()` when tearing down a database in tests or when your app unmounts a temporary database. Closing flushes pending work, releases locks, and terminates any local worker cleanly.

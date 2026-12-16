@@ -187,7 +187,7 @@ it("keeps scratch charged and closed pending through abandoned output readiness"
     await Promise.resolve();
     await Promise.resolve();
     expect(closed).toBe(false);
-    expect(grant.allocated).toBeGreaterThanOrEqual(8 << 20);
+    expect(grant.allocated).toBeGreaterThanOrEqual(FTS_WORKSPACE_BYTES);
     release();
     await expect(finish).rejects.toThrow("cancel output");
     await closing;

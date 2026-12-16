@@ -1,15 +1,25 @@
-import type { QueryCursorOptions, QueryResult, QueryRow, QueryValue } from "@minnowdb/core";
+import type { CursorOptions, Param, Result, Value } from "@minnowdb/core";
 import { dateIsoString, dateMilliseconds } from "./date-value.js";
 
-/** Structural source implemented by both MinnowDatabase and MinnowDatabaseClient. */
+export type ExportCursorFrame = Pick<Result, "columns" | "tuples">;
+
+/** Structural source implemented by both `MinnowDatabase` and `MinnowDatabaseClient`. */
 export interface QueryCursorSource {
-  queryCursor(
+  cursor(
     sql: string,
-    options?: QueryCursorOptions,
-  ): AsyncIterableIterator<QueryResult, undefined>;
+    params?: readonly Param[],
+    options?: CursorOptions,
+  ): AsyncIterableIterator<ExportCursorFrame>;
 }
 
-export interface CsvStreamOptions extends QueryCursorOptions {
+export interface ExportCursorOptions extends CursorOptions {
+  /** Positional query parameters (`$1`, `$2`, ...). */
+  readonly params?: readonly Param[];
+  /** Alias for `frameRows`: target number of rows per streamed cursor frame. */
+  readonly batchSize?: number;
+}
+
+export interface CsvStreamOptions extends ExportCursorOptions {
   /** Include a column-name row. Defaults to true. */
   readonly header?: boolean;
   /** One-character field separator. Defaults to a comma. */
@@ -20,7 +30,7 @@ export interface CsvStreamOptions extends QueryCursorOptions {
   readonly nullValue?: string;
 }
 
-export type NdjsonStreamOptions = QueryCursorOptions;
+export type NdjsonStreamOptions = ExportCursorOptions;
 
 const encoder = new TextEncoder();
 
@@ -43,7 +53,7 @@ function byteaHex(value: Uint8Array): string {
   return text;
 }
 
-function csvScalar(value: QueryValue, nullValue: string): string {
+function csvScalar(value: Value | Date | undefined, nullValue: string): string {
   const raw: unknown = value;
   if (raw === null || raw === undefined) return nullValue;
   if (typeof raw === "string") return raw;
@@ -105,38 +115,79 @@ function jsonValue(
   return JSON.stringify(value);
 }
 
-function jsonScalar(value: QueryValue): string {
+function jsonScalar(value: Value | Date | undefined): string {
   return jsonValue(value, new Set());
 }
 
-function jsonRow(columns: readonly string[], row: QueryRow): string {
-  return `{${columns
-    .map((name) => `${JSON.stringify(name)}:${jsonScalar(row[name] ?? null)}`)
+function uniqueColumnEntries(columns: readonly string[]): ReadonlyArray<readonly [string, number]> {
+  const last = new Map<string, number>();
+  columns.forEach((name, index) => {
+    last.set(name, index);
+  });
+  return [...last];
+}
+
+function jsonTuple(
+  entries: ReadonlyArray<readonly [string, number]>,
+  tuple: readonly Value[],
+): string {
+  return `{${entries
+    .map(([name, index]) => `${JSON.stringify(name)}:${jsonScalar(tuple[index] ?? null)}`)
     .join(",")}}`;
 }
 
+function openExportCursor(
+  source: QueryCursorSource,
+  sql: string,
+  options: ExportCursorOptions,
+): AsyncIterableIterator<ExportCursorFrame> {
+  const frameRows = options.frameRows ?? options.batchSize;
+  const cursorOptions: CursorOptions = {
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(frameRows === undefined ? {} : { frameRows }),
+    ...(options.prefetchBytes === undefined ? {} : { prefetchBytes: options.prefetchBytes }),
+  };
+  return source.cursor(sql, options.params, cursorOptions);
+}
+
+type CursorWithColumns = AsyncIterableIterator<ExportCursorFrame> & {
+  readonly columns?: Promise<ReadonlyArray<{ readonly name: string }>>;
+};
+
 function textStream(
-  iterator: AsyncIterableIterator<QueryResult, undefined>,
-  encode: (batch: QueryResult) => string,
+  iterator: CursorWithColumns,
+  encode: (batch: ExportCursorFrame) => string,
+  onEmptyEnd?: (columns: readonly string[]) => string,
 ): ReadableStream<Uint8Array> {
   let finished = false;
+  let sawBatch = false;
+  const isFinished = (): boolean => finished;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (finished) return;
+      if (isFinished()) return;
       try {
         for (;;) {
           const next = await iterator.next();
+          if (isFinished()) return;
           if (next.done) {
+            if (!sawBatch && onEmptyEnd !== undefined && iterator.columns !== undefined) {
+              const resolved = await iterator.columns;
+              if (isFinished()) return;
+              const trailing = onEmptyEnd(resolved.map((col) => col.name));
+              if (trailing.length > 0) controller.enqueue(encoder.encode(trailing));
+            }
             finished = true;
             controller.close();
             return;
           }
+          sawBatch = true;
           const encoded = encode(next.value);
           if (encoded.length === 0) continue;
           controller.enqueue(encoder.encode(encoded));
           return;
         }
       } catch (error) {
+        if (isFinished()) return;
         finished = true;
         try {
           await iterator.return?.();
@@ -147,6 +198,7 @@ function textStream(
       }
     },
     async cancel() {
+      if (isFinished()) return;
       finished = true;
       await iterator.return?.();
     },
@@ -183,37 +235,36 @@ export function streamCsv(
     throw new TypeError("CSV header must be a boolean");
   }
   const includeHeader = options.header !== false;
-  const {
-    header: _header,
-    delimiter: _delimiter,
-    newline: _newline,
-    nullValue: _nullValue,
-    ...cursorOptions
-  } = options;
-  void _header;
-  void _delimiter;
-  void _newline;
-  void _nullValue;
-  const iterator = source.queryCursor(sql, cursorOptions);
+  const iterator = openExportCursor(source, sql, options);
   let columns: readonly string[] | undefined;
   let headerPending = includeHeader;
-  return textStream(iterator, (batch) => {
-    if (columns === undefined) columns = batch.columns;
-    else if (!sameColumns(columns, batch.columns)) throw new Error("Query cursor columns changed");
-    const records: string[] = [];
-    if (headerPending) {
-      headerPending = false;
-      records.push(columns.map((name) => csvField(name, delimiter)).join(delimiter));
-    }
-    for (const row of batch.rows) {
-      records.push(
-        columns
-          .map((name) => csvField(csvScalar(row[name] ?? null, nullValue), delimiter))
-          .join(delimiter),
-      );
-    }
-    return records.length === 0 ? "" : `${records.join(newline)}${newline}`;
-  });
+  return textStream(
+    iterator,
+    (batch) => {
+      const names = batch.columns.map((col) => col.name);
+      if (columns === undefined) columns = names;
+      else if (!sameColumns(columns, names)) throw new Error("Query cursor columns changed");
+      const records: string[] = [];
+      if (headerPending) {
+        headerPending = false;
+        records.push(columns.map((name) => csvField(name, delimiter)).join(delimiter));
+      }
+      for (const tuple of batch.tuples()) {
+        records.push(
+          columns
+            .map((_, index) => csvField(csvScalar(tuple[index] ?? null, nullValue), delimiter))
+            .join(delimiter),
+        );
+      }
+      return records.length === 0 ? "" : `${records.join(newline)}${newline}`;
+    },
+    includeHeader
+      ? (names) =>
+          names.length === 0
+            ? ""
+            : `${names.map((name) => csvField(name, delimiter)).join(delimiter)}${newline}`
+      : undefined,
+  );
 }
 
 /** Stream one SQL query as newline-delimited JSON with exact finite SQL scalar values. */
@@ -222,13 +273,20 @@ export function streamNdjson(
   sql: string,
   options: NdjsonStreamOptions = {},
 ): ReadableStream<Uint8Array> {
-  const iterator = source.queryCursor(sql, options);
+  const iterator = openExportCursor(source, sql, options);
   let columns: readonly string[] | undefined;
+  let entries: ReadonlyArray<readonly [string, number]> | undefined;
   return textStream(iterator, (batch) => {
-    if (columns === undefined) columns = batch.columns;
-    else if (!sameColumns(columns, batch.columns)) throw new Error("Query cursor columns changed");
-    return batch.rows.length === 0
+    const names = batch.columns.map((col) => col.name);
+    if (columns === undefined) {
+      columns = names;
+      entries = uniqueColumnEntries(names);
+    } else if (!sameColumns(columns, names)) {
+      throw new Error("Query cursor columns changed");
+    }
+    const tuples = batch.tuples();
+    return tuples.length === 0
       ? ""
-      : `${batch.rows.map((row) => jsonRow(columns ?? [], row)).join("\n")}\n`;
+      : `${tuples.map((tuple) => jsonTuple(entries ?? [], tuple)).join("\n")}\n`;
   });
 }

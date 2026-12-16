@@ -25,7 +25,8 @@
  */
 import type { MaybePromise } from "../../access/key-index.js";
 import type { AggregateCall, Rel } from "../../ir/ir.js";
-import type { PhysicalType } from "../../types.js";
+import { samePhysicalType, type PhysicalType } from "../../types.js";
+import type { ColumnChunk, GroupAggregateRecord } from "../../page/group-aggregate.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import {
   BATCH_ROWS,
@@ -406,7 +407,8 @@ export class AggregateOperator implements Operator {
           const supported =
             call?.fn === "count_star" ||
             call?.fn === "count" ||
-            (kind === "int32" && (call?.fn === "sum" || call?.fn === "avg")) ||
+            ((kind === "int32" || kind === "int64") &&
+              (call?.fn === "sum" || call?.fn === "avg")) ||
             (kind === "float64" && call?.fn === "sum") ||
             (kind === "decimal" && (call?.fn === "sum" || call?.fn === "avg"));
           return (
@@ -664,6 +666,90 @@ export class AggregateOperator implements Operator {
           pages.consumePage(page, rows, start, k, aggregate.accumulator, kernel);
         }
       }
+    }
+    return undefined;
+  }
+
+  summaryColumns(
+    chunks: ReadonlyArray<ColumnChunk | null>,
+    columnsMap?: PageColumnMap,
+  ): readonly number[] | null {
+    if (!this.acceptsPageScan || this.#groups !== null || this.#aggregates.length === 0)
+      return null;
+    const needed: number[] = [];
+    const seen = new Set<number>();
+    for (const aggregate of this.#aggregates) {
+      if (!aggregate.updates) continue;
+      if (aggregate.sourceColumn === null) {
+        if (aggregate.accumulator.addPageRows === undefined) return null;
+        continue;
+      }
+      if (
+        aggregate.accumulator.acceptsGroupSummary === undefined ||
+        aggregate.accumulator.addGroupSummary === undefined
+      )
+        return null;
+      const scanColumn = columnsMap?.pageColumn(aggregate.sourceColumn) ?? aggregate.sourceColumn;
+      const chunk = chunks[scanColumn];
+      const argType = aggregate.argument?.type;
+      if (
+        chunk?.aggregateSummary === undefined ||
+        chunk.aggregateSummary === null ||
+        argType === undefined ||
+        !samePhysicalType(chunk.type, argType)
+      )
+        return null;
+      if (!seen.has(scanColumn)) {
+        seen.add(scanColumn);
+        needed.push(scanColumn);
+      }
+    }
+    return needed.length > 0 ? needed : null;
+  }
+
+  canConsumeGroupSummary(
+    records: ReadonlyArray<GroupAggregateRecord | null>,
+    columnsMap?: PageColumnMap,
+  ): boolean {
+    if (!this.acceptsPageScan || this.#groups !== null) return false;
+    for (const aggregate of this.#aggregates) {
+      if (!aggregate.updates) continue;
+      if (aggregate.sourceColumn === null) {
+        if (aggregate.accumulator.addPageRows === undefined) return false;
+        continue;
+      }
+      const scanColumn = columnsMap?.pageColumn(aggregate.sourceColumn) ?? aggregate.sourceColumn;
+      const record = records[scanColumn];
+      if (
+        record === undefined ||
+        record === null ||
+        aggregate.accumulator.acceptsGroupSummary?.(record) !== true
+      )
+        return false;
+    }
+    return true;
+  }
+
+  consumeGroupSummary(
+    records: ReadonlyArray<GroupAggregateRecord | null>,
+    rowCount: number,
+    columnsMap?: PageColumnMap,
+  ): undefined {
+    for (const aggregate of this.#aggregates) {
+      if (!aggregate.updates) continue;
+      if (aggregate.sourceColumn === null) {
+        aggregate.accumulator.addPageRows?.(rowCount);
+        continue;
+      }
+      const scanColumn = columnsMap?.pageColumn(aggregate.sourceColumn) ?? aggregate.sourceColumn;
+      const record = records[scanColumn];
+      if (
+        record === undefined ||
+        record === null ||
+        aggregate.accumulator.addGroupSummary === undefined
+      )
+        throw new Error("Group summary consumer used without preflight");
+      aggregate.accumulator.addGroupSummary(record);
     }
     return undefined;
   }

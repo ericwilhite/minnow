@@ -64,9 +64,9 @@ jobs:
       - uses: ./.github/actions/install
         with:
           node-version: 24
-      - run: npm run test:prepare
+      - run: pnpm run test:prepare
       - name: Select the affected test files
-        run: npx vite-node scripts/fast-check.mts --base HEAD^1 --emit selection.json
+        run: pnpm exec vite-node scripts/fast-check.mts --base HEAD^1 --emit selection.json
       # About eight minutes of measured test time per part at four workers, at most eight parts.
       - name: Choose the parts
         id: plan
@@ -129,15 +129,15 @@ jobs:
           node-version: 24
       # Version, Prettier and ESLint on the changed files, and the whole typecheck. A change to
       # the lint configuration or a global input lints the whole repository.
-      - run: npm run check:fast -- --base HEAD^1 --skip-tests
+      - run: pnpm run check:fast --base HEAD^1 --skip-tests
         env:
           NODE_OPTIONS: --max-old-space-size=8192
       - name: Build the site
-        run: npm run site:build
-      - run: npm run api:check:built
-      - run: npm run test:sql:standard
+        run: pnpm run site:build
+      - run: pnpm run api:check:built
+      - run: pnpm run test:sql:standard
       - name: Heap plateau
-        run: npm run soak:memory
+        run: pnpm run soak:memory
 
   affected-tests:
     name: Affected tests (${{ matrix.part }})
@@ -178,7 +178,7 @@ jobs:
       # --prepared: test the build above instead of rebuilding.
       - name: Test part ${{ matrix.part }}
         run: >-
-          npm run check:fast -- --selection selection.json --skip-static --prepared --shard=${{ matrix.part }}
+          pnpm run check:fast --selection selection.json --skip-static --prepared --shard=${{ matrix.part }}
           --reporter=default --reporter=json
           --outputFile.json=durations/vitest-affected-${{ strategy.job-index }}.json
       - name: Upload this part's report
@@ -224,7 +224,7 @@ jobs:
       - name: Require every selected file in exactly one part
         run: |
           mkdir -p durations/affected
-          npx vite-node scripts/check-parts.mts plan selection.json durations/affected
+          pnpm exec vite-node scripts/check-parts.mts plan selection.json durations/affected
 
   # ── The whole gate: every push to main, and dispatch ───────────────────────────────────────────
 
@@ -240,32 +240,32 @@ jobs:
           node-version: 24
       # First, because a version that only moved on one package is a broken install rather than a
       # broken build, and nothing later in this job would notice.
-      - run: npm run version:check
-      - run: npm run format
+      - run: pnpm run version:check
+      - run: pnpm run format
       # On this fresh checkout, its `tsc -b --force` is the clean package build: there is no
       # earlier output to reuse. The site, scripts, and browser harnesses are checked against it.
-      - run: npm run typecheck
+      - run: pnpm run typecheck
       # Type-aware ESLint over the whole repository outgrew Node's default ~4 GiB heap (run
       # 43344943754 failed with a heap OOM at 3.9 GiB). Public runners have 16 GiB.
-      - run: npm run lint
+      - run: pnpm run lint
         env:
           NODE_OPTIONS: --max-old-space-size=8192
-      # `npm run build` is `clean`, that same forced package build, then the site. The packages
+      # `pnpm run build` is `clean`, that same forced package build, then the site. The packages
       # were just built from scratch by the step above, so only the site is left to build.
       - name: Build the site
-        run: npm run site:build
+        run: pnpm run site:build
       # The public API surface is a contract: an unclassified subpath, a declaration change, or a
       # type-only export turning runtime fails here, matching the pre-push hook's gate. Checked
       # against the declarations built above rather than a third forced build of the same source.
-      - run: npm run api:check:built
+      - run: pnpm run api:check:built
       # The committed portable SQLLogicTest profile adds 6,345 result-checked queries without
       # network access. It is intentionally standard local/PR coverage, not a nightly-only net.
-      - run: npm run test:sql:standard
+      - run: pnpm run test:sql:standard
       # Forced-GC samples across repeated queries, writes, live subscriptions, and database
       # lifecycles. Caches may warm once; a continuing post-warmup climb fails the merge gate. It
       # takes seconds, so it rides on this job's install rather than holding a runner of its own.
       - name: Heap plateau
-        run: npm run soak:memory
+        run: pnpm run soak:memory
 
   # Differential, conformance and SQLLogicTest suites with every segment packed that can be
   # (`MINNOW_FORCE_PACKING=1`). The pre-push hook used to be its only runner; it now runs here,
@@ -280,8 +280,8 @@ jobs:
       - uses: ./.github/actions/install
         with:
           node-version: 24
-      - run: npm run test:prepare
-      - run: npm run test:packed
+      - run: pnpm run test:prepare
+      - run: pnpm run test:packed
 
   # A fresh hosted runner executes only these latency workloads, one worker and no
   # coverage instrumentation. The parallel unit lane keeps deterministic work counts.
@@ -295,9 +295,9 @@ jobs:
       - uses: ./.github/actions/install
         with:
           node-version: 24
-      - run: npm run test:prepare
+      - run: pnpm run test:prepare
       - name: Require original stall and key-forward trim limits
-        run: npx vitest run --config vitest.stall-latency.config.ts --project stall-latency --maxWorkers=1
+        run: pnpm exec vitest run --config vitest.stall-latency.config.ts --project stall-latency --maxWorkers=1
 
   # The unit suite under coverage, in seven parts. Every test file runs in exactly one part, chosen
   # by its measured duration (scripts/test-shards.ts, weights in scripts/test-durations.json) so the
@@ -326,12 +326,12 @@ jobs:
       # The suite imports the packages through their built entry points, and the console snippet
       # tests check against the declaration bundle generated from them. The site itself is built
       # and checked by the static job.
-      - run: npm run test:prepare
+      - run: pnpm run test:prepare
       # The blob report carries this part's results and coverage to the merge below, which is where
       # the coverage floors are judged.
       - name: Test ${{ matrix.part }}
         run: >-
-          npm run test:coverage -- --shard=${{ matrix.part }} --reporter=default --reporter=blob
+          pnpm run test:coverage --shard=${{ matrix.part }} --reporter=default --reporter=blob
           --reporter=json --outputFile.json=durations/vitest-coverage-${{ strategy.job-index }}.json
         env:
           MINNOW_COVERAGE_PART: "1"
@@ -346,7 +346,7 @@ jobs:
           # A rerun of a failed part replaces its earlier report; the merge reads the latest of each.
           overwrite: true
           retention-days: 7
-      # Per-file durations for refreshing the part weights (`npm run test:durations`).
+      # Per-file durations for refreshing the part weights (`pnpm run test:durations`).
       - name: Upload this part's durations
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -359,7 +359,7 @@ jobs:
 
   # Coverage rather than a bare run: the thresholds in vitest.config.ts are a ratchet, and a
   # ratchet nothing turns is just a number in a file. Merged here, they are judged on every part's
-  # coverage combined, exactly as one `npm run test:coverage` judges a whole run. It runs after a
+  # coverage combined, exactly as one `pnpm run test:coverage` judges a whole run. It runs after a
   # failed part too, because a failed run is exactly when the report is worth reading.
   coverage:
     name: Unit test results and coverage floors
@@ -379,7 +379,7 @@ jobs:
           merge-multiple: true
       # Replays every part's results, fails on any failed test, and enforces the coverage floors.
       - name: Merge the parts and enforce the coverage floors
-        run: npm run test:coverage -- --merge-reports
+        run: pnpm run test:coverage --merge-reports
       # The parts choose their files by measured duration; this proves from what each part
       # reported that together they ran every test file a whole run would, each exactly once.
       - uses: actions/download-artifact@v8
@@ -388,7 +388,7 @@ jobs:
           path: durations/coverage
           merge-multiple: true
       - name: Require every test file in exactly one part
-        run: npx vite-node scripts/check-parts.mts vitest durations/coverage
+        run: pnpm exec vite-node scripts/check-parts.mts vitest durations/coverage
       - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v7
@@ -508,15 +508,15 @@ jobs:
           path: ${{ matrix.cache_path }}
           key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ steps.playwright.outputs.version }}
       - name: Install browser
-        run: npx playwright install ${{ matrix.browser }}
+        run: pnpm exec playwright install ${{ matrix.browser }}
         if: steps.browser.outputs.cache-hit != 'true'
       - name: Install browser system dependencies
-        run: npx playwright install-deps ${{ matrix.browser }}
+        run: pnpm exec playwright install-deps ${{ matrix.browser }}
         if: runner.os == 'Linux'
       - name: Test library in ${{ matrix.name }}
         id: library
         if: matrix.part
-        run: npm run test:browser:library -- --project ${{ matrix.browser }}
+        run: pnpm run test:browser:library --project ${{ matrix.browser }}
         env:
           MINNOW_BROWSER: ${{ matrix.browser }}
           MINNOW_BROWSER_PART: ${{ matrix.part }}
@@ -529,7 +529,7 @@ jobs:
             playwright-report/
             test-results/
           retention-days: 14
-      # Per-spec durations for refreshing the part weights (`npm run test:durations`).
+      # Per-spec durations for refreshing the part weights (`pnpm run test:durations`).
       - name: Upload library durations
         if: always() && (steps.library.outcome == 'success' || steps.library.outcome == 'failure')
         uses: actions/upload-artifact@v7
@@ -544,7 +544,7 @@ jobs:
       - name: Test rebuild owner in ${{ matrix.browser }}
         id: next-owner
         if: matrix.site
-        run: npm run test:browser:next-owner -- --project ${{ matrix.browser }}
+        run: pnpm run test:browser:next-owner --project ${{ matrix.browser }}
       - name: Upload rebuild owner reports and traces
         if: always() && (steps.next-owner.outcome == 'success' || steps.next-owner.outcome == 'failure')
         uses: actions/upload-artifact@v7
@@ -557,7 +557,7 @@ jobs:
       - name: Test site in ${{ matrix.browser }}
         id: site
         if: matrix.site
-        run: npm run test:browser:site -- --project ${{ matrix.browser }}
+        run: pnpm run test:browser:site --project ${{ matrix.browser }}
       - name: Upload site reports, traces, and plans
         if: always() && (steps.site.outcome == 'success' || steps.site.outcome == 'failure')
         uses: actions/upload-artifact@v7
@@ -572,7 +572,7 @@ jobs:
       # workspace links cannot expose. It launches Chromium, so run it once on that installed leg.
       - name: Test packed consumer
         if: matrix.consumer
-        run: npm run test:consumer
+        run: pnpm run test:consumer
 
   # Preserve the stable required-check name while making any failed, cancelled, or skipped matrix
   # result fail the aggregate gate.
@@ -598,7 +598,7 @@ jobs:
         id: engines
         env:
           GH_TOKEN: ${{ github.token }}
-        run: npx vite-node scripts/browser-gate.mts
+        run: pnpm exec vite-node scripts/browser-gate.mts
       # The library parts choose their specs by measured duration; this proves from what each part
       # reported that together they ran every test an unsplit run lists, each exactly once.
       - uses: actions/download-artifact@v8
@@ -606,7 +606,7 @@ jobs:
           pattern: durations-playwright-*
           path: durations
       # Listing loads the specs, which import the built core package.
-      - run: npx tsc -b packages/core
+      - run: pnpm exec tsc -b packages/core
       - name: Require every library test in exactly one part
         env:
           WEBKIT_PARTS: ${{ steps.engines.outputs.webkit_parts }}
@@ -622,7 +622,7 @@ jobs:
             mkdir -p "parts/$browser"
             cp durations/durations-playwright-"$browser"-*/*.json "parts/$browser/"
             # shellcheck disable=SC2086
-            npx vite-node scripts/check-parts.mts playwright "$browser" "parts/$browser" $parts
+            pnpm exec vite-node scripts/check-parts.mts playwright "$browser" "parts/$browser" $parts
           done
 
   engines-floor-part:
@@ -636,7 +636,7 @@ jobs:
     # 48204462752. Seven project to about 18 minutes each on a median runner.
     # Keep the engines-floor warning's 1260 s threshold and "30-minute" message in sync with this timeout.
     timeout-minutes: 30
-    # The first part also runs the full `npm run build` on Node 22; the rest only build what the
+    # The first part also runs the full `pnpm run build` on Node 22; the rest only build what the
     # tests import. Every part gives the first one the same head start in its assignment, so the
     # reserve must be the same for all of them, which a job-level value guarantees.
     env:
@@ -661,15 +661,15 @@ jobs:
           # aspirational — node:sqlite in particular moved between 22 and 24.
           node-version: 22
       - if: matrix.build
-        run: npm run build
+        run: pnpm run build
       - if: ${{ !matrix.build }}
-        run: npm run test:prepare
+        run: pnpm run test:prepare
       # Every project, so the maintenance workload runs in whichever shard holds it, alone and
       # after that shard's other files, as in a whole run.
       - run: >-
-          npm run test:unit -- --shard=${{ matrix.shard }} --reporter=default --reporter=json
+          pnpm run test:unit --shard=${{ matrix.shard }} --reporter=default --reporter=json
           --outputFile.json=durations/vitest-plain-${{ strategy.job-index }}.json
-      # Per-file durations for refreshing the part weights (`npm run test:durations`).
+      # Per-file durations for refreshing the part weights (`pnpm run test:durations`).
       - name: Upload this part's durations
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -722,4 +722,4 @@ jobs:
           path: durations/plain
           merge-multiple: true
       - name: Require every test file in exactly one part
-        run: npx vite-node scripts/check-parts.mts vitest durations/plain
+        run: pnpm exec vite-node scripts/check-parts.mts vitest durations/plain

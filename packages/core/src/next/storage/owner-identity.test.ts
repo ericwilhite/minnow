@@ -5,7 +5,7 @@ import { createReach, OWNER_IDENTITY_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { DURABLE_READER_VERSION, DURABLE_WRITER_VERSION } from "../durable-format.js";
 import { xxHash32 } from "../hash/xxhash32.js";
-import { OwnershipLostError, StoreCorruptionError } from "./contract.js";
+import { OwnershipLostError, StoreCorruptionError, StoreLockedError } from "./contract.js";
 import {
   decodeOwnerIdentity,
   encodeOwnerIdentity,
@@ -15,6 +15,7 @@ import {
   nextIdentity,
   requireIdentity,
   storedIdentity,
+  withExclusiveDeleteLock,
 } from "./owner-identity.js";
 
 const reach = createReach("durable owner identity", OWNER_IDENTITY_REACH);
@@ -129,4 +130,54 @@ it("refuses either future capability with the unsupported-format type", () => {
       );
     }
   }
+});
+
+it("withExclusiveDeleteLock throws StoreLockedError when the database is open", async () => {
+  const busyLocks = {
+    request: async (
+      _name: string,
+      options: { ifAvailable?: boolean; signal?: AbortSignal },
+      callback: (lock: unknown) => Promise<void>,
+    ) => {
+      if (options.ifAvailable === true) {
+        await callback(null);
+        return;
+      }
+      await new Promise<void>((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () => {
+          const reason: unknown = options.signal?.reason;
+          reject(reason instanceof Error ? reason : new Error(String(reason)));
+        });
+      });
+    },
+  };
+  let caughtImmediate: unknown;
+  try {
+    await withExclusiveDeleteLock("app", { locks: busyLocks, inUseTimeoutMs: 0 }, async () =>
+      Promise.resolve(),
+    );
+  } catch (error) {
+    caughtImmediate = error;
+  }
+  expect(caughtImmediate).toBeInstanceOf(StoreLockedError);
+  expect(caughtImmediate).toMatchObject({
+    code: "MINNOW_STORE_LOCKED",
+    storeName: "app",
+    waitedMs: 0,
+  });
+
+  let caughtTimedOut: unknown;
+  try {
+    await withExclusiveDeleteLock("app", { locks: busyLocks, inUseTimeoutMs: 15 }, async () =>
+      Promise.resolve(),
+    );
+  } catch (error) {
+    caughtTimedOut = error;
+  }
+  expect(caughtTimedOut).toBeInstanceOf(StoreLockedError);
+  expect(caughtTimedOut).toMatchObject({
+    code: "MINNOW_STORE_LOCKED",
+    storeName: "app",
+    waitedMs: 15,
+  });
 });

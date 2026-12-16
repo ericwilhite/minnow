@@ -14,7 +14,7 @@
  * in DATE text. Calendar is proleptic Gregorian, as in PostgreSQL.
  */
 import { dateMilliseconds } from "../date-value.js";
-import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "./types.js";
+import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, MICROS_PER_DAY } from "./types.js";
 
 /** Days from 1970-01-01 to 2000-01-01. */
 export const PG_EPOCH_UNIX_DAYS = 10_957;
@@ -87,7 +87,7 @@ export function formatDate(days: number): string {
 
 /** Malformed datetime text, distinct from fields or values outside their valid range. */
 export class DatetimeSyntaxError extends RangeError {
-  constructor(type: "date" | "timestamp" | "timestamp with time zone", text: string) {
+  constructor(type: "date" | "timestamp" | "timestamp with time zone" | "interval", text: string) {
     // PostgreSQL quotes the UTF-8 it received. Unicode mode matches lone surrogates only.
     super(`invalid input syntax for type ${type}: "${text.replace(/\p{Surrogate}/gu, "\uFFFD")}"`);
   }
@@ -194,4 +194,260 @@ export function unixMillisFromTimestamp(micros: bigint): number {
   const unix = micros + PG_EPOCH_UNIX_MICROS;
   const millis = unix / 1000n - (unix % 1000n < 0n ? 1n : 0n);
   return Number(millis);
+}
+
+const INTERVAL_TIME_FIELD = /([+-]?)(\d+):(\d{2})(?::(\d{2})(?:\.(\d+))?)?/gy;
+const INTERVAL_UNIT_FIELD = /([+-]?(?:\d+\.?\d*|\.\d+))\s*([a-z]+)/gy;
+const INTERVAL_BARE_NUMBER = /^([+-]?(?:\d+\.?\d*|\.\d+))$/u;
+const INTERVAL_UNITS: ReadonlyMap<
+  string,
+  { readonly months?: number; readonly days?: number; readonly usecs?: number }
+> = new Map([
+  ["millennia", { months: 12000 }],
+  ["millennium", { months: 12000 }],
+  ["mil", { months: 12000 }],
+  ["mils", { months: 12000 }],
+  ["centuries", { months: 1200 }],
+  ["century", { months: 1200 }],
+  ["cent", { months: 1200 }],
+  ["c", { months: 1200 }],
+  ["decades", { months: 120 }],
+  ["decade", { months: 120 }],
+  ["dec", { months: 120 }],
+  ["decs", { months: 120 }],
+  ["years", { months: 12 }],
+  ["year", { months: 12 }],
+  ["yr", { months: 12 }],
+  ["yrs", { months: 12 }],
+  ["y", { months: 12 }],
+  ["months", { months: 1 }],
+  ["month", { months: 1 }],
+  ["mons", { months: 1 }],
+  ["mon", { months: 1 }],
+  ["weeks", { days: 7 }],
+  ["week", { days: 7 }],
+  ["w", { days: 7 }],
+  ["days", { days: 1 }],
+  ["day", { days: 1 }],
+  ["d", { days: 1 }],
+  ["hours", { usecs: 3_600_000_000 }],
+  ["hour", { usecs: 3_600_000_000 }],
+  ["hrs", { usecs: 3_600_000_000 }],
+  ["hr", { usecs: 3_600_000_000 }],
+  ["h", { usecs: 3_600_000_000 }],
+  ["minutes", { usecs: 60_000_000 }],
+  ["minute", { usecs: 60_000_000 }],
+  ["mins", { usecs: 60_000_000 }],
+  ["min", { usecs: 60_000_000 }],
+  ["m", { usecs: 60_000_000 }],
+  ["seconds", { usecs: 1_000_000 }],
+  ["second", { usecs: 1_000_000 }],
+  ["secs", { usecs: 1_000_000 }],
+  ["sec", { usecs: 1_000_000 }],
+  ["s", { usecs: 1_000_000 }],
+  ["milliseconds", { usecs: 1_000 }],
+  ["millisecond", { usecs: 1_000 }],
+  ["msecs", { usecs: 1_000 }],
+  ["msec", { usecs: 1_000 }],
+  ["ms", { usecs: 1_000 }],
+  ["microseconds", { usecs: 1 }],
+  ["microsecond", { usecs: 1 }],
+  ["usecs", { usecs: 1 }],
+  ["usec", { usecs: 1 }],
+  ["us", { usecs: 1 }],
+]);
+
+function roundIntervalFracMicros(fracRaw: string): number {
+  if (fracRaw.length === 0) return 0;
+  let frac = Number(fracRaw.slice(0, 6).padEnd(6, "0"));
+  if (fracRaw.length > 6) {
+    const d6 = Number(fracRaw[6]);
+    const tailNonZero = /[1-9]/.test(fracRaw.slice(7));
+    if (d6 > 5 || (d6 === 5 && (tailNonZero || (frac & 1) === 1))) frac++;
+  }
+  return frac;
+}
+
+/** Exact decimal-string * BigInt scale with half-to-even rounding (supports > 2^53 µs). */
+function scaleDecimalTextBigInt(numText: string, factor: bigint): bigint {
+  let s = numText;
+  let neg = false;
+  if (s.startsWith("-")) {
+    neg = true;
+    s = s.slice(1);
+  } else if (s.startsWith("+")) {
+    s = s.slice(1);
+  }
+  const dot = s.indexOf(".");
+  const intStr = dot === -1 ? s : s.slice(0, dot);
+  const fracStr = dot === -1 ? "" : s.slice(dot + 1);
+  let res = (intStr.length > 0 ? BigInt(intStr) : 0n) * factor;
+  if (fracStr.length > 0) {
+    const den = 10n ** BigInt(fracStr.length);
+    const num = BigInt(fracStr) * factor;
+    const q = num / den;
+    const r = num % den;
+    const twice = r * 2n;
+    res += twice > den || (twice === den && (q & 1n) === 1n) ? q + 1n : q;
+  }
+  return neg ? -res : res;
+}
+
+/**
+ * Shared PostgreSQL interval text parser (ISO 8601, Postgres verbose, HMS, bare seconds,
+ * infinity). Returns `"overflow"` on field overflow and throws `DatetimeSyntaxError` (`22007`)
+ * on malformed text, so both `lower/` and `exec/` share one implementation without layering cycles.
+ */
+export function parseIntervalFields(
+  text: string,
+): { readonly months: number; readonly days: number; readonly micros: bigint } | "overflow" {
+  const source = text.trim().toLowerCase();
+  if (source === "infinity" || source === "+infinity")
+    return { months: INT32_MAX, days: INT32_MAX, micros: INT64_MAX };
+  if (source === "-infinity") return { months: INT32_MIN, days: INT32_MIN, micros: INT64_MIN };
+  if (source.startsWith("p") || source.startsWith("-p") || source.startsWith("+p")) {
+    const neg = source.startsWith("-");
+    const body = source.replace(/^[+-]?p/, "");
+    const m =
+      /^(?:([+-]?\d+(?:\.\d+)?)y)?(?:([+-]?\d+(?:\.\d+)?)m)?(?:([+-]?\d+(?:\.\d+)?)w)?(?:([+-]?\d+(?:\.\d+)?)d)?(?:t(?:([+-]?\d+(?:\.\d+)?)h)?(?:([+-]?\d+(?:\.\d+)?)m)?(?:([+-]?\d+(?:\.\d+)?)s)?)?$/.exec(
+        body,
+      );
+    if (m !== null && body.length > 0 && body !== "t") {
+      let months = 0;
+      let days = 0;
+      let micros = 0n;
+      const sign = neg ? -1 : 1;
+      if (m[1] !== undefined) months += Math.round(Number(m[1]) * 12);
+      if (m[2] !== undefined) {
+        const v = Number(m[2]);
+        const whole = Math.trunc(v);
+        months += whole;
+        const fd = (v - whole) * 30;
+        const wd = Math.trunc(fd);
+        days += wd;
+        micros += BigInt(Math.round((fd - wd) * MICROS_PER_DAY));
+      }
+      if (m[3] !== undefined) {
+        const fd = Number(m[3]) * 7;
+        const wd = Math.trunc(fd);
+        days += wd;
+        micros += BigInt(Math.round((fd - wd) * MICROS_PER_DAY));
+      }
+      if (m[4] !== undefined) {
+        const fd = Number(m[4]);
+        const wd = Math.trunc(fd);
+        days += wd;
+        micros += BigInt(Math.round((fd - wd) * MICROS_PER_DAY));
+      }
+      if (m[5] !== undefined) micros += scaleDecimalTextBigInt(m[5], 3_600_000_000n);
+      if (m[6] !== undefined) micros += scaleDecimalTextBigInt(m[6], 60_000_000n);
+      if (m[7] !== undefined) micros += scaleDecimalTextBigInt(m[7], 1_000_000n);
+      const signedMicros = micros === 0n ? 0n : BigInt(sign) * micros;
+      if (
+        months < INT32_MIN ||
+        months > INT32_MAX ||
+        days < INT32_MIN ||
+        days > INT32_MAX ||
+        signedMicros < INT64_MIN ||
+        signedMicros > INT64_MAX
+      )
+        return "overflow";
+      return {
+        months: months === 0 ? 0 : sign * months,
+        days: days === 0 ? 0 : sign * days,
+        micros: signedMicros,
+      };
+    }
+  }
+  let months = 0;
+  let days = 0;
+  let microseconds = 0n;
+  let matched = 0;
+  let at = source.startsWith("@") ? 1 : 0;
+  let ago = false;
+  const addDays = (amount: number): void => {
+    const whole = Math.trunc(amount);
+    days += whole;
+    microseconds += BigInt(Math.round((amount - whole) * MICROS_PER_DAY));
+  };
+  const bareCandidate = source.slice(at).trim();
+  const bareAgo = /\s+ago$/u.exec(bareCandidate);
+  const bareBody = bareAgo !== null ? bareCandidate.slice(0, bareAgo.index).trim() : bareCandidate;
+  if (INTERVAL_BARE_NUMBER.test(bareBody)) {
+    const rawMicros = scaleDecimalTextBigInt(bareBody, 1_000_000n);
+    const signed = bareAgo !== null ? -rawMicros : rawMicros;
+    if (signed < INT64_MIN || signed > INT64_MAX) return "overflow";
+    return { months: 0, days: 0, micros: signed };
+  }
+  while (at < source.length) {
+    const code = source.charCodeAt(at);
+    if (code === 32 || (code >= 9 && code <= 13)) {
+      at++;
+      continue;
+    }
+    if (source.startsWith("ago", at) && source.slice(at + 3).trim() === "" && matched > 0) {
+      ago = true;
+      break;
+    }
+    INTERVAL_TIME_FIELD.lastIndex = at;
+    const time = INTERVAL_TIME_FIELD.exec(source);
+    if (time !== null) {
+      const minutes = Number(time[3]);
+      const seconds = Number(time[4] ?? "0");
+      if (minutes > 59 || seconds > 59) throw new DatetimeSyntaxError("interval", text);
+      const fraction = time[5] ?? "";
+      const fracMicros = BigInt(roundIntervalFracMicros(fraction));
+      const mag =
+        BigInt(time[2] ?? "0") * 3_600_000_000n +
+        BigInt(minutes) * 60_000_000n +
+        BigInt(seconds) * 1_000_000n +
+        fracMicros;
+      microseconds += time[1] === "-" ? -mag : mag;
+      at = INTERVAL_TIME_FIELD.lastIndex;
+      matched++;
+      continue;
+    }
+    INTERVAL_UNIT_FIELD.lastIndex = at;
+    const part = INTERVAL_UNIT_FIELD.exec(source);
+    if (part === null) throw new DatetimeSyntaxError("interval", text);
+    const scale = INTERVAL_UNITS.get(part[2] ?? "");
+    if (scale === undefined) throw new DatetimeSyntaxError("interval", text);
+    const numStr = part[1] ?? "0";
+    const amount = Number(numStr);
+    if (scale.months !== undefined) {
+      const whole = Math.trunc(amount);
+      const frac = amount - whole;
+      if (scale.months === 1) {
+        months += whole;
+        addDays(frac * 30);
+      } else {
+        months += whole * scale.months + Math.round(frac * scale.months);
+      }
+    } else if (scale.days !== undefined) {
+      addDays(amount * scale.days);
+    } else {
+      microseconds += scaleDecimalTextBigInt(numStr, BigInt(scale.usecs ?? 1));
+    }
+    at = INTERVAL_UNIT_FIELD.lastIndex;
+    matched++;
+  }
+  if (matched === 0) throw new DatetimeSyntaxError("interval", text);
+  const sign = ago ? -1 : 1;
+  const signedMicros = microseconds === 0n ? 0n : BigInt(sign) * microseconds;
+  if (
+    !Number.isSafeInteger(months) ||
+    !Number.isSafeInteger(days) ||
+    months < INT32_MIN ||
+    months > INT32_MAX ||
+    days < INT32_MIN ||
+    days > INT32_MAX ||
+    signedMicros < INT64_MIN ||
+    signedMicros > INT64_MAX
+  )
+    return "overflow";
+  return {
+    months: months === 0 ? 0 : sign * months,
+    days: days === 0 ? 0 : sign * days,
+    micros: signedMicros,
+  };
 }

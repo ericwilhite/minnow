@@ -1,6 +1,7 @@
 dist
 coverage
 node_modules
+pnpm-lock.yaml
 .tasks
 playwright-report
 test-results

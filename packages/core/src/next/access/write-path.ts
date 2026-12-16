@@ -302,6 +302,8 @@ export interface WriteTransaction {
   readonly holderChain: HolderChain;
   /** Committed catalog plus this transaction's DDL. */
   readonly catalog: CatalogView;
+  /** Sequence access bound to this transaction (sees this transaction's uncommitted RESTART IDENTITY resets). */
+  readonly sequences?: SequenceAccess;
   readonly state: "open" | "committing" | "committed" | "rolledBack" | "failed";
   /** Starts the next statement. One statement at a time: the previous one must have ended. */
   statement(options: StatementOptions): Statement;
@@ -358,9 +360,20 @@ export interface SequenceAccess {
    * before anything is consumed: widen to `int64` and call again. Past the bound of a non-cycling
    * sequence it throws `SequenceExhaustedError` (2200H) and consumes nothing.
    */
-  next(sequenceId: number, count: number, out: Int64Values, offset: number): MaybePromise<number>;
+  next(
+    sequenceId: number,
+    count: number,
+    out: Int64Values,
+    offset: number,
+    signal?: AbortSignal,
+  ): MaybePromise<number>;
   /** setval(): a standalone frame too; returns its LSN. */
-  set(sequenceId: number, value: bigint, isCalled: boolean): MaybePromise<number>;
+  set(
+    sequenceId: number,
+    value: bigint,
+    isCalled: boolean,
+    signal?: AbortSignal,
+  ): MaybePromise<number>;
 }
 
 /** A table's planning summary (shape of lower/statistics.ts `TablePlanningStatistics`). */

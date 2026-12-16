@@ -994,10 +994,14 @@ async function run(
       server.accept(owner.port1);
       const dropped = new Set<number>();
       const doneDropped = new Set<number>();
+      const replyDropped = new Set<number>();
       owner.port2.onmessage = (event: MessageEvent) => {
         const { t, seq } = event.data as { t?: unknown; seq?: unknown };
         if (typeof seq !== "number" || !dropped.has(seq)) relay.port1.postMessage(event.data);
-        else if (t === "done") doneDropped.add(seq);
+        else {
+          if (t === "done") doneDropped.add(seq);
+          if (t === "done" || t === "value" || t === "error") replyDropped.add(seq);
+        }
       };
       relay.port1.onmessage = (event: MessageEvent) => {
         const { seq, text, resolvedThrough } = event.data as {
@@ -1030,13 +1034,20 @@ async function run(
         void statement(w, readText, 0, "lost read");
         const result = statement(w, writeText, 0, "commit");
         const write = requests.at(-1);
-        for (
-          let i = 0;
-          i < 64 && !(lostAppend.armed ? lostAppend.reached : dropped.size === (queued ? 2 : 1));
-          i++
-        )
-          await turns(1);
-        await turns(32);
+        if (lostAppend.armed) {
+          for (let i = 0; i < 200 && !lostAppend.reached; i++) await turns(1);
+          await turns(32);
+        } else {
+          // Wait for the owner's dropped reply on the first send (up to 256 event-loop turns
+          // so a 1 MiB scan + INSERT finishes under CI load and 0.5ms cooperative yields,
+          // without stalling for DEADLINE_MS when an earlier open import holds the write).
+          for (let i = 0; i < 256; i++) {
+            const pending = sent.get(writeText);
+            if (pending !== undefined && replyDropped.has(pending.seq)) break;
+            await turns(1);
+          }
+          await turns(4);
+        }
         const first = sent.get(writeText);
         const sawCommit = queued && first !== undefined && doneDropped.has(first.seq);
         if (
@@ -1057,7 +1068,7 @@ async function run(
         }
         reread.armed = queued;
         await within(reconnect(w), DEADLINE_MS);
-        for (let i = 0; i < 64 && reread.armed && !reread.reached; i++) await turns(1);
+        for (let i = 0; i < 200 && reread.armed && !reread.reached; i++) await turns(1);
         if (queued && reread.holding && write !== undefined && write.answer === undefined)
           write.lost = "queued";
         let importer: number | null = null;

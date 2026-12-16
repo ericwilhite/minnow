@@ -14,8 +14,8 @@ import {
   type PointTable,
 } from "../point-sql.ts";
 import * as duckdb from "@duckdb/duckdb-wasm";
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { deleteOpfsDatabase } from "@minnowdb/core/storage/opfs";
+import { MinnowDatabaseClient } from "../../../packages/core/dist/engine/client.js";
+import { deleteOpfsDatabase } from "../../../packages/core/dist/storage/opfs/index.js";
 import * as arrow from "apache-arrow";
 import { commerceEntities, generateEntityBatch } from "../../../apps/site/bench/benchmark.ts";
 import { STAR_TABLES, type EngineId, type MinnowVariant } from "../catalogue.ts";
@@ -76,6 +76,17 @@ export interface Engine {
   insertColumns?(table: string, columns: Record<string, unknown[]>): Promise<void>;
   /** Minnow only: a table from logical (0.x) or SQL (next/) column types. */
   createTable?(name: string, columns: readonly MinnowColumn[], primaryKey?: string): Promise<void>;
+  /** Minnow 1.0 only: storage statistics for settling. */
+  storageStats?(): Promise<{
+    readonly appliedLsn: number;
+    readonly durableLsn: number;
+    readonly memtableBytes: number;
+    readonly frozenMemtables: number;
+    readonly frozenMemtableBytes: number;
+    readonly levelZeroRuns: number;
+    readonly garbageBytes: number;
+    readonly backpressure: boolean;
+  }>;
   close(): Promise<void>;
   /** Stops the engine's workers at once; used when a deadline fires. */
   kill(): void;
@@ -1143,26 +1154,70 @@ async function pointCompact(input: {
   table: PointTable;
 }): Promise<{ ms: number; result: unknown }> {
   const started = performance.now();
-  if (engine().kind === "minnow" && MINNOW_VARIANT !== "legacy")
-    throw new Error("Unsupported: next/ has no explicit table compaction");
+  if (engine().kind === "minnow" && MINNOW_VARIANT !== "legacy") {
+    throw new Error(
+      "next/ does not expose explicit point compaction (maintenance is background-managed)",
+    );
+  }
   const result =
     engine().kind === "minnow" ? await minnowClient().compactTable(input.table) : "not applicable";
   return { ms: performance.now() - started, result: JSON.parse(JSON.stringify(result)) as unknown };
 }
 
 /**
- * Waits for Minnow's background maintenance to finish: no compaction or collection job active,
- * collection neither running nor requested, and the store's footprint unchanged for ten
- * observations 250 ms apart. The same rule the Node gate uses for its settled shapes. Other
- * engines have no background work and settle at once.
+ * Waits for Minnow's background maintenance to finish:
+ * - On legacy Minnow: no compaction or collection job active, collection neither running nor
+ *   requested, and the store's footprint unchanged for ten observations 250 ms apart.
+ * - On 1.0 (`next-*`): durability caught up (`durableLsn === appliedLsn`), no backpressure or
+ *   frozen memtables, and `storageStats()` footprint unchanged for ten observations 200 ms apart.
+ *   Note: `storageStats()` does not expose internal merge-task activity directly, so the 2 s
+ *   quiet window guards against catching an in-flight L0 merge.
+ * Other engines have no background work and settle at once.
  */
 async function settle(input: {
   timeoutMs: number;
 }): Promise<{ settledMs: number; footprint: string; observable: boolean }> {
   const started = performance.now();
-  if (engine().kind !== "minnow") return { settledMs: 0, footprint: "", observable: true };
-  // next/ exposes no maintenance status: the driver waits for a quiet renderer instead.
-  if (MINNOW_VARIANT !== "legacy") return { settledMs: 0, footprint: "", observable: false };
+  const currentEngine = engine();
+  if (currentEngine.kind !== "minnow") return { settledMs: 0, footprint: "", observable: true };
+  if (MINNOW_VARIANT !== "legacy") {
+    if (currentEngine.storageStats === undefined)
+      return { settledMs: 0, footprint: "", observable: false };
+    let previous = "";
+    let quiet = 0;
+    for (;;) {
+      if (performance.now() - started > input.timeoutMs) {
+        throw new Error(
+          `1.0 maintenance did not settle within ${String(input.timeoutMs)} ms (last footprint ${previous})`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const stats = await currentEngine.storageStats();
+      if (
+        stats.frozenMemtables > 0 ||
+        stats.frozenMemtableBytes > 0 ||
+        stats.durableLsn < stats.appliedLsn ||
+        stats.backpressure
+      ) {
+        quiet = 0;
+        previous = "";
+        continue;
+      }
+      const footprint = JSON.stringify([
+        stats.appliedLsn,
+        stats.durableLsn,
+        stats.memtableBytes,
+        stats.frozenMemtables,
+        stats.frozenMemtableBytes,
+        stats.levelZeroRuns,
+        stats.garbageBytes,
+      ]);
+      quiet = footprint === previous ? quiet + 1 : 0;
+      previous = footprint;
+      if (quiet >= 10)
+        return { settledMs: performance.now() - started - 2000, footprint, observable: true };
+    }
+  }
   const client = minnowClient();
   let previous = "";
   let quiet = 0;
@@ -1204,6 +1259,7 @@ async function settle(input: {
 async function open(request: OpenRequest): Promise<PageResult<OpenResult>> {
   return guarded(async () => {
     if (current !== undefined) await close();
+    workerFault = undefined;
     const started = performance.now();
     if (request.engine === "minnow") {
       current = await openMinnow(request);
@@ -1227,7 +1283,9 @@ async function close(abrupt?: true): Promise<boolean> {
   // After a failed query, stop the workers as a closing tab does; Gate A reopens what that leaves.
   if (abrupt === true) engineToClose?.kill();
   else if (engineToClose !== undefined) await engineToClose.close();
-  if (workerFault !== undefined) throw new Error(`WorkerFailure: ${workerFault}`);
+  const fault = workerFault;
+  workerFault = undefined;
+  if (fault !== undefined) throw new Error(`WorkerFailure: ${fault}`);
   return true;
 }
 

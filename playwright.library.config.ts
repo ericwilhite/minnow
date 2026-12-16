@@ -22,7 +22,7 @@ export default defineConfig({
   ...(testMatch === undefined ? {} : { testMatch }),
   reporter: [...runnerDefaults.reporter, ...partReporters()],
   webServer: {
-    command: `node apps/site/scripts/vendor-engines.mjs && npx vite --config vite.library.config.ts --host 127.0.0.1 --port ${String(port)} --strictPort`,
+    command: `node apps/site/scripts/vendor-engines.mjs && pnpm exec vite --config vite.library.config.ts --host 127.0.0.1 --port ${String(port)} --strictPort`,
     url: `${localUrl(port)}/packages/core/browser/`,
     reuseExistingServer: false,
   },

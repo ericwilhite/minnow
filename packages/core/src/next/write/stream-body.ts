@@ -331,6 +331,8 @@ export async function streamBody(
     await pause(check);
   }
   if (tx.ftsEffect) count++;
+  const sequenceResets = tx.hooks.txSequenceResets();
+  count += sequenceResets.length;
   writer.varuint(count);
   const discarded = tx.discardedByTruncate();
   let orderOffset = 0;
@@ -448,6 +450,11 @@ export async function streamBody(
     writer.varuint(tx.ftsEffect.transaction);
     writer.varuint(tx.ftsEffect.rootSequence);
     writer.u8(tx.ftsEffect.invalidated ? 1 : 0);
+  }
+  for (const reset of sequenceResets) {
+    writer.u8(KIND.sequence);
+    writer.varuint(reset.sequenceId);
+    writer.bigint(reset.reservedThrough);
   }
   return count;
 }

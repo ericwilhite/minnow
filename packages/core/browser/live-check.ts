@@ -1,5 +1,5 @@
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import type { QueryRow } from "@minnowdb/core";
+import { MinnowDatabaseClient } from "../src/engine/client.js";
+import type { QueryRow } from "../src/index.js";
 
 /** Real-storage counterpart to the unit patch tests: transferable buffers, private subscriber
  * payloads, numeric ordering and Date reconstruction all cross an actual module worker. */
@@ -7,7 +7,7 @@ export async function runLiveCorrectness(store: "indexeddb" | "opfs"): Promise<{
   checked: number;
   patchRows: number[];
 }> {
-  const worker = new Worker(new URL("./published-worker.ts", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" });
   const client = new MinnowDatabaseClient(worker, {
     store: { kind: store, name: `live-correctness-${crypto.randomUUID()}` },
   });

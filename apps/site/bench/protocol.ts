@@ -3,8 +3,9 @@
  * data shapes for the dataset, query, and suite operations. This module is imported from
  * both sides of the worker boundary and must stay free of heavy imports.
  */
-import { protocolVersion } from "@minnowdb/core/worker-protocol";
 import type { DurabilityMode } from "./benchmark";
+
+export const protocolVersion = 1;
 
 // --- Request/response envelopes -----------------------------------------------------------------
 //

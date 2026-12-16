@@ -1,20 +1,20 @@
 {
   "name": "@minnowdb/site",
-  "version": "0.20.1",
+  "version": "1.0.0-beta.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "next dev",
     "build": "node scripts/build.mjs",
-    "predev": "npm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
-    "prebuild": "npm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
+    "predev": "pnpm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
+    "prebuild": "pnpm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
     "build:packages": "tsc -b ../../packages/core ../../packages/kysely ../../packages/devtools --force",
     "postinstall": "fumadocs-mdx"
   },
   "dependencies": {
-    "@minnowdb/core": ">=0.20.1 <1.0.0",
-    "@minnowdb/devtools": ">=0.3.9 <1.0.0",
-    "@minnowdb/kysely": ">=0.6.1 <1.0.0",
+    "@minnowdb/core": ">=1.0.0-beta.1 <2.0.0",
+    "@minnowdb/devtools": ">=1.0.0-beta.1 <2.0.0",
+    "@minnowdb/kysely": ">=1.0.0-beta.1 <2.0.0",
     "fumadocs-core": "^16.14.4",
     "fumadocs-mdx": "^15.2.3",
     "fumadocs-ui": "^16.14.4",
@@ -25,12 +25,14 @@
     "react-dom": "^19.2.8"
   },
   "devDependencies": {
+    "@duckdb/duckdb-wasm": "1.32.0",
     "@electric-sql/pglite": "^0.5.5",
     "@sqlite.org/sqlite-wasm": "^3.53.0-build1",
     "@tailwindcss/postcss": "^4.3.3",
     "@types/mdx": "^2.0.14",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.4",
+    "apache-arrow": "^17.0.0",
     "postcss": "^8.5.26",
     "tailwindcss": "^4.3.3"
   }

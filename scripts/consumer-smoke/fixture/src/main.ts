@@ -1,7 +1,6 @@
-import { column, schema, table, type QueryResult } from "@minnowdb/core";
-import { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { deleteOpfsDatabase } from "@minnowdb/core/storage/opfs";
-import { readSnapshotSummary } from "@minnowdb/core/storage/snapshots";
+import { column, schema, table } from "@minnowdb/core";
+import { connectNativeWorkerClient, type MinnowDatabaseClient } from "@minnowdb/core/client";
+import { readSnapshotSummary } from "@minnowdb/core/snapshots";
 import { mountMinnowDevtools } from "@minnowdb/devtools";
 import { streamCsv, streamNdjson } from "@minnowdb/export";
 import { createKysely } from "@minnowdb/kysely";
@@ -36,11 +35,22 @@ declare global {
   }
 }
 
-function createClient(kind: "indexeddb" | "opfs", name: string): MinnowDatabaseClient {
-  return new MinnowDatabaseClient(
-    new Worker(new URL("./db-worker.ts", import.meta.url), { type: "module" }),
-    { store: { kind, name } },
-  );
+function createClient(name: string): MinnowDatabaseClient {
+  return connectNativeWorkerClient({
+    database: name,
+    locks: navigator.locks,
+    openBroker: null,
+    createOwnerWorker: () =>
+      new Worker(new URL("./db-worker.ts", import.meta.url), { type: "module" }),
+    context: () => ({
+      kind: "page",
+      visible: true,
+      platform: { mobile: false },
+      superseded: false,
+    }),
+    platform: { mobile: false },
+    announcements: false,
+  });
 }
 
 async function waitFor<T>(read: () => T | undefined, label: string): Promise<T> {
@@ -64,38 +74,54 @@ async function deleteIndexedDb(name: string): Promise<void> {
   });
 }
 
+async function deleteOpfsDir(name: string): Promise<void> {
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(name, { recursive: true });
+  } catch {
+    // Ignore if absent.
+  }
+}
+
 async function streamText(stream: ReadableStream<Uint8Array>): Promise<string> {
   return new Response(stream).text();
 }
 
-async function verifyWorkerApiParity(client: MinnowDatabaseClient): Promise<void> {
-  await client.createTable({
-    name: "worker_api_parity",
-    uniqueKey: "id",
-    columns: [
-      { name: "id", type: "number" },
-      { name: "body", type: "string" },
-      { name: "obsolete", type: "string", nullable: true },
-    ],
-  });
-  await client.insert("worker_api_parity", {
-    id: 1,
-    body: "worker API parity",
-    obsolete: null,
-  });
-  await client.createView("worker_api_parity_view", "SELECT id, body FROM worker_api_parity");
-  await client.createIndex("worker_api_parity_body", "worker_api_parity", "body");
-  await client.buildFtsIndex("worker_api_parity", "body");
-  await client.dropIndex("worker_api_parity_body");
-  await client.dropView("worker_api_parity_view");
-  await client.dropColumn("worker_api_parity", "obsolete");
-
-  const deleted = await client.delete("worker_api_parity", 1);
-  const remaining = await client.query("SELECT id FROM worker_api_parity");
-  if (deleted.deletedRowCount !== 1 || remaining.rows.length !== 0) {
-    throw new Error("The worker single-row delete API did not remove its row");
+async function collectBytes(stream: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+    total += chunk.byteLength;
   }
-  await client.dropTable("worker_api_parity");
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+async function verifyWorkerApiParity(client: MinnowDatabaseClient): Promise<void> {
+  await client.execute(
+    "CREATE TABLE worker_api_parity (id INTEGER PRIMARY KEY, body TEXT NOT NULL, obsolete TEXT)",
+  );
+  await client.insert("worker_api_parity", [{ id: 1, body: "worker API parity", obsolete: null }]);
+  await client.execute(
+    "CREATE VIEW worker_api_parity_view AS SELECT id, body FROM worker_api_parity",
+  );
+  await client.execute("CREATE INDEX worker_api_parity_body ON worker_api_parity (body)");
+  await client.execute("DROP INDEX worker_api_parity_body");
+  await client.execute("DROP VIEW worker_api_parity_view");
+  await client.execute("ALTER TABLE worker_api_parity DROP COLUMN obsolete");
+
+  const deleted = await client.delete("worker_api_parity", [{ id: 1 }]);
+  const remaining = await client.query("SELECT id FROM worker_api_parity");
+  if (deleted.affectedRows !== 1 || remaining.rowCount !== 0) {
+    throw new Error("The worker delete API did not remove its row");
+  }
+  await client.execute("DROP TABLE worker_api_parity");
 }
 
 async function reactProbe(rowCount: number): Promise<string> {
@@ -133,7 +159,7 @@ async function runConsumerSmoke(): Promise<SmokeResult> {
   let reopenedClient: MinnowDatabaseClient | undefined;
 
   try {
-    indexedDbClient = createClient("indexeddb", indexedDbName);
+    indexedDbClient = createClient(indexedDbName);
     await indexedDbClient.ready();
     await verifyWorkerApiParity(indexedDbClient);
     const migration = await indexedDbClient.migrate(appSchema);
@@ -151,30 +177,25 @@ async function runConsumerSmoke(): Promise<SmokeResult> {
       .execute();
     await kysely.destroy();
 
-    const observations: QueryResult[] = [];
-    let liveError: unknown;
-    const live = indexedDbClient.liveQueries({ channelName: `${indexedDbName}-commits` });
-    const subscription = await live.subscribe("SELECT id, name, score FROM items ORDER BY id", {
-      onChange: (result) => observations.push(result),
-      onError: (error) => {
-        liveError = error;
-      },
-    });
-    await waitFor(
-      () => observations.find((result) => result.rows.length === 2),
-      "initial live rows",
+    const live = indexedDbClient.liveQuery<{ id: number; name: string; score: number }>(
+      "SELECT id, name, score FROM items ORDER BY id",
     );
+    const unsubscribe = live.subscribe(() => undefined);
+    await waitFor(() => {
+      const snap = live.getSnapshot();
+      return snap.status === "ready" && snap.rows.length === 2 ? snap : undefined;
+    }, "initial live rows");
     await indexedDbClient.execute("INSERT INTO items (id, name, score) VALUES ($1, $2, $3)", [
       3,
       "Linus",
       30,
     ]);
-    await live.refresh();
     const liveResult = await waitFor(() => {
-      if (liveError !== undefined) throw liveError;
-      return observations.find((result) => result.rows.length === 3);
+      const snap = live.getSnapshot();
+      if (snap.status === "error") throw snap.error;
+      return snap.status === "ready" && snap.rows.length === 3 ? snap : undefined;
     }, "updated live rows");
-    await subscription.close();
+    unsubscribe();
     await live.close();
 
     const csv = await streamText(
@@ -189,42 +210,49 @@ async function runConsumerSmoke(): Promise<SmokeResult> {
     mounted.destroy();
     const reactText = await reactProbe(liveResult.rows.length);
 
-    const snapshot = await indexedDbClient.exportSnapshot();
-    const summary = await readSnapshotSummary(snapshot);
-    await indexedDbClient.close({ terminateWorker: true });
+    const snapshot = await collectBytes(indexedDbClient.exportSnapshotStream());
+    const summary = readSnapshotSummary(snapshot);
+    await indexedDbClient.close();
     indexedDbClient = undefined;
 
-    restoredClient = createClient("opfs", opfsName);
+    restoredClient = createClient(opfsName);
     await restoredClient.ready();
     await restoredClient.importSnapshot(snapshot);
-    const restored = await restoredClient.query("SELECT id FROM items ORDER BY id");
-    await restoredClient.close({ terminateWorker: true });
+    await restoredClient.close();
     restoredClient = undefined;
 
-    reopenedClient = createClient("opfs", opfsName);
+    restoredClient = createClient(opfsName);
+    await restoredClient.ready();
+    const restored = await restoredClient.query("SELECT id FROM items ORDER BY id");
+    await restoredClient.close();
+    restoredClient = undefined;
+
+    reopenedClient = createClient(opfsName);
     await reopenedClient.ready();
     const reopened = await reopenedClient.query("SELECT id FROM items ORDER BY id");
-    await reopenedClient.close({ terminateWorker: true });
+    await reopenedClient.close();
     reopenedClient = undefined;
 
     return {
-      migrationTables: migration.createdTables,
-      workerRows: first.rows as Array<{ id: number; name: string; score: number }>,
+      migrationTables: migration.steps.flatMap((step) =>
+        step.kind === "create-table" ? [step.table.name] : [],
+      ),
+      workerRows: first.rows() as Array<{ id: number; name: string; score: number }>,
       kyselyScore: kyselyRows.reduce((total, row) => total + row.score, 0),
       liveRows: liveResult.rows.length,
       csv,
       ndjsonLines: ndjson.trim().split("\n").length,
       snapshotTables: summary.tableCount,
-      restoredRows: restored.rows.length,
-      reopenedRows: reopened.rows.length,
+      restoredRows: restored.rowCount,
+      reopenedRows: reopened.rowCount,
       reactText,
       devtoolsMounted,
     };
   } finally {
-    await reopenedClient?.close({ terminateWorker: true }).catch(() => undefined);
-    await restoredClient?.close({ terminateWorker: true }).catch(() => undefined);
-    await indexedDbClient?.close({ terminateWorker: true }).catch(() => undefined);
-    await deleteOpfsDatabase({ name: opfsName });
+    await reopenedClient?.close().catch(() => undefined);
+    await restoredClient?.close().catch(() => undefined);
+    await indexedDbClient?.close().catch(() => undefined);
+    await deleteOpfsDir(opfsName);
     await deleteIndexedDb(indexedDbName);
   }
 }

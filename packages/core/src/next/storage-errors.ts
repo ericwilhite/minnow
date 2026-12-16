@@ -76,3 +76,23 @@ export class StoreConflictError extends Error {
     this.location = location;
   }
 }
+
+/**
+ * The exclusive ownership lock was acquired (no live Minnow owner holds it), but the platform's
+ * file handles stayed busy past the acquisition timeout (for example, an OS/browser orphan file
+ * lock after clearing site data while open).
+ */
+export class StoreLockedError extends Error {
+  readonly code = "MINNOW_STORE_LOCKED";
+  override readonly name = "StoreLockedError";
+  readonly storeName: string;
+  readonly waitedMs: number;
+  constructor(storeName: string, waitedMs: number, options?: ErrorOptions) {
+    super(
+      `The store "${storeName}" is locked by the browser or OS and did not become available within ${String(waitedMs)} ms`,
+      options,
+    );
+    this.storeName = storeName;
+    this.waitedMs = waitedMs;
+  }
+}

@@ -2098,25 +2098,6 @@ export const TERMINAL_BATCH_REACH = [
   "small credit cap",
 ] as const;
 
-/** Frozen rejected packed-frame diagnostic: native bytes, dictionaries, malformed views and cleanup. */
-export const PACKED_FRAME_REACH = [
-  "all valid",
-  "sparse NULLs",
-  "large varlen",
-  "dictionary delta",
-  "dictionary append",
-  "one fresh buffer",
-  "foreign",
-  "overlap",
-  "misaligned",
-  "out of bounds",
-  "wrong type",
-  "short lane",
-  "complete",
-  "abort",
-  "cancel",
-] as const;
-
 /** Explicit output relinquishment and one-use return capabilities. */
 export const OUTPUT_RETURN_REACH = [
   "held",
@@ -4872,44 +4853,6 @@ export const RETAINING_TOPK_SQL_CUT_REACH = [
   "zero resources",
 ] as const;
 
-export const NATIVE_BENCH_IMAGE_IO_REACH = [
-  "empty file",
-  "one chunk",
-  "chunk tail",
-  "exact restore",
-  "immutable image",
-  "corrupt refusal",
-  "retry",
-  "cancel cleanup",
-  "capacity retained",
-  "borrowed owner live",
-] as const;
-export const NATIVE_BENCH_IMAGE_SQL_REACH = [
-  "NULL validity",
-  "dictionary text",
-  "UTF8",
-  "signed zero",
-  "ordinary reopen",
-  "continued writes",
-] as const;
-
-export const INDEPENDENT_CPU_REACH = [
-  "fresh process per pair",
-  "one live VM",
-  "AB startup",
-  "BA startup",
-  "roots hook",
-  "sizing hook",
-  "all-thread CPU",
-  "drained close",
-  "before and after verification",
-  "identity refusal",
-  "fingerprint refusal",
-  "post-run refusal",
-  "active cancellation",
-  "setup cancellation",
-] as const;
-
 /** Query roots survive sizing handoff without retaining producer grants. */
 export const QUERY_ROOT_REUSE_REACH = [
   "sizing and execution share validated root facts",
@@ -4929,28 +4872,6 @@ export const QUERY_ROOT_OWNERSHIP_REACH = [
   "idle eviction reparses safely",
   "pending cancellation drains",
   "zero owner charges",
-] as const;
-
-export const QUERY_ROOT_VM_REACH = [
-  "eighteen distinct real workers",
-  "reused worker refusal",
-  "forged arithmetic refusal",
-  "AB build startup",
-  "BA build startup",
-  "independent fixture restore",
-  "exact row volume",
-  "all workers drained",
-  "complete decode in both arms",
-  "owner cache in both arms",
-] as const;
-
-export const QUERY_ROOT_VOLUME_REACH = [
-  "one lifetime",
-  "many lifetimes",
-  "empty result",
-  "nonempty result",
-  "exact callback work",
-  "volume drift refusal",
 ] as const;
 
 /** Heterogeneous constructor output is compared byte-for-byte, never parsed/reordered. */
@@ -5182,16 +5103,6 @@ export const NUMERIC_FIXED_CHARGE_REACH = [
   "zero charges",
 ] as const;
 
-export const NUMERIC_BENCH_REACH = [
-  "native and plain exact",
-  "single row",
-  "partial batch",
-  "multiple batches",
-  "dictionary epochs",
-  "full timed volume",
-  "zero charges",
-] as const;
-
 export const NUMERIC_FIXED_SQL_REACH = [
   "small",
   "int64 fit",
@@ -5417,22 +5328,6 @@ export const STAR_DICTIONARY_FUNDING_REACH = [
   "charged before construction",
   "denied construction",
   "zero charges",
-] as const;
-
-export const STAR_COMPONENT_REACH = [
-  "native text",
-  "dictionary IDs",
-  "complete repeated lifetimes",
-  "empty result",
-  "nonempty result",
-  "zero charges",
-] as const;
-
-export const STAR_FIXTURE_PREFIX_REACH = [
-  "growing identity",
-  "old prefix intact",
-  "owned backing",
-  "stable prefix reused",
 ] as const;
 
 export const STAR_BOUND_REACH = [

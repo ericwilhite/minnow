@@ -4,13 +4,20 @@ import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.j
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import type { Slice, SlicedJob } from "../slices.js";
 import { jsonValue, JSON_VALUE_KINDS } from "./json-value.js";
-import { JsonScan } from "./json-scan.js";
+import {
+  JsonScan,
+  decodeJsonStringSync,
+  extractJsonFieldSync,
+  validateJsonSync,
+} from "./json-scan.js";
 import { JsonOutput } from "./json-output.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
 import {
   countIn,
+  flatOf,
   rowsIn,
   isValidSlot,
+  slotIndex,
   slotOf,
   type Compiled,
   type OutputArena,
@@ -51,6 +58,9 @@ export function installJsonHost(arena: OutputArena, host: JsonHost): void {
   hosts.set(arena, host);
 }
 
+const FAST_JSON_BYTES = 4096;
+const EMPTY_BYTES = new Uint8Array(0);
+
 export class JsonNode implements Compiled {
   readonly #output: FlatVector;
   readonly #data: { layout: "varlen"; bytes: Uint8Array; offsets: Int32Array };
@@ -58,6 +68,11 @@ export class JsonNode implements Compiled {
   readonly #active: Uint8Array;
   readonly #memory: JsonMemory;
   readonly #raw: Array<Uint8Array | undefined>;
+  readonly #scratch: Uint8Array | null;
+  readonly #valStack: Uint8Array | null;
+  readonly #span: Int32Array | null;
+  #dirtyWord = -1;
+  #fastChecks = 0;
   #rawBytes = 0;
   #bytes = 0;
   #writing = false;
@@ -75,6 +90,10 @@ export class JsonNode implements Compiled {
     arena.take(1024 + args.length * 32 + arena.capacity + 8 * rawCapacity + 4096);
     this.#raw = new Array<Uint8Array | undefined>(rawCapacity);
     this.#active = new Uint8Array(arena.capacity);
+    const isGet = fn === "json_get" || fn === "json_get_text";
+    this.#scratch = isGet ? new Uint8Array(FAST_JSON_BYTES) : null;
+    this.#valStack = isGet ? new Uint8Array(64) : null;
+    this.#span = isGet ? new Int32Array(2) : null;
     const out = arena.flat(type);
     if (out.vector.data.layout !== "varlen") throw new TypeError("Expected variable JSON output");
     this.#data = { ...out.vector.data };
@@ -85,15 +104,151 @@ export class JsonNode implements Compiled {
   discard(job: SlicedJob<Vector>): void {
     job.return(this.#output);
   }
+  #evaluateGetSync(batch: Batch, rows: Selection | null): Vector | null {
+    const scratch = this.#scratch;
+    const span = this.#span;
+    const valStack = this.#valStack;
+    if (scratch === null || span === null || valStack === null) return null;
+    const count = countIn(rows, batch.length);
+    if (count !== 1) return null;
+    const firstArg = this.args[0];
+    const keyArg = this.args[1];
+    if (firstArg === undefined || keyArg === undefined) return null;
+    const first = firstArg.evaluate(batch, rows);
+    const key = keyArg.evaluate(batch, rows);
+    const row = rows !== null ? (rows.rows[0] ?? 0) : 0;
+    if (!isValidSlot(first, row) || !isValidSlot(key, row)) {
+      if (this.#dirtyWord >= 0) {
+        this.#validity[this.#dirtyWord] = 0;
+        this.#dirtyWord = -1;
+      }
+      this.#data.bytes = EMPTY_BYTES;
+      this.#data.offsets[0] = 0;
+      this.#data.offsets[row] = 0;
+      this.#data.offsets[row + 1] = 0;
+      this.#data.offsets[batch.length] = 0;
+      this.#output.length = batch.length;
+      this.#output.validity = this.#validity;
+      return this.#output;
+    }
+    const firstFlat = flatOf(first);
+    const firstSlot = slotIndex(first, row);
+    if (firstFlat.data.layout !== "varlen") throw new TypeError("Expected JSON/text bytes");
+    const docBytes = firstFlat.data.bytes;
+    const docStart = firstFlat.data.offsets[firstSlot] ?? 0;
+    const docEnd = firstFlat.data.offsets[firstSlot + 1] ?? 0;
+    const docLen = docEnd - docStart;
+    if (docLen > FAST_JSON_BYTES) return null;
+    const isBinary = first.type.kind === "json" && first.type.binary;
+    // Never skip validation on raw json/text inputs; stored/cast jsonb values are already canonical.
+    if (!isBinary) {
+      if (!validateJsonSync(docBytes, docStart, docEnd, true, valStack)) return null;
+    }
+    let keyBytes: Uint8Array | null = null;
+    let keyStart = 0;
+    let keyEnd = 0;
+    let keyIndex = 0;
+    const keyFlat = flatOf(key);
+    const keySlot = slotIndex(key, row);
+    if (key.type.kind === "text") {
+      if (keyFlat.data.layout !== "varlen") throw new TypeError("Expected JSON/text bytes");
+      keyBytes = keyFlat.data.bytes;
+      keyStart = keyFlat.data.offsets[keySlot] ?? 0;
+      keyEnd = keyFlat.data.offsets[keySlot + 1] ?? 0;
+    } else {
+      if (keyFlat.data.layout !== "i32") throw new TypeError("JSON index must be int4");
+      keyIndex = keyFlat.data.values[keySlot] ?? 0;
+    }
+    const status = extractJsonFieldSync(
+      docBytes,
+      docStart,
+      docEnd,
+      keyBytes,
+      keyStart,
+      keyEnd,
+      keyIndex,
+      isBinary,
+      span,
+    );
+    if (status < 0) return null;
+    if (this.#dirtyWord >= 0) {
+      this.#validity[this.#dirtyWord] = 0;
+      this.#dirtyWord = -1;
+    }
+    if (status === 0) {
+      this.#data.bytes = EMPTY_BYTES;
+      this.#data.offsets[0] = 0;
+      this.#data.offsets[row] = 0;
+      this.#data.offsets[row + 1] = 0;
+      this.#data.offsets[batch.length] = 0;
+      this.#output.length = batch.length;
+      this.#output.validity = this.#validity;
+      return this.#output;
+    }
+    const sStart = span[0] ?? 0;
+    const sEnd = span[1] ?? 0;
+    const firstByte = docBytes[sStart] ?? 0;
+    let writtenLen: number;
+    if (this.fn === "json_get_text") {
+      if (firstByte === 110 && sEnd - sStart === 4) {
+        this.#data.bytes = EMPTY_BYTES;
+        this.#data.offsets[0] = 0;
+        this.#data.offsets[row] = 0;
+        this.#data.offsets[row + 1] = 0;
+        this.#data.offsets[batch.length] = 0;
+        this.#output.length = batch.length;
+        this.#output.validity = this.#validity;
+        return this.#output;
+      }
+      if (firstByte === 34) {
+        const decoded = decodeJsonStringSync(docBytes, sStart, sEnd, scratch);
+        if (decoded < 0) return null;
+        writtenLen = decoded;
+      } else {
+        writtenLen = sEnd - sStart;
+        if (writtenLen <= 32) {
+          for (let i = 0; i < writtenLen; i++) scratch[i] = docBytes[sStart + i] ?? 0;
+        } else {
+          scratch.set(docBytes.subarray(sStart, sEnd), 0);
+        }
+      }
+    } else {
+      writtenLen = sEnd - sStart;
+      if (writtenLen <= 32) {
+        for (let i = 0; i < writtenLen; i++) scratch[i] = docBytes[sStart + i] ?? 0;
+      } else {
+        scratch.set(docBytes.subarray(sStart, sEnd), 0);
+      }
+    }
+    const word = row >>> 5;
+    this.#validity[word] = 1 << (row & 31);
+    this.#dirtyWord = word;
+    this.#data.bytes = writtenLen === 0 ? EMPTY_BYTES : scratch;
+    this.#data.offsets[0] = 0;
+    this.#data.offsets[row] = 0;
+    this.#data.offsets[row + 1] = writtenLen;
+    this.#data.offsets[batch.length] = writtenLen;
+    this.#output.length = batch.length;
+    this.#output.validity = this.#validity;
+    return this.#output;
+  }
   evaluate(batch: Batch, rows: Selection | null): Vector {
+    if (this.#scratch !== null && ((this.#fastChecks++ & 63) !== 0 || !this.host.slice.due())) {
+      const fast = this.#evaluateGetSync(batch, rows);
+      if (fast !== null) return fast;
+    }
     return this.host.evaluate(this, batch, rows);
   }
   reset(): void {
+    if (this.#dirtyWord >= 0) {
+      this.#validity[this.#dirtyWord] = 0;
+      this.#dirtyWord = -1;
+    }
     if (this.#bytes + this.#rawBytes > 0) this.#memory.free(this.#bytes + this.#rawBytes);
     this.#bytes = 0;
     this.#rawBytes = 0;
     this.#raw.fill(undefined);
-    this.#data.bytes = new Uint8Array(0);
+    this.#data.bytes = EMPTY_BYTES;
   }
   *#validated(bytes: Uint8Array): SlicedJob<JsonScan> {
     const scan = new JsonScan(bytes, this.host.slice, this.fn !== "validate_json");
@@ -267,7 +422,91 @@ export class JsonNode implements Compiled {
         !isValidSlot(key, row)
       )
         return false;
-      const bytes = valueBytes(first, row);
+      const firstFlat = flatOf(first);
+      const firstSlot = slotIndex(first, row);
+      if (firstFlat.data.layout !== "varlen") throw new TypeError("Expected JSON/text bytes");
+      const docBytes = firstFlat.data.bytes;
+      const docStart = firstFlat.data.offsets[firstSlot] ?? 0;
+      const docEnd = firstFlat.data.offsets[firstSlot + 1] ?? 0;
+      const docLen = docEnd - docStart;
+      const isBinary = first.type.kind === "json" && first.type.binary;
+      // Fast synchronous extraction inside multi-row/resumed run() for small/medium values.
+      if (
+        docLen <= FAST_JSON_BYTES &&
+        this.#scratch !== null &&
+        this.#span !== null &&
+        this.#valStack !== null
+      ) {
+        let canFast = true;
+        if (!isBinary && !this.#writing) {
+          canFast = validateJsonSync(docBytes, docStart, docEnd, true, this.#valStack);
+        }
+        if (canFast) {
+          let keyBytes: Uint8Array | null = null;
+          let keyStart = 0;
+          let keyEnd = 0;
+          let keyIndex = 0;
+          const keyFlat = flatOf(key);
+          const keySlot = slotIndex(key, row);
+          if (key.type.kind === "text") {
+            if (keyFlat.data.layout !== "varlen") throw new TypeError("Expected JSON/text bytes");
+            keyBytes = keyFlat.data.bytes;
+            keyStart = keyFlat.data.offsets[keySlot] ?? 0;
+            keyEnd = keyFlat.data.offsets[keySlot + 1] ?? 0;
+          } else {
+            if (keyFlat.data.layout !== "i32") throw new TypeError("JSON index must be int4");
+            keyIndex = keyFlat.data.values[keySlot] ?? 0;
+          }
+          const status = extractJsonFieldSync(
+            docBytes,
+            docStart,
+            docEnd,
+            keyBytes,
+            keyStart,
+            keyEnd,
+            keyIndex,
+            isBinary,
+            this.#span,
+          );
+          if (status === 0) return false;
+          if (status === 1) {
+            const sStart = this.#span[0] ?? 0;
+            const sEnd = this.#span[1] ?? 0;
+            const firstByte = docBytes[sStart] ?? 0;
+            if (this.fn === "json_get_text") {
+              if (firstByte === 110 && sEnd - sStart === 4) return false;
+              if (firstByte === 34) {
+                const decoded = decodeJsonStringSync(docBytes, sStart, sEnd, this.#scratch);
+                if (decoded >= 0) {
+                  if (writer.bytes === null) writer.position += decoded;
+                  else {
+                    writer.bytes.set(this.#scratch.subarray(0, decoded), writer.position);
+                    writer.position += decoded;
+                  }
+                  return true;
+                }
+              } else {
+                const slice = docBytes.subarray(sStart, sEnd);
+                if (writer.bytes === null) writer.position += slice.length;
+                else {
+                  writer.bytes.set(slice, writer.position);
+                  writer.position += slice.length;
+                }
+                return true;
+              }
+            } else {
+              const slice = docBytes.subarray(sStart, sEnd);
+              if (writer.bytes === null) writer.position += slice.length;
+              else {
+                writer.bytes.set(slice, writer.position);
+                writer.position += slice.length;
+              }
+              return true;
+            }
+          }
+        }
+      }
+      const bytes = docBytes.subarray(docStart, docEnd);
       const scan = yield* this.#validated(bytes);
       let selector: Uint8Array | number;
       if (key.type.kind === "text") selector = valueBytes(key, row);
@@ -279,8 +518,7 @@ export class JsonNode implements Compiled {
       let span = yield* scan.field(selector);
       if (
         span === null &&
-        first.type.kind === "json" &&
-        first.type.binary &&
+        isBinary &&
         typeof selector === "number" &&
         (selector === 0 || selector === -1)
       ) {
@@ -300,7 +538,7 @@ export class JsonNode implements Compiled {
           return true;
         }
       }
-      if (first.type.kind === "json" && first.type.binary)
+      if (isBinary)
         yield* canonicalJsonb(
           bytes.subarray(span.start, span.end),
           writer,

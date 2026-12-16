@@ -33,16 +33,11 @@ import {
 import { compileRegexPattern, parseSqlTimestampText, stringArgument } from "./sql-semantics.js";
 import { postgresTimestampJsonText, postgresTimestampText } from "./sql-datetime-text.js";
 
-export type SimpleScalarResult =
-  "string" | "number" | "boolean" | "datetime" | "date" | "interval" | "argument";
+import type { SimpleScalarFunctionMeta, SimpleScalarResult } from "./sql-function-meta.js";
 
-export interface SimpleScalarFunction {
-  readonly minArgs: number;
-  readonly maxArgs: number;
-  /** The output type; "argument" carries the first argument's type through. */
-  readonly returns: SimpleScalarResult;
-  /** False for functions that read NULL arguments as data (CONCAT) instead of returning NULL. */
-  readonly nullOnNull?: false;
+export type { SimpleScalarResult };
+
+export interface SimpleScalarFunction extends SimpleScalarFunctionMeta {
   readonly evaluate: (values: readonly unknown[]) => unknown;
 }
 

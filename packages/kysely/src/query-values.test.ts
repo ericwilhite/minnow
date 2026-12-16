@@ -31,13 +31,16 @@ describe("kyselyQueryValues", () => {
     expect(() => kyselyQueryValues(sparse)).toThrow("Kysely parameter 2");
   });
 
-  it("keeps a one-dimensional array of scalars for ANY/ALL, copying its Dates", () => {
+  it("keeps arrays of scalars, bigints, Uint8Arrays, and nested arrays, copying Dates and bytes", () => {
     const at = new Date("2026-08-25T12:34:56.789Z");
-    const [values] = kyselyQueryValues([[1, "a", null, true, at]]);
-    expect(values).toEqual([1, "a", null, true, at]);
+    const bytes = new Uint8Array([1, 2, 3]);
+    const [values] = kyselyQueryValues([
+      [1, "a", null, true, at, 9007199254740993n, bytes, [2, 3]],
+    ]);
+    expect(values).toEqual([1, "a", null, true, at, 9007199254740993n, bytes, [2, 3]]);
     expect((values as unknown[])[4]).not.toBe(at);
-    expect(() => kyselyQueryValues([[[1]]])).toThrow("Kysely parameter 1 is an array");
-    expect(() => kyselyQueryValues([[1n]])).toThrow("Kysely parameter 1 is an array");
+    expect((values as unknown[])[6]).not.toBe(bytes);
+    expect(() => kyselyQueryValues([[Symbol("bad")]])).toThrow("Kysely parameter 1");
   });
 
   it("keeps using the captured intrinsic after Date.prototype changes", () => {

@@ -5,8 +5,6 @@
  */
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { taskClock } from "../task.js";
-import { taskClock as pipelineClock } from "./pipeline.js";
 import { describe, expect, it } from "vitest";
 import { Governor, type Grant } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
@@ -461,8 +459,9 @@ describe("driver: synchronous progress and task-level yields (R16.4)", () => {
   });
 
   it("services an owner message during a cached analytical scan", async () => {
-    // A fake clock: each reading advances 1 ms, so the driver yields every few batches.
+    // A fake clock: each reading advances a quarter slice, so the driver yields every few batches.
     let clock = 0;
+    const step = YIELD_INTERVAL_MS / 4;
     const source = cachedScan(200);
     const owner = new MessageChannel();
     let servicedAt = -1;
@@ -470,7 +469,7 @@ describe("driver: synchronous progress and task-level yields (R16.4)", () => {
       servicedAt = source.pulled;
     };
     owner.port2.postMessage("point read");
-    const run = drive(source, summing(1), undefined, { now: () => clock++ });
+    const run = drive(source, summing(1), undefined, { now: () => (clock += step) });
     expect(run).toBeInstanceOf(Promise); // it had to yield
     await run;
     owner.port1.close();
@@ -511,8 +510,28 @@ describe("driver: synchronous progress and task-level yields (R16.4)", () => {
     expect(source.pulled).toBe(3);
     expect(aborted).toBeInstanceOf(Error);
   });
-});
 
-it("exports the same worker task clock used by storage", () => {
-  expect(pipelineClock).toBe(taskClock);
+  it("pulls after every yield even when the clock is due on every read", async () => {
+    let t = 0;
+    const now = () => (t += YIELD_INTERVAL_MS);
+    const source = cachedScan(3);
+    let pushed = 0;
+    const sink: Operator = {
+      push: () => {
+        pushed += 1;
+        return "ready";
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(new Error("livelock")), 2000);
+    try {
+      await drive(source, sink, ac.signal, { now });
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(pushed).toBe(3);
+  });
 });

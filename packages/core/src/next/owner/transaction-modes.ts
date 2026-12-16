@@ -46,18 +46,22 @@ export function changedTransactionModes(
 }
 
 /** Mutations are checked only when execution reaches sequence access; currval stays readable. */
-export function guardedSequences(access: SequenceAccess, readOnly: () => boolean): SequenceAccess {
+export function guardedSequences(
+  access: SequenceAccess,
+  readOnly: () => boolean,
+  signal?: AbortSignal,
+): SequenceAccess {
   const writable = (command: string) => {
     if (readOnly()) throw new ReadOnlyTransactionError(command);
   };
   return {
-    next: (id, count, out, offset) => {
+    next: (id, count, out, offset, callSignal) => {
       writable("nextval()");
-      return access.next(id, count, out, offset);
+      return access.next(id, count, out, offset, callSignal ?? signal);
     },
-    set: (id, value, isCalled) => {
+    set: (id, value, isCalled, callSignal) => {
       writable("setval()");
-      return access.set(id, value, isCalled);
+      return access.set(id, value, isCalled, callSignal ?? signal);
     },
   };
 }

@@ -71,7 +71,9 @@ type DecodedSelectValue<
         ? MinnowJsonValue
         : DeclaredJsonShape<ColumnMetadata<TColumn>["select"]>
       : ColumnMetadata<TColumn>["select"]
-    : ColumnMetadata<TColumn>["select"];
+    : ColumnMetadata<TColumn>["select"] extends Date
+      ? string
+      : ColumnMetadata<TColumn>["select"];
 
 type SelectValue<TColumn, TDecoding extends MinnowResultDecoding | undefined> = TColumn extends {
   readonly isNullable: infer TNullable;
@@ -173,19 +175,39 @@ type NonNullReferenceValue<DB, TB extends keyof DB, RE> = Exclude<
   null
 >;
 
-type MinnowNumericAggregateOutput<DB, TB extends keyof DB, RE, TPortable> =
+type MinnowNumericAggregateOutput<
+  DB,
+  TB extends keyof DB,
+  RE,
+  TPortable,
+  TKind extends "sum" | "avg",
+> =
   HasMinnowColumns<DB> extends true
     ? | ([NonNullReferenceValue<DB, TB, RE>] extends [never]
-          ? number | string
+          ? TKind extends "sum"
+            ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
+              ? number
+              : number | string | bigint
+            : number | string
           : NonNullReferenceValue<DB, TB, RE> extends number
             ? number
-            : NonNullReferenceValue<DB, TB, RE> extends string
-              ? string
-              : number | string)
+            : NonNullReferenceValue<DB, TB, RE> extends bigint
+              ? TKind extends "avg"
+                ? number
+                : DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
+                  ? number
+                  : bigint
+              : NonNullReferenceValue<DB, TB, RE> extends string
+                ? string
+                : TKind extends "sum"
+                  ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
+                    ? number
+                    : number | string | bigint
+                  : number | string)
       | null
     : TPortable;
 
-type MinnowFixedScalarFunction =
+export type MinnowFixedScalarFunction =
   | "round"
   | "date_trunc"
   | "date_add"
@@ -299,21 +321,15 @@ type MinnowFixedScalarBaseOutput<
           | "CURRVAL"
           | "RANDOM"
       ? number
-      : Uppercase<TName> extends "CURRENT_DATE"
+      : Uppercase<TName> extends "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "DATE_TRUNC" | "DATE_ADD"
         ? string
-        : Uppercase<TName> extends "CURRENT_TIMESTAMP" | "DATE_TRUNC"
-          ? Date
-          : Uppercase<TName> extends "DATE_ADD"
-            ? Date extends Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>
-              ? Date
+        : Uppercase<TName> extends "JSON_EXISTS"
+          ? SqlBool
+          : Uppercase<TName> extends "JSON_QUERY" | "JSON_OBJECT" | "JSON_ARRAY"
+            ? DecodesJson<DB> extends true
+              ? MinnowJsonValue
               : string
-            : Uppercase<TName> extends "JSON_EXISTS"
-              ? SqlBool
-              : Uppercase<TName> extends "JSON_QUERY" | "JSON_OBJECT" | "JSON_ARRAY"
-                ? DecodesJson<DB> extends true
-                  ? MinnowJsonValue
-                  : string
-                : string;
+            : string;
 
 type MinnowAlwaysNonNullScalarFunction =
   | "CURRENT_DATE"
@@ -330,7 +346,7 @@ type MinnowAlwaysNonNullScalarFunction =
 
 type MinnowAlwaysNullableScalarFunction = "JSON_VALUE" | "JSON_QUERY";
 
-type MinnowValueScalarFunction = "coalesce" | "nullif" | "greatest" | "least";
+export type MinnowValueScalarFunction = "coalesce" | "nullif" | "greatest" | "least";
 
 type MinnowValueScalarFunctionSpelling =
   MinnowValueScalarFunction | Uppercase<MinnowValueScalarFunction>;
@@ -381,7 +397,7 @@ type MinnowFixedScalarOutput<
               : never)
     : unknown;
 
-type MinnowAggregateFunction =
+export type MinnowAggregateFunction =
   "count" | "sum" | "avg" | "min" | "max" | "json_arrayagg" | "string_agg";
 
 type MinnowAggregateFunctionSpelling = MinnowAggregateFunction | Uppercase<MinnowAggregateFunction>;
@@ -395,13 +411,15 @@ type MinnowAggregateFunctionOutput<
   HasMinnowColumns<DB> extends true
     ? Uppercase<TName> extends "COUNT"
       ? number
-      : Uppercase<TName> extends "SUM" | "AVG"
-        ? MinnowNumericAggregateOutput<DB, TB, RE, never>
-        : Uppercase<TName> extends "MIN" | "MAX"
-          ? ExtractTypeFromReferenceExpression<DB, TB, RE> | null
-          : Uppercase<TName> extends "JSON_ARRAYAGG"
-            ? (DecodesJson<DB> extends true ? MinnowJsonValue[] : string) | null
-            : string | null
+      : Uppercase<TName> extends "SUM"
+        ? MinnowNumericAggregateOutput<DB, TB, RE, never, "sum">
+        : Uppercase<TName> extends "AVG"
+          ? MinnowNumericAggregateOutput<DB, TB, RE, never, "avg">
+          : Uppercase<TName> extends "MIN" | "MAX"
+            ? ExtractTypeFromReferenceExpression<DB, TB, RE> | null
+            : Uppercase<TName> extends "JSON_ARRAYAGG"
+              ? (DecodesJson<DB> extends true ? MinnowJsonValue[] : string) | null
+              : string | null
     : unknown;
 
 type MinnowCastDataType =
@@ -445,7 +463,7 @@ type MinnowCastBaseOutput<TDataType extends MinnowCastDataType> = TDataType exte
             | `timestamp(${number})`
             | "timestamptz"
             | `timestamptz(${number})`
-        ? Date
+        ? string
         : string;
 
 type MinnowDecodedCastBaseOutput<DB, TDataType extends MinnowCastDataType> = TDataType extends
@@ -535,7 +553,11 @@ declare module "kysely" {
     ): AggregateFunctionBuilder<DB, TB, MinnowAggregateFunctionOutput<DB, TB, TName, RE>>;
     avg<RE extends ReferenceExpression<DB, TB>>(
       expr: RE,
-    ): AggregateFunctionBuilder<DB, TB, MinnowNumericAggregateOutput<DB, TB, RE, number | string>>;
+    ): AggregateFunctionBuilder<
+      DB,
+      TB,
+      MinnowNumericAggregateOutput<DB, TB, RE, number | string, "avg">
+    >;
     count(
       expr: ReferenceExpression<DB, TB>,
     ): AggregateFunctionBuilder<DB, TB, MinnowCountOutput<DB>>;
@@ -564,7 +586,7 @@ declare module "kysely" {
     ): AggregateFunctionBuilder<
       DB,
       TB,
-      MinnowNumericAggregateOutput<DB, TB, RE, number | string | bigint>
+      MinnowNumericAggregateOutput<DB, TB, RE, number | string | bigint, "sum">
     >;
   }
 
