@@ -75,33 +75,44 @@ test("the console reopens an existing database instead of rebuilding it", async 
   });
 });
 
-test("the 1.0 playground never erases a pre-existing 0.x IndexedDB database", async ({ page }) => {
+test("the 1.0 playground starts cleanly and never erases pre-existing 0.x IndexedDB databases", async ({
+  page,
+}) => {
   await page.goto("/docs/");
+  const legacyNames = ["minnow-playground", "minnow-playground-v1"] as const;
   await page.evaluate(
-    () =>
-      new Promise<void>((resolve, reject) => {
-        const request = indexedDB.open("minnow-playground", 8);
-        request.addEventListener(
-          "upgradeneeded",
-          () => {
-            request.result.createObjectStore("legacy-sentinel");
-          },
-          { once: true },
-        );
-        request.addEventListener(
-          "success",
-          () => {
-            request.result.close();
-            resolve();
-          },
-          { once: true },
-        );
-        request.addEventListener(
-          "error",
-          () => reject(request.error ?? new Error("Could not seed legacy playground database")),
-          { once: true },
-        );
-      }),
+    (names) =>
+      Promise.all(
+        names.map(
+          (name) =>
+            new Promise<void>((resolve, reject) => {
+              const request = indexedDB.open(name, 8);
+              request.addEventListener(
+                "upgradeneeded",
+                () => {
+                  for (const store of ["catalog", "manifests", "blocks", "legacy-sentinel"]) {
+                    request.result.createObjectStore(store);
+                  }
+                },
+                { once: true },
+              );
+              request.addEventListener(
+                "success",
+                () => {
+                  request.result.close();
+                  resolve();
+                },
+                { once: true },
+              );
+              request.addEventListener(
+                "error",
+                () => reject(request.error ?? new Error(`Could not seed legacy database ${name}`)),
+                { once: true },
+              );
+            }),
+        ),
+      ),
+    [...legacyNames],
   );
 
   await page.goto("/");
@@ -110,29 +121,42 @@ test("the 1.0 playground never erases a pre-existing 0.x IndexedDB database", as
   });
 
   const untouched = await page.evaluate(
-    () =>
-      new Promise<{ version: number; hasLegacySentinel: boolean }>((resolve, reject) => {
-        const request = indexedDB.open("minnow-playground");
-        request.addEventListener(
-          "success",
-          () => {
-            const database = request.result;
-            resolve({
-              version: database.version,
-              hasLegacySentinel: database.objectStoreNames.contains("legacy-sentinel"),
-            });
-            database.close();
-          },
-          { once: true },
-        );
-        request.addEventListener(
-          "error",
-          () => reject(request.error ?? new Error("Could not inspect legacy playground database")),
-          { once: true },
-        );
-      }),
+    (names) =>
+      Promise.all(
+        names.map(
+          (name) =>
+            new Promise<{ name: string; version: number; hasLegacySentinel: boolean }>(
+              (resolve, reject) => {
+                const request = indexedDB.open(name);
+                request.addEventListener(
+                  "success",
+                  () => {
+                    const database = request.result;
+                    resolve({
+                      name,
+                      version: database.version,
+                      hasLegacySentinel: database.objectStoreNames.contains("legacy-sentinel"),
+                    });
+                    database.close();
+                  },
+                  { once: true },
+                );
+                request.addEventListener(
+                  "error",
+                  () =>
+                    reject(request.error ?? new Error(`Could not inspect legacy database ${name}`)),
+                  { once: true },
+                );
+              },
+            ),
+        ),
+      ),
+    [...legacyNames],
   );
-  expect(untouched).toEqual({ version: 8, hasLegacySentinel: true });
+  expect(untouched).toEqual([
+    { name: "minnow-playground", version: 8, hasLegacySentinel: true },
+    { name: "minnow-playground-v1", version: 8, hasLegacySentinel: true },
+  ]);
 });
 
 test("the TypeScript tab checks a snippet against the schema and runs it", async ({ page }) => {

@@ -26,8 +26,12 @@ export interface LoadProgress {
   estimatedRows: number;
 }
 
-/** Stable database name owned only by the disposable generated playground dataset. */
-export const PLAYGROUND_DATABASE = "minnow-playground-v1";
+/**
+ * Stable 1.0 database name owned only by the disposable generated playground dataset.
+ * Distinct from both historical 0.x playground names (`minnow-playground` and
+ * `minnow-playground-v1`) so returning 0.x visitors never hit `LegacyDataError`.
+ */
+export const PLAYGROUND_DATABASE = "minnow-playground-1.0";
 
 const DATASET_REVISION = 2;
 const RECEIPT_TABLE = "__minnow_playground_dataset";
