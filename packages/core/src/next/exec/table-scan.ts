@@ -998,6 +998,12 @@ export class TableScan implements BatchSource {
   *#fromMemory(segment: MemorySegment): Step<SourceItem | null> {
     if (this.#memoryScan === null) {
       const { out, selection } = this.#memoryBuffers();
+      const filterCols =
+        this.#options.filter === null ||
+        this.#sequenceAttempt !== null ||
+        exprMayBeVolatile(this.#options.filter)
+          ? undefined
+          : [...new Set(columnsOf(this.#options.filter))];
       this.#memoryScan = new MemorySegmentScan(
         [segment],
         this.#options.columns,
@@ -1018,6 +1024,7 @@ export class TableScan implements BatchSource {
               targetBytes: this.#target,
             }
           : undefined,
+        filterCols,
       );
     }
     const scan = this.#memoryScan;
@@ -2631,6 +2638,47 @@ const ALWAYS: PushedColumn = {
 function nullOf(type: PhysicalType): FlatVector {
   const flat = allocateFlat(type, 1);
   return { ...flat, length: 1, validity: new Uint32Array(1) };
+}
+
+const VOLATILE_SCAN_FNS = new Set([
+  "random",
+  "gen_random_uuid",
+  "clock_timestamp",
+  "nextval",
+  "setval",
+  "currval",
+  "lastval",
+]);
+
+function exprMayBeVolatile(expr: ScalarExpr): boolean {
+  switch (expr.op) {
+    case "column":
+    case "literal":
+    case "param":
+      return false;
+    case "cast":
+      return exprMayBeVolatile(expr.input);
+    case "compare":
+    case "distinctFrom":
+      return exprMayBeVolatile(expr.left) || exprMayBeVolatile(expr.right);
+    case "and":
+    case "or":
+      return expr.args.some(exprMayBeVolatile);
+    case "call":
+      return VOLATILE_SCAN_FNS.has(expr.fn) || expr.args.some(exprMayBeVolatile);
+    case "not":
+    case "isNull":
+      return exprMayBeVolatile(expr.arg);
+    case "case":
+      return (
+        expr.branches.some((b) => exprMayBeVolatile(b.when) || exprMayBeVolatile(b.then)) ||
+        (expr.otherwise !== null && exprMayBeVolatile(expr.otherwise))
+      );
+    case "inList":
+      return exprMayBeVolatile(expr.arg) || expr.list.some(exprMayBeVolatile);
+    case "like":
+      return exprMayBeVolatile(expr.arg) || exprMayBeVolatile(expr.pattern);
+  }
 }
 
 /** Output columns an expression reads. */

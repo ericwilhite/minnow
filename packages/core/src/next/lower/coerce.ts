@@ -16,7 +16,19 @@ import {
   type SqlType,
 } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import { integerInput, numericInput, samePhysicalType, type PhysicalType } from "../types.js";
+import {
+  integerInput,
+  MICROS_PER_DAY,
+  numericInput,
+  samePhysicalType,
+  type PhysicalType,
+} from "../types.js";
+import {
+  DATE_NEG_INFINITY,
+  DATE_POS_INFINITY,
+  TIMESTAMP_NEG_INFINITY,
+  TIMESTAMP_POS_INFINITY,
+} from "../temporal.js";
 import {
   encodeArrayValue,
   MAX_ARRAY_DIMENSIONS,
@@ -34,6 +46,7 @@ import {
   nullLiteral,
   numericSpecialLiteral,
   textLiteral,
+  timestampLiteral,
 } from "./literals.js";
 
 export interface OrderCastTag {
@@ -888,6 +901,31 @@ export function coerce(
         nullable: false,
         big: false,
       };
+  }
+  // Fold a valid DATE literal coerced to TIMESTAMP/TIMESTAMPTZ (midnight UTC) so scan pushdown
+  // and index range bounds see a direct timestamp literal instead of a per-row cast.
+  if (
+    from.kind === "date" &&
+    type.kind === "timestamp" &&
+    typed.expr.op === "literal" &&
+    typed.expr.value.validity === null &&
+    typed.expr.value.data.layout === "i32"
+  ) {
+    const days = typed.expr.value.data.values[0] ?? 0;
+    let micros: bigint | null = null;
+    if (days === DATE_POS_INFINITY) micros = TIMESTAMP_POS_INFINITY;
+    else if (days === DATE_NEG_INFINITY) micros = TIMESTAMP_NEG_INFINITY;
+    else if (days >= -2_451_545 && days <= 106_751_982)
+      micros = BigInt(days) * BigInt(MICROS_PER_DAY);
+    if (micros !== null) {
+      const rawUnfolded = unfoldedScalarExpr(typed.expr);
+      const folded = timestampLiteral(micros, type.zoned);
+      rememberUnfoldedExpr(
+        folded,
+        castTo(rawUnfolded, type, context === "assignment", context === "implicit"),
+      );
+      return { expr: folded, nullable: false, big: false };
+    }
   }
   return {
     expr: castTo(typed.expr, type, context === "assignment", context === "implicit"),

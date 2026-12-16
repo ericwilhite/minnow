@@ -1,3 +1,4 @@
+import { compileFastPoint, tryFastPoint } from "./fast-point.js";
 import { MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
 import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./batch-input.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
@@ -1076,6 +1077,7 @@ export function compileModificationInput(plan: PhysicalPlan): Program {
 function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: boolean): Program {
   if (options.aggregateInputPacking !== false)
     plan = { ...plan, root: packAggregateInputs(plan.root) };
+  const fastPoint = inputOnly ? null : compileFastPoint(plan);
   const windowBounds =
     options.windowTopK === false || plan.volatile
       ? new Map<number, number>()
@@ -6062,6 +6064,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     // the generic compact sort plus complete result-copy sizing below.
     runtime.resultCopies(resultCopies);
     runtime.resolveCall = resolveCall;
+    if (fastPoint !== null && tryFastPoint(plan, fastPoint, runtime, sink)) return;
     if (resultCopies > 1 || compiledInitPlans.length > 0 || runtime.hasPendingInitPlans)
       return genericProgram(runtime, sink);
     if (ordered === null) return genericProgram(runtime, sink);

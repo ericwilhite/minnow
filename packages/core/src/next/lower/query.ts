@@ -2050,7 +2050,10 @@ function lowerBlockBody(
   return {
     ...current,
     rows: limited,
-    pointRead: base.pointRead && grouping === null && order.length === 0,
+    pointRead:
+      base.pointRead &&
+      (grouping === null ||
+        (block.groupBy.length === 0 && boundHaving.length === 0 && order.length === 0)),
     ...(pending.some((typed) => typed !== undefined) ? { pending } : {}),
     orderExprs,
     orderMeta,

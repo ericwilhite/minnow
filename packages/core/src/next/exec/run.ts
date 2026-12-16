@@ -620,6 +620,13 @@ export class QueryRuntime {
     this.#atomicResult = grant;
     this.#window = Math.min(window, RESULT_FRAME_TARGET_BYTES);
   }
+  get needsAtomicResult(): boolean {
+    return this.#atomicResult !== null;
+  }
+  installFastResult(grant: Grant): void {
+    if (this.#atomicResult === null) throw new TypeError("No deferred result grant");
+    this.#atomicResult.install(grant, () => undefined);
+  }
   readMinimum(bytes: number, progress: number, savedProgress = 0): void {
     this.#readBytes = bytes;
     this.#progressBytes = progress;
