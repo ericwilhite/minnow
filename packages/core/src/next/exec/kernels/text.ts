@@ -53,24 +53,24 @@ function minimallyQuoteSqlIdentifier(identifier: string): string {
 }
 
 const EMPTY = new Uint8Array(0);
-const UTF8_DECODER = new TextDecoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 const HEX = "0123456789abcdef";
 const SAFE_BIG = BigInt(MAX_SAFE);
 
 type VarlenData = Extract<VectorData, { layout: "varlen" }>;
 
-function readBytes(vector: Vector, row: number): Uint8Array {
+export function readBytes(vector: Vector, row: number): Uint8Array {
   const [flat, slot] = slotOf(vector, row);
   const data = flat.data as VarlenData;
   return data.bytes.subarray(data.offsets[slot] ?? 0, data.offsets[slot + 1] ?? 0);
 }
 
-function readText(vector: Vector, row: number): string {
+export function readText(vector: Vector, row: number): string {
   const bytes = readBytes(vector, row);
   return bytes.length === 0 ? "" : UTF8_DECODER.decode(bytes);
 }
 
-function readInt32(vector: Vector, row: number): number {
+export function readInt32(vector: Vector, row: number): number {
   const [flat, slot] = slotOf(vector, row);
   return (flat.data as { values: Int32Array }).values[slot] ?? 0;
 }
@@ -529,17 +529,10 @@ function pgLowerChar(ch: string): string {
   return Array.from(mapped).length === 1 ? mapped : ch;
 }
 
-function pgUpper(value: string): string {
-  if (!/[^\x20-\x7e]/u.test(value)) return value.toUpperCase();
+function pgCase(value: string, upper: boolean): string {
+  if (!/[^\x20-\x7e]/u.test(value)) return upper ? value.toUpperCase() : value.toLowerCase();
   let out = "";
-  for (const ch of value) out += pgUpperChar(ch);
-  return out;
-}
-
-function pgLower(value: string): string {
-  if (!/[^\x20-\x7e]/u.test(value)) return value.toLowerCase();
-  let out = "";
-  for (const ch of value) out += pgLowerChar(ch);
+  for (const ch of value) out += upper ? pgUpperChar(ch) : pgLowerChar(ch);
   return out;
 }
 
@@ -578,32 +571,24 @@ class TextOutNode implements Compiled {
     const fn = this.fn;
     return this.#out.build(batch.length, rows, fn, (row) => {
       // Non-strict functions handle NULLs themselves:
-      if (fn === "concat") {
-        let acc = "";
-        let bytes = 0;
-        for (const v of vecs) {
-          if (!isValidSlot(v, row)) continue;
-          const part = renderAnySlot(v, row);
-          bytes += utf8ByteLength(part);
-          checkTextLimit(bytes, fn);
-          acc += part;
+      if (fn === "concat" || fn === "concat_ws") {
+        const ws = fn === "concat_ws";
+        let sep = "";
+        let sepBytes = 0;
+        if (ws) {
+          const sepVec = vecs[0];
+          if (!sepVec || !isValidSlot(sepVec, row)) return null;
+          sep = readText(sepVec, row);
+          sepBytes = utf8ByteLength(sep);
         }
-        return acc;
-      }
-      if (fn === "concat_ws") {
-        const sepVec = vecs[0];
-        if (!sepVec || !isValidSlot(sepVec, row)) return null;
-        const sep = readText(sepVec, row);
-        const sepBytes = utf8ByteLength(sep);
         let acc = "";
         let bytes = 0;
         let first = true;
-        for (let i = 1; i < vecs.length; i++) {
+        for (let i = ws ? 1 : 0; i < vecs.length; i++) {
           const v = vecs[i];
           if (!v || !isValidSlot(v, row)) continue;
           const part = renderAnySlot(v, row);
-          const add = (first ? 0 : sepBytes) + utf8ByteLength(part);
-          bytes += add;
+          bytes += (first ? 0 : sepBytes) + utf8ByteLength(part);
           checkTextLimit(bytes, fn);
           acc += first ? part : sep + part;
           first = false;
@@ -621,9 +606,8 @@ class TextOutNode implements Compiled {
       if (!a0) throw new TypeError(`${fn} missing first argument`);
       switch (fn) {
         case "lower":
-          return pgLower(readText(a0, row));
         case "upper":
-          return pgUpper(readText(a0, row));
+          return pgCase(readText(a0, row), fn === "upper");
         case "substr": {
           if (!a1) throw new TypeError("substr missing start");
           const start = readInt32(a1, row);
@@ -907,20 +891,12 @@ class ExtremumNode implements Compiled {
   #compare(l: FlatVector, li: number, r: FlatVector, ri: number): number {
     if (this.type.kind === "interval") return intervalSlotOrder(l, li, r, ri);
     if (this.type.kind === "enum") {
-      const a = UTF8_DECODER.decode(
-        (l.data as VarlenData).bytes.subarray(
-          (l.data as VarlenData).offsets[li] ?? 0,
-          (l.data as VarlenData).offsets[li + 1] ?? 0,
-        ),
-      );
-      const b = UTF8_DECODER.decode(
-        (r.data as VarlenData).bytes.subarray(
-          (r.data as VarlenData).offsets[ri] ?? 0,
-          (r.data as VarlenData).offsets[ri + 1] ?? 0,
-        ),
-      );
-      const ia = this.type.labels.indexOf(a);
-      const ib = this.type.labels.indexOf(b);
+      const decode = (f: FlatVector, i: number) => {
+        const d = f.data as VarlenData;
+        return UTF8_DECODER.decode(d.bytes.subarray(d.offsets[i] ?? 0, d.offsets[i + 1] ?? 0));
+      };
+      const ia = this.type.labels.indexOf(decode(l, li));
+      const ib = this.type.labels.indexOf(decode(r, ri));
       return ia < ib ? -1 : ia > ib ? 1 : 0;
     }
     return slotOrder(l, li, r, ri);

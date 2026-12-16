@@ -73,7 +73,7 @@ import { Slice, runSliced, type SlicedJob } from "./slices.js";
 /** Immutable pipeline recipes; every execution instantiates its own operators and kernels. */
 import type { MaybePromise } from "../access/key-index.js";
 import { columnsRead } from "../ir/columns-read.js";
-import type { PhysicalPlan, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import type { Bound, PhysicalPlan, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { ResultSink, resultRowStepBytes } from "./result-sink.js";
 import { aggregateProgressLayout, simpleAggregateType } from "./agg/parameter-copies.js";
 import { packAggregateInputs } from "./agg/input-layout.js";
@@ -525,38 +525,12 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
     throw new UnsupportedPlanError("referential action requires its admitted native runtime");
 }
 
-function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
-  const profile = runtime.profile(rel);
-  let pending: Promise<void> | null = null;
-  const retryPush = (
-    initialSlot: number,
-    batch: Batch,
-    transfer: Parameters<Operator["push"]>[1],
-  ): Promise<void> =>
-    (async () => {
-      const resolved = new Set<number>();
-      let nextSlot = initialSlot;
-      for (;;) {
-        if (resolved.has(nextSlot))
-          throw new Error(
-            `DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`,
-          );
-        resolved.add(nextSlot);
-        await runtime.resolveInitPlan(nextSlot);
-        try {
-          const result = sink.push(batch, transfer);
-          if (result === "blocked") await sink.ready();
-          return;
-        } catch (error) {
-          if (error instanceof DeferredInitPlanError) {
-            nextSlot = error.slot;
-            continue;
-          }
-          throw error;
-        }
-      }
-    })();
-  const retryFinish = async (initialSlot: number): Promise<void> => {
+function retryInitPlan(
+  runtime: QueryRuntime,
+  initialSlot: number,
+  run: () => MaybePromise<void>,
+): Promise<void> {
+  return (async () => {
     const resolved = new Set<number>();
     let nextSlot = initialSlot;
     for (;;) {
@@ -565,7 +539,7 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
       resolved.add(nextSlot);
       await runtime.resolveInitPlan(nextSlot);
       try {
-        await sink.finish();
+        await run();
         return;
       } catch (error) {
         if (error instanceof DeferredInitPlanError) {
@@ -575,7 +549,12 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
         throw error;
       }
     }
-  };
+  })();
+}
+
+function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
+  const profile = runtime.profile(rel);
+  let pending: Promise<void> | null = null;
   return {
     get reclassifiesTransfers() {
       return sink.reclassifiesTransfers === true;
@@ -589,7 +568,9 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
         return sink.push(batch, transfer);
       } catch (error) {
         if (error instanceof DeferredInitPlanError) {
-          pending = retryPush(error.slot, batch, transfer);
+          pending = retryInitPlan(runtime, error.slot, async () => {
+            if (sink.push(batch, transfer) === "blocked") await sink.ready();
+          });
           return "blocked";
         }
         throw error;
@@ -597,17 +578,17 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
     },
     ready: () => pending ?? sink.ready(),
     finish() {
+      const retry = (slot: number) => retryInitPlan(runtime, slot, () => sink.finish());
       try {
         const result = sink.finish();
-        if (isPromise(result)) {
-          return result.catch((error: unknown) => {
-            if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
-            throw error;
-          });
-        }
-        return result;
+        return isPromise(result)
+          ? result.catch((error: unknown) => {
+              if (error instanceof DeferredInitPlanError) return retry(error.slot);
+              throw error;
+            })
+          : result;
       } catch (error) {
-        if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
+        if (error instanceof DeferredInitPlanError) return retry(error.slot);
         throw error;
       }
     },
@@ -617,62 +598,16 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
 
 function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
-  let pending: Promise<void> | null = null;
-  const retryPush = (
-    initialSlot: number,
-    batch: Batch,
-    transfer: Parameters<Operator["push"]>[1],
-  ): Promise<void> =>
-    (async () => {
-      const resolved = new Set<number>();
-      let nextSlot = initialSlot;
-      for (;;) {
-        if (resolved.has(nextSlot))
-          throw new Error(
-            `DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`,
-          );
-        resolved.add(nextSlot);
-        await runtime.resolveInitPlan(nextSlot);
-        try {
-          const result = sink.push(batch, transfer);
-          if (result === "blocked") await sink.ready();
-          return;
-        } catch (error) {
-          if (error instanceof DeferredInitPlanError) {
-            nextSlot = error.slot;
-            continue;
-          }
-          throw error;
-        }
-      }
-    })();
-  const retryFinish = async (initialSlot: number): Promise<void> => {
-    const resolved = new Set<number>();
-    let nextSlot = initialSlot;
-    for (;;) {
-      if (resolved.has(nextSlot))
-        throw new Error(`DeferredInitPlanError rethrown after resolving slot ${String(nextSlot)}`);
-      resolved.add(nextSlot);
-      await runtime.resolveInitPlan(nextSlot);
-      try {
-        await sink.finish();
-        return;
-      } catch (error) {
-        if (error instanceof DeferredInitPlanError) {
-          nextSlot = error.slot;
-          continue;
-        }
-        throw error;
-      }
-    }
-  };
+  const base = counted(runtime, rel, sink);
   const output: Operator & ScanPageConsumer = {
     get pageConsumer() {
       return !runtime.hasPendingInitPlans && sink.pageConsumer ? output : undefined;
     },
     canConsumePages(columns, rows, count, columnsMap) {
-      if (runtime.hasPendingInitPlans) return false;
-      return sink.pageConsumer?.canConsumePages(columns, rows, count, columnsMap) ?? false;
+      return (
+        !runtime.hasPendingInitPlans &&
+        (sink.pageConsumer?.canConsumePages(columns, rows, count, columnsMap) ?? false)
+      );
     },
     consumePages(columns, rows, count, columnsMap) {
       runtime.signal.throwIfAborted();
@@ -684,12 +619,15 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       return consumer.consumePages(columns, rows, count, columnsMap);
     },
     summaryColumns(chunks, columnsMap) {
-      if (runtime.hasPendingInitPlans) return null;
-      return sink.pageConsumer?.summaryColumns?.(chunks, columnsMap) ?? null;
+      return runtime.hasPendingInitPlans
+        ? null
+        : (sink.pageConsumer?.summaryColumns?.(chunks, columnsMap) ?? null);
     },
     canConsumeGroupSummary(records, columnsMap) {
-      if (runtime.hasPendingInitPlans) return false;
-      return sink.pageConsumer?.canConsumeGroupSummary?.(records, columnsMap) ?? false;
+      return (
+        !runtime.hasPendingInitPlans &&
+        (sink.pageConsumer?.canConsumeGroupSummary?.(records, columnsMap) ?? false)
+      );
     },
     consumeGroupSummary(records, rowCount, columnsMap) {
       runtime.signal.throwIfAborted();
@@ -702,40 +640,12 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       return consumer.consumeGroupSummary(records, rowCount, columnsMap);
     },
     get reclassifiesTransfers() {
-      return sink.reclassifiesTransfers === true;
+      return base.reclassifiesTransfers === true;
     },
-    push(batch, transfer) {
-      runtime.readBoundary();
-      profile.rowsOut += batch.selection?.count ?? batch.length;
-      profile.batchesOut++;
-      pending = null;
-      try {
-        return sink.push(batch, transfer);
-      } catch (error) {
-        if (error instanceof DeferredInitPlanError) {
-          pending = retryPush(error.slot, batch, transfer);
-          return "blocked";
-        }
-        throw error;
-      }
-    },
-    ready: () => pending ?? sink.ready(),
-    finish() {
-      try {
-        const result = sink.finish();
-        if (isPromise(result)) {
-          return result.catch((error: unknown) => {
-            if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
-            throw error;
-          });
-        }
-        return result;
-      } catch (error) {
-        if (error instanceof DeferredInitPlanError) return retryFinish(error.slot);
-        throw error;
-      }
-    },
-    abort: (reason) => sink.abort(reason),
+    push: (batch, transfer) => base.push(batch, transfer),
+    ready: () => base.ready(),
+    finish: () => base.finish(),
+    abort: (reason) => base.abort(reason),
   };
   return output;
 }
@@ -6297,104 +6207,222 @@ function boolConstExpr(value: boolean | null): Extract<ScalarExpr, { op: "litera
   };
 }
 
-function exprContainsVolatile(expr: ScalarExpr, volatileInitSlots?: ReadonlySet<number>): boolean {
+function visitScalarExpr(expr: ScalarExpr, visit: (node: ScalarExpr) => boolean): boolean {
+  if (visit(expr)) return true;
   switch (expr.op) {
-    case "param":
-      return volatileInitSlots?.has(expr.slot) === true;
     case "call":
-      return (
-        VOLATILE_PROBE_CONST_FNS.has(expr.fn) ||
-        expr.args.some((arg) => exprContainsVolatile(arg, volatileInitSlots))
-      );
-    case "cast":
-      return exprContainsVolatile(expr.input, volatileInitSlots);
-    case "not":
-    case "isNull":
-      return exprContainsVolatile(expr.arg, volatileInitSlots);
-    case "compare":
-    case "distinctFrom":
-      return (
-        exprContainsVolatile(expr.left, volatileInitSlots) ||
-        exprContainsVolatile(expr.right, volatileInitSlots)
-      );
-    case "like":
-      return (
-        exprContainsVolatile(expr.arg, volatileInitSlots) ||
-        exprContainsVolatile(expr.pattern, volatileInitSlots)
-      );
     case "and":
     case "or":
-      return expr.args.some((arg) => exprContainsVolatile(arg, volatileInitSlots));
+      return expr.args.some((a) => visitScalarExpr(a, visit));
+    case "cast":
+      return visitScalarExpr(expr.input, visit);
+    case "not":
+    case "isNull":
+      return visitScalarExpr(expr.arg, visit);
+    case "compare":
+    case "distinctFrom":
+      return visitScalarExpr(expr.left, visit) || visitScalarExpr(expr.right, visit);
+    case "like":
+      return visitScalarExpr(expr.arg, visit) || visitScalarExpr(expr.pattern, visit);
     case "inList":
-      return (
-        exprContainsVolatile(expr.arg, volatileInitSlots) ||
-        expr.list.some((item) => exprContainsVolatile(item, volatileInitSlots))
-      );
+      return visitScalarExpr(expr.arg, visit) || expr.list.some((i) => visitScalarExpr(i, visit));
     case "case":
       return (
         expr.branches.some(
-          (b) =>
-            exprContainsVolatile(b.when, volatileInitSlots) ||
-            exprContainsVolatile(b.then, volatileInitSlots),
+          (b) => visitScalarExpr(b.when, visit) || visitScalarExpr(b.then, visit),
         ) ||
-        (expr.otherwise !== null && exprContainsVolatile(expr.otherwise, volatileInitSlots))
+        (expr.otherwise !== null && visitScalarExpr(expr.otherwise, visit))
       );
     default:
       return false;
   }
 }
 
+function exprContainsVolatile(expr: ScalarExpr, volatileInitSlots?: ReadonlySet<number>): boolean {
+  return visitScalarExpr(
+    expr,
+    (node) =>
+      (node.op === "param" && volatileInitSlots?.has(node.slot) === true) ||
+      (node.op === "call" && VOLATILE_PROBE_CONST_FNS.has(node.fn)),
+  );
+}
+
+function collectExprColumns(expr: ScalarExpr, out: Set<number>): void {
+  visitScalarExpr(expr, (node) => {
+    if (node.op === "column") out.add(node.index);
+    return false;
+  });
+}
+
+function visitRel(
+  node: Rel,
+  onExpr: (expr: ScalarExpr) => boolean,
+  onSlot?: (slot: number) => void,
+  includeExtras = true,
+): boolean {
+  const check = (expr: ScalarExpr | null | undefined): boolean =>
+    expr !== null && expr !== undefined && onExpr(expr);
+  const checkAll = (list: readonly ScalarExpr[] | null | undefined): boolean =>
+    list?.some(onExpr) === true;
+  switch (node.op) {
+    case "scan":
+      return check(node.filter);
+    case "keyLookup":
+      return node.keys.some((t) => checkAll(t)) || check(node.arrayKeys);
+    case "indexRange":
+      return checkAll(node.lower?.keys) || checkAll(node.upper?.keys);
+    case "filter":
+      return check(node.predicate) || visitRel(node.input, onExpr, onSlot, includeExtras);
+    case "project":
+      return checkAll(node.exprs) || visitRel(node.input, onExpr, onSlot, includeExtras);
+    case "values":
+      return node.rows.some((r) => checkAll(r));
+    case "join":
+      return (
+        checkAll(node.leftKeys) ||
+        checkAll(node.rightKeys) ||
+        check(node.filter) ||
+        check(node.residual) ||
+        visitRel(node.left, onExpr, onSlot, includeExtras) ||
+        visitRel(node.right, onExpr, onSlot, includeExtras)
+      );
+    case "aggregate":
+      return (
+        node.aggregates.some(
+          (agg) =>
+            checkAll(agg.args) ||
+            check(agg.filter) ||
+            (includeExtras && agg.orderBy.some((s) => check(s.expr))),
+        ) || visitRel(node.input, onExpr, onSlot, includeExtras)
+      );
+    case "sort":
+      if (node.limit !== null && node.limit.kind === "param") onSlot?.(node.limit.slot);
+      if (node.offset !== null && node.offset.kind === "param") onSlot?.(node.offset.slot);
+      return (
+        node.keys.some((k) => check(k.expr)) || visitRel(node.input, onExpr, onSlot, includeExtras)
+      );
+    case "window":
+      return (
+        (includeExtras && node.orderBy.some((k) => check(k.expr))) ||
+        node.functions.some(
+          (w) =>
+            checkAll(w.args) ||
+            (includeExtras &&
+              w.frame !== null &&
+              (check(w.frame.start.offset) || check(w.frame.end.offset))),
+        ) ||
+        visitRel(node.input, onExpr, onSlot, includeExtras)
+      );
+    case "apply":
+      return (
+        node.bindings.some((b) => {
+          onSlot?.(b.slot);
+          return check(b.expr);
+        }) ||
+        check(node.quantified?.test) ||
+        visitRel(node.outer, onExpr, onSlot, includeExtras) ||
+        visitRel(node.inner, onExpr, onSlot, includeExtras)
+      );
+    case "recursive":
+      return (
+        visitRel(node.base, onExpr, onSlot, includeExtras) ||
+        visitRel(node.step, onExpr, onSlot, includeExtras)
+      );
+    case "limit":
+      if (node.limit !== null && node.limit.kind === "param") onSlot?.(node.limit.slot);
+      if (node.offset !== null && node.offset.kind === "param") onSlot?.(node.offset.slot);
+      return visitRel(node.input, onExpr, onSlot, includeExtras);
+    case "modify":
+      return (
+        visitRel(node.input, onExpr, onSlot, includeExtras) ||
+        checkAll(node.returning) ||
+        (node.onConflict !== null &&
+          (node.onConflict.assignments.some((a) => check(a.expr)) ||
+            check(node.onConflict.where))) ||
+        node.merge?.actions.some(
+          (entry) =>
+            check(entry.condition) ||
+            ((entry.action.kind === "update" || entry.action.kind === "insert") &&
+              checkAll(entry.action.values)),
+        ) === true
+      );
+    case "fts":
+      return (
+        node.calls.some((c) => check(c.query)) ||
+        visitRel(node.input, onExpr, onSlot, includeExtras)
+      );
+    case "series":
+    case "fetch":
+    case "distinct":
+      return visitRel(node.input, onExpr, onSlot, includeExtras);
+    case "setOp":
+      return node.inputs.some((inp) => visitRel(inp, onExpr, onSlot, includeExtras));
+    default:
+      return false;
+  }
+}
+
+function collectRelParamSlots(root: Rel): number[] {
+  const slots = new Set<number>();
+  visitRel(
+    root,
+    (expr) =>
+      visitScalarExpr(expr, (node) => {
+        if (node.op === "param") slots.add(node.slot);
+        return false;
+      }),
+    (slot) => slots.add(slot),
+  );
+  return [...slots];
+}
+
+function relContainsVolatile(node: Rel, volatileInitSlots?: ReadonlySet<number>): boolean {
+  return visitRel(node, (expr) => exprContainsVolatile(expr, volatileInitSlots), undefined, false);
+}
+
 function remapExprParamSlots(expr: ScalarExpr, slotMap: ReadonlyMap<number, number>): ScalarExpr {
+  const map = (e: ScalarExpr) => remapExprParamSlots(e, slotMap);
   switch (expr.op) {
     case "param": {
       const mapped = slotMap.get(expr.slot);
       return mapped === undefined || mapped === expr.slot ? expr : { ...expr, slot: mapped };
     }
     case "call":
-      return { ...expr, args: expr.args.map((arg) => remapExprParamSlots(arg, slotMap)) };
-    case "cast":
-      return { ...expr, input: remapExprParamSlots(expr.input, slotMap) };
-    case "not":
-    case "isNull":
-      return { ...expr, arg: remapExprParamSlots(expr.arg, slotMap) };
-    case "compare":
-    case "distinctFrom":
-      return {
-        ...expr,
-        left: remapExprParamSlots(expr.left, slotMap),
-        right: remapExprParamSlots(expr.right, slotMap),
-      };
-    case "like":
-      return {
-        ...expr,
-        arg: remapExprParamSlots(expr.arg, slotMap),
-        pattern: remapExprParamSlots(expr.pattern, slotMap),
-      };
     case "and":
     case "or":
-      return { ...expr, args: expr.args.map((arg) => remapExprParamSlots(arg, slotMap)) };
+      return { ...expr, args: expr.args.map(map) };
+    case "cast":
+      return { ...expr, input: map(expr.input) };
+    case "not":
+    case "isNull":
+      return { ...expr, arg: map(expr.arg) };
+    case "compare":
+    case "distinctFrom":
+      return { ...expr, left: map(expr.left), right: map(expr.right) };
+    case "like":
+      return { ...expr, arg: map(expr.arg), pattern: map(expr.pattern) };
     case "inList":
-      return {
-        ...expr,
-        arg: remapExprParamSlots(expr.arg, slotMap),
-        list: expr.list.map((item) => remapExprParamSlots(item, slotMap)),
-      };
+      return { ...expr, arg: map(expr.arg), list: expr.list.map(map) };
     case "case":
       return {
         ...expr,
-        branches: expr.branches.map((b) => ({
-          when: remapExprParamSlots(b.when, slotMap),
-          then: remapExprParamSlots(b.then, slotMap),
-        })),
-        otherwise: expr.otherwise === null ? null : remapExprParamSlots(expr.otherwise, slotMap),
+        branches: expr.branches.map((b) => ({ when: map(b.when), then: map(b.then) })),
+        otherwise: expr.otherwise === null ? null : map(expr.otherwise),
       };
     default:
       return expr;
   }
 }
 
+function remapBoundSlot(bound: Bound | null, slotMap: ReadonlyMap<number, number>): Bound | null {
+  return bound !== null && bound.kind === "param"
+    ? { kind: "param", slot: slotMap.get(bound.slot) ?? bound.slot }
+    : bound;
+}
+
 function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Rel {
   const mapE = (expr: ScalarExpr) => remapExprParamSlots(expr, slotMap);
+  const mapR = (rel: Rel) => remapRelParamSlots(rel, slotMap);
   switch (node.op) {
     case "scan":
       return node.filter === null ? node : { ...node, filter: mapE(node.filter) };
@@ -6411,17 +6439,9 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
         upper: node.upper === null ? null : { ...node.upper, keys: node.upper.keys.map(mapE) },
       };
     case "filter":
-      return {
-        ...node,
-        predicate: mapE(node.predicate),
-        input: remapRelParamSlots(node.input, slotMap),
-      };
+      return { ...node, predicate: mapE(node.predicate), input: mapR(node.input) };
     case "project":
-      return {
-        ...node,
-        exprs: node.exprs.map(mapE),
-        input: remapRelParamSlots(node.input, slotMap),
-      };
+      return { ...node, exprs: node.exprs.map(mapE), input: mapR(node.input) };
     case "values":
       return { ...node, rows: node.rows.map((row) => row.map(mapE)) };
     case "join":
@@ -6433,8 +6453,8 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
           ? {}
           : { filter: node.filter === null ? null : mapE(node.filter) }),
         residual: node.residual === null ? null : mapE(node.residual),
-        left: remapRelParamSlots(node.left, slotMap),
-        right: remapRelParamSlots(node.right, slotMap),
+        left: mapR(node.left),
+        right: mapR(node.right),
       };
     case "aggregate":
       return {
@@ -6445,21 +6465,15 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
           filter: agg.filter === null ? null : mapE(agg.filter),
           orderBy: agg.orderBy.map((s) => ({ ...s, expr: mapE(s.expr) })),
         })),
-        input: remapRelParamSlots(node.input, slotMap),
+        input: mapR(node.input),
       };
     case "sort":
       return {
         ...node,
         keys: node.keys.map((k) => ({ ...k, expr: mapE(k.expr) })),
-        limit:
-          node.limit !== null && node.limit.kind === "param"
-            ? { kind: "param", slot: slotMap.get(node.limit.slot) ?? node.limit.slot }
-            : node.limit,
-        offset:
-          node.offset !== null && node.offset.kind === "param"
-            ? { kind: "param", slot: slotMap.get(node.offset.slot) ?? node.offset.slot }
-            : node.offset,
-        input: remapRelParamSlots(node.input, slotMap),
+        limit: remapBoundSlot(node.limit, slotMap),
+        offset: remapBoundSlot(node.offset, slotMap),
+        input: mapR(node.input),
       };
     case "window":
       return {
@@ -6483,7 +6497,7 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
                   },
                 },
         })),
-        input: remapRelParamSlots(node.input, slotMap),
+        input: mapR(node.input),
       };
     case "apply":
       return {
@@ -6496,42 +6510,29 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
           node.quantified === null
             ? null
             : { ...node.quantified, test: mapE(node.quantified.test) },
-        outer: remapRelParamSlots(node.outer, slotMap),
-        inner: remapRelParamSlots(node.inner, slotMap),
+        outer: mapR(node.outer),
+        inner: mapR(node.inner),
       };
     case "recursive":
-      return {
-        ...node,
-        base: remapRelParamSlots(node.base, slotMap),
-        step: remapRelParamSlots(node.step, slotMap),
-      };
+      return { ...node, base: mapR(node.base), step: mapR(node.step) };
     case "limit":
       return {
         ...node,
-        limit:
-          node.limit !== null && node.limit.kind === "param"
-            ? { kind: "param", slot: slotMap.get(node.limit.slot) ?? node.limit.slot }
-            : node.limit,
-        offset:
-          node.offset !== null && node.offset.kind === "param"
-            ? { kind: "param", slot: slotMap.get(node.offset.slot) ?? node.offset.slot }
-            : node.offset,
-        input: remapRelParamSlots(node.input, slotMap),
+        limit: remapBoundSlot(node.limit, slotMap),
+        offset: remapBoundSlot(node.offset, slotMap),
+        input: mapR(node.input),
       };
     case "modify":
       return {
         ...node,
-        input: remapRelParamSlots(node.input, slotMap),
+        input: mapR(node.input),
         returning: node.returning === null ? null : node.returning.map(mapE),
         onConflict:
           node.onConflict === null
             ? null
             : {
                 ...node.onConflict,
-                assignments: node.onConflict.assignments.map((a) => ({
-                  ...a,
-                  expr: mapE(a.expr),
-                })),
+                assignments: node.onConflict.assignments.map((a) => ({ ...a, expr: mapE(a.expr) })),
                 where: node.onConflict.where === null ? null : mapE(node.onConflict.where),
               },
         ...(node.merge === undefined
@@ -6539,25 +6540,14 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
           : {
               merge: {
                 ...node.merge,
-                actions: node.merge.actions.map((entry) =>
-                  entry.when === "matched"
-                    ? {
-                        ...entry,
-                        condition: entry.condition === null ? null : mapE(entry.condition),
-                        action:
-                          entry.action.kind === "update"
-                            ? { ...entry.action, values: entry.action.values.map(mapE) }
-                            : entry.action,
-                      }
-                    : {
-                        ...entry,
-                        condition: entry.condition === null ? null : mapE(entry.condition),
-                        action:
-                          entry.action.kind === "insert"
-                            ? { ...entry.action, values: entry.action.values.map(mapE) }
-                            : entry.action,
-                      },
-                ),
+                actions: node.merge.actions.map((entry) => ({
+                  ...entry,
+                  condition: entry.condition === null ? null : mapE(entry.condition),
+                  action:
+                    entry.action.kind === "update" || entry.action.kind === "insert"
+                      ? { ...entry.action, values: entry.action.values.map(mapE) }
+                      : entry.action,
+                })) as typeof node.merge.actions,
               },
             }),
       };
@@ -6565,332 +6555,16 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
       return {
         ...node,
         calls: node.calls.map((call) => ({ ...call, query: mapE(call.query) })),
-        input: remapRelParamSlots(node.input, slotMap),
+        input: mapR(node.input),
       };
     case "series":
     case "fetch":
     case "distinct":
-      return { ...node, input: remapRelParamSlots(node.input, slotMap) };
+      return { ...node, input: mapR(node.input) };
     case "setOp":
-      return { ...node, inputs: node.inputs.map((inp) => remapRelParamSlots(inp, slotMap)) };
+      return { ...node, inputs: node.inputs.map(mapR) };
     default:
       return node;
-  }
-}
-
-function collectExprColumns(expr: ScalarExpr, out: Set<number>): void {
-  switch (expr.op) {
-    case "column":
-      out.add(expr.index);
-      return;
-    case "call":
-      for (const arg of expr.args) collectExprColumns(arg, out);
-      return;
-    case "cast":
-      collectExprColumns(expr.input, out);
-      return;
-    case "not":
-    case "isNull":
-      collectExprColumns(expr.arg, out);
-      return;
-    case "compare":
-    case "distinctFrom":
-      collectExprColumns(expr.left, out);
-      collectExprColumns(expr.right, out);
-      return;
-    case "like":
-      collectExprColumns(expr.arg, out);
-      collectExprColumns(expr.pattern, out);
-      return;
-    case "and":
-    case "or":
-      for (const arg of expr.args) collectExprColumns(arg, out);
-      return;
-    case "inList":
-      collectExprColumns(expr.arg, out);
-      for (const item of expr.list) collectExprColumns(item, out);
-      return;
-    case "case":
-      for (const b of expr.branches) {
-        collectExprColumns(b.when, out);
-        collectExprColumns(b.then, out);
-      }
-      if (expr.otherwise !== null) collectExprColumns(expr.otherwise, out);
-      return;
-    default:
-      return;
-  }
-}
-
-function collectExprParamSlots(expr: ScalarExpr, out: Set<number>): void {
-  switch (expr.op) {
-    case "param":
-      out.add(expr.slot);
-      return;
-    case "call":
-      for (const arg of expr.args) collectExprParamSlots(arg, out);
-      return;
-    case "cast":
-      collectExprParamSlots(expr.input, out);
-      return;
-    case "not":
-    case "isNull":
-      collectExprParamSlots(expr.arg, out);
-      return;
-    case "compare":
-    case "distinctFrom":
-      collectExprParamSlots(expr.left, out);
-      collectExprParamSlots(expr.right, out);
-      return;
-    case "like":
-      collectExprParamSlots(expr.arg, out);
-      collectExprParamSlots(expr.pattern, out);
-      return;
-    case "and":
-    case "or":
-      for (const arg of expr.args) collectExprParamSlots(arg, out);
-      return;
-    case "inList":
-      collectExprParamSlots(expr.arg, out);
-      for (const item of expr.list) collectExprParamSlots(item, out);
-      return;
-    case "case":
-      for (const b of expr.branches) {
-        collectExprParamSlots(b.when, out);
-        collectExprParamSlots(b.then, out);
-      }
-      if (expr.otherwise !== null) collectExprParamSlots(expr.otherwise, out);
-      return;
-    default:
-      return;
-  }
-}
-
-function collectRelParamSlots(root: Rel): number[] {
-  const slots = new Set<number>();
-  const walk = (node: Rel): void => {
-    switch (node.op) {
-      case "scan":
-        if (node.filter !== null) collectExprParamSlots(node.filter, slots);
-        return;
-      case "keyLookup":
-        for (const tuple of node.keys) {
-          for (const k of tuple) collectExprParamSlots(k, slots);
-        }
-        if (node.arrayKeys !== undefined) collectExprParamSlots(node.arrayKeys, slots);
-        return;
-      case "indexRange":
-        if (node.lower !== null) {
-          for (const k of node.lower.keys) collectExprParamSlots(k, slots);
-        }
-        if (node.upper !== null) {
-          for (const k of node.upper.keys) collectExprParamSlots(k, slots);
-        }
-        return;
-      case "filter":
-        collectExprParamSlots(node.predicate, slots);
-        walk(node.input);
-        return;
-      case "project":
-        for (const e of node.exprs) collectExprParamSlots(e, slots);
-        walk(node.input);
-        return;
-      case "values":
-        for (const row of node.rows) {
-          for (const e of row) collectExprParamSlots(e, slots);
-        }
-        return;
-      case "join":
-        for (const k of node.leftKeys) collectExprParamSlots(k, slots);
-        for (const k of node.rightKeys) collectExprParamSlots(k, slots);
-        if (node.filter !== undefined && node.filter !== null)
-          collectExprParamSlots(node.filter, slots);
-        if (node.residual !== null) collectExprParamSlots(node.residual, slots);
-        walk(node.left);
-        walk(node.right);
-        return;
-      case "aggregate":
-        for (const agg of node.aggregates) {
-          for (const a of agg.args) collectExprParamSlots(a, slots);
-          if (agg.filter !== null) collectExprParamSlots(agg.filter, slots);
-          for (const s of agg.orderBy) collectExprParamSlots(s.expr, slots);
-        }
-        walk(node.input);
-        return;
-      case "sort":
-        for (const k of node.keys) collectExprParamSlots(k.expr, slots);
-        if (node.limit !== null && node.limit.kind === "param") slots.add(node.limit.slot);
-        if (node.offset !== null && node.offset.kind === "param") slots.add(node.offset.slot);
-        walk(node.input);
-        return;
-      case "window":
-        for (const k of node.orderBy) collectExprParamSlots(k.expr, slots);
-        for (const w of node.functions) {
-          for (const a of w.args) collectExprParamSlots(a, slots);
-          if (w.frame !== null) {
-            if (w.frame.start.offset !== null) collectExprParamSlots(w.frame.start.offset, slots);
-            if (w.frame.end.offset !== null) collectExprParamSlots(w.frame.end.offset, slots);
-          }
-        }
-        walk(node.input);
-        return;
-      case "apply":
-        for (const b of node.bindings) {
-          slots.add(b.slot);
-          collectExprParamSlots(b.expr, slots);
-        }
-        if (node.quantified !== null) collectExprParamSlots(node.quantified.test, slots);
-        walk(node.outer);
-        walk(node.inner);
-        return;
-      case "recursive":
-        walk(node.base);
-        walk(node.step);
-        return;
-      case "limit":
-        if (node.limit !== null && node.limit.kind === "param") slots.add(node.limit.slot);
-        if (node.offset !== null && node.offset.kind === "param") slots.add(node.offset.slot);
-        walk(node.input);
-        return;
-      case "modify":
-        walk(node.input);
-        if (node.returning !== null) {
-          for (const e of node.returning) collectExprParamSlots(e, slots);
-        }
-        if (node.onConflict !== null) {
-          for (const a of node.onConflict.assignments) collectExprParamSlots(a.expr, slots);
-          if (node.onConflict.where !== null) collectExprParamSlots(node.onConflict.where, slots);
-        }
-        if (node.merge !== undefined) {
-          for (const entry of node.merge.actions) {
-            if (entry.condition !== null) collectExprParamSlots(entry.condition, slots);
-            if (entry.action.kind === "update" || entry.action.kind === "insert") {
-              for (const v of entry.action.values) collectExprParamSlots(v, slots);
-            }
-          }
-        }
-        return;
-      case "fts":
-        for (const call of node.calls) collectExprParamSlots(call.query, slots);
-        walk(node.input);
-        return;
-      case "series":
-      case "fetch":
-      case "distinct":
-        walk(node.input);
-        return;
-      case "setOp":
-        for (const inp of node.inputs) walk(inp);
-        return;
-      default:
-        return;
-    }
-  };
-  walk(root);
-  return [...slots];
-}
-
-function relContainsVolatile(node: Rel, volatileInitSlots?: ReadonlySet<number>): boolean {
-  switch (node.op) {
-    case "scan":
-      return node.filter !== null && exprContainsVolatile(node.filter, volatileInitSlots);
-    case "keyLookup":
-      return (
-        node.keys.some((tuple) => tuple.some((k) => exprContainsVolatile(k, volatileInitSlots))) ||
-        (node.arrayKeys !== undefined && exprContainsVolatile(node.arrayKeys, volatileInitSlots))
-      );
-    case "indexRange":
-      return (
-        node.lower?.keys.some((k) => exprContainsVolatile(k, volatileInitSlots)) === true ||
-        node.upper?.keys.some((k) => exprContainsVolatile(k, volatileInitSlots)) === true
-      );
-    case "filter":
-      return (
-        exprContainsVolatile(node.predicate, volatileInitSlots) ||
-        relContainsVolatile(node.input, volatileInitSlots)
-      );
-    case "project":
-      return (
-        node.exprs.some((e) => exprContainsVolatile(e, volatileInitSlots)) ||
-        relContainsVolatile(node.input, volatileInitSlots)
-      );
-    case "values":
-      return node.rows.some((row) => row.some((e) => exprContainsVolatile(e, volatileInitSlots)));
-    case "join":
-      return (
-        node.leftKeys.some((k) => exprContainsVolatile(k, volatileInitSlots)) ||
-        node.rightKeys.some((k) => exprContainsVolatile(k, volatileInitSlots)) ||
-        (node.filter !== undefined &&
-          node.filter !== null &&
-          exprContainsVolatile(node.filter, volatileInitSlots)) ||
-        (node.residual !== null && exprContainsVolatile(node.residual, volatileInitSlots)) ||
-        relContainsVolatile(node.left, volatileInitSlots) ||
-        relContainsVolatile(node.right, volatileInitSlots)
-      );
-    case "aggregate":
-      return (
-        node.aggregates.some(
-          (agg) =>
-            agg.args.some((a) => exprContainsVolatile(a, volatileInitSlots)) ||
-            (agg.filter !== null && exprContainsVolatile(agg.filter, volatileInitSlots)),
-        ) || relContainsVolatile(node.input, volatileInitSlots)
-      );
-    case "sort":
-      return (
-        node.keys.some((k) => exprContainsVolatile(k.expr, volatileInitSlots)) ||
-        relContainsVolatile(node.input, volatileInitSlots)
-      );
-    case "window":
-      return (
-        node.functions.some((w) =>
-          w.args.some((a) => exprContainsVolatile(a, volatileInitSlots)),
-        ) || relContainsVolatile(node.input, volatileInitSlots)
-      );
-    case "apply":
-      return (
-        node.bindings.some((b) => exprContainsVolatile(b.expr, volatileInitSlots)) ||
-        (node.quantified !== null &&
-          exprContainsVolatile(node.quantified.test, volatileInitSlots)) ||
-        relContainsVolatile(node.outer, volatileInitSlots) ||
-        relContainsVolatile(node.inner, volatileInitSlots)
-      );
-    case "recursive":
-      return (
-        relContainsVolatile(node.base, volatileInitSlots) ||
-        relContainsVolatile(node.step, volatileInitSlots)
-      );
-    case "modify":
-      return (
-        relContainsVolatile(node.input, volatileInitSlots) ||
-        node.returning?.some((e) => exprContainsVolatile(e, volatileInitSlots)) === true ||
-        node.onConflict?.assignments.some((a) =>
-          exprContainsVolatile(a.expr, volatileInitSlots),
-        ) === true ||
-        (node.onConflict?.where !== null &&
-          node.onConflict?.where !== undefined &&
-          exprContainsVolatile(node.onConflict.where, volatileInitSlots)) ||
-        node.merge?.actions.some(
-          (entry) =>
-            (entry.condition !== null &&
-              exprContainsVolatile(entry.condition, volatileInitSlots)) ||
-            ((entry.action.kind === "update" || entry.action.kind === "insert") &&
-              entry.action.values.some((v) => exprContainsVolatile(v, volatileInitSlots))),
-        ) === true
-      );
-    case "fts":
-      return (
-        node.calls.some((call) => exprContainsVolatile(call.query, volatileInitSlots)) ||
-        relContainsVolatile(node.input, volatileInitSlots)
-      );
-    case "series":
-    case "fetch":
-    case "limit":
-    case "distinct":
-      return relContainsVolatile(node.input, volatileInitSlots);
-    case "setOp":
-      return node.inputs.some((inp) => relContainsVolatile(inp, volatileInitSlots));
-    default:
-      return false;
   }
 }
 
@@ -6963,35 +6637,22 @@ function runPureConstantValidation(
         }
         return null;
       }
-      case "and": {
-        let allConst = true;
-        let sawNull = false;
-        for (const arg of expr.args) {
-          const folded = foldExpr(arg, owner);
-          if (folded !== null) {
-            const info = readLit(folded);
-            if (info.boolValue === false) return boolConstExpr(false);
-            if (info.isNull) sawNull = true;
-          } else {
-            allConst = false;
-          }
-        }
-        return allConst ? boolConstExpr(sawNull ? null : true) : null;
-      }
+      case "and":
       case "or": {
+        const stopOn = expr.op === "or";
         let allConst = true;
         let sawNull = false;
         for (const arg of expr.args) {
           const folded = foldExpr(arg, owner);
           if (folded !== null) {
             const info = readLit(folded);
-            if (info.boolValue === true) return boolConstExpr(true);
+            if (info.boolValue === stopOn) return boolConstExpr(stopOn);
             if (info.isNull) sawNull = true;
           } else {
             allConst = false;
           }
         }
-        return allConst ? boolConstExpr(sawNull ? null : false) : null;
+        return allConst ? boolConstExpr(sawNull ? null : !stopOn) : null;
       }
       case "case": {
         let sawUnknownWhen = false;
@@ -7103,15 +6764,6 @@ function runPureConstantValidation(
     for (;;) {
       switch (cur.op) {
         case "limit":
-          if (crossedTargetProject) return false;
-          if (
-            cur.offset !== null ||
-            (cur.limit !== null && cur.limit.kind === "const" && cur.limit.value === 0)
-          ) {
-            return true;
-          }
-          cur = cur.input;
-          continue;
         case "sort":
           if (crossedTargetProject) return false;
           if (

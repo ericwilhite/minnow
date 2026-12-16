@@ -34,6 +34,7 @@ import type {
 } from "../../vector/vector.js";
 import { NumericInputError, NumericRangeError, floatParameter } from "../parameters.js";
 import { DatetimeOverflowError, ExecutionError, NumericOutOfRangeError } from "../errors.js";
+import { readText } from "./text.js";
 import {
   countIn,
   flatOf,
@@ -41,23 +42,12 @@ import {
   nullConstant,
   rowsIn,
   slotIndex,
-  slotOf,
   validAt,
   type Compiled,
   type OutputArena,
 } from "./vectors.js";
 
-const UTF8_DECODER = new TextDecoder();
 const SAFE_BIG = BigInt(MAX_SAFE);
-type VarlenData = Extract<VectorData, { layout: "varlen" }>;
-
-function readText(vector: Vector, row: number): string {
-  const [flat, slot] = slotOf(vector, row);
-  const d = flat.data as VarlenData;
-  const start = d.offsets[slot] ?? 0;
-  const end = d.offsets[slot + 1] ?? 0;
-  return start === end ? "" : UTF8_DECODER.decode(d.bytes.subarray(start, end));
-}
 
 function syntaxError(typeName: string, text: string, state: "22P02" | "22007"): never {
   throw new ExecutionError(
@@ -67,10 +57,14 @@ function syntaxError(typeName: string, text: string, state: "22P02" | "22007"): 
   );
 }
 
+function outOfRange(text: string): never {
+  throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);
+}
+
 // --- Parsers (PostgreSQL input functions) ------------------------------------------------
 
-const BOOL_TRUE = new Set(["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"]);
-const BOOL_FALSE = new Set(["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"]);
+const BOOL_TRUE = new Set("t tr tru true y ye yes on 1".split(" "));
+const BOOL_FALSE = new Set("f fa fal fals false n no of off 0".split(" "));
 
 export function parseBoolText(text: string): number {
   const w = text.trim().toLowerCase();
@@ -79,63 +73,20 @@ export function parseBoolText(text: string): number {
   syntaxError("boolean", text, "22P02");
 }
 
-const MONTH_NAMES: ReadonlyMap<string, number> = new Map([
-  ["jan", 1],
-  ["january", 1],
-  ["feb", 2],
-  ["february", 2],
-  ["mar", 3],
-  ["march", 3],
-  ["apr", 4],
-  ["april", 4],
-  ["may", 5],
-  ["jun", 6],
-  ["june", 6],
-  ["jul", 7],
-  ["july", 7],
-  ["aug", 8],
-  ["august", 8],
-  ["sep", 9],
-  ["sept", 9],
-  ["september", 9],
-  ["oct", 10],
-  ["october", 10],
-  ["nov", 11],
-  ["november", 11],
-  ["dec", 12],
-  ["december", 12],
-]);
+const MONTH_NAMES: ReadonlyMap<string, number> = new Map(
+  "jan,january feb,february mar,march apr,april may jun,june jul,july aug,august sep,sept,september oct,october nov,november dec,december"
+    .split(" ")
+    .flatMap((group, idx) => group.split(",").map((name) => [name, idx + 1] as const)),
+);
 
-const TZ_ABBREV_SECONDS: ReadonlyMap<string, number> = new Map([
-  ["Z", 0],
-  ["UTC", 0],
-  ["GMT", 0],
-  ["EST", -5 * 3600],
-  ["EDT", -4 * 3600],
-  ["CST", -6 * 3600],
-  ["CDT", -5 * 3600],
-  ["MST", -7 * 3600],
-  ["MDT", -6 * 3600],
-  ["PST", -8 * 3600],
-  ["PDT", -7 * 3600],
-  ["AKST", -9 * 3600],
-  ["AKDT", -8 * 3600],
-  ["HST", -10 * 3600],
-  ["CET", 1 * 3600],
-  ["CEST", 2 * 3600],
-  ["EET", 2 * 3600],
-  ["EEST", 3 * 3600],
-  ["WET", 0],
-  ["WEST", 1 * 3600],
-  ["BST", 1 * 3600],
-  ["IST", 5 * 3600 + 1800],
-  ["JST", 9 * 3600],
-  ["KST", 9 * 3600],
-  ["AEST", 10 * 3600],
-  ["AEDT", 11 * 3600],
-  ["NZST", 12 * 3600],
-  ["NZDT", 13 * 3600],
-]);
+const TZ_ABBREV_SECONDS: ReadonlyMap<string, number> = new Map(
+  "Z:0 UTC:0 GMT:0 WET:0 EST:-10 EDT:-8 CST:-12 CDT:-10 MST:-14 MDT:-12 PST:-16 PDT:-14 AKST:-18 AKDT:-16 HST:-20 CET:2 CEST:4 EET:4 EEST:6 WEST:2 BST:2 IST:11 JST:18 KST:18 AEST:20 AEDT:22 NZST:24 NZDT:26"
+    .split(" ")
+    .map((entry) => {
+      const [k, v] = entry.split(":");
+      return [k ?? "", Number(v) * 1800] as const;
+    }),
+);
 
 const ianaFormatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -216,59 +167,59 @@ function parseFlexibleDatePrefix(source: string): {
   readonly day: number;
   readonly rest: string;
 } | null {
-  // Compact 8-digit ISO date: YYYYMMDD
-  let m = /^(\d{4})(\d{2})(\d{2})(?:$|[T ](.*))$/iu.exec(source);
-  if (m !== null) {
+  const m0 = /^(\d{4})(\d{2})(\d{2})(?:$|[T ](.*))$/iu.exec(source);
+  if (m0 !== null)
     return {
-      year: Number(m[1]),
-      month: Number(m[2]),
-      day: Number(m[3]),
-      rest: (m[4] ?? "").trim(),
+      year: Number(m0[1]),
+      month: Number(m0[2]),
+      day: Number(m0[3]),
+      rest: (m0[4] ?? "").trim(),
     };
-  }
-  // Named month first: "Jan 5 2024", "January 5, 2024", "Jan 5, 2024 12:30:00 ..."
-  m = /^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{1,6})(?:$|\s+(.*))$/iu.exec(source);
-  if (m !== null) {
-    const month = MONTH_NAMES.get((m[1] ?? "").toLowerCase());
-    if (month !== undefined) {
+  const named: ReadonlyArray<readonly [RegExp, number, number, number]> = [
+    [/^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{1,6})(?:$|\s+(.*))$/iu, 3, 1, 2],
+    [/^(\d{1,2})[\s-]+([A-Za-z]+)[\s-]+(\d{1,6})(?:$|\s+(.*))$/iu, 3, 2, 1],
+    [/^(\d{1,6})[\s-]+([A-Za-z]+)[\s-]+(\d{1,2})(?:$|[T ](.*))$/iu, 1, 2, 3],
+  ];
+  for (const [re, yi, mi, di] of named) {
+    const m = re.exec(source);
+    const month = m === null ? undefined : MONTH_NAMES.get((m[mi] ?? "").toLowerCase());
+    if (m !== null && month !== undefined)
       return {
-        year: Number(m[3]),
+        year: Number(m[yi]),
         month,
-        day: Number(m[2]),
+        day: Number(m[di]),
         rest: (m[4] ?? "").trim(),
       };
-    }
-  }
-  // Day first with named month: "5 Jan 2024", "05-Jan-2024"
-  m = /^(\d{1,2})[\s-]+([A-Za-z]+)[\s-]+(\d{1,6})(?:$|\s+(.*))$/iu.exec(source);
-  if (m !== null) {
-    const month = MONTH_NAMES.get((m[2] ?? "").toLowerCase());
-    if (month !== undefined) {
-      return {
-        year: Number(m[3]),
-        month,
-        day: Number(m[1]),
-        rest: (m[4] ?? "").trim(),
-      };
-    }
-  }
-  // Year first with named month: "2024-Jan-05", "2024 Jan 5"
-  m = /^(\d{1,6})[\s-]+([A-Za-z]+)[\s-]+(\d{1,2})(?:$|[T ](.*))$/iu.exec(source);
-  if (m !== null) {
-    const month = MONTH_NAMES.get((m[2] ?? "").toLowerCase());
-    if (month !== undefined) {
-      return {
-        year: Number(m[1]),
-        month,
-        day: Number(m[3]),
-        rest: (m[4] ?? "").trim(),
-      };
-    }
   }
   return null;
 }
 
 const PG_EPOCH_UNIX_DAYS = 10_957;
+
+function checkedDateDays(
+  rawYear: number,
+  month: number,
+  day: number,
+  bc: boolean,
+  text: string,
+): number {
+  const year = bc ? 1 - rawYear : rawYear;
+  const days = daysFromCivil(year, month, day);
+  const civil = civilFromDays(days);
+  if (
+    rawYear === 0 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    civil[0] !== year ||
+    civil[1] !== month ||
+    civil[2] !== day ||
+    days < DATE_MIN ||
+    days > DATE_MAX
+  )
+    outOfRange(text);
+  return days;
+}
 
 export function parseDateText(text: string): number {
   const trimmed = text.trim();
@@ -286,29 +237,13 @@ export function parseDateText(text: string): number {
           bc = true;
           rest = rest.slice(0, bcMatch.index).trim();
         }
-        // Validate optional trailing time/zone if present.
         if (rest.length > 0) {
           parseTimestampText(
             `${String(flex.year).padStart(4, "0")}-${String(flex.month).padStart(2, "0")}-${String(flex.day).padStart(2, "0")} ${rest}${bc ? " BC" : ""}`,
             false,
           );
         }
-        const year = bc ? 1 - flex.year : flex.year;
-        const days = daysFromCivil(year, flex.month, flex.day);
-        const civil = civilFromDays(days);
-        if (
-          flex.year === 0 ||
-          flex.month < 1 ||
-          flex.month > 12 ||
-          flex.day < 1 ||
-          civil[0] !== year ||
-          civil[1] !== flex.month ||
-          civil[2] !== flex.day ||
-          days < DATE_MIN ||
-          days > DATE_MAX
-        )
-          throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);
-        return days;
+        return checkedDateDays(flex.year, flex.month, flex.day, bc, text);
       }
       // PostgreSQL date_in also accepts ISO timestamp strings by taking the date part.
       const tsMatch =
@@ -316,34 +251,22 @@ export function parseDateText(text: string): number {
           trimmed,
         );
       if (tsMatch !== null) {
-        const y = Number(tsMatch[1]);
-        const month = Number(tsMatch[2]);
-        const day = Number(tsMatch[3]);
         const hour = tsMatch[4] === undefined ? 0 : Number(tsMatch[4]);
         const minute = tsMatch[5] === undefined ? 0 : Number(tsMatch[5]);
         const second = tsMatch[6] === undefined ? 0 : Number(tsMatch[6]);
         if (hour > 24 || minute > 59 || second > 59 || (hour === 24 && (minute > 0 || second > 0)))
-          throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);
-        const year = tsMatch[8] === undefined ? y : 1 - y;
-        const days = daysFromCivil(year, month, day);
-        const civil = civilFromDays(days);
-        if (
-          y === 0 ||
-          month < 1 ||
-          month > 12 ||
-          day < 1 ||
-          civil[0] !== year ||
-          civil[1] !== month ||
-          civil[2] !== day ||
-          days < DATE_MIN ||
-          days > DATE_MAX
-        )
-          throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);
-        return days;
+          outOfRange(text);
+        return checkedDateDays(
+          Number(tsMatch[1]),
+          Number(tsMatch[2]),
+          Number(tsMatch[3]),
+          tsMatch[8] !== undefined,
+          text,
+        );
       }
       syntaxError("date", text, "22007");
     }
-    throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);
+    outOfRange(text);
   }
 }
 
@@ -614,34 +537,32 @@ class TextInputCast implements Compiled {
     const outValidity = value.form === "constant" ? null : value.validity;
     const type = this.type;
 
+    const forValid = (fn: (i: number, text: string) => void): void => {
+      for (let k = 0; k < count; k++) {
+        const i = active[k] ?? 0;
+        if (isValidSlot(value, i)) fn(i, readText(value, i));
+      }
+    };
+    let result: FlatVector = this.#out;
     switch (type.kind) {
       case "bool": {
         const out = (this.#out.data as { values: Uint8Array }).values;
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          out[i] = parseBoolText(readText(value, i));
-        }
-        this.#out.length = length;
-        this.#out.validity = outValidity;
-        return this.#out;
+        forValid((i, text) => {
+          out[i] = parseBoolText(text);
+        });
+        break;
       }
       case "int32": {
         const out = (this.#out.data as { values: Int32Array }).values;
         const name = type.bits === 16 ? "smallint" : "integer";
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          const text = readText(value, i);
+        forValid((i, text) => {
           const parsed = integerInput(text, type.bits);
           if (parsed === "22P02") syntaxError(name, text, "22P02");
           if (parsed === "22003")
             throw new NumericOutOfRangeError(`value "${text}" is out of range for type ${name}`);
           out[i] = Number(parsed);
-        }
-        this.#out.length = length;
-        this.#out.validity = outValidity;
-        return this.#out;
+        });
+        break;
       }
       case "int64": {
         const wideVec = this.#wide;
@@ -651,35 +572,21 @@ class TextInputCast implements Compiled {
         ).values;
         const wide = ((wideVec.data as { values: Int64Values }).values as { values: BigInt64Array })
           .values;
-        let useWide = false;
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          const text = readText(value, i);
+        forValid((i, text) => {
           const parsed = integerInput(text, 64);
           if (parsed === "22P02") syntaxError("bigint", text, "22P02");
           if (parsed === "22003")
             throw new NumericOutOfRangeError(`value "${text}" is out of range for type bigint`);
-          if (parsed >= -SAFE_BIG && parsed <= SAFE_BIG) {
-            safe[i] = Number(parsed);
-            wide[i] = parsed;
-          } else {
-            useWide = true;
-            wide[i] = parsed;
-          }
-        }
-        const res = useWide ? wideVec : this.#out;
-        res.length = length;
-        res.validity = outValidity;
-        return res;
+          wide[i] = parsed;
+          if (parsed >= -SAFE_BIG && parsed <= SAFE_BIG) safe[i] = Number(parsed);
+          else result = wideVec;
+        });
+        break;
       }
       case "float32":
       case "float64": {
         const out = (this.#out.data as { values: Float32Array | Float64Array }).values;
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          const text = readText(value, i);
+        forValid((i, text) => {
           try {
             out[i] = floatParameter(type, text);
           } catch (error) {
@@ -688,10 +595,8 @@ class TextInputCast implements Compiled {
             if (error instanceof NumericRangeError) throw new NumericOutOfRangeError(error.message);
             throw error;
           }
-        }
-        this.#out.length = length;
-        this.#out.validity = outValidity;
-        return this.#out;
+        });
+        break;
       }
       case "decimal": {
         const scales = this.#scales;
@@ -735,13 +640,11 @@ class TextInputCast implements Compiled {
             scale = type.scale === null ? scale : Math.max(0, type.scale);
           }
           scales[i] = scale;
-          if (coeff >= -SAFE_BIG && coeff <= SAFE_BIG) {
-            safe[i] = Number(coeff);
-            wide[i] = coeff;
-          } else {
+          wide[i] = coeff;
+          if (coeff >= -SAFE_BIG && coeff <= SAFE_BIG) safe[i] = Number(coeff);
+          else {
             anyWide = true;
             this.#decWideDirty = true;
-            wide[i] = coeff;
           }
         }
         const uniform = type.scale === null ? null : Math.max(0, type.scale);
@@ -761,70 +664,46 @@ class TextInputCast implements Compiled {
       }
       case "date": {
         const out = (this.#out.data as { values: Int32Array }).values;
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          out[i] = parseDateText(readText(value, i));
-        }
-        this.#out.length = length;
-        this.#out.validity = outValidity;
-        return this.#out;
+        forValid((i, text) => {
+          out[i] = parseDateText(text);
+        });
+        break;
       }
-      case "time": {
-        const out = (
-          (this.#out.data as { values: Int64Values }).values as { values: BigInt64Array }
-        ).values;
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          out[i] = parseTimeText(readText(value, i));
-        }
-        this.#out.length = length;
-        this.#out.validity = outValidity;
-        return this.#out;
-      }
+      case "time":
       case "timestamp": {
         const out = (
           (this.#out.data as { values: Int64Values }).values as { values: BigInt64Array }
         ).values;
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          out[i] = parseTimestampText(readText(value, i), type.zoned);
-        }
-        this.#out.length = length;
-        this.#out.validity = outValidity;
-        return this.#out;
+        forValid((i, text) => {
+          out[i] =
+            type.kind === "time" ? parseTimeText(text) : parseTimestampText(text, type.zoned);
+        });
+        break;
       }
       case "interval": {
         const d = this.#out.data as Extract<VectorData, { layout: "interval" }>;
         const micros = (d.micros as { values: BigInt64Array }).values;
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          const parsed = parseIntervalText(readText(value, i));
+        forValid((i, text) => {
+          const parsed = parseIntervalText(text);
           d.months[i] = parsed.months;
           d.days[i] = parsed.days;
           micros[i] = parsed.micros;
-        }
-        this.#out.length = length;
-        this.#out.validity = outValidity;
-        return this.#out;
+        });
+        break;
       }
       case "uuid": {
         const bytes = (this.#out.data as { bytes: Uint8Array }).bytes;
-        for (let k = 0; k < count; k++) {
-          const i = active[k] ?? 0;
-          if (!isValidSlot(value, i)) continue;
-          parseUuidInto(readText(value, i), bytes, i * 16);
-        }
-        this.#out.length = length;
-        this.#out.validity = outValidity;
-        return this.#out;
+        forValid((i, text) => {
+          parseUuidInto(text, bytes, i * 16);
+        });
+        break;
       }
       default:
         throw new TypeError(`Unsupported text input cast target ${type.kind}`);
     }
+    result.length = length;
+    result.validity = outValidity;
+    return result;
   }
 }
 

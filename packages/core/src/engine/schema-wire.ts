@@ -1,8 +1,6 @@
 import type { ColumnDefault, ColumnGenerated, SqlDomain } from "../storage/types.js";
 import {
-  columnFromState,
   schema,
-  table,
   view,
   type AnyTable,
   type MigrationStep,
@@ -16,6 +14,7 @@ import {
   type TableForeignKey,
   type TableIndex,
 } from "./schema.js";
+import { wireColumnFromState, wireTable } from "./schema-table-core.js";
 
 /**
  * Structured-clone-safe mirror of the schema DSL. Column builders and table validators carry
@@ -258,7 +257,7 @@ function deserializeColumn(wire: WireColumn): AnyColumn {
   }
   // Rebuild in one step. Chaining dynamic nullable/unique builders is needlessly invariant and
   // used to discard a backfill when a default spec was applied last.
-  return columnFromState({
+  return wireColumnFromState({
     type: wire.type,
     isNullable: wire.isNullable,
     isUnique: wire.isUnique,
@@ -306,8 +305,8 @@ function deserializeTable(wire: WireTable): AnyTable {
         }),
   };
   return wire.primaryKey === undefined
-    ? table(wire.name, columns, options)
-    : table(wire.name, columns, { ...options, primaryKey: [...wire.primaryKey] });
+    ? wireTable(wire.name, columns, options)
+    : wireTable(wire.name, columns, { ...options, primaryKey: [...wire.primaryKey] });
 }
 
 export function deserializeSchema(wire: WireSchema): SchemaDefinition<readonly AnyTable[]> {

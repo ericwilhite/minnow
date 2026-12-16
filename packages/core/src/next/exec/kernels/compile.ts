@@ -46,7 +46,7 @@ import { compileExtremum, compileText } from "./text.js";
 import { compileCast } from "./cast.js";
 import { compileCompare, compileDistinctFrom } from "./compare.js";
 import { compileInList, compileJunction, compileNot, compileTest } from "./logic.js";
-import type { Compiled, OutputArena } from "./vectors.js";
+import { isValidSlot, slotOf, type Compiled, type OutputArena } from "./vectors.js";
 
 /** Parameter slot values, filled per execution (`BoundParameters.slots` plus init plans and clock). */
 export interface ParameterSlots {
@@ -260,22 +260,8 @@ function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Co
 }
 
 function sequenceIdAt(vector: Vector, row: number): number | null {
-  let flat: FlatVector;
-  let slot: number;
-  if (vector.form === "flat") {
-    flat = vector;
-    slot = row;
-  } else if (vector.form === "constant") {
-    flat = vector.value;
-    slot = 0;
-  } else {
-    if (vector.validity !== null && ((vector.validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0)
-      return null;
-    flat = vector.dictionary;
-    slot = vector.codes[row] ?? 0;
-  }
-  if (flat.validity !== null && ((flat.validity[slot >>> 5] ?? 0) & (1 << (slot & 31))) === 0)
-    return null;
+  if (!isValidSlot(vector, row)) return null;
+  const [flat, slot] = slotOf(vector, row);
   if (flat.data.layout === "int64") {
     const vals = flat.data.values;
     return vals.repr === "safe" ? (vals.values[slot] ?? 0) : Number(vals.values[slot] ?? 0n);

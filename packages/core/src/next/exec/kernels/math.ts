@@ -86,13 +86,20 @@ function bigGcd(a: bigint, b: bigint): bigint {
 
 // --- Float64 math helpers (PostgreSQL float.c) -------------------------------------------
 
+function checkFloatRange(r: number, x: number): number {
+  if (Number.isFinite(x)) {
+    if (!Number.isFinite(r)) throw new NumericOutOfRangeError("value out of range: overflow");
+    if (r === 0 && x !== 0) throw new NumericOutOfRangeError("value out of range: underflow");
+  }
+  return r;
+}
+
 function evalFloatUnary(fn: string, x: number): number {
   switch (fn) {
     case "abs":
       return Math.abs(x);
     case "sign":
-      if (x !== x) return NaN;
-      return x > 0 ? 1 : x < 0 ? -1 : 0;
+      return x !== x ? NaN : x > 0 ? 1 : x < 0 ? -1 : 0;
     case "floor":
       return Math.floor(x);
     case "ceil":
@@ -106,62 +113,32 @@ function evalFloatUnary(fn: string, x: number): number {
       return Math.sqrt(x);
     case "cbrt":
       return Math.cbrt(x);
-    case "exp": {
+    case "exp":
       if (x !== x) return NaN;
       if (x === Infinity) return Infinity;
       if (x === -Infinity) return 0;
-      const r = Math.exp(x);
-      if (!Number.isFinite(r)) throw new NumericOutOfRangeError("value out of range: overflow");
-      if (r === 0) throw new NumericOutOfRangeError("value out of range: underflow");
-      return r;
-    }
+      return checkFloatRange(Math.exp(x), 1);
     case "ln":
-      if (x !== x) return NaN;
-      if (x === 0) invalidArg("cannot take logarithm of zero", "2201E");
-      if (x < 0) invalidArg("cannot take logarithm of a negative number", "2201E");
-      return Math.log(x);
     case "log":
     case "log10":
       if (x !== x) return NaN;
       if (x === 0) invalidArg("cannot take logarithm of zero", "2201E");
       if (x < 0) invalidArg("cannot take logarithm of a negative number", "2201E");
-      return Math.log10(x);
-    case "degrees": {
-      const r = x / RADIANS_PER_DEGREE;
-      if (Number.isFinite(x)) {
-        if (!Number.isFinite(r)) throw new NumericOutOfRangeError("value out of range: overflow");
-        if (r === 0 && x !== 0) throw new NumericOutOfRangeError("value out of range: underflow");
-      }
-      return r;
-    }
-    case "radians": {
-      const r = x * RADIANS_PER_DEGREE;
-      if (Number.isFinite(x)) {
-        if (!Number.isFinite(r)) throw new NumericOutOfRangeError("value out of range: overflow");
-        if (r === 0 && x !== 0) throw new NumericOutOfRangeError("value out of range: underflow");
-      }
-      return r;
-    }
+      return fn === "ln" ? Math.log(x) : Math.log10(x);
+    case "degrees":
+    case "radians":
+      return checkFloatRange(fn === "degrees" ? x / RADIANS_PER_DEGREE : x * RADIANS_PER_DEGREE, x);
     case "sin":
-      if (x === Infinity || x === -Infinity)
-        throw new NumericOutOfRangeError("input is out of range");
-      return Math.sin(x);
     case "cos":
-      if (x === Infinity || x === -Infinity)
-        throw new NumericOutOfRangeError("input is out of range");
-      return Math.cos(x);
     case "tan":
       if (x === Infinity || x === -Infinity)
         throw new NumericOutOfRangeError("input is out of range");
-      return Math.tan(x);
+      return fn === "sin" ? Math.sin(x) : fn === "cos" ? Math.cos(x) : Math.tan(x);
     case "asin":
-      if (x !== x) return NaN;
-      if (x < -1 || x > 1) throw new NumericOutOfRangeError("input is out of range");
-      return Math.asin(x);
     case "acos":
       if (x !== x) return NaN;
       if (x < -1 || x > 1) throw new NumericOutOfRangeError("input is out of range");
-      return Math.acos(x);
+      return fn === "asin" ? Math.asin(x) : Math.acos(x);
     case "atan":
       return Math.atan(x);
     default:

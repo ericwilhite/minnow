@@ -660,6 +660,35 @@ export class WindowOperator implements Operator {
     this.#started = true;
   }
 
+  #pushAfterFallback(
+    fallback: () => Promise<void>,
+    batch: Batch,
+    start: bigint,
+    transfer?: Transfer,
+  ): PushResult {
+    this.#pending = this.#track(
+      Promise.resolve()
+        .then(fallback)
+        .then(
+          () => {
+            try {
+              this.#evaluator.checkAborted();
+            } catch (error) {
+              transfer?.release();
+              throw error;
+            }
+            if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+              return this.#sort.ready();
+          },
+          (error: unknown) => {
+            transfer?.release();
+            throw error;
+          },
+        ),
+    );
+    return "blocked";
+  }
+
   push(batch: Batch, transfer?: Transfer): PushResult {
     if (this.#checkpointed || this.#phaseWork || this.#finishing)
       throw new TypeError("Window input boundary is sealed");
@@ -675,27 +704,7 @@ export class WindowOperator implements Operator {
           transfer?.release();
           return "ready";
         }
-        this.#pending = this.#track(
-          Promise.resolve()
-            .then(() => this.#fallbackTopK())
-            .then(
-              () => {
-                try {
-                  this.#evaluator.checkAborted();
-                } catch (error) {
-                  transfer?.release();
-                  throw error;
-                }
-                if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-                  return this.#sort.ready();
-              },
-              (error: unknown) => {
-                transfer?.release();
-                throw error;
-              },
-            ),
-        );
-        return "blocked";
+        return this.#pushAfterFallback(() => this.#fallbackTopK(), batch, start, transfer);
       }
       const grouped = this.#grouped;
       if (grouped !== null) {
@@ -705,30 +714,7 @@ export class WindowOperator implements Operator {
           return "ready";
         }
         // The fence is published before the fallback starts: an abort it causes waits for it.
-        this.#pending = this.#track(
-          Promise.resolve()
-            .then(() => this.#fallback())
-            .then(
-              () => {
-                // An abort since the fallback's last check: the sort would throw without
-                // taking the batch, so its credit returns here.
-                try {
-                  this.#evaluator.checkAborted();
-                } catch (error) {
-                  transfer?.release();
-                  throw error;
-                }
-                if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-                  return this.#sort.ready();
-              },
-              (error: unknown) => {
-                // Not handed to the sort: the batch's producer credit returns here.
-                transfer?.release();
-                throw error;
-              },
-            ),
-        );
-        return "blocked";
+        return this.#pushAfterFallback(() => this.#fallback(), batch, start, transfer);
       }
       // A blocked sort still borrows the batch (and its ordinals) until it is ready.
       this.#pushing = true;
