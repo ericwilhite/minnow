@@ -1609,7 +1609,7 @@ export class QueryRuntime {
     }
     const started = performance.now();
     const admitted = admitWorkingSet(this.governor, {
-      label: `${prefix}/fast-point`,
+      label: `${prefix}/fixed-buffers`,
       grants: grantsSpec,
       includesProgress: atomic,
       signal: this.signal,

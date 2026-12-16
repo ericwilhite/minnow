@@ -5501,38 +5501,28 @@ export function childExpressions(expression: Expression): Expression[] {
 }
 
 /* eslint-disable @typescript-eslint/prefer-for-of -- Hot AST walkers: indexed loops avoid V8 Ignition ArrayIterator allocations (native-preparation-scaling.test.ts). */
-/** Zero-allocation traversal over an expression's direct children (same set as `childExpressions`). */
-export function forEachChildExpression(
+function walkChildExpressions(
   expression: Expression,
-  visit: (child: Expression) => void,
-): void {
-  someChildExpression(expression, (child) => {
-    visit(child);
-    return false;
-  });
-}
-
-/** Zero-allocation short-circuiting predicate over an expression's direct children. */
-export function someChildExpression(
-  expression: Expression,
-  test: (child: Expression) => boolean,
+  fn: (child: Expression) => unknown,
+  shortCircuit: boolean,
 ): boolean {
   switch (expression.kind) {
     case "binary":
     case "condition":
     case "logical":
-      return test(expression.left) || test(expression.right);
+      if (fn(expression.left) === true && shortCircuit) return true;
+      return fn(expression.right) === true && shortCircuit;
     case "call": {
       const args = expression.arguments;
       for (let i = 0; i < args.length; i++) {
         const arg = args[i];
-        if (arg !== undefined && test(arg)) return true;
+        if (arg !== undefined && fn(arg) === true && shortCircuit) return true;
       }
       const orderBy = expression.aggregateOrderBy;
       if (orderBy !== undefined) {
         for (let i = 0; i < orderBy.length; i++) {
           const order = orderBy[i];
-          if (order !== undefined && test(order.expression)) return true;
+          if (order !== undefined && fn(order.expression) === true && shortCircuit) return true;
         }
       }
       return false;
@@ -5541,26 +5531,31 @@ export function someChildExpression(
       const items = expression.items;
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
-        if (item !== undefined && test(item)) return true;
+        if (item !== undefined && fn(item) === true && shortCircuit) return true;
       }
       return false;
     }
     case "not":
-      return test(expression.operand);
+      return fn(expression.operand) === true && shortCircuit;
     case "case": {
       const branches = expression.branches;
       for (let i = 0; i < branches.length; i++) {
         const branch = branches[i];
-        if (branch !== undefined && (test(branch.when) || test(branch.then))) return true;
+        if (branch !== undefined) {
+          if (fn(branch.when) === true && shortCircuit) return true;
+          if (fn(branch.then) === true && shortCircuit) return true;
+        }
       }
-      return expression.otherwise !== undefined && test(expression.otherwise);
+      return (
+        expression.otherwise !== undefined && fn(expression.otherwise) === true && shortCircuit
+      );
     }
     case "fts": {
       const cols = expression.columns;
       if (cols !== "*") {
         for (let i = 0; i < cols.length; i++) {
           const col = cols[i];
-          if (col !== undefined && test(col)) return true;
+          if (col !== undefined && fn(col) === true && shortCircuit) return true;
         }
       }
       return false;
@@ -5570,21 +5565,48 @@ export function someChildExpression(
       const part = expression.partitionBy;
       for (let i = 0; i < part.length; i++) {
         const p = part[i];
-        if (p !== undefined && test(p)) return true;
+        if (p !== undefined && fn(p) === true && shortCircuit) return true;
       }
       const orderBy = expression.orderBy;
       for (let i = 0; i < orderBy.length; i++) {
         const order = orderBy[i];
-        if (order !== undefined && test(order.expression)) return true;
+        if (order !== undefined && fn(order.expression) === true && shortCircuit) return true;
       }
-      if (expression.argument !== undefined && test(expression.argument)) return true;
-      if (inputs.offsetExpression !== undefined && test(inputs.offsetExpression)) return true;
-      if (inputs.fallbackExpression !== undefined && test(inputs.fallbackExpression)) return true;
+      if (expression.argument !== undefined && fn(expression.argument) === true && shortCircuit)
+        return true;
+      if (
+        inputs.offsetExpression !== undefined &&
+        fn(inputs.offsetExpression) === true &&
+        shortCircuit
+      )
+        return true;
+      if (
+        inputs.fallbackExpression !== undefined &&
+        fn(inputs.fallbackExpression) === true &&
+        shortCircuit
+      )
+        return true;
       return false;
     }
     default:
       return false;
   }
+}
+
+/** Zero-allocation traversal over an expression's direct children (same set as `childExpressions`). */
+export function forEachChildExpression(
+  expression: Expression,
+  visit: (child: Expression) => void,
+): void {
+  walkChildExpressions(expression, visit, false);
+}
+
+/** Zero-allocation short-circuiting predicate over an expression's direct children. */
+export function someChildExpression(
+  expression: Expression,
+  test: (child: Expression) => boolean,
+): boolean {
+  return walkChildExpressions(expression, test, true);
 }
 
 /**
