@@ -11,28 +11,77 @@ export function admitWorkingSet(
 ): readonly Grant[] | Promise<readonly Grant[]> {
   options.signal?.throwIfAborted();
   if (options.idleCredit !== undefined) return governor.admitGroup(options);
-  const parts = options.grants.map((part) => ({ ...part }));
-  const total = parts.reduce((sum, part) => sum + part.minimumBytes, 0);
-  const copied = { ...options, grants: parts };
-  // Leave malformed group validation to its authority, the native group operation.
-  if (
-    !Number.isSafeInteger(total) ||
-    parts.some((part) => !Number.isSafeInteger(part.minimumBytes) || part.minimumBytes < 0) ||
-    new Set(parts.map((part) => part.label)).size !== parts.length
-  )
-    return governor.admitGroup(copied);
-  if (options.includesProgress && total > governor.capBytes - governor.reserveBytes)
-    return governor.admitGroup(copied);
+  const grants = options.grants;
+  const count = grants.length;
+  if (count === 1) {
+    const first = grants[0];
+    if (first === undefined) return [];
+    const minimumBytes = first.minimumBytes;
+    if (!Number.isSafeInteger(minimumBytes) || minimumBytes < 0) {
+      return governor.admitGroup({ ...options, grants: [{ ...first }] });
+    }
+    if (options.includesProgress && minimumBytes > governor.capBytes - governor.reserveBytes) {
+      return governor.admitGroup({ ...options, grants: [{ ...first }] });
+    }
+    const grant = governor.tryAdmit(first);
+    if (grant === null) return governor.admitGroup({ ...options, grants: [{ ...first }] });
+    try {
+      options.signal?.throwIfAborted();
+    } catch (error) {
+      grant.close();
+      throw error;
+    }
+    return [grant];
+  }
+  let total = 0;
+  let invalid = false;
+  for (const part of grants) {
+    const bytes = part.minimumBytes;
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      invalid = true;
+      break;
+    }
+    total += bytes;
+    if (!Number.isSafeInteger(total)) {
+      invalid = true;
+      break;
+    }
+  }
+  if (!invalid && count > 1) {
+    if (count <= 8) {
+      outer: for (let i = 0; i < count; i++) {
+        const label = grants[i]?.label;
+        for (let j = i + 1; j < count; j++) {
+          if (grants[j]?.label === label) {
+            invalid = true;
+            break outer;
+          }
+        }
+      }
+    } else {
+      const seen = new Set<string>();
+      for (const part of grants) seen.add(part.label);
+      if (seen.size !== count) invalid = true;
+    }
+  }
+  if (invalid) {
+    return governor.admitGroup({ ...options, grants: grants.map((part) => ({ ...part })) });
+  }
+  if (options.includesProgress && total > governor.capBytes - governor.reserveBytes) {
+    return governor.admitGroup({ ...options, grants: grants.map((part) => ({ ...part })) });
+  }
   const whole = governor.tryAdmit({
     label: options.label,
     minimumBytes: total,
     spillable: false,
   });
-  if (whole === null) return governor.admitGroup(copied);
+  if (whole === null) {
+    return governor.admitGroup({ ...options, grants: grants.map((part) => ({ ...part })) });
+  }
   const installed: Grant[] = [];
   let complete = true;
   try {
-    for (const part of parts) {
+    for (const part of grants) {
       // The synchronous total fits ordinary capacity, so its zero-sized parts fit too.
       const grant = governor.tryAdmit({ ...part, minimumBytes: 0 });
       if (grant === null) {
@@ -45,13 +94,13 @@ export function admitWorkingSet(
         break;
       }
     }
-    if (complete && installed.length === parts.length && whole.held === 0) {
+    if (complete && installed.length === count && whole.held === 0) {
       options.signal?.throwIfAborted();
       return installed;
     }
     for (const grant of installed) grant.close();
     whole.close();
-    return governor.admitGroup(copied);
+    return governor.admitGroup({ ...options, grants: grants.map((part) => ({ ...part })) });
   } catch (error) {
     for (const grant of installed) grant.close();
     throw error;

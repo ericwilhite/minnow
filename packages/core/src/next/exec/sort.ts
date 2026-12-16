@@ -607,11 +607,16 @@ class Sorter {
   }
 
   #newStore(): ColumnStore {
-    return new ColumnStore(
-      this.storeTypes,
-      this.charge,
-      this.context.chunkRows === undefined ? undefined : { chunkRows: this.context.chunkRows },
-    );
+    if (this.context.chunkRows !== undefined) {
+      return new ColumnStore(this.storeTypes, this.charge, { chunkRows: this.context.chunkRows });
+    }
+    const keep = this.spec.keep;
+    if (keep !== null && keep > 0 && keep <= 256 && this.spec.partition === 0) {
+      let rows = 32;
+      while (rows < keep * 2 && rows < BATCH_ROWS) rows <<= 1;
+      return new ColumnStore(this.storeTypes, this.charge, { chunkRows: rows, varlenBytes: 512 });
+    }
+    return new ColumnStore(this.storeTypes, this.charge);
   }
 
   get keyColumn(): number {
@@ -2556,10 +2561,25 @@ class Emitter {
     readonly downstream: Operator,
     withRowNumber: boolean,
   ) {
-    this.out = new ColumnStore(sorter.spec.types, sorter.pool, {
+    let outOptions: { targetBytes: number; chunkRows?: number; varlenBytes?: number } = {
       targetBytes: BATCH_TARGET_BYTES,
-      ...(sorter.context.chunkRows === undefined ? {} : { chunkRows: sorter.context.chunkRows }),
-    });
+    };
+    if (sorter.context.chunkRows !== undefined) {
+      outOptions = { targetBytes: BATCH_TARGET_BYTES, chunkRows: sorter.context.chunkRows };
+    } else if (sorter.runs.length === 0 && sorter.store.rows < BATCH_ROWS) {
+      const expected =
+        sorter.spec.keep !== null
+          ? Math.min(sorter.store.rows, sorter.spec.keep)
+          : sorter.store.rows;
+      let chunkRows = 16;
+      while (chunkRows < expected && chunkRows < BATCH_ROWS) chunkRows <<= 1;
+      outOptions = {
+        targetBytes: BATCH_TARGET_BYTES,
+        chunkRows,
+        varlenBytes: chunkRows <= 64 ? 256 : chunkRows <= 512 ? 2048 : 16_384,
+      };
+    }
+    this.out = new ColumnStore(sorter.spec.types, sorter.pool, outOptions);
     this.rowNumbers = withRowNumber ? new Float64Array(BATCH_ROWS) : null;
     this.#rowNumber =
       this.rowNumbers === null

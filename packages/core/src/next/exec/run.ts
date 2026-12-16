@@ -941,6 +941,9 @@ export class QueryRuntime {
   sourceDomain(id: number) {
     return this.#readBounds.get(id)?.domain;
   }
+  sourceSafeFloatMask(id: number): number {
+    return this.#readBounds.get(id)?.safeFloatMask ?? 0;
+  }
   #expressionProgress = 0;
   #expressionMultiplicity = 1;
   #sourceMultiplicity = 1;

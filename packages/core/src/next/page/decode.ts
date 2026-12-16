@@ -1925,6 +1925,7 @@ export function gatherCodes(
 // ---------------------------------------------------------------------------------------------
 // scaledFloat
 
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
 function forSafe8(
   deltas: Uint8Array,
   from: number,
@@ -1933,7 +1934,11 @@ function forSafe8(
   count: number,
   base: number,
 ): void {
-  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] ?? 0);
+  if (from === 0 && at === 0) {
+    for (let k = 0; k < count; k++) out[k] = base + (deltas[k] as number);
+    return;
+  }
+  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] as number);
 }
 function forSafe16(
   deltas: Uint16Array,
@@ -1943,7 +1948,11 @@ function forSafe16(
   count: number,
   base: number,
 ): void {
-  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] ?? 0);
+  if (from === 0 && at === 0) {
+    for (let k = 0; k < count; k++) out[k] = base + (deltas[k] as number);
+    return;
+  }
+  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] as number);
 }
 function forSafe32(
   deltas: Uint32Array,
@@ -1953,8 +1962,13 @@ function forSafe32(
   count: number,
   base: number,
 ): void {
-  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] ?? 0);
+  if (from === 0 && at === 0) {
+    for (let k = 0; k < count; k++) out[k] = base + (deltas[k] as number);
+    return;
+  }
+  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] as number);
 }
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 function shiftOffsets16(
   src: Uint16Array,
   from: number,
@@ -2093,6 +2107,7 @@ function decodeDictVarlen32(
   }
 }
 
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
 function scaledDiv8(
   deltas: Uint8Array,
   from: number,
@@ -2102,7 +2117,11 @@ function scaledDiv8(
   base: number,
   power: number,
 ): void {
-  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) / power;
+  if (from === 0 && at === 0) {
+    for (let k = 0; k < count; k++) out[k] = (base + (deltas[k] as number)) / power;
+    return;
+  }
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] as number)) / power;
 }
 function scaledDiv16(
   deltas: Uint16Array,
@@ -2113,7 +2132,11 @@ function scaledDiv16(
   base: number,
   power: number,
 ): void {
-  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) / power;
+  if (from === 0 && at === 0) {
+    for (let k = 0; k < count; k++) out[k] = (base + (deltas[k] as number)) / power;
+    return;
+  }
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] as number)) / power;
 }
 function scaledDiv32(
   deltas: Uint32Array,
@@ -2124,8 +2147,89 @@ function scaledDiv32(
   base: number,
   power: number,
 ): void {
-  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) / power;
+  if (from === 0 && at === 0) {
+    for (let k = 0; k < count; k++) out[k] = (base + (deltas[k] as number)) / power;
+    return;
+  }
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] as number)) / power;
 }
+
+function scaledGatherAdd8(
+  deltas: Uint8Array,
+  rows: Rows,
+  base0: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++)
+    out[at + k] = base + (deltas[(rows[k] as number) - base0] as number);
+}
+function scaledGatherAdd16(
+  deltas: Uint16Array,
+  rows: Rows,
+  base0: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++)
+    out[at + k] = base + (deltas[(rows[k] as number) - base0] as number);
+}
+function scaledGatherAdd32(
+  deltas: Uint32Array,
+  rows: Rows,
+  base0: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++)
+    out[at + k] = base + (deltas[(rows[k] as number) - base0] as number);
+}
+function scaledGatherDiv8(
+  deltas: Uint8Array,
+  rows: Rows,
+  base0: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+  power: number,
+): void {
+  for (let k = 0; k < count; k++)
+    out[at + k] = (base + (deltas[(rows[k] as number) - base0] as number)) / power;
+}
+function scaledGatherDiv16(
+  deltas: Uint16Array,
+  rows: Rows,
+  base0: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+  power: number,
+): void {
+  for (let k = 0; k < count; k++)
+    out[at + k] = (base + (deltas[(rows[k] as number) - base0] as number)) / power;
+}
+function scaledGatherDiv32(
+  deltas: Uint32Array,
+  rows: Rows,
+  base0: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+  power: number,
+): void {
+  for (let k = 0; k < count; k++)
+    out[at + k] = (base + (deltas[(rows[k] as number) - base0] as number)) / power;
+}
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 
 /**
  * Rows `[from, to)` of a `scaledFloat` page (or the selected `rows` minus `base0`) decoded into
@@ -2159,10 +2263,16 @@ function scaledInto(
   } else {
     if (deltas === null) out.fill(aux === 0 ? base : base / power, at, at + count);
     else if (aux === 0) {
-      for (let k = 0; k < count; k++) out[at + k] = base + (deltas[(rows[k] ?? 0) - base0] ?? 0);
+      if (deltas instanceof Uint8Array) scaledGatherAdd8(deltas, rows, base0, out, at, count, base);
+      else if (deltas instanceof Uint16Array)
+        scaledGatherAdd16(deltas, rows, base0, out, at, count, base);
+      else scaledGatherAdd32(deltas, rows, base0, out, at, count, base);
+    } else if (deltas instanceof Uint8Array) {
+      scaledGatherDiv8(deltas, rows, base0, out, at, count, base, power);
+    } else if (deltas instanceof Uint16Array) {
+      scaledGatherDiv16(deltas, rows, base0, out, at, count, base, power);
     } else {
-      for (let k = 0; k < count; k++)
-        out[at + k] = (base + (deltas[(rows[k] ?? 0) - base0] ?? 0)) / power;
+      scaledGatherDiv32(deltas, rows, base0, out, at, count, base, power);
     }
   }
   const patches = view.patches;

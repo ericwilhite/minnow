@@ -185,18 +185,12 @@ function bitSet(validity: Validity | null, row: number): boolean {
  */
 export class KeyScratch {
   readonly capacity: number;
-  /** Canonical words, `width` per row (words family). */
-  readonly words: Int32Array;
-  /** Bit i set: key column i is null in that row. */
-  readonly nulls: Int32Array;
-  readonly hashes: Uint32Array;
-  /**
-   * Bytes family: a second hash (`HASH_SEED2`) of keys longer than `LONG_KEY_BYTES`, else 0:
-   * with `hashes`, 64 bits that a table compares before any byte (accidental chains vanish).
-   */
-  readonly hashes2: Uint32Array;
-  /** `raw`: the source slot of each row in `rawData` (−1 null). */
-  readonly slots: Int32Array;
+  readonly #wordsWidth: number;
+  #words: Int32Array | null = null;
+  #nulls: Int32Array | null = null;
+  #hashes: Uint32Array | null = null;
+  #hashes2: Uint32Array | null = null;
+  #slots: Int32Array | null = null;
   rawData: { readonly bytes: Uint8Array; readonly offsets: Int32Array } | null = null;
   /**
    * `raw`: the slots index a dictionary (or a constant), so rows repeat slots: a lookup does one
@@ -225,19 +219,70 @@ export class KeyScratch {
     encodedCharge: ByteCharge = charge,
   ) {
     this.capacity = capacity;
-    const bytes = capacity * (4 * Math.max(1, layout.width) + 16);
+    this.#wordsWidth = Math.max(1, layout.width);
+    const bytes = capacity * (4 * this.#wordsWidth + 16);
     if (!charge.allocate(bytes)) throw new RangeError("A join's key scratch must be admitted");
-    this.words = new Int32Array(capacity * Math.max(1, layout.width));
-    this.nulls = new Int32Array(capacity);
-    this.hashes = new Uint32Array(capacity);
-    this.hashes2 = new Uint32Array(capacity);
-    this.slots = new Int32Array(capacity);
     this.encodedCharge = encodedCharge;
     this.encoded = layout.family === "enc" ? new KeyBatch(encodedCharge, 1 << 30) : null;
     this.encodedParts =
       layout.rawColumns.length > 0 && layout.encodedColumns.length > 0
         ? new KeyBatch(encodedCharge, 1 << 30)
         : null;
+  }
+
+  #ensureBacking(): {
+    words: Int32Array;
+    nulls: Int32Array;
+    hashes: Uint32Array;
+    hashes2: Uint32Array;
+    slots: Int32Array;
+  } {
+    if (
+      this.#words === null ||
+      this.#nulls === null ||
+      this.#hashes === null ||
+      this.#hashes2 === null ||
+      this.#slots === null
+    ) {
+      const cap = this.capacity;
+      const wBytes = cap * 4 * this.#wordsWidth;
+      const buf = new ArrayBuffer(wBytes + cap * 16);
+      this.#words = new Int32Array(buf, 0, cap * this.#wordsWidth);
+      this.#nulls = new Int32Array(buf, wBytes, cap);
+      this.#hashes = new Uint32Array(buf, wBytes + cap * 4, cap);
+      this.#hashes2 = new Uint32Array(buf, wBytes + cap * 8, cap);
+      this.#slots = new Int32Array(buf, wBytes + cap * 12, cap);
+    }
+    return {
+      words: this.#words,
+      nulls: this.#nulls,
+      hashes: this.#hashes,
+      hashes2: this.#hashes2,
+      slots: this.#slots,
+    };
+  }
+
+  /** Canonical words, `width` per row (words family). */
+  get words(): Int32Array {
+    return this.#words ?? this.#ensureBacking().words;
+  }
+  /** Bit i set: key column i is null in that row. */
+  get nulls(): Int32Array {
+    return this.#nulls ?? this.#ensureBacking().nulls;
+  }
+  get hashes(): Uint32Array {
+    return this.#hashes ?? this.#ensureBacking().hashes;
+  }
+  /**
+   * Bytes family: a second hash (`HASH_SEED2`) of keys longer than `LONG_KEY_BYTES`, else 0:
+   * with `hashes`, 64 bits that a table compares before any byte (accidental chains vanish).
+   */
+  get hashes2(): Uint32Array {
+    return this.#hashes2 ?? this.#ensureBacking().hashes2;
+  }
+  /** `raw`: the source slot of each row in `rawData` (−1 null). */
+  get slots(): Int32Array {
+    return this.#slots ?? this.#ensureBacking().slots;
   }
 
   cachedRawView(bytes: Uint8Array): DataView | null {

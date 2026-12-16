@@ -63,7 +63,13 @@ import { PackedAverages } from "./packed-averages.js";
 import { TypedLayout, typedLayoutCalls } from "./typed-layout.js";
 import { PackedIntegers, packedIntegerCalls } from "./packed-integers.js";
 import type { PageColumnMap, ScanPageColumn } from "../page-consumer.js";
-import { accumulatorFor, fusedSums, updateGroupedPair, type Accumulator } from "./states.js";
+import {
+  accumulatorFor,
+  fusedSums,
+  updateGroupedPair,
+  updateGroupedTriple,
+  type Accumulator,
+} from "./states.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 
@@ -162,6 +168,8 @@ export interface AggregateOptions {
   readonly packedIntegers?: boolean;
   /** False retains the former separate numeric banks (benchmark control). */
   readonly typedLayout?: boolean;
+  /** Aggregate indices whose float64 AVG input is certified safe (N <= 2^26, |v| <= 1e120). */
+  readonly safeFloatAvgs?: ReadonlySet<number>;
 }
 
 /** Refuses what the operator cannot compile, before anything is allocated. */
@@ -373,6 +381,7 @@ export class AggregateOperator implements Operator {
           rel.groupBy.length === 0 && options.scalarByteDistinct !== false,
           packedMembers.get(k),
           options.batchDictionaryMinMax === true,
+          options.safeFloatAvgs?.has(k) === true,
         );
         this.#aggregates.push(compiled);
         if (sharing) shared.set(key, compiled);
@@ -441,6 +450,7 @@ export class AggregateOperator implements Operator {
     scalarBytes: boolean,
     packed?: Accumulator,
     batchDictionaryMinMax = false,
+    safeAverage = false,
   ): CompiledAggregate {
     const [arg] = call.args;
     const argument =
@@ -453,7 +463,7 @@ export class AggregateOperator implements Operator {
         call.type,
         argument?.type ?? null,
         this.#charge,
-        { batchDictionaryMinMax },
+        { batchDictionaryMinMax, safeAverage },
       );
     let distinct: DistinctSet | ScalarByteDistinct | null = null;
     let filter: Predicate | null;
@@ -498,7 +508,7 @@ export class AggregateOperator implements Operator {
         call.filter === null && !call.distinct
           ? call.fn === "count_star" && call.args.length === 0
             ? null
-            : (call.fn === "sum" || call.fn === "count") &&
+            : (call.fn === "sum" || call.fn === "count" || call.fn === "avg") &&
                 call.args.length === 1 &&
                 arg?.op === "column"
               ? arg.index
@@ -814,6 +824,38 @@ export class AggregateOperator implements Operator {
         );
         index += 4;
         continue;
+      }
+      const third = this.#aggregates[index + 2];
+      if (
+        !scalar &&
+        this.#groupedUpdateFusion &&
+        next?.updates === true &&
+        third?.updates === true &&
+        aggregate.groupedColumn === null &&
+        typeof next.groupedColumn === "number" &&
+        typeof third.groupedColumn === "number"
+      ) {
+        const middle = batch.columns[next.groupedColumn];
+        const right = batch.columns[third.groupedColumn];
+        const rows = sorted ?? batch.selection;
+        if (
+          middle !== undefined &&
+          right !== undefined &&
+          updateGroupedTriple(
+            aggregate.accumulator,
+            next.accumulator,
+            third.accumulator,
+            null,
+            middle,
+            right,
+            gids,
+            rowsIn(rows),
+            countIn(rows, length),
+          )
+        ) {
+          index += 2;
+          continue;
+        }
       }
       if (
         !scalar &&

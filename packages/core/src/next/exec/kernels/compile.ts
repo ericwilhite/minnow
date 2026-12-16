@@ -120,20 +120,32 @@ function walkSequenceCalls(expr: ScalarExpr, counts: { total: number; nextval: n
   }
 }
 
-/** Counts `nextval` / `currval` calls across one or more scalar expressions. */
-export function countSequenceCalls(exprs: ScalarExpr | readonly ScalarExpr[]): number {
+const sequenceCallCache = new WeakMap<
+  object,
+  { readonly total: number; readonly nextval: number }
+>();
+
+function sequenceCountsOf(exprs: ScalarExpr | readonly ScalarExpr[]): {
+  readonly total: number;
+  readonly nextval: number;
+} {
+  const cached = sequenceCallCache.get(exprs);
+  if (cached !== undefined) return cached;
   const counts = { total: 0, nextval: 0 };
   if ("op" in exprs) walkSequenceCalls(exprs, counts);
   else for (const expr of exprs) walkSequenceCalls(expr, counts);
-  return counts.total;
+  sequenceCallCache.set(exprs, counts);
+  return counts;
+}
+
+/** Counts `nextval` / `currval` calls across one or more scalar expressions. */
+export function countSequenceCalls(exprs: ScalarExpr | readonly ScalarExpr[]): number {
+  return sequenceCountsOf(exprs).total;
 }
 
 /** Returns true if any expression calls `nextval`. */
 export function hasNextvalCall(exprs: ScalarExpr | readonly ScalarExpr[]): boolean {
-  const counts = { total: 0, nextval: 0 };
-  if ("op" in exprs) walkSequenceCalls(exprs, counts);
-  else for (const expr of exprs) walkSequenceCalls(expr, counts);
-  return counts.nextval > 0;
+  return sequenceCountsOf(exprs).nextval > 0;
 }
 
 export type CallResolver = (

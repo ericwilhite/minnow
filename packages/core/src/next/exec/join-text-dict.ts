@@ -339,19 +339,21 @@ export class BuildTextDict {
     const rowToCode = this.rowToCode;
     const outCodes = this.#outCodes;
     if (!outer && !this.hasNulls) {
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
       if (allMatched) {
-        for (let k = 0; k < count; k++) outCodes[k] = rowToCode[(heads[k] ?? 1) - 1] ?? 0;
+        for (let k = 0; k < count; k++) outCodes[k] = rowToCode[(heads[k] as number) - 1] as number;
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
-          if (head !== 0) outCodes[k] = rowToCode[head - 1] ?? 0;
+          const head = heads[k] as number;
+          if (head !== 0) outCodes[k] = rowToCode[head - 1] as number;
         }
       } else {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
-          if (head !== 0) outCodes[rows[k] ?? 0] = rowToCode[head - 1] ?? 0;
+          const head = heads[k] as number;
+          if (head !== 0) outCodes[rows[k] as number] = rowToCode[head - 1] as number;
         }
       }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
       return {
         form: "dictionary",
         type: this.#type,

@@ -208,6 +208,31 @@ function parseUnitToken(
   return { unit: TOKENS.get(token), token };
 }
 
+/**
+ * 1904-01-01 .. 2099-12-31 exact day-of-month lookup over the 4-year cycle starting Jan 1 of a
+ * leap year (PG epoch day 0 is 2000-01-01; every multiple of 4 in [1904, 2096] is a leap year).
+ */
+const FAST_MONTH_MIN_DAYS = -35_064; // 1904-01-01 (-24 * 1461)
+const FAST_MONTH_MAX_DAYS = 36_525; // 2100-01-01 (25 * 1461)
+const FAST_MONTH_MIN_MICROS = FAST_MONTH_MIN_DAYS * MICROS_PER_DAY_NUM;
+const FAST_MONTH_MAX_MICROS = FAST_MONTH_MAX_DAYS * MICROS_PER_DAY_NUM;
+const QUAD_DAY_MINUS_1 = new Uint8Array(1461);
+const QUAD_MONTH_REMAIN = new Uint8Array(1461);
+{
+  const monthLens = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  let idx = 0;
+  for (let y = 0; y < 4; y++) {
+    for (let m = 0; m < 12; m++) {
+      const len = m === 1 && y === 0 ? 29 : (monthLens[m] ?? 30);
+      for (let d = 0; d < len; d++) {
+        QUAD_DAY_MINUS_1[idx] = d;
+        QUAD_MONTH_REMAIN[idx] = len - d;
+        idx++;
+      }
+    }
+  }
+}
+
 class DateTrunc implements Compiled {
   readonly #safeOutput: FlatVector;
   readonly #wideOutput: FlatVector;
@@ -284,8 +309,27 @@ class DateTrunc implements Compiled {
       if (inVal === null) {
         if (selection === null && stride === 1) {
           if (constUnit === "month") {
+            let cachedStart = NaN;
+            let cachedEnd = NaN;
+            /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
             for (let row = 0; row < count; row++) {
-              const v = src[row] ?? 0;
+              const v = src[row] as number;
+              if (v >= cachedStart && v < cachedEnd) {
+                out[row] = cachedStart;
+                continue;
+              }
+              if (v >= FAST_MONTH_MIN_MICROS && v < FAST_MONTH_MAX_MICROS) {
+                let days = Math.floor(v / MICROS_PER_DAY_NUM);
+                if (days * MICROS_PER_DAY_NUM > v) days -= 1;
+                const d = days - FAST_MONTH_MIN_DAYS;
+                const qrem = d - ((d / 1461) | 0) * 1461;
+                const truncDays = days - (QUAD_DAY_MINUS_1[qrem] as number);
+                cachedStart = truncDays * MICROS_PER_DAY_NUM;
+                cachedEnd = (days + (QUAD_MONTH_REMAIN[qrem] as number)) * MICROS_PER_DAY_NUM;
+                out[row] = cachedStart;
+                continue;
+              }
+              /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
               const rem = v % MICROS_PER_DAY_NUM;
               let dayStart: number;
               if (rem >= 0) {

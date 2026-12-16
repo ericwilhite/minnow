@@ -1708,6 +1708,7 @@ class Prober {
   #job: SlicedJob<number> | null = null;
   #routeHashed = false;
   #identity = false;
+  #directMatched = -1;
   /**
    * The current batch's dictionary entries, hashed and looked up once each (charged for the
    * dictionary's size, released when the next batch starts or the join ends).
@@ -1761,6 +1762,7 @@ class Prober {
     this.#groupsLooked = false;
     this.#candidate = 0;
     this.#candidateCursor = 0;
+    this.#directMatched = -1;
     this.shared.resident.count = 0;
     if (this.shared.trackRowState) this.shared.rowState.fill(0, 0, batch.length);
   }
@@ -1928,10 +1930,18 @@ class Prober {
         key0 !== null &&
         !level.hasBuildTestNull &&
         shared.layout.nullSafeMask === 0;
+      const wantMatchCount =
+        identity &&
+        !shared.conditioned &&
+        (shared.kind === "inner" || shared.kind === "left") &&
+        (table?.unique ?? false) &&
+        level.matched === null &&
+        this.chunk === null;
       direct =
         table !== null && (shared.kind !== "mark" || markDirect) && key0 !== null
-          ? table.lookupVector(key0, rows, count, shared.heads, false)
+          ? table.lookupVector(key0, rows, count, shared.heads, wantMatchCount)
           : -1;
+      this.#directMatched = wantMatchCount && direct >= 0 ? direct : -1;
       if (direct < 0) {
         const keys = key0 !== null ? [key0] : probeKeys.map((c) => columnOf(batch.columns, c));
         if (shared.layout.family !== "words") {
@@ -2194,26 +2204,36 @@ class Prober {
       canReuseOuterKeys(batch.columns, shared.reuse, buildLen)
     ) {
       const outerValidity = shared.markValidity;
+      const directMatched = this.#directMatched;
       let anyMiss = false;
       let outSelection: Selection | null = out;
       if (identity && matched === null) {
-        const words = (count + 31) >>> 5;
-        for (let w = 0; w < words; w++) {
-          const base = w << 5;
-          const end = Math.min(count, base + 32);
-          let bits = 0;
-          for (let k = base; k < end; k++) {
-            if ((heads[k] ?? 0) !== 0) bits |= 1 << (k - base);
+        if (directMatched === count) {
+          anyMiss = false;
+        } else if (directMatched === 0) {
+          const words = (count + 31) >>> 5;
+          outerValidity.fill(0, 0, words);
+          anyMiss = count > 0;
+        } else {
+          const words = (count + 31) >>> 5;
+          for (let w = 0; w < words; w++) {
+            const base = w << 5;
+            const end = Math.min(count, base + 32);
+            let bits = 0;
+            /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+            for (let k = base; k < end; k++) {
+              if ((heads[k] as number) !== 0) bits |= 1 << (k - base);
+            }
+            outerValidity[w] = bits;
+            const full = end - base === 32 ? -1 : (1 << (end - base)) - 1;
+            if ((bits | 0) !== full) anyMiss = true;
           }
-          outerValidity[w] = bits;
-          const full = end - base === 32 ? -1 : (1 << (end - base)) - 1;
-          if ((bits | 0) !== full) anyMiss = true;
         }
         outSelection = null;
       } else {
         for (let k = 0; k < count; k++) {
-          const row = identity ? k : (resident.rows[k] ?? 0);
-          const head = heads[k] ?? 0;
+          const row = identity ? k : (resident.rows[k] as number);
+          const head = heads[k] as number;
           if (head !== 0) {
             if (matched !== null) matched[head - 1] = 1;
           } else {
@@ -2221,11 +2241,14 @@ class Prober {
               outerValidity.fill(0xffff_ffff);
               anyMiss = true;
             }
-            outerValidity[row >>> 5] = (outerValidity[row >>> 5] ?? 0) & ~(1 << (row & 31));
+            outerValidity[row >>> 5] = (outerValidity[row >>> 5] as number) & ~(1 << (row & 31));
           }
           out.rows[out.count++] = row;
         }
       }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+      const allOuterMatched = identity && !anyMiss && count === batch.length;
+      const allOuterMissed = identity && matched === null && directMatched === 0;
       const rowsArg = identity ? null : resident.rows;
       const gatherLen = shared.gatherColumns.length;
       if (gatherLen > 0 && shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
@@ -2251,22 +2274,35 @@ class Prober {
         }
         const dict = level.buildDicts[gIdx];
         if (dict !== null && dict !== undefined) {
-          outCols[probeLen + c] = dict.gatherAligned(heads, rowsArg, count, batch.length, true);
+          outCols[probeLen + c] = dict.gatherAligned(
+            heads,
+            rowsArg,
+            count,
+            batch.length,
+            !allOuterMatched,
+            allOuterMatched,
+          );
         } else {
           const fast = level.buildFast[gIdx];
           if (fast !== null && fast !== undefined) {
             const dst = shared.buildPart.chunk(gIdx, 0);
-            gatherBuildFastAligned(
-              fast,
-              dst,
-              heads,
-              rowsArg,
-              count,
-              batch.length,
-              validity,
-              chunkShift,
-              chunkMask,
-            );
+            if (allOuterMissed) {
+              dst.length = batch.length;
+              dst.validity = validity;
+            } else {
+              gatherBuildFastAligned(
+                fast,
+                dst,
+                heads,
+                rowsArg,
+                count,
+                batch.length,
+                validity,
+                chunkShift,
+                chunkMask,
+                allOuterMatched,
+              );
+            }
             outCols[probeLen + c] = dst;
           }
         }
@@ -2304,23 +2340,37 @@ class Prober {
     // Fast inner/right aligned path: skip aligned.fill(-1) and ColumnStore.appendFrom completely
     // when every gathered build column is handled by BuildFastCol or BuildTextDict.
     if (!outer && level.allBuildFast) {
+      const directMatched = this.#directMatched;
+      let allMatched: boolean;
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
       if (identity && matched === null && chunk === null) {
-        for (let k = 0; k < count; k++) {
-          if ((heads[k] ?? 0) !== 0) out.rows[out.count++] = k;
+        if (directMatched === 0) return DONE;
+        if (directMatched === batch.length) {
+          allMatched = true;
+        } else {
+          let outCount = 0;
+          const outRows = out.rows;
+          for (let k = 0; k < count; k++) {
+            if ((heads[k] as number) !== 0) outRows[outCount++] = k;
+          }
+          out.count = outCount;
+          if (outCount === 0) return DONE;
+          allMatched = outCount === batch.length;
         }
       } else {
         for (let k = 0; k < count; k++) {
-          const row = identity ? k : (resident.rows[k] ?? 0);
-          const head = heads[k] ?? 0;
+          const row = identity ? k : (resident.rows[k] as number);
+          const head = heads[k] as number;
           if (head !== 0) {
             if (matched !== null) matched[head - 1] = 1;
             if (chunk !== null) setBit(chunk.matched, chunk.base + row);
             out.rows[out.count++] = row;
           }
         }
+        if (out.count === 0) return DONE;
+        allMatched = identity && out.count === batch.length;
       }
-      if (out.count === 0) return DONE;
-      const allMatched = identity && out.count === batch.length;
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
       const rowsArg = identity ? null : resident.rows;
       const gatherLen = shared.gatherColumns.length;
       if (gatherLen > 0 && shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
@@ -4721,47 +4771,47 @@ function gatherBuildFastAligned(
   dst.validity = validity;
   const single = fast.single;
   const dData = dst.data;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (fast.layout === "i32" && dData.layout === "i32") {
     const d = dData.values;
     if (single !== null) {
       const s = single as Int32Array;
       if (allMatched) {
-        for (let k = 0; k < count; k++) d[k] = s[(heads[k] ?? 1) - 1] ?? 0;
+        for (let k = 0; k < count; k++) d[k] = s[(heads[k] as number) - 1] as number;
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
-          if (head !== 0) d[k] = s[head - 1] ?? 0;
+          const head = heads[k] as number;
+          if (head !== 0) d[k] = s[head - 1] as number;
         }
       } else {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
-          if (head !== 0) d[rows[k] ?? 0] = s[head - 1] ?? 0;
+          const head = heads[k] as number;
+          if (head !== 0) d[rows[k] as number] = s[head - 1] as number;
         }
       }
     } else {
       const chunks = fast.chunks as readonly Int32Array[];
       if (allMatched) {
         for (let k = 0; k < count; k++) {
-          const b = (heads[k] ?? 1) - 1;
-          const chunk = chunks[b >>> chunkShift];
-          d[k] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+          const b = (heads[k] as number) - 1;
+          d[k] = (chunks[b >>> chunkShift] as Int32Array)[b & chunkMask] as number;
         }
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
+          const head = heads[k] as number;
           if (head !== 0) {
             const b = head - 1;
-            const chunk = chunks[b >>> chunkShift];
-            d[k] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+            d[k] = (chunks[b >>> chunkShift] as Int32Array)[b & chunkMask] as number;
           }
         }
       } else {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
+          const head = heads[k] as number;
           if (head !== 0) {
             const b = head - 1;
-            const chunk = chunks[b >>> chunkShift];
-            d[rows[k] ?? 0] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+            d[rows[k] as number] = (chunks[b >>> chunkShift] as Int32Array)[
+              b & chunkMask
+            ] as number;
           }
         }
       }
@@ -4777,48 +4827,48 @@ function gatherBuildFastAligned(
     if (single !== null) {
       const s = single as Float64Array;
       if (allMatched) {
-        for (let k = 0; k < count; k++) d[k] = s[(heads[k] ?? 1) - 1] ?? 0;
+        for (let k = 0; k < count; k++) d[k] = s[(heads[k] as number) - 1] as number;
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
-          if (head !== 0) d[k] = s[head - 1] ?? 0;
+          const head = heads[k] as number;
+          if (head !== 0) d[k] = s[head - 1] as number;
         }
       } else {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
-          if (head !== 0) d[rows[k] ?? 0] = s[head - 1] ?? 0;
+          const head = heads[k] as number;
+          if (head !== 0) d[rows[k] as number] = s[head - 1] as number;
         }
       }
     } else {
       const chunks = fast.chunks as readonly Float64Array[];
       if (allMatched) {
         for (let k = 0; k < count; k++) {
-          const b = (heads[k] ?? 1) - 1;
-          const chunk = chunks[b >>> chunkShift];
-          d[k] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+          const b = (heads[k] as number) - 1;
+          d[k] = (chunks[b >>> chunkShift] as Float64Array)[b & chunkMask] as number;
         }
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
+          const head = heads[k] as number;
           if (head !== 0) {
             const b = head - 1;
-            const chunk = chunks[b >>> chunkShift];
-            d[k] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+            d[k] = (chunks[b >>> chunkShift] as Float64Array)[b & chunkMask] as number;
           }
         }
       } else {
         for (let k = 0; k < count; k++) {
-          const head = heads[k] ?? 0;
+          const head = heads[k] as number;
           if (head !== 0) {
             const b = head - 1;
-            const chunk = chunks[b >>> chunkShift];
-            d[rows[k] ?? 0] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+            d[rows[k] as number] = (chunks[b >>> chunkShift] as Float64Array)[
+              b & chunkMask
+            ] as number;
           }
         }
       }
     }
     return;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   const dArr = fastArrayOf(dst);
   if (dArr === null) return;
   if (single !== null) {

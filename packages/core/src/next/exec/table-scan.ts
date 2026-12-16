@@ -459,6 +459,14 @@ function scratchBytes(emitLocator: boolean): number {
   return 1 + 5 * BATCH_ROWS * Uint16Array.BYTES_PER_ELEMENT + (emitLocator ? BATCH_ROWS * 8 : 0);
 }
 
+const EMPTY_LOCATORS = new Float64Array(0);
+const SHARED_PLACEHOLDER: Vector = {
+  form: "constant",
+  type: { kind: "bool" },
+  length: 0,
+  value: allocateFlat({ kind: "bool" }, 1),
+};
+
 export class TableScan implements BatchSource {
   readonly stats: ScanStats = {
     pagesRead: 0,
@@ -625,24 +633,20 @@ export class TableScan implements BatchSource {
     const scratch = scratchBytes(options.emitLocator);
     this.#memory.take(scratch);
     try {
-      this.#positions = new Uint16Array(BATCH_ROWS);
-      this.#survivors = new Uint16Array(BATCH_ROWS);
-      this.#pending = new Uint16Array(BATCH_ROWS);
-      this.#selection = { rows: new Uint16Array(BATCH_ROWS), count: 0 };
-      this.#live = { rows: new Uint16Array(BATCH_ROWS), count: 0 };
-      this.#locators = new Float64Array(options.emitLocator ? BATCH_ROWS : 0);
+      const scratchBuf = new ArrayBuffer(BATCH_ROWS * 10);
+      this.#positions = new Uint16Array(scratchBuf, 0, BATCH_ROWS);
+      this.#survivors = new Uint16Array(scratchBuf, BATCH_ROWS * 2, BATCH_ROWS);
+      this.#pending = new Uint16Array(scratchBuf, BATCH_ROWS * 4, BATCH_ROWS);
+      this.#selection = { rows: new Uint16Array(scratchBuf, BATCH_ROWS * 6, BATCH_ROWS), count: 0 };
+      this.#live = { rows: new Uint16Array(scratchBuf, BATCH_ROWS * 8, BATCH_ROWS), count: 0 };
+      this.#locators = options.emitLocator ? new Float64Array(BATCH_ROWS) : EMPTY_LOCATORS;
     } catch (error) {
       this.#memory.give(scratch);
       throw error;
     }
     this.#scratchBytes = scratch;
     this.#locatorType = { kind: "locator", tableId: table.tableId };
-    this.#placeholder = {
-      form: "constant",
-      type: { kind: "bool" },
-      length: 0,
-      value: allocateFlat({ kind: "bool" }, 1),
-    };
+    this.#placeholder = SHARED_PLACEHOLDER;
     this.#target = options.targetBytes ?? BATCH_TARGET_BYTES;
     this.#interval = options.yieldIntervalMs ?? YIELD_INTERVAL_MS;
     this.#clock = clockFor(options.now);

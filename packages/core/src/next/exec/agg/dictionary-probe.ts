@@ -7,7 +7,8 @@ import type { ReadBound } from "../../page/read-bounds.js";
 import type { PhysicalType } from "../../types.js";
 import { admitWorkingSet } from "../../memory/working-set.js";
 import { readTable } from "../read-table.js";
-import type { ChunkPages, ChunkReads } from "../scan.js";
+import { engineChunkReads, type ChunkPages, type ChunkReads } from "../scan.js";
+import type { SpaceReader } from "../../access/space.js";
 import { ColumnTarget } from "../column-target.js";
 import { PageBudgetError } from "../../page/reader.js";
 import { ReadDeniedError } from "../../access/space.js";
@@ -28,6 +29,23 @@ export interface DictionaryProbeSource {
   readonly types: readonly PhysicalType[];
   readonly payloads: readonly number[];
 }
+interface CachedDictProbe {
+  readonly bounds: PartitionBounds | null;
+  readonly minCap: number;
+}
+
+const MAX_DICT_PROBE_CACHE = 256;
+const dictProbeCaches = new WeakMap<SpaceReader, Map<string, CachedDictProbe>>();
+
+function dictProbeCacheFor(pages: SpaceReader): Map<string, CachedDictProbe> {
+  let cache = dictProbeCaches.get(pages);
+  if (cache === undefined) {
+    cache = new Map();
+    dictProbeCaches.set(pages, cache);
+  }
+  return cache;
+}
+
 export function probeDictionaryGroups(
   view: Pick<Snapshot, "table" | "pages" | "released">,
   source: DictionaryProbeSource,
@@ -39,11 +57,46 @@ export function probeDictionaryGroups(
   maxGroups = 1024,
   allowScan = false,
 ): MaybePromise<PartitionBounds | null> {
+  signal.throwIfAborted();
+  if (view.released) throw new SnapshotReleasedError();
+  const readerBytes = read.bytes + read.io + read.progress;
+  if (GROUP_PROBE_BYTES + readerBytes > governor.capBytes) return null;
+  const cacheEligible = engineChunkReads(reads) && !allowScan;
+  let cacheKey: string | null = null;
+  if (cacheEligible) {
+    const rawTable = view.table(source.tableId, {
+      budget: { allocate: () => false, free: () => undefined },
+    });
+    if (!(rawTable instanceof Promise)) {
+      let keyParts = `${String(source.tableId)}|${String(maxGroups)}|${source.keys.join(",")}|${source.payloads.join(",")}|${String(rawTable.liveRowCount)}`;
+      let allGroupsResident = true;
+      for (const seg of rawTable.segments) {
+        if (seg.liveRowCount === 0) continue;
+        if (seg.kind !== "group" || view.pages.peek(seg.group.root) === null) {
+          allGroupsResident = false;
+          break;
+        }
+        const r = seg.group.root;
+        keyParts += `|${String(r.extent.offset)}:${String(r.extent.length)}:${String(r.offset)}:${String(r.length)}:${String(r.checksum)}:${String(seg.rowCount)}`;
+      }
+      if (allGroupsResident) {
+        cacheKey = keyParts;
+        const hit = dictProbeCacheFor(view.pages).get(cacheKey);
+        const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+        if (
+          hit !== undefined &&
+          hit.minCap <= availableRoom &&
+          GROUP_PROBE_BYTES + readerBytes <= availableRoom
+        ) {
+          return hit.bounds;
+        }
+      }
+    }
+  }
   const slice = new Slice(YIELD_INTERVAL_MS);
   return runSliced(certify(), slice, () => undefined);
   function* certify(): SlicedJob<PartitionBounds | null> {
     signal.throwIfAborted();
-    const readerBytes = read.bytes + read.io + read.progress;
     if (GROUP_PROBE_BYTES + readerBytes > governor.capBytes) return null;
     // An optional probe: beyond what fits beside what the statement keeps it is refused typed
     // (its wait carries the statement's holdings), and the plan falls back to its scan.
@@ -235,7 +288,16 @@ export function probeDictionaryGroups(
           segment.releaseRoot?.();
         }
       }
-      return scanFlat ? yield* scanRows() : probe.seal();
+      const sealed = scanFlat ? yield* scanRows() : probe.seal();
+      if (!scanFlat && cacheKey !== null) {
+        const cache = dictProbeCacheFor(view.pages);
+        if (cache.size >= MAX_DICT_PROBE_CACHE) {
+          const first = cache.keys().next().value;
+          if (first !== undefined) cache.delete(first);
+        }
+        cache.set(cacheKey, { bounds: sealed, minCap: GROUP_PROBE_BYTES + readerBytes });
+      }
+      return sealed;
     } finally {
       probe?.close();
       for (const part of parts) part.close();

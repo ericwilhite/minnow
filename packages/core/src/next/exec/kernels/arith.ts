@@ -690,32 +690,34 @@ function decimalVector(
  */
 class DecimalNode extends BinaryNode {
   readonly #op: number;
+  readonly #capacity: number;
+  readonly #tableSize: number;
   readonly #scales: Uint16Array;
   readonly #safeCoefficients: Float64Array;
-  readonly #limbs: Uint32Array;
-  readonly #int64: BigInt64Array;
-  readonly #int64Words: Uint32Array;
-  readonly #wideValues: bigint[];
-  readonly #specials: Uint8Array;
+  #limbs: Uint32Array | null = null;
+  #int64: BigInt64Array | null = null;
+  #int64Words: Uint32Array | null = null;
+  #wideValues: bigint[] | null = null;
+  #specials: Uint8Array | null = null;
   readonly #validity: Validity;
   readonly #perSlot: FlatVector;
   readonly #uniformVectors = new Map<number, FlatVector>();
-  /** int64 / int128 / wide outputs, without and with specials. */
-  readonly #tiers: readonly FlatVector[];
+  /** int64 / int128 / wide outputs, without and with specials (lazily constructed per tier). */
+  readonly #tiers: Array<FlatVector | undefined> = new Array<FlatVector | undefined>(6);
   /** Row order grouped by scale pair, and the pairs. */
-  readonly #order: Uint16Array;
+  #order: Uint16Array | null = null;
   /** Per partition: its (left scale, right scale) key, and its end in `#order`. */
-  readonly #pairKeys: Int32Array;
-  readonly #pairCounts: Int32Array;
+  #pairKeys: Int32Array | null = null;
+  #pairCounts: Int32Array | null = null;
   /** Per row: its partition. */
-  readonly #pairOf: Uint16Array;
+  #pairOf: Uint16Array | null = null;
   /**
    * Key → partition for the current batch: open addressing at load ≤ ½, slots valid only when
    * their stamp is the batch's (so no clearing per batch).
    */
-  readonly #slotKeys: Int32Array;
-  readonly #slotPairs: Uint16Array;
-  readonly #slotStamps: Int32Array;
+  #slotKeys: Int32Array | null = null;
+  #slotPairs: Uint16Array | null = null;
+  #slotStamps: Int32Array | null = null;
   readonly #slotMask: number;
   #stamp = 0;
   #wordsCache: { source: BigInt64Array | null; words: Uint32Array } = {
@@ -736,8 +738,10 @@ class DecimalNode extends BinaryNode {
     super(type, left, right);
     this.#op = OPS[op];
     const capacity = arena.capacity;
+    this.#capacity = capacity;
     let table = 1;
     while (table < 2 * capacity) table *= 2;
+    this.#tableSize = table;
     arena.take(
       2 * capacity +
         8 * capacity +
@@ -753,18 +757,6 @@ class DecimalNode extends BinaryNode {
     );
     this.#scales = new Uint16Array(capacity);
     this.#safeCoefficients = new Float64Array(capacity);
-    this.#limbs = new Uint32Array(4 * capacity);
-    this.#int64 = new BigInt64Array(capacity);
-    this.#int64Words = int64Words(this.#int64);
-    this.#wideValues = new Array<bigint>(capacity).fill(0n);
-    this.#specials = new Uint8Array(capacity);
-    this.#order = new Uint16Array(capacity);
-    this.#pairOf = new Uint16Array(capacity);
-    this.#pairKeys = new Int32Array(capacity);
-    this.#pairCounts = new Int32Array(capacity + 1);
-    this.#slotKeys = new Int32Array(table);
-    this.#slotPairs = new Uint16Array(table);
-    this.#slotStamps = new Int32Array(table);
     this.#slotMask = table - 1;
     this.#validity = arena.validity();
     this.#perSlot = decimalVector(
@@ -774,16 +766,44 @@ class DecimalNode extends BinaryNode {
       { repr: "safe", values: this.#safeCoefficients },
       null,
     );
-    const tiers: FlatVector[] = [];
-    for (const coefficients of [
-      { repr: "int64", values: this.#int64 } as const,
-      { repr: "int128", limbs: this.#limbs } as const,
-      { repr: "wide", values: this.#wideValues } as const,
-    ]) {
-      tiers.push(decimalVector(type, null, this.#scales, coefficients, null));
-      tiers.push(decimalVector(type, null, this.#scales, coefficients, this.#specials));
+  }
+  #ensureSpecials(): Uint8Array {
+    return (this.#specials ??= new Uint8Array(this.#capacity));
+  }
+  #ensureLimbs(): Uint32Array {
+    return (this.#limbs ??= new Uint32Array(4 * this.#capacity));
+  }
+  #ensureInt64(): BigInt64Array {
+    if (this.#int64 === null) {
+      this.#int64 = new BigInt64Array(this.#capacity);
+      this.#int64Words = int64Words(this.#int64);
     }
-    this.#tiers = tiers;
+    return this.#int64;
+  }
+  #ensureInt64Words(): Uint32Array {
+    if (this.#int64Words === null) {
+      this.#int64 = new BigInt64Array(this.#capacity);
+      this.#int64Words = int64Words(this.#int64);
+    }
+    return this.#int64Words;
+  }
+  #ensureWideValues(): bigint[] {
+    return (this.#wideValues ??= new Array<bigint>(this.#capacity).fill(0n));
+  }
+  #tierVector(index: number): FlatVector {
+    const cached = this.#tiers[index];
+    if (cached !== undefined) return cached;
+    const withSpecials = (index & 1) === 1;
+    const specials = withSpecials ? this.#ensureSpecials() : null;
+    const coefficients =
+      index < 2
+        ? ({ repr: "int64", values: this.#ensureInt64() } as const)
+        : index < 4
+          ? ({ repr: "int128", limbs: this.#ensureLimbs() } as const)
+          : ({ repr: "wide", values: this.#ensureWideValues() } as const);
+    const vec = decimalVector(this.type, null, this.#scales, coefficients, specials);
+    this.#tiers[index] = vec;
+    return vec;
   }
   compute(length: number, l: Vector, r: Vector, rows: Uint16Array, count: number): Vector {
     const validity = combineValidity(
@@ -930,12 +950,12 @@ class DecimalNode extends BinaryNode {
   ): number {
     const ld = lf.data as DecimalData;
     const rd = rf.data as DecimalData;
-    const keys = this.#pairKeys;
-    const counts = this.#pairCounts;
-    const pairOf = this.#pairOf;
-    const slotKeys = this.#slotKeys;
-    const slotPairs = this.#slotPairs;
-    const stamps = this.#slotStamps;
+    const keys = (this.#pairKeys ??= new Int32Array(this.#capacity));
+    const counts = (this.#pairCounts ??= new Int32Array(this.#capacity + 1));
+    const pairOf = (this.#pairOf ??= new Uint16Array(this.#capacity));
+    const slotKeys = (this.#slotKeys ??= new Int32Array(this.#tableSize));
+    const slotPairs = (this.#slotPairs ??= new Uint16Array(this.#tableSize));
+    const stamps = (this.#slotStamps ??= new Int32Array(this.#tableSize));
     const mask = this.#slotMask;
     // A new stamp invalidates every slot of the previous batch (wraps after 2^31 batches).
     const stamp = (this.#stamp = (this.#stamp + 1) | 0) === 0 ? (this.#stamp = 1) : this.#stamp;
@@ -973,7 +993,7 @@ class DecimalNode extends BinaryNode {
       counts[p + 1] = (counts[p + 1] ?? 0) + 1;
     }
     for (let p = 1; p <= pairs; p++) counts[p] = (counts[p] ?? 0) + (counts[p - 1] ?? 0);
-    const order = this.#order;
+    const order = (this.#order ??= new Uint16Array(this.#capacity));
     for (let k = 0; k < count; k++) {
       const i = rows[k] ?? 0;
       const p = pairOf[i] ?? 0;
@@ -1002,18 +1022,20 @@ class DecimalNode extends BinaryNode {
     // The representation is chosen once per batch, not switched on per row.
     const loadLeft = loaderFor(ld);
     const loadRight = loaderFor(rd);
-    const out = this.#limbs;
+    const out = this.#ensureLimbs();
     const scales = this.#scales;
-    const specials = this.#specials;
+    const specials = this.#ensureSpecials();
     const order = this.#order;
     const ends = this.#pairCounts;
+    const pairKeys = this.#pairKeys;
+    if (order === null || ends === null || pairKeys === null) return null;
     const op = this.#op;
     let fits = true;
     let anySpecial = false;
     let start = 0;
     for (let p = 0; p < pairs; p++) {
       const end = ends[p] ?? 0;
-      const key = this.#pairKeys[p] ?? 0;
+      const key = pairKeys[p] ?? 0;
       const sa = key >>> 14;
       const sb = key & 0x3fff;
       const scale = op === MUL ? sa + sb : Math.max(sa, sb);
@@ -1050,14 +1072,14 @@ class DecimalNode extends BinaryNode {
       start = end;
     }
     if (fits) {
-      const words = this.#int64Words;
+      const words = this.#ensureInt64Words();
       for (let k = 0; k < count; k++) {
         const i = rows[k] ?? 0;
         storeInt64(out, i, words, i);
       }
-      return this.#tiers[anySpecial ? 1 : 0] ?? null;
+      return this.#tierVector(anySpecial ? 1 : 0);
     }
-    return this.#tiers[anySpecial ? 3 : 2] ?? null;
+    return this.#tierVector(anySpecial ? 3 : 2);
   }
   /** Exact BigInt for values past 128 bits, `wide` inputs, and products past the scale cap. */
   #slow(
@@ -1067,9 +1089,9 @@ class DecimalNode extends BinaryNode {
     count: number,
     validity: Validity | null,
   ): FlatVector {
-    const values = this.#wideValues;
+    const values = this.#ensureWideValues();
     const scales = this.#scales;
-    const specials = this.#specials;
+    const specials = this.#ensureSpecials();
     let anySpecial = false;
     const op = this.#op;
     const lf = flatOf(l);
@@ -1124,7 +1146,7 @@ class DecimalNode extends BinaryNode {
       values[i] = checkNumericRange(op === SUB ? ax - ay : ax + ay, scale);
       scales[i] = scale;
     }
-    return this.#tiers[anySpecial ? 5 : 4] ?? this.#perSlot;
+    return this.#tierVector(anySpecial ? 5 : 4);
   }
 }
 
@@ -1194,15 +1216,16 @@ function special(op: number, xs: number, ys: number, fx: number, fy: number): nu
  */
 class DecimalDivNode extends BinaryNode {
   readonly #modulo: boolean;
+  readonly #capacity: number;
   readonly #scales: Uint16Array;
-  readonly #limbs: Uint32Array;
-  readonly #int64: BigInt64Array;
-  readonly #int64Words: Uint32Array;
-  readonly #wide: bigint[];
-  readonly #specials: Uint8Array;
+  #limbs: Uint32Array | null = null;
+  #int64: BigInt64Array | null = null;
+  #int64Words: Uint32Array | null = null;
+  #wide: bigint[] | null = null;
+  #specials: Uint8Array | null = null;
   readonly #validity: Validity;
-  /** int64 / int128 / wide outputs, without and with specials. */
-  readonly #tiers: readonly FlatVector[];
+  /** int64 / int128 / wide outputs, without and with specials (lazily constructed per tier). */
+  readonly #tiers: Array<FlatVector | undefined> = new Array<FlatVector | undefined>(6);
   readonly #lead = new Int32Array(2);
   #wordsCache: { source: BigInt64Array | null; words: Uint32Array } = {
     source: null,
@@ -1222,24 +1245,48 @@ class DecimalDivNode extends BinaryNode {
     super(type, left, right);
     this.#modulo = op === "mod";
     const capacity = arena.capacity;
+    this.#capacity = capacity;
     arena.take(2 * capacity + 16 * capacity + 8 * capacity + capacity + 32 * capacity);
     this.#scales = new Uint16Array(capacity);
-    this.#limbs = new Uint32Array(4 * capacity);
-    this.#int64 = new BigInt64Array(capacity);
-    this.#int64Words = int64Words(this.#int64);
-    this.#specials = new Uint8Array(capacity);
-    this.#wide = new Array<bigint>(capacity).fill(0n);
     this.#validity = arena.validity();
-    const tiers: FlatVector[] = [];
-    for (const coefficients of [
-      { repr: "int64", values: this.#int64 } as const,
-      { repr: "int128", limbs: this.#limbs } as const,
-      { repr: "wide", values: this.#wide } as const,
-    ]) {
-      tiers.push(decimalVector(type, null, this.#scales, coefficients, null));
-      tiers.push(decimalVector(type, null, this.#scales, coefficients, this.#specials));
+  }
+  #ensureSpecials(): Uint8Array {
+    return (this.#specials ??= new Uint8Array(this.#capacity));
+  }
+  #ensureLimbs(): Uint32Array {
+    return (this.#limbs ??= new Uint32Array(4 * this.#capacity));
+  }
+  #ensureInt64(): BigInt64Array {
+    if (this.#int64 === null) {
+      this.#int64 = new BigInt64Array(this.#capacity);
+      this.#int64Words = int64Words(this.#int64);
     }
-    this.#tiers = tiers;
+    return this.#int64;
+  }
+  #ensureInt64Words(): Uint32Array {
+    if (this.#int64Words === null) {
+      this.#int64 = new BigInt64Array(this.#capacity);
+      this.#int64Words = int64Words(this.#int64);
+    }
+    return this.#int64Words;
+  }
+  #ensureWide(): bigint[] {
+    return (this.#wide ??= new Array<bigint>(this.#capacity).fill(0n));
+  }
+  #tierVector(index: number): FlatVector {
+    const cached = this.#tiers[index];
+    if (cached !== undefined) return cached;
+    const withSpecials = (index & 1) === 1;
+    const specials = withSpecials ? this.#ensureSpecials() : null;
+    const coefficients =
+      index < 2
+        ? ({ repr: "int64", values: this.#ensureInt64() } as const)
+        : index < 4
+          ? ({ repr: "int128", limbs: this.#ensureLimbs() } as const)
+          : ({ repr: "wide", values: this.#ensureWide() } as const);
+    const vec = decimalVector(this.type, null, this.#scales, coefficients, specials);
+    this.#tiers[index] = vec;
+    return vec;
   }
   #words(data: DecimalData, second: boolean): Uint32Array {
     const coefficients = data.coefficients;
@@ -1279,9 +1326,9 @@ class DecimalDivNode extends BinaryNode {
     const rw = this.#words(rd, true);
     const loadLeft = loaderFor(ld);
     const loadRight = loaderFor(rd);
-    const out = this.#limbs;
+    const out = this.#ensureLimbs();
     const scales = this.#scales;
-    const specials = this.#specials;
+    const specials = this.#ensureSpecials();
     const lead = this.#lead;
     let fits = true;
     let anySpecial = false;
@@ -1352,14 +1399,14 @@ class DecimalDivNode extends BinaryNode {
       if (fits && !fitsInt64(out, i)) fits = false;
     }
     if (fits) {
-      const words = this.#int64Words;
+      const words = this.#ensureInt64Words();
       for (let k = 0; k < count; k++) {
         const i = rows[k] ?? 0;
         storeInt64(out, i, words, i);
       }
-      return this.#tiers[anySpecial ? 1 : 0] ?? null;
+      return this.#tierVector(anySpecial ? 1 : 0);
     }
-    return this.#tiers[anySpecial ? 3 : 2] ?? null;
+    return this.#tierVector(anySpecial ? 3 : 2);
   }
   /** Exact BigInt per row (operands or quotients past the limb range). */
   #exact(
@@ -1369,9 +1416,9 @@ class DecimalDivNode extends BinaryNode {
     count: number,
     validity: Validity | null,
   ): FlatVector {
-    const wide = this.#wide;
+    const wide = this.#ensureWide();
     const scales = this.#scales;
-    const specials = this.#specials;
+    const specials = this.#ensureSpecials();
     const ld = flatOf(l).data as DecimalData;
     const rd = flatOf(r).data as DecimalData;
     const divide = this.#modulo ? numericModulo : numericDivide;
@@ -1395,11 +1442,7 @@ class DecimalDivNode extends BinaryNode {
           : outcome.coefficient;
       scales[i] = outcome.scale;
     }
-    return (
-      this.#tiers[anySpecial ? 5 : 4] ??
-      this.#tiers[4] ??
-      decimalVector(this.type, null, scales, { repr: "wide", values: wide }, null)
-    );
+    return this.#tierVector(anySpecial ? 5 : 4);
   }
 }
 

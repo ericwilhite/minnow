@@ -2264,6 +2264,7 @@ function gatherU8(
 }
 
 /* Row copies from one vector by row id, one monomorphic kernel per array type. */
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
 function copyI32(
   src: Int32Array,
   ids: ArrayLike<number>,
@@ -2272,7 +2273,11 @@ function copyI32(
   dst: Int32Array,
   at: number,
 ): void {
-  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] ?? 0] ?? 0;
+  if (ids instanceof Uint16Array) {
+    for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
+    return;
+  }
+  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
 }
 function copyF64(
   src: Float64Array,
@@ -2282,7 +2287,11 @@ function copyF64(
   dst: Float64Array,
   at: number,
 ): void {
-  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] ?? 0] ?? 0;
+  if (ids instanceof Uint16Array) {
+    for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
+    return;
+  }
+  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
 }
 function copyF32(
   src: Float32Array,
@@ -2292,7 +2301,11 @@ function copyF32(
   dst: Float32Array,
   at: number,
 ): void {
-  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] ?? 0] ?? 0;
+  if (ids instanceof Uint16Array) {
+    for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
+    return;
+  }
+  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
 }
 function copyU8(
   src: Uint8Array,
@@ -2302,5 +2315,10 @@ function copyU8(
   dst: Uint8Array,
   at: number,
 ): void {
-  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] ?? 0] ?? 0;
+  if (ids instanceof Uint16Array) {
+    for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
+    return;
+  }
+  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
 }
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */

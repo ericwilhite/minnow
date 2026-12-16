@@ -57,6 +57,112 @@ interface EncodedChunk {
   used: number;
 }
 
+/** Non-generator tight loops for JoinTable.#tryDirect / #insertAll so V8 compiles them into register loops. */
+const RANGE_OUT = new Float64Array(2);
+
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+function scanDirectRangeI32(iv: Int32Array, len: number, min: number, max: number): void {
+  for (let i = 0; i < len; i++) {
+    const value = iv[i] as number;
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  RANGE_OUT[0] = min;
+  RANGE_OUT[1] = max;
+}
+
+function scanDirectRangeF64(fv: Float64Array, len: number, min: number, max: number): boolean {
+  for (let i = 0; i < len; i++) {
+    const value = fv[i] as number;
+    if ((value | 0) !== value && !Number.isSafeInteger(value)) return false;
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  RANGE_OUT[0] = min;
+  RANGE_OUT[1] = max;
+  return true;
+}
+
+function insertDirectF64Bits(fv: Float64Array, len: number, min: number, bits: Uint32Array): void {
+  for (let i = 0; i < len; i++) {
+    const index = (fv[i] as number) - min;
+    const w = index >>> 5;
+    bits[w] = (bits[w] as number) | (1 << (index & 31));
+  }
+}
+
+function insertDirectI32Bits(iv: Int32Array, len: number, min: number, bits: Uint32Array): void {
+  for (let i = 0; i < len; i++) {
+    const index = (iv[i] as number) - min;
+    const w = index >>> 5;
+    bits[w] = (bits[w] as number) | (1 << (index & 31));
+  }
+}
+
+/** Returns -1 if all rows were unique, or the first duplicate row index `i` in `0..len-1`. */
+function insertDirectF64UniqueI32(
+  fv: Float64Array,
+  len: number,
+  base: number,
+  min: number,
+  heads: Int32Array,
+): number {
+  for (let i = 0; i < len; i++) {
+    const index = ((fv[i] as number) | 0) - min;
+    if ((heads[index] as number) !== 0) return i;
+    heads[index] = base + i + 1;
+  }
+  return -1;
+}
+
+function insertDirectF64LinkedI32(
+  fv: Float64Array,
+  from: number,
+  len: number,
+  base: number,
+  min: number,
+  heads: Int32Array,
+  next: Int32Array,
+): void {
+  for (let i = from; i < len; i++) {
+    const index = ((fv[i] as number) | 0) - min;
+    next[base + i] = heads[index] as number;
+    heads[index] = base + i + 1;
+  }
+}
+
+function insertDirectI32Unique(
+  iv: Int32Array,
+  len: number,
+  base: number,
+  min: number,
+  heads: Int32Array,
+): number {
+  for (let i = 0; i < len; i++) {
+    const index = (iv[i] as number) - min;
+    if ((heads[index] as number) !== 0) return i;
+    heads[index] = base + i + 1;
+  }
+  return -1;
+}
+
+function insertDirectI32Linked(
+  iv: Int32Array,
+  from: number,
+  len: number,
+  base: number,
+  min: number,
+  heads: Int32Array,
+  next: Int32Array,
+): void {
+  for (let i = from; i < len; i++) {
+    const index = (iv[i] as number) - min;
+    next[base + i] = heads[index] as number;
+    heads[index] = base + i + 1;
+  }
+}
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+
 export class JoinTable {
   readonly kind: "direct" | "words" | "bytes";
   readonly rows: number;
@@ -252,22 +358,13 @@ export class JoinTable {
       for (let k = 0; k < store.chunkCount; k++) {
         const vector = store.chunk(column, k);
         if (!floating && vector.data.layout === "i32") {
-          const iv = vector.data.values;
-          const len = vector.length;
-          for (let i = 0; i < len; i++) {
-            const value = iv[i] ?? 0;
-            if (value < min) min = value;
-            if (value > max) max = value;
-          }
+          scanDirectRangeI32(vector.data.values, vector.length, min, max);
+          min = RANGE_OUT[0] ?? min;
+          max = RANGE_OUT[1] ?? max;
         } else if (floating && vector.data.layout === "f64") {
-          const fv = vector.data.values;
-          const len = vector.length;
-          for (let i = 0; i < len; i++) {
-            const value = fv[i] ?? 0;
-            if ((value | 0) !== value && !Number.isSafeInteger(value)) return undefined;
-            if (value < min) min = value;
-            if (value > max) max = value;
-          }
+          if (!scanDirectRangeF64(vector.data.values, vector.length, min, max)) return undefined;
+          min = RANGE_OUT[0] ?? min;
+          max = RANGE_OUT[1] ?? max;
           // The span can only grow. Do not certify more chunks of an already sparse float build.
           if (max - min + 1 > limit) return undefined;
         } else {
@@ -353,17 +450,9 @@ export class JoinTable {
           const vector = store.chunk(column, k);
           const len = vector.length;
           if (!floating && vector.data.layout === "i32") {
-            const iv = vector.data.values;
-            for (let i = 0; i < len; i++) {
-              const index = (iv[i] ?? 0) - min;
-              bits[index >>> 5] = (bits[index >>> 5] ?? 0) | (1 << (index & 31));
-            }
+            insertDirectI32Bits(vector.data.values, len, min, bits);
           } else if (floating && vector.data.layout === "f64") {
-            const fv = vector.data.values;
-            for (let i = 0; i < len; i++) {
-              const index = (fv[i] ?? 0) - min;
-              bits[index >>> 5] = (bits[index >>> 5] ?? 0) | (1 << (index & 31));
-            }
+            insertDirectF64Bits(vector.data.values, len, min, bits);
           } else {
             const values = directValues(vector, floating);
             if (values === null) break;
@@ -465,54 +554,57 @@ export class JoinTable {
           const vector = store.chunk(column, k);
           const len = vector.length;
           const base = k * store.chunkRows;
+          /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
           if (!floating && vector.data.layout === "i32") {
             const iv = vector.data.values;
             if (next !== null) {
-              for (let i = 0; i < len; i++) {
-                const index = (iv[i] ?? 0) - min;
-                next[base + i] = heads[index] ?? 0;
-                heads[index] = base + i + 1;
-              }
+              insertDirectI32Linked(iv, 0, len, base, min, heads, next);
             } else {
-              for (let i = 0; i < len; i++) {
-                const index = (iv[i] ?? 0) - min;
-                const head = heads[index] ?? 0;
-                if (head !== 0) {
-                  if (!this.#linkDuplicate(base + i, head)) return false;
-                  next = this.next;
-                  heads[index] = base + i + 1;
-                  if (next !== null) {
-                    for (i++; i < len; i++) {
-                      const idx = (iv[i] ?? 0) - min;
-                      next[base + i] = heads[idx] ?? 0;
-                      heads[idx] = base + i + 1;
-                    }
-                  }
-                  break;
-                }
-                heads[index] = base + i + 1;
+              const dupAt = insertDirectI32Unique(iv, len, base, min, heads);
+              if (dupAt >= 0) {
+                const index = (iv[dupAt] as number) - min;
+                if (!this.#linkDuplicate(base + dupAt, heads[index] as number)) return false;
+                next = this.next;
+                heads[index] = base + dupAt + 1;
+                if (next !== null)
+                  insertDirectI32Linked(iv, dupAt + 1, len, base, min, heads, next);
               }
             }
           } else if (floating && vector.data.layout === "f64") {
             const fv = vector.data.values;
-            if (next !== null) {
+            const i32Bounds = min >= -0x8000_0000 && min + this.#range <= 0x8000_0000;
+            if (i32Bounds) {
+              if (next !== null) {
+                insertDirectF64LinkedI32(fv, 0, len, base, min, heads, next);
+              } else {
+                const dupAt = insertDirectF64UniqueI32(fv, len, base, min, heads);
+                if (dupAt >= 0) {
+                  const index = ((fv[dupAt] as number) | 0) - min;
+                  if (!this.#linkDuplicate(base + dupAt, heads[index] as number)) return false;
+                  next = this.next;
+                  heads[index] = base + dupAt + 1;
+                  if (next !== null)
+                    insertDirectF64LinkedI32(fv, dupAt + 1, len, base, min, heads, next);
+                }
+              }
+            } else if (next !== null) {
               for (let i = 0; i < len; i++) {
-                const index = (fv[i] ?? 0) - min;
-                next[base + i] = heads[index] ?? 0;
+                const index = (fv[i] as number) - min;
+                next[base + i] = heads[index] as number;
                 heads[index] = base + i + 1;
               }
             } else {
               for (let i = 0; i < len; i++) {
-                const index = (fv[i] ?? 0) - min;
-                const head = heads[index] ?? 0;
+                const index = (fv[i] as number) - min;
+                const head = heads[index] as number;
                 if (head !== 0) {
                   if (!this.#linkDuplicate(base + i, head)) return false;
                   next = this.next;
                   heads[index] = base + i + 1;
                   if (next !== null) {
                     for (i++; i < len; i++) {
-                      const idx = (fv[i] ?? 0) - min;
-                      next[base + i] = heads[idx] ?? 0;
+                      const idx = (fv[i] as number) - min;
+                      next[base + i] = heads[idx] as number;
                       heads[idx] = base + i + 1;
                     }
                   }
@@ -522,6 +614,7 @@ export class JoinTable {
               }
             }
           } else {
+            /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
             const values = directValues(vector, floating);
             if (values === null) break;
             for (let i = 0; i < len; i++) {
@@ -2229,20 +2322,22 @@ function lookupDirectFloatHeads(
 ): number {
   const i32Bounds = min >= -0x8000_0000 && min + range <= 0x8000_0000;
   if (validity === null && i32Bounds) {
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    const limit = table.length < range ? table.length : range;
     if (!countMatches) {
       if (rows === null) {
         for (let k = 0; k < count; k++) {
-          const v = values[k] ?? NaN;
+          const v = values[k] as number;
           const iv = v | 0;
           const idx = iv - min;
-          heads[k] = iv === v && idx >>> 0 < range ? (table[idx] ?? 0) : 0;
+          heads[k] = iv === v && idx >>> 0 < limit ? (table[idx] as number) : 0;
         }
       } else {
         for (let k = 0; k < count; k++) {
-          const v = values[rows[k] ?? 0] ?? NaN;
+          const v = values[rows[k] as number] as number;
           const iv = v | 0;
           const idx = iv - min;
-          heads[k] = iv === v && idx >>> 0 < range ? (table[idx] ?? 0) : 0;
+          heads[k] = iv === v && idx >>> 0 < limit ? (table[idx] as number) : 0;
         }
       }
       return 0;
@@ -2250,23 +2345,24 @@ function lookupDirectFloatHeads(
     let matched = 0;
     if (rows === null) {
       for (let k = 0; k < count; k++) {
-        const v = values[k] ?? NaN;
+        const v = values[k] as number;
         const iv = v | 0;
         const idx = iv - min;
-        const head = iv === v && idx >>> 0 < range ? (table[idx] ?? 0) : 0;
+        const head = iv === v && idx >>> 0 < limit ? (table[idx] as number) : 0;
         heads[k] = head;
-        if (head !== 0) matched++;
+        matched += head !== 0 ? 1 : 0;
       }
     } else {
       for (let k = 0; k < count; k++) {
-        const v = values[rows[k] ?? 0] ?? NaN;
+        const v = values[rows[k] as number] as number;
         const iv = v | 0;
         const idx = iv - min;
-        const head = iv === v && idx >>> 0 < range ? (table[idx] ?? 0) : 0;
+        const head = iv === v && idx >>> 0 < limit ? (table[idx] as number) : 0;
         heads[k] = head;
-        if (head !== 0) matched++;
+        matched += head !== 0 ? 1 : 0;
       }
     }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     return matched;
   }
   let matched = 0;
@@ -2462,22 +2558,23 @@ function lookupDirectFloatBits(
 ): number {
   const i32Bounds = min >= -0x8000_0000 && min + range <= 0x8000_0000;
   if (validity === null && i32Bounds) {
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
     if (!countMatches) {
       if (rows === null) {
         for (let k = 0; k < count; k++) {
-          const v = values[k] ?? NaN;
+          const v = values[k] as number;
           const iv = v | 0;
           const idx = iv - min;
           heads[k] =
-            iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] ?? 0) >>> (idx & 31)) & 1 : 0;
+            iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
         }
       } else {
         for (let k = 0; k < count; k++) {
-          const v = values[rows[k] ?? 0] ?? NaN;
+          const v = values[rows[k] as number] as number;
           const iv = v | 0;
           const idx = iv - min;
           heads[k] =
-            iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] ?? 0) >>> (idx & 31)) & 1 : 0;
+            iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
         }
       }
       return 0;
@@ -2485,25 +2582,26 @@ function lookupDirectFloatBits(
     let matched = 0;
     if (rows === null) {
       for (let k = 0; k < count; k++) {
-        const v = values[k] ?? NaN;
+        const v = values[k] as number;
         const iv = v | 0;
         const idx = iv - min;
         const head =
-          iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] ?? 0) >>> (idx & 31)) & 1 : 0;
+          iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
         heads[k] = head;
         matched += head;
       }
     } else {
       for (let k = 0; k < count; k++) {
-        const v = values[rows[k] ?? 0] ?? NaN;
+        const v = values[rows[k] as number] as number;
         const iv = v | 0;
         const idx = iv - min;
         const head =
-          iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] ?? 0) >>> (idx & 31)) & 1 : 0;
+          iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
         heads[k] = head;
         matched += head;
       }
     }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     return matched;
   }
   let matched = 0;

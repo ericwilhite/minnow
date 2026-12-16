@@ -420,11 +420,66 @@ class NativeResult<TRow> implements Result<TRow> {
     const rowCount = this.rowCount;
     if (rows.length === 0 && !hasProto) {
       rows.length = rowCount;
-      for (let i = 0; i < rowCount; i++) {
-        const row = {} as Record<string, Value>;
-        for (let k = 0; k < width; k++) row[names[k] ?? ""] = columns[k]?.[i] ?? null;
-        rows[i] = row as TRow;
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      if (width === 1) {
+        const n0 = names[0] as string;
+        const c0 = columns[0] as Value[];
+        for (let i = 0; i < rowCount; i++) {
+          const row = {} as Record<string, Value>;
+          row[n0] = c0[i] as Value;
+          rows[i] = row as TRow;
+        }
+      } else if (width === 2) {
+        const n0 = names[0] as string;
+        const n1 = names[1] as string;
+        const c0 = columns[0] as Value[];
+        const c1 = columns[1] as Value[];
+        for (let i = 0; i < rowCount; i++) {
+          const row = {} as Record<string, Value>;
+          row[n0] = c0[i] as Value;
+          row[n1] = c1[i] as Value;
+          rows[i] = row as TRow;
+        }
+      } else if (width === 3) {
+        const n0 = names[0] as string;
+        const n1 = names[1] as string;
+        const n2 = names[2] as string;
+        const c0 = columns[0] as Value[];
+        const c1 = columns[1] as Value[];
+        const c2 = columns[2] as Value[];
+        for (let i = 0; i < rowCount; i++) {
+          const row = {} as Record<string, Value>;
+          row[n0] = c0[i] as Value;
+          row[n1] = c1[i] as Value;
+          row[n2] = c2[i] as Value;
+          rows[i] = row as TRow;
+        }
+      } else if (width === 4) {
+        const n0 = names[0] as string;
+        const n1 = names[1] as string;
+        const n2 = names[2] as string;
+        const n3 = names[3] as string;
+        const c0 = columns[0] as Value[];
+        const c1 = columns[1] as Value[];
+        const c2 = columns[2] as Value[];
+        const c3 = columns[3] as Value[];
+        for (let i = 0; i < rowCount; i++) {
+          const row = {} as Record<string, Value>;
+          row[n0] = c0[i] as Value;
+          row[n1] = c1[i] as Value;
+          row[n2] = c2[i] as Value;
+          row[n3] = c3[i] as Value;
+          rows[i] = row as TRow;
+        }
+      } else {
+        for (let i = 0; i < rowCount; i++) {
+          const row = {} as Record<string, Value>;
+          for (let k = 0; k < width; k++)
+            row[names[k] as string] = (columns[k] as Value[])[i] as Value;
+          rows[i] = row as TRow;
+        }
       }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     } else {
       for (let i = 0; i < rowCount; i++) {
         if (Object.hasOwn(rows, i)) continue;

@@ -195,8 +195,9 @@ function buffersOf(
 
 /** A reusable page buffer, grown under a charge. */
 export class PageWriter {
-  #bytes: Uint8Array;
-  #view: DataView;
+  #bytes: Uint8Array | null = null;
+  #view: DataView | null = null;
+  #charged: number;
   readonly #charge: ByteCharge;
   readonly #initial: number;
 
@@ -204,12 +205,11 @@ export class PageWriter {
     if (!charge.allocate(initialBytes)) throw new RangeError("A page buffer must be admitted");
     this.#charge = charge;
     this.#initial = initialBytes;
-    this.#bytes = new Uint8Array(initialBytes);
-    this.#view = new DataView(this.#bytes.buffer);
+    this.#charged = initialBytes;
   }
 
   get retainedBytes(): number {
-    return this.#bytes.byteLength;
+    return this.#charged;
   }
 
   /** At least `encodedBytes` of one row whose values total `valueBytes` over `columns`: each
@@ -239,12 +239,16 @@ export class PageWriter {
       total += COLUMN_BYTES;
       for (const buffer of part.buffers) total += 8 + pad8(buffer.length);
     }
-    if (total > this.#bytes.length) {
+    if (total > this.#charged) {
       // Grow to the page (rounded to 4 KiB): the new buffer is charged before the old is freed.
       const size = Math.max(this.#initial, (total + 4095) & ~4095);
       if (!this.#charge.allocate(size)) return null;
-      this.#charge.free(this.#bytes.length);
+      this.#charge.free(this.#charged);
+      this.#charged = size;
       this.#bytes = new Uint8Array(size);
+      this.#view = new DataView(this.#bytes.buffer);
+    } else if (this.#bytes === null || this.#view === null) {
+      this.#bytes = new Uint8Array(this.#charged);
       this.#view = new DataView(this.#bytes.buffer);
     }
     const view = this.#view;
@@ -286,22 +290,24 @@ export class PageWriter {
   /** Bytes growing the buffer for this page would charge (0 when it fits). */
   growthFor(columns: readonly FlatVector[], rows: number): number {
     const total = PageWriter.encodedBytes(columns, rows);
-    return total > this.#bytes.length ? Math.max(this.#initial, (total + 4095) & ~4095) : 0;
+    return total > this.#charged ? Math.max(this.#initial, (total + 4095) & ~4095) : 0;
   }
 
   /** Back to the initial buffer (when a progress step must give its bytes back). */
   shrinkIf(shrink: boolean): void {
-    if (!shrink || this.#bytes.length <= this.#initial) return;
-    this.#charge.free(this.#bytes.length - this.#initial);
-    this.#bytes = new Uint8Array(this.#initial);
-    this.#view = new DataView(this.#bytes.buffer);
+    if (!shrink || this.#charged <= this.#initial) return;
+    this.#charge.free(this.#charged - this.#initial);
+    this.#charged = this.#initial;
+    this.#bytes = null;
+    this.#view = null;
   }
 
   close(): void {
-    const bytes = this.#bytes.byteLength;
-    this.#bytes = new Uint8Array(0);
-    this.#view = new DataView(this.#bytes.buffer);
-    this.#charge.free(bytes);
+    const bytes = this.#charged;
+    this.#charged = 0;
+    this.#bytes = null;
+    this.#view = null;
+    if (bytes > 0) this.#charge.free(bytes);
   }
 }
 

@@ -16,7 +16,7 @@ import { GroupTable } from "../exec/agg/groups.js";
 import { HashJoin, hashJoinMinimumBytes, type HashJoinSpec } from "../exec/join.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
-import { F64, TEXT, numbers, texts } from "../exec/kernels/test-support.js";
+import { F64, I64, TEXT, numbers, texts } from "../exec/kernels/test-support.js";
 import { newDictionaryId, type Batch, type DictionaryVector } from "../vector/vector.js";
 import type { Operator, PushResult } from "../exec/pipeline.js";
 
@@ -485,5 +485,164 @@ describe("OLAP execution optimizations", () => {
     } finally {
       await db.close();
     }
+  });
+
+  it("matches exact DATE_TRUNC('month', ...) across leap/century boundaries (1903..2100)", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend(), durability: "relaxed" });
+    try {
+      await db.execute("CREATE TABLE cal (id INT PRIMARY KEY, t TIMESTAMP)");
+      const cases: Array<[number, string, string]> = [
+        [1, "1903-12-31 23:59:59.999999", "1903-12-01T00:00:00.000000"],
+        [2, "1904-01-01 00:00:00.000000", "1904-01-01T00:00:00.000000"],
+        [3, "1904-02-29 12:00:00.000000", "1904-02-01T00:00:00.000000"],
+        [4, "1904-03-01 00:00:00.000000", "1904-03-01T00:00:00.000000"],
+        [5, "1969-12-31 23:59:59.999999", "1969-12-01T00:00:00.000000"],
+        [6, "1970-01-01 00:00:00.000000", "1970-01-01T00:00:00.000000"],
+        [7, "1999-12-31 23:59:59.999999", "1999-12-01T00:00:00.000000"],
+        [8, "2000-02-29 23:59:59.999999", "2000-02-01T00:00:00.000000"],
+        [9, "2000-03-01 00:00:00.000000", "2000-03-01T00:00:00.000000"],
+        [10, "2024-02-29 00:00:00.000000", "2024-02-01T00:00:00.000000"],
+        [11, "2024-03-01 00:00:00.000000", "2024-03-01T00:00:00.000000"],
+        [12, "2024-04-15 08:30:00.000000", "2024-04-01T00:00:00.000000"],
+        [13, "2099-12-31 23:59:59.999999", "2099-12-01T00:00:00.000000"],
+        [14, "2100-01-01 00:00:00.000000", "2100-01-01T00:00:00.000000"],
+        [15, "2100-02-28 23:59:59.999999", "2100-02-01T00:00:00.000000"],
+        [16, "2100-03-01 00:00:00.000000", "2100-03-01T00:00:00.000000"],
+      ];
+      for (const [id, ts] of cases) {
+        await db.execute(`INSERT INTO cal VALUES (${String(id)}, TIMESTAMP '${ts}')`);
+      }
+      const rows = (
+        await db.query("SELECT id, DATE_TRUNC('month', t) AS m FROM cal ORDER BY id")
+      ).rows();
+      expect(rows).toEqual(cases.map(([id, , expected]) => ({ id, m: expected })));
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("certifies safe AVG(float64) + triple-agg on flushed groups while preserving -0, NaN, and 22003 Sxx overflow", async () => {
+    const backend = new MemoryBackend();
+    let db = await MinnowDatabase.open({ backend, durability: "relaxed" });
+    try {
+      await db.execute("CREATE TABLE safe_t (id INT PRIMARY KEY, grp TEXT, v DOUBLE PRECISION)");
+      await db.execute("CREATE TABLE big_t (id INT PRIMARY KEY, grp TEXT, v DOUBLE PRECISION)");
+      await db.insert("safe_t", {
+        columns: {
+          id: [1, 2, 3, 4],
+          grp: ["a", "a", "neg0", "neg0"],
+          v: [10, 20, -0, -0],
+        },
+      });
+      await db.insert("big_t", {
+        columns: {
+          id: [1, 2],
+          grp: ["ov", "ov"],
+          v: [1e200, -1e200],
+        },
+      });
+      await db.close();
+
+      // Reopen so both tables are read from immutable flushed stored groups.
+      db = await MinnowDatabase.open({ backend, durability: "relaxed" });
+      const safeRows = (
+        await db.query(
+          "SELECT grp, COUNT(*) AS n, SUM(v) AS s, AVG(v) AS a FROM safe_t GROUP BY grp ORDER BY grp",
+        )
+      ).rows();
+      expect(safeRows).toEqual([
+        { grp: "a", n: 2, s: 30, a: 15 },
+        { grp: "neg0", n: 2, s: -0, a: 0 },
+      ]);
+      // PostgreSQL semantics: SUM(-0) preserves -0, AVG(-0) starts from +0 -> +0.
+      expect(Object.is(safeRows[1]?.s, -0)).toBe(true);
+      expect(Object.is(safeRows[1]?.a, 0)).toBe(true);
+
+      // 1e200 exceeds 1e120 certificate bound -> full Youngs-Cramer Sxx runs and raises 22003!
+      await expect(
+        db.query("SELECT grp, COUNT(*), SUM(v), AVG(v) FROM big_t GROUP BY grp"),
+      ).rejects.toThrow(/out of range|overflow/i);
+
+      // Unflushed memtable row with 1e200 disables safeFloatMask on safe_t too.
+      await db.execute("INSERT INTO safe_t VALUES (5, 'ov', 1e200), (6, 'ov', -1e200)");
+      await expect(
+        db.query("SELECT grp, COUNT(*), SUM(v), AVG(v) FROM safe_t GROUP BY grp"),
+      ).rejects.toThrow(/out of range|overflow/i);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("migrates Int64Keys cleanly from safe-f64 mode to wide BigInt64Array mode", () => {
+    const charge = memoryCharge();
+    const table = new GroupTable([I64], charge, 64);
+    try {
+      const safeVals = new Float64Array([10, -20, 10, 0, 1_000_000_000_000]);
+      const g1 = new Int32Array(safeVals.length);
+      table.assign(
+        [
+          {
+            form: "flat",
+            type: I64,
+            length: safeVals.length,
+            validity: null,
+            data: { layout: "int64", values: { repr: "safe", values: safeVals } },
+          },
+        ],
+        safeVals.length,
+        null,
+        g1,
+      );
+      expect(table.groupCount).toBe(4);
+      expect(g1[0]).toBe(g1[2]);
+
+      // Batch 2 introduces values outside ±MAX_SAFE alongside an existing safe key (10n).
+      const wideVals = new BigInt64Array([
+        10n,
+        9007199254740993n,
+        9007199254740994n,
+        9007199254740993n,
+        -9007199254740995n,
+      ]);
+      const g2 = new Int32Array(wideVals.length);
+      table.assign(
+        [
+          {
+            form: "flat",
+            type: I64,
+            length: wideVals.length,
+            validity: null,
+            data: { layout: "int64", values: { repr: "int64", values: wideVals } },
+          },
+        ],
+        wideVals.length,
+        null,
+        g2,
+      );
+      expect(table.groupCount).toBe(7);
+      expect(g2[0]).toBe(g1[0]);
+      expect(g2[1]).toBe(g2[3]);
+      expect(g2[1]).not.toBe(g2[2]);
+
+      const emitted = table.emitKey(0, 0, table.groupCount);
+      expect(emitted.data.layout).toBe("int64");
+      if (emitted.data.layout === "int64") {
+        expect(emitted.data.values.repr).toBe("int64");
+        if (emitted.data.values.repr === "int64") {
+          expect(Array.from(emitted.data.values.values)).toEqual([
+            10n,
+            -20n,
+            0n,
+            1_000_000_000_000n,
+            9007199254740993n,
+            9007199254740994n,
+            -9007199254740995n,
+          ]);
+        }
+      }
+    } finally {
+      table.close();
+    }
+    expect(charge.held).toBe(0);
   });
 });

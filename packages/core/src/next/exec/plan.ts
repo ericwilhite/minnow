@@ -445,6 +445,59 @@ export function measureCompilerBuffers<T>(
   return Math.ceil(first + ((second - first) * (capacity - 32)) / 32);
 }
 
+class BoundedGrant implements Grant {
+  readonly #target: Grant;
+  readonly #minimum: number;
+  constructor(target: Grant, minimum: number) {
+    this.#target = target;
+    this.#minimum = minimum;
+  }
+  get label(): string {
+    return this.#target.label;
+  }
+  get spillable(): boolean {
+    return this.#target.spillable;
+  }
+  get held(): number {
+    return this.#target.held;
+  }
+  get allocated(): number {
+    return this.#target.allocated;
+  }
+  get loaned(): number {
+    return this.#target.loaned;
+  }
+  allocate(bytes: number): boolean {
+    return this.#target.allocated + bytes <= this.#minimum && this.#target.allocate(bytes);
+  }
+  free(bytes: number): void {
+    this.#target.free(bytes);
+  }
+  tryGrow(bytes: number): boolean {
+    return this.#target.tryGrow(bytes);
+  }
+  makeRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+    if (this.#target.makeRoom === undefined) return Promise.resolve(false);
+    return this.#target.makeRoom(bytes, signal);
+  }
+  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+    if (this.#target.reclaimRoom === undefined) return Promise.resolve(false);
+    return this.#target.reclaimRoom(bytes, signal);
+  }
+  release(bytes: number): void {
+    this.#target.release(bytes);
+  }
+  borrow(bytes: number, signal?: AbortSignal): ReturnType<Grant["borrow"]> {
+    return this.#target.borrow(bytes, signal);
+  }
+  onReclaimRequest(callback: (bytes: number) => unknown): void {
+    this.#target.onReclaimRequest(callback);
+  }
+  close(): void {
+    this.#target.close();
+  }
+}
+
 function instantiate<T>(
   runtime: QueryRuntime,
   rel: OperatorIdentity,
@@ -459,20 +512,9 @@ function instantiate<T>(
     runtime.admit(`${rel.op}#${String(rel.id)}`, Math.max(4096, minimum), true, rel),
     (grant) => {
       if (bounded) {
-        const underlying = grant;
         // This complete workspace was admitted atomically. No hash resize may silently
         // depend on shared headroom; a bad certificate is an accounting defect.
-        grant = new Proxy(underlying, {
-          get(target, key) {
-            if (key === "allocate")
-              return (bytes: number) =>
-                target.allocated + bytes <= minimum && target.allocate(bytes);
-            const value: unknown = Reflect.get(target, key, target);
-            return typeof value === "function"
-              ? (value as (...args: unknown[]) => unknown).bind(target)
-              : value;
-          },
-        });
+        grant = new BoundedGrant(grant, minimum);
       }
       const resources = new Resources(grant, capacity);
       configurePlanFtsArena(runtime, resources.arena);
@@ -887,6 +929,75 @@ function domainSource(rel: Extract<Rel, { op: "aggregate" }>) {
     return null;
   const column = source.columns[index];
   return column === undefined ? null : { scan: source, column };
+}
+
+interface SafeFloatAvgRef {
+  readonly aggIndex: number;
+  readonly scanId: number;
+  readonly scanColIndex: number;
+}
+
+/**
+ * Traces direct float64 AVG arguments through row-preserving/row-reducing operators (`project`,
+ * `filter`) back to a base `scan` column index (< 31). Never crosses joins, unions, or expressions.
+ */
+function traceSafeFloatAvgs(
+  rel: Extract<Rel, { op: "aggregate" }>,
+): readonly SafeFloatAvgRef[] | null {
+  let refs: SafeFloatAvgRef[] | null = null;
+  for (let k = 0; k < rel.aggregates.length; k++) {
+    const call = rel.aggregates[k];
+    if (
+      call?.fn !== "avg" ||
+      call.distinct ||
+      call.filter !== null ||
+      call.orderBy.length > 0 ||
+      call.args.length !== 1
+    )
+      continue;
+    const arg = call.args[0];
+    if (arg?.op !== "column" || arg.type.kind !== "float64") continue;
+    let index = arg.index;
+    let source: Rel = rel.input;
+    let ok = true;
+    for (;;) {
+      if (source.op === "filter") {
+        source = source.input;
+        continue;
+      }
+      if (source.op === "project") {
+        const expr: ScalarExpr | undefined = source.exprs[index];
+        if (expr?.op !== "column") {
+          ok = false;
+          break;
+        }
+        index = expr.index;
+        source = source.input;
+        continue;
+      }
+      break;
+    }
+    if (!ok || source.op !== "scan" || index < 0 || index >= 31 || index >= source.columns.length)
+      continue;
+    refs ??= [];
+    refs.push({ aggIndex: k, scanId: source.id, scanColIndex: index });
+  }
+  return refs;
+}
+
+function resolveSafeFloatAvgs(
+  refs: readonly SafeFloatAvgRef[] | null,
+  runtime: { sourceSafeFloatMask(id: number): number },
+): ReadonlySet<number> | undefined {
+  if (refs === null) return undefined;
+  let set: Set<number> | undefined;
+  for (const ref of refs) {
+    if ((runtime.sourceSafeFloatMask(ref.scanId) & (1 << ref.scanColIndex)) !== 0) {
+      set ??= new Set();
+      set.add(ref.aggIndex);
+    }
+  }
+  return set;
 }
 
 export interface CompileOptions {
@@ -3050,6 +3161,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           supportsDomainCountSum(aggregate, { input }, outputOptions)
             ? domainSource(rel)
             : null;
+        const safeFloatAvgRefs =
+          rel.op === "aggregate" && aggregate.groupingSets === null
+            ? traceSafeFloatAvgs(aggregate)
+            : null;
         if (domain !== null) {
           const source = readSources.get(domain.scan.id);
           if (source === undefined) throw new TypeError("Missing domain scan recipe");
@@ -3177,8 +3292,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               strategy.minimum,
               BATCH_ROWS,
               (context, grant) => {
-                const target = counted(runtime, rel, downstream),
-                  config = { signal: runtime.signal, ...outputOptions };
+                const target = counted(runtime, rel, downstream);
+                const safeFloatAvgs = resolveSafeFloatAvgs(safeFloatAvgRefs, runtime);
+                const config = {
+                  signal: runtime.signal,
+                  ...outputOptions,
+                  ...(safeFloatAvgs === undefined ? {} : { safeFloatAvgs }),
+                };
                 const selected = starChoices.get(runtime);
                 if (selected?.shape.aggregate.id === rel.id) {
                   // Equality IDs have no lexical order. The original parent sort/top-N sees
@@ -3249,7 +3369,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         : {}),
                     },
                     target,
-                    outputOptions,
+                    safeFloatAvgs === undefined
+                      ? outputOptions
+                      : { ...outputOptions, safeFloatAvgs },
                   );
                 }
                 if (strategy.kind === "external")
@@ -3400,9 +3522,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             minimum,
             BATCH_ROWS,
             (context, grant) => {
+              const safeFloatAvgs = resolveSafeFloatAvgs(safeFloatAvgRefs, runtime);
               const config = {
                 signal: runtime.signal,
                 ...outputOptions,
+                ...(safeFloatAvgs === undefined ? {} : { safeFloatAvgs }),
               };
               const certificate =
                 domain === null ? undefined : runtime.sourceDomain(domain.scan.id);
@@ -4300,6 +4424,38 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       : compileRecipe(plan, { ...options, lateSort: false, domainCountSum: false }, inputOnly);
   const resultLayout = outputCopyLayout(plan.root);
   const resultCopies = hasInputSizedJson ? 1 : (resultLayout?.variableCopies ?? 1);
+  // Precompute max plan-owned varlen literal bytes per enclosing Rel id once at compile time so
+  // repeated executions never walk the immutable plan object graph.
+  const planVarlenLiterals: Array<{ readonly id: number; readonly bytes: number }> = [];
+  {
+    const maxByRel = new Map<number, number>();
+    const inspected = new Set<object>();
+    const inspectCompile = (value: unknown, relId: number): void => {
+      if (
+        value === null ||
+        typeof value !== "object" ||
+        ArrayBuffer.isView(value) ||
+        inspected.has(value)
+      )
+        return;
+      inspected.add(value);
+      let nextRelId = relId;
+      if ("op" in value && "id" in value && typeof value.id === "number") nextRelId = value.id;
+      if ("form" in value && value.form === "flat" && "data" in value) {
+        const data = (value as { data: { layout: string; bytes?: Uint8Array } }).data;
+        if (data.layout === "varlen") {
+          const len = data.bytes?.byteLength ?? 0;
+          if (len > (maxByRel.get(nextRelId) ?? 0)) maxByRel.set(nextRelId, len);
+        }
+        return;
+      }
+      for (const child of Object.values(value)) inspectCompile(child, nextRelId);
+    };
+    inspectCompile(plan.root, plan.root.id);
+    for (const [id, bytes] of maxByRel) {
+      if (bytes > 0) planVarlenLiterals.push({ id, bytes });
+    }
+  }
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
     // LIMIT zero never opens its input. Keep capability checks at prepare, but do not reserve
@@ -4825,34 +4981,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       // and owned parameter copies are added by the runtime's admitted progress rule.
       // Plan-owned literals can exceed the stored inline threshold. Their already-built
       // vectors give an exact byte bound without re-encoding or copying their payloads.
-      let literalBytes = LARGE_VALUE_BYTES;
       let operatorLiteralBytes = 0;
-      let jsonLiteralBytes = 0;
-      const inspected = new Set<object>();
-      const inspect = (value: unknown): void => {
-        if (
-          value === null ||
-          typeof value !== "object" ||
-          ArrayBuffer.isView(value) ||
-          inspected.has(value)
-        )
-          return;
-        // An unopened zero-limit subtree contributes no buffers to its live sibling.
-        if ("op" in value && "id" in value && typeof value.id === "number" && !active.has(value.id))
-          return;
-        inspected.add(value);
-        if ("form" in value && value.form === "flat" && "data" in value) {
-          const data = (value as { data: { layout: string; bytes?: Uint8Array } }).data;
-          if (data.layout === "varlen") {
-            operatorLiteralBytes = Math.max(operatorLiteralBytes, data.bytes?.byteLength ?? 0);
-            literalBytes = Math.max(literalBytes, operatorLiteralBytes);
-            jsonLiteralBytes = Math.max(jsonLiteralBytes, data.bytes?.byteLength ?? 0);
-          }
-          return;
+      for (const entry of planVarlenLiterals) {
+        if (active.has(entry.id) && entry.bytes > operatorLiteralBytes) {
+          operatorLiteralBytes = entry.bytes;
         }
-        for (const child of Object.values(value)) inspect(child);
-      };
-      inspect(plan.root);
+      }
+      const literalBytes = Math.max(LARGE_VALUE_BYTES, operatorLiteralBytes);
+      const jsonLiteralBytes = operatorLiteralBytes;
       if (hasCompoundProgress) runtime.operatorLiteralProgress(operatorLiteralBytes);
       let inline = 0,
         sourceMultiplicity = 1,
