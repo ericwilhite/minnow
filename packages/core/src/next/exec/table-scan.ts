@@ -1632,113 +1632,120 @@ export class TableScan implements BatchSource {
           if (item !== null) return item;
           // Rejected by the residual: its working set ends here (no borrow will end it).
           this.#endBorrow();
-        } else if (
-          this.#residual === null &&
-          group.deferred.length === 0 &&
-          group.pushed.length > 0 &&
-          !group.anyLarge &&
-          this.#options.locatorRun === undefined &&
-          this.emitReserved === TableScan.prototype.emitReserved &&
-          count <= 256 &&
-          to < end &&
-          count < this.#rowsNeeded()
-        ) {
-          // Sparse pushed-predicate matches: coalesce consecutive windows inside the same group
-          // into one gather batch so selective scans avoid emitting many tiny batches, falling
-          // back to the first window if a tight budget refuses multi-window pages.
-          const firstTo = to;
-          const firstCount = count;
-          this.#pending.set(positions.subarray(0, count));
-          let totalCount = count;
-          let coalescedTo = to;
-          let expanded = false;
-          const cap = Math.min(BATCH_ROWS, this.#rowsNeeded());
-          try {
-            while (
-              totalCount <= 256 &&
-              totalCount < cap &&
-              coalescedTo < end &&
-              !this.#clock.due(this.#interval)
-            ) {
-              const nextFrom = coalescedTo;
-              const nextTo = Math.min(nextFrom + BATCH_ROWS, end);
-              let nextCount: number;
-              let nextAll = false;
-              if (group.deletions !== null) {
-                group.deletions.liveRows(nextFrom, nextTo - nextFrom, null, this.#live);
-                nextCount = this.#live.count;
-                for (let k = 0; k < nextCount; k++)
-                  positions[k] = nextFrom + (this.#live.rows[k] ?? 0);
-              } else {
-                nextCount = nextTo - nextFrom;
-                nextAll = true;
-              }
-              expanded = true;
-              for (const pushed of group.pushed) {
-                if (nextCount === 0) break;
-                if (pushed === ALWAYS) continue;
-                if (nextAll) {
-                  yield* this.#wait(pushed.prepare(nextFrom, nextTo));
-                  nextCount = pushed.select(nextFrom, nextTo, positions);
-                  nextAll = false;
-                } else {
-                  yield* this.#wait(pushed.prepareRows(positions, nextCount));
-                  nextCount = pushed.refine(positions, nextCount);
-                }
-              }
-              if (totalCount + nextCount > BATCH_ROWS) break;
-              if (nextCount > 0) {
-                if (nextAll) {
-                  for (let k = 0; k < nextCount; k++) this.#pending[totalCount + k] = nextFrom + k;
-                } else {
-                  this.#pending.set(positions.subarray(0, nextCount), totalCount);
-                }
-                totalCount += nextCount;
-              }
-              coalescedTo = nextTo;
-              group.from = coalescedTo;
-            }
-            group.pendingAll = false;
-            group.pendingCount = totalCount;
-            group.pendingFrom = from;
-            group.pendingTo = coalescedTo;
-            group.fresh = true;
-            const item = yield* this.#emitPositions(group, from, coalescedTo);
-            if (item !== null) return item;
-          } catch (error) {
-            if (
-              !(
-                error instanceof Error &&
-                "code" in error &&
-                (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
-              ) ||
-              !expanded
-            )
-              throw error;
-            for (const column of group.columns) column.pages?.release();
-            group.releasedThrough.fill(0);
-            group.releaseAt.fill(-1);
-            group.from = firstTo;
-            group.pendingAll = false;
-            group.pendingCount = firstCount;
-            group.pendingFrom = from;
-            group.pendingTo = firstTo;
-            group.fresh = true;
-            const item = yield* this.#emitPositions(group, from, firstTo);
-            if (item !== null) return item;
-          }
-          this.#endBorrow();
         } else {
-          this.#pending.set(positions.subarray(0, count));
-          group.pendingAll = false;
-          group.pendingCount = count;
-          group.pendingFrom = from;
-          group.pendingTo = to;
-          group.fresh = true;
-          const item = yield* this.#emitPositions(group, from, to);
-          if (item !== null) return item;
-          // Rejected by the residual: its working set ends here (no borrow will end it).
-          this.#endBorrow();
+          let canCoalesce =
+            this.#residual === null &&
+            group.deferred.length === 0 &&
+            group.pushed.length > 0 &&
+            !group.anyLarge &&
+            this.#options.locatorRun === undefined &&
+            this.emitReserved === TableScan.prototype.emitReserved &&
+            count <= 256 &&
+            to < end &&
+            count < this.#rowsNeeded();
+          if (canCoalesce && !group.allOpen) {
+            yield* this.#ensureColumnsOpen(group, this.#all);
+            canCoalesce = !group.anyLarge;
+          }
+          if (canCoalesce) {
+            // Sparse pushed-predicate matches: coalesce consecutive windows inside the same group
+            // into one gather batch so selective scans avoid emitting many tiny batches, falling
+            // back to the first window if a tight budget refuses multi-window pages.
+            const firstTo = to;
+            const firstCount = count;
+            this.#pending.set(positions.subarray(0, count));
+            let totalCount = count;
+            let coalescedTo = to;
+            let expanded = false;
+            const cap = Math.min(BATCH_ROWS, this.#rowsNeeded());
+            try {
+              while (
+                totalCount <= 256 &&
+                totalCount < cap &&
+                coalescedTo < end &&
+                !this.#clock.due(this.#interval)
+              ) {
+                const nextFrom = coalescedTo;
+                const nextTo = Math.min(nextFrom + BATCH_ROWS, end);
+                let nextCount: number;
+                let nextAll = false;
+                if (group.deletions !== null) {
+                  group.deletions.liveRows(nextFrom, nextTo - nextFrom, null, this.#live);
+                  nextCount = this.#live.count;
+                  for (let k = 0; k < nextCount; k++)
+                    positions[k] = nextFrom + (this.#live.rows[k] ?? 0);
+                } else {
+                  nextCount = nextTo - nextFrom;
+                  nextAll = true;
+                }
+                expanded = true;
+                for (const pushed of group.pushed) {
+                  if (nextCount === 0) break;
+                  if (pushed === ALWAYS) continue;
+                  if (nextAll) {
+                    yield* this.#wait(pushed.prepare(nextFrom, nextTo));
+                    nextCount = pushed.select(nextFrom, nextTo, positions);
+                    nextAll = false;
+                  } else {
+                    yield* this.#wait(pushed.prepareRows(positions, nextCount));
+                    nextCount = pushed.refine(positions, nextCount);
+                  }
+                }
+                if (totalCount + nextCount > BATCH_ROWS) break;
+                if (nextCount > 0) {
+                  if (nextAll) {
+                    for (let k = 0; k < nextCount; k++)
+                      this.#pending[totalCount + k] = nextFrom + k;
+                  } else {
+                    this.#pending.set(positions.subarray(0, nextCount), totalCount);
+                  }
+                  totalCount += nextCount;
+                }
+                coalescedTo = nextTo;
+                group.from = coalescedTo;
+              }
+              group.pendingAll = false;
+              group.pendingCount = totalCount;
+              group.pendingFrom = from;
+              group.pendingTo = coalescedTo;
+              group.fresh = true;
+              const item = yield* this.#emitPositions(group, from, coalescedTo);
+              if (item !== null) return item;
+            } catch (error) {
+              if (
+                !(
+                  error instanceof Error &&
+                  "code" in error &&
+                  (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
+                ) ||
+                !expanded
+              )
+                throw error;
+              for (const column of group.columns) column.pages?.release();
+              group.releasedThrough.fill(0);
+              group.releaseAt.fill(-1);
+              group.from = firstTo;
+              group.pendingAll = false;
+              group.pendingCount = firstCount;
+              group.pendingFrom = from;
+              group.pendingTo = firstTo;
+              group.fresh = true;
+              const item = yield* this.#emitPositions(group, from, firstTo);
+              if (item !== null) return item;
+            }
+            this.#endBorrow();
+          } else {
+            this.#pending.set(positions.subarray(0, count));
+            group.pendingAll = false;
+            group.pendingCount = count;
+            group.pendingFrom = from;
+            group.pendingTo = to;
+            group.fresh = true;
+            const item = yield* this.#emitPositions(group, from, to);
+            if (item !== null) return item;
+            // Rejected by the residual: its working set ends here (no borrow will end it).
+            this.#endBorrow();
+          }
         }
       } else if (group.anyLarge) {
         for (const column of group.columns) if (column.hasLarge) column.pages?.releaseValues();
