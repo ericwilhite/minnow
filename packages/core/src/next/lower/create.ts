@@ -18,6 +18,14 @@ import {
 import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import { samePhysicalType } from "../types.js";
+import { withConstEvaluator } from "../../engine/optimizer.js";
+import {
+  attachConstEval,
+  createAstConstEvaluator,
+  getConstEval,
+  withScalarConstEvaluator,
+  type ScalarConstEvaluator,
+} from "./const-eval.js";
 import { ParameterTypes } from "./coerce.js";
 import { descriptorOf, lowerDdl, relationExists, tableInput, tryLowerNativeDdl } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
@@ -679,12 +687,21 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
   }
 }
 
-export function createLowerer(): Lowerer {
-  return {
+export interface CreateLowererOptions {
+  readonly evalConst?: ScalarConstEvaluator;
+}
+
+export function createLowerer(options?: CreateLowererOptions): Lowerer {
+  const lowerer: Lowerer = {
     lower(text: string, context: LoweringContext): LoweredStatement {
       // Every failure leaves as a PlanningError with a SQLSTATE (or UnsupportedPlanError).
+      const evalScalar = options?.evalConst ?? getConstEval(lowerer);
+      const astEval =
+        evalScalar === undefined ? undefined : createAstConstEvaluator(evalScalar, context.catalog);
       try {
-        return lowerStatement(text, context);
+        return withScalarConstEvaluator(evalScalar, () =>
+          withConstEvaluator(astEval, () => lowerStatement(text, context)),
+        );
       } catch (error) {
         throw frontEndError(error);
       }
@@ -718,55 +735,67 @@ export function createLowerer(): Lowerer {
       parameterized: ParameterizedText,
       context: LoweringContext,
     ): ParameterizedPlan | NotParameterizable {
-      const refused: NotParameterizable = { kind: "notParameterizable", key: parameterized.key };
-      // Each slot takes exactly the type lowering gives its literal, by the same front end and
-      // lowering rather than a parallel rule (`-2147483648` is int8, and past 2^53 whatever the
-      // front end makes of it); where that type is not the class's, the family is not lifted.
-      for (const [index, literal] of parameterized.literals.entries()) {
-        let alone: LoweredStatement;
-        try {
-          alone = lowerStatement(`SELECT ${literal} AS v`, { ...context, parameterTypes: [] });
-        } catch {
-          return refused;
-        }
-        const type = alone.kind === "query" ? alone.plan.columns[0]?.type : undefined;
-        const slot = parameterized.types[index];
-        if (type === undefined || slot === undefined || !samePhysicalType(type, slot))
-          return refused;
-      }
-      const own = context.parameterTypes ?? [];
-      const parameterTypes = [
-        ...Array.from({ length: parameterized.placeholders }, (_, index) => own[index] ?? null),
-        ...parameterized.types,
-      ];
-      let lowered: LoweredStatement;
-      try {
-        lowered = lowerStatement(parameterized.text, { ...context, parameterTypes });
-      } catch {
-        // The original text lowers (or fails) on its own; the rewrite must not decide it.
-        return refused;
-      }
-      if (lowered.kind !== "query" && lowered.kind !== "modify") return refused;
-      const first = parameterized.placeholders;
-      const lifted = new Set(parameterized.types.map((_, index) => first + index));
-      if (!liftedSlotsAreEquivalent(lowered.plan, lifted)) return refused;
-      // A lifted slot whose type lowering did not keep (a placeholder typed by its context).
-      if (
-        parameterized.types.some((type, index) => {
-          const kept = lowered.plan.parameters[first + index];
-          return kept === undefined || !samePhysicalType(kept, type);
-        })
-      )
-        return refused;
-      return {
-        kind: "parameterized",
-        key: parameterized.key,
-        statement: {
-          ...lowered,
-          parameters: lowered.parameters.slice(0, first),
-          liftedParameters: parameterized.types.length,
-        },
-      };
+      const evalScalar = options?.evalConst ?? getConstEval(lowerer);
+      const astEval =
+        evalScalar === undefined ? undefined : createAstConstEvaluator(evalScalar, context.catalog);
+      return withScalarConstEvaluator(evalScalar, () =>
+        withConstEvaluator(astEval, () => {
+          const refused: NotParameterizable = {
+            kind: "notParameterizable",
+            key: parameterized.key,
+          };
+          // Each slot takes exactly the type lowering gives its literal, by the same front end and
+          // lowering rather than a parallel rule (`-2147483648` is int8, and past 2^53 whatever the
+          // front end makes of it); where that type is not the class's, the family is not lifted.
+          for (const [index, literal] of parameterized.literals.entries()) {
+            let alone: LoweredStatement;
+            try {
+              alone = lowerStatement(`SELECT ${literal} AS v`, { ...context, parameterTypes: [] });
+            } catch {
+              return refused;
+            }
+            const type = alone.kind === "query" ? alone.plan.columns[0]?.type : undefined;
+            const slot = parameterized.types[index];
+            if (type === undefined || slot === undefined || !samePhysicalType(type, slot))
+              return refused;
+          }
+          const own = context.parameterTypes ?? [];
+          const parameterTypes = [
+            ...Array.from({ length: parameterized.placeholders }, (_, index) => own[index] ?? null),
+            ...parameterized.types,
+          ];
+          let lowered: LoweredStatement;
+          try {
+            lowered = lowerStatement(parameterized.text, { ...context, parameterTypes });
+          } catch {
+            // The original text lowers (or fails) on its own; the rewrite must not decide it.
+            return refused;
+          }
+          if (lowered.kind !== "query" && lowered.kind !== "modify") return refused;
+          const first = parameterized.placeholders;
+          const lifted = new Set(parameterized.types.map((_, index) => first + index));
+          if (!liftedSlotsAreEquivalent(lowered.plan, lifted)) return refused;
+          // A lifted slot whose type lowering did not keep (a placeholder typed by its context).
+          if (
+            parameterized.types.some((type, index) => {
+              const kept = lowered.plan.parameters[first + index];
+              return kept === undefined || !samePhysicalType(kept, type);
+            })
+          )
+            return refused;
+          return {
+            kind: "parameterized",
+            key: parameterized.key,
+            statement: {
+              ...lowered,
+              parameters: lowered.parameters.slice(0, first),
+              liftedParameters: parameterized.types.length,
+            },
+          };
+        }),
+      );
     },
   };
+  if (options?.evalConst !== undefined) attachConstEval(lowerer, options.evalConst);
+  return lowerer;
 }

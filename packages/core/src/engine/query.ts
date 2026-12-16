@@ -1519,7 +1519,10 @@ interface LegacyParseHooks {
   readonly dateDomainValue: (text: string) => string | null;
   readonly timeDomainValue: (text: string) => string | null;
   readonly intervalDomainValue: (text: string) => string | null;
+  readonly intervalLiteral: (text: string) => { months: number; milliseconds: number };
   readonly timestampLiteral: (text: string) => Date;
+  readonly datetimeTypeKind: (expression: Expression) => DatetimeTypeKind | undefined;
+  readonly seriesStepIsZero: (step: Expression) => boolean;
   readonly jsonTable: (
     document: Expression,
     rowPath: string,
@@ -1543,7 +1546,10 @@ function legacyParseHooks(): LegacyParseHooks {
     dateDomainValue,
     timeDomainValue,
     intervalDomainValue,
+    intervalLiteral,
     timestampLiteral,
+    datetimeTypeKind,
+    seriesStepIsZero,
     jsonTable: legacyJsonTableBlock,
   };
 }
@@ -1888,7 +1894,9 @@ function nativeTimestampLiteral(text: string): Date {
 }
 
 export function compileQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
-  return compileQueryInternal(sql, options, legacyParseHooks());
+  return withWindowTimestampAnnotator(legacyAnnotateWindowTimestampText, () =>
+    compileQueryInternal(sql, options, legacyParseHooks()),
+  );
 }
 
 /**
@@ -1896,7 +1904,9 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
  * the 0.x scalar runtime completely.
  */
 export function compileNativeQuery(sql: string, options: CompileQueryOptions = {}): CompiledQuery {
-  return compileQueryInternal(sql, options, undefined);
+  return withWindowTimestampAnnotator(undefined, () =>
+    compileQueryInternal(sql, options, undefined),
+  );
 }
 
 function compileQueryInternal(
@@ -2861,7 +2871,9 @@ function parseCreateTrigger(
  * leading keyword fails explicitly.
  */
 export function compileStatement(sql: string): CompiledStatement {
-  return compileStatementInternal(sql, legacyParseHooks());
+  return withWindowTimestampAnnotator(legacyAnnotateWindowTimestampText, () =>
+    compileStatementInternal(sql, legacyParseHooks()),
+  );
 }
 
 /**
@@ -2869,7 +2881,7 @@ export function compileStatement(sql: string): CompiledStatement {
  * scalar runtime completely.
  */
 export function compileNativeStatement(sql: string): CompiledStatement {
-  return compileStatementInternal(sql, undefined);
+  return withWindowTimestampAnnotator(undefined, () => compileStatementInternal(sql, undefined));
 }
 
 function compileStatementInternal(
@@ -8900,11 +8912,116 @@ const seriesStep = (): string => mint("series step");
  * timestamp series takes an INTERVAL step, applied cumulatively as PostgreSQL does, so a month
  * step from 31 January runs 28 February, 28 March.
  */
+/** Column-free datetime kind for native GENERATE_SERIES bounds (no catalog or sql-domains). */
+function nativeSeriesDatetimeKind(expression: Expression): DatetimeTypeKind | undefined {
+  const unify = (values: readonly Expression[]): DatetimeTypeKind | undefined => {
+    let resolved: DatetimeTypeKind | undefined;
+    let typed = false;
+    for (const value of values) {
+      if (value.kind === "parameter" || (value.kind === "literal" && value.value === null)) {
+        continue;
+      }
+      const next = nativeSeriesDatetimeKind(value);
+      if (next === undefined) return undefined;
+      resolved = typed ? unifiedDatetimeKind(resolved, next) : next;
+      if (resolved === undefined) return undefined;
+      typed = true;
+    }
+    return resolved;
+  };
+  switch (expression.kind) {
+    case "literal": {
+      if (expression.timestamp === true) return expression.zoned === true ? undefined : "local";
+      const domain = expression.sqlDomain?.kind;
+      return domain === "date" || domain === "interval" ? domain : undefined;
+    }
+    case "binary": {
+      const { operator } = expression;
+      if (operator === "*" || operator === "/") {
+        const left = nativeSeriesDatetimeKind(expression.left);
+        return left === "interval" ||
+          (operator === "*" && nativeSeriesDatetimeKind(expression.right) === "interval")
+          ? "interval"
+          : undefined;
+      }
+      if (operator !== "+" && operator !== "-") return undefined;
+      const left = nativeSeriesDatetimeKind(expression.left);
+      const untypedRight = untypedOperand(expression.right);
+      const right = untypedRight ? undefined : nativeSeriesDatetimeKind(expression.right);
+      if (operator === "-") {
+        if (left === "date") {
+          if (right === "date" || untypedRight) return undefined;
+          return right === "interval" ? "local" : right === "local" ? "interval" : "date";
+        }
+        if (left === "local") {
+          return right === "local" || right === "date" || untypedRight ? "interval" : "local";
+        }
+        return left === "interval" && right === "interval" ? "interval" : undefined;
+      }
+      if (left === "date" || right === "date") {
+        const other = left === "date" ? right : left;
+        if (other === "interval") return "local";
+        if (other === "date" || other === "local") return undefined;
+        return "date";
+      }
+      if (left === "local" || right === "local") return "local";
+      return left === "interval" && right === "interval" ? "interval" : undefined;
+    }
+    case "call": {
+      const { name, arguments: args } = expression;
+      const first = args[0];
+      switch (name) {
+        case "CAST": {
+          const target = args[1];
+          if (target?.kind !== "literal") return undefined;
+          if (target.value === "date") return "date";
+          if (target.value === "interval") return "interval";
+          return target.value === "datetime" && target.timestamp === true ? "local" : undefined;
+        }
+        case "MAKE_TIMESTAMP":
+          return "local";
+        case "CURRENT_DATE":
+          return "date";
+        case "DATE_TRUNC":
+          return args[1] !== undefined && nativeSeriesDatetimeKind(args[1]) === "local"
+            ? "local"
+            : undefined;
+        case "DATE_ADD": {
+          const base = first === undefined ? undefined : nativeSeriesDatetimeKind(first);
+          return base === "local" || base === "date" ? "local" : undefined;
+        }
+        case "NULLIF":
+        case "MINNOW_SINGLE_VALUE":
+          return first === undefined ? undefined : nativeSeriesDatetimeKind(first);
+        case "COALESCE":
+        case "GREATEST":
+        case "LEAST":
+          return unify(args);
+        default: {
+          const simple = simpleScalarFunctionMeta.get(name);
+          if (simple?.returns === "date" || simple?.returns === "interval") return simple.returns;
+          if (simple?.returns === "argument")
+            return first === undefined ? undefined : nativeSeriesDatetimeKind(first);
+          return undefined;
+        }
+      }
+    }
+    case "case":
+      return unify([
+        ...expression.branches.map((branch) => branch.then),
+        ...(expression.otherwise === undefined ? [] : [expression.otherwise]),
+      ]);
+    default:
+      return undefined;
+  }
+}
+
 function generateSeriesSource(
   args: readonly Expression[],
   alias: string,
   column: string,
   nextSequence: () => number,
+  legacy?: LegacyParseHooks,
 ): TableSource {
   const [start, stop, given] = args;
   if (start === undefined || stop === undefined || args.length > 3) {
@@ -8937,12 +9054,12 @@ function generateSeriesSource(
     }
   }
   const step: Expression = given ?? { kind: "literal", value: 1 };
-  if (!recordDeclaredTypes && seriesStepIsZero(step))
+  if (!recordDeclaredTypes && legacy?.seriesStepIsZero(step) === true)
     throw new TypeError("GENERATE_SERIES step size cannot equal zero");
   // PostgreSQL's timestamp series returns `timestamp` when both bounds are timestamps without
   // time zone, and `timestamp with time zone` otherwise; only the text of a value shows which.
-  const local =
-    timestamps && unifiedDatetimeKind(datetimeTypeKind(start), datetimeTypeKind(stop)) === "local";
+  const boundKind = legacy !== undefined ? legacy.datetimeTypeKind : nativeSeriesDatetimeKind;
+  const local = timestamps && unifiedDatetimeKind(boundKind(start), boundKind(stop)) === "local";
   const typed = (expression: Expression): Expression =>
     timestamps
       ? {
@@ -8959,7 +9076,7 @@ function generateSeriesSource(
   const zero: Expression = timestamps
     ? {
         kind: "literal",
-        value: intervalDomainFromParts(0, 0, 0),
+        value: "\u0000minnow-domain:interval:[0,0,0]",
         internalSqlValue: true,
         sqlDomain: { kind: "interval" },
       }
@@ -13813,7 +13930,7 @@ class Parser {
       );
     }
     return withRowLock(
-      assembleSelectBlock(
+      assembleBlock(
         {
           sql,
           base,
@@ -13930,7 +14047,7 @@ class Parser {
       },
       alias: rowNumberAlias,
     });
-    const inner = assembleSelectBlock(
+    const inner = assembleBlock(
       {
         sql: "(distinct on)",
         base: parts.base,
@@ -13951,7 +14068,7 @@ class Parser {
         ? item
         : rowSelectItem(item, { expression: { kind: "column", reference: item.alias } }),
     );
-    return assembleSelectBlock(
+    return assembleBlock(
       {
         sql,
         base: this.#derivedSource(inner, outerAlias),
@@ -14644,7 +14761,7 @@ class Parser {
           column = this.#identifier();
           this.#expectPunctuation(")");
         }
-        return generateSeriesSource(args, alias, column, this.nextDerivedSequence);
+        return generateSeriesSource(args, alias, column, this.nextDerivedSequence, this.legacy);
       }
       if (upper === "JSON_TABLE") {
         this.#expectPunctuation("(");
@@ -15307,7 +15424,10 @@ class Parser {
       if ((operator === "+" || operator === "-") && this.#isKeyword("INTERVAL")) {
         this.#keyword("INTERVAL");
         const text = this.#take("string").text;
-        const { months, milliseconds } = intervalLiteral(text);
+        const { months, milliseconds } =
+          this.legacy !== undefined
+            ? this.legacy.intervalLiteral(text)
+            : { months: 0, milliseconds: 0 };
         const sign = operator === "-" ? -1 : 1;
         const elapsed: Expression = { kind: "literal", value: sign * milliseconds };
         if (recordDeclaredTypes)
@@ -17331,7 +17451,7 @@ function desugarGroupingSets(
               : order,
           )
         : [];
-    return assembleSelectBlock(
+    return assembleBlock(
       {
         ...blockParts,
         sql: sets.length === 1 ? parts.sql : "(grouping set)",
@@ -17907,7 +18027,7 @@ function desugarComposedFullJoin(
     orderBy: [],
   };
   const marked = derivedTableSource(
-    assembleSelectBlock(
+    assembleBlock(
       {
         ...plain,
         base: parts.base,
@@ -17948,7 +18068,7 @@ function desugarComposedFullJoin(
   const { full, kind, left, right, on, ...rightSource } = join;
   void full;
   void kind;
-  const matched = assembleSelectBlock(
+  const matched = assembleBlock(
     {
       ...plain,
       base: marked,
@@ -17957,7 +18077,7 @@ function desugarComposedFullJoin(
     },
     nextSequence,
   );
-  const unmatched = assembleSelectBlock(
+  const unmatched = assembleBlock(
     {
       ...plain,
       base: rightSource,
@@ -17988,7 +18108,7 @@ function desugarComposedFullJoin(
     }
     return mapChildExpressions(expression, rewrite);
   };
-  return assembleSelectBlock(
+  return assembleBlock(
     {
       ...parts,
       base: source,
@@ -18081,7 +18201,7 @@ function desugarFullJoin(parts: SelectBlockParts, nextSequence: () => number): C
   void kind;
   const { limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
   const baseSide = expressionAliases(left).has(join.alias) ? right : left;
-  const matched = assembleSelectBlock(
+  const matched = assembleBlock(
     {
       ...blockParts,
       sql: "(full join left)",
@@ -18090,7 +18210,7 @@ function desugarFullJoin(parts: SelectBlockParts, nextSequence: () => number): C
     },
     nextSequence,
   );
-  const unmatchedRight = assembleSelectBlock(
+  const unmatchedRight = assembleBlock(
     {
       ...blockParts,
       sql: "(full join right)",
@@ -18163,11 +18283,44 @@ function assertDistinctSourceNames(sources: readonly TableSource[], target?: str
   }
 }
 
+type WindowTimestampAnnotator = (sources: readonly TableSource[], select: SelectItem[]) => void;
+
+let activeWindowTimestampAnnotator: WindowTimestampAnnotator | undefined;
+
+function withWindowTimestampAnnotator<T>(
+  annotator: WindowTimestampAnnotator | undefined,
+  run: () => T,
+): T {
+  const previous = activeWindowTimestampAnnotator;
+  activeWindowTimestampAnnotator = annotator;
+  try {
+    return run();
+  } finally {
+    activeWindowTimestampAnnotator = previous;
+  }
+}
+
+function legacyAnnotateWindowTimestampText(
+  sources: readonly TableSource[],
+  select: SelectItem[],
+): void {
+  const datetimeResolver = sourcesDatetimeResolver(sources, undefined);
+  for (const item of select) {
+    item.expression = annotateTimestampText(item.expression, datetimeResolver);
+  }
+}
+
+function assembleBlock(parts: SelectBlockParts, nextSequence: () => number): CompiledQuery {
+  return lowerSelectBlock(parts, nextSequence, undefined);
+}
+
 export function assembleSelectBlock(
   parts: SelectBlockParts,
   nextSequence: () => number,
 ): CompiledQuery {
-  return lowerSelectBlock(parts, nextSequence, undefined);
+  return withWindowTimestampAnnotator(legacyAnnotateWindowTimestampText, () =>
+    lowerSelectBlock(parts, nextSequence, undefined),
+  );
 }
 
 /**
@@ -18411,14 +18564,14 @@ function lowerSelectBlock(
     // DISTINCT over a grouped, aggregated, or windowed block applies to that block's output:
     // run the block as written inside a derived table and take the distinct rows of it,
     // carrying the ORDER BY and paging outward, which is where they act in PostgreSQL too.
-    const inner = assembleSelectBlock({ ...parts, distinct: false, orderBy: [] }, nextSequence);
+    const inner = assembleBlock({ ...parts, distinct: false, orderBy: [] }, nextSequence);
     delete inner.limit;
     delete inner.offset;
     delete inner.limitParameter;
     delete inner.offsetParameter;
     delete inner.limitWithTies;
     const source = derivedTableSource(inner, mint("distinct"), nextSequence);
-    return assembleSelectBlock(
+    return assembleBlock(
       {
         sql,
         base: source,
@@ -18492,11 +18645,8 @@ function lowerSelectBlock(
   };
   if (select.some((item) => containsWindow(item.expression))) {
     // Window desugaring moves every operand — a CAST's target type included — into an inner
-    // block, where a text rendering can no longer be recognized: mark timestamp text first.
-    const datetimeResolver = sourcesDatetimeResolver([base, ...joins], undefined);
-    for (const item of select) {
-      item.expression = annotateTimestampText(item.expression, datetimeResolver);
-    }
+    // block, where a text rendering can no longer be recognized: mark timestamp text first (0.x).
+    activeWindowTimestampAnnotator?.([base, ...joins], select);
     return desugarWindows(
       sql,
       base,
@@ -18975,7 +19125,9 @@ export function bindPendingSelectShapes(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
 ): CompiledQuery {
-  return bindPendingSelectShapesInternal(plan, columnsOf, optimizePlan);
+  return withWindowTimestampAnnotator(legacyAnnotateWindowTimestampText, () =>
+    bindPendingSelectShapesInternal(plan, columnsOf, optimizePlan),
+  );
 }
 
 /** Native 1.0 wildcard-binding entry (uses `optimizeNativePlan` to avoid 0.x constant folding). */
@@ -18985,11 +19137,13 @@ export function bindNativePendingSelectShapes(
   options?: OptimizeOptions,
   columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
-  return bindPendingSelectShapesInternal(
-    plan,
-    columnsOf,
-    (next) => optimizeNativePlan(next, options),
-    columnTypeOf,
+  return withWindowTimestampAnnotator(undefined, () =>
+    bindPendingSelectShapesInternal(
+      plan,
+      columnsOf,
+      (next) => optimizeNativePlan(next, options),
+      columnTypeOf,
+    ),
   );
 }
 
@@ -19598,13 +19752,13 @@ function assembleOrderByExpressionBlock(
   });
   // Every ordering expression matched a visible select item — no hidden columns, no wrap.
   if (hiddenItems.length === 0) {
-    return assembleSelectBlock({ ...parts, orderBy: rewrittenOrder }, nextSequence);
+    return assembleBlock({ ...parts, orderBy: rewrittenOrder }, nextSequence);
   }
   if (parts.distinct) {
     if (!recordDeclaredTypes) {
       throw new TypeError("SELECT DISTINCT orders by selected columns or output aliases only");
     }
-    const block = assembleSelectBlock({ ...parts, orderBy: [] }, nextSequence);
+    const block = assembleBlock({ ...parts, orderBy: [] }, nextSequence);
     deferredDistinctOrderErrors.add(block);
     return block;
   }
@@ -19662,7 +19816,7 @@ function assembleOrderByExpressionBlock(
     // after qualification and before constant folding.
     return order;
   });
-  const inner = assembleSelectBlock(
+  const inner = assembleBlock(
     { ...parts, select: [...visibleInner, ...hiddenItems], orderBy: innerOrder },
     nextSequence,
   );

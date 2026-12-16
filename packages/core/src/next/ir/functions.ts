@@ -92,318 +92,198 @@ const crossFloat: Overload[] = [
   { args: ["float8", "float4"], result: "float8" },
 ];
 
+type OArg = SqlType | "T" | "any";
+type ORes = SqlType | "T" | "array" | "element";
+const TYPE_CODES: Record<string, OArg | ORes> = {
+  b: "bool",
+  i2: "int2",
+  i4: "int4",
+  i8: "int8",
+  f4: "float4",
+  f8: "float8",
+  n: "numeric",
+  t: "text",
+  d: "date",
+  tm: "time",
+  ts: "timestamp",
+  tz: "timestamptz",
+  iv: "interval",
+  j: "json",
+  jb: "jsonb",
+  u: "uuid",
+  by: "bytea",
+  T: "T",
+  a: "any",
+  A: "array",
+  E: "element",
+};
+const tc = (code: string): OArg | ORes => {
+  const type = TYPE_CODES[code];
+  if (type === undefined) throw new TypeError(`Unknown overload type code: ${code}`);
+  return type;
+};
+const sig = (spec: string, extra?: Omit<Overload, "args" | "result">): Overload[] =>
+  spec.split("|").map((entry) => {
+    const [lhs = "", rhs = ""] = entry.split(">");
+    const args = lhs === "" ? [] : (lhs.split(",").map(tc) as OArg[]);
+    return { args, result: tc(rhs) as ORes, ...extra };
+  });
+const fnSame = (types: readonly SqlType[], arity = 1): Overload[] => same(types, arity);
+const floatNum1 = fnSame(["float8", "numeric"], 1);
+const float1 = sig("f8>f8");
+const text1 = sig("t>t");
+const textInt1 = sig("t,i4>t");
+const text2Opt = sig("t>t|t,t>t");
+const json3 = (res: string) => sig(`t,t>${res}|j,t>${res}|jb,t>${res}`);
+const temporal2 = (res: string) =>
+  sig(`t,d>${res}|t,tm>${res}|t,ts>${res}|t,tz>${res}|t,iv>${res}`);
+const jsonCtor = (res: string, jsonResult?: "values" | "arguments"): Overload[] => [
+  ...sig(`>${res}`),
+  ...sig(`a>${res}`, { variadic: true, ...(jsonResult ? { jsonResult } : {}) }),
+];
+const arithBase = [...same(numericTypes, 2), ...crossFloat];
+
 /** `fn` → overloads. Names are PostgreSQL's function names, or the operator's name below. */
 export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   // AGAINST is a literal/owned TEXT parameter; document arguments remain row-dependent.
-  fts_match: [{ args: ["text", "any"], result: "bool", variadic: true }],
-  json_record_value: [{ args: ["json", "bool"], result: "json" }],
-  json_record: [
-    { args: ["bool", "bool"], result: "json" },
-    { args: ["bool", "bool", "any"], result: "json", variadic: true },
-  ],
+  fts_match: sig("t,a>b", { variadic: true }),
+  json_record_value: sig("j,b>j"),
+  json_record: [...sig("b,b>j"), ...sig("b,b,a>j", { variadic: true })],
   // PostgreSQL VARIADIC "any": independent argument types, including zero arguments.
-  json_object: [
-    { args: [], result: "json" },
-    { args: ["any"], result: "json", variadic: true, jsonResult: "values" },
-  ],
-  jsonb_build_object: [
-    { args: [], result: "jsonb" },
-    { args: ["any"], result: "jsonb", variadic: true },
-  ],
-  jsonb_build_array: [
-    { args: [], result: "jsonb" },
-    { args: ["any"], result: "jsonb", variadic: true },
-  ],
-  to_jsonb: [{ args: ["any"], result: "jsonb", unknown: "error" }],
-  json_build_object: [
-    { args: [], result: "json" },
-    { args: ["any"], result: "json", variadic: true },
-  ],
-  json_build_array: [
-    { args: [], result: "json" },
-    { args: ["any"], result: "json", variadic: true },
-  ],
-  json_array: [
-    { args: [], result: "json" },
-    { args: ["any"], result: "json", variadic: true, jsonResult: "arguments" },
-  ],
-  to_json: [{ args: ["any"], result: "json", unknown: "error" }],
+  json_object: jsonCtor("j", "values"),
+  jsonb_build_object: jsonCtor("jb"),
+  jsonb_build_array: jsonCtor("jb"),
+  to_jsonb: sig("a>jb", { unknown: "error" }),
+  json_build_object: jsonCtor("j"),
+  json_build_array: jsonCtor("j"),
+  json_array: jsonCtor("j", "arguments"),
+  to_json: sig("a>j", { unknown: "error" }),
   // SRFs bind through this table too; execution uses a relational series node.
-  generate_series: [
-    { args: ["int4", "int4"], result: "int4" },
-    { args: ["int8", "int8"], result: "int8" },
-    { args: ["numeric", "numeric"], result: "numeric" },
-    { args: ["int4", "int4", "int4"], result: "int4" },
-    { args: ["int8", "int8", "int8"], result: "int8" },
-    { args: ["numeric", "numeric", "numeric"], result: "numeric" },
-    { args: ["timestamp", "timestamp", "interval"], result: "timestamp" },
-    { args: ["timestamptz", "timestamptz", "interval"], result: "timestamptz" },
-  ],
+  generate_series: sig(
+    "i4,i4>i4|i8,i8>i8|n,n>n|i4,i4,i4>i4|i8,i8,i8>i8|n,n,n>n|ts,ts,iv>ts|tz,tz,iv>tz",
+  ),
   // Operators: `+ - * / %`, unary `-`, and `||`.
-  json_get: [
-    { args: ["json", "text"], result: "json" },
-    { args: ["json", "int4"], result: "json" },
-    { args: ["jsonb", "text"], result: "jsonb" },
-    { args: ["jsonb", "int4"], result: "jsonb" },
-  ],
-  json_get_text: [
-    { args: ["json", "text"], result: "text" },
-    { args: ["json", "int4"], result: "text" },
-    { args: ["jsonb", "text"], result: "text" },
-    { args: ["jsonb", "int4"], result: "text" },
-  ],
-  add: [
-    ...same(numericTypes, 2),
-    ...crossFloat,
-    { args: ["date", "int4"], result: "date" },
-    { args: ["int4", "date"], result: "date" },
-    { args: ["date", "interval"], result: "timestamp" },
-    { args: ["timestamp", "interval"], result: "timestamp" },
-    { args: ["timestamptz", "interval"], result: "timestamptz" },
-    { args: ["time", "interval"], result: "time" },
-    { args: ["interval", "interval"], result: "interval" },
-  ],
+  json_get: sig("j,t>j|j,i4>j|jb,t>jb|jb,i4>jb"),
+  json_get_text: sig("j,t>t|j,i4>t|jb,t>t|jb,i4>t"),
+  add: [...arithBase, ...sig("d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|tm,iv>tm|iv,iv>iv")],
   sub: [
-    ...same(numericTypes, 2),
-    ...crossFloat,
-    { args: ["date", "date"], result: "int4" },
-    { args: ["date", "int4"], result: "date" },
-    { args: ["date", "interval"], result: "timestamp" },
-    { args: ["timestamp", "timestamp"], result: "interval" },
-    { args: ["timestamptz", "timestamptz"], result: "interval" },
-    { args: ["timestamp", "interval"], result: "timestamp" },
-    { args: ["timestamptz", "interval"], result: "timestamptz" },
-    { args: ["time", "time"], result: "interval" },
-    { args: ["interval", "interval"], result: "interval" },
+    ...arithBase,
+    ...sig("d,d>i4|d,i4>d|d,iv>ts|ts,ts>iv|tz,tz>iv|ts,iv>ts|tz,iv>tz|tm,tm>iv|iv,iv>iv"),
   ],
-  mul: [
-    ...same(numericTypes, 2),
-    ...crossFloat,
-    { args: ["interval", "float8"], result: "interval" },
-    { args: ["float8", "interval"], result: "interval" },
-  ],
+  mul: [...arithBase, ...sig("iv,f8>iv|f8,iv>iv")],
   /** Integer division truncates toward zero (PostgreSQL's int `/`). */
-  div: [
-    ...same(numericTypes, 2),
-    ...crossFloat,
-    { args: ["interval", "float8"], result: "interval" },
-  ],
-  mod: same(["int2", "int4", "int8", "numeric"], 2),
-  neg: [...same(numericTypes, 1), { args: ["interval"], result: "interval" }],
+  div: [...arithBase, ...sig("iv,f8>iv")],
+  mod: fnSame(["int2", "int4", "int8", "numeric"], 2),
+  neg: [...fnSame(numericTypes, 1), ...sig("iv>iv")],
   /** `||` on text (PostgreSQL's textcat); a non-text operand is cast to text first. */
-  textcat: [{ args: ["text", "text"], result: "text" }],
-  array_cat: [{ args: ["T", "T"], result: "T" }],
-  array_append: [{ args: ["T", "any"], result: "T", arrayArgument: 0 }],
-  array_prepend: [{ args: ["any", "T"], result: "T", arrayArgument: 1 }],
-  array_construct: [{ args: ["T"], result: "array", variadic: true }],
-  array_at: [{ args: ["T", "int4"], result: "element" }],
-  array_any: [
-    { args: ["any", "any", "text"], result: "bool" },
-    { args: ["any", "any", "text", "text"], result: "bool" },
-  ],
-  array_all: [
-    { args: ["any", "any", "text"], result: "bool" },
-    { args: ["any", "any", "text", "text"], result: "bool" },
-  ],
+  textcat: sig("t,t>t"),
+  array_cat: sig("T,T>T"),
+  array_append: sig("T,a>T", { arrayArgument: 0 }),
+  array_prepend: sig("a,T>T", { arrayArgument: 1 }),
+  array_construct: sig("T>A", { variadic: true }),
+  array_at: sig("T,i4>E"),
+  array_any: sig("a,a,t>b|a,a,t,t>b"),
+  array_all: sig("a,a,t>b|a,a,t,t>b"),
 
   // Mathematical functions.
-  abs: same(numericTypes, 1),
-  round: [
-    { args: ["float8"], result: "float8" },
-    { args: ["numeric"], result: "numeric" },
-    { args: ["numeric", "int4"], result: "numeric" },
-  ],
-  trunc: [
-    { args: ["float8"], result: "float8" },
-    { args: ["numeric"], result: "numeric" },
-    { args: ["numeric", "int4"], result: "numeric" },
-  ],
-  ceil: same(["float8", "numeric"], 1),
-  floor: same(["float8", "numeric"], 1),
-  sign: same(["float8", "numeric"], 1),
-  sqrt: same(["float8", "numeric"], 1),
-  exp: same(["float8", "numeric"], 1),
-  ln: same(["float8", "numeric"], 1),
-  log: [
-    { args: ["float8"], result: "float8" },
-    { args: ["numeric"], result: "numeric" },
-    { args: ["numeric", "numeric"], result: "numeric" },
-  ],
-  log10: same(["float8", "numeric"], 1),
-  power: same(["float8", "numeric"], 2),
-  pi: [{ args: [], result: "float8" }],
-  cbrt: [{ args: ["float8"], result: "float8" }],
-  int_div: [{ args: ["numeric", "numeric"], result: "numeric" }],
-  width_bucket: [
-    { args: ["float8", "float8", "float8", "int4"], result: "int4" },
-    { args: ["numeric", "numeric", "numeric", "int4"], result: "int4" },
-  ],
-  degrees: [{ args: ["float8"], result: "float8" }],
-  radians: [{ args: ["float8"], result: "float8" }],
-  sin: [{ args: ["float8"], result: "float8" }],
-  cos: [{ args: ["float8"], result: "float8" }],
-  tan: [{ args: ["float8"], result: "float8" }],
-  asin: [{ args: ["float8"], result: "float8" }],
-  acos: [{ args: ["float8"], result: "float8" }],
-  atan: [{ args: ["float8"], result: "float8" }],
-  atan2: [{ args: ["float8", "float8"], result: "float8" }],
-  gcd: same(["int4", "int8", "numeric"], 2),
-  lcm: same(["int4", "int8", "numeric"], 2),
+  abs: fnSame(numericTypes, 1),
+  round: sig("f8>f8|n>n|n,i4>n"),
+  trunc: sig("f8>f8|n>n|n,i4>n"),
+  ceil: floatNum1,
+  floor: floatNum1,
+  sign: floatNum1,
+  sqrt: floatNum1,
+  exp: floatNum1,
+  ln: floatNum1,
+  log: sig("f8>f8|n>n|n,n>n"),
+  log10: floatNum1,
+  power: fnSame(["float8", "numeric"], 2),
+  pi: sig(">f8"),
+  cbrt: float1,
+  int_div: sig("n,n>n"),
+  width_bucket: sig("f8,f8,f8,i4>i4|n,n,n,i4>i4"),
+  degrees: float1,
+  radians: float1,
+  sin: float1,
+  cos: float1,
+  tan: float1,
+  asin: float1,
+  acos: float1,
+  atan: float1,
+  atan2: sig("f8,f8>f8"),
+  gcd: fnSame(["int4", "int8", "numeric"], 2),
+  lcm: fnSame(["int4", "int8", "numeric"], 2),
 
   // String functions.
-  lower: [{ args: ["text"], result: "text" }],
-  upper: [{ args: ["text"], result: "text" }],
+  lower: text1,
+  upper: text1,
   /** Characters (code points), not bytes. */
-  length: [{ args: ["text"], result: "int4" }],
-  octet_length: [{ args: ["text"], result: "int4" }],
-  substr: [
-    { args: ["text", "int4"], result: "text" },
-    { args: ["text", "int4", "int4"], result: "text" },
-  ],
-  btrim: [
-    { args: ["text"], result: "text" },
-    { args: ["text", "text"], result: "text" },
-  ],
-  ltrim: [
-    { args: ["text"], result: "text" },
-    { args: ["text", "text"], result: "text" },
-  ],
-  rtrim: [
-    { args: ["text"], result: "text" },
-    { args: ["text", "text"], result: "text" },
-  ],
-  replace: [{ args: ["text", "text", "text"], result: "text" }],
-  strpos: [{ args: ["text", "text"], result: "int4" }],
-  left: [{ args: ["text", "int4"], result: "text" }],
-  right: [{ args: ["text", "int4"], result: "text" }],
-  starts_with: [{ args: ["text", "text"], result: "bool" }],
-  concat: [{ args: ["any"], result: "text", variadic: true }],
-  concat_ws: [
-    { args: ["text"], result: "text" },
-    { args: ["text", "any"], result: "text", variadic: true },
-  ],
-  lpad: [
-    { args: ["text", "int4"], result: "text" },
-    { args: ["text", "int4", "text"], result: "text" },
-  ],
-  rpad: [
-    { args: ["text", "int4"], result: "text" },
-    { args: ["text", "int4", "text"], result: "text" },
-  ],
-  overlay: [
-    { args: ["text", "text", "int4"], result: "text" },
-    { args: ["text", "text", "int4", "int4"], result: "text" },
-  ],
-  md5: [
-    { args: ["text"], result: "text" },
-    { args: ["bytea"], result: "text" },
-  ],
-  format: [
-    { args: ["text"], result: "text" },
-    { args: ["text", "any"], result: "text", variadic: true },
-  ],
-  reverse: [{ args: ["text"], result: "text" }],
-  repeat: [{ args: ["text", "int4"], result: "text" }],
-  initcap: [{ args: ["text"], result: "text" }],
-  split_part: [{ args: ["text", "text", "int4"], result: "text" }],
-  translate: [{ args: ["text", "text", "text"], result: "text" }],
-  ascii: [{ args: ["text"], result: "int4" }],
-  chr: [{ args: ["int4"], result: "text" }],
-  to_hex: [
-    { args: ["int4"], result: "text" },
-    { args: ["int8"], result: "text" },
-  ],
-  quote_literal: [{ args: ["text"], result: "text" }],
-  quote_ident: [{ args: ["text"], result: "text" }],
-  num_nonnulls: [{ args: ["any"], result: "int4", variadic: true }],
-  num_nulls: [{ args: ["any"], result: "int4", variadic: true }],
-  regex_match: [{ args: ["text", "text", "text"], result: "bool" }],
-  regexp_substr: [{ args: ["text", "text"], result: "text" }],
-  regexp_replace: [
-    { args: ["text", "text", "text"], result: "text" },
-    { args: ["text", "text", "text", "text"], result: "text" },
-  ],
-  json_value: [
-    { args: ["text", "text"], result: "text" },
-    { args: ["json", "text"], result: "text" },
-    { args: ["jsonb", "text"], result: "text" },
-  ],
-  json_query: [
-    { args: ["text", "text"], result: "jsonb" },
-    { args: ["json", "text"], result: "jsonb" },
-    { args: ["jsonb", "text"], result: "jsonb" },
-  ],
-  json_exists: [
-    { args: ["text", "text"], result: "bool" },
-    { args: ["json", "text"], result: "bool" },
-    { args: ["jsonb", "text"], result: "bool" },
-  ],
-  is_json: [
-    { args: ["text", "text"], result: "bool" },
-    { args: ["json", "text"], result: "bool" },
-    { args: ["jsonb", "text"], result: "bool" },
-  ],
+  length: sig("t>i4"),
+  octet_length: sig("t>i4"),
+  substr: sig("t,i4>t|t,i4,i4>t"),
+  btrim: text2Opt,
+  ltrim: text2Opt,
+  rtrim: text2Opt,
+  replace: sig("t,t,t>t"),
+  strpos: sig("t,t>i4"),
+  left: textInt1,
+  right: textInt1,
+  starts_with: sig("t,t>b"),
+  concat: sig("a>t", { variadic: true }),
+  concat_ws: [...sig("t>t"), ...sig("t,a>t", { variadic: true })],
+  lpad: sig("t,i4>t|t,i4,t>t"),
+  rpad: sig("t,i4>t|t,i4,t>t"),
+  overlay: sig("t,t,i4>t|t,t,i4,i4>t"),
+  md5: sig("t>t|by>t"),
+  format: [...sig("t>t"), ...sig("t,a>t", { variadic: true })],
+  reverse: text1,
+  repeat: textInt1,
+  initcap: text1,
+  split_part: sig("t,t,i4>t"),
+  translate: sig("t,t,t>t"),
+  ascii: sig("t>i4"),
+  chr: sig("i4>t"),
+  to_hex: sig("i4>t|i8>t"),
+  quote_literal: text1,
+  quote_ident: text1,
+  num_nonnulls: sig("a>i4", { variadic: true }),
+  num_nulls: sig("a>i4", { variadic: true }),
+  regex_match: sig("t,t,t>b"),
+  regexp_substr: sig("t,t>t"),
+  regexp_replace: sig("t,t,t>t|t,t,t,t>t"),
+  json_value: json3("t"),
+  json_query: json3("jb"),
+  json_exists: json3("b"),
+  is_json: json3("b"),
 
   // Conditional expressions (non-strict, see `NON_STRICT_FUNCTIONS`).
-  coalesce: [{ args: ["T"], result: "T", variadic: true }],
-  nullif: [{ args: ["T", "T"], result: "T" }],
-  greatest: [{ args: ["T"], result: "T", variadic: true }],
-  least: [{ args: ["T"], result: "T", variadic: true }],
+  coalesce: sig("T>T", { variadic: true }),
+  nullif: sig("T,T>T"),
+  greatest: sig("T>T", { variadic: true }),
+  least: sig("T>T", { variadic: true }),
 
   // Date and time. The unit or field is a text constant, as in PostgreSQL.
-  date_trunc: [
-    { args: ["text", "timestamp"], result: "timestamp" },
-    { args: ["text", "timestamptz"], result: "timestamptz" },
-    { args: ["text", "interval"], result: "interval" },
-  ],
+  date_trunc: sig("t,ts>ts|t,tz>tz|t,iv>iv"),
   /** EXTRACT(field FROM x): numeric, as PostgreSQL 14+ returns it. */
-  extract: [
-    { args: ["text", "date"], result: "numeric" },
-    { args: ["text", "time"], result: "numeric" },
-    { args: ["text", "timestamp"], result: "numeric" },
-    { args: ["text", "timestamptz"], result: "numeric" },
-    { args: ["text", "interval"], result: "numeric" },
-  ],
+  extract: temporal2("n"),
 
   /** DATE_PART keeps PostgreSQL's float8 result, separately from EXTRACT's NUMERIC. */
-  date_part: [
-    { args: ["text", "date"], result: "float8" },
-    { args: ["text", "time"], result: "float8" },
-    { args: ["text", "timestamp"], result: "float8" },
-    { args: ["text", "timestamptz"], result: "float8" },
-    { args: ["text", "interval"], result: "float8" },
-  ],
+  date_part: temporal2("f8"),
 
-  make_date: [{ args: ["int4", "int4", "int4"], result: "date" }],
-  make_timestamp: [
-    { args: ["int4", "int4", "int4", "int4", "int4", "float8"], result: "timestamp" },
-  ],
-  age: [
-    { args: ["timestamp", "timestamp"], result: "interval" },
-    { args: ["timestamptz", "timestamptz"], result: "interval" },
-  ],
-  to_char: [
-    { args: ["timestamp", "text"], result: "text" },
-    { args: ["timestamptz", "text"], result: "text" },
-    { args: ["int4", "text"], result: "text" },
-    { args: ["int8", "text"], result: "text" },
-    { args: ["float4", "text"], result: "text" },
-    { args: ["float8", "text"], result: "text" },
-    { args: ["numeric", "text"], result: "text" },
-  ],
-  to_date: [{ args: ["text", "text"], result: "date" }],
-  to_timestamp: [
-    { args: ["text", "text"], result: "timestamptz" },
-    { args: ["float8"], result: "timestamptz" },
-  ],
+  make_date: sig("i4,i4,i4>d"),
+  make_timestamp: sig("i4,i4,i4,i4,i4,f8>ts"),
+  age: sig("ts,ts>iv|tz,tz>iv"),
+  to_char: sig("ts,t>t|tz,t>t|i4,t>t|i8,t>t|f4,t>t|f8,t>t|n,t>t"),
+  to_date: sig("t,t>d"),
+  to_timestamp: sig("t,t>tz|f8>tz"),
 
   // Sequences: the sequence id is an int8 constant (access/catalog.ts `SequenceDef.id`).
-  nextval: [{ args: ["int8"], result: "int8" }],
-  currval: [{ args: ["int8"], result: "int8" }],
+  nextval: sig("i8>i8"),
+  currval: sig("i8>i8"),
 
   // Volatile generators.
-  random: [{ args: [], result: "float8" }],
-  gen_random_uuid: [{ args: [], result: "uuid" }],
+  random: sig(">f8"),
+  gen_random_uuid: sig(">u"),
 };
 
 /**
