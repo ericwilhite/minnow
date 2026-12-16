@@ -6064,7 +6064,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     // the generic compact sort plus complete result-copy sizing below.
     runtime.resultCopies(resultCopies);
     runtime.resolveCall = resolveCall;
-    if (fastPoint !== null && tryFastPoint(plan, fastPoint, runtime, sink)) return;
+    if (fastPoint !== null) {
+      const fast = tryFastPoint(plan, fastPoint, runtime, sink, () =>
+        genericProgram(runtime, sink),
+      );
+      if (fast !== false) return fast;
+    }
     if (resultCopies > 1 || compiledInitPlans.length > 0 || runtime.hasPendingInitPlans)
       return genericProgram(runtime, sink);
     if (ordered === null) return genericProgram(runtime, sink);
