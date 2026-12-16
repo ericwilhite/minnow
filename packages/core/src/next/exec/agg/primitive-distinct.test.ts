@@ -158,11 +158,22 @@ it.each(seedsFor("primitive-distinct-property", [0xc101, 0xc102]))(
           const gov = new Governor(32 << 20);
           const grant = await gov.admit({
             label: "primitive-distinct-test",
-            minimumBytes: 1 << 20,
+            minimumBytes: 4096,
             spillable: true,
           });
-          const workspace = new HashWorkspace(grant, 1 << 20, () => 16 << 20);
-          const set = new PrimitiveDistinct(type, workspace);
+          const workspace = new HashWorkspace(grant, 4096, () => 16 << 20);
+          let batchPeakUsed = 0;
+          const tracked = {
+            allocate(bytes: number): boolean {
+              const ok = workspace.allocate(bytes);
+              if (workspace.used > batchPeakUsed) batchPeakUsed = workspace.used;
+              return ok;
+            },
+            free(bytes: number): void {
+              workspace.free(bytes);
+            },
+          };
+          const set = new PrimitiveDistinct(type, tracked);
           const expected = new Map<number, Set<string>>();
           const out: Selection = { rows: new Uint16Array(512), count: 0 };
 
@@ -178,7 +189,7 @@ it.each(seedsFor("primitive-distinct-property", [0xc101, 0xc102]))(
               Math.abs(Math.imul(i * 1103515245 + salt + batchCountSeed, 2654435761)) >>> 0;
 
             for (let b = 0; b < 4; b++) {
-              const n = 128;
+              const n = b === 0 && scalar ? 512 : 128;
               const gids = new Int32Array(n);
               const raw = new Array<number | bigint | boolean | null>(n);
               for (let i = 0; i < n; i++) {
@@ -197,7 +208,7 @@ it.each(seedsFor("primitive-distinct-property", [0xc101, 0xc102]))(
                   reach.reach("i32-tier");
                 } else if (kind === "f64") {
                   if (b === 0) {
-                    raw[i] = r % 7 === 0 ? 0 : (r % 41) - 20;
+                    raw[i] = scalar ? i + 1 : r % 7 === 0 ? 0 : (r % 41) - 20;
                     reach.reach("i32-tier");
                   } else if (i < 6) {
                     const specials = [0, -0, NaN, NaN, Infinity, -Infinity];
@@ -210,7 +221,7 @@ it.each(seedsFor("primitive-distinct-property", [0xc101, 0xc102]))(
                   }
                 } else {
                   if (b === 0) {
-                    raw[i] = BigInt((r % 41) - 20);
+                    raw[i] = BigInt(scalar ? i + 1 : (r % 41) - 20);
                   } else {
                     raw[i] =
                       i % 3 === 0
@@ -253,6 +264,19 @@ it.each(seedsFor("primitive-distinct-property", [0xc101, 0xc102]))(
                 vec = makeFlatVector(type, raw, kind === "i64" && b > 0);
               }
               batches.push({ gids, vec, raw });
+              if (b === 0 && (kind === "f64" || kind === "i64")) {
+                // Single-row wide upgrade while existing buckets still have slack >= 1:
+                // catches any under-reporting of wide-upgrade bytes in growthBytes().
+                const g1 = new Int32Array([0]);
+                const raw1: Array<number | bigint | boolean | null> = [
+                  kind === "f64" ? 0.5 : 9007199254740993n,
+                ];
+                batches.push({
+                  gids: g1,
+                  vec: makeFlatVector(type, raw1, kind === "i64"),
+                  raw: raw1,
+                });
+              }
             }
 
             let maxSeenGroup = 0;
@@ -261,10 +285,14 @@ it.each(seedsFor("primitive-distinct-property", [0xc101, 0xc102]))(
                 if (gid > maxSeenGroup) maxSeenGroup = gid;
               }
               const groupCount = scalar ? 1 : maxSeenGroup + 1;
-              const peak = workspace.used + set.growthBytes(vec, vec.length, groupCount);
+              const before = workspace.used;
+              const estimate = set.growthBytes(vec, vec.length, groupCount);
+              const peak = before + estimate;
               const prepared = await workspace.prepare(peak);
               expect(prepared).toBe(true);
+              batchPeakUsed = before;
               const res = set.filter(vec, gids, vec.length, null, scalar, out);
+              expect(batchPeakUsed).toBeLessThanOrEqual(peak);
 
               const expectedRows: number[] = [];
               for (let i = 0; i < raw.length; i++) {

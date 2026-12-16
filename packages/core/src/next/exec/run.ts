@@ -685,6 +685,8 @@ export class QueryRuntime {
       this.signal.throwIfAborted();
       if (this.#closed) throw new QueryCancelledError();
       if (!table.prepareRead) return;
+      const recipeBytes = table.residentRecipeBytes?.();
+      if (!wait && recipeBytes === 0) return;
       if (this.plan.root.op !== "modify" && (table.segmentCount ?? table.segments.length) === 1) {
         const installed = this.#retainWhole(tableId, table, wait);
         if (installed instanceof Promise)
@@ -706,8 +708,6 @@ export class QueryRuntime {
       // What main charged: the recipe builds no wrappers of its own; the ones a read uses are the
       // view's, built as it reads them (#82 round 4 review, P2: funding a wrapper for every stored
       // group needed 16,640 B more than main beside 64 of them).
-      const recipeBytes = table.residentRecipeBytes?.();
-      if (!wait && recipeBytes === 0) return;
       const bytes =
         recipeBytes !== undefined && recipeBytes > 0
           ? recipeBytes
