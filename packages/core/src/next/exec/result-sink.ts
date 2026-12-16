@@ -12,7 +12,7 @@ import {
 } from "./result-dictionaries.js";
 import { ResultBuffers, takeResultBuffers } from "./result-buffer.js";
 import { ownedResultColumns } from "./result-owned.js";
-import { ColumnStore } from "./column-store.js";
+import { ColumnStore, columnStoreFixedBytes } from "./column-store.js";
 import { slotOf, validAt } from "./kernels/vectors.js";
 import {
   abortable,
@@ -34,7 +34,7 @@ import {
 } from "./result.js";
 
 interface FrameStore extends DictionaryFrame {
-  readonly store: ColumnStore;
+  readonly store: ColumnStore | null;
   columns: WireVector[] | null;
   metadata: boolean;
   loan: Loan | null;
@@ -111,9 +111,7 @@ export class ResultSink implements Operator {
     const maximum = Math.min(BATCH_ROWS, this.#maxRows ?? BATCH_ROWS);
     while (2 * rows <= maximum) rows *= 2;
     for (;;) {
-      const probe = new ColumnStore(types, grant, { chunkRows: rows, varlenBytes: 64 });
-      const fits = probe.fixedBytes(1) <= this.#target;
-      probe.close();
+      const fits = columnStoreFixedBytes(types, rows, 64) <= this.#target;
       if (fits || rows === 1) break;
       rows /= 2;
     }
@@ -208,6 +206,51 @@ export class ResultSink implements Operator {
     if (!this.#budgetSuspended || this.grant.held === 0)
       throw new TypeError("Result budget is not admitted");
     this.#budgetSuspended = false;
+  }
+
+  /**
+   * Zero-copy synchronous emission for compact caller-allocated flat vectors (e.g. fast point
+   * lookups). Charges the exact wire payload + metadata directly to `this.grant` without
+   * constructing a `ColumnStore` or copying buffers. Returns `false` if the frame does not fit
+   * immediately, leaving `this` untouched so the caller can fall back to `push`.
+   */
+  offerDirect(columns: readonly FlatVector[], rowCount: number): boolean {
+    this.#check();
+    if (
+      this.#budgetSuspended ||
+      this.#batch !== null ||
+      columns.length !== this.types.length ||
+      (this.#maxRows !== null && rowCount > this.#maxRows)
+    )
+      return false;
+    if (this.types.length === 0 || rowCount === 0) {
+      this.#rows += rowCount;
+      return true;
+    }
+    const wireCols: WireVector[] = columns.map((col) => ({
+      form: "flat",
+      length: col.length,
+      validity: col.validity,
+      data: col.data,
+    }));
+    const bytes = frameByteLength({ rowCount, columns: wireCols, dictionaries: [] });
+    if (bytes > this.#target && rowCount > 1) return false;
+    const total = this.#metadataBytes + bytes;
+    if (!this.grant.allocate(total)) return false;
+    const frame: FrameStore = {
+      store: null,
+      columns: wireCols,
+      dictionaries: [],
+      extraBytes: bytes,
+      metadata: true,
+      loan: null,
+      freed: false,
+      returned: null,
+    };
+    this.#rows += rowCount;
+    const offered = this.#offer(frame, rowCount);
+    if (offered === "blocked") this.#wait(this.channel.ready());
+    return true;
   }
 
   push(batch: Batch, transfer?: Transfer): PushResult {
@@ -365,7 +408,7 @@ export class ResultSink implements Operator {
     if (this.#pending === frame) this.#pending = null;
     const offered = this.#frames.delete(frame);
     // close() uses retainedBytes, so it remains correct after transfer detached the buffers.
-    frame.store.close();
+    frame.store?.close();
     this.grant.free(frame.extraBytes);
     if (frame.metadata) this.grant.free(this.#metadataBytes);
     if (frame.loan !== null && this.grant.loaned > 0) frame.loan.repay();
@@ -383,7 +426,9 @@ export class ResultSink implements Operator {
       const columns =
         frame.columns ??
         this.types.map((_, c) => {
-          const { form, length, validity, data } = frame.store.chunk(c, 0);
+          const store = frame.store;
+          if (store === null) throw new TypeError("Missing result frame store");
+          const { form, length, validity, data } = store.chunk(c, 0);
           const flat = { form, length, validity, data };
           return this.#dictionaryPlan === null
             ? flat
@@ -400,7 +445,7 @@ export class ResultSink implements Operator {
         adopt: (take) => {
           if (frame.freed || frame.loan !== null) return null;
           const bytes =
-            frame.store.retainedBytes +
+            (frame.store?.retainedBytes ?? 0) +
             frame.extraBytes +
             (frame.metadata ? this.#metadataBytes : 0);
           if (
@@ -411,7 +456,7 @@ export class ResultSink implements Operator {
             return null;
           // Cache now owns the ordinary allocation and its spare capacities. Freeing the frame
           // still retires wrappers/credit, but must not refund the adopted payload a second time.
-          frame.store.retainedBytes = 0;
+          if (frame.store !== null) frame.store.retainedBytes = 0;
           frame.extraBytes = 0;
           frame.metadata = false;
           return bytes;
@@ -435,11 +480,13 @@ export class ResultSink implements Operator {
     const copies = plan.columns.filter((_, c) => columns[c] === null);
     const types = plan.types.filter((_, c) => columns[c] === null);
     const frame = this.#make(2 ** Math.ceil(Math.log2(batch.length)), types);
+    const frameStore = frame.store;
+    if (frameStore === null) throw new TypeError("Missing result frame store");
     try {
       if (
         !frame.metadata ||
         !this.#dictionaries.stage(plan, frame) ||
-        (copies.length > 0 && frame.store.append(copies, null, 0, batch.length) !== batch.length)
+        (copies.length > 0 && frameStore.append(copies, null, 0, batch.length) !== batch.length)
       ) {
         this.#free(frame);
         return null;
@@ -447,7 +494,7 @@ export class ResultSink implements Operator {
       let copied = 0;
       frame.columns = columns.map((column, c) => {
         if (column !== null) return column;
-        const { form, length, validity, data } = frame.store.chunk(copied++, 0);
+        const { form, length, validity, data } = frameStore.chunk(copied++, 0);
         return this.#dictionaries.wire(plan, { form, length, validity, data }, c);
       });
       const bytes = frameByteLength({
@@ -511,23 +558,28 @@ export class ResultSink implements Operator {
         this.#wait(this.#yield());
         return "blocked";
       }
-      let capacity = count - this.#at === 1 ? 1 : this.#rowsPerFrame;
+      const remaining = count - this.#at;
+      let capacity =
+        remaining === 1
+          ? 1
+          : remaining < this.#rowsPerFrame
+            ? Math.min(this.#rowsPerFrame, 1 << (32 - Math.clz32(remaining - 1)))
+            : this.#rowsPerFrame;
       let frame = this.#make(capacity);
+      const appendFrame = (target: FrameStore, rows: number): number => {
+        if (target.store === null) throw new TypeError("Missing result frame store");
+        return target.store.append(input, batch.selection?.rows ?? null, this.#at, rows);
+      };
       let copied =
         frame.metadata && stage(frame)
-          ? frame.store.append(
-              input,
-              batch.selection?.rows ?? null,
-              this.#at,
-              Math.min(capacity, count - this.#at),
-            )
+          ? appendFrame(frame, Math.min(capacity, count - this.#at))
           : 0;
       // The constructor's estimate covers fixed buffers. Several varlen arenas can each fit
       // the target while their sum exceeds it; seal by the whole retained payload, including
       // unused capacity. Retry without advancing the borrowed selection. Only one row may
       // exceed the target.
       while (
-        (copied === 0 || frame.store.retainedBytes + frame.extraBytes > this.#target) &&
+        (copied === 0 || (frame.store?.retainedBytes ?? 0) + frame.extraBytes > this.#target) &&
         capacity > 1
       ) {
         const maximum = copied === 0 ? capacity / 2 : Math.min(capacity / 2, copied);
@@ -537,12 +589,7 @@ export class ResultSink implements Operator {
         frame = this.#make(capacity);
         copied =
           frame.metadata && stage(frame)
-            ? frame.store.append(
-                input,
-                batch.selection?.rows ?? null,
-                this.#at,
-                Math.min(capacity, count - this.#at),
-              )
+            ? appendFrame(frame, Math.min(capacity, count - this.#at))
             : 0;
       }
       if (copied === 0) {
@@ -556,8 +603,10 @@ export class ResultSink implements Operator {
         }
         this.#pending = frame;
         const row = batch.selection?.rows[this.#at] ?? this.#at;
+        const pendingStore = frame.store;
+        if (pendingStore === null) throw new TypeError("Missing result frame store");
         let needed =
-          frame.store.appendNeed(input, row) + (frame.metadata ? 0 : this.#metadataBytes);
+          pendingStore.appendNeed(input, row) + (frame.metadata ? 0 : this.#metadataBytes);
         if (this.#dictionaryPlan !== null && frame.extraBytes === 0)
           needed += this.#dictionaries.needed(this.#dictionaryPlan);
         // An empty store may not yet have observed numeric input tiers. Allow fixed-width
@@ -587,7 +636,7 @@ export class ResultSink implements Operator {
             }
             if (frame.extraBytes === 0 && !stage(frame))
               throw new Error("result dictionary reservation failed");
-            if (frame.store.append(input, batch.selection?.rows ?? null, this.#at, 1) !== 1)
+            if (pendingStore.append(input, batch.selection?.rows ?? null, this.#at, 1) !== 1)
               throw new Error("result reservation did not cover one row");
             this.#pending = null;
             this.#at++;

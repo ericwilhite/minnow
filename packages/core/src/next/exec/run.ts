@@ -287,6 +287,9 @@ export class QueryRuntime {
   #initPlanRels: Map<number, Rel> | null = null;
   #sharedInitPlanRels = false;
   readonly #initPlanInFlight = new Map<number, Promise<void>>();
+  #afterReservationFired = false;
+  #fastReserveReq: { readonly scratchBytes: number; readonly resultBytes: number } | null = null;
+  #fastGrants: { readonly scratch: Grant; readonly result: Grant | null } | null = null;
   get hasPendingInitPlans(): boolean {
     return (
       this.#pendingInitSlotSet.size > 0 || (this.#parentInitRuntime?.hasPendingInitPlans ?? false)
@@ -619,6 +622,25 @@ export class QueryRuntime {
   atomicResult(grant: DeferredGrant, window: number): void {
     this.#atomicResult = grant;
     this.#window = Math.min(window, RESULT_FRAME_TARGET_BYTES);
+  }
+  get needsAtomicResult(): boolean {
+    return this.#atomicResult !== null;
+  }
+  beginFastReservation(scratchBytes: number, resultBytes: number): void {
+    this.#fastReserveReq = { scratchBytes, resultBytes };
+  }
+  takeFastGrants(): { readonly scratch: Grant; readonly result: Grant | null } | null {
+    const grants = this.#fastGrants;
+    this.#fastGrants = null;
+    return grants;
+  }
+  installFastResult(grant: Grant): void {
+    if (this.#atomicResult === null) throw new TypeError("No deferred result grant");
+    this.#atomicResult.install(grant, () => undefined);
+    if (this.governor instanceof PreparationGovernor) this.governor.finish();
+  }
+  finishFastReservation(): void {
+    if (this.governor instanceof PreparationGovernor) this.governor.finish();
   }
   readMinimum(bytes: number, progress: number, savedProgress = 0): void {
     this.#readBytes = bytes;
@@ -1199,6 +1221,11 @@ export class QueryRuntime {
       readonly paramExtra?: (slotBytes: readonly number[]) => number;
     }>,
   ): MaybePromise<void> {
+    if (this.#fastReserveReq !== null) {
+      const req = this.#fastReserveReq;
+      this.#fastReserveReq = null;
+      return this.#reserveFast(req.scratchBytes, req.resultBytes);
+    }
     // Zero-byte loan owners must be admitted before holding fixed buffers: a late admission
     // could queue behind another pipeline waiting for those same fixed bytes.
     const entries: Reservation[] = pipelines.flatMap((entry) => [
@@ -1557,10 +1584,65 @@ export class QueryRuntime {
             return install(grants);
           })
         : install(admitted);
-    const after = QueryRuntime.afterReservation;
+    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
     if (after === null) return reserved;
     const queryId = this.request.queryId;
-    return reserved instanceof Promise ? reserved.then(() => after(queryId)) : after(queryId);
+    const invokeAfter = () => {
+      this.#afterReservationFired = true;
+      return after(queryId);
+    };
+    return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
+  }
+
+  #reserveFast(scratchBytes: number, resultBytes: number): MaybePromise<void> {
+    const prefix = `query#${String(this.request.queryId)}`;
+    const atomic = this.#atomicResult !== null;
+    const grantsSpec: Array<{ label: string; minimumBytes: number; spillable: boolean }> = [
+      { label: `${prefix}/fast-scratch`, minimumBytes: scratchBytes, spillable: false },
+    ];
+    if (atomic) {
+      grantsSpec.push({
+        label: `${prefix}/fast-result`,
+        minimumBytes: resultBytes,
+        spillable: true,
+      });
+    }
+    const started = performance.now();
+    const admitted = admitWorkingSet(this.governor, {
+      label: `${prefix}/fast-point`,
+      grants: grantsSpec,
+      includesProgress: atomic,
+      signal: this.signal,
+      holdings: () => this.waitingHoldings(),
+    });
+    const install = (grants: readonly Grant[]): void => {
+      if (this.#closed || this.signal.aborted) {
+        for (const grant of grants) grant.close();
+        this.signal.throwIfAborted();
+        throw new TypeError("admission completed after query disposal");
+      }
+      const scratch = grants[0];
+      if (!scratch) throw new TypeError("missing fast scratch grant");
+      const result = atomic ? (grants[1] ?? null) : null;
+      this.#meter(scratch);
+      if (result !== null) this.#meter(result);
+      this.#fastGrants = { scratch, result };
+    };
+    const reserved =
+      admitted instanceof Promise
+        ? admitted.then((grants) => {
+            this.#wait += performance.now() - started;
+            install(grants);
+          })
+        : install(admitted);
+    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
+    if (after === null) return reserved;
+    const queryId = this.request.queryId;
+    const invokeAfter = () => {
+      this.#afterReservationFired = true;
+      return after(queryId);
+    };
+    return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
   }
 
   /**
@@ -1890,6 +1972,12 @@ export class QueryRuntime {
   close(): MaybePromise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#fastReserveReq = null;
+    if (this.#fastGrants !== null) {
+      this.#fastGrants.scratch.close();
+      this.#fastGrants.result?.close();
+      this.#fastGrants = null;
+    }
     this.#bounds.clear();
     this.nativeInputTargets = null;
     this.params.slots = [];

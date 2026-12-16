@@ -461,6 +461,22 @@ class CompareNode implements Compiled {
         numberLoop(op, x.values, as, y.values, bs, active, count, out);
         return;
       }
+      if (x.repr === "safe" && y.repr === "int64" && bs === 0) {
+        const cBig = y.values[0] ?? 0n;
+        const cNum = Number(cBig);
+        if (Number.isSafeInteger(cNum) && BigInt(cNum) === cBig) {
+          numberLoop(op, x.values, as, Float64Array.of(cNum), 0, active, count, out);
+          return;
+        }
+      }
+      if (y.repr === "safe" && x.repr === "int64" && as === 0) {
+        const cBig = x.values[0] ?? 0n;
+        const cNum = Number(cBig);
+        if (Number.isSafeInteger(cNum) && BigInt(cNum) === cBig) {
+          numberLoop(op, Float64Array.of(cNum), 0, y.values, bs, active, count, out);
+          return;
+        }
+      }
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;
         // Exact paths read only valid rows: garbage under a null may not even be an integer.

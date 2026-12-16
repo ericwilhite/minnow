@@ -800,7 +800,7 @@ export function accessPath(
   if (best !== null)
     return {
       rel: withFilter(best.rel, best.used),
-      pointRead: false,
+      pointRead: residual(best.used) === null,
       rows: Math.max(1, tableRows * best.fraction),
     };
 

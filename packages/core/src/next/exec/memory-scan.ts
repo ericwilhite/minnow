@@ -75,6 +75,11 @@ export class MemorySegmentScan implements BatchSource {
   #lastSegment = -1;
   #lastStart = 0;
 
+  /** Chunk index already pre-filtered via zero-copy resident borrow, so we never run it twice. */
+  #prefilteredChunk = -1;
+  readonly #filterColumns: readonly number[] | undefined;
+  readonly #probeVectors: Vector[] | null;
+
   /**
    * `columnIds` are declared columns of the table snapshot; `out[c]` are the scan's own buffers
    * (from its grant) that a re-pointed chunk decodes into, one per column; `selection`, of at
@@ -88,6 +93,8 @@ export class MemorySegmentScan implements BatchSource {
     /** Select active rows in input order before bounding the returned interval. */
     readonly selectRows?: (batch: Batch) => Selection,
     readonly bounded?: { readonly context: MemoryReadContext; readonly targetBytes: number },
+    /** Positions in `columnIds` referenced by `selectRows`, enabling zero-copy chunk pre-filtering. */
+    filterColumns?: readonly number[],
   ) {
     if (out.length !== columnIds.length) throw new RangeError("One output per column");
     if (selection !== undefined && selection.rows.length < MEMORY_CHUNK_ROWS)
@@ -105,6 +112,15 @@ export class MemorySegmentScan implements BatchSource {
           );
     this.#vectors = new Array<Vector>(columnIds.length);
     this.#results = new Array<ChunkResult | undefined>(columnIds.length);
+    this.#filterColumns =
+      selectRows !== undefined &&
+      filterColumns !== undefined &&
+      filterColumns.length > 0 &&
+      filterColumns.length <= columnIds.length
+        ? filterColumns
+        : undefined;
+    this.#probeVectors =
+      this.#filterColumns !== undefined ? new Array<Vector>(columnIds.length) : null;
   }
 
   /** Cap active rows after selection, keeping the unconsumed suffix of the borrowed chunk. */
@@ -122,6 +138,7 @@ export class MemorySegmentScan implements BatchSource {
         this.#start = 0;
         this.#liveEnd = MEMORY_CHUNK_ROWS;
         this.#deletions = undefined;
+        this.#prefilteredChunk = -1;
         continue;
       }
       if (this.#deletions === undefined) {
@@ -149,6 +166,56 @@ export class MemorySegmentScan implements BatchSource {
         // rows' own widths (page/read-bounds.ts `ReadSource.locators`).
         this.#start = this.#selection.rows[0] ?? 0;
         this.#liveEnd = (this.#selection.rows[this.#selection.count - 1] ?? length - 1) + 1;
+      }
+      // Zero-copy resident chunk pre-filter: evaluate `selectRows` on only the filter columns
+      // while the memtable chunk is resident. Skips non-matching chunks with zero copies and
+      // narrows bounded reads to `[firstMatch, lastMatch + 1)` on matching chunks.
+      if (
+        this.#prefilteredChunk !== this.#chunk &&
+        this.bounded !== undefined &&
+        this.selectRows !== undefined &&
+        this.#filterColumns !== undefined &&
+        this.#probeVectors !== null &&
+        segment.portableChunk !== undefined
+      ) {
+        const chunkFirst = this.#chunk * MEMORY_CHUNK_ROWS;
+        let allResident = true;
+        for (const colPos of this.#filterColumns) {
+          const pChunk = segment.portableChunk(this.#columnIds[colPos] ?? -1, this.#chunk);
+          if (isPromise(pChunk)) {
+            pChunk.catch(() => undefined);
+            allResident = false;
+            break;
+          }
+          if (pChunk.kind !== "resident" || pChunk.firstRow !== chunkFirst) {
+            allResident = false;
+            break;
+          }
+          this.#probeVectors[colPos] = pChunk.vector;
+        }
+        if (allResident) {
+          this.#prefilteredChunk = this.#chunk;
+          const liveSel = this.#select(
+            this.#start,
+            Math.min(length, this.#liveEnd) - this.#start,
+            length,
+          );
+          const matched = this.selectRows({
+            length,
+            columns: this.#probeVectors,
+            selection: liveSel,
+          });
+          if (matched.count === 0) {
+            this.#chunk += 1;
+            this.#start = 0;
+            this.#liveEnd = MEMORY_CHUNK_ROWS;
+            continue;
+          }
+          this.#start = matched.rows[0] ?? this.#start;
+          this.#liveEnd = (matched.rows[matched.count - 1] ?? length - 1) + 1;
+        } else {
+          this.#prefilteredChunk = this.#chunk;
+        }
       }
       // The previous batch's borrow has ended: its varlen bytes may be reused.
       for (const out of this.#out) out.varlen?.reset();
