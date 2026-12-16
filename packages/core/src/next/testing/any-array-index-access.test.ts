@@ -728,14 +728,35 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         }
       };
 
-      const measure = async (
-        prepared: ReturnType<StorageCore["prepare"]>,
+      const measurePair = async (
+        idx: ReturnType<StorageCore["prepare"]>,
+        scan: ReturnType<StorageCore["prepare"]>,
         params: readonly unknown[],
-        rounds = 5,
-      ) => {
-        const start = performance.now();
-        for (let r = 0; r < rounds; r++) await runPrepared(prepared, params);
-        return (performance.now() - start) / rounds;
+        rounds = 7,
+      ): Promise<{ readonly idxMs: number; readonly scanMs: number }> => {
+        const idxSamples: number[] = [];
+        const scanSamples: number[] = [];
+        for (let r = 0; r < rounds; r++) {
+          if (r % 2 === 0) {
+            const t0 = performance.now();
+            await runPrepared(idx, params);
+            idxSamples.push(performance.now() - t0);
+            const t1 = performance.now();
+            await runPrepared(scan, params);
+            scanSamples.push(performance.now() - t1);
+          } else {
+            const t1 = performance.now();
+            await runPrepared(scan, params);
+            scanSamples.push(performance.now() - t1);
+            const t0 = performance.now();
+            await runPrepared(idx, params);
+            idxSamples.push(performance.now() - t0);
+          }
+        }
+        idxSamples.sort((a, b) => a - b);
+        scanSamples.sort((a, b) => a - b);
+        const mid = Math.floor(rounds / 2);
+        return { idxMs: idxSamples[mid] ?? 0, scanMs: scanSamples[mid] ?? 0 };
       };
 
       const makeIds = (n: number) =>
@@ -846,8 +867,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         // Warm up & verify exact row count parity.
         expect(await runPrepared(c.scan, c.params), c.label).toBe(c.expectedRows);
         expect(await runPrepared(c.idx, c.params), c.label).toBe(c.expectedRows);
-        const idxMs = await measure(c.idx, c.params);
-        const scanMs = await measure(c.scan, c.params);
+        const { idxMs, scanMs } = await measurePair(c.idx, c.scan, c.params);
         const ratio = idxMs / Math.max(scanMs, 0.001);
         report.push(
           `  ${c.label.padEnd(18)} any=${idxMs.toFixed(2)}ms | scan=${scanMs.toFixed(2)}ms | ${ratio.toFixed(2)}x`,
