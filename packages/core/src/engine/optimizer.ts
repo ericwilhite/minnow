@@ -2508,16 +2508,22 @@ function matchSimplifiableBoolEquality(
   memo: ConstEvalMemo,
 ): { readonly other: Expression; readonly flip: boolean } | undefined {
   if (operator !== "=" && operator !== "<>" && operator !== "!=") return undefined;
+  const leftCanBeOther =
+    isSyntacticallyBooleanConditionOrLogical(left, memo) && !isTruthTestCondition(left);
+  const rightCanBeOther =
+    isSyntacticallyBooleanConditionOrLogical(right, memo) && !isTruthTestCondition(right);
+  if (!leftCanBeOther && !rightCanBeOther) return undefined;
   const rightBool = safeConstantBoolForRewrite(right, memo);
-  const leftBool = rightBool === undefined ? safeConstantBoolForRewrite(left, memo) : undefined;
-  const boolVal = rightBool ?? leftBool;
-  if (boolVal === undefined) return undefined;
-  const other = rightBool !== undefined ? left : right;
-  if (!isSyntacticallyBooleanConditionOrLogical(other, memo) || isTruthTestCondition(other)) {
-    return undefined;
+  if (rightBool !== undefined) {
+    if (!leftCanBeOther) return undefined;
+    const keepPositive = operator === "=" ? rightBool : !rightBool;
+    return { other: left, flip: !keepPositive };
   }
-  const keepPositive = operator === "=" ? boolVal : !boolVal;
-  return { other, flip: !keepPositive };
+  if (!rightCanBeOther) return undefined;
+  const leftBool = safeConstantBoolForRewrite(left, memo);
+  if (leftBool === undefined) return undefined;
+  const keepPositive = operator === "=" ? leftBool : !leftBool;
+  return { other: right, flip: !keepPositive };
 }
 
 /**

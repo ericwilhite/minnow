@@ -22,6 +22,10 @@ import {
 const ONE_ROW_BATCH: Batch = { length: 1, columns: [], selection: null };
 const EMPTY_PARAMS: ParameterSlots = { slots: [] };
 const MAX_CONST_EVAL_BYTES = 16 * 1024 * 1024;
+const CONST_SCALAR_CACHE_MAX = 256;
+const MAX_CACHE_KEY_LEN = 16_384;
+const VOLATILE_IR_FNS = new Set(["nextval", "currval", "setval", "random", "gen_random_uuid"]);
+const constScalarCache = new Map<string, ScalarConstResult>();
 
 function typeKey(type: PhysicalType): string {
   switch (type.kind) {
@@ -31,6 +35,8 @@ function typeKey(type: PhysicalType): string {
       return `decimal:${String(type.precision ?? "")}:${String(type.scale ?? "")}`;
     case "text":
       return `text:${String(type.maxLength ?? "")}:${type.fixed === true ? "f" : ""}`;
+    case "json":
+      return type.binary ? "jsonb" : "json";
     case "timestamp":
       return type.zoned ? "timestamptz" : "timestamp";
     case "enum":
@@ -40,6 +46,118 @@ function typeKey(type: PhysicalType): string {
     default:
       return type.kind;
   }
+}
+
+function isCacheableType(type: PhysicalType): boolean {
+  if (type.kind === "enum" || type.kind === "locator") return false;
+  if (type.kind === "array") return isCacheableType(type.element);
+  return true;
+}
+
+function scalarExprCacheKey(expr: ScalarExpr): string | null {
+  const parts: string[] = [];
+  let len = 0;
+  const push = (s: string): boolean => {
+    len += s.length;
+    if (len > MAX_CACHE_KEY_LEN) return false;
+    parts.push(s);
+    return true;
+  };
+  const visit = (node: ScalarExpr): boolean => {
+    if (!isCacheableType(node.type)) return false;
+    switch (node.op) {
+      case "column":
+      case "param":
+        return false;
+      case "literal": {
+        if (isNullAt0(node.value)) return push(`L:null:${typeKey(node.type)}`);
+        const enc = encodeValueKey(node.value, 0);
+        return push(`L:${enc.key}`);
+      }
+      case "call": {
+        if (VOLATILE_IR_FNS.has(node.fn)) return false;
+        if (!push(`C:${node.fn}:${typeKey(node.type)}(`)) return false;
+        for (let i = 0; i < node.args.length; i++) {
+          if (i > 0 && !push(",")) return false;
+          const arg = node.args[i];
+          if (arg === undefined || !visit(arg)) return false;
+        }
+        return push(")");
+      }
+      case "cast":
+        return (
+          push(
+            `K:${typeKey(node.type)}:${node.assignment === true ? "1" : "0"}:${node.implicit === true ? "1" : "0"}(`,
+          ) &&
+          visit(node.input) &&
+          push(")")
+        );
+      case "compare":
+        return (
+          push(`P:${node.cmp}:${node.collation ?? ""}(`) &&
+          visit(node.left) &&
+          push(",") &&
+          visit(node.right) &&
+          push(")")
+        );
+      case "distinctFrom":
+        return (
+          push(`D:${node.negated ? "1" : "0"}(`) &&
+          visit(node.left) &&
+          push(",") &&
+          visit(node.right) &&
+          push(")")
+        );
+      case "and":
+      case "or": {
+        if (!push(node.op === "and" ? "A(" : "O(")) return false;
+        for (let i = 0; i < node.args.length; i++) {
+          if (i > 0 && !push(",")) return false;
+          const arg = node.args[i];
+          if (arg === undefined || !visit(arg)) return false;
+        }
+        return push(")");
+      }
+      case "not":
+        return push("N(") && visit(node.arg) && push(")");
+      case "isNull":
+        return push(`Z:${node.negated ? "1" : "0"}(`) && visit(node.arg) && push(")");
+      case "case": {
+        if (!push(`S:${typeKey(node.type)}(`)) return false;
+        for (let i = 0; i < node.branches.length; i++) {
+          const b = node.branches[i];
+          if (b === undefined) return false;
+          if (i > 0 && !push(",")) return false;
+          if (!visit(b.when) || !push("=>") || !visit(b.then)) return false;
+        }
+        if (node.otherwise !== null) {
+          if (!push(";") || !visit(node.otherwise)) return false;
+        }
+        return push(")");
+      }
+      case "inList": {
+        if (!push(`I:${node.negated ? "1" : "0"}:${node.collation ?? ""}(`)) return false;
+        if (!visit(node.arg) || !push(";")) return false;
+        for (let i = 0; i < node.list.length; i++) {
+          if (i > 0 && !push(",")) return false;
+          const item = node.list[i];
+          if (item === undefined || !visit(item)) return false;
+        }
+        return push(")");
+      }
+      case "like":
+        return (
+          push(
+            `M:${node.mode}:${node.collation ?? ""}:${node.negated ? "1" : "0"}:${node.escape === null ? "" : JSON.stringify(node.escape)}(`,
+          ) &&
+          visit(node.arg) &&
+          push(",") &&
+          visit(node.pattern) &&
+          push(")")
+        );
+    }
+  };
+  return visit(expr) ? parts.join("") : null;
 }
 
 function flatSlot(vec: Vector): { readonly flat: FlatVector; readonly slot: number } {
@@ -132,6 +250,25 @@ function encodeValueKey(
 }
 
 export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
+  const cacheKey = scalarExprCacheKey(expr);
+  if (cacheKey !== null) {
+    const cached = constScalarCache.get(cacheKey);
+    if (cached !== undefined) {
+      constScalarCache.delete(cacheKey);
+      constScalarCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+  const storeCache = (result: ScalarConstResult): ScalarConstResult => {
+    if (cacheKey !== null) {
+      if (constScalarCache.size >= CONST_SCALAR_CACHE_MAX) {
+        const oldest = constScalarCache.keys().next().value;
+        if (oldest !== undefined) constScalarCache.delete(oldest);
+      }
+      constScalarCache.set(cacheKey, result);
+    }
+    return result;
+  };
   let held = 0;
   const charge: ByteCharge = {
     allocate(bytes) {
@@ -148,18 +285,18 @@ export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
     const compiled = compileExpr(expr, { arena, params: EMPTY_PARAMS, input: [] });
     const vec = compiled.evaluate(ONE_ROW_BATCH, null);
     if (isNullAt0(vec)) {
-      return { ok: true, isNull: true, key: `const:null:${typeKey(vec.type)}` };
+      return storeCache({ ok: true, isNull: true, key: `const:null:${typeKey(vec.type)}` });
     }
     const { flat, slot } = flatSlot(vec);
     const encoded = encodeValueKey(flat, slot);
-    return {
+    return storeCache({
       ok: true,
       isNull: false,
       ...encoded,
-    };
+    });
   } catch (error) {
     if (error instanceof ExpressionMemoryError) return { ok: false, mayError: false };
-    if (error instanceof ExecutionError) return { ok: false, mayError: true };
+    if (error instanceof ExecutionError) return storeCache({ ok: false, mayError: true });
     return { ok: false, mayError: false };
   } finally {
     arena.close();

@@ -92,7 +92,7 @@ import {
   type DeleteLockManagerLike,
   type OwnerIdentity,
 } from "./owner-identity.js";
-import { ByteStore, IDB_RECORD_BYTES, inOrder } from "./idb-bytes.js";
+import { ByteStore, inOrder } from "./idb-bytes.js";
 import type { CacheMemory, EvictableCacheLike } from "./extents.js";
 import { IdbMetadataCache, type MetadataCacheBacking } from "./idb-metadata-cache.js";
 import { IdbScratchCache } from "./idb-scratch-cache.js";
@@ -652,11 +652,6 @@ class IdbSession implements StoreSession {
   #closed = false;
   #closing: Promise<void> | null = null;
   #queue: QueuedWrite[] = [];
-  #lastDataWrite: {
-    readonly offset: number;
-    readonly chunks: Uint8Array[];
-    length: number;
-  } | null = null;
   #queuedSpaces = new Set<ByteStore>();
   #queuedExtra = new Set<string>();
   #queuedBytes = 0;
@@ -749,7 +744,6 @@ class IdbSession implements StoreSession {
       releaseLog?.();
       throw error;
     }
-    this.#lastDataWrite = null;
     this.#queue.push(write);
     if (releaseLog !== undefined) this.#queuedLogReleases.push(releaseLog);
     for (const space of spaces) this.#queuedSpaces.add(space);
@@ -783,7 +777,6 @@ class IdbSession implements StoreSession {
     const spaces = [...new Set([...this.#queuedSpaces, ...(barrier?.spaces ?? [])])];
     const extra = [...this.#queuedExtra, ...(barrier?.extra ?? [])];
     this.#queue = [];
-    this.#lastDataWrite = null;
     this.#queuedSpaces = new Set();
     this.#queuedExtra = new Set();
     this.#queuedBytes = 0;
@@ -971,42 +964,11 @@ class IdbSession implements StoreSession {
     const whole = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
     const copy = options?.transfer === true && whole ? bytes : copyOf(bytes);
     this.#queuedDataEnd = Math.max(this.#queuedDataEnd, offset + bytes.length);
-    const prev = this.#lastDataWrite;
-    if (
-      prev !== null &&
-      this.#queue.length > 0 &&
-      prev.offset + prev.length === offset &&
-      prev.length + copy.length <= IDB_RECORD_BYTES
-    ) {
-      this.#lease.guard();
-      prev.chunks.push(copy);
-      prev.length += copy.length;
-      this.#queuedBytes += copy.length;
-      if (!this.#batching || this.#queuedBytes >= IDB_BATCH_BYTES) {
-        await this.#commit();
-      }
-      return;
-    }
-    const batchId = this.#batch;
-    const run = { offset, chunks: [copy], length: copy.length };
+    // Keep one ByteStore write per extent allocation so per-extent record keys remain intact for
+    // interior crash-orphan reclamation; `#enqueue` still batches contiguous writes into one tx.
     await this.#enqueue([this.#data], [], copy.length, (tx, next) => {
-      if (run.chunks.length === 1) {
-        const only = run.chunks[0];
-        run.chunks.length = 0;
-        if (only !== undefined) this.#data.write(tx, run.offset, only, next);
-        else next();
-        return;
-      }
-      const merged = new Uint8Array(run.length);
-      let pos = 0;
-      for (const chunk of run.chunks) {
-        merged.set(chunk, pos);
-        pos += chunk.length;
-      }
-      run.chunks.length = 0;
-      this.#data.write(tx, run.offset, merged, next);
+      this.#data.write(tx, offset, copy, next);
     });
-    if (this.#batch === batchId) this.#lastDataWrite = run;
   }
 
   #currentDataLength(): number {
@@ -1290,11 +1252,23 @@ const slotBytes = (value: unknown): Uint8Array | null => {
  * Ordinary spill has a separate namespace; its sweep cannot erase these pages.
  */
 class IdbMetadata implements MetadataCacheBacking {
+  readonly #retainNative: (() => () => void) | null;
+  /** Starts true so startup `sweep()` clears leftover scratch metadata from a prior crashed owner. */
+  #idbDirty = true;
+
   constructor(
     readonly lease: IdbLease,
     readonly guard: () => void,
-  ) {}
+    retainNative: (() => () => void) | null = null,
+  ) {
+    this.#retainNative = retainNative;
+  }
   #key(page: number, bytes: Uint8Array): number {
+    if (this.#retainNative !== null) {
+      if (!Number.isSafeInteger(page) || page < 0 || bytes.byteLength !== 4096)
+        throw new RangeError("Invalid scratch metadata page");
+      return page;
+    }
     if (
       !Number.isSafeInteger(page) ||
       page < 0 ||
@@ -1307,6 +1281,16 @@ class IdbMetadata implements MetadataCacheBacking {
   }
   validate(page: number, bytes: Uint8Array, writing: boolean): void {
     this.#key(page, bytes);
+    if (this.#retainNative !== null) {
+      if (
+        writing &&
+        (!(bytes.buffer instanceof ArrayBuffer) ||
+          bytes.byteOffset !== 0 ||
+          bytes.byteLength !== bytes.buffer.byteLength)
+      )
+        throw new TypeError("Scratch metadata requires a standalone prepaid page");
+      return;
+    }
     if (!writing && bytes.byteLength !== METADATA_PAGE_BYTES)
       throw new RangeError("Bad metadata read frame");
     if (
@@ -1324,6 +1308,19 @@ class IdbMetadata implements MetadataCacheBacking {
     this.guard();
     this.validate(page, target, false);
     const key = this.#key(page, target);
+    if (this.#retainNative !== null) {
+      await this.lease.read(
+        ["meta"],
+        (tx) =>
+          tx.store("meta").get(key, (value) => {
+            if (!(value instanceof ArrayBuffer) || value.byteLength !== target.length)
+              throw new StoreCorruptionError("Missing scratch metadata page");
+            target.set(new Uint8Array(value));
+          }),
+        this.#retainNative(),
+      );
+      return target.length;
+    }
     let length = 0;
     await this.lease.read(["meta"], (tx) =>
       tx.store("meta").get(key, (value) => {
@@ -1343,121 +1340,61 @@ class IdbMetadata implements MetadataCacheBacking {
     this.guard();
     this.validate(page, bytes, true);
     const key = this.#key(page, bytes);
-    await this.lease.write(["meta"], "relaxed", (tx) => tx.store("meta").put(key, bytes.buffer));
+    if (this.#retainNative !== null) this.#idbDirty = true;
+    await this.lease.write(
+      ["meta"],
+      "relaxed",
+      (tx) => tx.store("meta").put(key, bytes.buffer),
+      this.#retainNative?.(),
+    );
   }
   async writeRetained(page: number, bytes: Uint8Array, nativeSettled: () => void): Promise<void> {
     let queued = false;
+    let settledCalled = false;
+    let done: (() => void) | undefined;
+    const finish = () => {
+      if (settledCalled) return;
+      settledCalled = true;
+      try {
+        done?.();
+      } finally {
+        nativeSettled();
+      }
+    };
     try {
       this.guard();
       this.validate(page, bytes, true);
+      if (this.#retainNative !== null) this.#idbDirty = true;
+      const key = this.#key(page, bytes);
+      done = this.#retainNative?.();
       const write = this.lease.write(
         ["meta"],
         "relaxed",
-        (tx) => tx.store("meta").put(this.#key(page, bytes), bytes.buffer),
-        nativeSettled,
+        (tx) => tx.store("meta").put(key, bytes.buffer),
+        finish,
       );
       queued = true;
       await write;
     } finally {
-      if (!queued) nativeSettled();
+      if (!queued) finish();
     }
   }
   async reset(): Promise<void> {
     this.guard();
+    if (this.#retainNative !== null) {
+      if (!this.#idbDirty) return;
+      await this.lease.write(
+        ["meta"],
+        "relaxed",
+        (tx) => tx.store("meta").deleteRange({ lower: 0, upper: Number.MAX_SAFE_INTEGER }),
+        this.#retainNative(),
+      );
+      this.#idbDirty = false;
+      return;
+    }
     await this.lease.write(["meta"], "relaxed", (tx) =>
       tx.store("meta").deleteRange({ upper: -1 }),
     );
-  }
-}
-
-/** Owner-private 4 KiB scratch allocator pages in `meta` under non-negative integer keys. */
-class IdbScratchMetadataBacking implements MetadataCacheBacking {
-  /** Starts true so startup `sweep()` clears leftover scratch metadata from a prior crashed owner. */
-  #idbDirty = true;
-
-  constructor(
-    readonly lease: IdbLease,
-    readonly retainNative: () => () => void,
-  ) {}
-
-  validate(page: number, bytes: Uint8Array, writing: boolean): void {
-    if (!Number.isSafeInteger(page) || page < 0 || bytes.byteLength !== 4096)
-      throw new RangeError("Invalid scratch metadata page");
-    if (
-      writing &&
-      (!(bytes.buffer instanceof ArrayBuffer) ||
-        bytes.byteOffset !== 0 ||
-        bytes.byteLength !== bytes.buffer.byteLength)
-    )
-      throw new TypeError("Scratch metadata requires a standalone prepaid page");
-  }
-
-  async read(page: number, target: Uint8Array): Promise<void> {
-    await this.load(page, target);
-  }
-
-  async load(page: number, target: Uint8Array): Promise<number> {
-    this.validate(page, target, false);
-    await this.lease.read(
-      ["meta"],
-      (tx) =>
-        tx.store("meta").get(page, (value) => {
-          if (!(value instanceof ArrayBuffer) || value.byteLength !== target.length)
-            throw new StoreCorruptionError("Missing scratch metadata page");
-          target.set(new Uint8Array(value));
-        }),
-      this.retainNative(),
-    );
-    return target.length;
-  }
-
-  async write(page: number, bytes: Uint8Array): Promise<void> {
-    this.validate(page, bytes, true);
-    this.#idbDirty = true;
-    await this.lease.write(
-      ["meta"],
-      "relaxed",
-      (tx) => tx.store("meta").put(page, bytes.buffer),
-      this.retainNative(),
-    );
-  }
-
-  async writeRetained(page: number, bytes: Uint8Array, nativeSettled: () => void): Promise<void> {
-    let queued = false;
-    try {
-      this.validate(page, bytes, true);
-      this.#idbDirty = true;
-      const done = this.retainNative();
-      const settled = () => {
-        try {
-          done();
-        } finally {
-          nativeSettled();
-        }
-      };
-      const write = this.lease.write(
-        ["meta"],
-        "relaxed",
-        (tx) => tx.store("meta").put(page, bytes.buffer),
-        settled,
-      );
-      queued = true;
-      await write;
-    } finally {
-      if (!queued) nativeSettled();
-    }
-  }
-
-  async reset(): Promise<void> {
-    this.lease.guard();
-    if (!this.#idbDirty) return;
-    await this.lease.write(
-      ["meta"],
-      "relaxed",
-      (tx) => tx.store("meta").deleteRange({ lower: 0, upper: Number.MAX_SAFE_INTEGER }),
-      this.retainNative(),
-    );
-    this.#idbDirty = false;
   }
 }
 
@@ -1521,7 +1458,11 @@ class IdbScratch implements ScratchSpace {
     const register = this.#lease.registerCache;
     if (register !== null) {
       this.#metadataCache ??= new IdbMetadataCache(
-        new IdbScratchMetadataBacking(this.#lease, () => this.#retainNative()),
+        new IdbMetadata(
+          this.#lease,
+          () => this.#lease.guard(),
+          () => this.#retainNative(),
+        ),
         register,
         () => this.#lease.guard(),
         this.#lease.signal,

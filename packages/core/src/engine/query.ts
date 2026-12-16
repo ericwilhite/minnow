@@ -8979,7 +8979,7 @@ function generateSeriesSource(
   const zero: Expression = timestamps
     ? {
         kind: "literal",
-        value: "\u0000minnow-domain:interval:[0,0,0]",
+        value: tagDomainLiteral("interval", "[0,0,0]"),
         internalSqlValue: true,
         sqlDomain: { kind: "interval" },
       }
