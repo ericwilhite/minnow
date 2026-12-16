@@ -57,21 +57,10 @@ export interface RowsSnapshot<R> {
 const NEG_ZERO = Symbol("-0");
 type KeyToken = string | number | boolean | bigint | symbol;
 
-function keyToken(value: unknown, dateKeys: Map<number, symbol>): KeyToken {
+function scalarKeyToken(value: unknown): KeyToken {
   const kind = typeof value;
   if (kind === "number") return Object.is(value, -0) ? NEG_ZERO : (value as number);
   if (kind === "string" || kind === "boolean" || kind === "bigint") return value as KeyToken;
-  if (value instanceof Date) {
-    const instant = dateMilliseconds(value);
-    if (Number.isFinite(instant)) {
-      let sym = dateKeys.get(instant);
-      if (sym === undefined) {
-        sym = Symbol("d");
-        dateKeys.set(instant, sym);
-      }
-      return sym;
-    }
-  }
   throw new TypeError("Live keys must be unique non-null scalar values or valid Dates");
 }
 
@@ -324,7 +313,7 @@ export class LiveRows<R extends object> {
       if (usedDates !== null) usedDates.set(instant, sym);
       return sym;
     }
-    return keyToken(value, null);
+    return scalarKeyToken(value);
   }
   apply(
     input: readonly R[],
@@ -378,7 +367,7 @@ export class LiveRows<R extends object> {
           nextDateKeys ??= new Map<number, symbol>();
           return this.#token(value, nextDateKeys);
         }
-        return keyToken(value, null);
+        return scalarKeyToken(value);
       };
       let movedKeys: Map<KeyToken, KeyToken> | null = null;
       let retiredOrigins: Set<KeyToken> | null = null;
