@@ -7,65 +7,7 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
-## Unreleased
-
-Not yet published. No stored-format change; no migration needed.
-
-- **Faster result decoding (`@minnowdb/core`):** `Result.rows()`, `tuples()` and `values()` decode
-  whole columns at a time instead of cell by cell, and timestamps and number-rendered integers no
-  longer round-trip through `BigInt`. On 100,000 rows × 7 columns in Node, `rows()` went from
-  223 ms to 85 ms, `tuples()` from 125 ms to 73 ms, and `values()` from 104 ms to 60 ms. The values
-  returned are unchanged.
-- **Faster adapters:** `@minnowdb/kysely` builds decoded rows (`resultDecoding`) without a property
-  definition per cell (20,000 × 5 decoded rows: 26 ms → 14 ms). `@minnowdb/export` quotes each
-  column name once per stream and skips per-cell allocations (100,000 × 6 NDJSON rows: 123 ms →
-  78 ms; CSV 85 ms → 70 ms). Output bytes are unchanged.
-- **Faster in-process database (`@minnowdb/core`):** `MinnowDatabase.open()` no longer sends each
-  call through a `MessageChannel`. Its client and owner talk over an in-process channel that copies
-  every message as `structuredClone` copies it (transferred buffers are still detached, and what
-  `structuredClone` refuses is refused); a `Proxy` is the one difference, copied where
-  `structuredClone` refuses it. Replies arrive in a later microtask, so calls still return promises
-  and a callback can never run inside the call that triggered it. A busy burst of messages gives
-  way to the event loop every 4 ms. All clients also copy request parameters with a faster copier,
-  and a prepared statement no longer receives its column list again on every run. In Node, a keyed
-  point read dropped from about 48 µs to 35 µs (29 µs prepared) and a 10,000-row insert from
-  10.5 ms to 7.2 ms; in Chromium, the point read went from 45 µs to 33 µs. Worker and multi-tab
-  clients still use a `MessagePort`. No API, protocol or stored-format change.
-- **Faster point reads (`@minnowdb/core`):** primary-key and secondary-index lookups, small `IN`
-  sets, bounded index ranges with `LIMIT`, and keyed `COUNT(*)` run on a synchronous fast path
-  when everything they need is already in memory, and fall back to the ordinary executor
-  otherwise. `LIKE` scans compare UTF-8 bytes instead of decoding each value to a string.
-- **Faster writes and spills (`@minnowdb/core`):** on IndexedDB, spill data goes through an
-  in-memory writeback cache (up to 4 MiB per store, charged to `memoryLimitBytes`) and reaches
-  IndexedDB in batches, so small and medium spills no longer pay one transaction per chunk. Bulk
-  updates, commit streaming to the write-ahead log, and page encoding are faster.
-- **Faster analytics (`@minnowdb/core`):** grouped aggregation, late materialization of columns a
-  filter rejects, and hash joins do less work per row.
-- **PostgreSQL 18 numeric fixes (`@minnowdb/core`):** `LOG(base, 'Infinity'::numeric)` returns
-  `Infinity` for every positive base, as PostgreSQL does, and `POWER` keeps its precision near the
-  1,000-digit `NUMERIC` scale limit. Constant expressions are evaluated by the same 1.0 code that
-  runs queries, so a folded constant and a computed value always agree.
-- **Smaller bundles (`@minnowdb/core`):** dead 0.x constant-evaluation, parser and schema paths are
-  gone and duplicated executor kernels and window code are shared; `@minnowdb/core/query` went
-  from 123.9 KiB to 93.0 KiB gzipped.
-- **In-process channel fixes (`@minnowdb/core`):** a message posted to an in-process port before
-  its `onmessage` is set now waits for it, as on a `MessagePort`; an own `"__proto__"` key in a
-  copied message stays a plain property; a detached buffer fails with `DataCloneError`, as in
-  `structuredClone`. A client that reconnects after a failover no longer keeps entries for prepared
-  statements of the old connection, which the new owner does not have.
-- **Benchmarks:** the Minnow driver in `/benchmarks` now runs its prepared queries through
-  `database.prepare()`, as the SQLite and DuckDB drivers already do.
-- **`MinnowClient` type corrected:** the exported `MinnowClient` interface declared a `live()`
-  method that no client has. It now declares `liveQuery(sql, params?, options?)`, which returns the
-  `NativeLiveStore` that `MinnowDatabase` and `MinnowDatabaseClient` actually return, and both
-  classes are checked against it. The `LiveQuery` type, which nothing returns, is deprecated.
-- **Docs:** the API reference and the DML guide now say that `upsert()`, `update()` and `delete()`
-  take the same columnar `{ columns }` input as `insert()`. The storage guide now says that
-  `deleteLegacyDatabase` takes no 0.x lock: close every tab still running a 0.x build before
-  calling it (during a rolling deploy, wait until the old build is gone). The architecture page now
-  says that in-process replies arrive in a microtask, with a 4 ms event-loop yield on long bursts.
-
-## 1.0.0-beta.1 — December 15, 2026
+## 1.0.0-beta.1 — December 16, 2026
 
 Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.1`,
 `@minnowdb/kysely@1.0.0-beta.1`, `@minnowdb/react@1.0.0-beta.1`,
@@ -80,6 +22,23 @@ Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` st
   concurrent reads across and within tabs, automatic failover with an on-disk exactly-once request
   ledger, and a single `memoryLimitBytes` governor (128 MiB default) with automatic disk spilling
   for sorts, joins, aggregates, and windows.
+- **Synchronous OLTP point reads, UTF-8 `LIKE`, and OLAP execution:** Primary-key and
+  secondary-index lookups, small `IN` sets, bounded index ranges with `LIMIT`, and keyed `COUNT(*)`
+  run on a synchronous fast path when everything they need is already in memory, and fall back to
+  the ordinary executor otherwise. `LIKE` scans compare UTF-8 bytes directly instead of decoding
+  each value to a string; grouped aggregation, late materialization of columns a filter rejects, and
+  hash joins do less work per row.
+- **In-process database transport & columnar result decoding:** `MinnowDatabase.open()` communicates
+  with its local owner over an in-process channel (replies arrive in a later microtask with a 4 ms
+  event-loop yield on long bursts; worker and multi-tab clients still use a `MessagePort`), and
+  prepared statements reuse committed column metadata across repeat executions. `Result.rows()`,
+  `tuples()`, and `values()` decode whole columns at a time without `BigInt` round-trips for safe
+  integers or timestamps, and `@minnowdb/kysely` (`resultDecoding`) and `@minnowdb/export`
+  (CSV/NDJSON streaming) use matching fast paths.
+- **Governed IndexedDB spill cache & streamlined writes:** On IndexedDB, spill data goes through a
+  governed in-memory writeback cache (up to 4 MiB per store, charged to `memoryLimitBytes`) and
+  reaches IndexedDB in batches, alongside streamlined bulk updates, WAL commit streaming, and page
+  encoding.
 - **Expanded PostgreSQL 18.3 SQL parity (336 supported matrix forms, 59 explicitly unsupported):**
   Added full `MERGE INTO`, `TRUNCATE TABLE`, `CREATE TABLE ... AS SELECT`, transactional DDL,
   `ALTER TABLE ... ALTER COLUMN`, keyless SQL `UPDATE`/`DELETE`, `VARCHAR(n)` length enforcement,
@@ -91,8 +50,9 @@ Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` st
   `nextval` / `currval` sequences (including `ALTER TABLE … ADD COLUMN` on empty tables; non-empty
   tables return `0A000`), consistent PostgreSQL lowercase folding for unquoted SQL identifiers
   across DDL and DML (quoted identifiers match exact case — double-quote mixed-case Schema DSL
-  identifiers in raw SQL), and PostgreSQL-verified math, text, cast, and temporal/timezone
-  functions.
+  identifiers in raw SQL), unified 1.0 constant evaluation, and PostgreSQL-verified math, text,
+  cast, and temporal/timezone functions (including PG 18 `LOG(base, 'Infinity'::numeric)` and
+  1,000-digit `POWER` precision).
 - **Stored-format reset & beta notice (breaking):** 1.0 starts a new stored-format chain. Opening a
   0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`)
   without mutating the 0.x store. During the 1.0 beta, the stored format may still change between

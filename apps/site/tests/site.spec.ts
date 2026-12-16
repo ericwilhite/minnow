@@ -389,10 +389,10 @@ benchmarkTest(
 
     // The first run compares the two durable Minnow stores with SQLite, without the result-memo
     // variants or secondary indexes changing what the storage engines themselves cost.
-    await expect(page.getByRole("checkbox", { name: /^Minnow\d+ KiB/ })).toBeChecked();
+    await expect(page.getByRole("checkbox", { name: /^Minnow\d+(?:\.\d+)? [KM]iB/ })).toBeChecked();
     await expect(page.getByRole("checkbox", { name: /Minnow \(OPFS\)/ })).toBeChecked();
     await expect(page.getByRole("checkbox", { name: /SQLite/ })).toBeChecked();
-    await expect(page.getByRole("checkbox", { name: /Minnow \(cached\)/ })).not.toBeChecked();
+    await expect(page.getByRole("checkbox", { name: /Minnow \(cached\)/ })).toHaveCount(0);
     await expect(page.getByRole("checkbox", { name: /PGlite/ })).not.toBeChecked();
     await expect(page.getByRole("button", { name: "Primary keys only" })).toHaveAttribute(
       "aria-pressed",
@@ -521,7 +521,7 @@ benchmarkTest(
 
     await page.goto("/benchmarks/");
     await page.getByRole("checkbox", { name: /DuckDB-Wasm/ }).check();
-    await page.getByRole("checkbox", { name: /^Minnow\d+ KiB/ }).uncheck();
+    await page.getByRole("checkbox", { name: /^Minnow\d+(?:\.\d+)? [KM]iB/ }).uncheck();
     await page.getByRole("checkbox", { name: /Minnow \(OPFS\)/ }).uncheck();
     await page.getByRole("checkbox", { name: /SQLite/ }).uncheck();
     await page.getByRole("checkbox", { name: /Writes/ }).uncheck();
