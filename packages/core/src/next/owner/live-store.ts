@@ -106,6 +106,7 @@ export class NativeLiveStore<R extends object = Row> {
   #resuming = false;
   #closing: Promise<void> | null = null;
   #idle: ReturnType<typeof setTimeout> | null = null;
+  #stopScheduled = false;
   #work: Promise<void> = Promise.resolve();
   #retained = 0;
   #unkeyedRowsBytes = 128;
@@ -232,6 +233,7 @@ export class NativeLiveStore<R extends object = Row> {
     });
     if (this.#idle !== null) clearTimeout(this.#idle);
     this.#idle = null;
+    this.#stopScheduled = false;
     this.#listeners++;
     try {
       this.#start();
@@ -245,10 +247,23 @@ export class NativeLiveStore<R extends object = Row> {
       if (!active) return;
       active = false;
       stop();
-      if (--this.#listeners === 0) this.#stop();
+      if (--this.#listeners === 0) this.#scheduleStop();
     };
   };
+  #scheduleStop(): void {
+    // Defer teardown by one microtask so synchronous unsubscribe+resubscribe cycles (such as
+    // React 18/19 StrictMode double-mount or fast list re-keying) reuse the active server
+    // subscription without cancelling and re-executing the query.
+    if (this.#stopScheduled || this.#closed) return;
+    this.#stopScheduled = true;
+    queueMicrotask(() => {
+      if (!this.#stopScheduled) return;
+      this.#stopScheduled = false;
+      if (!this.#closed && this.#listeners === 0 && this.#wait === null) this.#stop();
+    });
+  }
   #stop(): void {
+    this.#stopScheduled = false;
     if (this.#idle !== null) clearTimeout(this.#idle);
     this.#idle = null;
     this.#token++;

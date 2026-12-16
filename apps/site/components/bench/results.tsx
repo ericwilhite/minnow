@@ -8,6 +8,7 @@
  */
 import type {
   DatasetRecord,
+  DurabilityMode,
   EngineId,
   FeatureSuiteResult,
   LiveSuiteResult,
@@ -254,9 +255,11 @@ export function ReadResults({
 export function WriteResults({
   result,
   columns,
+  durability,
 }: {
   result: WriteSuiteResult;
   columns: readonly EngineChoice[];
+  durability?: DurabilityMode;
 }) {
   const shown = columns.filter((column) => result.engines.includes(column.engine));
   const batched = result.cases
@@ -272,7 +275,10 @@ export function WriteResults({
           ? `A write quicker than the clock is repeated across ${batched.toLocaleString("en-US")} of those tables inside one window and divided back down. `
           : ""}
         Only the engine&rsquo;s own call is timed — reshaping rows into the form each API wants is
-        the harness&rsquo;s cost, not the engine&rsquo;s.
+        the harness&rsquo;s cost, not the engine&rsquo;s.{" "}
+        {durability === "relaxed"
+          ? "Durability: Minnow ran in relaxed mode; PGlite flushes IDBFS strictly; SQLite OPFS uses its default synchronous mode; DuckDB commits with CHECKPOINT on OPFS (its browser syncFile() is a no-op)."
+          : "Durability: Minnow ran in strict mode (WAL flush per commit); PGlite flushes IDBFS strictly; SQLite OPFS uses its default synchronous mode; DuckDB commits with CHECKPOINT on OPFS (its browser syncFile() is a no-op)."}
       </p>
       <Coverage result={result} />
       {WORKLOADS.map((workload) => (

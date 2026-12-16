@@ -122,4 +122,43 @@ describe("live query scheduling latency and unkeyed suppression", () => {
     }
     expect(active.h.governor.usedBytes).toBe(0);
   });
+
+  it("reuses the active server subscription across synchronous unsubscribe + resubscribe (StrictMode double-mount)", async () => {
+    const active = await setup();
+    const { client } = active;
+    try {
+      await client.query("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)");
+      await client.query("INSERT INTO items VALUES (1, 'a')");
+
+      let subscribeCalls = 0;
+      const origSubscribe = client.subscribeLive.bind(client);
+      client.subscribeLive = (...args) => {
+        subscribeCalls += 1;
+        return origSubscribe(...args);
+      };
+      const store = new NativeLiveStore<{ id: number; label: string }>(
+        client,
+        "SELECT id, label FROM items ORDER BY id",
+        [],
+        { key: "id", table: "items" },
+      );
+      let stop2: (() => void) | null = null;
+      try {
+        const stop1 = store.subscribe(() => undefined);
+        // Simulate React StrictMode synchronous unmount -> remount inside the same turn.
+        stop1();
+        stop2 = store.subscribe(() => undefined);
+        await until(() => store.getSnapshot().status === "ready");
+        expect(subscribeCalls).toBe(1);
+        expect(store.getSnapshot().rows).toEqual([{ id: 1, label: "a" }]);
+      } finally {
+        stop2?.();
+        await store.close();
+        client.subscribeLive = origSubscribe;
+      }
+    } finally {
+      await active.close();
+    }
+    expect(active.h.governor.usedBytes).toBe(0);
+  });
 });

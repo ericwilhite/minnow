@@ -13,7 +13,13 @@ import {
 import { createRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { useLiveQuery, useLiveSelector, type LiveExternalStore } from "./index.js";
+import {
+  useLiveQuery,
+  useLiveSelector,
+  useSuspenseLiveQuery,
+  type LiveExternalStore,
+  type RefreshableLiveExternalStore,
+} from "./index.js";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -24,7 +30,8 @@ interface Row {
 
 type Snapshot =
   | { readonly status: "loading"; readonly rows: readonly Row[] }
-  | { readonly status: "ready"; readonly rows: readonly Row[]; readonly version: number };
+  | { readonly status: "ready"; readonly rows: readonly Row[]; readonly version: number }
+  | { readonly status: "error"; readonly rows: readonly Row[]; readonly error: unknown };
 
 function createTestStore(initial: Snapshot): LiveExternalStore<Snapshot> & {
   publish(next: Snapshot): void;
@@ -411,5 +418,101 @@ describe("React hooks correctness and concurrent-mode invariants", () => {
 
     expect(renderToString(createElement(View))).toBe("<span>count:2</span>");
     expect(subscribe).not.toHaveBeenCalled();
+  });
+
+  it("never re-suspends a mounted useSuspenseLiveQuery on reconnect, failover, or refresh()", async () => {
+    let snapshot: Snapshot = { status: "loading", rows: [] };
+    const listeners = new Set<() => void>();
+    const waiting: Array<() => void> = [];
+    let fallbackRenders = 0;
+
+    const store: RefreshableLiveExternalStore<Snapshot> = {
+      getSnapshot: () => snapshot,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      refresh: () =>
+        snapshot.status === "ready"
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => {
+              waiting.push(resolve);
+            }),
+    };
+
+    const emit = (next: Snapshot): void => {
+      snapshot = next;
+      for (const listener of [...listeners]) listener();
+      if (next.status === "ready") {
+        for (const resolve of waiting.splice(0)) resolve();
+      }
+    };
+
+    function Fallback(): ReactElement {
+      fallbackRenders += 1;
+      return createElement("span", null, "fallback");
+    }
+
+    function View(): ReactElement {
+      const current = useSuspenseLiveQuery(store);
+      return createElement("span", null, `row:${current.rows[0]?.label ?? "empty"}`);
+    }
+
+    const { root, container } = mount(
+      createElement(Suspense, { fallback: createElement(Fallback) }, createElement(View)),
+    );
+    try {
+      expect(container.textContent).toBe("fallback");
+      expect(fallbackRenders).toBe(1);
+
+      await act(async () => {
+        emit({ status: "ready", rows: [{ id: 1, label: "initial" }], version: 1 });
+      });
+      expect(container.textContent).toBe("row:initial");
+      const fallbacksAfterInitial = fallbackRenders;
+
+      // Simulate owner failover / reconnect / store.refresh() transitioning back to loading.
+      await act(async () => {
+        emit({ status: "loading", rows: [{ id: 1, label: "initial" }] });
+      });
+      expect(container.textContent).toBe("row:initial");
+      expect(fallbackRenders).toBe(fallbacksAfterInitial);
+
+      // Reconnect settles with updated rows seamlessly.
+      await act(async () => {
+        emit({ status: "ready", rows: [{ id: 1, label: "reconnected" }], version: 2 });
+      });
+      expect(container.textContent).toBe("row:reconnected");
+      expect(fallbackRenders).toBe(fallbacksAfterInitial);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("does not retain an error snapshot for staleWhileRevalidate when switching stores", () => {
+    const erroredStore = createTestStore({
+      status: "error",
+      rows: [],
+      error: new Error("boom"),
+    });
+    const coldStore = createTestStore({ status: "loading", rows: [] });
+
+    function View({ store }: { readonly store: LiveExternalStore<Snapshot> }): ReactElement {
+      const snap = useLiveQuery(store, { staleWhileRevalidate: true });
+      return createElement("span", null, snap.status);
+    }
+
+    const { root, container } = mount(createElement(View, { store: erroredStore }));
+    try {
+      expect(container.textContent).toBe("error");
+      act(() => root.render(createElement(View, { store: coldStore })));
+      expect(container.textContent).toBe("loading");
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
   });
 });

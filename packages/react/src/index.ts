@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useReducer, useRef, useSyncExternalStore } from "react";
 
 /** The framework-neutral contract implemented by Minnow live and keyed queries. */
 export interface LiveExternalStore<out TSnapshot> {
@@ -87,28 +87,36 @@ function readLiveQuery<TSnapshot>(
   suspense: boolean,
   staleWhileRevalidate: boolean,
 ): TSnapshot {
-  const previous = useRef<TSnapshot | undefined>(undefined);
+  const previousReady = useRef<TSnapshot | undefined>(undefined);
+  const settledForQuery = useRef<{
+    query: LiveExternalStore<TSnapshot>;
+    snapshot: TSnapshot;
+  } | null>(null);
+  const [, forceErrorRender] = useReducer((count: number) => count + 1, 0);
   const bound = bindStore(query);
   const snapshot = useSyncExternalStore(bound.subscribe, bound.getSnapshot, bound.getSnapshot);
   const status = (snapshot as StatusSnapshot | null)?.status;
-  const committedSettled = staleWhileRevalidate && status !== "loading" ? snapshot : undefined;
+  const committedReady = status === "ready" ? snapshot : undefined;
 
-  // Record the last settled snapshot only on commit so abandoned concurrent renders never poison
-  // `staleWhileRevalidate`, and skip effect churn completely when `staleWhileRevalidate` is off.
+  // Record the last ready snapshot only on commit so abandoned concurrent renders never poison
+  // `staleWhileRevalidate` or mounted-Suspense preservation, and never retain an `"error"` snapshot
+  // as the stale value when switching queries.
   useEffect(() => {
-    if (committedSettled !== undefined) {
-      previous.current = committedSettled;
+    if (committedReady !== undefined) {
+      if (staleWhileRevalidate) {
+        previousReady.current = committedReady;
+      }
+      if (suspense) {
+        settledForQuery.current = { query, snapshot: committedReady };
+      }
     } else if (!staleWhileRevalidate) {
-      previous.current = undefined;
+      previousReady.current = undefined;
     }
-  }, [staleWhileRevalidate, committedSettled]);
+  }, [query, suspense, staleWhileRevalidate, committedReady]);
 
   if (status !== "loading") {
     refreshErrors.delete(query);
     return snapshot;
-  }
-  if (staleWhileRevalidate && previous.current !== undefined) {
-    return previous.current;
   }
   if (suspense) {
     if (refreshErrors.has(query)) {
@@ -128,6 +136,31 @@ function readLiveQuery<TSnapshot>(
       // instead of re-suspending in an infinite render loop (e.g. after db.close()/store.close()).
       throw error;
     }
+    // Suspense applies only while the query has never produced a settled ready snapshot: on
+    // reconnect, owner failover, or `store.refresh()`, keep the mounted ready snapshot visible
+    // instead of unmounting content into the fallback. If the store was closed, the background
+    // `refreshOnce()` rejection records `refreshErrors` and triggers a re-render so ErrorBoundary
+    // catches it cleanly.
+    const mountedReady = settledForQuery.current;
+    if (mountedReady !== null && mountedReady.query === query) {
+      const refresh = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
+      if (typeof refresh === "function") {
+        try {
+          void refreshOnce(query as RefreshableLiveExternalStore<unknown>).catch(() => {
+            if (refreshErrors.has(query)) {
+              forceErrorRender();
+            }
+          });
+        } catch (error: unknown) {
+          refreshErrors.set(query, error);
+          throw error;
+        }
+      }
+      return mountedReady.snapshot;
+    }
+    if (staleWhileRevalidate && previousReady.current !== undefined) {
+      return previousReady.current;
+    }
     const refresh = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
     if (typeof refresh !== "function") {
       throw new TypeError("A suspense live query must provide refresh()");
@@ -135,6 +168,9 @@ function readLiveQuery<TSnapshot>(
     // React Suspense consumes the thrown promise and retries this component when it settles.
     // eslint-disable-next-line @typescript-eslint/only-throw-error
     throw refreshOnce(query as RefreshableLiveExternalStore<unknown>);
+  }
+  if (staleWhileRevalidate && previousReady.current !== undefined) {
+    return previousReady.current;
   }
   return snapshot;
 }

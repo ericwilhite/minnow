@@ -24,6 +24,9 @@ name: CI
 on:
   push:
     branches: [main]
+  # When GitHub Merge Queue is enabled on main, every queued merge candidate runs the full main
+  # gate before landing so main can never go red from PR-vs-main parity gaps.
+  merge_group:
   # The PR lane, drafts included. `edited` covers retargeting; `labeled`/`unlabeled` lets a
   # reviewer add `full-ci` or `release` to escalate a PR immediately.
   pull_request:

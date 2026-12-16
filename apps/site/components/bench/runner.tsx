@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   DatasetRecord,
+  DurabilityMode,
   EngineId,
   FeatureSuiteResult,
   LiveSuiteResult,
@@ -61,6 +62,7 @@ export function BenchRunner() {
   const [scale, setScale] = useState(DEFAULT_SCALE);
   const [secondaryIndexes, setSecondaryIndexes] =
     useState<SecondaryIndexMode>(DEFAULT_SECONDARY_INDEXES);
+  const [durability, setDurability] = useState<DurabilityMode>("strict");
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [results, setResults] = useState<Results>({});
 
@@ -113,7 +115,7 @@ export function BenchRunner() {
             scale,
             compression: "gzip",
             targetBlockBytes: 1_048_576,
-            durability: "relaxed",
+            durability,
             secondaryIndexes,
             engines,
           },
@@ -192,7 +194,7 @@ export function BenchRunner() {
       const message = error instanceof Error ? error.message : String(error);
       setPhase(message.includes("cancelled") ? { kind: "idle" } : { kind: "failed", message });
     }
-  }, [columns, suites, scale, secondaryIndexes]);
+  }, [columns, suites, scale, secondaryIndexes, durability]);
 
   const cancel = useCallback(() => {
     const id = running.current;
@@ -318,6 +320,31 @@ export function BenchRunner() {
               </button>
             ))}
           </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {(
+              [
+                { id: "strict", label: "Strict durability" },
+                { id: "relaxed", label: "Relaxed durability" },
+              ] as const
+            ).map((choice) => (
+              <button
+                key={choice.id}
+                type="button"
+                aria-pressed={choice.id === durability}
+                disabled={busy || !needsDataset}
+                onClick={() => {
+                  setDurability(choice.id);
+                }}
+                className={
+                  choice.id === durability
+                    ? "rounded-md border border-fd-primary bg-fd-primary/10 px-2 py-1 text-sm font-medium text-fd-primary"
+                    : "rounded-md border border-fd-border px-2 py-1 text-sm hover:bg-fd-accent disabled:opacity-50"
+                }
+              >
+                {choice.label}
+              </button>
+            ))}
+          </div>
           {needsDataset ? (
             <p className="mt-2 text-xs text-fd-muted-foreground">
               {formatRows(SCALES.find((c) => c.scale === scale)?.rows ?? 0)} rows across 50 tables,
@@ -360,7 +387,13 @@ export function BenchRunner() {
         </p>
       ) : null}
 
-      {results.write ? <WriteResults result={results.write} columns={chosen} /> : null}
+      {results.write ? (
+        <WriteResults
+          result={results.write}
+          columns={chosen}
+          {...(results.dataset === undefined ? {} : { durability: results.dataset.durability })}
+        />
+      ) : null}
       {results.reference ? <ReadResults result={results.reference} columns={chosen} /> : null}
       {results.live ? <LiveResults result={results.live} columns={chosen} /> : null}
       {results.dataset ? <StorageResults record={results.dataset} /> : null}
