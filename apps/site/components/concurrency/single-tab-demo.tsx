@@ -142,9 +142,11 @@ export function ConcurrencyDemo() {
     setLiveUpdates(0);
     liveCountRef.current = 0;
 
+    const isMounted = (): boolean => mountedRef.current;
+
     try {
       await teardown();
-      if (!mountedRef.current) return;
+      if (!isMounted()) return;
 
       const makeClient = (id: ClientInfo["id"]) =>
         connectTrackedMinnowClient({
@@ -160,12 +162,12 @@ export function ConcurrencyDemo() {
         });
 
       const writerA = await makeClient("writer-a");
-      if (!mountedRef.current) {
+      if (!isMounted()) {
         await writerA.close().catch(() => undefined);
         return;
       }
       await writerA.client.ready();
-      if (!mountedRef.current) {
+      if (!isMounted()) {
         await writerA.close().catch(() => undefined);
         return;
       }
@@ -176,7 +178,7 @@ export function ConcurrencyDemo() {
       let reader: TrackedMinnowClient;
       if (brokerActive) {
         [writerB, reader] = await Promise.all([makeClient("writer-b"), makeClient("reader")]);
-        if (!mountedRef.current) {
+        if (!isMounted()) {
           await Promise.all([
             writerA.close().catch(() => undefined),
             writerB.close().catch(() => undefined),
@@ -192,7 +194,7 @@ export function ConcurrencyDemo() {
         updateClientMeta("writer-b", { status: "ready", hostingOwner: false, ownerBoots: 0 });
         updateClientMeta("reader", { status: "ready", hostingOwner: false, ownerBoots: 0 });
       }
-      if (!mountedRef.current) {
+      if (!isMounted()) {
         await Promise.all(
           [...new Set([writerA, writerB, reader])].map((h) => h.close().catch(() => undefined)),
         );
