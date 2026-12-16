@@ -342,10 +342,135 @@ class TemporalExtract implements Compiled {
     const active = rowsIn(rows);
     const count = countIn(rows, batch.length);
     const inputType = this.input.type;
+    const constField = fieldV.form === "constant";
+    if (constField && !isValidSlot(fieldV, 0)) {
+      this.#output.length = batch.length;
+      return this.#output;
+    }
+    // PostgreSQL STRICT semantics: parse the constant unit lazily only once at least one active
+    // row has a non-NULL input, so all-NULL inputs return NULL instead of throwing unit errors.
+    let constUnit: TemporalField | null = null;
+    if (constField) {
+      let hasNonNullInput = false;
+      if (inputV.form === "constant") {
+        hasNonNullInput = count > 0 && isValidSlot(inputV, 0);
+      } else if (inputV.validity === null) {
+        hasNonNullInput = count > 0;
+      } else {
+        const iv = inputV.validity;
+        for (let k = 0; k < count; k++) {
+          const row = rows === null ? k : (active[k] ?? 0);
+          if ((((iv[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0) {
+            hasNonNullInput = true;
+            break;
+          }
+        }
+      }
+      if (!hasNonNullInput) {
+        this.#output.length = batch.length;
+        return this.#output;
+      }
+      constUnit = parseExtractField(fd, 0, inputType);
+    }
+
+    // Fast allocation-free integer path for common calendar extractions over finite safe timestamps/dates.
+    if (
+      constUnit !== null &&
+      (constUnit === "year" ||
+        constUnit === "month" ||
+        constUnit === "day" ||
+        constUnit === "quarter" ||
+        constUnit === "dow" ||
+        constUnit === "isodow") &&
+      inputV.form === "flat" &&
+      ((id.layout === "int64" && id.values.repr === "safe" && inputType.kind !== "time") ||
+        (id.layout === "i32" && inputType.kind === "date"))
+    ) {
+      const validity = inputV.validity;
+      const outValidity = this.#validity;
+      const floats = this.#floats;
+      const limbs = this.#limbs;
+      const scales = this.#scales;
+      const specials = this.#specials;
+      const isDate = id.layout === "i32";
+      const safeVals = isDate ? id.values : (id.values as { readonly values: Float64Array }).values;
+      const dense = rows === null && validity === null;
+      let slow = false;
+      for (let k = 0; k < count; k++) {
+        const row = dense ? k : (active[k] ?? 0);
+        if (!dense && validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0)
+          continue;
+        let days: number;
+        if (isDate) {
+          const raw = safeVals[row] ?? 0;
+          if (raw === DATE_POS_INFINITY || raw === DATE_NEG_INFINITY) {
+            slow = true;
+            break;
+          }
+          days = raw;
+        } else {
+          const raw = safeVals[row] ?? 0;
+          // Stay well within safe JS integer range (|raw| <= 8e15 µs covers ~253 years around 2000).
+          if (raw > 8_000_000_000_000_000 || raw < -8_000_000_000_000_000) {
+            slow = true;
+            break;
+          }
+          days = Math.floor(raw / 86_400_000_000);
+        }
+        let n: number;
+        if (constUnit === "dow") {
+          n = (((days + 6) % 7) + 7) % 7;
+        } else if (constUnit === "isodow") {
+          const d = (((days + 6) % 7) + 7) % 7;
+          n = d === 0 ? 7 : d;
+        } else {
+          const z = days + PG_EPOCH_UNIX_DAYS + 719_468;
+          const era = Math.floor(z / 146_097);
+          const doe = z - era * 146_097;
+          const yoe = Math.floor(
+            (doe - Math.floor(doe / 1460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) /
+              365,
+          );
+          const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+          const mp = Math.floor((5 * doy + 2) / 153);
+          const month = mp < 10 ? mp + 3 : mp - 9;
+          if (constUnit === "month") {
+            n = month;
+          } else if (constUnit === "year") {
+            const astroYear = yoe + era * 400 + (month <= 2 ? 1 : 0);
+            n = astroYear <= 0 ? astroYear - 1 : astroYear;
+          } else if (constUnit === "day") {
+            n = doy - Math.floor((153 * mp + 2) / 5) + 1;
+          } else {
+            n = Math.floor((month - 1) / 3) + 1;
+          }
+        }
+        if (floats !== null) {
+          floats[row] = n;
+        } else if (limbs !== null && scales !== null && specials !== null) {
+          const o = row * 4;
+          const ext = n < 0 ? 0xffff_ffff : 0;
+          limbs[o] = n >>> 0;
+          limbs[o + 1] = ext;
+          limbs[o + 2] = ext;
+          limbs[o + 3] = ext;
+          scales[row] = 0;
+          specials[row] = 0;
+        }
+        outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
+      }
+      if (!slow) {
+        this.#output.length = batch.length;
+        return this.#output;
+      }
+      this.#validity.fill(0);
+      if (this.#specials !== null) this.#specials.fill(0);
+    }
+
     for (let k = 0; k < count; k++) {
       const row = active[k] ?? 0;
       if (!isValidSlot(fieldV, row) || !isValidSlot(inputV, row)) continue;
-      const unit = parseExtractField(fd, slotIndex(fieldV, row), inputType);
+      const unit = constUnit ?? parseExtractField(fd, slotIndex(fieldV, row), inputType);
       const ii = slotIndex(inputV, row);
       const rawDays = id.layout === "i32" ? (id.values[ii] ?? 0) : 0;
       const rawMicros = id.layout === "int64" ? int64At(id.values, ii) : 0n;

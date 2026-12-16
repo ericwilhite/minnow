@@ -10,6 +10,7 @@ import { coefficientAt } from "../kernels/numeric.js";
 const F64: PhysicalType = { kind: "float64" };
 const INTEGER: PhysicalType = { kind: "decimal", precision: null, scale: null };
 const METADATA = 8 * OBJECT_OVERHEAD_BYTES;
+const SCRATCH = 384 * 1024 + 4 * OBJECT_OVERHEAD_BYTES;
 export class StateRow {
   readonly columns: FlatVector[] = [];
   #bytes = 0;
@@ -20,10 +21,14 @@ export class StateRow {
     readonly measuring = false,
   ) {
     // Before snapshot code inspects/converts a coefficient: bounded BigInt/encoding scratch.
-    this.#take(384 * 1024 + 4 * OBJECT_OVERHEAD_BYTES, true);
+    this.#take(SCRATCH, true);
   }
   get byteLength(): number {
     return this.#wanted;
+  }
+  /** Payload bytes excluding the fixed BigInt/encoding scratch allowance. */
+  get payloadBytes(): number {
+    return Math.max(0, this.#wanted - SCRATCH);
   }
   #take(bytes: number, scratch = false): void {
     this.#wanted += bytes;

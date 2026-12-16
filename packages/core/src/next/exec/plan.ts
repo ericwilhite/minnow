@@ -6080,8 +6080,27 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           overCap &&
           !(fallback !== null && aggregatePlanners.size === 0) &&
           (yield* readValue(runtime.retryResidentSources(sources)))
-        )
+        ) {
+          // Retaining resident memory sources drops the publication envelope; retry full batches
+          // before staying on single-row fallback (if full batches still exceed cap, singleRows
+          // is re-enabled on the next iteration and retryResidentSources returns false).
+          singleRows = false;
           continue;
+        }
+        // Opportunistically retain unretained memory segments even when the initial minimum
+        // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
+        // growth headroom for joins and aggregates immediately after bulk loads, without
+        // waiting on credit (`wait = false`, `tryAdmit` only).
+        if (!overCap && plan.root.op !== "modify") {
+          const unretained = sources.filter(
+            (source) => bounds.get(source.id)?.unretainedMemory === true,
+          );
+          if (
+            unretained.length > 0 &&
+            (yield* readValue(runtime.retryResidentSources(unretained, false)))
+          )
+            continue;
+        }
         break;
       }
       // The optional recipe must fit what admission can ever grant this statement

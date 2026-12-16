@@ -389,6 +389,7 @@ class MemorySegmentImpl implements MemorySegment {
   #reads: MemoryReads | null = null;
   #retained: readonly MemoryColumn[] | null = null;
   #retainedChunk = -1;
+  #retainedAll: ReadonlyArray<readonly MemoryColumn[]> | null = null;
 
   /** Borrows `chunk` (giving back the one it borrowed before) until the borrow ends or the
    * snapshot is released, which then ends it (`SnapshotImpl.noteBorrow`). */
@@ -400,7 +401,7 @@ class MemorySegmentImpl implements MemorySegment {
 
   /** It holds a borrow or a retained chunk now. */
   get borrowing(): boolean {
-    return this.borrowed >= 0 || this.#retained !== null;
+    return this.borrowed >= 0 || this.#retained !== null || this.#retainedAll !== null;
   }
 
   /** Ends its retained chunk and its borrow (the snapshot is released). */
@@ -419,18 +420,30 @@ class MemorySegmentImpl implements MemorySegment {
       : this.memtable.columns.findIndex((column) => column.id === columnId);
   }
 
-  /** One existing owner-charged chunk. Never captures a flat view across append growth. */
+  /** One or all existing owner-charged chunks. Never captures a flat view across append growth. */
   retainResident(chunk?: number): (() => void) | null {
-    const index = chunk ?? 0;
     if (
       this.rowCount < 1 ||
-      (chunk === undefined && this.rowCount > MEMORY_CHUNK_ROWS) ||
-      !Number.isSafeInteger(index) ||
-      index < 0 ||
-      index * MEMORY_CHUNK_ROWS >= this.rowCount ||
       this.memtable.published !== null ||
-      this.#retained
+      this.#retained !== null ||
+      this.#retainedAll !== null
     )
+      return null;
+    if (chunk === undefined && this.rowCount > MEMORY_CHUNK_ROWS) {
+      const chunkCount = Math.ceil(this.rowCount / MEMORY_CHUNK_ROWS);
+      const all = new Array<readonly MemoryColumn[]>(chunkCount);
+      for (let c = 0; c < chunkCount; c++) {
+        all[c] = this.memtable.chunks.map((list) => need(list[c]));
+      }
+      for (let c = 0; c < chunkCount; c++) {
+        this.memtable.borrow(c, -1);
+      }
+      this.view.snapshot.noteBorrow(this);
+      this.#retainedAll = all;
+      return () => this.releaseResident();
+    }
+    const index = chunk ?? 0;
+    if (!Number.isSafeInteger(index) || index < 0 || index * MEMORY_CHUNK_ROWS >= this.rowCount)
       return null;
     const columns = this.memtable.chunks.map((list) => need(list[index]));
     this.#borrow(index);
@@ -439,6 +452,18 @@ class MemorySegmentImpl implements MemorySegment {
     return () => this.releaseResident();
   }
   releaseResident(): void {
+    if (this.#retainedAll !== null) {
+      const count = this.#retainedAll.length;
+      this.#retainedAll = null;
+      this.#reads?.invalidateHints();
+      for (let c = 0; c < count; c++) this.memtable.unborrow(c);
+      if (this.borrowed >= 0) {
+        this.memtable.unborrow(this.borrowed);
+        this.borrowed = -1;
+      }
+      this.view.snapshot.dropBorrow(this);
+      return;
+    }
     if (this.#retained === null) return;
     this.#retained = null;
     this.#retainedChunk = -1;
@@ -462,7 +487,10 @@ class MemorySegmentImpl implements MemorySegment {
       // Staged replay must remain lazy at open. The group's validated ID list, not
       // the current catalog used to construct its wrapper, owns physical membership.
       publishedMissing: (id) => missingScalar(need(this.view.column(id))),
-      retained: (chunk) => chunk === this.#retainedChunk && this.#retained !== null,
+      retained: (chunk) =>
+        this.#retainedAll !== null
+          ? chunk >= 0 && chunk < this.#retainedAll.length
+          : chunk === this.#retainedChunk && this.#retained !== null,
       ...(this.memtable.schemaVersion === this.view.schemaVersion
         ? {}
         : {
@@ -470,14 +498,19 @@ class MemorySegmentImpl implements MemorySegment {
               this.#storedIndex(id) >= 0 ? null : missingScalar(need(this.view.column(id))),
           }),
       resident: (columnId, chunk) => {
+        const storedIndex = this.#storedIndex(columnId);
         const retained =
-          chunk === this.#retainedChunk ? this.#retained?.[this.#storedIndex(columnId)] : undefined;
+          this.#retainedAll !== null
+            ? this.#retainedAll[chunk]?.[storedIndex]
+            : chunk === this.#retainedChunk
+              ? this.#retained?.[storedIndex]
+              : undefined;
         if (retained)
           return retained.view(
             Math.min(MEMORY_CHUNK_ROWS, this.rowCount - chunk * MEMORY_CHUNK_ROWS),
           );
         if (this.memtable.published !== null) return null;
-        const stored = this.memtable.chunks[this.#storedIndex(columnId)]?.[chunk];
+        const stored = this.memtable.chunks[storedIndex]?.[chunk];
         if (stored === undefined) throw new RangeError("A memtable chunk is missing");
         return stored.view(Math.min(MEMORY_CHUNK_ROWS, this.rowCount - chunk * MEMORY_CHUNK_ROWS));
       },
@@ -929,9 +962,26 @@ export class TableSnapshotImpl implements TableSnapshot {
         ? this.tableView.memtables[0]
         : undefined;
     if (memtable === undefined) return wholeRecipeBytes(this.columns.length);
-    return memtable.published !== null
-      ? PUBLISHED_RECIPE_BYTES
-      : wholeRecipeBytes(memtable.columns.length);
+    if (memtable.published !== null) return PUBLISHED_RECIPE_BYTES;
+    const rows = memtable.visibleRows(this.snapshot.bound);
+    const chunks = Math.ceil(rows / MEMORY_CHUNK_ROWS);
+    return (
+      wholeRecipeBytes(memtable.columns.length) +
+      (chunks > 1 ? chunks * (64 + memtable.columns.length * 16) : 0)
+    );
+  }
+
+  residentRecipeBytes(): number {
+    this.snapshot.checkRead();
+    let memory = 0;
+    for (const memtable of this.tableView.memtables) {
+      const rows = memtable.visibleRows(this.snapshot.bound);
+      if (rows <= 0) continue;
+      const chunks = Math.ceil(rows / MEMORY_CHUNK_ROWS);
+      const colCount = memtable.columns.length;
+      memory += 1024 + colCount * 16 + (chunks > 1 ? chunks * (64 + colCount * 16) : 0);
+    }
+    return memory === 0 ? 0 : 8192 + memory;
   }
 
   /** The table's segment wrappers, reusing those built one at a time (`segmentAt`). */
@@ -986,7 +1036,11 @@ export class TableSnapshotImpl implements TableSnapshot {
       if (target instanceof MemorySegmentImpl) memory = 1024 + target.memtable.columns.length * 16;
     } else
       for (const segment of memories)
-        if (segment.rowCount > 0) memory += 1024 + this.columns.length * 16;
+        if (segment.rowCount > 0) {
+          const chunks = Math.ceil(segment.rowCount / MEMORY_CHUNK_ROWS);
+          const colCount = segment.memtable.columns.length;
+          memory += 1024 + colCount * 16 + (chunks > 1 ? chunks * (64 + colCount * 16) : 0);
+        }
     if (memory === 0 || (total !== 1 && options === undefined)) return null;
     // A source may contain stored groups and several small native tails. Retain
     // only each tail's existing single chunk, all still charged to the write owner.

@@ -157,6 +157,8 @@ export interface ReadBound {
    * largest value) for every other operator's envelope.
    */
   readonly stepCovered?: true;
+  /** True when sizing encountered an unretained memory segment and reserved its publication envelope. */
+  readonly unretainedMemory?: true;
 }
 
 /** A sizing pass cannot grow or hold a partial reservation while awaiting a bigger one. */
@@ -479,6 +481,7 @@ export function boundSource(
         : undefined;
     const visits =
       listed === undefined ? (lazy.segmentCount ?? table.segments.length) : listed.length;
+    let unretainedMemory = false;
     for (let at = 0; at < visits; at++) {
       signal.throwIfAborted();
       if (remaining === 0) break;
@@ -613,6 +616,7 @@ export function boundSource(
               grant.close();
             }
             if (!retry) {
+              if (resident > 0) unretainedMemory = true;
               // B5's union of all measured prefixes bounds a short complete source,
               // including shifted starts. A LIMIT covering only part of the physical
               // source cannot certify that union: retain the byte-target floor there.
@@ -1275,6 +1279,7 @@ export function boundSource(
       ...(domain === undefined ? {} : { domain }),
       ...(safeFloatMask !== 0 ? { safeFloatMask } : {}),
       ...(source.selectedRow === true ? { stepCovered: true as const } : {}),
+      ...(unretainedMemory ? { unretainedMemory: true as const } : {}),
     };
   }
 }

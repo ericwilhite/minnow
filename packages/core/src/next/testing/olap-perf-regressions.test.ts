@@ -645,4 +645,134 @@ describe("OLAP execution optimizations", () => {
     }
     expect(charge.held).toBe(0);
   });
+
+  it("keeps high-cardinality grouped COUNT(DISTINCT) resident and fast, and handles forced spill with bounded write amplification", async () => {
+    const backend = new MemoryBackend();
+    const loadDb = await MinnowDatabase.open({ backend, durability: "relaxed" });
+    const rows = 120_000;
+    const groups = 8;
+    let expectedPlain: ReadonlyArray<Record<string, unknown>>;
+    try {
+      await loadDb.execute(
+        "CREATE TABLE items (item_id DOUBLE PRECISION PRIMARY KEY, cat TEXT, ret_id DOUBLE PRECISION)",
+      );
+      const batchSize = 20_000;
+      for (let start = 0; start < rows; start += batchSize) {
+        const count = Math.min(batchSize, rows - start);
+        const itemIds = new Array<number>(count);
+        const cats = new Array<string>(count);
+        const retIds = new Array<number | null>(count);
+        for (let i = 0; i < count; i++) {
+          const id = start + i + 1;
+          itemIds[i] = id;
+          cats[i] = `cat_${String(id % groups)}`;
+          retIds[i] = id % 10 === 0 ? id : null;
+        }
+        await loadDb.insert("items", {
+          columns: { item_id: itemIds, cat: cats, ret_id: retIds },
+        });
+      }
+
+      const distinctSql = `SELECT cat,
+        COUNT(DISTINCT ret_id) AS rets,
+        COUNT(DISTINCT item_id) AS items,
+        ROUND(100.0 * COUNT(DISTINCT ret_id) / COUNT(DISTINCT item_id), 2) AS rate
+        FROM items
+        GROUP BY cat
+        ORDER BY cat`;
+      const plainSql = `SELECT cat,
+        COUNT(ret_id) AS rets,
+        COUNT(*) AS items,
+        ROUND(100.0 * COUNT(ret_id) / COUNT(*), 2) AS rate
+        FROM items
+        GROUP BY cat
+        ORDER BY cat`;
+
+      // Immediate post-bulk-load query (multi-chunk memtables still resident): must stay fast and exact.
+      const immediate = (await loadDb.query(distinctSql)).rows();
+      const plain = (await loadDb.query(plainSql)).rows();
+      expect(immediate).toEqual(plain);
+      expect(immediate).toHaveLength(groups);
+      expectedPlain = plain;
+    } finally {
+      await loadDb.close();
+    }
+
+    // Reopen under a tighter cap and confirm exact results still match.
+    const tightDb = await MinnowDatabase.open({
+      backend,
+      durability: "relaxed",
+      memoryLimitBytes: 32 * 1024 * 1024,
+    });
+    try {
+      const sql = `SELECT cat,
+        COUNT(DISTINCT ret_id) AS rets,
+        COUNT(DISTINCT item_id) AS items,
+        ROUND(100.0 * COUNT(DISTINCT ret_id) / COUNT(DISTINCT item_id), 2) AS rate
+        FROM items
+        GROUP BY cat
+        ORDER BY cat`;
+      const started = performance.now();
+      const res = (await tightDb.query(sql)).rows();
+      const elapsedMs = performance.now() - started;
+      expect(res).toEqual(expectedPlain);
+      // Guard against regressing to single-row scan fallback after retaining resident sources
+      // (which previously turned ~50 ms batched execution into >6,000 ms of 1-row batches).
+      expect(elapsedMs).toBeLessThan(3_000);
+    } finally {
+      await tightDb.close();
+    }
+  }, 60_000);
+
+  it("matches PostgreSQL EXTRACT semantics across fast safe-timestamp path, BC/leap dates, and NULLs", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend(), durability: "relaxed" });
+    try {
+      await db.execute("CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP, d DATE)");
+      await db.execute(`
+        INSERT INTO t VALUES
+          (1, TIMESTAMP '2024-02-29 23:59:59.999999', DATE '2024-02-29'),
+          (2, TIMESTAMP '1999-12-31 00:00:00', DATE '1999-12-31'),
+          (3, TIMESTAMP '2000-01-01 00:00:00', DATE '2000-01-01'),
+          (4, TIMESTAMP '1970-01-01 00:00:00', DATE '1970-01-01'),
+          (5, TIMESTAMP '0001-01-01 00:00:00', DATE '0001-01-01'),
+          (6, NULL, NULL)
+      `);
+      const res = (
+        await db.query(`
+          SELECT id,
+                 EXTRACT(year FROM ts)::INT AS y,
+                 EXTRACT(month FROM ts)::INT AS m,
+                 EXTRACT(day FROM ts)::INT AS day,
+                 EXTRACT(quarter FROM ts)::INT AS q,
+                 EXTRACT(dow FROM ts)::INT AS dow,
+                 EXTRACT(isodow FROM ts)::INT AS isodow,
+                 EXTRACT(year FROM d)::INT AS dy
+          FROM t
+          ORDER BY id
+        `)
+      ).rows();
+      expect(res).toEqual([
+        { id: 1, y: 2024, m: 2, day: 29, q: 1, dow: 4, isodow: 4, dy: 2024 },
+        { id: 2, y: 1999, m: 12, day: 31, q: 4, dow: 5, isodow: 5, dy: 1999 },
+        { id: 3, y: 2000, m: 1, day: 1, q: 1, dow: 6, isodow: 6, dy: 2000 },
+        { id: 4, y: 1970, m: 1, day: 1, q: 1, dow: 4, isodow: 4, dy: 1970 },
+        { id: 5, y: 1, m: 1, day: 1, q: 1, dow: 1, isodow: 1, dy: 1 },
+        { id: 6, y: null, m: null, day: null, q: null, dow: null, isodow: null, dy: null },
+      ]);
+
+      // PostgreSQL STRICT semantics: all-NULL inputs return NULL even for invalid/unsupported units.
+      await db.execute("CREATE TABLE all_nulls (id INT PRIMARY KEY, d DATE, ts TIMESTAMP)");
+      await db.execute("INSERT INTO all_nulls VALUES (1, NULL, NULL), (2, NULL, NULL)");
+      const nullDateHour = (
+        await db.query("SELECT EXTRACT(hour FROM d) AS h FROM all_nulls ORDER BY id")
+      ).rows();
+      expect(nullDateHour).toEqual([{ h: null }, { h: null }]);
+      const nullBadUnit = (
+        await db.query("SELECT EXTRACT(not_a_unit FROM ts) AS u FROM all_nulls ORDER BY id")
+      ).rows();
+      expect(nullBadUnit).toEqual([{ u: null }, { u: null }]);
+    } finally {
+      await db.close();
+    }
+  });
 });

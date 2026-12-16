@@ -383,15 +383,15 @@ class NumberKeys implements KeyColumn {
   growthBytes(key: Vector, rows: number): number {
     const groups = this.count + rows;
     const slotLen = this.#slotIds === null ? 0 : this.#slotIds.length;
-    const hashGrowth =
+    const hashTableGrowth =
       arrayGrowth(slotLen, Math.max(INIT_SLOTS, 2 * groups), 12, true) +
       arrayGrowth(
         this.#hashes === null ? 0 : this.#hashes.length,
         Math.max(INIT_SLOTS, groups),
         4,
         true,
-      ) +
-      arrayGrowth(this.#keys.length, groups, 8);
+      );
+    const keyGrowth = arrayGrowth(this.#keys.length, groups, 8);
     if (
       key.form === "flat" &&
       key.validity === null &&
@@ -401,9 +401,9 @@ class NumberKeys implements KeyColumn {
       let slots = this.#slotIds === null ? INIT_SLOTS : this.#slotIds.length;
       while (slots < 2 * (this.count + Math.max(BATCH_ROWS, rows))) slots *= 2;
       const directBudget = Math.min(4 * DIRECT_MAX_SPAN, 12 * Math.max(DIRECT_MIN_SPAN, slots));
-      return hashGrowth + directBudget;
+      return keyGrowth + Math.max(hashTableGrowth, directBudget);
     }
-    return hashGrowth;
+    return keyGrowth + hashTableGrowth;
   }
 
   readonly #memory: Charged;

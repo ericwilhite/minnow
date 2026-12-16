@@ -233,7 +233,7 @@ export class ExternalAggregateOperator implements Operator {
         keysEqual(this.#keyTypes, this.#keyOrder, keys, from, keys, end)
       ) {
         end++;
-        if ((end & 7) === 0) await this.pace();
+        if ((end & 255) === 0) await this.pace();
       }
       for (const call of this.#calls) await call.add(batch, from, end - from, ordinal);
       from = end;

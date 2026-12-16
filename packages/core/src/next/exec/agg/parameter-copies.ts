@@ -27,6 +27,7 @@ export interface AggregateProgressLayout {
     readonly width: Width;
     readonly variable: boolean;
     readonly distinct: boolean;
+    readonly orderedRestore?: boolean;
     readonly minimum: number;
   }>;
 }
@@ -132,6 +133,7 @@ export function aggregateProgressLayout(
       width: call.args[0] ? expr(call.args[0], rel.input) : zero,
       variable: call.args[0] ? variable(call.args[0]) : false,
       distinct: externalCallDistinct(call),
+      orderedRestore: externalCallDistinct(call) && call.fn !== "count",
       minimum: externalCallMinimum(call),
     })),
   };
@@ -225,7 +227,10 @@ export function aggregateLaneBytes(
   if (slot === 0) return Math.max(MAX_BLOB_BYTES, step(layout.keys) ?? baseline);
   let index = 2;
   for (const call of layout.calls) {
-    const count = 1 + Number(call.distinct) * (kind === "restore" ? 2 : 1);
+    const count =
+      1 +
+      Number(call.distinct) +
+      (kind === "restore" ? Number(call.orderedRestore ?? call.distinct) : 0);
     if (slot < index + count) {
       if (!call.variable) return 0;
       const width = bytes(call.width, slots);

@@ -50,6 +50,7 @@ import {
   type TaskClock,
 } from "../pipeline.js";
 import { DistinctSet } from "./distinct.js";
+import { PrimitiveDistinct, supportsPrimitiveDistinct } from "./primitive-distinct.js";
 import { ScalarByteDistinct, supportsScalarByteDistinct } from "./scalar-byte-distinct.js";
 import {
   GroupTopN,
@@ -100,7 +101,7 @@ interface CompiledAggregate {
   readonly argument: Compiled | null;
   readonly sourceColumn: number | null;
   readonly filter: Predicate | null;
-  readonly distinct: DistinctSet | ScalarByteDistinct | null;
+  readonly distinct: DistinctSet | ScalarByteDistinct | PrimitiveDistinct | null;
   readonly selection: Selection;
   /** The output's type and, for a shared state, which of its results it reads. */
   readonly type: PhysicalType;
@@ -465,7 +466,7 @@ export class AggregateOperator implements Operator {
         this.#charge,
         { batchDictionaryMinMax, safeAverage },
       );
-    let distinct: DistinctSet | ScalarByteDistinct | null = null;
+    let distinct: DistinctSet | ScalarByteDistinct | PrimitiveDistinct | null = null;
     let filter: Predicate | null;
     let selection: Selection;
     // Every fallible step after the accumulator is inside this scope, so a failure closes it.
@@ -475,12 +476,15 @@ export class AggregateOperator implements Operator {
         call.distinct && argument !== null
           ? scalarBytes && call.fn === "count" && supportsScalarByteDistinct(argument.type)
             ? new ScalarByteDistinct(argument.type, this.#charge)
-            : new DistinctSet(
-                argument.type,
-                this.#charge,
-                capacity,
-                groupedBitmap && call.fn === "count",
-              )
+            : (this.rel.groupBy.length === 0 ? scalarBytes : groupedBitmap) &&
+                supportsPrimitiveDistinct(argument.type)
+              ? new PrimitiveDistinct(argument.type, this.#charge)
+              : new DistinctSet(
+                  argument.type,
+                  this.#charge,
+                  capacity,
+                  groupedBitmap && call.fn === "count",
+                )
           : null;
       this.#takeArena(context, 2 * capacity);
       selection = { rows: new Uint16Array(capacity), count: 0 };
@@ -556,7 +560,13 @@ export class AggregateOperator implements Operator {
       if (a.distinct !== null) {
         if (value === null)
           throw new Error("Hybrid DISTINCT argument must be materialized before routing");
-        bytes += a.distinct.growthBytes(value, countIn(batch.selection, batch.length));
+        const batchRows = countIn(batch.selection, batch.length);
+        bytes +=
+          a.distinct instanceof DistinctSet
+            ? a.distinct.growthBytes(value, batchRows, groups, this.#groups === null)
+            : a.distinct instanceof PrimitiveDistinct
+              ? a.distinct.growthBytes(value, batchRows, this.#groups === null ? 1 : groups)
+              : a.distinct.growthBytes(value, batchRows);
       }
     }
     return bytes;

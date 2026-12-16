@@ -1,0 +1,1163 @@
+/**
+ * Compact open-addressing DISTINCT membership for fixed-width primitive types
+ * (bool, int32, date, float32, float64, int64, time, timestamp).
+ *
+ * Avoids GroupTable value-ID indirection, key-copy arrays, and 64-group bitmap over-allocation:
+ * - Groups `< MAX_PER_GROUP` each own a lazy open-addressing typed-array table starting in
+ *   4-byte `i32` mode and upgrading on demand to 8-byte `f64` or `(lo, hi)` `i64` mode only
+ *   if a non-int32 value arrives in that group.
+ * - Groups `>= MAX_PER_GROUP` share a single flat open-addressing `(group + 1, value)` table.
+ * - `growthBytes()` inspects the incoming batch vector so integer-valued `float64`/`int64`
+ *   batches never reserve phantom wide-upgrade headroom, and only groups whose slack is below
+ *   the batch row count contribute resize credit.
+ */
+import { OBJECT_OVERHEAD_BYTES } from "../../memory/governor.js";
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+import type { PhysicalType } from "../../types.js";
+import { MAX_SAFE } from "../../vector/int64.js";
+import type { ByteCharge } from "../../vector/varlen.js";
+import type { FlatVector, Selection, Vector } from "../../vector/vector.js";
+import { int64Words } from "../kernels/limbs.js";
+import { IDENTITY, flatOf } from "../kernels/vectors.js";
+import { Charged } from "./groups.js";
+
+const MAX_PER_GROUP = 256;
+const INIT_CAP = 16;
+const OVERFLOW_INIT_CAP = 256;
+const TWO32 = 4294967296;
+const EMPTY_I32 = new Int32Array(0);
+const EMPTY_F64 = new Float64Array(0);
+
+/** Load limit: 3/4 of a power-of-2 capacity (`cap >= 16`). */
+function loadLimit(cap: number): number {
+  return (cap * 3) >>> 2;
+}
+
+function targetCapacity(cap: number, needed: number, minCap: number): number {
+  let next = cap === 0 ? minCap : cap;
+  while (loadLimit(next) < needed) next *= 2;
+  return next;
+}
+
+function hashI32(v: number): number {
+  let h = Math.imul(v, 0x9e3779b1);
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return h ^ (h >>> 16);
+}
+
+const F64_SCRATCH = new Float64Array(1);
+const I32_SCRATCH = new Int32Array(F64_SCRATCH.buffer);
+
+function hashF64(v: number): number {
+  if ((v | 0) === v) return hashI32(v | 0);
+  F64_SCRATCH[0] = v;
+  let h = (I32_SCRATCH[0] ?? 0) ^ Math.imul(I32_SCRATCH[1] ?? 0, 0x9e3779b1);
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return h ^ (h >>> 16);
+}
+
+function hashI64(lo: number, hi: number): number {
+  let h = lo ^ Math.imul(hi, 0x9e3779b1);
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return h ^ (h >>> 16);
+}
+
+function hashPairI32(group: number, v: number): number {
+  let h = Math.imul(group ^ Math.imul(v, 0x9e3779b1), 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return h ^ (h >>> 16);
+}
+
+function hashPairF64(group: number, v: number): number {
+  const vh = hashF64(v);
+  let h = Math.imul(group ^ Math.imul(vh, 0x9e3779b1), 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return h ^ (h >>> 16);
+}
+
+function hashPairI64(group: number, lo: number, hi: number): number {
+  const vh = hashI64(lo, hi);
+  let h = Math.imul(group ^ Math.imul(vh, 0x9e3779b1), 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return h ^ (h >>> 16);
+}
+
+/** Splits a safe JS integer `v` into signed 32-bit `[lo, hi]` words. */
+function safeToLo(v: number): number {
+  return v | 0;
+}
+function safeToHi(v: number): number {
+  return Math.floor(v / TWO32) | 0;
+}
+
+type Family = "i32" | "f64" | "i64";
+
+function familyOf(type: PhysicalType): Family | null {
+  switch (type.kind) {
+    case "bool":
+    case "int32":
+    case "date":
+      return "i32";
+    case "float32":
+    case "float64":
+      return "f64";
+    case "int64":
+    case "time":
+    case "timestamp":
+      return "i64";
+    default:
+      return null;
+  }
+}
+
+export function supportsPrimitiveDistinct(type: PhysicalType): boolean {
+  return familyOf(type) !== null;
+}
+
+/** Whether a batch vector can contain a non-int32 value that requires upgrading from 4B `i32` mode. */
+function batchNeedsWide(vector: Vector, family: Family): boolean {
+  if (family === "i32") return false;
+  const flat = flatOf(vector);
+  const data = flat.data;
+  const n = flat.length;
+  if (family === "f64") {
+    if (data.layout !== "f64" && data.layout !== "f32") return true;
+    const values = data.values;
+    for (let i = 0; i < n; i++) {
+      const v = values[i] as number;
+      if ((v | 0) !== v) return true;
+    }
+    return false;
+  }
+  if (data.layout !== "int64") return true;
+  if (data.values.repr === "safe") {
+    const values = data.values.values;
+    for (let i = 0; i < n; i++) {
+      const v = values[i] as number;
+      if ((v | 0) !== v) return true;
+    }
+    return false;
+  }
+  const words = int64Words(data.values.values);
+  for (let i = 0; i < n; i++) {
+    const lo = (words[i * 2] ?? 0) | 0;
+    const hi = (words[i * 2 + 1] ?? 0) | 0;
+    if (hi !== lo >> 31) return true;
+  }
+  return false;
+}
+
+interface GroupBucket {
+  /** Current mode: `false` = 4-byte Int32Array, `true` = 8-byte f64 or (lo, hi) i64. */
+  wide: boolean;
+  cap: number;
+  mask: number;
+  limit: number;
+  size: number;
+  hasZero: boolean;
+  hasNaN: boolean;
+  i32: Int32Array;
+  f64: Float64Array;
+  i64: Int32Array;
+}
+
+/**
+ * Member ID encoding (all safe integers):
+ * - Per-group `hasZero`: `group` (`0 .. MAX_PER_GROUP - 1`)
+ * - Per-group `hasNaN`: `MAX_PER_GROUP + group` (`256 .. 511`)
+ * - Per-group slot `s`: `(s + 2) * MAX_PER_GROUP + group` (`>= 512`)
+ * - Overflow slot `s`: `-1 - s` (`<= -1`)
+ */
+const PER_GROUP_SLOT_BASE = 2 * MAX_PER_GROUP;
+
+export class PrimitiveDistinct {
+  readonly #family: Family;
+  readonly #memory: Charged;
+  readonly #groups: Array<GroupBucket | undefined>;
+  #activePerGroup = 0;
+  /** Overflow flat table for groups `>= MAX_PER_GROUP`. */
+  #ovWide = false;
+  #ovCap = 0;
+  #ovMask = 0;
+  #ovLimit = 0;
+  #ovSize = 0;
+  #ovGroups: Int32Array = EMPTY_I32;
+  #ovI32: Int32Array = EMPTY_I32;
+  #ovF64: Float64Array = EMPTY_F64;
+  #ovI64: Int32Array = EMPTY_I32;
+  #closed = false;
+
+  constructor(type: PhysicalType, charge: ByteCharge) {
+    const family = familyOf(type);
+    if (family === null) throw new TypeError(`Unsupported primitive distinct type: ${type.kind}`);
+    this.#family = family;
+    const memory = (this.#memory = new Charged(charge));
+    try {
+      memory.take(MAX_PER_GROUP * 8 + 4 * OBJECT_OVERHEAD_BYTES);
+      this.#groups = new Array<GroupBucket | undefined>(MAX_PER_GROUP);
+    } catch (error) {
+      memory.close();
+      throw error;
+    }
+  }
+
+  growthBytes(vector: Vector, rows: number, groupCount = MAX_PER_GROUP + 1): number {
+    if (rows <= 0) return 0;
+    const wide = batchNeedsWide(vector, this.#family);
+    const perGroupLimit = Math.min(Math.max(1, groupCount), MAX_PER_GROUP);
+    let deltaSum = 0;
+    let maxOverlap = 0;
+    let missingCount = 0;
+    const growCandidates: Array<{ readonly slack: number; readonly delta: number }> = [];
+    for (let g = 0; g < perGroupLimit; g++) {
+      const bucket = this.#groups[g];
+      if (bucket === undefined) {
+        missingCount++;
+        continue;
+      }
+      const upgrading = wide && !bucket.wide;
+      const slotBytes = upgrading || bucket.wide ? 8 : 4;
+      const oldBytes = bucket.cap * (bucket.wide ? 8 : 4);
+      const needed = bucket.size + rows;
+      if (!upgrading && needed <= bucket.limit) continue;
+      const nextCap = targetCapacity(bucket.cap, needed, INIT_CAP);
+      const finalBytes = nextCap * slotBytes;
+      const upgradeOverlap = upgrading ? oldBytes : 0;
+      const growOverlap = nextCap > bucket.cap ? (nextCap >>> 1) * slotBytes : 0;
+      const overlap = Math.max(upgradeOverlap, growOverlap) + 4 * OBJECT_OVERHEAD_BYTES;
+      const delta = Math.max(0, finalBytes - oldBytes) + 4 * OBJECT_OVERHEAD_BYTES;
+      if (overlap > maxOverlap) maxOverlap = overlap;
+      if (upgrading) {
+        // A single wide row can trigger an upgrade regardless of slack.
+        deltaSum += delta;
+      } else {
+        growCandidates.push({ slack: Math.max(1, bucket.limit - bucket.size + 1), delta });
+      }
+    }
+    if (growCandidates.length > 0) {
+      // Bound simultaneous resizes across buckets by the batch size `rows`: at most `maxResizes`
+      // buckets can cross `limit` (by ascending slack), so summing the `maxResizes` largest deltas
+      // is a strict upper bound that avoids quadratic over-reservation across 256 groups.
+      if (growCandidates.length > 1) {
+        growCandidates.sort((a, b) => a.slack - b.slack);
+      }
+      let remainingRows = rows;
+      let maxResizes = 0;
+      for (const candidate of growCandidates) {
+        if (remainingRows < candidate.slack) break;
+        remainingRows -= candidate.slack;
+        maxResizes++;
+      }
+      if (maxResizes > 0) {
+        if (maxResizes < growCandidates.length) {
+          growCandidates.sort((a, b) => b.delta - a.delta);
+        }
+        for (let i = 0; i < maxResizes; i++) {
+          deltaSum += growCandidates[i]?.delta ?? 0;
+        }
+      }
+    }
+    if (missingCount > 0) {
+      const k = Math.min(missingCount, rows);
+      const slotBytes = wide ? 8 : 4;
+      // Sum of capacities across k new groups sharing <= rows items is bounded by
+      // k * INIT_CAP + 3 * rows (every doubling past INIT_CAP requires > 0.375 * cap items).
+      deltaSum += (k * INIT_CAP + 3 * rows) * slotBytes + k * 4 * OBJECT_OVERHEAD_BYTES;
+      const singleNewCap = targetCapacity(0, rows, INIT_CAP);
+      const newOverlap =
+        (singleNewCap > INIT_CAP ? (singleNewCap >>> 1) * slotBytes : 0) +
+        4 * OBJECT_OVERHEAD_BYTES;
+      if (newOverlap > maxOverlap) maxOverlap = newOverlap;
+    }
+    if (groupCount > MAX_PER_GROUP) {
+      const upgrading = wide && !this.#ovWide && this.#ovCap > 0;
+      const ovWideAfter = this.#ovWide || wide;
+      const entryBytes = ovWideAfter ? 12 : 8; // 4B group + 4B or 8B value
+      const oldBytes = this.#ovCap * (this.#ovWide ? 12 : 8);
+      const needed = this.#ovSize + rows;
+      if (this.#ovCap === 0 || upgrading || needed > this.#ovLimit) {
+        const nextCap = targetCapacity(this.#ovCap, needed, OVERFLOW_INIT_CAP);
+        const finalBytes = nextCap * entryBytes;
+        const upgradeOverlap = upgrading ? this.#ovCap * 8 : 0;
+        const growOverlap =
+          this.#ovCap === 0
+            ? nextCap > OVERFLOW_INIT_CAP
+              ? (nextCap >>> 1) * entryBytes
+              : 0
+            : nextCap > this.#ovCap
+              ? (nextCap >>> 1) * entryBytes
+              : 0;
+        const overlap = Math.max(upgradeOverlap, growOverlap) + 6 * OBJECT_OVERHEAD_BYTES;
+        deltaSum += Math.max(0, finalBytes - oldBytes) + 6 * OBJECT_OVERHEAD_BYTES;
+        if (overlap > maxOverlap) maxOverlap = overlap;
+      }
+    }
+    return 4096 + deltaSum + maxOverlap;
+  }
+
+  #createGroup(group: number, wide: boolean): GroupBucket {
+    const memory = this.#memory;
+    memory.take(4 * OBJECT_OVERHEAD_BYTES);
+    let i32 = EMPTY_I32;
+    let f64 = EMPTY_F64;
+    let i64 = EMPTY_I32;
+    try {
+      if (!wide) i32 = memory.make(Int32Array, INIT_CAP);
+      else if (this.#family === "f64") f64 = memory.make(Float64Array, INIT_CAP);
+      else i64 = memory.make(Int32Array, INIT_CAP * 2);
+    } catch (error) {
+      memory.give(4 * OBJECT_OVERHEAD_BYTES);
+      throw error;
+    }
+    const bucket: GroupBucket = {
+      wide,
+      cap: INIT_CAP,
+      mask: INIT_CAP - 1,
+      limit: loadLimit(INIT_CAP),
+      size: 0,
+      hasZero: false,
+      hasNaN: false,
+      i32,
+      f64,
+      i64,
+    };
+    this.#groups[group] = bucket;
+    if (group >= this.#activePerGroup) this.#activePerGroup = group + 1;
+    return bucket;
+  }
+
+  #growGroupI32(bucket: GroupBucket): void {
+    const old = bucket.i32;
+    const nextCap = bucket.cap * 2;
+    const next = this.#memory.make(Int32Array, nextCap);
+    const mask = nextCap - 1;
+    for (const v of old) {
+      if (v === 0) continue;
+      let s = hashI32(v) & mask;
+      while (next[s] !== 0) s = (s + 1) & mask;
+      next[s] = v;
+    }
+    this.#memory.give(old.byteLength);
+    bucket.i32 = next;
+    bucket.cap = nextCap;
+    bucket.mask = mask;
+    bucket.limit = loadLimit(nextCap);
+  }
+
+  #upgradeGroupF64(bucket: GroupBucket): void {
+    const old = bucket.i32;
+    const cap = bucket.cap;
+    const next = this.#memory.make(Float64Array, cap);
+    const mask = cap - 1;
+    for (const v of old) {
+      if (v === 0) continue;
+      let s = hashI32(v) & mask;
+      while (next[s] !== 0) s = (s + 1) & mask;
+      next[s] = v;
+    }
+    this.#memory.give(old.byteLength);
+    bucket.i32 = EMPTY_I32;
+    bucket.f64 = next;
+    bucket.wide = true;
+  }
+
+  #growGroupF64(bucket: GroupBucket): void {
+    const old = bucket.f64;
+    const nextCap = bucket.cap * 2;
+    const next = this.#memory.make(Float64Array, nextCap);
+    const mask = nextCap - 1;
+    for (const v of old) {
+      if (v === 0) continue;
+      let s = hashF64(v) & mask;
+      while (next[s] !== 0) s = (s + 1) & mask;
+      next[s] = v;
+    }
+    this.#memory.give(old.byteLength);
+    bucket.f64 = next;
+    bucket.cap = nextCap;
+    bucket.mask = mask;
+    bucket.limit = loadLimit(nextCap);
+  }
+
+  #upgradeGroupI64(bucket: GroupBucket): void {
+    const old = bucket.i32;
+    const cap = bucket.cap;
+    const next = this.#memory.make(Int32Array, cap * 2);
+    const mask = cap - 1;
+    for (const lo of old) {
+      if (lo === 0) continue;
+      const hi = lo >> 31;
+      let s = hashI64(lo, hi) & mask;
+      while ((next[s * 2] as number) !== 0 || (next[s * 2 + 1] as number) !== 0) s = (s + 1) & mask;
+      next[s * 2] = lo;
+      next[s * 2 + 1] = hi;
+    }
+    this.#memory.give(old.byteLength);
+    bucket.i32 = EMPTY_I32;
+    bucket.i64 = next;
+    bucket.wide = true;
+  }
+
+  #growGroupI64(bucket: GroupBucket): void {
+    const old = bucket.i64;
+    const nextCap = bucket.cap * 2;
+    const next = this.#memory.make(Int32Array, nextCap * 2);
+    const mask = nextCap - 1;
+    for (let i = 0; i < bucket.cap; i++) {
+      const lo = old[i * 2] as number;
+      const hi = old[i * 2 + 1] as number;
+      if (lo === 0 && hi === 0) continue;
+      let s = hashI64(lo, hi) & mask;
+      while ((next[s * 2] as number) !== 0 || (next[s * 2 + 1] as number) !== 0) s = (s + 1) & mask;
+      next[s * 2] = lo;
+      next[s * 2 + 1] = hi;
+    }
+    this.#memory.give(old.byteLength);
+    bucket.i64 = next;
+    bucket.cap = nextCap;
+    bucket.mask = mask;
+    bucket.limit = loadLimit(nextCap);
+  }
+
+  #ensureOverflow(wide: boolean): void {
+    if (this.#ovCap === 0) {
+      const memory = this.#memory;
+      const cap = OVERFLOW_INIT_CAP;
+      const groups = memory.make(Int32Array, cap);
+      try {
+        if (!wide) {
+          this.#ovI32 = memory.make(Int32Array, cap);
+        } else if (this.#family === "f64") {
+          this.#ovF64 = memory.make(Float64Array, cap);
+        } else {
+          this.#ovI64 = memory.make(Int32Array, cap * 2);
+        }
+      } catch (error) {
+        memory.give(groups.byteLength);
+        throw error;
+      }
+      this.#ovGroups = groups;
+      this.#ovWide = wide;
+      this.#ovCap = cap;
+      this.#ovMask = cap - 1;
+      this.#ovLimit = loadLimit(cap);
+      return;
+    }
+    if (wide && !this.#ovWide) {
+      const oldG = this.#ovGroups;
+      const oldV = this.#ovI32;
+      const cap = this.#ovCap;
+      const nextG = this.#memory.make(Int32Array, cap);
+      const mask = cap - 1;
+      if (this.#family === "f64") {
+        let nextV: Float64Array;
+        try {
+          nextV = this.#memory.make(Float64Array, cap);
+        } catch (error) {
+          this.#memory.give(nextG.byteLength);
+          throw error;
+        }
+        for (let i = 0; i < cap; i++) {
+          const gp = oldG[i] as number;
+          if (gp === 0) continue;
+          const v = oldV[i] as number;
+          let s = hashPairF64(gp - 1, v) & mask;
+          while (nextG[s] !== 0) s = (s + 1) & mask;
+          nextG[s] = gp;
+          nextV[s] = v;
+        }
+        this.#memory.give(oldG.byteLength + oldV.byteLength);
+        this.#ovGroups = nextG;
+        this.#ovI32 = EMPTY_I32;
+        this.#ovF64 = nextV;
+      } else {
+        let nextV: Int32Array;
+        try {
+          nextV = this.#memory.make(Int32Array, cap * 2);
+        } catch (error) {
+          this.#memory.give(nextG.byteLength);
+          throw error;
+        }
+        for (let i = 0; i < cap; i++) {
+          const gp = oldG[i] as number;
+          if (gp === 0) continue;
+          const lo = oldV[i] as number;
+          const hi = lo >> 31;
+          let s = hashPairI64(gp - 1, lo, hi) & mask;
+          while (nextG[s] !== 0) s = (s + 1) & mask;
+          nextG[s] = gp;
+          nextV[s * 2] = lo;
+          nextV[s * 2 + 1] = hi;
+        }
+        this.#memory.give(oldG.byteLength + oldV.byteLength);
+        this.#ovGroups = nextG;
+        this.#ovI32 = EMPTY_I32;
+        this.#ovI64 = nextV;
+      }
+      this.#ovWide = true;
+    }
+  }
+
+  #growOverflow(): void {
+    const oldG = this.#ovGroups;
+    const cap = this.#ovCap;
+    const nextCap = cap * 2;
+    const mask = nextCap - 1;
+    const nextG = this.#memory.make(Int32Array, nextCap);
+    if (!this.#ovWide) {
+      const oldV = this.#ovI32;
+      let nextV: Int32Array;
+      try {
+        nextV = this.#memory.make(Int32Array, nextCap);
+      } catch (error) {
+        this.#memory.give(nextG.byteLength);
+        throw error;
+      }
+      for (let i = 0; i < cap; i++) {
+        const gp = oldG[i] as number;
+        if (gp === 0) continue;
+        const v = oldV[i] as number;
+        let s = hashPairI32(gp - 1, v) & mask;
+        while (nextG[s] !== 0) s = (s + 1) & mask;
+        nextG[s] = gp;
+        nextV[s] = v;
+      }
+      this.#memory.give(oldG.byteLength + oldV.byteLength);
+      this.#ovGroups = nextG;
+      this.#ovI32 = nextV;
+    } else if (this.#family === "f64") {
+      const oldV = this.#ovF64;
+      let nextV: Float64Array;
+      try {
+        nextV = this.#memory.make(Float64Array, nextCap);
+      } catch (error) {
+        this.#memory.give(nextG.byteLength);
+        throw error;
+      }
+      for (let i = 0; i < cap; i++) {
+        const gp = oldG[i] as number;
+        if (gp === 0) continue;
+        const v = oldV[i] as number;
+        let s = hashPairF64(gp - 1, v) & mask;
+        while (nextG[s] !== 0) s = (s + 1) & mask;
+        nextG[s] = gp;
+        nextV[s] = v;
+      }
+      this.#memory.give(oldG.byteLength + oldV.byteLength);
+      this.#ovGroups = nextG;
+      this.#ovF64 = nextV;
+    } else {
+      const oldV = this.#ovI64;
+      let nextV: Int32Array;
+      try {
+        nextV = this.#memory.make(Int32Array, nextCap * 2);
+      } catch (error) {
+        this.#memory.give(nextG.byteLength);
+        throw error;
+      }
+      for (let i = 0; i < cap; i++) {
+        const gp = oldG[i] as number;
+        if (gp === 0) continue;
+        const lo = oldV[i * 2] as number;
+        const hi = oldV[i * 2 + 1] as number;
+        let s = hashPairI64(gp - 1, lo, hi) & mask;
+        while (nextG[s] !== 0) s = (s + 1) & mask;
+        nextG[s] = gp;
+        nextV[s * 2] = lo;
+        nextV[s * 2 + 1] = hi;
+      }
+      this.#memory.give(oldG.byteLength + oldV.byteLength);
+      this.#ovGroups = nextG;
+      this.#ovI64 = nextV;
+    }
+    this.#ovCap = nextCap;
+    this.#ovMask = mask;
+    this.#ovLimit = loadLimit(nextCap);
+  }
+
+  #insertI32(group: number, v: number): boolean {
+    if (group < MAX_PER_GROUP) {
+      const bucket = this.#groups[group] ?? this.#createGroup(group, false);
+      if (v === 0) {
+        if (bucket.hasZero) return false;
+        bucket.hasZero = true;
+        return true;
+      }
+      if (!bucket.wide) {
+        let slots = bucket.i32;
+        let mask = bucket.mask;
+        let s = hashI32(v) & mask;
+        for (;;) {
+          const cur = slots[s] as number;
+          if (cur === 0) break;
+          if (cur === v) return false;
+          s = (s + 1) & mask;
+        }
+        if (bucket.size + 1 > bucket.limit) {
+          this.#growGroupI32(bucket);
+          slots = bucket.i32;
+          mask = bucket.mask;
+          s = hashI32(v) & mask;
+          while (slots[s] !== 0) s = (s + 1) & mask;
+        }
+        slots[s] = v;
+        bucket.size++;
+        return true;
+      }
+      if (this.#family === "f64") return this.#insertBucketF64(bucket, v);
+      return this.#insertBucketI64(bucket, v, v >> 31);
+    }
+    this.#ensureOverflow(false);
+    if (!this.#ovWide) {
+      const gp = group + 1;
+      let groups = this.#ovGroups;
+      let values = this.#ovI32;
+      let mask = this.#ovMask;
+      let s = hashPairI32(group, v) & mask;
+      for (;;) {
+        const curG = groups[s] as number;
+        if (curG === 0) break;
+        if (curG === gp && values[s] === v) return false;
+        s = (s + 1) & mask;
+      }
+      if (this.#ovSize + 1 > this.#ovLimit) {
+        this.#growOverflow();
+        groups = this.#ovGroups;
+        values = this.#ovI32;
+        mask = this.#ovMask;
+        s = hashPairI32(group, v) & mask;
+        while (groups[s] !== 0) s = (s + 1) & mask;
+      }
+      groups[s] = gp;
+      values[s] = v;
+      this.#ovSize++;
+      return true;
+    }
+    if (this.#family === "f64") return this.#insertOverflowF64(group, v);
+    return this.#insertOverflowI64(group, v, v >> 31);
+  }
+
+  #insertBucketF64(bucket: GroupBucket, v: number): boolean {
+    let slots = bucket.f64;
+    let mask = bucket.mask;
+    let s = hashF64(v) & mask;
+    for (;;) {
+      const cur = slots[s] as number;
+      if (cur === 0) break;
+      if (cur === v) return false;
+      s = (s + 1) & mask;
+    }
+    if (bucket.size + 1 > bucket.limit) {
+      this.#growGroupF64(bucket);
+      slots = bucket.f64;
+      mask = bucket.mask;
+      s = hashF64(v) & mask;
+      while (slots[s] !== 0) s = (s + 1) & mask;
+    }
+    slots[s] = v;
+    bucket.size++;
+    return true;
+  }
+
+  #insertOverflowF64(group: number, v: number): boolean {
+    const gp = group + 1;
+    const isNaNVal = v !== v;
+    const norm = isNaNVal ? NaN : v + 0;
+    let groups = this.#ovGroups;
+    let values = this.#ovF64;
+    let mask = this.#ovMask;
+    let s = hashPairF64(group, norm) & mask;
+    for (;;) {
+      const curG = groups[s] as number;
+      if (curG === 0) break;
+      if (curG === gp) {
+        const curV = values[s] as number;
+        if (curV === norm || (isNaNVal && curV !== curV)) return false;
+      }
+      s = (s + 1) & mask;
+    }
+    if (this.#ovSize + 1 > this.#ovLimit) {
+      this.#growOverflow();
+      groups = this.#ovGroups;
+      values = this.#ovF64;
+      mask = this.#ovMask;
+      s = hashPairF64(group, norm) & mask;
+      while (groups[s] !== 0) s = (s + 1) & mask;
+    }
+    groups[s] = gp;
+    values[s] = norm;
+    this.#ovSize++;
+    return true;
+  }
+
+  #insertF64(group: number, raw: number): boolean {
+    const v = raw + 0;
+    if (v !== v) {
+      if (group < MAX_PER_GROUP) {
+        const bucket = this.#groups[group] ?? this.#createGroup(group, false);
+        if (bucket.hasNaN) return false;
+        bucket.hasNaN = true;
+        return true;
+      }
+      this.#ensureOverflow(true);
+      return this.#insertOverflowF64(group, NaN);
+    }
+    const iv = v | 0;
+    if (iv === v) return this.#insertI32(group, iv);
+    if (group < MAX_PER_GROUP) {
+      let bucket = this.#groups[group];
+      if (bucket === undefined) bucket = this.#createGroup(group, true);
+      else if (!bucket.wide) this.#upgradeGroupF64(bucket);
+      return this.#insertBucketF64(bucket, v);
+    }
+    this.#ensureOverflow(true);
+    return this.#insertOverflowF64(group, v);
+  }
+
+  #insertBucketI64(bucket: GroupBucket, lo: number, hi: number): boolean {
+    let slots = bucket.i64;
+    let mask = bucket.mask;
+    let s = hashI64(lo, hi) & mask;
+    for (;;) {
+      const cLo = slots[s * 2] as number;
+      const cHi = slots[s * 2 + 1] as number;
+      if (cLo === 0 && cHi === 0) break;
+      if (cLo === lo && cHi === hi) return false;
+      s = (s + 1) & mask;
+    }
+    if (bucket.size + 1 > bucket.limit) {
+      this.#growGroupI64(bucket);
+      slots = bucket.i64;
+      mask = bucket.mask;
+      s = hashI64(lo, hi) & mask;
+      while ((slots[s * 2] as number) !== 0 || (slots[s * 2 + 1] as number) !== 0)
+        s = (s + 1) & mask;
+    }
+    slots[s * 2] = lo;
+    slots[s * 2 + 1] = hi;
+    bucket.size++;
+    return true;
+  }
+
+  #insertOverflowI64(group: number, lo: number, hi: number): boolean {
+    const gp = group + 1;
+    let groups = this.#ovGroups;
+    let values = this.#ovI64;
+    let mask = this.#ovMask;
+    let s = hashPairI64(group, lo, hi) & mask;
+    for (;;) {
+      const curG = groups[s] as number;
+      if (curG === 0) break;
+      if (curG === gp && values[s * 2] === lo && values[s * 2 + 1] === hi) return false;
+      s = (s + 1) & mask;
+    }
+    if (this.#ovSize + 1 > this.#ovLimit) {
+      this.#growOverflow();
+      groups = this.#ovGroups;
+      values = this.#ovI64;
+      mask = this.#ovMask;
+      s = hashPairI64(group, lo, hi) & mask;
+      while (groups[s] !== 0) s = (s + 1) & mask;
+    }
+    groups[s] = gp;
+    values[s * 2] = lo;
+    values[s * 2 + 1] = hi;
+    this.#ovSize++;
+    return true;
+  }
+
+  #insertI64(group: number, lo: number, hi: number): boolean {
+    if (hi === lo >> 31) return this.#insertI32(group, lo);
+    if (group < MAX_PER_GROUP) {
+      let bucket = this.#groups[group];
+      if (bucket === undefined) bucket = this.#createGroup(group, true);
+      else if (!bucket.wide) this.#upgradeGroupI64(bucket);
+      return this.#insertBucketI64(bucket, lo, hi);
+    }
+    this.#ensureOverflow(true);
+    return this.#insertOverflowI64(group, lo, hi);
+  }
+
+  filter(
+    vector: Vector,
+    gids: Int32Array,
+    length: number,
+    rows: Selection | null,
+    scalar: boolean,
+    out: Selection,
+  ): Selection {
+    if (this.#closed) throw new TypeError("Primitive distinct set is closed");
+    const count = rows === null ? length : rows.count;
+    out.count = 0;
+    if (count === 0) return out;
+    const active = rows === null ? IDENTITY : rows.rows;
+    const constant = vector.form === "constant";
+    const validity = constant ? vector.value.validity : vector.validity;
+    if (constant && validity !== null && ((validity[0] ?? 0) & 1) === 0) return out;
+    const flat =
+      vector.form === "dictionary" ? vector.dictionary : constant ? vector.value : vector;
+    const data = flat.data;
+    const outRows = out.rows;
+    let outCount = 0;
+    const dense = rows === null && validity === null && vector.form === "flat";
+
+    // Hot path: flat non-null float64 (MinnowDB column.number() IDs like order_item_id, order_id).
+    if (dense && data.layout === "f64") {
+      const values = data.values;
+      const buckets = this.#groups;
+      for (let i = 0; i < count; i++) {
+        const group = scalar ? 0 : (gids[i] as number);
+        const raw = values[i] as number;
+        const iv = raw | 0;
+        if (iv === raw && iv !== 0 && group < MAX_PER_GROUP) {
+          const bucket = buckets[group];
+          if (bucket !== undefined && !bucket.wide) {
+            let slots = bucket.i32;
+            let mask = bucket.mask;
+            let s = hashI32(iv) & mask;
+            let found = false;
+            for (;;) {
+              const cur = slots[s] as number;
+              if (cur === 0) break;
+              if (cur === iv) {
+                found = true;
+                break;
+              }
+              s = (s + 1) & mask;
+            }
+            if (found) continue;
+            if (bucket.size + 1 > bucket.limit) {
+              this.#growGroupI32(bucket);
+              slots = bucket.i32;
+              mask = bucket.mask;
+              s = hashI32(iv) & mask;
+              while (slots[s] !== 0) s = (s + 1) & mask;
+            }
+            slots[s] = iv;
+            bucket.size++;
+            outRows[outCount++] = i;
+            continue;
+          }
+        }
+        if (this.#insertF64(group, raw)) outRows[outCount++] = i;
+      }
+      out.count = outCount;
+      return out;
+    }
+
+    // Hot path: flat non-null int32/date.
+    if (dense && data.layout === "i32") {
+      const values = data.values;
+      const buckets = this.#groups;
+      for (let i = 0; i < count; i++) {
+        const group = scalar ? 0 : (gids[i] as number);
+        const iv = values[i] as number;
+        if (iv !== 0 && group < MAX_PER_GROUP) {
+          const bucket = buckets[group];
+          if (bucket !== undefined && !bucket.wide) {
+            let slots = bucket.i32;
+            let mask = bucket.mask;
+            let s = hashI32(iv) & mask;
+            let found = false;
+            for (;;) {
+              const cur = slots[s] as number;
+              if (cur === 0) break;
+              if (cur === iv) {
+                found = true;
+                break;
+              }
+              s = (s + 1) & mask;
+            }
+            if (found) continue;
+            if (bucket.size + 1 > bucket.limit) {
+              this.#growGroupI32(bucket);
+              slots = bucket.i32;
+              mask = bucket.mask;
+              s = hashI32(iv) & mask;
+              while (slots[s] !== 0) s = (s + 1) & mask;
+            }
+            slots[s] = iv;
+            bucket.size++;
+            outRows[outCount++] = i;
+            continue;
+          }
+        }
+        if (this.#insertI32(group, iv)) outRows[outCount++] = i;
+      }
+      out.count = outCount;
+      return out;
+    }
+
+    const codes = vector.form === "dictionary" ? vector.codes : null;
+    if (data.layout === "f64" || data.layout === "f32") {
+      const values = data.values;
+      for (let k = 0; k < count; k++) {
+        const row = active[k] as number;
+        if (
+          !constant &&
+          validity !== null &&
+          (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0
+        )
+          continue;
+        const slot = constant ? 0 : codes !== null ? (codes[row] as number) : row;
+        const group = scalar ? 0 : (gids[row] as number);
+        if (this.#insertF64(group, values[slot] as number)) outRows[outCount++] = row;
+      }
+    } else if (data.layout === "i32" || data.layout === "bool") {
+      const values = data.values;
+      for (let k = 0; k < count; k++) {
+        const row = active[k] as number;
+        if (
+          !constant &&
+          validity !== null &&
+          (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0
+        )
+          continue;
+        const slot = constant ? 0 : codes !== null ? (codes[row] as number) : row;
+        const group = scalar ? 0 : (gids[row] as number);
+        if (this.#insertI32(group, values[slot] as number)) outRows[outCount++] = row;
+      }
+    } else if (data.layout === "int64") {
+      if (data.values.repr === "safe") {
+        const values = data.values.values;
+        for (let k = 0; k < count; k++) {
+          const row = active[k] as number;
+          if (
+            !constant &&
+            validity !== null &&
+            (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0
+          )
+            continue;
+          const slot = constant ? 0 : codes !== null ? (codes[row] as number) : row;
+          const group = scalar ? 0 : (gids[row] as number);
+          const v = values[slot] as number;
+          const iv = v | 0;
+          const added =
+            iv === v
+              ? this.#insertI32(group, iv)
+              : this.#insertI64(group, safeToLo(v), safeToHi(v));
+          if (added) outRows[outCount++] = row;
+        }
+      } else {
+        const words = int64Words(data.values.values);
+        for (let k = 0; k < count; k++) {
+          const row = active[k] as number;
+          if (
+            !constant &&
+            validity !== null &&
+            (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0
+          )
+            continue;
+          const slot = constant ? 0 : codes !== null ? (codes[row] as number) : row;
+          const group = scalar ? 0 : (gids[row] as number);
+          const lo = (words[slot * 2] ?? 0) | 0;
+          const hi = (words[slot * 2 + 1] ?? 0) | 0;
+          if (this.#insertI64(group, lo, hi)) outRows[outCount++] = row;
+        }
+      }
+    } else {
+      throw new TypeError(`Unexpected vector layout for primitive distinct: ${data.layout}`);
+    }
+    out.count = outCount;
+    return out;
+  }
+
+  *members(): Generator<{ group: number; id: number } | undefined, void, void> {
+    let emitted = 0;
+    for (let group = 0; group < this.#activePerGroup; group++) {
+      const bucket = this.#groups[group];
+      if (bucket === undefined) continue;
+      if (bucket.hasZero) {
+        yield { group, id: group };
+        if ((++emitted & 511) === 0) yield;
+      }
+      if (bucket.hasNaN) {
+        yield { group, id: MAX_PER_GROUP + group };
+        if ((++emitted & 511) === 0) yield;
+      }
+      if (!bucket.wide) {
+        const slots = bucket.i32;
+        for (let s = 0; s < bucket.cap; s++) {
+          if (slots[s] !== 0) {
+            yield { group, id: PER_GROUP_SLOT_BASE + s * MAX_PER_GROUP + group };
+            if ((++emitted & 511) === 0) yield;
+          } else if ((s & 511) === 511) {
+            yield;
+          }
+        }
+      } else if (this.#family === "f64") {
+        const slots = bucket.f64;
+        for (let s = 0; s < bucket.cap; s++) {
+          if (slots[s] !== 0) {
+            yield { group, id: PER_GROUP_SLOT_BASE + s * MAX_PER_GROUP + group };
+            if ((++emitted & 511) === 0) yield;
+          } else if ((s & 511) === 511) {
+            yield;
+          }
+        }
+      } else {
+        const slots = bucket.i64;
+        for (let s = 0; s < bucket.cap; s++) {
+          if ((slots[s * 2] as number) !== 0 || (slots[s * 2 + 1] as number) !== 0) {
+            yield { group, id: PER_GROUP_SLOT_BASE + s * MAX_PER_GROUP + group };
+            if ((++emitted & 511) === 0) yield;
+          } else if ((s & 511) === 511) {
+            yield;
+          }
+        }
+      }
+    }
+    if (this.#ovCap > 0) {
+      const groups = this.#ovGroups;
+      for (let s = 0; s < this.#ovCap; s++) {
+        const gp = groups[s] as number;
+        if (gp !== 0) {
+          yield { group: gp - 1, id: -1 - s };
+          if ((++emitted & 511) === 0) yield;
+        } else if ((s & 511) === 511) {
+          yield;
+        }
+      }
+    }
+  }
+
+  memberBytes(): number {
+    return 16;
+  }
+
+  memberValue(id: number, type: PhysicalType): FlatVector {
+    if (id < 0) {
+      const s = -1 - id;
+      if (!this.#ovWide) return this.#emitI32(this.#ovI32[s] ?? 0, type);
+      if (this.#family === "f64") return this.#emitF64(this.#ovF64[s] ?? 0, type);
+      return this.#emitI64(this.#ovI64[s * 2] ?? 0, this.#ovI64[s * 2 + 1] ?? 0, type);
+    }
+    if (id < MAX_PER_GROUP) return this.#emitI32(0, type);
+    if (id < PER_GROUP_SLOT_BASE) return this.#emitF64(NaN, type);
+    const offset = id - PER_GROUP_SLOT_BASE;
+    const group = offset % MAX_PER_GROUP;
+    const s = (offset - group) / MAX_PER_GROUP;
+    const bucket = this.#groups[group];
+    if (bucket === undefined) throw new Error("Missing primitive distinct group");
+    if (!bucket.wide) return this.#emitI32(bucket.i32[s] ?? 0, type);
+    if (this.#family === "f64") return this.#emitF64(bucket.f64[s] ?? 0, type);
+    return this.#emitI64(bucket.i64[s * 2] ?? 0, bucket.i64[s * 2 + 1] ?? 0, type);
+  }
+
+  #emitI32(v: number, type: PhysicalType): FlatVector {
+    switch (type.kind) {
+      case "bool":
+        return {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "bool", values: Uint8Array.of(v ? 1 : 0) },
+        };
+      case "int32":
+      case "date":
+        return {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "i32", values: Int32Array.of(v) },
+        };
+      case "float32":
+        return {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "f32", values: Float32Array.of(v) },
+        };
+      case "float64":
+        return {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "f64", values: Float64Array.of(v) },
+        };
+      case "int64":
+      case "time":
+      case "timestamp":
+        return {
+          form: "flat",
+          type,
+          length: 1,
+          validity: null,
+          data: { layout: "int64", values: { repr: "safe", values: Float64Array.of(v) } },
+        };
+      default:
+        throw new TypeError(`Unsupported primitive distinct emit type: ${type.kind}`);
+    }
+  }
+
+  #emitF64(v: number, type: PhysicalType): FlatVector {
+    if (type.kind === "float32") {
+      return {
+        form: "flat",
+        type,
+        length: 1,
+        validity: null,
+        data: { layout: "f32", values: Float32Array.of(v) },
+      };
+    }
+    return {
+      form: "flat",
+      type,
+      length: 1,
+      validity: null,
+      data: { layout: "f64", values: Float64Array.of(v) },
+    };
+  }
+
+  #emitI64(lo: number, hi: number, type: PhysicalType): FlatVector {
+    const num = hi * TWO32 + (lo >>> 0);
+    if (num >= -MAX_SAFE && num <= MAX_SAFE) {
+      return {
+        form: "flat",
+        type,
+        length: 1,
+        validity: null,
+        data: { layout: "int64", values: { repr: "safe", values: Float64Array.of(num) } },
+      };
+    }
+    const big = (BigInt(hi) << 32n) | BigInt(lo >>> 0);
+    return {
+      form: "flat",
+      type,
+      length: 1,
+      validity: null,
+      data: { layout: "int64", values: { repr: "int64", values: BigInt64Array.of(big) } },
+    };
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#groups.fill(undefined);
+    this.#activePerGroup = 0;
+    this.#ovCap = 0;
+    this.#ovMask = 0;
+    this.#ovLimit = 0;
+    this.#ovSize = 0;
+    this.#ovGroups = EMPTY_I32;
+    this.#ovI32 = EMPTY_I32;
+    this.#ovF64 = EMPTY_F64;
+    this.#ovI64 = EMPTY_I32;
+    this.#memory.close();
+  }
+}

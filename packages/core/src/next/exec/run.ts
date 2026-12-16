@@ -676,7 +676,9 @@ export class QueryRuntime {
   }
   retryResidentSources(
     sources: ReadonlyArray<{ readonly tableId: number }>,
+    wait = true,
   ): MaybePromise<boolean> {
+    if (!wait && (!QueryRuntime.retainUpFront || this.plan.root.op === "modify")) return false;
     let changed = false;
     const remaining = sources.values();
     const install = (tableId: number, table: TableSnapshot): MaybePromise<void> => {
@@ -684,7 +686,7 @@ export class QueryRuntime {
       if (this.#closed) throw new QueryCancelledError();
       if (!table.prepareRead) return;
       if (this.plan.root.op !== "modify" && (table.segmentCount ?? table.segments.length) === 1) {
-        const installed = this.#retainWhole(tableId, table, true);
+        const installed = this.#retainWhole(tableId, table, wait);
         if (installed instanceof Promise)
           return installed.then((done) => {
             if (done) changed = true;
@@ -700,10 +702,16 @@ export class QueryRuntime {
         for (const segment of table.segments)
           if (segment.kind === "memory" && segment.rowCount > 0) memory++;
       }
+      if (!wait && memory === 0) return;
       // What main charged: the recipe builds no wrappers of its own; the ones a read uses are the
       // view's, built as it reads them (#82 round 4 review, P2: funding a wrapper for every stored
       // group needed 16,640 B more than main beside 64 of them).
-      const bytes = 8192 + memory * (1024 + table.columns.length * 16);
+      const recipeBytes = table.residentRecipeBytes?.();
+      if (!wait && recipeBytes === 0) return;
+      const bytes =
+        recipeBytes !== undefined && recipeBytes > 0
+          ? recipeBytes
+          : 8192 + memory * (1024 + table.columns.length * 16);
       const options = {
         label: `query#${String(this.request.queryId)}/source-recipe`,
         minimumBytes: bytes,
@@ -737,9 +745,12 @@ export class QueryRuntime {
         }
       };
       const grant = this.governor.tryAdmit(options);
-      return grant === null
-        ? this.governor.admit({ ...options, signal: this.signal }).then(bind)
-        : bind(grant);
+      if (grant !== null) {
+        bind(grant);
+        return;
+      }
+      if (!wait) return;
+      return this.governor.admit({ ...options, signal: this.signal }).then(bind);
     };
     const next = (): MaybePromise<boolean> => {
       for (let item = remaining.next(); !item.done; item = remaining.next()) {
