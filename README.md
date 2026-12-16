@@ -69,6 +69,7 @@ pnpm run check:fast        # static checks + diff-affected unit tests (runs on p
 pnpm run check             # full format, types, lint, build, API contract, and SQL suites
 pnpm run test:browser      # real-browser library, multi-tab, and site Playwright suites
 pnpm run test:consumer     # pack tarballs and test in a clean Vite consumer app
+pnpm run release:preflight # verify versions, API contract, tarballs, npm dry-run, and consumer smoke
 pnpm run site:dev          # docs site, live console, and browser benchmarks
 pnpm run benchmark:browser # Chromium OPFS benchmarks vs SQLite-Wasm and DuckDB-Wasm
 ```

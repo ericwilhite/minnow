@@ -55,6 +55,7 @@
     "check:release": "pnpm run check && pnpm run test:sql:full && pnpm run test:simulator:full && pnpm run test:native-write:large && pnpm run test:packed:full && pnpm run test:browser:conformance && pnpm run test:browser:site && pnpm run test:consumer",
     "version:check": "vite-node scripts/version.mts check",
     "version:set": "vite-node scripts/version.mts set",
+    "release:preflight": "vite-node scripts/release-preflight.mts",
     "release:publish": "vite-node scripts/publish-packages.mts",
     "soak": "vite-node scripts/soak.mts",
     "soak:memory": "NODE_OPTIONS=--expose-gc vite-node scripts/memory-soak.mts",

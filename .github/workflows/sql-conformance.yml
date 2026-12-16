@@ -16,28 +16,26 @@ jobs:
     name: Full pinned SQLLogicTest profile
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/install
         with:
           node-version: 24
-          cache: pnpm
-      - run: bash scripts/ci-install.sh
       - run: pnpm run test:sql:full
 
   simulator:
     name: Long deterministic simulator
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/install
         with:
           node-version: 24
-          cache: pnpm
-      - run: bash scripts/ci-install.sh
       - run: pnpm run test:simulator:full
 
   native-write-large:
@@ -46,14 +44,13 @@ jobs:
     name: Large native writes against PostgreSQL
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/install
         with:
           node-version: 24
-          cache: pnpm
-      - run: bash scripts/ci-install.sh
       - run: pnpm run test:native-write:large
 
   browser-conformance:
@@ -80,12 +77,9 @@ jobs:
             cache_path: ~/Library/Caches/ms-playwright
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/install
         with:
           node-version: 24
-          cache: pnpm
-      - run: bash scripts/ci-install.sh
       - name: Resolve Playwright version
         id: playwright
         run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
@@ -120,14 +114,13 @@ jobs:
     name: Randomized engine and storage soak
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/install
         with:
           node-version: 24
-          cache: pnpm
-      - run: bash scripts/ci-install.sh
       # Some soaked suites import the built packages (packages/kysely/next imports core/dist), so
       # build them first, as the unit-test jobs do. Without it every scheduled soak since 5fa5fbb5
       # failed at next-native-kysely-live with ERR_MODULE_NOT_FOUND, skipping every suite after it.

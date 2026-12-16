@@ -1,9 +1,8 @@
 # Run the exhaustive release gates on demand, without registry credentials or publishing.
 #
-# On dispatch only (`gh workflow run "Release readiness" --ref <branch>`). It used to run on every
-# pull request, where its eight long jobs, three on macOS, queued behind and starved the merge gate;
-# release.yml runs the same full SQL, simulator and browser conformance after every green CI run on
-# main, before anything is published.
+# On dispatch only (`gh workflow run "Release readiness" --ref <branch>`). Release PRs now run
+# these same gates automatically inside `ci.yml` before merge, and `release.yml` runs them on main
+# when unpublished versions are detected before anything is published.
 name: Release readiness
 
 on:
@@ -17,18 +16,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  preflight:
+    name: Release preflight (versions, API, tarballs, npm dry-run, consumer smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      - name: Resolve Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: browser
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-chromium-${{ steps.playwright.outputs.version }}
+      - name: Install browser
+        run: pnpm exec playwright install chromium
+        if: steps.browser.outputs.cache-hit != 'true'
+      - name: Install browser system dependencies
+        run: pnpm exec playwright install-deps chromium
+      - run: pnpm run release:preflight
+
   conformance:
     name: Full SQL and simulator conformance
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/install
         with:
           node-version: 24
-          cache: pnpm
-      - run: bash scripts/ci-install.sh
       - run: pnpm run test:sql:full
       - run: pnpm run test:simulator:full
 
@@ -78,12 +102,9 @@ jobs:
             cache_path: ~/Library/Caches/ms-playwright
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/install
         with:
           node-version: 24
-          cache: pnpm
-      - run: bash scripts/ci-install.sh
       - name: Resolve Playwright version
         id: playwright
         run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"

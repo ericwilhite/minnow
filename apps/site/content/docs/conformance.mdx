@@ -26,6 +26,7 @@ If you're contributing to Minnow or verifying a build from source:
 | `pnpm run test:browser:library`                                                         | Real-browser Playwright library & differential suites.                                        |
 | `pnpm exec playwright test --config playwright.next-owner.config.ts --project chromium` | Real-browser multi-tab failover, concurrency stress, and storage resiliency/integrity suites. |
 | `pnpm run api:check`                                                                    | Verifies every public package export matches the checked declaration snapshot.                |
-| `pnpm run version:check`                                                                | Verifies workspace versions, `versions.json`, and `changelog.mdx` stay in sync.               |
+| `pnpm run version:check`                                                                | Verifies workspace versions, `versions.json`, dist-tags, and `changelog.mdx` stay in sync.    |
+| `pnpm run release:preflight`                                                            | Verifies versions, API contract, tarballs, npm dry-run status, and packed consumer smoke.     |
 
 Want to measure performance on your own hardware? Run the live browser benchmarks at [/benchmarks](/benchmarks).

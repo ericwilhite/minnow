@@ -23,8 +23,10 @@ function fixture(version: string) {
   for (const dir of ["scripts/lib", "packages/core", "apps/site/public", "apps/site/content/docs"])
     mkdirSync(join(root, dir), { recursive: true });
   copyFileSync(new URL("./version.mts", import.meta.url), join(root, "scripts/version.mts"));
-  const helper = new URL("./lib/r6-acceptance.mts", import.meta.url);
-  if (existsSync(helper)) copyFileSync(helper, join(root, "scripts/lib/r6-acceptance.mts"));
+  for (const lib of ["r6-acceptance.mts", "release.mts"]) {
+    const helper = new URL(`./lib/${lib}`, import.meta.url);
+    if (existsSync(helper)) copyFileSync(helper, join(root, "scripts/lib", lib));
+  }
   writeFileSync(
     join(root, "package.json"),
     JSON.stringify({
@@ -543,4 +545,156 @@ process.exit(0);
   const badNumeric = runPublish("1.0.0-0");
   expect(badNumeric.result.status).not.toBe(0);
   expect(badNumeric.result.stderr).toContain("alphabetic dist-tag channel");
+});
+
+it("catches invalid prerelease channels, private manifest drift, and site.spec.ts changelog date mismatches in version:check", () => {
+  // Invalid numeric prerelease channel fails in version:check (not 40 minutes later in publish).
+  const badPrerelease = fixture("0.21.0-0");
+  const badResult = check(badPrerelease);
+  expect(badResult.status).not.toBe(0);
+  expect(badResult.stderr).toContain("alphabetic dist-tag channel");
+
+  // Private root manifest version drift is caught by version:check.
+  const privateDrift = fixture("0.21.0");
+  writeFileSync(
+    join(privateDrift, "package.json"),
+    JSON.stringify({
+      name: "r6-fixture",
+      private: true,
+      type: "module",
+      version: "0.20.9",
+      workspaces: ["packages/*"],
+    }),
+  );
+  const driftResult = check(privateDrift);
+  expect(driftResult.status).not.toBe(0);
+  expect(driftResult.stderr).toContain("private manifest is on 0.20.9");
+
+  // Hardcoded changelog heading date in apps/site/tests/site.spec.ts must match changelog.mdx.
+  const dateMismatch = fixture("0.21.0");
+  writeFileSync(
+    join(dateMismatch, "apps/site/content/docs/changelog.mdx"),
+    "## 0.21.0 — December 16, 2026\n\n`@minnowdb/core@0.21.0`\n",
+  );
+  mkdirSync(join(dateMismatch, "apps/site/tests"), { recursive: true });
+  writeFileSync(
+    join(dateMismatch, "apps/site/tests/site.spec.ts"),
+    'expect(releases).toContain("## 0.21.0 — December 15, 2026");\n',
+  );
+  const mismatchResult = check(dateMismatch);
+  expect(mismatchResult.status).not.toBe(0);
+  expect(mismatchResult.stderr).toContain('expects "## 0.21.0 — December 15, 2026"');
+  expect(mismatchResult.stderr).toContain('has "## 0.21.0 — December 16, 2026"');
+
+  writeFileSync(
+    join(dateMismatch, "apps/site/tests/site.spec.ts"),
+    'expect(releases).toContain("## 0.21.0 — December 16, 2026");\n',
+  );
+  expect(check(dateMismatch).status).toBe(0);
+});
+
+it("supports --detect mode and validates every pending tarball before publishing the first package", () => {
+  const root = fixture("0.21.0");
+  mkdirSync(join(root, "packages/export"), { recursive: true });
+  writeFileSync(
+    join(root, "packages/export/package.json"),
+    JSON.stringify({ name: "@minnowdb/export", version: "0.21.0" }),
+  );
+  copyFileSync(
+    new URL("./publish-packages.mts", import.meta.url),
+    join(root, "scripts/publish-packages.mts"),
+  );
+
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  const logFile = join(root, "npm-calls.json");
+  const modeFile = join(root, "npm-mode.txt");
+  const ghOutput = join(root, "github-output.txt");
+  writeFileSync(logFile, "[]");
+  writeFileSync(modeFile, "already-published");
+  writeFileSync(ghOutput, "");
+  const npm = join(bin, "npm");
+  writeFileSync(
+    npm,
+    `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+const log = JSON.parse(readFileSync(${JSON.stringify(logFile)}, "utf8"));
+log.push({ cwd: process.cwd(), args });
+writeFileSync(${JSON.stringify(logFile)}, JSON.stringify(log));
+if (args[0] === "view") {
+  if (mode === "already-published") {
+    process.stdout.write("0.21.0\\n");
+    process.exit(0);
+  }
+  process.stderr.write("E404 Not Found\\n");
+  process.exit(1);
+}
+if (args[0] === "pack") {
+  if (mode === "stray-second" && process.cwd().endsWith("export")) {
+    process.stdout.write(JSON.stringify([{ files: [{ path: "dist/index.js" }, { path: "dist/index.test.js" }] }]));
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify([{ files: [{ path: "dist/index.js" }] }]));
+  process.exit(0);
+}
+process.exit(0);
+`,
+  );
+  chmodSync(npm, 0o755);
+
+  // When everything is already published, --detect writes has_pending=false.
+  const nonePending = spawnSync(
+    process.execPath,
+    [join(root, "scripts/publish-packages.mts"), "--detect", "--json", "--github-output"],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...cleanGitEnv(), PATH: `${bin}:${process.env.PATH ?? ""}`, GITHUB_OUTPUT: ghOutput },
+    },
+  );
+  expect(nonePending.status, nonePending.stderr).toBe(0);
+  expect(JSON.parse(nonePending.stdout)).toEqual({
+    hasPending: false,
+    pending: [],
+    alreadyPublished: ["@minnowdb/core@0.21.0", "@minnowdb/export@0.21.0"],
+  });
+  expect(readFileSync(ghOutput, "utf8")).toContain("has_pending=false\n");
+
+  // When unpublished packages exist, --detect writes has_pending=true and lists them.
+  writeFileSync(modeFile, "stray-second");
+  writeFileSync(ghOutput, "");
+  const hasPending = spawnSync(
+    process.execPath,
+    [join(root, "scripts/publish-packages.mts"), "--detect", "--json", "--github-output"],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...cleanGitEnv(), PATH: `${bin}:${process.env.PATH ?? ""}`, GITHUB_OUTPUT: ghOutput },
+    },
+  );
+  expect(hasPending.status, hasPending.stderr).toBe(0);
+  expect(JSON.parse(hasPending.stdout)).toEqual({
+    hasPending: true,
+    pending: ["@minnowdb/core@0.21.0", "@minnowdb/export@0.21.0"],
+    alreadyPublished: [],
+  });
+  expect(readFileSync(ghOutput, "utf8")).toContain("has_pending=true\n");
+
+  // Atomic preflight: a stray test file in @minnowdb/export stops BEFORE publishing @minnowdb/core.
+  writeFileSync(logFile, "[]");
+  const atomicFail = spawnSync(
+    process.execPath,
+    [join(root, "scripts/publish-packages.mts"), "--dry-run"],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...cleanGitEnv(), PATH: `${bin}:${process.env.PATH ?? ""}` },
+    },
+  );
+  expect(atomicFail.status).not.toBe(0);
+  expect(atomicFail.stderr).toContain("@minnowdb/export would ship 1 file(s)");
+  const calls = JSON.parse(readFileSync(logFile, "utf8")) as Array<{ args: string[] }>;
+  expect(calls.some((call) => call.args[0] === "publish")).toBe(false);
 });

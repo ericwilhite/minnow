@@ -57,14 +57,13 @@ Facts about this repository that are easy to get wrong:
 - **Always use `pnpm` (never `npm` / `npx`) for workspace installs, scripts, and tooling.** The
   workspace is managed by `pnpm` (`pnpm-workspace.yaml`, `pnpm-lock.yaml`, `packageManager` in
   `package.json`). Use `pnpm install`, `pnpm run ...`, and `pnpm exec ...`.
-- **Pushing runs `pnpm run check:fast`.** `.githooks/pre-push` (installed by `pnpm run prepare`,
-  via `core.hooksPath`) runs the static checks and only the unit tests your diff can affect, in a
-  few minutes; a `next/` engine change reaches most of the suite and takes longer. It checks the
+- **Pushing runs `pnpm run check:fast` (and auto-escalates for releases or `main`).** `.githooks/pre-push` (installed by `pnpm run prepare`,
+  via `core.hooksPath`) runs the static checks (including `version:check` and `api:check:built`) and only the unit tests your diff can affect, in a
+  few minutes; a `next/` engine change reaches most of the suite and takes longer. Pushing a branch with a version/release change automatically escalates to full static parity (`pnpm run check:fast -- --full-static`) plus `pnpm run release:preflight -- --built --skip-consumer`, and pushing directly to `main` runs `pnpm run check`. It checks the
   **working tree**, not the pushed commits: with several sessions sharing this tree, a red gate
   may come from another session's in-flight edits, not yours. `MINNOW_PRE_PUSH=full git push`
   runs the whole `pnpm run check` instead. Escape hatch: `git push --no-verify`, only when you know
-  why the gate is red. CI runs only the affected tests on pull requests and the whole gate on
-  `main`; `gh workflow run CI --ref <branch>` runs the whole gate on a branch.
+  why the gate is red. In CI, every pull request runs the full whole-repo static suite (matching `main`), targeted companion-package coverage / site browser / consumer checks when relevant, and automatically escalates to the full `main` gate (plus release preflight and conformance for release PRs) before merge; `gh workflow run CI --ref <branch>` runs the whole gate on any branch.
 - **`scripts/` is type-checked by its own project, not `tsc -b`.** `scripts/tsconfig.json`
   (noEmit) covers `scripts/**` and the root vitest/playwright configs, and `pnpm run typecheck`
   runs it — plus `packages/core/browser` and `packages/core/browser-tests` — after the package

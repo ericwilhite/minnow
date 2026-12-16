@@ -1,23 +1,23 @@
 /**
  * Proves one change quickly: the static checks plus only the unit tests the change can affect.
  *
- *   npm run check:fast                     # against the merge base with origin/main
- *   npm run check:fast -- --base <ref>     # against another base
- *   npm run check:fast -- --list           # build, print the selected tests and why, run none
- *   npm run check:fast -- --shard=1/2      # any other argument goes to vitest
- *   --skip-tests, --skip-static            # only one half (CI runs them as separate jobs)
- *   --emit <file>, --selection <file>      # select once, run the tests elsewhere (CI)
+ *   pnpm run check:fast                     # against the merge base with origin/main
+ *   pnpm run check:fast -- --base <ref>     # against another base
+ *   pnpm run check:fast -- --list           # build, print the selected tests and why, run none
+ *   pnpm run check:fast -- --full-static    # run whole-repo format and lint (matching main CI)
+ *   pnpm run check:fast -- --shard=1/2      # any other argument goes to vitest
+ *   --skip-tests, --skip-static             # only one half (CI runs them as separate jobs)
+ *   --emit <file>, --selection <file>       # select once, run the tests elsewhere (CI)
  *
  * Changed files are the commits since the base plus the working tree, including untracked files.
  * It builds the packages incrementally (tests import their `dist/`), then runs, side by side:
- * version check, Prettier and ESLint on the changed files, the whole typecheck, and the affected
- * unit tests (scripts/lib/affected-tests.mts says how a test counts as affected).
+ * version check, API declaration contract check, Prettier and ESLint (on changed files, or the
+ * whole repository with `--full-static` or on lint/config/release changes), the whole typecheck,
+ * and the affected unit tests (scripts/lib/affected-tests.mts says how a test counts as affected).
  *
- * This is the pre-merge fast path, not the whole gate. Lint sees only the changed files (the
- * whole repository when the lint configuration or a global input changed), coverage floors are not
- * judged, and the browser, oldest-Node and latency suites do not run. CI's whole gate, on every
- * push to main and on dispatch (`.github/workflows/ci.yml`), runs all of them; `npm run check`
- * runs the whole unit suite with coverage locally.
+ * This is the pre-merge fast path, not the whole gate. Coverage floors, browser suites, oldest-Node
+ * tests, and latency suites run in CI (full main gate automatically runs on release/config PRs and
+ * on every push to main); `pnpm run check` runs the whole unit suite with coverage locally.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -42,7 +42,7 @@ const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 // Its own flags; any other argument goes to Vitest.
 const argv = process.argv.slice(2).filter((arg) => arg !== "--");
 const valued = new Set(["--base", "--emit", "--selection"]);
-const flags = new Set(["--list", "--skip-tests", "--skip-static", "--prepared"]);
+const flags = new Set(["--list", "--skip-tests", "--skip-static", "--prepared", "--full-static"]);
 const own: string[] = [];
 const vitestArgs: string[] = [];
 for (let i = 0; i < argv.length; i += 1) {
@@ -58,6 +58,7 @@ const emitAt = own.indexOf("--emit");
 const selectionAt = own.indexOf("--selection");
 const skipTests = own.includes("--skip-tests");
 const skipStatic = own.includes("--skip-static");
+const fullStatic = own.includes("--full-static");
 const baseAt = own.indexOf("--base");
 const baseArg = baseAt >= 0 ? own[baseAt + 1] : process.env.MINNOW_FAST_BASE;
 
@@ -260,9 +261,15 @@ if (listOnly) {
 
 const existing = changed.filter((file) => existsSync(resolve(root, file)));
 // Any changed path, deleted ones included: a deleted lint configuration must lint everything.
-const lintAll = changed.some(
-  (file) => /^eslint\.config\./u.test(file) || isGlobalInput(file, inert),
-);
+const lintAll =
+  fullStatic ||
+  changed.some(
+    (file) =>
+      /^eslint\.config\./u.test(file) ||
+      file === "apps/site/public/versions.json" ||
+      file === "packages/core/r6-acceptance.json" ||
+      isGlobalInput(file, inert),
+  );
 const lintable = existing.filter((file) => /\.(c|m)?(t|j)sx?$/u.test(file));
 
 const skip = (name: string): Promise<Result> => Promise.resolve({ name, code: 0, output: "" });
@@ -281,10 +288,13 @@ async function staticChecks(): Promise<Result[]> {
       ]),
     );
   results.push(await run("version check", "pnpm", ["run", "--silent", "version:check"]));
+  results.push(await run("API contract", "pnpm", ["run", "--silent", "api:check:built"]));
   results.push(
-    await (existing.length > 0
-      ? run("format", "pnpm", ["exec", "prettier", "--check", "--ignore-unknown", ...existing])
-      : skip("format")),
+    await (fullStatic
+      ? run("format (whole repository)", "pnpm", ["run", "--silent", "format"])
+      : existing.length > 0
+        ? run("format", "pnpm", ["exec", "prettier", "--check", "--ignore-unknown", ...existing])
+        : skip("format")),
   );
   // The package build above already type-checked the packages; these are the rest of
   // `pnpm run typecheck`, against that build.
