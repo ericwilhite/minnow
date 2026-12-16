@@ -553,13 +553,10 @@ export function numericLogBase(
     return errOutcome("2201E", "cannot take logarithm of a negative number");
   }
   if (xsp === 0 && xc === 0n) return errOutcome("2201E", "cannot take logarithm of zero");
-  if (bsp === 0 && bc === 10n ** BigInt(bs)) return DIV_ZERO_ERR;
   if (bsp === 2 && xsp === 2) return DEC_NAN;
   if (bsp === 2) return okDecimal(0n, 0);
-  if (xsp === 2) {
-    const baseLt1 = bc < 10n ** BigInt(bs);
-    return baseLt1 ? DEC_NEG_INF : DEC_POS_INF;
-  }
+  if (xsp === 2) return DEC_POS_INF;
+  if (bsp === 0 && bc === 10n ** BigInt(bs)) return DIV_ZERO_ERR;
   const xDweight = estimateLnDweight(xc, xs);
   const bDweight = estimateLnDweight(bc, bs);
   const sweight = xDweight - bDweight;
@@ -725,7 +722,16 @@ export function numericPower(
   const expIntDigits = Math.max(0, decimalDigitCount(bc < 0n ? -bc : bc) - bs);
   const lnAGuard = Math.max(0, -estimateLnDweight(absA, as));
   const work = rscale + resIntDigits + expIntDigits + lnAGuard + 24;
-  const lnA = fixedLn(absA, as, work);
+  // Match PostgreSQL `power_var`: near the `NUMERIC_MAX_DISPLAY_SCALE` underflow cliff
+  // (`rscale + trunc(estLog10) <= 0`), `ln_var` runs at `max(8, rscale + trunc(estLog10) + 8) + lnAGuard`.
+  const lnWork =
+    estLog10 < 0 && rscale === NUMERIC_MAX_DISPLAY_SCALE && rscale + Math.trunc(estLog10) <= 0
+      ? Math.max(8, rscale + Math.trunc(estLog10) + 8) + lnAGuard
+      : work;
+  const lnA =
+    lnWork < work
+      ? fixedLn(absA, as, lnWork) * 10n ** BigInt(work - lnWork)
+      : fixedLn(absA, as, work);
   const bScaled =
     work >= bs ? bc * 10n ** BigInt(work - bs) : roundDecimalCoefficientLocal(bc, bs - work, 0);
   const prod = (lnA * bScaled) / 10n ** BigInt(work);

@@ -14,7 +14,7 @@ import type {
   TableDef,
   TableInput,
 } from "../access/catalog.js";
-import { normalizedColumnBackfill } from "../../engine/catalog-mutations.js";
+import { normalizeSqlDomainValue } from "../../engine/sql-domains.js";
 import {
   decimalLiteral,
   floatLiteral,
@@ -630,13 +630,34 @@ export function missingValue(
   // Validation uses resolved enum labels; the front end leaves a named type's labels empty.
   // Domain normalizers return the old engine's tagged representation, which is never a
   // native literal. Keep the source spelling for native coercion after validating it.
-  if (type.kind !== "decimal")
-    normalizedColumnBackfill(
+  if (type.kind !== "decimal") {
+    const target =
       type.kind === "enum" && column.sqlDomain?.kind === "enum"
         ? { ...column, sqlDomain: { ...column.sqlDomain, values: [...type.labels] } }
-        : column,
-      column.backfill,
-    );
+        : column;
+    const raw = column.backfill;
+    if (target.sqlDomain !== undefined) {
+      if (normalizeSqlDomainValue(target.sqlDomain, raw) === null)
+        throw new TypeError(`Backfill cannot be NULL: ${target.name}`);
+    } else {
+      const valid =
+        target.type === "datetime"
+          ? raw instanceof Date && Number.isFinite(dateMilliseconds(raw))
+          : target.type === "number"
+            ? typeof raw === "number" &&
+              Number.isFinite(raw) &&
+              (target.integer !== true || Number.isSafeInteger(raw))
+            : typeof raw === target.type;
+      if (!valid) throw new TypeError(`Backfill does not fit column: ${target.name}`);
+      if (
+        target.enumValues !== undefined &&
+        typeof raw === "string" &&
+        !target.enumValues.includes(raw)
+      ) {
+        throw new TypeError(`Backfill must be one of the enum values: ${target.name}`);
+      }
+    }
+  }
   const value = column.backfill;
   // API numbers are already Float64 values, not SQL NUMERIC spellings. Preserve their
   // declared physical type without requiring a runtime cast of a fabricated SQL literal.

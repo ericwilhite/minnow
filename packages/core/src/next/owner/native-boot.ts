@@ -24,6 +24,7 @@ import { loadSnapshot, validateSnapshotScope } from "../write/snapshot-load.js";
 import { snapshotSpoolGrants, spoolSnapshotInput } from "../write/snapshot-source.js";
 import { SnapshotScopeError } from "../snapshot-errors.js";
 import { createLowerer } from "../lower/create.js";
+import { evalConstScalar } from "./const-eval.js";
 import { directChunkReads } from "../exec/scan.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
@@ -728,7 +729,7 @@ async function openResources(
       },
     };
     engine = composeEngine({
-      planner: createLowerer(),
+      planner: createLowerer({ evalConst: evalConstScalar }),
       writePath: path,
       governor,
       spill,
