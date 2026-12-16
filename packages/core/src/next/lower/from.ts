@@ -2667,34 +2667,11 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
     const colId = scan.columns[idx];
     return colId !== undefined && uniqueColIds.has(colId);
   };
-  const negateCompare = (
-    cmp: "=" | "<>" | "<" | "<=" | ">" | ">=",
-  ): "=" | "<>" | "<" | "<=" | ">" | ">=" => {
-    switch (cmp) {
-      case "=":
-        return "<>";
-      case "<>":
-        return "=";
-      case "<":
-        return ">=";
-      case "<=":
-        return ">";
-      case ">":
-        return "<=";
-      case ">=":
-        return "<";
-    }
-  };
-  const boolLiteralValue = (expr: ScalarExpr): boolean | null => {
-    if (
-      expr.op === "literal" &&
-      expr.value.validity === null &&
-      expr.value.data.layout === "bool"
-    ) {
-      return expr.value.data.values[0] !== 0;
-    }
-    return null;
-  };
+  const NEGATE_CMP = { "=": "<>", "<>": "=", "<": ">=", "<=": ">", ">": "<=", ">=": "<" } as const;
+  const boolLiteralValue = (expr: ScalarExpr): boolean | null =>
+    expr.op === "literal" && expr.value.validity === null && expr.value.data.layout === "bool"
+      ? expr.value.data.values[0] !== 0
+      : null;
   const normalizeExpr = (expr: ScalarExpr): ScalarExpr => {
     let cur = expr;
     let negated = false;
@@ -2723,7 +2700,7 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
       break;
     }
     if (!negated) return cur;
-    if (cur.op === "compare") return { ...cur, cmp: negateCompare(cur.cmp) };
+    if (cur.op === "compare") return { ...cur, cmp: NEGATE_CMP[cur.cmp] };
     if (
       cur.op === "isNull" ||
       cur.op === "inList" ||
@@ -2733,36 +2710,7 @@ function probeExceedsSingleLookupRows(rel: Rel, builder: PlanBuilder): boolean {
       return { ...cur, negated: !cur.negated };
     return { op: "not", arg: cur, type: expr.type };
   };
-  const hasColumnRef = (expr: ScalarExpr): boolean => {
-    switch (expr.op) {
-      case "column":
-        return true;
-      case "literal":
-      case "param":
-        return false;
-      case "not":
-      case "isNull":
-        return hasColumnRef(expr.arg);
-      case "cast":
-        return hasColumnRef(expr.input);
-      case "compare":
-      case "distinctFrom":
-        return hasColumnRef(expr.left) || hasColumnRef(expr.right);
-      case "and":
-      case "or":
-      case "call":
-        return expr.args.some(hasColumnRef);
-      case "inList":
-        return hasColumnRef(expr.arg) || expr.list.some(hasColumnRef);
-      case "like":
-        return hasColumnRef(expr.arg) || hasColumnRef(expr.pattern);
-      case "case":
-        return (
-          expr.branches.some((b) => hasColumnRef(b.when) || hasColumnRef(b.then)) ||
-          (expr.otherwise !== null && hasColumnRef(expr.otherwise))
-        );
-    }
-  };
+  const hasColumnRef = (expr: ScalarExpr): boolean => columnsIn(expr).size > 0;
   const isPseudoConstant = (expr: ScalarExpr): boolean =>
     !hasColumnRef(expr) && !exprMayBeVolatile(expr);
   const typeTag = (t: PhysicalType): string => {

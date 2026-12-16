@@ -69,26 +69,35 @@ interface PreEncodedRange {
 }
 type PreEncodedLeaf = PreEncodedKeys | PreEncodedRange | null;
 
+function encodeDedupKeys(
+  tuples: ReadonlyArray<readonly ScalarExpr[]>,
+  slots: readonly FlatVector[],
+  kb: KeyBatch,
+): Uint8Array[] | null {
+  const encoded: Uint8Array[] = [];
+  for (const tuple of tuples) {
+    const key = encodeTupleInto(tuple, slots, kb);
+    if (key === "overflow") return null;
+    if (key === null) continue;
+    let dup = false;
+    for (const prev of encoded) {
+      if (compareBytes(prev, 0, prev.length, key, 0, key.length) === 0) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) encoded.push(Uint8Array.from(key));
+  }
+  return encoded;
+}
+
 function preEncodeLeaf(leaf: IndexLeaf): PreEncodedLeaf {
   if (leaf.op === "keyLookup") {
     if (!leaf.keys.every((t) => t.every((e) => e.op === "literal"))) return null;
     const kb = new KeyBatch(COMPILE_CHARGE, Infinity, 256);
     try {
-      const encoded: Uint8Array[] = [];
-      for (const tuple of leaf.keys) {
-        const key = encodeTupleInto(tuple, [], kb);
-        if (key === "overflow") return null;
-        if (key === null) continue;
-        let dup = false;
-        for (const prev of encoded) {
-          if (compareBytes(prev, 0, prev.length, key, 0, key.length) === 0) {
-            dup = true;
-            break;
-          }
-        }
-        if (!dup) encoded.push(Uint8Array.from(key));
-      }
-      return { kind: "probe", keys: encoded };
+      const keys = encodeDedupKeys(leaf.keys, [], kb);
+      return keys === null ? null : { kind: "probe", keys };
     } finally {
       kb.close();
     }
@@ -102,18 +111,15 @@ function preEncodeLeaf(leaf: IndexLeaf): PreEncodedLeaf {
   const kb = new KeyBatch(COMPILE_CHARGE, Infinity, 256);
   try {
     let lower: Uint8Array | null = null;
-    if (leaf.lower !== null) {
-      const enc = encodeTupleInto(leaf.lower.keys, [], kb);
-      if (enc === "overflow") return null;
-      if (enc === null) return { kind: "range", lower: null, upper: null, empty: true };
-      lower = Uint8Array.from(enc);
-    }
     let upper: Uint8Array | null = null;
-    if (leaf.upper !== null) {
-      const enc = encodeTupleInto(leaf.upper.keys, [], kb);
+    for (const side of [0, 1] as const) {
+      const bound = side === 0 ? leaf.lower : leaf.upper;
+      if (bound === null) continue;
+      const enc = encodeTupleInto(bound.keys, [], kb);
       if (enc === "overflow") return null;
       if (enc === null) return { kind: "range", lower: null, upper: null, empty: true };
-      upper = Uint8Array.from(enc);
+      if (side === 0) lower = Uint8Array.from(enc);
+      else upper = Uint8Array.from(enc);
     }
     return { kind: "range", lower, upper, empty: false };
   } finally {
@@ -183,42 +189,25 @@ function isSupportedLeaf(rel: Rel): rel is IndexLeaf {
   return false;
 }
 
+const FAST_SORT_KINDS = new Set([
+  "bool",
+  "int32",
+  "date",
+  "int64",
+  "time",
+  "timestamp",
+  "float32",
+  "float64",
+  "text",
+  "bytes",
+]);
+
 function isSupportedFetchType(type: PhysicalType): boolean {
-  switch (type.kind) {
-    case "bool":
-    case "int32":
-    case "date":
-    case "int64":
-    case "time":
-    case "timestamp":
-    case "float32":
-    case "float64":
-    case "text":
-    case "bytes":
-    case "enum":
-    case "uuid":
-      return true;
-    default:
-      return false;
-  }
+  return FAST_SORT_KINDS.has(type.kind) || type.kind === "enum" || type.kind === "uuid";
 }
 
 function isSupportedSortType(type: PhysicalType): boolean {
-  switch (type.kind) {
-    case "bool":
-    case "int32":
-    case "date":
-    case "int64":
-    case "time":
-    case "timestamp":
-    case "float32":
-    case "float64":
-    case "text":
-    case "bytes":
-      return true;
-    default:
-      return false;
-  }
+  return FAST_SORT_KINDS.has(type.kind);
 }
 
 function isPureColumnProject(rel: ProjectRel): number[] | null {
@@ -504,80 +493,48 @@ function allocSmallFlat(
   safeInt64: boolean,
   varlenBytes: number,
 ): FlatVector {
-  const bitmapWords = (count + 31) >>> 5;
-  const validity = new Uint32Array(bitmapWords);
+  const validity = new Uint32Array((count + 31) >>> 5);
+  let data: FlatVector["data"];
   switch (type.kind) {
     case "bool":
-      return {
-        form: "flat",
-        type,
-        length: count,
-        validity,
-        data: { layout: "bool", values: new Uint8Array(count) },
-      };
+      data = { layout: "bool", values: new Uint8Array(count) };
+      break;
     case "int32":
     case "date":
-      return {
-        form: "flat",
-        type,
-        length: count,
-        validity,
-        data: { layout: "i32", values: new Int32Array(count) },
-      };
+      data = { layout: "i32", values: new Int32Array(count) };
+      break;
     case "int64":
     case "time":
     case "timestamp":
-      return {
-        form: "flat",
-        type,
-        length: count,
-        validity,
-        data: {
-          layout: "int64",
-          values: safeInt64
-            ? { repr: "safe", values: new Float64Array(count) }
-            : { repr: "int64", values: new BigInt64Array(count) },
-        },
+      data = {
+        layout: "int64",
+        values: safeInt64
+          ? { repr: "safe", values: new Float64Array(count) }
+          : { repr: "int64", values: new BigInt64Array(count) },
       };
+      break;
     case "float32":
-      return {
-        form: "flat",
-        type,
-        length: count,
-        validity,
-        data: { layout: "f32", values: new Float32Array(count) },
-      };
+      data = { layout: "f32", values: new Float32Array(count) };
+      break;
     case "float64":
-      return {
-        form: "flat",
-        type,
-        length: count,
-        validity,
-        data: { layout: "f64", values: new Float64Array(count) },
-      };
+      data = { layout: "f64", values: new Float64Array(count) };
+      break;
     case "uuid":
-      return {
-        form: "flat",
-        type,
-        length: count,
-        validity,
-        data: { layout: "fixed16", bytes: new Uint8Array(count * 16) },
-      };
+      data = { layout: "fixed16", bytes: new Uint8Array(count * 16) };
+      break;
     case "text":
     case "bytes":
-    case "enum": {
-      const offsets = new Int32Array(count + 1);
-      return {
-        form: "flat",
-        type,
-        length: count,
-        validity,
-        data: { layout: "varlen", bytes: new Uint8Array(varlenBytes), offsets },
+    case "enum":
+      data = {
+        layout: "varlen",
+        bytes: new Uint8Array(varlenBytes),
+        offsets: new Int32Array(count + 1),
       };
-    }
+      break;
     default:
       return allocateFlat(type, count);
   }
+  return { form: "flat", type, length: count, validity, data };
 }
 
 function clearValidityIfAllValid(vec: FlatVector, count: number): void {
@@ -624,44 +581,33 @@ function copyScalarSlot(
     return true;
   }
   const sd = flat.data;
+  if (sd.layout !== dd.layout) return false;
   switch (dd.layout) {
     case "bool":
-      if (sd.layout !== "bool") return false;
-      dd.values[dstRow] = sd.values[slot] ?? 0;
-      return true;
     case "i32":
-      if (sd.layout !== "i32") return false;
-      dd.values[dstRow] = sd.values[slot] ?? 0;
-      return true;
     case "f32":
-      if (sd.layout !== "f32") return false;
-      dd.values[dstRow] = sd.values[slot] ?? 0;
-      return true;
     case "f64":
-      if (sd.layout !== "f64") return false;
-      dd.values[dstRow] = sd.values[slot] ?? 0;
+      dd.values[dstRow] = (sd as typeof dd).values[slot] ?? 0;
       return true;
     case "int64": {
-      if (sd.layout !== "int64") return false;
+      const s = (sd as typeof dd).values;
       if (dd.values.repr === "safe") {
-        if (sd.values.repr !== "safe") return false;
-        dd.values.values[dstRow] = sd.values.values[slot] ?? 0;
+        if (s.repr !== "safe") return false;
+        dd.values.values[dstRow] = s.values[slot] ?? 0;
       } else {
         dd.values.values[dstRow] =
-          sd.values.repr === "safe"
-            ? BigInt(sd.values.values[slot] ?? 0)
-            : (sd.values.values[slot] ?? 0n);
+          s.repr === "safe" ? BigInt(s.values[slot] ?? 0) : (s.values[slot] ?? 0n);
       }
       return true;
     }
     case "fixed16":
-      if (sd.layout !== "fixed16") return false;
-      dd.bytes.set(sd.bytes.subarray(slot * 16, slot * 16 + 16), dstRow * 16);
+      dd.bytes.set((sd as typeof dd).bytes.subarray(slot * 16, slot * 16 + 16), dstRow * 16);
       return true;
     case "varlen": {
-      if (sd.layout !== "varlen" || varlenOut === undefined) return false;
-      const start = sd.offsets[slot] ?? 0;
-      const end = sd.offsets[slot + 1] ?? 0;
+      if (varlenOut === undefined) return false;
+      const sv = sd as typeof dd;
+      const start = sv.offsets[slot] ?? 0;
+      const end = sv.offsets[slot + 1] ?? 0;
       const len = end - start;
       if (varlenOut.used + len > FAST_MAX_VARLEN_BYTES) return false;
       if (varlenOut.used + len > varlenOut.bytes.byteLength) {
@@ -674,7 +620,7 @@ function copyScalarSlot(
         varlenOut.bytes = grown;
         (dd as { bytes: Uint8Array }).bytes = grown;
       }
-      varlenOut.bytes.set(sd.bytes.subarray(start, end), varlenOut.used);
+      varlenOut.bytes.set(sv.bytes.subarray(start, end), varlenOut.used);
       dd.offsets[dstRow] = varlenOut.used;
       varlenOut.used += len;
       dd.offsets[dstRow + 1] = varlenOut.used;
@@ -826,6 +772,131 @@ function hasUnsupportedFastParams(parameters: readonly unknown[]): boolean {
   return false;
 }
 
+function isExactFullRangeEq(
+  leaf: Extract<IndexLeaf, { op: "indexRange" }>,
+  indexWidth: number,
+  lowerKey: Uint8Array | null,
+  upperKey: Uint8Array | null,
+): boolean {
+  return (
+    leaf.lower !== null &&
+    leaf.upper !== null &&
+    leaf.lower.inclusive &&
+    leaf.upper.inclusive &&
+    leaf.lower.keys.length === indexWidth &&
+    leaf.upper.keys.length === indexWidth &&
+    lowerKey !== null &&
+    upperKey !== null &&
+    compareBytes(lowerKey, 0, lowerKey.length, upperKey, 0, upperKey.length) === 0
+  );
+}
+
+function planFastRange(
+  spec: FastPointSpec,
+  leaf: Extract<IndexLeaf, { op: "indexRange" }>,
+  index: ReturnType<QueryRuntime["view"]["index"]>,
+  lowerKey: Uint8Array | null,
+  upperKey: Uint8Array | null,
+): { plan: IndexRangePlan; orderSatisfied: boolean } | null {
+  if (index.planRange === undefined) return null;
+  let direction: "asc" | "desc" = leaf.descending ? "desc" : "asc";
+  let orderSatisfied = false;
+  const onlySortKey =
+    spec.kind === "rows" && spec.sortKeys.length === 1 ? spec.sortKeys[0] : undefined;
+  if (
+    onlySortKey !== undefined &&
+    index.def.kind === "ordered" &&
+    onlySortKey.columnId === index.def.columnIds[0]
+  ) {
+    direction = onlySortKey.direction;
+    orderSatisfied = true;
+  }
+  const range: KeyRange = {
+    lower:
+      lowerKey === null
+        ? null
+        : { kind: leaf.lower?.inclusive ? "atLeast" : "after", key: lowerKey },
+    upper:
+      upperKey === null
+        ? null
+        : { kind: leaf.upper?.inclusive ? "through" : "before", key: upperKey },
+  };
+  return { plan: index.planRange(range, direction), orderSatisfied };
+}
+
+function probeKeysSync(
+  index: ReturnType<QueryRuntime["view"]["index"]>,
+  keys: readonly Uint8Array[],
+): number {
+  if (keys.length === 0) return 0;
+  const probeBatch = {
+    count: keys.length,
+    key: (k: number): Uint8Array => at(keys, k),
+  } as unknown as KeyBatch;
+  const probeOut: ProbeOutput = {
+    probes: SCRATCH_PROBES,
+    locators: SCRATCH_LOCATORS,
+    count: 0,
+  };
+  const res = index.probe(probeBatch, probeOut);
+  if (isPromise(res)) {
+    res.catch(() => undefined);
+    return -1;
+  }
+  return res.done && probeOut.count <= FAST_MAX_ROWS ? probeOut.count : -1;
+}
+
+function recordProfile(runtime: QueryRuntime, rel: Rel | null, rows: number, batches = 1): void {
+  if (rel === null) return;
+  const p = runtime.profile(rel);
+  p.rowsOut += rows;
+  p.batchesOut += batches;
+}
+
+function emitFastCount(
+  runtime: QueryRuntime,
+  sink: Operator,
+  plan: PhysicalPlan,
+  spec: FastCountSpec,
+  count: number,
+  recordProfiles: boolean,
+  resultGrant: Grant | null,
+  onTransfer: () => void,
+): boolean {
+  const countVec = allocSmallFlat(spec.outputType, 1, true, 0);
+  (countVec.data as { values: { values: Float64Array } }).values.values[0] = count;
+  countVec.validity = null;
+  if (
+    !installResultAndEmit(runtime, sink, plan, [countVec], 1, null, resultGrant, onTransfer, true)
+  )
+    return false;
+  if (recordProfiles) {
+    const lb = count > 0 ? 1 : 0;
+    recordProfile(runtime, spec.leaf, count, lb);
+    recordProfile(runtime, spec.innerProject, count, lb);
+    recordProfile(runtime, spec.agg, 1);
+    recordProfile(runtime, spec.outerProject, 1);
+  }
+  runtime.pipeline();
+  return true;
+}
+
+function emitFastEmpty(
+  runtime: QueryRuntime,
+  sink: Operator,
+  plan: PhysicalPlan,
+  spec: FastPointSpec,
+  resultGrant: Grant | null,
+  onTransfer: () => void,
+): boolean {
+  if (spec.kind === "count")
+    return emitFastCount(runtime, sink, plan, spec, 0, false, resultGrant, onTransfer);
+  if (!installResultAndEmit(runtime, sink, plan, [], 0, null, resultGrant, onTransfer))
+    return false;
+  runtime.pipeline();
+  return true;
+}
+
 /**
  * Attempts to execute `spec` via the lean point/keyed fast path, acquiring its
  * budget through `runtime.reserve(...)` so whole-query admission hooks, governor
@@ -865,47 +936,20 @@ export function tryFastPoint(
     spec.leaf.op === "indexRange" &&
     spec.preEncoded !== null &&
     spec.preEncoded.kind === "range" &&
-    !spec.preEncoded.empty
+    !spec.preEncoded.empty &&
+    !isExactFullRangeEq(spec.leaf, indexWidth, spec.preEncoded.lower, spec.preEncoded.upper)
   ) {
-    const leaf = spec.leaf;
-    const lowerKey = spec.preEncoded.lower;
-    const upperKey = spec.preEncoded.upper;
-    const exactFullEq =
-      leaf.lower !== null &&
-      leaf.upper !== null &&
-      leaf.lower.inclusive &&
-      leaf.upper.inclusive &&
-      leaf.lower.keys.length === indexWidth &&
-      leaf.upper.keys.length === indexWidth &&
-      lowerKey !== null &&
-      upperKey !== null &&
-      compareBytes(lowerKey, 0, lowerKey.length, upperKey, 0, upperKey.length) === 0;
-    if (!exactFullEq) {
-      if (index.planRange === undefined) return false;
-      let direction: "asc" | "desc" = leaf.descending ? "desc" : "asc";
-      const onlySortKey =
-        spec.kind === "rows" && spec.sortKeys.length === 1 ? spec.sortKeys[0] : undefined;
-      if (
-        onlySortKey !== undefined &&
-        index.def.kind === "ordered" &&
-        onlySortKey.columnId === index.def.columnIds[0]
-      ) {
-        direction = onlySortKey.direction;
-        preRangeOrderSatisfied = true;
-      }
-      const range: KeyRange = {
-        lower:
-          lowerKey === null
-            ? null
-            : { kind: leaf.lower?.inclusive ? "atLeast" : "after", key: lowerKey },
-        upper:
-          upperKey === null
-            ? null
-            : { kind: leaf.upper?.inclusive ? "through" : "before", key: upperKey },
-      };
-      preRangePlan = index.planRange(range, direction);
-      scratchBytes = Math.max(FAST_SCRATCH_BASE_BYTES, preRangePlan.minimumBytes + 65536);
-    }
+    const planned = planFastRange(
+      spec,
+      spec.leaf,
+      index,
+      spec.preEncoded.lower,
+      spec.preEncoded.upper,
+    );
+    if (planned === null) return false;
+    preRangePlan = planned.plan;
+    preRangeOrderSatisfied = planned.orderSatisfied;
+    scratchBytes = Math.max(FAST_SCRATCH_BASE_BYTES, preRangePlan.minimumBytes + 65536);
   }
 
   const resultBytes =
@@ -987,63 +1031,9 @@ function executeFastBody(
     spec.leaf.keys.every((t) => t.length === indexWidth)
   ) {
     try {
-      let locatorCount = 0;
-      const encodedKeys = spec.preEncoded.keys;
-      if (encodedKeys.length > 0) {
-        const probeBatch = {
-          count: encodedKeys.length,
-          key(k: number): Uint8Array {
-            return at(encodedKeys, k);
-          },
-        } as unknown as KeyBatch;
-        const probeOut: ProbeOutput = {
-          probes: SCRATCH_PROBES,
-          locators: SCRATCH_LOCATORS,
-          count: 0,
-        };
-        const res = index.probe(probeBatch, probeOut);
-        if (isPromise(res)) {
-          res.catch(() => undefined);
-          return false;
-        }
-        if (!res.done || probeOut.count > FAST_MAX_ROWS) return false;
-        locatorCount = probeOut.count;
-      }
-      const countVec = allocSmallFlat(spec.outputType, 1, true, 0);
-      (countVec.data as { values: { values: Float64Array } }).values.values[0] = locatorCount;
-      countVec.validity = null;
-      if (
-        !installResultAndEmit(
-          runtime,
-          sink,
-          plan,
-          [countVec],
-          1,
-          null,
-          resultGrant,
-          onTransfer,
-          true,
-        )
-      )
-        return false;
-      const lp = runtime.profile(spec.leaf);
-      lp.rowsOut += locatorCount;
-      lp.batchesOut += locatorCount > 0 ? 1 : 0;
-      if (spec.innerProject !== null) {
-        const ip = runtime.profile(spec.innerProject);
-        ip.rowsOut += locatorCount;
-        ip.batchesOut += locatorCount > 0 ? 1 : 0;
-      }
-      const ap = runtime.profile(spec.agg);
-      ap.rowsOut += 1;
-      ap.batchesOut += 1;
-      if (spec.outerProject !== null) {
-        const op = runtime.profile(spec.outerProject);
-        op.rowsOut += 1;
-        op.batchesOut += 1;
-      }
-      runtime.pipeline();
-      return true;
+      const locatorCount = probeKeysSync(index, spec.preEncoded.keys);
+      if (locatorCount < 0) return false;
+      return emitFastCount(runtime, sink, plan, spec, locatorCount, true, resultGrant, onTransfer);
     } finally {
       if (scratchGrant.allocated > 0) scratchGrant.free(scratchGrant.allocated);
       scratchGrant.close();
@@ -1099,83 +1089,24 @@ function executeFastBody(
     let orderSatisfied = false;
 
     if (leaf.op === "keyLookup") {
-      const fullKey = leaf.keys.every((t) => t.length === indexWidth);
-      if (!fullKey) return false;
+      if (!leaf.keys.every((t) => t.length === indexWidth)) return false;
       let encodedKeys: readonly Uint8Array[];
       if (spec.preEncoded !== null && spec.preEncoded.kind === "probe") {
         encodedKeys = spec.preEncoded.keys;
       } else {
         keyBatch = new KeyBatch(scratchGrant, Infinity, 256);
-        const built: Uint8Array[] = [];
-        for (const tuple of leaf.keys) {
-          const encoded = encodeTupleInto(tuple, slots, keyBatch);
-          if (encoded === "overflow") return false;
-          if (encoded === null) continue;
-          let dup = false;
-          for (const prev of built) {
-            if (compareBytes(prev, 0, prev.length, encoded, 0, encoded.length) === 0) {
-              dup = true;
-              break;
-            }
-          }
-          if (!dup) built.push(Uint8Array.from(encoded));
-        }
+        const built = encodeDedupKeys(leaf.keys, slots, keyBatch);
+        if (built === null) return false;
         encodedKeys = built;
       }
-
-      if (encodedKeys.length > 0) {
-        // Build a lightweight batch view over `encodedKeys` for `index.probe`.
-        const probeBatch = {
-          count: encodedKeys.length,
-          key(k: number): Uint8Array {
-            return at(encodedKeys, k);
-          },
-        } as unknown as KeyBatch;
-        const probeOut: ProbeOutput = {
-          probes: SCRATCH_PROBES,
-          locators: SCRATCH_LOCATORS,
-          count: 0,
-        };
-        const res = index.probe(probeBatch, probeOut);
-        if (isPromise(res)) {
-          res.catch(() => undefined);
-          return false;
-        }
-        if (!res.done || probeOut.count > FAST_MAX_ROWS) return false;
-        locatorCount = probeOut.count;
-      }
+      locatorCount = probeKeysSync(index, encodedKeys);
+      if (locatorCount < 0) return false;
     } else {
-      // leaf.op === "indexRange"
       let lowerKey: Uint8Array | null = null;
       let upperKey: Uint8Array | null = null;
       if (spec.preEncoded !== null && spec.preEncoded.kind === "range") {
-        if (spec.preEncoded.empty) {
-          if (spec.kind === "count") {
-            const countVec = allocSmallFlat(spec.outputType, 1, true, 0);
-            (countVec.data as { values: { values: Float64Array } }).values.values[0] = 0;
-            countVec.validity = null;
-            if (
-              !installResultAndEmit(
-                runtime,
-                sink,
-                plan,
-                [countVec],
-                1,
-                null,
-                resultGrant,
-                onTransfer,
-                true,
-              )
-            )
-              return false;
-            runtime.pipeline();
-            return true;
-          }
-          if (!installResultAndEmit(runtime, sink, plan, [], 0, null, resultGrant, onTransfer))
-            return false;
-          runtime.pipeline();
-          return true;
-        }
+        if (spec.preEncoded.empty)
+          return emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer);
         lowerKey = spec.preEncoded.lower;
         upperKey = spec.preEncoded.upper;
       } else {
@@ -1183,133 +1114,33 @@ function executeFastBody(
         if (leaf.lower !== null) {
           const enc = encodeTupleInto(leaf.lower.keys, slots, keyBatch);
           if (enc === "overflow") return false;
-          if (enc === null) {
-            if (spec.kind === "count") {
-              const countVec = allocSmallFlat(spec.outputType, 1, true, 0);
-              (countVec.data as { values: { values: Float64Array } }).values.values[0] = 0;
-              countVec.validity = null;
-              if (
-                !installResultAndEmit(
-                  runtime,
-                  sink,
-                  plan,
-                  [countVec],
-                  1,
-                  null,
-                  resultGrant,
-                  onTransfer,
-                  true,
-                )
-              )
-                return false;
-              runtime.pipeline();
-              return true;
-            }
-            if (!installResultAndEmit(runtime, sink, plan, [], 0, null, resultGrant, onTransfer))
-              return false;
-            runtime.pipeline();
-            return true;
-          }
+          if (enc === null)
+            return emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer);
           lowerKey = Uint8Array.from(enc);
         }
-
         if (leaf.upper !== null) {
           auxKeyBatch = new KeyBatch(scratchGrant, Infinity, 256);
           const enc = encodeTupleInto(leaf.upper.keys, slots, auxKeyBatch);
           if (enc === "overflow") return false;
-          if (enc === null) {
-            if (spec.kind === "count") {
-              const countVec = allocSmallFlat(spec.outputType, 1, true, 0);
-              (countVec.data as { values: { values: Float64Array } }).values.values[0] = 0;
-              countVec.validity = null;
-              if (
-                !installResultAndEmit(
-                  runtime,
-                  sink,
-                  plan,
-                  [countVec],
-                  1,
-                  null,
-                  resultGrant,
-                  onTransfer,
-                  true,
-                )
-              )
-                return false;
-              runtime.pipeline();
-              return true;
-            }
-            if (!installResultAndEmit(runtime, sink, plan, [], 0, null, resultGrant, onTransfer))
-              return false;
-            runtime.pipeline();
-            return true;
-          }
+          if (enc === null)
+            return emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer);
           upperKey = enc;
         }
       }
 
-      // Fast path for exact full-key equality lowered as indexRange (e.g. non-unique secondary index `WHERE order_id = ?`):
-      const exactFullEq =
-        leaf.lower !== null &&
-        leaf.upper !== null &&
-        leaf.lower.inclusive &&
-        leaf.upper.inclusive &&
-        leaf.lower.keys.length === indexWidth &&
-        leaf.upper.keys.length === indexWidth &&
-        lowerKey !== null &&
-        upperKey !== null &&
-        compareBytes(lowerKey, 0, lowerKey.length, upperKey, 0, upperKey.length) === 0;
-
-      if (exactFullEq && lowerKey !== null) {
-        const keyBytes = lowerKey;
-        const probeBatch = {
-          count: 1,
-          key(): Uint8Array {
-            return keyBytes;
-          },
-        } as unknown as KeyBatch;
-        const probeOut: ProbeOutput = {
-          probes: SCRATCH_PROBES,
-          locators: SCRATCH_LOCATORS,
-          count: 0,
-        };
-        const res = index.probe(probeBatch, probeOut);
-        if (isPromise(res)) {
-          res.catch(() => undefined);
-          return false;
-        }
-        if (!res.done || probeOut.count > FAST_MAX_ROWS) return false;
-        locatorCount = probeOut.count;
+      if (isExactFullRangeEq(leaf, indexWidth, lowerKey, upperKey) && lowerKey !== null) {
+        locatorCount = probeKeysSync(index, [lowerKey]);
+        if (locatorCount < 0) return false;
       } else {
         let rangePlan: IndexRangePlan;
         if (preRangePlan !== null) {
           rangePlan = preRangePlan;
           orderSatisfied = preRangeOrderSatisfied;
         } else {
-          if (index.planRange === undefined) return false;
-          // Check if sort order is already satisfied by the ordered index cursor!
-          let direction: "asc" | "desc" = leaf.descending ? "desc" : "asc";
-          const onlySortKey =
-            spec.kind === "rows" && spec.sortKeys.length === 1 ? spec.sortKeys[0] : undefined;
-          if (
-            onlySortKey !== undefined &&
-            index.def.kind === "ordered" &&
-            onlySortKey.columnId === index.def.columnIds[0]
-          ) {
-            direction = onlySortKey.direction;
-            orderSatisfied = true;
-          }
-          const range: KeyRange = {
-            lower:
-              lowerKey === null
-                ? null
-                : { kind: leaf.lower?.inclusive ? "atLeast" : "after", key: lowerKey },
-            upper:
-              upperKey === null
-                ? null
-                : { kind: leaf.upper?.inclusive ? "through" : "before", key: upperKey },
-          };
-          rangePlan = index.planRange(range, direction);
+          const planned = planFastRange(spec, leaf, index, lowerKey, upperKey);
+          if (planned === null) return false;
+          rangePlan = planned.plan;
+          orderSatisfied = planned.orderSatisfied;
         }
         const avail = scratchGrant.held - scratchGrant.allocated;
         let cursorGrant: Grant | null = null;
@@ -1373,50 +1204,12 @@ function executeFastBody(
 
     // 4. Variant 1: COUNT(*) — zero table/page reads needed!
     if (spec.kind === "count") {
-      const countVec = allocSmallFlat(spec.outputType, 1, true, 0);
-      (countVec.data as { values: { values: Float64Array } }).values.values[0] = locatorCount;
-      countVec.validity = null;
-      if (
-        !installResultAndEmit(
-          runtime,
-          sink,
-          plan,
-          [countVec],
-          1,
-          null,
-          resultGrant,
-          onTransfer,
-          true,
-        )
-      )
-        return false;
-      const lp = runtime.profile(spec.leaf);
-      lp.rowsOut += locatorCount;
-      lp.batchesOut += locatorCount > 0 ? 1 : 0;
-      if (spec.innerProject !== null) {
-        const ip = runtime.profile(spec.innerProject);
-        ip.rowsOut += locatorCount;
-        ip.batchesOut += locatorCount > 0 ? 1 : 0;
-      }
-      const ap = runtime.profile(spec.agg);
-      ap.rowsOut += 1;
-      ap.batchesOut += 1;
-      if (spec.outerProject !== null) {
-        const op = runtime.profile(spec.outerProject);
-        op.rowsOut += 1;
-        op.batchesOut += 1;
-      }
-      runtime.pipeline();
-      return true;
+      return emitFastCount(runtime, sink, plan, spec, locatorCount, true, resultGrant, onTransfer);
     }
 
     // 5. Variant 2: 0 rows matched
-    if (locatorCount === 0) {
-      if (!installResultAndEmit(runtime, sink, plan, [], 0, null, resultGrant, onTransfer))
-        return false;
-      runtime.pipeline();
-      return true;
-    }
+    if (locatorCount === 0)
+      return emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer);
 
     // 6. If no sort (or sort already satisfied by cursor) and offset/limit applies without cursor skip
     let activeStart = 0;
@@ -1582,28 +1375,10 @@ function executeFastBody(
       return false;
 
     // 10. Record lightweight operator profiles
-    const lp = runtime.profile(spec.leaf);
-    lp.rowsOut += fetchCount;
-    lp.batchesOut += 1;
-    if (spec.innerProject !== null) {
-      const ip = runtime.profile(spec.innerProject);
-      ip.rowsOut += fetchCount;
-      ip.batchesOut += 1;
-    }
-    if (spec.sort !== null) {
-      const sp = runtime.profile(spec.sort);
-      sp.rowsOut += finalCount;
-      sp.batchesOut += 1;
-    } else if (spec.limit !== null) {
-      const limP = runtime.profile(spec.limit);
-      limP.rowsOut += finalCount;
-      limP.batchesOut += 1;
-    }
-    if (spec.outerProject !== null) {
-      const op = runtime.profile(spec.outerProject);
-      op.rowsOut += finalCount;
-      op.batchesOut += 1;
-    }
+    recordProfile(runtime, spec.leaf, fetchCount);
+    recordProfile(runtime, spec.innerProject, fetchCount);
+    recordProfile(runtime, spec.sort ?? spec.limit, finalCount);
+    recordProfile(runtime, spec.outerProject, finalCount);
     runtime.pipeline();
     return true;
   } catch (error) {
@@ -1622,6 +1397,57 @@ function executeFastBody(
     if (scratchGrant.allocated > 0) scratchGrant.free(scratchGrant.allocated);
     scratchGrant.close();
   }
+}
+
+function gatherStoredChunkSync(
+  chunk: NonNullable<ReturnType<GroupSegment["chunk"]>>,
+  type: PhysicalType,
+  positions: Uint32Array,
+  runtime: QueryRuntime,
+  scratchGrant: Grant,
+  directories: ReturnType<typeof directoryCacheFor>,
+  openReaders: ChunkPages[],
+): FlatVector | null {
+  const readerMaybe = runtime.request.reads.open(runtime.view.pages, chunk, {
+    budget: scratchGrant,
+    ...(directories === undefined ? {} : { directories }),
+  });
+  if (isPromise(readerMaybe)) {
+    readerMaybe.catch(() => undefined);
+    return null;
+  }
+  const reader = readerMaybe;
+  openReaders.push(reader);
+  const pages = reader.pagesForRows(positions);
+  if (pages.some((page) => !reader.isLoaded(page))) {
+    const loaded = reader.load(pages);
+    if (isPromise(loaded)) {
+      loaded.catch(() => undefined);
+      return null;
+    }
+  }
+  if (reader.dictionary === null) {
+    const dict = reader.loadDictionary();
+    if (isPromise(dict)) {
+      dict.catch(() => undefined);
+      return null;
+    }
+  }
+  if (reader.hasLarge === true && reader.largeValueBytesOf(positions) > 0) return null;
+  const firstPage = pages[0] ?? 0;
+  const lastPage = pages[pages.length - 1] ?? 0;
+  const safeInt64 =
+    (type.kind === "int64" || type.kind === "time" || type.kind === "timestamp") &&
+    reader.isSafe(firstPage, lastPage + 1);
+  const isVarlen = type.kind === "text" || type.kind === "bytes" || type.kind === "enum";
+  const varlenBytes = isVarlen ? reader.gatherBytes(positions) : 0;
+  if (varlenBytes > FAST_MAX_VARLEN_BYTES) return null;
+  const target = allocSmallFlat(type, positions.length, safeInt64, varlenBytes);
+  reader.gather(positions, target);
+  clearValidityIfAllValid(target, positions.length);
+  reader.close();
+  openReaders.pop();
+  return target;
 }
 
 function fetchFromOneSegment(
@@ -1648,64 +1474,19 @@ function fetchFromOneSegment(
     }
     openedRoots.push(seg);
     for (let c = 0; c < colCount; c++) {
-      const colId = at(fetchColumnIds, c);
-      const type = at(fetchTypes, c);
-      const chunk = seg.chunk(colId);
-      if (chunk === null) {
-        // Missing column added after this group: fill from ColumnDef.missing if simple, else bail.
-        return null;
-      }
-      const readerMaybe = runtime.request.reads.open(runtime.view.pages, chunk, {
-        budget: scratchGrant,
-        ...(directories === undefined ? {} : { directories }),
-      });
-      if (isPromise(readerMaybe)) {
-        readerMaybe.catch(() => undefined);
-        return null;
-      }
-      const reader = readerMaybe;
-      openReaders.push(reader);
-      const pages = reader.pagesForRows(positions);
-      let needsLoad = false;
-      for (const page of pages) {
-        if (!reader.isLoaded(page)) {
-          needsLoad = true;
-          break;
-        }
-      }
-      if (needsLoad) {
-        const loaded = reader.load(pages);
-        if (isPromise(loaded)) {
-          loaded.catch(() => undefined);
-          return null;
-        }
-      }
-      if (reader.dictionary === null) {
-        const dict = reader.loadDictionary();
-        if (isPromise(dict)) {
-          dict.catch(() => undefined);
-          return null;
-        }
-      }
-      if (reader.hasLarge === true && reader.largeValueBytesOf(positions) > 0) {
-        return null;
-      }
-      const firstPage = pages[0] ?? 0;
-      const lastPage = pages[pages.length - 1] ?? 0;
-      const safeInt64 =
-        (type.kind === "int64" || type.kind === "time" || type.kind === "timestamp") &&
-        reader.isSafe(firstPage, lastPage + 1);
-      let varlenBytes = 0;
-      if (type.kind === "text" || type.kind === "bytes" || type.kind === "enum") {
-        varlenBytes = reader.gatherBytes(positions);
-        if (varlenBytes > FAST_MAX_VARLEN_BYTES) return null;
-      }
-      const target = allocSmallFlat(type, count, safeInt64, varlenBytes);
-      reader.gather(positions, target);
-      clearValidityIfAllValid(target, count);
+      const chunk = seg.chunk(at(fetchColumnIds, c));
+      if (chunk === null) return null;
+      const target = gatherStoredChunkSync(
+        chunk,
+        at(fetchTypes, c),
+        positions,
+        runtime,
+        scratchGrant,
+        directories,
+        openReaders,
+      );
+      if (target === null) return null;
       out[c] = target;
-      reader.close();
-      openReaders.pop();
     }
     return out;
   }
@@ -1731,56 +1512,17 @@ function fetchFromOneSegment(
         return null;
       }
       if (pChunk.kind === "stored") {
-        const readerMaybe = runtime.request.reads.open(runtime.view.pages, pChunk.chunk, {
-          budget: scratchGrant,
-          ...(directories === undefined ? {} : { directories }),
-        });
-        if (isPromise(readerMaybe)) {
-          readerMaybe.catch(() => undefined);
-          return null;
-        }
-        const reader = readerMaybe;
-        openReaders.push(reader);
-        const subPos = positions.subarray(i, j);
-        const pages = reader.pagesForRows(subPos);
-        let needsLoad = false;
-        for (const page of pages) {
-          if (!reader.isLoaded(page)) {
-            needsLoad = true;
-            break;
-          }
-        }
-        if (needsLoad) {
-          const loaded = reader.load(pages);
-          if (isPromise(loaded)) {
-            loaded.catch(() => undefined);
-            return null;
-          }
-        }
-        if (reader.dictionary === null) {
-          const dict = reader.loadDictionary();
-          if (isPromise(dict)) {
-            dict.catch(() => undefined);
-            return null;
-          }
-        }
-        if (reader.hasLarge === true && reader.largeValueBytesOf(subPos) > 0) return null;
-        if (i === 0 && j === count) {
-          const firstPage = pages[0] ?? 0;
-          const lastPage = pages[pages.length - 1] ?? 0;
-          const safeInt64 =
-            (type.kind === "int64" || type.kind === "time" || type.kind === "timestamp") &&
-            reader.isSafe(firstPage, lastPage + 1);
-          const vBytes = isVarlen ? reader.gatherBytes(subPos) : 0;
-          if (vBytes > FAST_MAX_VARLEN_BYTES) return null;
-          target = allocSmallFlat(type, count, safeInt64, vBytes);
-          reader.gather(subPos, target);
-        } else {
-          // Cross-chunk published memory segment: rare, fall back cleanly.
-          return null;
-        }
-        reader.close();
-        openReaders.pop();
+        if (i !== 0 || j !== count) return null;
+        target = gatherStoredChunkSync(
+          pChunk.chunk,
+          type,
+          positions.subarray(i, j),
+          runtime,
+          scratchGrant,
+          directories,
+          openReaders,
+        );
+        if (target === null) return null;
       } else {
         const src = pChunk.vector;
         if (target === null) {

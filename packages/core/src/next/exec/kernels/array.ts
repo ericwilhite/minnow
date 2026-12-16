@@ -24,7 +24,7 @@ import type { Batch, FlatVector, Selection, Vector, VectorData } from "../../vec
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { MemoryAdmissionError } from "../../memory/governor.js";
 import { compareDecimals } from "../semantic.js";
-import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
+import { coefficientAt, scaleAt, specialAt } from "./numeric.js";
 import { MAX_TEXT_OUTPUT_BYTES, VarlenTextOut } from "./text.js";
 import {
   countIn,
@@ -257,6 +257,22 @@ function compileArrayConstruct(
 }
 
 /** Compiles 1-based PostgreSQL array subscripting `array_at(arr, idx)` with governor-charged reusable buffers. */
+function readArrayElementAt(
+  elemType: PhysicalType,
+  a: Vector,
+  idxVec: Vector,
+  row: number,
+): ArrayElement | null {
+  if (!isValidSlot(a, row) || !isValidSlot(idxVec, row)) return null;
+  const [iflat, islot] = slotOf(idxVec, row);
+  const idx = (iflat.data as { values: Int32Array }).values[islot] ?? 0;
+  const decoded = decodeArrayValue(elemType, readBytes(a, row));
+  if (decoded.dimensions.length !== 1) return null;
+  const pos = idx - (decoded.lowerBounds[0] ?? 1);
+  if (pos < 0 || pos >= (decoded.dimensions[0] ?? 0)) return null;
+  return decoded.elements[pos] ?? null;
+}
+
 function compileArrayAt(
   type: PhysicalType,
   args: readonly Compiled[],
@@ -268,7 +284,6 @@ function compileArrayAt(
   if (arrArg.type.kind !== "array") throw new TypeError("array_at first argument must be an array");
   const elemType = arrArg.type.element;
 
-  // Variable-length element types use VarlenTextOut.
   if (elemType.kind === "text" || elemType.kind === "bytes" || elemType.kind === "enum") {
     const out = new VarlenTextOut(type, arena);
     return {
@@ -277,114 +292,89 @@ function compileArrayAt(
         const a = arrArg.evaluate(batch, rows);
         const i = idxArg.evaluate(batch, rows);
         return out.build(batch.length, rows, "array_at", (row) => {
-          if (!isValidSlot(a, row) || !isValidSlot(i, row)) return null;
-          const [iflat, islot] = slotOf(i, row);
-          const idx = (iflat.data as { values: Int32Array }).values[islot] ?? 0;
-          const decoded = decodeArrayValue(elemType, readBytes(a, row));
-          if (decoded.dimensions.length !== 1) return null;
-          const dim = decoded.dimensions[0] ?? 0;
-          const lower = decoded.lowerBounds[0] ?? 1;
-          const pos = idx - lower;
-          if (pos < 0 || pos >= dim) return null;
-          const val = decoded.elements[pos] ?? null;
+          const val = readArrayElementAt(elemType, a, i, row);
           return val instanceof Uint8Array ? val : null;
         });
       },
     };
   }
 
-  // Decimal elements: charge and reuse scales/specials/wide buffers once at compile time.
+  const runFixed = (
+    validity: Uint32Array,
+    write: (row: number, el: ArrayElement) => boolean,
+    finish: (len: number, hasNulls: boolean) => FlatVector,
+  ): Compiled => ({
+    type,
+    evaluate(batch: Batch, rows: Selection | null): Vector {
+      const a = arrArg.evaluate(batch, rows);
+      const idxVec = idxArg.evaluate(batch, rows);
+      const count = countIn(rows, batch.length);
+      const selected = rowsIn(rows);
+      let hasNulls = false;
+      validity.fill(0);
+      for (let k = 0; k < count; k++) {
+        const row = selected[k] ?? 0;
+        const el = readArrayElementAt(elemType, a, idxVec, row);
+        if (el === null || !write(row, el)) {
+          hasNulls = true;
+          continue;
+        }
+        setValidity(validity, row, true);
+      }
+      return finish(batch.length, hasNulls);
+    },
+  });
+
+  const capacity = arena.capacity;
   if (elemType.kind === "decimal") {
-    const capacity = arena.capacity;
     const validity = arena.validity();
-    arena.take(2 * capacity + capacity + 24 * capacity);
+    arena.take(27 * capacity);
     const scales = new Uint16Array(capacity);
     const specials = new Uint8Array(capacity);
     const wide: bigint[] = new Array<bigint>(capacity).fill(0n);
-    const dataNoSpecial: DecimalData = {
-      layout: "decimal",
-      scale: null,
-      scales,
-      coefficients: { repr: "wide", values: wide },
-      specials: null,
-    };
-    const dataWithSpecial: DecimalData = {
-      layout: "decimal",
-      scale: null,
-      scales,
-      coefficients: { repr: "wide", values: wide },
-      specials,
-    };
-    const vecNoSpecial: FlatVector = {
+    const mk = (sp: Uint8Array | null): FlatVector => ({
       form: "flat",
       type,
       length: 0,
       validity: null,
-      data: dataNoSpecial,
-    };
-    const vecWithSpecial: FlatVector = {
-      form: "flat",
-      type,
-      length: 0,
-      validity: null,
-      data: dataWithSpecial,
-    };
-    return {
-      type,
-      evaluate(batch: Batch, rows: Selection | null): Vector {
-        const a = arrArg.evaluate(batch, rows);
-        const idxVec = idxArg.evaluate(batch, rows);
-        const count = countIn(rows, batch.length);
-        const selected = rowsIn(rows);
-        let hasNulls = false;
-        let hasSpecials = false;
-        validity.fill(0);
-        for (let k = 0; k < count; k++) {
-          const row = selected[k] ?? 0;
-          if (!isValidSlot(a, row) || !isValidSlot(idxVec, row)) {
-            hasNulls = true;
-            continue;
-          }
-          const [iflat, islot] = slotOf(idxVec, row);
-          const idx = (iflat.data as { values: Int32Array }).values[islot] ?? 0;
-          const decoded = decodeArrayValue(elemType, readBytes(a, row));
-          if (decoded.dimensions.length !== 1) {
-            hasNulls = true;
-            continue;
-          }
-          const pos = idx - (decoded.lowerBounds[0] ?? 1);
-          if (pos < 0 || pos >= (decoded.dimensions[0] ?? 0)) {
-            hasNulls = true;
-            continue;
-          }
-          const el = decoded.elements[pos] ?? null;
-          if (el === null || typeof el !== "object" || !("coefficient" in el)) {
-            hasNulls = true;
-            continue;
-          }
-          setValidity(validity, row, true);
-          if (el.special !== undefined) {
-            hasSpecials = true;
-            specials[row] = el.special === "NaN" ? 1 : el.special === "Infinity" ? 2 : 3;
-            wide[row] = 0n;
-            scales[row] = 0;
-          } else {
-            specials[row] = 0;
-            scales[row] = el.scale;
-            wide[row] = el.coefficient;
-          }
+      data: {
+        layout: "decimal",
+        scale: null,
+        scales,
+        coefficients: { repr: "wide", values: wide },
+        specials: sp,
+      },
+    });
+    const vecNoSpecial = mk(null);
+    const vecWithSpecial = mk(specials);
+    let hasSpecials = false;
+    return runFixed(
+      validity,
+      (row, el) => {
+        if (typeof el !== "object" || !("coefficient" in el)) return false;
+        if (el.special !== undefined) {
+          hasSpecials = true;
+          specials[row] = el.special === "NaN" ? 1 : el.special === "Infinity" ? 2 : 3;
+          wide[row] = 0n;
+          scales[row] = 0;
+        } else {
+          specials[row] = 0;
+          scales[row] = el.scale;
+          wide[row] = el.coefficient;
         }
+        return true;
+      },
+      (len, hasNulls) => {
         const vec = hasSpecials ? vecWithSpecial : vecNoSpecial;
-        vec.length = batch.length;
+        hasSpecials = false;
+        vec.length = len;
         vec.validity = hasNulls ? validity : null;
         return vec;
       },
-    };
+    );
   }
 
-  // Int64 / time / timestamp elements: charge and reuse BigInt64Array once at compile time.
   if (elemType.kind === "int64" || elemType.kind === "time" || elemType.kind === "timestamp") {
-    const capacity = arena.capacity;
     const validity = arena.validity();
     arena.take(8 * capacity);
     const values = new BigInt64Array(capacity);
@@ -395,51 +385,21 @@ function compileArrayAt(
       validity: null,
       data: { layout: "int64", values: { repr: "int64", values } },
     };
-    return {
-      type,
-      evaluate(batch: Batch, rows: Selection | null): Vector {
-        const a = arrArg.evaluate(batch, rows);
-        const idxVec = idxArg.evaluate(batch, rows);
-        const count = countIn(rows, batch.length);
-        const selected = rowsIn(rows);
-        let hasNulls = false;
-        validity.fill(0);
-        for (let k = 0; k < count; k++) {
-          const row = selected[k] ?? 0;
-          if (!isValidSlot(a, row) || !isValidSlot(idxVec, row)) {
-            hasNulls = true;
-            continue;
-          }
-          const [iflat, islot] = slotOf(idxVec, row);
-          const idx = (iflat.data as { values: Int32Array }).values[islot] ?? 0;
-          const decoded = decodeArrayValue(elemType, readBytes(a, row));
-          if (decoded.dimensions.length !== 1) {
-            hasNulls = true;
-            continue;
-          }
-          const pos = idx - (decoded.lowerBounds[0] ?? 1);
-          if (pos < 0 || pos >= (decoded.dimensions[0] ?? 0)) {
-            hasNulls = true;
-            continue;
-          }
-          const el = decoded.elements[pos] ?? null;
-          if (el === null) {
-            hasNulls = true;
-            continue;
-          }
-          setValidity(validity, row, true);
-          values[row] = el as bigint;
-        }
-        vec.length = batch.length;
+    return runFixed(
+      validity,
+      (row, el) => {
+        values[row] = el as bigint;
+        return true;
+      },
+      (len, hasNulls) => {
+        vec.length = len;
         vec.validity = hasNulls ? validity : null;
         return vec;
       },
-    };
+    );
   }
 
-  // Interval elements: charge and reuse months, days, and BigInt64Array micros once at compile time.
   if (elemType.kind === "interval") {
-    const capacity = arena.capacity;
     const validity = arena.validity();
     arena.take(16 * capacity);
     const months = new Int32Array(capacity);
@@ -452,110 +412,44 @@ function compileArrayAt(
       validity: null,
       data: { layout: "interval", months, days, micros: { repr: "int64", values: micros } },
     };
-    return {
-      type,
-      evaluate(batch: Batch, rows: Selection | null): Vector {
-        const a = arrArg.evaluate(batch, rows);
-        const idxVec = idxArg.evaluate(batch, rows);
-        const count = countIn(rows, batch.length);
-        const selected = rowsIn(rows);
-        let hasNulls = false;
-        validity.fill(0);
-        for (let k = 0; k < count; k++) {
-          const row = selected[k] ?? 0;
-          if (!isValidSlot(a, row) || !isValidSlot(idxVec, row)) {
-            hasNulls = true;
-            continue;
-          }
-          const [iflat, islot] = slotOf(idxVec, row);
-          const idx = (iflat.data as { values: Int32Array }).values[islot] ?? 0;
-          const decoded = decodeArrayValue(elemType, readBytes(a, row));
-          if (decoded.dimensions.length !== 1) {
-            hasNulls = true;
-            continue;
-          }
-          const pos = idx - (decoded.lowerBounds[0] ?? 1);
-          if (pos < 0 || pos >= (decoded.dimensions[0] ?? 0)) {
-            hasNulls = true;
-            continue;
-          }
-          const el = decoded.elements[pos] ?? null;
-          if (el === null) {
-            hasNulls = true;
-            continue;
-          }
-          const iv = el as {
-            readonly months: number;
-            readonly days: number;
-            readonly micros: bigint;
-          };
-          setValidity(validity, row, true);
-          months[row] = iv.months;
-          days[row] = iv.days;
-          micros[row] = iv.micros;
-        }
-        vec.length = batch.length;
+    return runFixed(
+      validity,
+      (row, el) => {
+        const iv = el as {
+          readonly months: number;
+          readonly days: number;
+          readonly micros: bigint;
+        };
+        months[row] = iv.months;
+        days[row] = iv.days;
+        micros[row] = iv.micros;
+        return true;
+      },
+      (len, hasNulls) => {
+        vec.length = len;
         vec.validity = hasNulls ? validity : null;
         return vec;
       },
-    };
+    );
   }
 
-  // bool, i32, f32, f64, date, uuid (fixed16): directly reuse arena.flat buffer.
   const out = arena.flat(type);
-  return {
-    type,
-    evaluate(batch: Batch, rows: Selection | null): Vector {
-      const a = arrArg.evaluate(batch, rows);
-      const idxVec = idxArg.evaluate(batch, rows);
-      const count = countIn(rows, batch.length);
-      const selected = rowsIn(rows);
-      let hasNulls = false;
-      out.validity.fill(0);
-      const d = out.vector.data;
-      for (let k = 0; k < count; k++) {
-        const row = selected[k] ?? 0;
-        if (!isValidSlot(a, row) || !isValidSlot(idxVec, row)) {
-          hasNulls = true;
-          continue;
-        }
-        const [iflat, islot] = slotOf(idxVec, row);
-        const idx = (iflat.data as { values: Int32Array }).values[islot] ?? 0;
-        const decoded = decodeArrayValue(elemType, readBytes(a, row));
-        if (decoded.dimensions.length !== 1) {
-          hasNulls = true;
-          continue;
-        }
-        const pos = idx - (decoded.lowerBounds[0] ?? 1);
-        if (pos < 0 || pos >= (decoded.dimensions[0] ?? 0)) {
-          hasNulls = true;
-          continue;
-        }
-        const el = decoded.elements[pos] ?? null;
-        if (el === null) {
-          hasNulls = true;
-          continue;
-        }
-        setValidity(out.validity, row, true);
-        switch (d.layout) {
-          case "bool":
-            d.values[row] = el === true ? 1 : 0;
-            break;
-          case "i32":
-          case "f32":
-          case "f64":
-            d.values[row] = el as number;
-            break;
-          case "fixed16":
-            d.bytes.set(el as Uint8Array, row * 16);
-            break;
-        }
-      }
-      out.vector.length = batch.length;
+  const d = out.vector.data;
+  return runFixed(
+    out.validity,
+    (row, el) => {
+      if (d.layout === "bool") d.values[row] = el === true ? 1 : 0;
+      else if (d.layout === "i32" || d.layout === "f32" || d.layout === "f64")
+        d.values[row] = el as number;
+      else if (d.layout === "fixed16") d.bytes.set(el as Uint8Array, row * 16);
+      return true;
+    },
+    (len, hasNulls) => {
+      out.vector.length = len;
       out.vector.validity = hasNulls ? out.validity : null;
       return out.vector;
     },
-  };
+  );
 }
 
 function compareBytesUnsigned(a: Uint8Array, b: Uint8Array): number {
@@ -759,6 +653,16 @@ function intervalTotalMicros(iv: {
   return BigInt(iv.months) * 30n * MICROS_PER_DAY + BigInt(iv.days) * MICROS_PER_DAY + iv.micros;
 }
 
+function decodeArrayOrThrow(elemType: PhysicalType, bytes: Uint8Array): ArrayValue {
+  try {
+    return decodeArrayValue(elemType, bytes);
+  } catch (error) {
+    if (error instanceof MalformedArrayError)
+      throw new ExecutionError(error.message, "MINNOW_MALFORMED_ARRAY", "22P02");
+    throw error;
+  }
+}
+
 function buildConstantCache(
   bytes: Uint8Array,
   cmp: string,
@@ -766,190 +670,99 @@ function buildConstantCache(
   elemType: PhysicalType,
   isAny: boolean,
 ): CachedConstantArray {
-  let decoded: ArrayValue;
-  try {
-    decoded = decodeArrayValue(elemType, bytes);
-  } catch (error) {
-    if (error instanceof MalformedArrayError)
-      throw new ExecutionError(error.message, "MINNOW_MALFORMED_ARRAY", "22P02");
-    throw error;
-  }
-  const elements = decoded.elements;
-  if (elements.length === 0) {
-    return {
-      buffer: bytes.buffer,
-      byteOffset: bytes.byteOffset,
-      byteLength: bytes.byteLength,
-      cmp,
-      empty: true,
-      hasNull: false,
-      elements,
-    };
-  }
+  const elements = decodeArrayOrThrow(elemType, bytes).elements;
+  const base = {
+    buffer: bytes.buffer,
+    byteOffset: bytes.byteOffset,
+    byteLength: bytes.byteLength,
+    cmp,
+    empty: elements.length === 0,
+    elements,
+  };
+  if (elements.length === 0) return { ...base, hasNull: false };
   let hasNull = false;
   let hasNaN = false;
-  const wantEqSet = (isAny && cmp === "=") || (!isAny && cmp === "<>");
-  const wantExtremum = cmp === "<" || cmp === "<=" || cmp === ">" || cmp === ">=";
+  const lk = leftType.kind;
+  const ek = elemType.kind;
 
-  let numSet: Set<number> | undefined;
-  let bigSet: Set<bigint> | undefined;
-  let strSet: Set<string> | undefined;
-
-  if (wantEqSet) {
-    if (
-      (leftType.kind === "int32" && elemType.kind === "int32") ||
-      (leftType.kind === "date" && elemType.kind === "date") ||
-      (leftType.kind === "bool" && elemType.kind === "bool") ||
-      ((leftType.kind === "float64" || leftType.kind === "float32" || leftType.kind === "int32") &&
-        (elemType.kind === "float64" || elemType.kind === "float32")) ||
-      ((leftType.kind === "float64" || leftType.kind === "float32") && elemType.kind === "int32")
-    ) {
-      numSet = new Set<number>();
+  if ((isAny && cmp === "=") || (!isAny && cmp === "<>")) {
+    const collect = <T>(toKey: (el: ArrayElement) => T): Set<T> => {
+      const set = new Set<T>();
       for (const el of elements) {
-        if (el === null) {
-          hasNull = true;
-          continue;
-        }
-        const n = elemType.kind === "bool" ? (el === true ? 1 : 0) : (el as number);
-        if (Number.isNaN(n)) hasNaN = true;
-        else numSet.add(n === 0 ? 0 : n);
+        if (el === null) hasNull = true;
+        else set.add(toKey(el));
       }
+      return set;
+    };
+    if (
+      (lk === "int32" && ek === "int32") ||
+      (lk === "date" && ek === "date") ||
+      (lk === "bool" && ek === "bool") ||
+      ((lk === "float64" || lk === "float32" || lk === "int32") &&
+        (ek === "float64" || ek === "float32")) ||
+      ((lk === "float64" || lk === "float32") && ek === "int32")
+    ) {
+      const numSet = new Set<number>();
+      for (const el of elements) {
+        if (el === null) hasNull = true;
+        else {
+          const n = ek === "bool" ? (el === true ? 1 : 0) : (el as number);
+          if (Number.isNaN(n)) hasNaN = true;
+          else numSet.add(n === 0 ? 0 : n);
+        }
+      }
+      return { ...base, hasNull, numSet, hasNaN };
+    }
+    if ((lk === "int64" || lk === "int32") && (ek === "int64" || ek === "int32")) {
       return {
-        buffer: bytes.buffer,
-        byteOffset: bytes.byteOffset,
-        byteLength: bytes.byteLength,
-        cmp,
-        empty: false,
+        ...base,
+        bigSet: collect((el) => (typeof el === "bigint" ? el : BigInt(el as number))),
         hasNull,
-        elements,
-        numSet,
-        hasNaN,
       };
     }
     if (
-      (leftType.kind === "int64" || leftType.kind === "int32") &&
-      (elemType.kind === "int64" || elemType.kind === "int32")
+      (lk === "time" && ek === "time") ||
+      ((lk === "timestamp" || lk === "date") && (ek === "timestamp" || ek === "date"))
     ) {
-      bigSet = new Set<bigint>();
-      for (const el of elements) {
-        if (el === null) {
-          hasNull = true;
-          continue;
-        }
-        bigSet.add(typeof el === "bigint" ? el : BigInt(el as number));
-      }
       return {
-        buffer: bytes.buffer,
-        byteOffset: bytes.byteOffset,
-        byteLength: bytes.byteLength,
-        cmp,
-        empty: false,
+        ...base,
+        bigSet: collect((el) =>
+          ek === "date" ? dateDaysToTimestampMicros(el as number) : (el as bigint),
+        ),
         hasNull,
-        elements,
-        bigSet,
+      };
+    }
+    if (lk === ek && (lk === "text" || lk === "bytes" || lk === "uuid" || lk === "enum")) {
+      return { ...base, strSet: collect((el) => bytesToKeyString(el as Uint8Array)), hasNull };
+    }
+    if (lk === "interval" && ek === "interval") {
+      return {
+        ...base,
+        bigSet: collect((el) =>
+          intervalTotalMicros(el as { months: number; days: number; micros: bigint }),
+        ),
+        hasNull,
       };
     }
     if (
-      (leftType.kind === "time" && elemType.kind === "time") ||
-      ((leftType.kind === "timestamp" || leftType.kind === "date") &&
-        (elemType.kind === "timestamp" || elemType.kind === "date"))
+      (lk === "decimal" || lk === "int32" || lk === "int64") &&
+      (ek === "decimal" || ek === "int32" || ek === "int64") &&
+      (lk === "decimal" || ek === "decimal")
     ) {
-      bigSet = new Set<bigint>();
-      for (const el of elements) {
-        if (el === null) {
-          hasNull = true;
-          continue;
-        }
-        bigSet.add(
-          elemType.kind === "date" ? dateDaysToTimestampMicros(el as number) : (el as bigint),
-        );
-      }
       return {
-        buffer: bytes.buffer,
-        byteOffset: bytes.byteOffset,
-        byteLength: bytes.byteLength,
-        cmp,
-        empty: false,
+        ...base,
+        decSet: collect((el) => {
+          const d = toDecimalKey(elemType, el);
+          return decimalCanonicalKey(d.coefficient, d.scale, d.special);
+        }),
         hasNull,
-        elements,
-        bigSet,
-      };
-    }
-    if (
-      (leftType.kind === "text" && elemType.kind === "text") ||
-      (leftType.kind === "bytes" && elemType.kind === "bytes") ||
-      (leftType.kind === "uuid" && elemType.kind === "uuid") ||
-      (leftType.kind === "enum" && elemType.kind === "enum")
-    ) {
-      strSet = new Set<string>();
-      for (const el of elements) {
-        if (el === null) {
-          hasNull = true;
-          continue;
-        }
-        strSet.add(bytesToKeyString(el as Uint8Array));
-      }
-      return {
-        buffer: bytes.buffer,
-        byteOffset: bytes.byteOffset,
-        byteLength: bytes.byteLength,
-        cmp,
-        empty: false,
-        hasNull,
-        elements,
-        strSet,
-      };
-    }
-    if (leftType.kind === "interval" && elemType.kind === "interval") {
-      bigSet = new Set<bigint>();
-      for (const el of elements) {
-        if (el === null) {
-          hasNull = true;
-          continue;
-        }
-        bigSet.add(intervalTotalMicros(el as { months: number; days: number; micros: bigint }));
-      }
-      return {
-        buffer: bytes.buffer,
-        byteOffset: bytes.byteOffset,
-        byteLength: bytes.byteLength,
-        cmp,
-        empty: false,
-        hasNull,
-        elements,
-        bigSet,
-      };
-    }
-    if (
-      (leftType.kind === "decimal" || leftType.kind === "int32" || leftType.kind === "int64") &&
-      (elemType.kind === "decimal" || elemType.kind === "int32" || elemType.kind === "int64") &&
-      (leftType.kind === "decimal" || elemType.kind === "decimal")
-    ) {
-      const decSet = new Set<string>();
-      for (const el of elements) {
-        if (el === null) {
-          hasNull = true;
-          continue;
-        }
-        const d = toDecimalKey(elemType, el);
-        decSet.add(decimalCanonicalKey(d.coefficient, d.scale, d.special));
-      }
-      return {
-        buffer: bytes.buffer,
-        byteOffset: bytes.byteOffset,
-        byteLength: bytes.byteLength,
-        cmp,
-        empty: false,
-        hasNull,
-        elements,
-        decSet,
       };
     }
   }
 
   let minEl: ArrayElement | undefined;
   let maxEl: ArrayElement | undefined;
-  if (wantExtremum) {
+  if (cmp === "<" || cmp === "<=" || cmp === ">" || cmp === ">=") {
     for (const el of elements) {
       if (el === null) {
         hasNull = true;
@@ -959,22 +772,11 @@ function buildConstantCache(
       if (maxEl === undefined || compareArrayValues(elemType, el, elemType, maxEl) > 0) maxEl = el;
     }
   } else {
-    for (const el of elements) {
-      if (el === null) {
-        hasNull = true;
-        break;
-      }
-    }
+    hasNull = elements.includes(null);
   }
-
   return {
-    buffer: bytes.buffer,
-    byteOffset: bytes.byteOffset,
-    byteLength: bytes.byteLength,
-    cmp,
-    empty: false,
+    ...base,
     hasNull,
-    elements,
     ...(minEl !== undefined ? { minEl } : {}),
     ...(maxEl !== undefined ? { maxEl } : {}),
   };
@@ -1045,36 +847,69 @@ function compileArrayQuantified(
       const count = countIn(rows, batch.length);
       const idx = rowsIn(rows);
 
+      const hitVal = isAny ? 1 : 0;
+      const missVal = isAny ? 0 : 1;
+      const writeHit = (row: number, hit: boolean, hasNull: boolean): void => {
+        if (hit) {
+          values[row] = hitVal;
+          setValidity(out.validity, row, true);
+        } else if (hasNull) {
+          setValidity(out.validity, row, false);
+          nulls = true;
+        } else {
+          values[row] = missVal;
+          setValidity(out.validity, row, true);
+        }
+      };
+      const evalElements = (
+        row: number,
+        leftVal: ArrayElement,
+        elements: ReadonlyArray<ArrayElement | null>,
+        cmp: string,
+      ): void => {
+        let sawNull = false;
+        for (const el of elements) {
+          if (el === null) {
+            sawNull = true;
+            continue;
+          }
+          const matched = evalCmp(cmp, compareArrayValues(leftType, leftVal, elemType, el));
+          if (isAny ? matched : !matched) {
+            values[row] = hitVal;
+            setValidity(out.validity, row, true);
+            return;
+          }
+        }
+        writeHit(row, false, sawNull);
+      };
+      const finish = (): Vector => {
+        out.vector.length = batch.length;
+        out.vector.validity = nulls ? out.validity : null;
+        return out.vector;
+      };
+
       // Fast path when both the array and operator are constant (e.g. `= ANY($1)`, `<> ALL($1)`).
       if (a.form === "constant" && c.form === "constant") {
         if (!isValidSlot(a, 0) || !isValidSlot(c, 0)) {
           out.validity.fill(0);
-          out.vector.length = batch.length;
-          out.vector.validity = out.validity;
-          return out.vector;
+          nulls = true;
+          return finish();
         }
         const cmp = readText(c, 0);
         const entry = getConstantCache(readBytes(a, 0), cmp);
         if (entry.empty) {
-          const fill = isAny ? 0 : 1;
           for (let k = 0; k < count; k++) {
             const row = idx[k] ?? 0;
-            values[row] = fill;
+            values[row] = missVal;
             setValidity(out.validity, row, true);
           }
-          out.vector.length = batch.length;
-          out.vector.validity = null;
-          return out.vector;
+          return finish();
         }
 
-        // O(1) Set fast path for `= ANY` (hit => true, miss => hasNull ? NULL : false)
-        // and `<> ALL` (hit => false, miss => hasNull ? NULL : true).
+        const hasNull = entry.hasNull;
         if (entry.numSet !== undefined) {
           const set = entry.numSet;
-          const hasNull = entry.hasNull;
           const hasNaN = entry.hasNaN === true;
-          const hitVal = isAny ? 1 : 0;
-          const missVal = isAny ? 0 : 1;
           if (
             l.form === "flat" &&
             (l.data.layout === "i32" ||
@@ -1092,17 +927,7 @@ function compileArrayQuantified(
                 continue;
               }
               const v = lVals[row] ?? 0;
-              const hit = Number.isNaN(v) ? hasNaN : set.has(v === 0 ? 0 : v);
-              if (hit) {
-                values[row] = hitVal;
-                setValidity(out.validity, row, true);
-              } else if (hasNull) {
-                setValidity(out.validity, row, false);
-                nulls = true;
-              } else {
-                values[row] = missVal;
-                setValidity(out.validity, row, true);
-              }
+              writeHit(row, Number.isNaN(v) ? hasNaN : set.has(v === 0 ? 0 : v), hasNull);
             }
           } else {
             for (let k = 0; k < count; k++) {
@@ -1114,29 +939,14 @@ function compileArrayQuantified(
                 continue;
               }
               const v = leftType.kind === "bool" ? (leftVal === true ? 1 : 0) : (leftVal as number);
-              const hit = Number.isNaN(v) ? hasNaN : set.has(v === 0 ? 0 : v);
-              if (hit) {
-                values[row] = hitVal;
-                setValidity(out.validity, row, true);
-              } else if (hasNull) {
-                setValidity(out.validity, row, false);
-                nulls = true;
-              } else {
-                values[row] = missVal;
-                setValidity(out.validity, row, true);
-              }
+              writeHit(row, Number.isNaN(v) ? hasNaN : set.has(v === 0 ? 0 : v), hasNull);
             }
           }
-          out.vector.length = batch.length;
-          out.vector.validity = nulls ? out.validity : null;
-          return out.vector;
+          return finish();
         }
 
         if (entry.bigSet !== undefined) {
           const set = entry.bigSet;
-          const hasNull = entry.hasNull;
-          const hitVal = isAny ? 1 : 0;
-          const missVal = isAny ? 0 : 1;
           for (let k = 0; k < count; k++) {
             const row = idx[k] ?? 0;
             const leftVal = vectorSlotToArrayElement(l, row);
@@ -1153,27 +963,13 @@ function compileArrayQuantified(
                   : typeof leftVal === "bigint"
                     ? leftVal
                     : BigInt(leftVal as number);
-            if (set.has(bv)) {
-              values[row] = hitVal;
-              setValidity(out.validity, row, true);
-            } else if (hasNull) {
-              setValidity(out.validity, row, false);
-              nulls = true;
-            } else {
-              values[row] = missVal;
-              setValidity(out.validity, row, true);
-            }
+            writeHit(row, set.has(bv), hasNull);
           }
-          out.vector.length = batch.length;
-          out.vector.validity = nulls ? out.validity : null;
-          return out.vector;
+          return finish();
         }
 
         if (entry.strSet !== undefined) {
           const set = entry.strSet;
-          const hasNull = entry.hasNull;
-          const hitVal = isAny ? 1 : 0;
-          const missVal = isAny ? 0 : 1;
           for (let k = 0; k < count; k++) {
             const row = idx[k] ?? 0;
             if (!isValidSlot(l, row)) {
@@ -1182,37 +978,24 @@ function compileArrayQuantified(
               continue;
             }
             const [flat, slot] = slotOf(l, row);
-            let key: string;
-            if (flat.data.layout === "varlen") {
-              const start = flat.data.offsets[slot] ?? 0;
-              const end = flat.data.offsets[slot + 1] ?? 0;
-              key = bytesToKeyString(flat.data.bytes.subarray(start, end));
-            } else if (flat.data.layout === "fixed16") {
-              key = bytesToKeyString(flat.data.bytes.subarray(slot * 16, (slot + 1) * 16));
-            } else {
-              key = "";
-            }
-            if (set.has(key)) {
-              values[row] = hitVal;
-              setValidity(out.validity, row, true);
-            } else if (hasNull) {
-              setValidity(out.validity, row, false);
-              nulls = true;
-            } else {
-              values[row] = missVal;
-              setValidity(out.validity, row, true);
-            }
+            const key =
+              flat.data.layout === "varlen"
+                ? bytesToKeyString(
+                    flat.data.bytes.subarray(
+                      flat.data.offsets[slot] ?? 0,
+                      flat.data.offsets[slot + 1] ?? 0,
+                    ),
+                  )
+                : flat.data.layout === "fixed16"
+                  ? bytesToKeyString(flat.data.bytes.subarray(slot * 16, (slot + 1) * 16))
+                  : "";
+            writeHit(row, set.has(key), hasNull);
           }
-          out.vector.length = batch.length;
-          out.vector.validity = nulls ? out.validity : null;
-          return out.vector;
+          return finish();
         }
 
         if (entry.decSet !== undefined) {
           const set = entry.decSet;
-          const hasNull = entry.hasNull;
-          const hitVal = isAny ? 1 : 0;
-          const missVal = isAny ? 0 : 1;
           for (let k = 0; k < count; k++) {
             const row = idx[k] ?? 0;
             if (!isValidSlot(l, row)) {
@@ -1220,8 +1003,8 @@ function compileArrayQuantified(
               nulls = true;
               continue;
             }
-            let key: string;
             const [flat, slot] = slotOf(l, row);
+            let key: string;
             if (flat.data.layout === "decimal") {
               const sp = specialAt(flat.data, slot);
               key =
@@ -1243,77 +1026,27 @@ function compileArrayQuantified(
                 0,
               );
             }
-            if (set.has(key)) {
-              values[row] = hitVal;
-              setValidity(out.validity, row, true);
-            } else if (hasNull) {
-              setValidity(out.validity, row, false);
-              nulls = true;
-            } else {
-              values[row] = missVal;
-              setValidity(out.validity, row, true);
-            }
+            writeHit(row, set.has(key), hasNull);
           }
-          out.vector.length = batch.length;
-          out.vector.validity = nulls ? out.validity : null;
-          return out.vector;
+          return finish();
         }
 
-        // O(1) Extremum fast path for `<` / `<=` / `>` / `>=` ANY / ALL.
         if (cmp === "<" || cmp === "<=" || cmp === ">" || cmp === ">=") {
-          const target = isAny
-            ? cmp === ">" || cmp === ">="
-              ? entry.minEl
-              : entry.maxEl
-            : cmp === ">" || cmp === ">="
-              ? entry.maxEl
-              : entry.minEl;
-          const hasNull = entry.hasNull;
+          const target = isAny === (cmp === ">" || cmp === ">=") ? entry.minEl : entry.maxEl;
           for (let k = 0; k < count; k++) {
             const row = idx[k] ?? 0;
             const leftVal = vectorSlotToArrayElement(l, row);
-            if (leftVal === null) {
-              setValidity(out.validity, row, false);
-              nulls = true;
-              continue;
-            }
-            if (target === undefined) {
-              // Array has only NULLs.
+            if (leftVal === null || target === undefined) {
               setValidity(out.validity, row, false);
               nulls = true;
               continue;
             }
             const matched = evalCmp(cmp, compareArrayValues(leftType, leftVal, elemType, target));
-            if (isAny) {
-              if (matched) {
-                values[row] = 1;
-                setValidity(out.validity, row, true);
-              } else if (hasNull) {
-                setValidity(out.validity, row, false);
-                nulls = true;
-              } else {
-                values[row] = 0;
-                setValidity(out.validity, row, true);
-              }
-            } else {
-              if (!matched) {
-                values[row] = 0;
-                setValidity(out.validity, row, true);
-              } else if (hasNull) {
-                setValidity(out.validity, row, false);
-                nulls = true;
-              } else {
-                values[row] = 1;
-                setValidity(out.validity, row, true);
-              }
-            }
+            writeHit(row, isAny ? matched : !matched, hasNull);
           }
-          out.vector.length = batch.length;
-          out.vector.validity = nulls ? out.validity : null;
-          return out.vector;
+          return finish();
         }
 
-        // Fallback using cached decoded elements (e.g. decimal / interval / `<> ANY` / `= ALL`).
         for (let k = 0; k < count; k++) {
           const row = idx[k] ?? 0;
           const leftVal = vectorSlotToArrayElement(l, row);
@@ -1322,37 +1055,9 @@ function compileArrayQuantified(
             nulls = true;
             continue;
           }
-          let sawNull = false;
-          let decided: boolean | null = null;
-          for (const el of entry.elements) {
-            if (el === null) {
-              sawNull = true;
-              continue;
-            }
-            const matched = evalCmp(cmp, compareArrayValues(leftType, leftVal, elemType, el));
-            if (isAny && matched) {
-              decided = true;
-              break;
-            }
-            if (!isAny && !matched) {
-              decided = false;
-              break;
-            }
-          }
-          if (decided !== null) {
-            values[row] = decided ? 1 : 0;
-            setValidity(out.validity, row, true);
-          } else if (sawNull) {
-            setValidity(out.validity, row, false);
-            nulls = true;
-          } else {
-            values[row] = isAny ? 0 : 1;
-            setValidity(out.validity, row, true);
-          }
+          evalElements(row, leftVal, entry.elements, cmp);
         }
-        out.vector.length = batch.length;
-        out.vector.validity = nulls ? out.validity : null;
-        return out.vector;
+        return finish();
       }
 
       // Row-varying array column path.
@@ -1364,17 +1069,9 @@ function compileArrayQuantified(
           continue;
         }
         const cmp = readText(c, row);
-        let decoded: ArrayValue;
-        try {
-          decoded = decodeArrayValue(elemType, readBytes(a, row));
-        } catch (error) {
-          if (error instanceof MalformedArrayError)
-            throw new ExecutionError(error.message, "MINNOW_MALFORMED_ARRAY", "22P02");
-          throw error;
-        }
-        // PostgreSQL: empty array yields FALSE for ANY and TRUE for ALL even when left is NULL.
+        const decoded = decodeArrayOrThrow(elemType, readBytes(a, row));
         if (decoded.elements.length === 0) {
-          values[row] = isAny ? 0 : 1;
+          values[row] = missVal;
           setValidity(out.validity, row, true);
           continue;
         }
@@ -1384,37 +1081,9 @@ function compileArrayQuantified(
           nulls = true;
           continue;
         }
-        let sawNull = false;
-        let decided: boolean | null = null;
-        for (const el of decoded.elements) {
-          if (el === null) {
-            sawNull = true;
-            continue;
-          }
-          const matched = evalCmp(cmp, compareArrayValues(leftType, leftVal, elemType, el));
-          if (isAny && matched) {
-            decided = true;
-            break;
-          }
-          if (!isAny && !matched) {
-            decided = false;
-            break;
-          }
-        }
-        if (decided !== null) {
-          values[row] = decided ? 1 : 0;
-          setValidity(out.validity, row, true);
-        } else if (sawNull) {
-          setValidity(out.validity, row, false);
-          nulls = true;
-        } else {
-          values[row] = isAny ? 0 : 1;
-          setValidity(out.validity, row, true);
-        }
+        evalElements(row, leftVal, decoded.elements, cmp);
       }
-      out.vector.length = batch.length;
-      out.vector.validity = nulls ? out.validity : null;
-      return out.vector;
+      return finish();
     },
   };
 }
