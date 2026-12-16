@@ -39,6 +39,11 @@ If a user leaves an old tab open after you deploy a new version of your app, pas
 
 If you don't need multi-tab sharing (for example, inside an isolated worker or a browser extension background script), pass `openBroker: null`. If a second tab tries to open the same database while the first holds the lock without a broker, it refuses cleanly with `OwnerUnreachableError`.
 
+## Try it in your browser
+
+- **Single-tab live demo:** connect 3 independent clients to 1 elected owner worker and trigger live failover on [Transactions & concurrency](/docs/engine/transactions#try-it-live-single-tab-concurrency).
+- **Multi-tab stress benchmark:** open companion tabs, run synchronized concurrent writers and lock-free readers, measure cross-tab `liveQuery()` propagation latency, and kill the owner worker or tab mid-flight on the [Concurrency & Resiliency Benchmark](/benchmarks/concurrency/).
+
 ## Bundler tips (Vite, Webpack, Next.js)
 
 - Always create workers with `new Worker(new URL("./minnow-worker.ts", import.meta.url), { type: "module" })` so bundlers emit a separate chunk and never pull the engine into your main bundle.

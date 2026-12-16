@@ -83,3 +83,11 @@ await db.transaction(async (tx) => {
 - **Strict durability (default):** `COMMIT` resolves only after the WAL record is flushed to OPFS or IndexedDB. Committed rows survive sudden tab kills and browser crashes.
 - **Relaxed durability (`durability: "relaxed"`):** Commits resolve without waiting for each disk flush — faster for rapid small writes when losing the last few milliseconds on a crash is acceptable.
 - **Idle timeout:** Open transactions that sit idle for more than `transactionIdleTimeoutMs` (30 s default) are rolled back automatically with `TransactionIdleTimeoutError` (SQLSTATE `25P03`) so a forgotten transaction can't starve other tabs.
+
+## Try it live: single-tab concurrency
+
+The interactive demo below connects **three independent `MinnowDatabaseClient` handles** (`Writer A`, `Writer B`, and `Live Reader`) to the same browser database through Minnow's SharedWorker broker and single elected owner worker. Use it to observe parallel atomic transfers, MVCC snapshot isolation while a write transaction is held open, automatic `liveQuery()` pushes without polling, and automatic failover after an abrupt owner-worker kill.
+
+<ConcurrencyDemo />
+
+Want to stress-test concurrency and owner failover across multiple browser tabs or windows? Run the [Concurrency & Resiliency Benchmark](/benchmarks/concurrency/).
