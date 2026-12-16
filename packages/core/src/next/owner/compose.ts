@@ -520,7 +520,7 @@ class ComposedEngine implements CatalogOwnerEngine {
     for (const cache of this.#sessionPlans) cache.close();
     this.#sessionPlans.clear();
     this.#prepared = new WeakMap();
-    this.#statistics = {
+    this.#statistics = this.#options.statistics ?? {
       table: (tableId) => this.#options.writePath.statistics(tableId),
     };
     this.#options.writePath = path;

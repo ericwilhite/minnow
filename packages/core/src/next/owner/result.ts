@@ -426,7 +426,7 @@ class NativeResult<TRow> implements Result<TRow> {
         const c0 = columns[0] as Value[];
         for (let i = 0; i < rowCount; i++) {
           const row = {} as Record<string, Value>;
-          row[n0] = c0[i] as Value;
+          row[n0] = c0[i] ?? null;
           rows[i] = row as TRow;
         }
       } else if (width === 2) {
@@ -436,8 +436,8 @@ class NativeResult<TRow> implements Result<TRow> {
         const c1 = columns[1] as Value[];
         for (let i = 0; i < rowCount; i++) {
           const row = {} as Record<string, Value>;
-          row[n0] = c0[i] as Value;
-          row[n1] = c1[i] as Value;
+          row[n0] = c0[i] ?? null;
+          row[n1] = c1[i] ?? null;
           rows[i] = row as TRow;
         }
       } else if (width === 3) {
@@ -449,9 +449,9 @@ class NativeResult<TRow> implements Result<TRow> {
         const c2 = columns[2] as Value[];
         for (let i = 0; i < rowCount; i++) {
           const row = {} as Record<string, Value>;
-          row[n0] = c0[i] as Value;
-          row[n1] = c1[i] as Value;
-          row[n2] = c2[i] as Value;
+          row[n0] = c0[i] ?? null;
+          row[n1] = c1[i] ?? null;
+          row[n2] = c2[i] ?? null;
           rows[i] = row as TRow;
         }
       } else if (width === 4) {
@@ -465,10 +465,10 @@ class NativeResult<TRow> implements Result<TRow> {
         const c3 = columns[3] as Value[];
         for (let i = 0; i < rowCount; i++) {
           const row = {} as Record<string, Value>;
-          row[n0] = c0[i] as Value;
-          row[n1] = c1[i] as Value;
-          row[n2] = c2[i] as Value;
-          row[n3] = c3[i] as Value;
+          row[n0] = c0[i] ?? null;
+          row[n1] = c1[i] ?? null;
+          row[n2] = c2[i] ?? null;
+          row[n3] = c3[i] ?? null;
           rows[i] = row as TRow;
         }
       } else {

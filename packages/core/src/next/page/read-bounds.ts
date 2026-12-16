@@ -260,7 +260,7 @@ interface CachedGroupBound {
   readonly rowCount: number;
 }
 
-const MAX_CACHED_GROUP_BOUNDS = 512;
+const MAX_CACHED_GROUP_BOUNDS = 4096;
 const groupBoundCaches = new WeakMap<SpaceReader, Map<string, CachedGroupBound>>();
 
 function groupBoundCacheFor(pages: SpaceReader): Map<string, CachedGroupBound> {
@@ -273,6 +273,7 @@ function groupBoundCacheFor(pages: SpaceReader): Map<string, CachedGroupBound> {
 }
 
 function groupBoundKey(
+  tableId: number,
   root: BlobRef,
   rows: number,
   windowBytes: number,
@@ -281,8 +282,9 @@ function groupBoundKey(
   single: boolean,
   bitmapBytes: number,
   columnsKey: string,
+  typesKey: string,
 ): string {
-  return `${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}`;
+  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}`;
 }
 
 export function boundSource(
@@ -300,12 +302,15 @@ export function boundSource(
   const single = source.singleValueBound === true;
   if (single && source.columns.length !== 1)
     throw new TypeError("Single-value sizing needs one column");
-  let allFloatMask = 0;
-  if (source.rows === null && source.segments === undefined && !source.selectedRow) {
-    for (let c = 0; c < source.types.length && c < 31; c++) {
-      if (source.types[c]?.kind === "float64") allFloatMask |= 1 << c;
-    }
+  let floatColsMask = 0;
+  for (let c = 0; c < source.types.length && c < 31; c++) {
+    if (source.types[c]?.kind === "float64") floatColsMask |= 1 << c;
   }
+  const allFloatMask =
+    source.rows === null && source.segments === undefined && !source.selectedRow
+      ? floatColsMask
+      : 0;
+  const typesKey = source.types.map((t) => t.kind).join(",");
   const cacheEligibleBase =
     directoryCache !== undefined &&
     !source.selectedRow &&
@@ -361,6 +366,7 @@ export function boundSource(
           }
           const bitmapBytes = segment.group.deletions?.length ?? 0;
           const key = groupBoundKey(
+            source.tableId,
             segment.group.root,
             rows,
             windowBytes,
@@ -369,6 +375,7 @@ export function boundSource(
             single,
             bitmapBytes,
             columnsKey,
+            typesKey,
           );
           const hit = groupBounds.get(key);
           if (
@@ -675,6 +682,7 @@ export function boundSource(
       const segCacheKey =
         groupBounds !== null
           ? groupBoundKey(
+              source.tableId,
               segment.group.root,
               rows,
               windowBytes,
@@ -683,6 +691,7 @@ export function boundSource(
               single,
               segBitmapBytes,
               columnsKey,
+              typesKey,
             )
           : null;
       if (segCacheKey !== null && groupBounds !== null) {
@@ -767,9 +776,9 @@ export function boundSource(
           };
           if (source.domainColumn !== undefined && segment.liveRowCount !== 0)
             certificate.stored(segment.rowCount, findChunk(source.domainColumn, 0));
-          if (allFloatMask !== 0) {
+          if (floatColsMask !== 0) {
             for (let c = 0; c < source.columns.length && c < 31; c++) {
-              if ((allFloatMask & (1 << c)) === 0) continue;
+              if ((floatColsMask & (1 << c)) === 0) continue;
               const colId = source.columns[c];
               if (colId === undefined) continue;
               const ch = findChunk(colId, c);

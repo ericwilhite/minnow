@@ -4429,18 +4429,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const planVarlenLiterals: Array<{ readonly id: number; readonly bytes: number }> = [];
   {
     const maxByRel = new Map<number, number>();
-    const inspected = new Set<object>();
+    const inspectedByRel = new Map<number, Set<object>>();
     const inspectCompile = (value: unknown, relId: number): void => {
-      if (
-        value === null ||
-        typeof value !== "object" ||
-        ArrayBuffer.isView(value) ||
-        inspected.has(value)
-      )
-        return;
-      inspected.add(value);
+      if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) return;
       let nextRelId = relId;
       if ("op" in value && "id" in value && typeof value.id === "number") nextRelId = value.id;
+      let seen = inspectedByRel.get(nextRelId);
+      if (seen === undefined) {
+        seen = new Set();
+        inspectedByRel.set(nextRelId, seen);
+      }
+      if (seen.has(value)) return;
+      seen.add(value);
       if ("form" in value && value.form === "flat" && "data" in value) {
         const data = (value as { data: { layout: string; bytes?: Uint8Array } }).data;
         if (data.layout === "varlen") {

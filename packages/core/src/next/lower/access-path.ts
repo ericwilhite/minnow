@@ -16,7 +16,8 @@
  *   next column (`<`, `<=`, `>`, `>=`; BETWEEN is two of them).
  * - Chosen when the estimated fraction of rows is at most `INDEX_RANGE_MAX_FRACTION`
  *   (statistics bounds and distinct counts when known; otherwise PostgreSQL's defaults:
- *   DEFAULT_EQ_SEL 0.005 per equality, DEFAULT_INEQ_SEL 1/3 one-sided, DEFAULT_RANGE_INEQ_SEL
+ *   DEFAULT_EQ_SEL 0.005 for index range and non-scan estimates, SCAN_DEFAULT_EQ_SEL 0.25 for
+ *   unanalyzed table-scan equalities, DEFAULT_INEQ_SEL 1/3 one-sided, DEFAULT_RANGE_INEQ_SEL
  *   0.005 two-sided).
  */
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
@@ -888,26 +889,29 @@ export function selectivityOf(conjuncts: readonly Typed[], scan?: ScanSelectivit
             }
           }
         }
+        const defaultEqSel = scan !== undefined ? SCAN_DEFAULT_EQ_SEL : DEFAULT_EQ_SEL;
         if (eqSel !== null) {
           fraction *= eqSel;
         } else {
           const bareCol = expr.left.op === "column" || expr.right.op === "column";
-          fraction *= bareCol ? SCAN_DEFAULT_EQ_SEL : Math.min(1, SCAN_DEFAULT_EQ_SEL * 2);
+          fraction *= bareCol ? defaultEqSel : Math.min(1, defaultEqSel * 2);
         }
       } else {
         fraction *= DEFAULT_INEQ_SEL;
       }
-    } else if (expr.op === "inList")
-      fraction *= Math.min(1, SCAN_DEFAULT_EQ_SEL * expr.list.length);
-    else if (
+    } else if (expr.op === "inList") {
+      const defaultEqSel = scan !== undefined ? SCAN_DEFAULT_EQ_SEL : DEFAULT_EQ_SEL;
+      fraction *= Math.min(1, defaultEqSel * expr.list.length);
+    } else if (
       expr.op === "call" &&
       expr.fn === "array_any" &&
       expr.args.length === 3 &&
       expr.args[2] !== undefined &&
       isEqLiteral(expr.args[2])
-    )
-      fraction *= Math.min(1, SCAN_DEFAULT_EQ_SEL * 2);
-    else if (expr.op === "isNull") fraction *= expr.negated ? 0.95 : 0.05;
+    ) {
+      const defaultEqSel = scan !== undefined ? SCAN_DEFAULT_EQ_SEL : DEFAULT_EQ_SEL;
+      fraction *= Math.min(1, defaultEqSel * 2);
+    } else if (expr.op === "isNull") fraction *= expr.negated ? 0.95 : 0.05;
     else fraction *= DEFAULT_INEQ_SEL;
   }
   return fraction;
