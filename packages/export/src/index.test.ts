@@ -170,6 +170,47 @@ describe("streaming exports", () => {
     expect(returned).toBe(true);
   });
 
+  it("quotes exactly the fields holding the delimiter, a quote, CR or LF for any delimiter", async () => {
+    // RFC 4180's rule, applied to every delimiter, including the characters a regular expression
+    // character class treats specially.
+    const values = [
+      "a\\b",
+      "a]b",
+      "a^b",
+      "a-b",
+      "a|b",
+      "a\tb",
+      "a;b",
+      "a🐟b",
+      "a.b",
+      "plain",
+      'q"q',
+      "c\rr",
+      "l\nl",
+    ];
+    for (const delimiter of ["\\", "]", "^", "-", "|", "\t", ";", "🐟", ".", ","]) {
+      const source: QueryCursorSource = {
+        cursor() {
+          return (async function* () {
+            yield fakeFrame(
+              ["v"],
+              values.map((value) => [value]),
+            );
+            return undefined;
+          })() as AsyncIterableIterator<ExportCursorFrame>;
+        },
+      };
+      const expected = values.map((value) =>
+        value.includes(delimiter) || /["\r\n]/u.test(value)
+          ? `"${value.replaceAll('"', '""')}"`
+          : value,
+      );
+      expect(
+        await text(streamCsv(source, "SELECT", { delimiter, header: false, newline: "\n" })),
+      ).toBe(`${expected.join("\n")}\n`);
+    }
+  });
+
   it("validates CSV options at the JavaScript boundary before opening a cursor", () => {
     let opened = false;
     const source: QueryCursorSource = {

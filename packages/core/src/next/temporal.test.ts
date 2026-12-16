@@ -14,6 +14,7 @@ import {
   civilFromDays,
   daysFromCivil,
   formatDate,
+  formatSafeTimestamp,
   formatTimestamp,
   parseTimestamp,
   timestampFromDate,
@@ -56,6 +57,33 @@ describe("PostgreSQL-epoch dates and timestamps", () => {
     expect(formatTimestamp(TIMESTAMP_POS_INFINITY, true)).toBe("infinity");
     expect(formatTimestamp(TIMESTAMP_NEG_INFINITY, false)).toBe("-infinity");
     expect(formatTimestamp(-1n, true)).toBe("1999-12-31T23:59:59.999999Z");
+  });
+
+  it.each(SEEDS)("formats a safe-range number as Temporal does (seed %i)", (seed) => {
+    const day = 86_400_000_000;
+    const oracle = (micros: number) =>
+      Temporal.Instant.fromEpochNanoseconds(BigInt(micros) * 1000n + UNIX_EPOCH_NS_OFFSET).toString(
+        { fractionalSecondDigits: 6 },
+      );
+    const check = (micros: number) => {
+      expect(formatSafeTimestamp(micros, true)).toBe(oracle(micros));
+      expect(formatSafeTimestamp(micros, false)).toBe(oracle(micros).slice(0, -1));
+    };
+    for (const micros of [0, -1, 1, day, day - 1, -day, -day - 1, 2 ** 53 - 1, -(2 ** 53) + 1])
+      check(micros);
+    fc.assert(
+      fc.property(
+        fc.integer({ min: -(2 ** 53) + 1, max: 2 ** 53 - 1 }),
+        fc.integer({ min: -2, max: 2 }),
+        (base, nudge) => {
+          check(base);
+          // Beside a day boundary, where a rounded quotient would land on the wrong day.
+          const boundary = Math.trunc(base / day) * day + nudge;
+          if (Number.isSafeInteger(boundary)) check(boundary);
+        },
+      ),
+      { seed, numRuns: 2000 },
+    );
   });
 
   it("keeps infinities and out-of-range values off the f64 fast path", () => {

@@ -8,7 +8,7 @@ import {
   type WireColumnMeta,
   type StatementSummary,
 } from "./protocol.js";
-import { scalarValue, required } from "./result-values.js";
+import { decodeFlat, scalarValue, required } from "./result-values.js";
 import { columnView, materialize, valid, type Slot } from "./result-columns.js";
 /** Cached public `ResultColumn` projection per shared `WireColumnMeta[]` (e.g. client column cache). */
 const cachedColumns = new WeakMap<readonly WireColumnMeta[], readonly ResultColumn[]>();
@@ -48,6 +48,18 @@ const NULL_SLOT: Slot = {
   },
   row: 0,
 };
+/** An own, enumerable data property, as an object literal would make it. Plain assignment is that
+ * for every name but `__proto__`, whose assignment would set the prototype instead. */
+function setField(row: Record<string, Value>, name: string, value: Value): void {
+  if (name === "__proto__")
+    Object.defineProperty(row, name, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  else row[name] = value;
+}
 /** A duplicate label cannot select a unique positional column. Constructed locally, never owner-sent. */
 export class AmbiguousResultColumnError extends TypeError {
   readonly code = "MINNOW_AMBIGUOUS_RESULT_COLUMN";
@@ -75,6 +87,7 @@ class NativeResult<TRow> implements Result<TRow> {
   readonly #rows: TRow[] = [];
   #dictionaryViews: Map<number, WireFlat> | null = null;
   #tuples: Value[][] | null = null;
+  #rowsComplete = false;
   constructor(input: ResultInput) {
     this.columns = publicColumns(input.columns);
     this.#frames = input.frames;
@@ -278,17 +291,23 @@ class NativeResult<TRow> implements Result<TRow> {
   values(column: string | number): Value[] {
     const index = this.#index(column);
     const complete = (this.#completeValues ??= new Set<number>());
+    const valueMap = (this.#values ??= new Map<number, Value[]>());
     if (!complete.has(index)) {
-      let offset = 0;
-      for (const frame of this.#frames) {
-        const vector = required(frame.columns[index]);
-        for (let row = 0; row < frame.rowCount; row++)
-          this.#value(index, offset + row, vector, row);
-        offset += frame.rowCount;
+      const started = valueMap.get(index);
+      if (started === undefined) {
+        // Nothing of this column decoded yet: decode whole frames at a time.
+        valueMap.set(index, this.#decodeColumn(index));
+      } else {
+        let offset = 0;
+        for (const frame of this.#frames) {
+          const vector = required(frame.columns[index]);
+          for (let row = 0; row < frame.rowCount; row++)
+            this.#value(index, offset + row, vector, row);
+          offset += frame.rowCount;
+        }
       }
       complete.add(index);
     }
-    const valueMap = (this.#values ??= new Map<number, Value[]>());
     let values = valueMap.get(index);
     if (values === undefined) {
       values = [];
@@ -296,30 +315,70 @@ class NativeResult<TRow> implements Result<TRow> {
     }
     return values;
   }
+  /** One whole column, decoded frame by frame. Flat vectors take the bulk decoder; a constant is
+   * decoded once and shared by every row; dictionary entries go through `#value`, which decodes
+   * each entry once and shares it with every row that names it. */
+  #decodeColumn(index: number): Value[] {
+    const meta = required(this.#meta[index]);
+    const out: Value[] = new Array<Value>(this.rowCount);
+    const pending: Value[] = [];
+    // `#value` reads and writes the column's array in the map; give it this one.
+    (this.#values ??= new Map<number, Value[]>()).set(index, pending);
+    let offset = 0;
+    for (const frame of this.#frames) {
+      const vector = required(frame.columns[index]);
+      if (vector.form === "flat")
+        decodeFlat(meta, vector.data, vector.validity, frame.rowCount, out, offset);
+      else if (vector.form === "constant") {
+        const shared = frame.rowCount === 0 ? null : this.#value(index, offset, vector, 0);
+        for (let row = 0; row < frame.rowCount; row++) out[offset + row] = shared;
+      } else
+        for (let row = 0; row < frame.rowCount; row++)
+          out[offset + row] = this.#value(index, offset + row, vector, row);
+      offset += frame.rowCount;
+    }
+    return out;
+  }
   row(index: number): TRow {
     const at = this.#locate(index); // Validate even when no columns exist.
     if (Object.hasOwn(this.#rows, index)) return required(this.#rows[index]);
     const row = {} as Record<string, Value>;
-    this.columns.forEach((column, k) => {
-      const value = this.#value(k, index, required(at.frame.columns[k]), at.row);
-      Object.defineProperty(row, column.name, {
-        value,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    });
+    const columns = this.columns;
+    for (let k = 0; k < columns.length; k++)
+      setField(
+        row,
+        required(columns[k]).name,
+        this.#value(k, index, required(at.frame.columns[k]), at.row),
+      );
     this.#rows[index] = row as TRow;
     return row as TRow;
   }
   rows(): TRow[] {
-    for (let i = 0; i < this.rowCount; i++) this.row(i);
-    return this.#rows;
+    if (this.#rowsComplete) return this.#rows;
+    const names = this.columns.map((column) => column.name);
+    const columns = names.map((_, k) => this.values(k));
+    const width = names.length;
+    const rows = this.#rows;
+    for (let i = 0; i < this.rowCount; i++) {
+      if (Object.hasOwn(rows, i)) continue;
+      const row = {} as Record<string, Value>;
+      for (let k = 0; k < width; k++)
+        setField(row, required(names[k]), required(columns[k])[i] ?? null);
+      rows[i] = row as TRow;
+    }
+    this.#rowsComplete = true;
+    return rows;
   }
   tuples(): Value[][] {
-    return (this.#tuples ??= Array.from({ length: this.rowCount }, (_, i) =>
-      this.columns.map((_, k) => this.values(k)[i] ?? null),
-    ));
+    if (this.#tuples !== null) return this.#tuples;
+    const columns = this.columns.map((_, k) => this.values(k));
+    const tuples = new Array<Value[]>(this.rowCount);
+    for (let i = 0; i < this.rowCount; i++) {
+      const tuple = new Array<Value>(columns.length);
+      for (let k = 0; k < columns.length; k++) tuple[k] = required(columns[k])[i] ?? null;
+      tuples[i] = tuple;
+    }
+    return (this.#tuples = tuples);
   }
   *[Symbol.iterator](): Iterator<TRow> {
     for (let row = 0; row < this.rowCount; row++) yield this.row(row);

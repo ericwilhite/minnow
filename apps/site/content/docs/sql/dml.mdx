@@ -123,4 +123,12 @@ await db.update("products", [{ product_id: 1001, unit_price: 29.0 }]);
 await db.delete("products", [{ product_id: 1001 }]);
 ```
 
-Batch writes honor every constraint, default, generated column, trigger, and full-text index — and accept columnar typed arrays for maximum throughput. See [Batch writes & options](/docs/engine).
+All four methods take the same two input shapes: an array of row objects, or columns of equal length as `{ columns: { ... } }`. The columnar form skips building one object per row, and plain arrays and typed arrays (`Float64Array`, `Int32Array`, `BigInt64Array`) both work:
+
+```ts
+await db.update("products", {
+  columns: { product_id: [1001, 1002, 1003], unit_price: [29.0, 31.5, 12.25] },
+});
+```
+
+Batch writes honor every constraint, default, generated column, trigger, and full-text index. See [Batch writes & options](/docs/engine).

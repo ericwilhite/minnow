@@ -141,14 +141,38 @@ export function formatTimestamp(micros: bigint, zoned: boolean): string {
     rest += MICROS_PER_DAY_BIG;
     days -= 1n;
   }
-  const [year, month, day] = civilFromDays(Number(days));
-  const time = Number(rest);
+  return timestampText(Number(days), Number(rest), zoned);
+}
+
+/**
+ * `formatTimestamp` for the `repr: "safe"` form (vector.ts `Int64Values`): an integer within
+ * ±(2^53 − 1), never a temporal infinity. Plain number arithmetic, no BigInt per value: every
+ * product and difference below stays an exact integer, and the floor of the quotient is corrected
+ * when rounding lands it on the wrong side of a day boundary.
+ */
+export function formatSafeTimestamp(micros: number, zoned: boolean): string {
+  let days = Math.floor(micros / MICROS_PER_DAY);
+  let rest = micros - days * MICROS_PER_DAY;
+  if (rest < 0) {
+    rest += MICROS_PER_DAY;
+    days -= 1;
+  } else if (rest >= MICROS_PER_DAY) {
+    rest -= MICROS_PER_DAY;
+    days += 1;
+  }
+  return timestampText(days, rest, zoned);
+}
+
+const pad2 = (value: number): string => (value < 10 ? `0${String(value)}` : String(value));
+
+function timestampText(days: number, time: number, zoned: boolean): string {
+  const [year, month, day] = civilFromDays(days);
   const fraction = time % 1_000_000;
   const seconds = Math.floor(time / 1_000_000);
   return (
-    `${isoYear(year)}-${pad(month, 2)}-${pad(day, 2)}T` +
-    `${pad(Math.floor(seconds / 3600), 2)}:${pad(Math.floor(seconds / 60) % 60, 2)}:` +
-    `${pad(seconds % 60, 2)}.${pad(fraction, 6)}${zoned ? "Z" : ""}`
+    `${isoYear(year)}-${pad2(month)}-${pad2(day)}T` +
+    `${pad2(Math.floor(seconds / 3600))}:${pad2(Math.floor(seconds / 60) % 60)}:` +
+    `${pad2(seconds % 60)}.${pad(fraction, 6)}${zoned ? "Z" : ""}`
   );
 }
 

@@ -7,6 +7,26 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
+## Unreleased
+
+Not yet published. No stored-format change; no migration needed.
+
+- **Faster result decoding (`@minnowdb/core`):** `Result.rows()`, `tuples()` and `values()` decode
+  whole columns at a time instead of cell by cell, and timestamps and number-rendered integers no
+  longer round-trip through `BigInt`. On 100,000 rows × 7 columns in Node, `rows()` went from
+  223 ms to 85 ms, `tuples()` from 125 ms to 73 ms, and `values()` from 104 ms to 60 ms. The values
+  returned are unchanged.
+- **Faster adapters:** `@minnowdb/kysely` builds decoded rows (`resultDecoding`) without a property
+  definition per cell (20,000 × 5 decoded rows: 26 ms → 14 ms). `@minnowdb/export` quotes each
+  column name once per stream and skips per-cell allocations (100,000 × 6 NDJSON rows: 123 ms →
+  78 ms; CSV 85 ms → 70 ms). Output bytes are unchanged.
+- **`MinnowClient` type corrected:** the exported `MinnowClient` interface declared a `live()`
+  method that no client has. It now declares `liveQuery(sql, params?, options?)`, which returns the
+  `NativeLiveStore` that `MinnowDatabase` and `MinnowDatabaseClient` actually return, and both
+  classes are checked against it. The `LiveQuery` type, which nothing returns, is deprecated.
+- **Docs:** the API reference and the DML guide now say that `upsert()`, `update()` and `delete()`
+  take the same columnar `{ columns }` input as `insert()`.
+
 ## 1.0.0-beta.1 — December 15, 2026
 
 Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.1`,

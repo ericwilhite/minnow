@@ -445,8 +445,6 @@ benchmarkTest(
     // WebAssembly builds. Reads alone, so the assertions below name one section's tables rather
     // than matching the write suite's too.
     await page.getByRole("checkbox", { name: /SQLite/ }).uncheck();
-    await page.getByRole("checkbox", { name: /Minnow \(cached\)/ }).check();
-    await page.getByRole("checkbox", { name: /Minnow \(OPFS, cached\)/ }).check();
     await page.getByRole("checkbox", { name: /Writes/ }).uncheck();
     await page.getByRole("button", { name: "1×" }).click();
     await page.getByRole("button", { name: "Run", exact: true }).click();
@@ -478,17 +476,15 @@ benchmarkTest(
     expect(oltpValues.length).toBeGreaterThan(3);
     expect(oltpValues.every((value) => /^0\.00 ms$|^0\.\d0 ms$/.test(value))).toBe(false);
 
-    // The OPFS store reports the memoized repeat like the IndexedDB one, so its cached column
-    // (the last of the four Minnow columns here) renders real timings rather than dashes.
-    await expect(
-      page.getByRole("columnheader", { name: "Minnow (OPFS, cached)" }).first(),
-    ).toBeVisible();
-    const cachedOpfsCells = await page
+    // The OPFS store's column (the second of the two Minnow columns here) renders real timings
+    // rather than dashes.
+    await expect(page.getByRole("columnheader", { name: "Minnow (OPFS)" }).first()).toBeVisible();
+    const opfsCells = await page
       .locator("table")
       .first()
-      .locator("tbody tr td:nth-child(5)")
+      .locator("tbody tr td:nth-child(3)")
       .allInnerTexts();
-    expect(cachedOpfsCells.some((value) => /ms|µs/.test(value))).toBe(true);
+    expect(opfsCells.some((value) => /ms|µs/.test(value))).toBe(true);
 
     // Storage is reported per engine from each engine's own accounting — including the OPFS
     // column's own sentence, which proves that copy really materialized through its own store.

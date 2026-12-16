@@ -145,6 +145,68 @@ it("drops Minnow sample tables and closes the database cleanly", async () => {
   await expect(insert()).rejects.toThrow(/closed/i);
 });
 
+it("applies Minnow updates from the columnar batch prepared before the timed call", async () => {
+  const store = new MemoryBackend();
+  const driver = createMinnowDriver({
+    id: "minnow",
+    persistence: "memory",
+    openBackend: async () => store,
+    deleteDataset: async () => undefined,
+  });
+  const session = await driver.openWriteSession(record);
+  const target = await session.createTable({
+    name: "sample",
+    primaryKey: "id",
+    columns: [
+      { name: "id", type: "number" },
+      { name: "amount", type: "number" },
+    ],
+  });
+  await target.prepareInsert({ rowCount: 3, columns: { id: [1, 2, 3], amount: [10, 20, 30] } })();
+  const update = target.prepareUpdate([1, 3], "amount", [11, 33]);
+  await update();
+  // Replaying the same prepared call is idempotent: the batch is not consumed by the first run.
+  await update();
+  expect(await target.readAll()).toEqual([
+    { id: 1, amount: 11 },
+    { id: 2, amount: 20 },
+    { id: 3, amount: 33 },
+  ]);
+  await target.drop();
+  await session.close();
+});
+
+it("samples Minnow's memory high-water mark once, outside timed executions", async () => {
+  const store = new MemoryBackend();
+  const driver = createMinnowDriver({
+    id: "minnow",
+    persistence: "memory",
+    openBackend: async () => store,
+    deleteDataset: async () => undefined,
+  });
+  const writes = await driver.openWriteSession(record);
+  await writes.createTable({
+    name: "sample",
+    primaryKey: "id",
+    columns: [{ name: "id", type: "number" }],
+  });
+  await writes.close();
+  const { MinnowDatabaseClient } = await import("@minnowdb/core");
+  const memoryStats = vi.spyOn(MinnowDatabaseClient.prototype, "memoryStats");
+  try {
+    const session = await driver.openSession(record);
+    const prepared = await session.prepare("SELECT COUNT(*) AS n FROM sample");
+    await prepared.execute();
+    expect(prepared.peakMemoryBytes).toBeGreaterThan(0);
+    for (let i = 0; i < 5; i++) await prepared.execute();
+    expect(memoryStats).toHaveBeenCalledTimes(1);
+    await prepared.close();
+    await session.close();
+  } finally {
+    memoryStats.mockRestore();
+  }
+});
+
 it("retains both execution and cleanup errors", async () => {
   const operationError = new Error("operation failed");
   const cleanupError = new Error("cleanup failed");

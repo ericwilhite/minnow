@@ -54,6 +54,7 @@ import type {
   WriteInput,
   WriteOptions,
   ClientStatus,
+  MinnowClient,
   SqlExecutor,
 } from "./api.js";
 export type { UpsertConflictOperator, UpsertConflictWhere, UpsertOptions };
@@ -497,7 +498,7 @@ class ClientSql implements SqlExecutor {
     return this.write("delete", table, rows, options);
   }
 }
-export class MinnowDatabaseClient extends ClientSql implements SnapshotApi {
+export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   readonly #liveStores = new Set<{ close(): Promise<void> }>();
   readonly #snapshotStreams = new Set<{ close(): Promise<void> }>();
   readonly #activeTransactions = new Set<Scope>();

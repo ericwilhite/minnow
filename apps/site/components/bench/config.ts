@@ -27,10 +27,8 @@ const pgliteSize = measuredSize("pglite");
 const duckdbSize = measuredSize("duckdb");
 
 /**
- * A column in the results, which is not quite the same thing as an engine: Minnow appears twice
- * per store — executing every call and with the result memo an application gets by default.
- * Both are the same database doing the same work, so they share one materialized copy; the variant
- * column reports what a repeat costs rather than a second engine.
+ * A column in the results. Minnow 1.0 keeps no result memo, so every column is an engine
+ * executing every call.
  */
 export interface EngineChoice {
   id: ColumnId;
@@ -38,10 +36,6 @@ export interface EngineChoice {
   engine: EngineId;
   label: string;
   note: string;
-  /**
-   * Which of the engine's read measurements the column shows. Absent is plain execution.
-   */
-  variant?: "cached";
   /** Exact package version measured in library-sizes.json. */
   version?: string;
   /** Roughly what the browser downloads (gzip) to run it, from scripts/measure-library-sizes.mts. */
@@ -50,14 +44,7 @@ export interface EngineChoice {
   rawDownload?: string;
 }
 
-export type ColumnId =
-  | "minnow"
-  | "minnow-cached"
-  | "minnow-opfs"
-  | "minnow-opfs-cached"
-  | "sqlite"
-  | "pglite"
-  | "duckdb";
+export type ColumnId = "minnow" | "minnow-opfs" | "sqlite" | "pglite" | "duckdb";
 
 export const DEFAULT_COLUMNS: readonly ColumnId[] = ["minnow", "minnow-opfs", "sqlite"];
 export const DEFAULT_SECONDARY_INDEXES: SecondaryIndexMode = "none";
@@ -72,26 +59,10 @@ export const ENGINES: readonly EngineChoice[] = [
     ...minnowSize,
   },
   {
-    id: "minnow-cached",
-    engine: "minnow",
-    variant: "cached",
-    label: "Minnow (cached)",
-    note: "The same statement repeated with the probe-validated result memo left on, which is the default an application gets. It measures the cache, not execution.",
-    ...(minnowSize.version === undefined ? {} : { version: minnowSize.version }),
-  },
-  {
     id: "minnow-opfs",
     engine: "minnow-opfs",
     label: "Minnow (OPFS)",
     note: "The same engine over the Origin Private File System: a leader tab holds the file handles and commits through a write-ahead log at synchronous-I/O speed. Same download as Minnow.",
-    ...(minnowSize.version === undefined ? {} : { version: minnowSize.version }),
-  },
-  {
-    id: "minnow-opfs-cached",
-    engine: "minnow-opfs",
-    variant: "cached",
-    label: "Minnow (OPFS, cached)",
-    note: "The OPFS store's repeat with the probe-validated result memo left on, which is the default an application gets. It measures the cache, not execution.",
     ...(minnowSize.version === undefined ? {} : { version: minnowSize.version }),
   },
   {
@@ -146,17 +117,15 @@ export function columnsFor(selected: readonly ColumnId[]): EngineChoice[] {
  * the rule and hoping it held.
  */
 export function storageLabel(choice: EngineChoice, observed?: string): string {
-  const suffix = choice.variant === "cached" ? " · result memo on" : "";
   if (observed !== undefined) {
     // The engine's own sentence is written for the storage table; the selector wants the name.
-    const vfs = observed.split(" · ")[0];
-    return `${vfs ?? observed}${suffix}`;
+    return observed.split(" · ")[0] ?? observed;
   }
   switch (choice.engine) {
     case "minnow":
-      return `IndexedDB${suffix}`;
+      return "IndexedDB";
     case "minnow-opfs":
-      return `OPFS${suffix}`;
+      return "OPFS";
     case "sqlite":
       return "OPFS";
     case "pglite":

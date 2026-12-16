@@ -4,7 +4,7 @@ import type { PhysicalType } from "../types.js";
 import type { Int64Values, VectorData } from "../vector/vector.js";
 import { int128At } from "../vector/int128.js";
 import { decodeArrayValue, type ArrayElement } from "../vector/array-value.js";
-import { formatDate, formatTimestamp } from "../temporal.js";
+import { formatDate, formatSafeTimestamp, formatTimestamp } from "../temporal.js";
 import { formatSqlInterval, formatSqlTime } from "../temporal-text.js";
 import type { Value } from "./api.js";
 import { ProtocolError, type WireColumnMeta } from "./protocol.js";
@@ -94,7 +94,14 @@ export function scalarValue(meta: WireColumnMeta, data: VectorData, row: number)
     case "f32":
       return required(data.values[row]);
     case "int64": {
-      const value = bigAt(data.values, row);
+      const values = data.values;
+      const raw = values.repr === "safe" ? required(values.values[row]) : 0;
+      if (values.repr === "safe" && Number.isSafeInteger(raw)) {
+        // Exact integers already: no BigInt round trip for timestamps or number-rendered counts.
+        if (type.kind === "timestamp") return formatSafeTimestamp(raw, type.zoned);
+        if (type.kind !== "time" && meta.render === "number") return raw;
+      }
+      const value = bigAt(values, row);
       if (type.kind === "timestamp") return formatTimestamp(value, type.zoned);
       if (type.kind === "time") return formatSqlTime(value);
       return integer(value, meta.render);
@@ -129,6 +136,59 @@ export function scalarValue(meta: WireColumnMeta, data: VectorData, row: number)
         bigAt(data.micros, row),
       );
   }
+}
+
+/**
+ * Decodes every row of one flat vector into `out[offset …]`. The same values `scalarValue` gives,
+ * with the per-layout dispatch hoisted out of the row loop for the layouts that dominate results.
+ */
+export function decodeFlat(
+  meta: WireColumnMeta,
+  data: VectorData,
+  validity: Uint32Array | null,
+  length: number,
+  out: Value[],
+  offset: number,
+): void {
+  const isValid = (row: number): boolean =>
+    validity === null || ((required(validity[row >>> 5]) >>> (row & 31)) & 1) !== 0;
+  switch (data.layout) {
+    case "f64":
+    case "f32": {
+      const values = data.values;
+      for (let row = 0; row < length; row++)
+        out[offset + row] = isValid(row) ? required(values[row]) : null;
+      return;
+    }
+    case "i32":
+      if (meta.type.kind !== "date") {
+        const values = data.values;
+        for (let row = 0; row < length; row++)
+          out[offset + row] = isValid(row) ? required(values[row]) : null;
+        return;
+      }
+      break;
+    case "bool": {
+      const values = data.values;
+      for (let row = 0; row < length; row++)
+        out[offset + row] = isValid(row) ? values[row] === 1 : null;
+      return;
+    }
+    case "varlen":
+      if (meta.type.kind !== "bytes" && meta.type.kind !== "array") {
+        const { bytes, offsets } = data;
+        for (let row = 0; row < length; row++)
+          out[offset + row] = isValid(row)
+            ? utf8.decode(bytes.subarray(required(offsets[row]), required(offsets[row + 1])))
+            : null;
+        return;
+      }
+      break;
+    default:
+      break;
+  }
+  for (let row = 0; row < length; row++)
+    out[offset + row] = isValid(row) ? scalarValue(meta, data, row) : null;
 }
 
 /** Missing wire fields are protocol errors; SQL NULL slots are tested before reading. */

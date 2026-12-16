@@ -46,6 +46,7 @@ import type { PhysicalType } from "../types.js";
 import type { Int128Values, Int64Values, WideCoefficients } from "../vector/vector.js";
 import type { Broker } from "./election.js";
 import type { WireColumnMeta, WireValue } from "./protocol.js";
+import type { NativeLiveOptions, NativeLiveStore } from "./live-store.js";
 
 /** A value as row access returns it. */
 export type Value = null | boolean | number | bigint | string | Uint8Array | readonly Value[];
@@ -306,7 +307,11 @@ export interface TransactionOptions extends CallOptions {
 /** Statements of one transaction. Ends when the callback settles; using it later throws. */
 export type Transaction = SqlExecutor;
 
-/** A query kept current: re-run on the owner after each commit that may change it. */
+/**
+ * @deprecated Nothing returns this shape. `MinnowClient.liveQuery()` (`db.liveQuery(sql)`) returns
+ * a `NativeLiveStore`, an external store with `getSnapshot()`, `subscribe()`, `refresh()` and
+ * `close()` that the React hooks take directly.
+ */
 export interface LiveQuery<TRow = Row> {
   /** The latest result, or null before the first. */
   readonly current: Result<TRow> | null;
@@ -374,7 +379,16 @@ export interface MinnowClient extends SqlExecutor, SnapshotApi {
   ready(): Promise<void>;
   /** Commits when `body` resolves, rolls back when it rejects. Pins one snapshot throughout. */
   transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;
-  live<TRow = Row>(sql: string, params?: readonly Param[]): LiveQuery<TRow>;
+  /**
+   * A query kept current: re-run on the owner after each commit that may change it. The store is
+   * a framework-neutral external store (`getSnapshot`, `subscribe`, `refresh`, `close`); pass it
+   * to `useLiveQuery` from `@minnowdb/react`.
+   */
+  liveQuery<R extends object = Row>(
+    sql: string,
+    params?: readonly Param[],
+    options?: NativeLiveOptions<R>,
+  ): NativeLiveStore<R>;
   /** The catalog (tables, columns, indexes, views) for Kysely introspection and devtools. */
   catalog(options?: CallOptions): Promise<unknown>;
   /** Applies a declarative schema migration atomically on the owner. */

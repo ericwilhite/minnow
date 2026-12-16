@@ -18,9 +18,9 @@ import { suiteCoverage } from "./support";
  *    are never read or written here. Writing into a database that already holds data is the
  *    case worth measuring, and it keeps each engine's persistence settings identical to the
  *    read comparison. Every engine drops its per-sample tables and reports cleanup failures.
- *  - The final table is read back — with minnow's result memo off — and compared row for row
- *    against an oracle built in JavaScript from the same deterministic inputs. A timing an
- *    engine cannot back with the right table state is reported unverified, never as a win.
+ *  - The final table is read back and compared row for row against an oracle built in
+ *    JavaScript from the same deterministic inputs. A timing an engine cannot back with the
+ *    right table state is reported unverified, never as a win.
  */
 import type {
   EngineId,
