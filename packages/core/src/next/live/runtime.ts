@@ -207,24 +207,47 @@ function fingerprintsEqual(left: ResultFingerprint, right: ResultFingerprint): b
   );
 }
 
+function bytesEqual(left: ArrayBufferView, right: ArrayBufferView): boolean {
+  if (left.constructor !== right.constructor || left.byteLength !== right.byteLength) return false;
+  const a =
+    left instanceof Uint8Array
+      ? left
+      : new Uint8Array(left.buffer, left.byteOffset, left.byteLength);
+  const b =
+    right instanceof Uint8Array
+      ? right
+      : new Uint8Array(right.buffer, right.byteOffset, right.byteLength);
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 function equal(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (left === null || right === null || typeof left !== "object" || typeof right !== "object")
     return false;
-  if (ArrayBuffer.isView(left) && ArrayBuffer.isView(right)) {
-    if (left.constructor !== right.constructor || left.byteLength !== right.byteLength)
-      return false;
-    const a = new Uint8Array(left.buffer, left.byteOffset, left.byteLength);
-    const b = new Uint8Array(right.buffer, right.byteOffset, right.byteLength);
-    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  if (ArrayBuffer.isView(left)) {
+    return ArrayBuffer.isView(right) && bytesEqual(left, right);
+  }
+  if (ArrayBuffer.isView(right)) return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) if (!equal(left[i], right[i])) return false;
     return true;
   }
-  const a = Object.keys(left),
-    b = Object.keys(right);
-  return (
-    a.length === b.length &&
-    a.every((key, i) => key === b[i] && equal(Reflect.get(left, key), Reflect.get(right, key)))
-  );
+  if (Array.isArray(right)) return false;
+  const leftRec = left as Record<string, unknown>;
+  const rightRec = right as Record<string, unknown>;
+  let leftCount = 0;
+  for (const key in leftRec) {
+    if (!Object.hasOwn(leftRec, key)) continue;
+    leftCount++;
+    if (!Object.hasOwn(rightRec, key) || !equal(leftRec[key], rightRec[key])) return false;
+  }
+  let rightCount = 0;
+  for (const key in rightRec) {
+    if (Object.hasOwn(rightRec, key)) rightCount++;
+  }
+  return leftCount === rightCount;
 }
 
 /** Budget captured parameters before structured clone. Includes array/object/map descriptors. */
@@ -241,9 +264,60 @@ function valueBytes(value: unknown): number {
   }
   if (value instanceof Date) return 64;
   let bytes = 128;
-  for (const key of Object.keys(value))
-    bytes += stringBytes(key) + valueBytes(Reflect.get(value, key));
+  if (Array.isArray(value)) {
+    for (const item of value) bytes += 48 + valueBytes(item);
+    return bytes;
+  }
+  const rec = value as Record<string, unknown>;
+  for (const key in rec) {
+    if (Object.hasOwn(rec, key)) bytes += stringBytes(key) + valueBytes(rec[key]);
+  }
   return bytes;
+}
+
+const nativeSetImmediate: ((callback: () => void) => ReturnType<typeof setImmediate>) | null =
+  typeof setImmediate === "function" ? setImmediate.bind(globalThis) : null;
+const nativeClearImmediate: ((handle: ReturnType<typeof setImmediate>) => void) | null =
+  typeof clearImmediate === "function" ? clearImmediate.bind(globalThis) : null;
+
+let channelSender: MessagePort | null = null;
+const channelQueue: Array<() => void> = [];
+
+/** Schedules a zero-clamp macrotask to coalesce same-turn subscriptions/refreshes without 1-4ms timer sleeps. */
+function scheduleTurnTask(callback: () => void): () => void {
+  let cancelled = false;
+  if (nativeSetImmediate !== null) {
+    const handle = nativeSetImmediate(() => {
+      if (!cancelled) callback();
+    });
+    return () => {
+      cancelled = true;
+      nativeClearImmediate?.(handle);
+    };
+  }
+  if (typeof MessageChannel === "function") {
+    if (channelSender === null) {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => {
+        channelQueue.shift()?.();
+      };
+      channelSender = port2;
+    }
+    channelQueue.push(() => {
+      if (!cancelled) callback();
+    });
+    channelSender.postMessage(null);
+    return () => {
+      cancelled = true;
+    };
+  }
+  const timer = setTimeout(() => {
+    if (!cancelled) callback();
+  }, 0);
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+  };
 }
 
 export class LiveRuntime {
@@ -254,7 +328,8 @@ export class LiveRuntime {
   readonly #poll: ReturnType<typeof setInterval>;
   #used = 0;
   #seen: number;
-  #timer: ReturnType<typeof setTimeout> | null = null;
+  #cancelScheduledTask: (() => void) | null = null;
+  #microScheduled = false;
   #sweeping = false;
   #work: Promise<void> | null = null;
   #closed = false;
@@ -334,7 +409,7 @@ export class LiveRuntime {
           }
         }
       }
-      this.#schedule();
+      this.#schedule(true);
     }, options.pollIntervalMs ?? 1000);
     (this.#poll as unknown as { unref?: () => void }).unref?.();
   }
@@ -454,7 +529,7 @@ export class LiveRuntime {
           // Failed decode is not a seen snapshot. Never suppress its retry against this wire image.
           if (result && !accepted) this.#releaseBaseline(entry);
           this.#free(cloneBytes);
-          this.#schedule();
+          this.#schedule(true);
         }
       },
       refresh: () => {
@@ -480,10 +555,24 @@ export class LiveRuntime {
         for (const entry of this.#byTable.get(event.tables[i] ?? -1) ?? []) entry.dirty = true;
       }
     }
-    this.#schedule();
+    this.#schedule(true);
   }
-  #schedule(): void {
-    if (this.#closed || this.#sweeping || this.#timer !== null) return;
+  #launchSweep(): void {
+    if (this.#closed || this.#sweeping || this.#microScheduled) return;
+    this.#microScheduled = true;
+    // Publish the resource fence before synchronous planning/admission can retire the owner.
+    const work = Promise.resolve().then(() => {
+      this.#microScheduled = false;
+      return this.#sweep();
+    });
+    this.#work = work;
+    void work.finally(() => {
+      if (this.#work === work) this.#work = null;
+    });
+  }
+  #schedule(immediate = false): void {
+    if (this.#closed || this.#sweeping || this.#microScheduled) return;
+    if (!immediate && this.#cancelScheduledTask !== null) return;
     let hasReady = false;
     for (const entry of this.#entries) {
       if (entry.dirty && entry.waiting === null) {
@@ -492,15 +581,18 @@ export class LiveRuntime {
       }
     }
     if (!hasReady) return;
-    this.#timer = setTimeout(() => {
-      this.#timer = null;
-      // Publish the resource fence before synchronous planning/admission can retire the owner.
-      const work = Promise.resolve().then(() => this.#sweep());
-      this.#work = work;
-      void work.finally(() => {
-        if (this.#work === work) this.#work = null;
-      });
-    }, 0);
+    if (immediate) {
+      if (this.#cancelScheduledTask !== null) {
+        this.#cancelScheduledTask();
+        this.#cancelScheduledTask = null;
+      }
+      this.#launchSweep();
+      return;
+    }
+    this.#cancelScheduledTask = scheduleTurnTask(() => {
+      this.#cancelScheduledTask = null;
+      this.#launchSweep();
+    });
   }
   #dependencies(entry: Entry, plan: PlannedStatement, reuseIfSame = false): void {
     // Keep the old index intact if admission refuses the replacement.
@@ -832,7 +924,7 @@ export class LiveRuntime {
         if (entry.closed) this.#retire(entry);
       }
       this.#sweeping = false;
-      this.#schedule();
+      this.#schedule(true);
     }
   }
   async #execute(
@@ -1013,7 +1105,10 @@ export class LiveRuntime {
   close(): Promise<void> {
     if (this.#closed) return this.#work ?? Promise.resolve();
     this.#closed = true;
-    if (this.#timer !== null) clearTimeout(this.#timer);
+    if (this.#cancelScheduledTask !== null) {
+      this.#cancelScheduledTask();
+      this.#cancelScheduledTask = null;
+    }
     clearInterval(this.#poll);
     this.#stop();
     this.#unregisterLifetime?.();
