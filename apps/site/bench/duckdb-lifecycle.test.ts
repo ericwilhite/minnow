@@ -7,6 +7,7 @@ const fake = vi.hoisted(() => ({
   workerCreated: vi.fn(),
   workerTerminated: vi.fn(),
   instantiate: vi.fn(),
+  registerFileHandle: vi.fn(),
   open: vi.fn(),
   connect: vi.fn(),
   reset: vi.fn(),
@@ -37,6 +38,7 @@ vi.mock("./engines/vendored", () => ({
         return fake.packageVersion;
       },
       DuckDBAccessMode: { READ_WRITE: 3 },
+      DuckDBDataProtocol: { BROWSER_FSACCESS: 3 },
       VoidLogger: class {
         log(): void {
           // no-op
@@ -45,6 +47,7 @@ vi.mock("./engines/vendored", () => ({
       selectBundle: fake.selectBundle,
       AsyncDuckDB: class {
         instantiate = fake.instantiate;
+        registerFileHandle = fake.registerFileHandle;
         open = fake.open;
         connect = fake.connect;
         reset = fake.reset;
@@ -93,10 +96,19 @@ function stubOpfs(files: Map<string, number>) {
     if (!files.has(name)) throw new DOMException("not found", "NotFoundError");
     files.delete(name);
   });
-  const getFileHandle = vi.fn(async (name: string) => {
-    const size = files.get(name);
-    if (size === undefined) throw new DOMException("not found", "NotFoundError");
-    return { getFile: async () => ({ size }) };
+  const getFileHandle = vi.fn(async (name: string, options?: { create?: boolean }) => {
+    if (!files.has(name)) {
+      if (options?.create === true) {
+        files.set(name, 0);
+      } else {
+        throw new DOMException("not found", "NotFoundError");
+      }
+    }
+    const handle = {
+      name,
+      getFile: async () => ({ size: files.get(name) ?? 0 }),
+    };
+    return handle;
   });
   vi.stubGlobal("navigator", {
     storage: {
@@ -117,6 +129,7 @@ beforeEach(() => {
     mainWorker: "/vendor/duckdb/duckdb-browser-eh.worker.js",
   });
   fake.instantiate.mockResolvedValue(undefined);
+  fake.registerFileHandle.mockResolvedValue(undefined);
   fake.open.mockResolvedValue(undefined);
   fake.reset.mockResolvedValue(undefined);
   fake.dropFiles.mockResolvedValue(undefined);
@@ -413,6 +426,69 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
     ]);
     await session.close();
     expect(fake.workerTerminated).toHaveBeenCalledOnce();
+  });
+
+  it("registers the OPFS WAL file handle before open() so reopened databases stay writable", async () => {
+    stubWorker();
+    const files = new Map<string, number>([["mdb-dataset-audit.duckdb", 16_384]]);
+    const { getFileHandle } = stubOpfs(files);
+    const callOrder: string[] = [];
+    fake.registerFileHandle.mockImplementationOnce(async () => {
+      callOrder.push("registerFileHandle");
+    });
+    fake.open.mockImplementationOnce(async () => {
+      callOrder.push("open");
+    });
+
+    const session = await duckdbDriver.openWriteSession(makeRecord());
+    expect(getFileHandle).toHaveBeenCalledWith("mdb-dataset-audit.duckdb.wal", { create: true });
+    expect(fake.registerFileHandle).toHaveBeenCalledWith(
+      "opfs://mdb-dataset-audit.duckdb.wal",
+      expect.objectContaining({ name: "mdb-dataset-audit.duckdb.wal" }),
+      3,
+      true,
+    );
+    expect(callOrder).toEqual(["registerFileHandle", "open"]);
+
+    // Small SQL-direct insert (<= 100 rows) prepares and executes with CAST(? AS TIMESTAMP) inside a durable tx.
+    const preparedQuery = vi.fn(async () => tableOf({}));
+    const preparedClose = vi.fn(async () => undefined);
+    fake.prepare.mockResolvedValueOnce({ query: preparedQuery, close: preparedClose });
+    const target = await session.createTable({
+      name: "bw_direct",
+      primaryKey: "key_id",
+      columns: [
+        { name: "key_id", type: "number" },
+        { name: "payload_num", type: "number" },
+        { name: "payload_text", type: "string" },
+        { name: "updated_at", type: "datetime" },
+      ],
+    });
+    const ts = new Date("2026-01-02T01:00:00.000Z");
+    const runDirectInsert = target.prepareInsert({
+      rowCount: 1,
+      columns: {
+        key_id: [1],
+        payload_num: [1.5],
+        payload_text: ["g1-row-1"],
+        updated_at: [ts],
+      },
+    });
+    fake.query.mockClear();
+    await runDirectInsert();
+    expect(fake.prepare).toHaveBeenCalledWith(
+      'INSERT INTO "bw_direct" ("key_id", "payload_num", "payload_text", "updated_at") VALUES (?, ?, ?, CAST(? AS TIMESTAMP))',
+    );
+    expect(preparedQuery).toHaveBeenCalledWith(1, 1.5, "g1-row-1", ts.toISOString());
+    expect(preparedClose).toHaveBeenCalledOnce();
+    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual([
+      "BEGIN TRANSACTION",
+      "COMMIT",
+      "CHECKPOINT",
+    ]);
+
+    await session.close();
+    expect(files.has("mdb-dataset-audit.duckdb.wal")).toBe(false);
   });
 
   it("removes both .duckdb and .duckdb.wal from OPFS and propagates real deletion errors", async () => {
