@@ -20,6 +20,18 @@ Not yet published. No stored-format change; no migration needed.
   definition per cell (20,000 × 5 decoded rows: 26 ms → 14 ms). `@minnowdb/export` quotes each
   column name once per stream and skips per-cell allocations (100,000 × 6 NDJSON rows: 123 ms →
   78 ms; CSV 85 ms → 70 ms). Output bytes are unchanged.
+- **Faster in-process database (`@minnowdb/core`):** `MinnowDatabase.open()` no longer sends each
+  call through a `MessageChannel`. Its client and owner talk over an in-process channel that copies
+  every message with the same rules as `structuredClone` (transferred buffers are still detached)
+  and delivers replies in a later microtask, so calls still return promises and a callback can
+  never run inside the call that triggered it. A busy burst of messages gives way to the event loop
+  every 4 ms. All clients also copy request parameters with a faster copier, and a prepared
+  statement no longer receives its column list again on every run. In Node, a keyed point read
+  dropped from about 48 µs to 35 µs (29 µs prepared) and a 10,000-row insert from 10.5 ms to
+  7.2 ms; in Chromium, the point read went from 45 µs to 33 µs. Worker and multi-tab clients still
+  use a `MessagePort`. No API, protocol or stored-format change.
+- **Benchmarks:** the Minnow driver in `/benchmarks` now runs its prepared queries through
+  `database.prepare()`, as the SQLite and DuckDB drivers already do.
 - **`MinnowClient` type corrected:** the exported `MinnowClient` interface declared a `live()`
   method that no client has. It now declares `liveQuery(sql, params?, options?)`, which returns the
   `NativeLiveStore` that `MinnowDatabase` and `MinnowDatabaseClient` actually return, and both

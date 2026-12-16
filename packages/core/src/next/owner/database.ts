@@ -3,12 +3,13 @@ import { MinnowDatabaseClient } from "./database-client.js";
 import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
 import { ClientClosedError, DatabaseReplacedError, OwnerUnreachableError } from "./errors.js";
+import { createLocalChannel } from "./local-port.js";
 import { openNativeOwner, type NativeBootOptions } from "./native-boot.js";
 export class MinnowDatabase extends MinnowDatabaseClient {
   static async open(input: NativeBootOptions): Promise<MinnowDatabase> {
     const options = { ...input };
     const owner = await openNativeOwner(options);
-    let activeChannel = new MessageChannel();
+    let activeChannel = createLocalChannel();
     const client = new ProtocolClient();
     const statusListeners = new Set<(status: ClientStatus) => void>();
     let currentStatus: ClientStatus = "ready";
@@ -33,7 +34,7 @@ export class MinnowDatabase extends MinnowDatabaseClient {
       client.onConnectionReset = () => {
         if (closed || replaced !== null) return;
         const previous = activeChannel;
-        const next = new MessageChannel();
+        const next = createLocalChannel();
         activeChannel = next;
         previous.port1.close();
         previous.port2.close();

@@ -140,11 +140,14 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
         engine: backend.id,
         async prepare(sql) {
           const explanation = await database.explain(sql);
+          // A genuine prepared statement, as the other engines use: parsed and planned once,
+          // executed by id, so prepareMs means the same thing here as there.
+          const prepared = await database.prepare(sql);
           let sampledMemory = false;
           const statement: PreparedStatement = {
             plan: explanation.text,
             execute: async () => {
-              const rows = canonicalizeMinnowResult(await database.query(sql));
+              const rows = canonicalizeMinnowResult(await prepared.query());
               // The owner's high-water mark is a separate round trip, so it is read once, on the
               // harness's untimed first execution, never inside a timed window.
               if (!sampledMemory) {
@@ -153,7 +156,9 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
               }
               return rows;
             },
-            close: () => undefined,
+            close: () => {
+              prepared.close();
+            },
           };
           return statement;
         },
