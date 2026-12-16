@@ -14,6 +14,9 @@
  *   listener or callback that calls back into the database cannot re-enter the sender.
  * - **Order.** Messages are delivered one at a time, in the order they were posted, across both
  *   directions of every local channel.
+ * - **Start.** A port holds the messages posted to it until its `onmessage` is first set, as a
+ *   `MessagePort`'s queue is enabled only then; they are then queued behind every message already
+ *   waiting. Once started, a message that arrives while `onmessage` is null is dropped.
  * - **Close.** `close()` drops the closing port's undelivered messages and stops it sending and
  *   receiving. Messages it posted before closing are still delivered (a client's `bye`).
  * - **Errors.** A throwing `onmessage` is reported (`reportError`, or an uncaught exception where
@@ -169,13 +172,32 @@ function deliverNext(): void {
 
 /** One end of a `createLocalChannel` pair. */
 export class LocalPort implements ProtocolPort {
-  onmessage: ((event: MessageEvent) => void) | null = null;
+  #onmessage: ((event: MessageEvent) => void) | null = null;
   #peer: LocalPort | null = null;
   #closed = false;
+  /** `onmessage` was set once: messages go straight to the delivery queue. */
+  #started = false;
+  /** Messages posted to this port before it started, in post order. */
+  #held: unknown[] = [];
+
+  get onmessage(): ((event: MessageEvent) => void) | null {
+    return this.#onmessage;
+  }
+
+  set onmessage(handler: ((event: MessageEvent) => void) | null) {
+    this.#onmessage = handler;
+    if (handler === null || this.#started) return;
+    this.#started = true;
+    const held = this.#held;
+    this.#held = [];
+    if (this.#closed || held.length === 0) return;
+    for (const data of held) queue.push({ port: this, data });
+    schedule();
+  }
 
   /** The handler to deliver to, or null once closed. */
   get receiver(): ((event: MessageEvent) => void) | null {
-    return this.#closed ? null : this.onmessage;
+    return this.#closed ? null : this.#onmessage;
   }
 
   static pair(): { readonly port1: LocalPort; readonly port2: LocalPort } {
@@ -191,6 +213,10 @@ export class LocalPort implements ProtocolPort {
     const data = localClone(message, transfer);
     const peer = this.#peer;
     if (this.#closed || peer === null || peer.#closed) return;
+    if (!peer.#started) {
+      peer.#held.push(data);
+      return;
+    }
     queue.push({ port: peer, data });
     schedule();
   }
@@ -198,6 +224,7 @@ export class LocalPort implements ProtocolPort {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#held = [];
     const peer = this.#peer;
     this.#peer = null;
     if (peer !== null) peer.#peer = null;

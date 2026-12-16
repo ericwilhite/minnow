@@ -732,23 +732,25 @@ describe("Kysely live queries", () => {
     await database.migrate(shopSchema);
     const db = createKysely({ driver: database, schema: shopSchema });
     vi.useFakeTimers();
-    // Track the idle timers by their 30 s delay rather than counting every fake timer: the
-    // in-process owner answers in microtasks, so its own live-query timers (the alive heartbeat,
-    // the refresh tick) can start during close() and belong to the database, not to `live`.
+    const IDLE_MS = 31_337;
+    // Track the idle timers by their delay rather than counting every fake timer: the in-process
+    // owner answers in microtasks, so its own live-query timers (the alive heartbeat, the refresh
+    // tick) can start during close() and belong to the database, not to `live`. The delay is one
+    // no other timer uses (NativeLiveStore#settle waits 30 000 ms).
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
     const pendingIdleTimers = (): unknown[] => {
       const cleared = new Set(clearTimeoutSpy.mock.calls.map(([id]) => id));
       return setTimeoutSpy.mock.calls.flatMap((call, index) => {
         const id: unknown = setTimeoutSpy.mock.results[index]?.value;
-        return call[1] === 30_000 && !cleared.has(id as never) ? [id] : [];
+        return call[1] === IDLE_MS && !cleared.has(id as never) ? [id] : [];
       });
     };
     try {
       const live = createKyselyLiveQueries({
         driver: database,
         dedupe: true,
-        idleTimeoutMs: 30_000,
+        idleTimeoutMs: IDLE_MS,
       });
 
       const q1 = db.selectFrom("orders").select("id").orderBy("id");

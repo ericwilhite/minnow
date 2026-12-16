@@ -1,5 +1,6 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+import { createReach, LOCAL_CLONE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { localClone } from "./local-clone.js";
 
@@ -48,7 +49,10 @@ const wireValue: fc.Arbitrary<unknown> = fc.letrec((tie) => ({
       .tuple(fc.integer({ min: 0, max: 3 }), fc.integer({ min: 0, max: 4 }))
       .map(([offset, length]) => new Uint16Array(new ArrayBuffer(16), offset * 2, length)),
     fc.array(tie("value"), { maxLength: 5 }),
-    fc.dictionary(fc.string({ maxLength: 6 }), tie("value"), { maxKeys: 5 }),
+    // An own "__proto__" key: a data property, never the prototype (fast-check defines it).
+    fc.dictionary(fc.oneof(fc.string({ maxLength: 6 }), fc.constant("__proto__")), tie("value"), {
+      maxKeys: 5,
+    }),
   ),
 })).value;
 
@@ -94,6 +98,27 @@ function sharing(value: unknown): number[] {
   return objects.map((object) => objects.indexOf(object));
 }
 
+const reach = createReach("local clone", LOCAL_CLONE_REACH);
+afterAll(() => {
+  reach.assertReached();
+});
+
+/** Marks the own "__proto__" keys `value` holds. */
+function reachProtoKeys(value: unknown, seen = new Set<object>()): void {
+  if (typeof value !== "object" || value === null || seen.has(value)) return;
+  seen.add(value);
+  if (ArrayBuffer.isView(value) || value instanceof Date) return;
+  if (Object.hasOwn(value, "__proto__")) {
+    const held: unknown = Object.getOwnPropertyDescriptor(value, "__proto__")?.value;
+    reach.reach(
+      typeof held === "object" && held !== null
+        ? "own __proto__ key holding an object"
+        : "own __proto__ key holding a primitive",
+    );
+  }
+  for (const item of Object.values(value)) reachProtoKeys(item, seen);
+}
+
 for (const seed of seedsFor("next-local-clone", [0x10c1, 0x10c2]))
   it(`copies protocol values as structuredClone does (${String(seed)})`, () => {
     fc.assert(
@@ -101,6 +126,8 @@ for (const seed of seedsFor("next-local-clone", [0x10c1, 0x10c2]))
         // Shared references (one object or one buffer reached twice) are kept, as structuredClone
         // keeps them.
         const input = share ? { a: value, b: value, c: [value] } : value;
+        reach.beginHistory();
+        reachProtoKeys(input);
         const copy = localClone(input);
         const expected = structuredClone(input);
         sameShape(copy, expected);
@@ -196,6 +223,59 @@ describe("localClone", () => {
       writable: true,
     });
     expect(reads).toBe(1);
+  });
+
+  it("keeps an own __proto__ key an own property, never the copy's prototype", () => {
+    /** An object whose own "__proto__" data property holds `value` (as JSON.parse makes one). */
+    const ownProto = (value: unknown): Record<string, unknown> => {
+      const object: Record<string, unknown> = { id: 1 };
+      Object.defineProperty(object, "__proto__", {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      return object;
+    };
+    const check = (copy: unknown, expected: unknown): void => {
+      expect(Object.getPrototypeOf(copy)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(expected)).toBe(Object.prototype);
+      expect(Object.keys(copy as object)).toEqual(Object.keys(expected as object));
+      expect(Object.getOwnPropertyDescriptor(copy, "__proto__")).toMatchObject({
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect((copy as { polluted?: unknown }).polluted).toBeUndefined();
+    };
+    const parsed = JSON.parse('{"__proto__": {"polluted": true}, "id": 1}') as unknown;
+    check(localClone(parsed), structuredClone(parsed));
+    const plain = ownProto({ polluted: true });
+    check(localClone(plain), structuredClone(plain));
+    // A moving buffer is put in its places after the walk: the same rule holds there.
+    const moving = new Uint8Array([7]);
+    const expected = structuredClone(ownProto(new Uint8Array([7])));
+    const copy = localClone(ownProto(moving), [moving.buffer]);
+    check(copy, expected);
+    expect(detached(moving.buffer)).toBe(true);
+    const moved = Object.getOwnPropertyDescriptor(copy, "__proto__")?.value as Uint8Array;
+    expect(Object.getPrototypeOf(moved)).toBe(Uint8Array.prototype);
+    expect([...moved]).toEqual([7]);
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+  });
+
+  it("refuses a detached buffer or a view of one with DataCloneError, as structuredClone does", () => {
+    const buffer = new ArrayBuffer(8);
+    const view = new Uint8Array(buffer);
+    const part = new Int16Array(buffer, 2, 2);
+    structuredClone(buffer, { transfer: [buffer] });
+    expect(detached(buffer)).toBe(true);
+    for (const value of [buffer, view, part, { nested: [view] }, { buffer }]) {
+      expect(() => structuredClone(value)).toThrow(
+        expect.objectContaining({ name: "DataCloneError" }),
+      );
+      expect(() => localClone(value)).toThrow(expect.objectContaining({ name: "DataCloneError" }));
+    }
   });
 
   it("keeps cycles", () => {

@@ -12,8 +12,14 @@
  *   `postMessage` leaves it. Every other buffer is copied.
  * - Typed arrays come back as their intrinsic type (a Node `Buffer` as a `Uint8Array`).
  * - Own enumerable string keys are copied, getters run once; symbol keys and non-enumerable
- *   properties are not copied. One difference: an array's non-index properties are not copied
- *   (no message has them, and finding them would cost a key list per array).
+ *   properties are not copied. An own `"__proto__"` key stays an own property of the copy.
+ *
+ * Known differences, none reachable from a protocol message:
+ * - An array's non-index properties are not copied (finding them would cost a key list per
+ *   array).
+ * - A `Proxy` of a plain object or array is copied through its traps like the target it wraps,
+ *   where `structuredClone` refuses every proxy with `DataCloneError` (a revoked proxy throws
+ *   `TypeError` here). A proxy cannot be told apart from its target without a host API.
  *
  * Anything else — a class instance, a `Map`, an `Error`, a `DataView`, a sparse array, a shared
  * or resizable buffer, a transfer list it cannot honour — falls back to `structuredClone` for
@@ -79,12 +85,27 @@ class Moving {
   ) {}
 }
 
+/** A plain, fixed-length, attached `ArrayBuffer`: anything else is left to `structuredClone`
+ * (a detached one throws `DataCloneError` there). */
 function plainBuffer(buffer: unknown): buffer is ArrayBuffer {
   return (
     buffer instanceof ArrayBuffer &&
     Object.getPrototypeOf(buffer) === ArrayBuffer.prototype &&
-    (buffer as { resizable?: boolean }).resizable !== true
+    (buffer as { resizable?: boolean }).resizable !== true &&
+    (buffer as { detached?: boolean }).detached !== true
   );
+}
+
+/** Sets an own data property: plain assignment to `"__proto__"` would set the prototype. */
+function put(target: Target, key: string | number, value: unknown): void {
+  if (key === "__proto__")
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  else (target as Record<string | number, unknown>)[key] = value;
 }
 
 class Walk {
@@ -136,7 +157,7 @@ class Walk {
   #object(source: Record<string, unknown>): Record<string, unknown> {
     const copy: Record<string, unknown> = {};
     this.#seen.set(source, copy);
-    for (const key of Object.keys(source)) copy[key] = this.value(source[key], copy, key);
+    for (const key of Object.keys(source)) put(copy, key, this.value(source[key], copy, key));
     return copy;
   }
 
@@ -206,12 +227,7 @@ export function localClone<T>(value: T, transfer?: readonly Transferable[]): T {
     for (const item of transfer) {
       // A port, or a detached, duplicate, shared or resizable buffer: structuredClone moves,
       // refuses or throws as it should.
-      if (
-        !plainBuffer(item) ||
-        (item as { detached?: boolean }).detached === true ||
-        listed.has(item)
-      )
-        return fallback(value, transfer);
+      if (!plainBuffer(item) || listed.has(item)) return fallback(value, transfer);
       listed.add(item);
     }
     moving = listed;
@@ -234,8 +250,7 @@ export function localClone<T>(value: T, transfer?: readonly Transferable[]): T {
     const buffer = moved.get(pending.source) ?? pending.source;
     pending.made =
       pending.ctor === null ? buffer : new pending.ctor(buffer, pending.byteOffset, pending.length);
-    for (const [target, key] of pending.places)
-      (target as Record<string | number, unknown>)[key] = pending.made;
+    for (const [target, key] of pending.places) put(target, key, pending.made);
   }
   return (copy instanceof Moving ? copy.made : copy) as T;
 }

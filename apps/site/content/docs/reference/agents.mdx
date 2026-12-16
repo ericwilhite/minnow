@@ -28,7 +28,7 @@ Paste this block into your repository's `AGENTS.md` or cursor/assistant rules so
 - Minnow is a browser-native columnar SQL database (OPFS default, automatic IndexedDB fallback, `MemoryBackend` for tests). There is no Node.js durable storage build, and no Wasm or `SharedArrayBuffer` / COOP / COEP setup.
 - In browser apps, run the engine in a dedicated Web Worker (`@minnowdb/core/worker/auto` -> `installNativeOwnerWorker` + `chooseBackend`) with a SharedWorker broker (`@minnowdb/core/broker` -> `installNativeBroker(self, navigator.locks)`), and connect pages with `connectNativeWorkerClient` from `@minnowdb/core/client`.
 - In tests or ephemeral scripts, open locally with `await MinnowDatabase.open({ backend: new MemoryBackend() })`.
-- To delete a 1.0 database safely without racing active tabs or touching 0.x stores, use `deleteDatabase` (`@minnowdb/core/storage/auto`), `deleteOpfsDatabase`, or `deleteIndexedDbDatabase`. Use `listDatabases` to inspect local stores and `deleteLegacyDatabase` to clean up verified 0.x stores.
+- To delete a 1.0 database safely without racing active tabs or touching 0.x stores, use `deleteDatabase` (`@minnowdb/core/storage/auto`), `deleteOpfsDatabase`, or `deleteIndexedDbDatabase`. Use `listDatabases` to inspect local stores and `deleteLegacyDatabase` to clean up verified 0.x stores (it takes no 0.x lock: close every 0.x tab first).
 - Never use 0.x APIs (`IndexedDbBlockStore`, `OpfsBlockStore`, `MemoryBlockStore`, `new MinnowDatabase(store)`, `insertBatch`, `columnDomains`, `keyForwardRetentionMs`, `mergeKey`).
 
 ## Querying & Writing

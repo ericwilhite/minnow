@@ -98,6 +98,63 @@ it("close drops the closed port's deliveries but delivers what it posted before"
   expect(atTwo).toEqual(["bye"]);
 });
 
+it("holds messages posted before onmessage is first set, as a real MessagePort does", async () => {
+  // The authority: a real channel's port queues until its onmessage starts it.
+  const real = new MessageChannel();
+  const local = createLocalChannel();
+  const seen = { real: [] as unknown[], local: [] as unknown[] };
+  /** Posts to both channels' first ports. */
+  const post = (message: string) => {
+    real.port1.postMessage(message);
+    local.port1.postMessage(message);
+  };
+  try {
+    post("a");
+    post("b");
+    await settle();
+    expect(seen).toEqual({ real: [], local: [] });
+    real.port2.onmessage = (event) => seen.real.push(event.data);
+    local.port2.onmessage = (event) => seen.local.push(event.data);
+    post("c");
+    await settle();
+    expect(seen.local).toEqual(["a", "b", "c"]);
+    expect(seen.real).toEqual(seen.local);
+  } finally {
+    real.port1.close();
+    real.port2.close();
+  }
+});
+
+it("queues held messages behind those already waiting, and drops them if closed first", async () => {
+  const first = createLocalChannel();
+  const second = createLocalChannel();
+  const closed = createLocalChannel();
+  const order: string[] = [];
+  first.port2.onmessage = (event) => {
+    order.push(String(event.data));
+    // Started inside a delivery: its held message goes behind "first 2", queued before it.
+    if (event.data === "first 1") second.port2.onmessage = (next) => order.push(String(next.data));
+  };
+  second.port1.postMessage("second, held");
+  closed.port1.postMessage("never delivered");
+  first.port1.postMessage("first 1");
+  first.port1.postMessage("first 2");
+  closed.port2.close();
+  const late: unknown[] = [];
+  closed.port2.onmessage = (event) => late.push(event.data);
+  await settle();
+  expect(order).toEqual(["first 1", "first 2", "second, held"]);
+  expect(late).toEqual([]);
+  // Once started, a null onmessage drops what arrives (a real port dispatches to no listener).
+  second.port2.onmessage = null;
+  second.port1.postMessage("dropped");
+  await settle();
+  second.port2.onmessage = (event) => order.push(String(event.data));
+  second.port1.postMessage("after");
+  await settle();
+  expect(order).toEqual(["first 1", "first 2", "second, held", "after"]);
+});
+
 it("reports a throwing handler and still delivers the next message", async () => {
   const reported: unknown[] = [];
   vi.stubGlobal("reportError", (error: unknown) => reported.push(error));

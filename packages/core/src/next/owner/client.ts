@@ -2110,6 +2110,13 @@ export class ProtocolClient {
         this.#ownerEpoch = message.epoch;
         this.#textColumns.clear();
         this.#textColumnsCatalog = -1;
+        // Prepared handles belong to the connection (the owner's cache is per connection), so
+        // none answered before this welcome exists on the new one; a handle still in use fails
+        // there as unknown. Ids are never reused, and a prepare resent on this connection is
+        // answered after this welcome, so only dead entries go. A request already issued keeps
+        // the kind it was classified with.
+        this.#preparedKinds.clear();
+        this.#preparedColumns.clear();
         const welcome = this.#welcome;
         this.#welcome = null;
         // Before any resend or new request: the owner watches the lock only once announced.
