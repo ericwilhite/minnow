@@ -90,8 +90,9 @@ function buffers(workspace: HashWorkspace) {
  * competitor included): the largest of this property's workloads. Each batch funds its
  * complete growth bound first (growth.ts arrayGrowth: 4x steps past 2^16 elements, old and
  * new buffers both counted), so the peak follows that bound. The test records it exactly.
- * (Lowered by 98,304 B = 3 B/slot × 32,768 slots when ByteKeys moved from 8 B/slot to 5 B/slot.) */
-const UNIQUE_65_PEAK = 10_276_928;
+ * (Lowered by 98,304 B = 3 B/slot × 32,768 slots when ByteKeys moved from 8 B/slot to 5 B/slot,
+ * and by 16,384 B = 1 B/group × 16,384 groups when ByteKeys dropped its redundant `outside` array.) */
+const UNIQUE_65_PEAK = 10_260_544;
 /** Every history keeps this much headroom below the budget. */
 const MARGIN = 1.5;
 /** 16 MiB is 1.62x UNIQUE_65_PEAK; a history must peak at or below BUDGET / MARGIN
