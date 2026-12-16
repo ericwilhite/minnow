@@ -224,9 +224,24 @@ function analyzeFastLike(
   return { kind: "exact", needle };
 }
 
-function bytesEqualAt(hay: Uint8Array, at: number, needle: Uint8Array, nLen: number): boolean {
+function isValidTextSlot(v: Vector, row: number): boolean {
+  if (!isValidSlot(v, row)) return false;
+  if (v.form === "dictionary" && v.dictionary.validity !== null) {
+    const code = v.codes[row] ?? 0;
+    return ((v.dictionary.validity[code >>> 5] ?? 0) & (1 << (code & 31))) !== 0;
+  }
+  return true;
+}
+
+function bytesEqualAt(
+  hay: Uint8Array,
+  at: number,
+  needle: Uint8Array,
+  nStart: number,
+  nLen: number,
+): boolean {
   for (let k = 0; k < nLen; k++) {
-    if (hay[at + k] !== needle[k]) return false;
+    if (hay[at + k] !== needle[nStart + k]) return false;
   }
   return true;
 }
@@ -244,11 +259,11 @@ function matchFastSingle(
   if (len < nLen) return false;
   switch (plan.kind) {
     case "exact":
-      return len === nLen && bytesEqualAt(bytes, from, needle, nLen);
+      return len === nLen && bytesEqualAt(bytes, from, needle, 0, nLen);
     case "prefix":
-      return bytesEqualAt(bytes, from, needle, nLen);
+      return bytesEqualAt(bytes, from, needle, 0, nLen);
     case "suffix":
-      return bytesEqualAt(bytes, end - nLen, needle, nLen);
+      return bytesEqualAt(bytes, end - nLen, needle, 0, nLen);
     case "contains": {
       const anchorOff = plan.anchorOffset;
       const anchorByte = plan.anchorByte;
@@ -263,7 +278,7 @@ function matchFastSingle(
         if (
           bytes[start] === b0 &&
           bytes[start + nLen - 1] === bLast &&
-          (nLen <= 2 || bytesEqualAt(bytes, start + 1, needle.subarray(1, nLen - 1), nLen - 2))
+          (nLen <= 2 || bytesEqualAt(bytes, start + 1, needle, 1, nLen - 2))
         ) {
           return true;
         }
@@ -411,14 +426,14 @@ export function compileLike(
         let nulls = false;
         for (let k = 0; k < countIn(rows, batch.length); k++) {
           const row = rowsIn(rows)[k] ?? 0;
-          if (!isValidSlot(b, row)) {
+          if (!isValidTextSlot(b, row)) {
             setValidity(out.validity, row, false);
             nulls = true;
             continue;
           }
           if (!validEscape)
             throw new ExecutionError("invalid escape string", "MINNOW_INVALID_ESCAPE", "22025");
-          if (!isValidSlot(a, row)) {
+          if (!isValidTextSlot(a, row)) {
             setValidity(out.validity, row, false);
             nulls = true;
             continue;
@@ -450,8 +465,10 @@ export function compileLike(
   let cachedPatVec: FlatVector | null = null;
   let cachedFastPlan: FastLikePlan | null | undefined = undefined;
   let cachedDictId = -1;
+  let cachedDictVec: FlatVector | null = null;
   let cachedDictPatVec: FlatVector | null = null;
   let cachedDictResults: Uint8Array | null = null;
+  let cachedDictHasNulls = false;
 
   return {
     type: { kind: "bool" },
@@ -479,40 +496,77 @@ export function compileLike(
         const fastPlan = cachedFastPlan;
         if (fastPlan !== null && fastPlan !== undefined) {
           // Dictionary-encoded column: evaluate LIKE once per unique dictionary entry!
+          // Entry value 2 denotes a NULL dictionary slot (`dict.validity` cleared).
           if (a.form === "dictionary") {
             const dict = a.dictionary;
             if (
               cachedDictId !== a.dictionaryId ||
+              cachedDictVec !== dict ||
               cachedDictPatVec !== bv ||
               cachedDictResults === null
             ) {
               const dLen = dict.length;
+              const dVal = dict.validity;
               const res = new Uint8Array(dLen);
               const dBytes = av.data.bytes;
               const dOffsets = av.data.offsets;
+              let hasNulls = false;
               for (let d = 0; d < dLen; d++) {
-                const m = matchFastSingle(dBytes, dOffsets[d] ?? 0, dOffsets[d + 1] ?? 0, fastPlan);
-                res[d] = +(negated ? !m : m);
+                if (dVal !== null && ((dVal[d >>> 5] ?? 0) & (1 << (d & 31))) === 0) {
+                  res[d] = 2;
+                  hasNulls = true;
+                } else {
+                  const m = matchFastSingle(
+                    dBytes,
+                    dOffsets[d] ?? 0,
+                    dOffsets[d + 1] ?? 0,
+                    fastPlan,
+                  );
+                  res[d] = +(negated ? !m : m);
+                }
               }
               cachedDictId = a.dictionaryId;
+              cachedDictVec = dict;
               cachedDictPatVec = bv;
               cachedDictResults = res;
+              cachedDictHasNulls = hasNulls;
             }
             const codes = a.codes;
             const dRes = cachedDictResults;
             const aVal = a.validity;
             if (rows === null) {
-              if (aVal === null) {
+              if (!cachedDictHasNulls) {
+                if (aVal === null) {
+                  for (let i = 0; i < count; i++) values[i] = dRes[codes[i] ?? 0] ?? 0;
+                  out.vector.length = batch.length;
+                  out.vector.validity = null;
+                  return out.vector;
+                }
+                const words = (batch.length + 31) >>> 5;
+                for (let w = 0; w < words; w++) out.validity[w] = aVal[w] ?? 0;
                 for (let i = 0; i < count; i++) values[i] = dRes[codes[i] ?? 0] ?? 0;
                 out.vector.length = batch.length;
-                out.vector.validity = null;
+                out.vector.validity = out.validity;
                 return out.vector;
               }
-              const words = (batch.length + 31) >>> 5;
-              for (let w = 0; w < words; w++) out.validity[w] = aVal[w] ?? 0;
-              for (let i = 0; i < count; i++) values[i] = dRes[codes[i] ?? 0] ?? 0;
+              let nulls = false;
+              for (let i = 0; i < count; i++) {
+                if (aVal !== null && ((aVal[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
+                  setValidity(out.validity, i, false);
+                  nulls = true;
+                  continue;
+                }
+                const r = dRes[codes[i] ?? 0] ?? 2;
+                if (r === 2) {
+                  setValidity(out.validity, i, false);
+                  nulls = true;
+                  continue;
+                }
+                values[i] = r;
+                setValidity(out.validity, i, true);
+              }
               out.vector.length = batch.length;
-              out.vector.validity = out.validity;
+              out.vector.validity = nulls ? out.validity : null;
               return out.vector;
             }
             const active = rowsIn(rows);
@@ -524,7 +578,13 @@ export function compileLike(
                 nulls = true;
                 continue;
               }
-              values[row] = dRes[codes[row] ?? 0] ?? 0;
+              const r = dRes[codes[row] ?? 0] ?? 2;
+              if (r === 2) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              values[row] = r;
               setValidity(out.validity, row, true);
             }
             out.vector.length = batch.length;
@@ -575,7 +635,7 @@ export function compileLike(
           let nulls = false;
           for (let k = 0; k < count; k++) {
             const row = active[k] ?? 0;
-            if (!isValidSlot(a, row)) {
+            if (!isValidTextSlot(a, row)) {
               setValidity(out.validity, row, false);
               nulls = true;
               continue;
@@ -600,14 +660,14 @@ export function compileLike(
       let nulls = false;
       for (let k = 0; k < count; k++) {
         const row = rowsIn(rows)[k] ?? 0;
-        if (!isValidSlot(b, row)) {
+        if (!isValidTextSlot(b, row)) {
           setValidity(out.validity, row, false);
           nulls = true;
           continue;
         }
         if (!validEscape)
           throw new ExecutionError("invalid escape string", "MINNOW_INVALID_ESCAPE", "22025");
-        if (!isValidSlot(a, row)) {
+        if (!isValidTextSlot(a, row)) {
           setValidity(out.validity, row, false);
           nulls = true;
           continue;
