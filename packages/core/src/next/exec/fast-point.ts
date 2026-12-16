@@ -24,10 +24,13 @@ import {
   type TableSnapshot,
 } from "../access/snapshot.js";
 import type { ByteBudget } from "../access/space.js";
-import type { GroupRoot } from "../format/manifest.js";
-import { parseCharge } from "../format/manifest-codec.js";
-import { MetadataReader, metadataCachesFor } from "../format/metadata-reader.js";
-import type { Held } from "../format/reachable.js";
+import {
+  MetadataReader,
+  metadataCachesFor,
+  parseCharge,
+  type GroupRoot,
+  type Held,
+} from "../access/metadata.js";
 import type { Bound, PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { encodeKeyBatch, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
 import type { ByteCharge } from "../vector/varlen.js";
