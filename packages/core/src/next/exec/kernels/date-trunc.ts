@@ -6,6 +6,7 @@ import type { PhysicalType } from "../../types.js";
 import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import {
   MICROS_PER_DAY_BIG,
+  PG_EPOCH_UNIX_DAYS,
   TIMESTAMP_MIN,
   TIMESTAMP_END,
   TIMESTAMP_NEG_INFINITY,
@@ -14,12 +15,13 @@ import {
   daysFromCivil,
 } from "../../temporal.js";
 import { isInfiniteInterval } from "../../temporal-text.js";
-import { int64At } from "../../vector/int64.js";
+import { int64At, MAX_SAFE } from "../../vector/int64.js";
 import { DatetimeOverflowError, ExecutionError } from "../errors.js";
 import {
   countIn,
   flatOf,
   isValidSlot,
+  nullConstant,
   rowsIn,
   slotIndex,
   type Compiled,
@@ -69,6 +71,19 @@ const WIDTH: Partial<Record<Unit, bigint>> = {
   hour: 3600000000n,
   day: MICROS_PER_DAY_BIG,
 };
+const WIDTH_NUM: Partial<Record<Unit, number>> = {
+  microsecond: 1,
+  millisecond: 1000,
+  second: 1_000_000,
+  minute: 60_000_000,
+  hour: 3_600_000_000,
+  day: 86_400_000_000,
+};
+const MICROS_PER_DAY_NUM = 86_400_000_000;
+/** Largest integer day count whose microsecond value fits in ±Number.MAX_SAFE_INTEGER. */
+const MAX_SAFE_DAYS = 104_249;
+const EPOCH_SHIFT = PG_EPOCH_UNIX_DAYS + 719_468;
+
 function floor(value: bigint, width: bigint): bigint {
   const rest = value % width;
   return value - rest - (rest < 0n ? width : 0n);
@@ -108,9 +123,96 @@ function truncate(value: bigint, unit: Unit): bigint {
     throw new DatetimeOverflowError("timestamp out of range");
   return result;
 }
+
+/**
+ * Exact safe-integer truncation for a finite safe timestamp (µs in ±MAX_SAFE).
+ * Returns `NaN` if the truncated result leaves ±MAX_SAFE so the caller promotes to BigInt64Array.
+ */
+function truncateSafe(value: number, unit: Unit): number {
+  const width = WIDTH_NUM[unit];
+  if (width !== undefined) {
+    if (width === 1) return value;
+    const rem = value % width;
+    if (rem >= 0) return value - rem;
+    const base = value - rem;
+    if (base < -MAX_SAFE + width) return NaN;
+    return base - width;
+  }
+  const rem = value % MICROS_PER_DAY_NUM;
+  let dayStart: number;
+  if (rem >= 0) {
+    dayStart = value - rem;
+  } else {
+    const base = value - rem;
+    if (base < -MAX_SAFE + MICROS_PER_DAY_NUM) return NaN;
+    dayStart = base - MICROS_PER_DAY_NUM;
+  }
+  let days = dayStart / MICROS_PER_DAY_NUM;
+  if (unit === "week") {
+    days -= (((days + 5) % 7) + 7) % 7;
+  } else {
+    // Inline Hinnant civil_from_days without allocating a tuple.
+    const z = days + EPOCH_SHIFT;
+    const era = Math.floor(z / 146_097);
+    const doe = z - era * 146_097;
+    const yoe = Math.floor(
+      (doe - Math.floor(doe / 1460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365,
+    );
+    const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+    const mp = Math.floor((5 * doy + 2) / 153);
+    if (unit === "month") {
+      const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+      days -= day - 1;
+    } else {
+      let month = mp < 10 ? mp + 3 : mp - 9;
+      let year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+      switch (unit) {
+        case "millennium":
+          year = Math.floor((year - 1) / 1000) * 1000 + 1;
+          month = 1;
+          break;
+        case "century":
+          year = Math.floor((year - 1) / 100) * 100 + 1;
+          month = 1;
+          break;
+        case "decade":
+          year = Math.floor(year / 10) * 10;
+          month = 1;
+          break;
+        case "year":
+          month = 1;
+          break;
+        case "quarter":
+          month = Math.floor((month - 1) / 3) * 3 + 1;
+          break;
+      }
+      days = daysFromCivil(year, month, 1);
+    }
+  }
+  if (days < -MAX_SAFE_DAYS || days > MAX_SAFE_DAYS) return NaN;
+  return days * MICROS_PER_DAY_NUM;
+}
+
+function parseUnitToken(
+  units: Extract<FlatVector["data"], { layout: "varlen" }>,
+  u: number,
+): { readonly unit: Unit | undefined; readonly token: string } {
+  const start = units.offsets[u] ?? 0,
+    end = Math.min(units.offsets[u + 1] ?? 0, start + 10);
+  let token = "";
+  for (let at = start; at < end; at++) {
+    const byte = units.bytes[at] ?? 0;
+    if (byte === 0) break;
+    token += String.fromCharCode(byte >= 65 && byte <= 90 ? byte + 32 : byte);
+  }
+  return { unit: TOKENS.get(token), token };
+}
+
 class DateTrunc implements Compiled {
-  readonly #output: FlatVector;
+  readonly #safeOutput: FlatVector;
+  readonly #wideOutput: FlatVector;
   readonly #validity: Uint32Array;
+  readonly #safe: Float64Array;
   readonly #values: BigInt64Array;
   constructor(
     readonly type: PhysicalType,
@@ -118,18 +220,33 @@ class DateTrunc implements Compiled {
     readonly input: Compiled,
     arena: OutputArena,
   ) {
-    // One fixed int64 output, plus bounded token/calendar/BigInt scratch (no retained per-row
-    // state). Read at most ten ASCII bytes; even a huge field never allocates a huge string.
-    arena.take(arena.capacity * 8 + 4096);
+    // Reserve both safe Float64Array and promoted BigInt64Array buffers at compile time so
+    // admission covers both without mid-batch growth, plus bounded token/calendar scratch.
+    arena.take(arena.capacity * 16 + 4096);
+    this.#safe = new Float64Array(arena.capacity);
     this.#values = new BigInt64Array(arena.capacity);
     this.#validity = arena.validity();
-    this.#output = {
+    this.#safeOutput = {
+      form: "flat",
+      type,
+      length: 0,
+      validity: this.#validity,
+      data: { layout: "int64", values: { repr: "safe", values: this.#safe } },
+    };
+    this.#wideOutput = {
       form: "flat",
       type,
       length: 0,
       validity: this.#validity,
       data: { layout: "int64", values: { repr: "int64", values: this.#values } },
     };
+  }
+  #throwBadUnit(token: string, known: boolean): never {
+    throw new ExecutionError(
+      `unit "${token}" ${known ? "not supported" : "not recognized"} for type ${this.type.kind === "timestamp" && this.type.zoned ? "timestamp with time zone" : "timestamp without time zone"}`,
+      "MINNOW_DATETIME_UNIT",
+      known ? "0A000" : "22023",
+    );
   }
   evaluate(batch: Batch, selection: Selection | null): Vector {
     const field = this.field.evaluate(batch, selection),
@@ -138,31 +255,134 @@ class DateTrunc implements Compiled {
       values = flatOf(input).data;
     if (units.layout !== "varlen" || values.layout !== "int64")
       throw new TypeError("DATE_TRUNC needs text and timestamp");
-    this.#validity.fill(0);
     const active = rowsIn(selection),
       count = countIn(selection, batch.length);
+    // Constant unit fast path: parse the unit token once per batch (STRICT: defer unit errors
+    // until an active input row is non-null).
+    let constUnit: Unit | null = null;
+    if (field.form === "constant") {
+      if (!isValidSlot(field, 0)) return { ...nullConstant(this.type), length: batch.length };
+      const parsed = parseUnitToken(units, 0);
+      if (parsed.unit === undefined || parsed.unit === "unsupported") {
+        // STRICT: only throw if some active row has a non-null timestamp.
+        for (let k = 0; k < count; k++) {
+          const row = active[k] ?? 0;
+          if (isValidSlot(input, row)) this.#throwBadUnit(parsed.token, parsed.unit !== undefined);
+        }
+        return { ...nullConstant(this.type), length: batch.length };
+      }
+      constUnit = parsed.unit;
+    }
+
+    // Fast zero-BigInt path for safe-range timestamps with a constant unit.
+    if (constUnit !== null && values.values.repr === "safe" && input.form !== "dictionary") {
+      const src = values.values.values;
+      const out = this.#safe;
+      const inVal = input.form === "flat" ? input.validity : input.value.validity;
+      const stride = input.form === "flat" ? 1 : 0;
+      let promoted = false;
+      if (inVal === null) {
+        if (selection === null && stride === 1) {
+          if (constUnit === "month") {
+            for (let row = 0; row < count; row++) {
+              const v = src[row] ?? 0;
+              const rem = v % MICROS_PER_DAY_NUM;
+              let dayStart: number;
+              if (rem >= 0) {
+                dayStart = v - rem;
+              } else {
+                const base = v - rem;
+                if (base < -MAX_SAFE + MICROS_PER_DAY_NUM) {
+                  promoted = true;
+                  break;
+                }
+                dayStart = base - MICROS_PER_DAY_NUM;
+              }
+              const days = dayStart / MICROS_PER_DAY_NUM;
+              const z = days + EPOCH_SHIFT;
+              const era = Math.floor(z / 146_097);
+              const doe = z - era * 146_097;
+              const yoe = Math.floor(
+                (doe -
+                  Math.floor(doe / 1460) +
+                  Math.floor(doe / 36_524) -
+                  Math.floor(doe / 146_096)) /
+                  365,
+              );
+              const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+              const mp = Math.floor((5 * doy + 2) / 153);
+              const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+              const truncDays = days - (day - 1);
+              if (truncDays < -MAX_SAFE_DAYS || truncDays > MAX_SAFE_DAYS) {
+                promoted = true;
+                break;
+              }
+              out[row] = truncDays * MICROS_PER_DAY_NUM;
+            }
+          } else {
+            for (let row = 0; row < count; row++) {
+              const r = truncateSafe(src[row] ?? 0, constUnit);
+              if (r !== r) {
+                promoted = true;
+                break;
+              }
+              out[row] = r;
+            }
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const row = active[k] ?? 0;
+            const r = truncateSafe(src[row * stride] ?? 0, constUnit);
+            if (r !== r) {
+              promoted = true;
+              break;
+            }
+            out[row] = r;
+          }
+        }
+        if (!promoted) {
+          this.#safeOutput.length = batch.length;
+          this.#safeOutput.validity = null;
+          return this.#safeOutput;
+        }
+      } else {
+        const validity = this.#validity;
+        validity.fill(0);
+        for (let k = 0; k < count; k++) {
+          const row = active[k] ?? 0;
+          const vSlot = row * stride;
+          if (((inVal[vSlot >>> 5] ?? 0) & (1 << (vSlot & 31))) === 0) continue;
+          const r = truncateSafe(src[vSlot] ?? 0, constUnit);
+          if (r !== r) {
+            promoted = true;
+            break;
+          }
+          out[row] = r;
+          validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+        }
+        if (!promoted) {
+          this.#safeOutput.length = batch.length;
+          this.#safeOutput.validity = validity;
+          return this.#safeOutput;
+        }
+      }
+    }
+
+    this.#validity.fill(0);
     for (let k = 0; k < count; k++) {
       const row = active[k] ?? 0;
       if (!isValidSlot(field, row) || !isValidSlot(input, row)) continue;
-      const u = slotIndex(field, row),
-        v = slotIndex(input, row);
-      const start = units.offsets[u] ?? 0,
-        end = Math.min(units.offsets[u + 1] ?? 0, start + 10);
-      let token = "";
-      for (let at = start; at < end; at++) {
-        const byte = units.bytes[at] ?? 0;
-        if (byte === 0) break;
-        token += String.fromCharCode(byte >= 65 && byte <= 90 ? byte + 32 : byte);
+      let unit: Unit;
+      if (constUnit !== null) {
+        unit = constUnit;
+      } else {
+        const u = slotIndex(field, row);
+        const parsed = parseUnitToken(units, u);
+        if (parsed.unit === undefined || parsed.unit === "unsupported")
+          this.#throwBadUnit(parsed.token, parsed.unit !== undefined);
+        unit = parsed.unit;
       }
-      const unit = TOKENS.get(token);
-      if (unit === undefined || unit === "unsupported") {
-        const known = unit !== undefined;
-        throw new ExecutionError(
-          `unit "${token}" ${known ? "not supported" : "not recognized"} for type ${this.type.kind === "timestamp" && this.type.zoned ? "timestamp with time zone" : "timestamp without time zone"}`,
-          "MINNOW_DATETIME_UNIT",
-          known ? "0A000" : "22023",
-        );
-      }
+      const v = slotIndex(input, row);
       const micros =
         values.values.repr === "safe"
           ? BigInt(values.values.values[v] ?? 0)
@@ -170,8 +390,9 @@ class DateTrunc implements Compiled {
       this.#values[row] = truncate(micros, unit);
       this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
     }
-    this.#output.length = batch.length;
-    return this.#output;
+    this.#wideOutput.length = batch.length;
+    this.#wideOutput.validity = this.#validity;
+    return this.#wideOutput;
   }
 }
 function readTruncUnit(

@@ -374,39 +374,67 @@ function floatToSafeDecimal(x: number, significant: number): boolean {
       FLOAT_DEC_OUT.scale = 0;
       return true;
     }
-    // Exact 1–4 decimal-place fast path: for any rational r = k / 10^d with r < 10^12, half the
-    // 15-significant-digit ULP on both sides of r is >= 5e-16 * r, while the two-step float64
-    // rounding error |q - r| is <= 1.3e-16 * r. Thus |magnitude - q| <= 2.5e-16 * magnitude proves
-    // |magnitude - r| < 3.8e-16 * r < 5e-16 * r, strictly inside r's 15-digit rounding cell.
+    // Exact 1–4 decimal-place fast path: for any rational r = k / 10^d with 1e-4 <= r < 1e12,
+    // 10^d and k are exact in f64, so q = k / 10^d satisfies |q - r| <= 0.5 ULP(q) <= 1.12e-16 * r.
+    // The 15-significant-digit rounding cell half-width at exponent e = floor(log10(magnitude)) is
+    // 0.5 * 10^(e - 14), so |magnitude - q| <= 0.45 * 10^(e - 14) - 1.5e-16 * magnitude proves
+    // magnitude lies strictly inside r's 15-digit rounding cell (far from any tie boundary).
     if (magnitude >= 1e-4 && magnitude < 1e12) {
-      const k2 = Math.round(magnitude * 100);
-      if (Math.abs(magnitude - k2 * 0.01) <= 2.5e-16 * magnitude) {
-        let coeff = k2;
-        let scale = 2;
-        if (coeff % 10 === 0) {
-          coeff /= 10;
-          scale = 1;
+      let ulp15: number;
+      if (magnitude >= 1e4) {
+        if (magnitude >= 1e8) {
+          ulp15 =
+            magnitude >= 1e10 ? (magnitude >= 1e11 ? 1e-3 : 1e-4) : magnitude >= 1e9 ? 1e-5 : 1e-6;
+        } else {
+          ulp15 =
+            magnitude >= 1e6 ? (magnitude >= 1e7 ? 1e-7 : 1e-8) : magnitude >= 1e5 ? 1e-9 : 1e-10;
+        }
+      } else {
+        if (magnitude >= 1) {
+          ulp15 =
+            magnitude >= 1e2 ? (magnitude >= 1e3 ? 1e-11 : 1e-12) : magnitude >= 10 ? 1e-13 : 1e-14;
+        } else {
+          ulp15 =
+            magnitude >= 1e-2
+              ? magnitude >= 1e-1
+                ? 1e-15
+                : 1e-16
+              : magnitude >= 1e-3
+                ? 1e-17
+                : 1e-18;
+        }
+      }
+      const margin = 0.45 * ulp15 - 1.5e-16 * magnitude;
+      if (margin > 0) {
+        const k2 = Math.round(magnitude * 100);
+        if (Math.abs(magnitude - k2 / 100) <= margin) {
+          let coeff = k2;
+          let scale = 2;
           if (coeff % 10 === 0) {
             coeff /= 10;
-            scale = 0;
-          }
-        }
-        FLOAT_DEC_OUT.coefficient = x < 0 ? -coeff : coeff;
-        FLOAT_DEC_OUT.scale = scale;
-        return true;
-      }
-      if (magnitude < 1e10) {
-        const k4 = Math.round(magnitude * 10_000);
-        if (Math.abs(magnitude - k4 * 1e-4) <= 2.5e-16 * magnitude) {
-          let coeff = k4;
-          let scale = 4;
-          while (scale > 0 && coeff % 10 === 0) {
-            coeff /= 10;
-            scale--;
+            scale = 1;
+            if (coeff % 10 === 0) {
+              coeff /= 10;
+              scale = 0;
+            }
           }
           FLOAT_DEC_OUT.coefficient = x < 0 ? -coeff : coeff;
           FLOAT_DEC_OUT.scale = scale;
           return true;
+        }
+        if (magnitude < 1e10) {
+          const k4 = Math.round(magnitude * 10_000);
+          if (Math.abs(magnitude - k4 / 10_000) <= margin) {
+            let coeff = k4;
+            let scale = 4;
+            while (scale > 0 && coeff % 10 === 0) {
+              coeff /= 10;
+              scale--;
+            }
+            FLOAT_DEC_OUT.coefficient = x < 0 ? -coeff : coeff;
+            FLOAT_DEC_OUT.scale = scale;
+            return true;
+          }
         }
       }
     }

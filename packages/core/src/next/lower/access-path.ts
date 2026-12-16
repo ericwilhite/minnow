@@ -19,7 +19,7 @@
  *   DEFAULT_EQ_SEL 0.005 per equality, DEFAULT_INEQ_SEL 1/3 one-sided, DEFAULT_RANGE_INEQ_SEL
  *   0.005 two-sided).
  */
-import type { ColumnDef, IndexDef } from "../access/catalog.js";
+import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { jsonExpression } from "../ir/json-expression.js";
 import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js";
@@ -49,6 +49,13 @@ export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.005;
 const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 1800;
 
 const DEFAULT_EQ_SEL = 0.005;
+/**
+ * Equality selectivity for unanalyzed scan/filter cardinality estimates when neither a unique
+ * constraint nor column distinctness statistics are available. Prevents low-cardinality filters
+ * (e.g. status/category/segment) from collapsing fact-table row estimates below dimension tables
+ * and inverting hash-join build sides.
+ */
+const SCAN_DEFAULT_EQ_SEL = 0.25;
 const DEFAULT_INEQ_SEL = 1 / 3;
 const DEFAULT_RANGE_INEQ_SEL = 0.005;
 
@@ -821,12 +828,28 @@ export function accessPath(
   return {
     rel: deferred ? { op: "filter", id: builder.id(), input: scan, predicate, output } : scan,
     pointRead: false,
-    rows: Math.max(1, tableRows * selectivityOf(conjuncts)),
+    rows: Math.max(
+      1,
+      tableRows *
+        selectivityOf(conjuncts, {
+          table,
+          columns: read.columns,
+          tableRows,
+          stats: tableStats,
+        }),
+    ),
   };
 }
 
+export interface ScanSelectivityContext {
+  readonly table: TableDef;
+  readonly columns: readonly number[];
+  readonly tableRows: number;
+  readonly stats: ReturnType<PlanBuilder["statistics"]["table"]>;
+}
+
 /** A rough fraction of rows a set of conjuncts keeps (planning only). */
-export function selectivityOf(conjuncts: readonly Typed[]): number {
+export function selectivityOf(conjuncts: readonly Typed[], scan?: ScanSelectivityContext): number {
   let fraction = 1;
   for (const conjunct of conjuncts) {
     const expr = conjunct.expr;
@@ -835,12 +858,47 @@ export function selectivityOf(conjuncts: readonly Typed[]): number {
     if (columnsIn(expr).size === 0) continue;
     if (expr.op === "compare") {
       if (expr.cmp === "=") {
-        const bareCol = expr.left.op === "column" || expr.right.op === "column";
-        fraction *= bareCol ? DEFAULT_EQ_SEL : DEFAULT_EQ_SEL * 2;
+        let eqSel: number | null = null;
+        if (scan !== undefined) {
+          const colIdx =
+            expr.left.op === "column" && columnsIn(expr.right).size === 0
+              ? expr.left.index
+              : expr.right.op === "column" && columnsIn(expr.left).size === 0
+                ? expr.right.index
+                : -1;
+          const colId = colIdx >= 0 ? scan.columns[colIdx] : undefined;
+          if (colId !== undefined) {
+            const isUnique = scan.table.indexes.some(
+              (idx) =>
+                idx.unique &&
+                idx.invalid !== true &&
+                idx.columnIds.length === 1 &&
+                idx.columnIds[0] === colId,
+            );
+            if (isUnique) {
+              eqSel = 1 / Math.max(1, scan.tableRows);
+            } else {
+              const distinct = scan.stats?.column(colId)?.distinct ?? null;
+              if (distinct !== null && distinct > 0) {
+                eqSel = Math.min(1, 1 / distinct);
+              } else {
+                const colDef = scan.table.columns.find((c) => c.id === colId);
+                if (colDef?.type.kind === "bool") eqSel = 0.5;
+              }
+            }
+          }
+        }
+        if (eqSel !== null) {
+          fraction *= eqSel;
+        } else {
+          const bareCol = expr.left.op === "column" || expr.right.op === "column";
+          fraction *= bareCol ? SCAN_DEFAULT_EQ_SEL : Math.min(1, SCAN_DEFAULT_EQ_SEL * 2);
+        }
       } else {
         fraction *= DEFAULT_INEQ_SEL;
       }
-    } else if (expr.op === "inList") fraction *= Math.min(1, DEFAULT_EQ_SEL * expr.list.length);
+    } else if (expr.op === "inList")
+      fraction *= Math.min(1, SCAN_DEFAULT_EQ_SEL * expr.list.length);
     else if (
       expr.op === "call" &&
       expr.fn === "array_any" &&
@@ -848,7 +906,7 @@ export function selectivityOf(conjuncts: readonly Typed[]): number {
       expr.args[2] !== undefined &&
       isEqLiteral(expr.args[2])
     )
-      fraction *= Math.min(1, DEFAULT_EQ_SEL * 10);
+      fraction *= Math.min(1, SCAN_DEFAULT_EQ_SEL * 2);
     else if (expr.op === "isNull") fraction *= expr.negated ? 0.95 : 0.05;
     else fraction *= DEFAULT_INEQ_SEL;
   }

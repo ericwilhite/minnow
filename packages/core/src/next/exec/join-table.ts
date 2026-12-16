@@ -293,7 +293,7 @@ export class JoinTable {
           chunkKeys(store, keyColumns, k),
           null,
           0,
-          store.chunk(0, k).length,
+          Math.min(store.chunkRows, store.rows - k * store.chunkRows),
           scratch,
           false,
         );
@@ -544,7 +544,7 @@ export class JoinTable {
     // and an insert may compare it once with an equal key, so a step is half the budget in key
     // bytes (review B7-p2c-1 #3).
     for (let k = startChunk; k < store.chunkCount; k++) {
-      const count = store.chunk(0, k).length;
+      const count = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
       const keys = chunkKeys(store, this.#keyColumns, k);
       const bytesKeys = this.#layout.family !== "words";
       for (let from = 0; from < count;) {

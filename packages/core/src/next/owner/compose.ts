@@ -161,8 +161,7 @@ export interface ComposeOptions {
   readonly planner: StatementPlanner;
   /**
    * The planning statistics lowering costs plans with (lower/statistics.ts), read synchronously
-   * per table; the write path provides them (ruling R17.7). Default: none, so lowering plans with
-   * its defaults.
+   * per table; the write path provides them (ruling R17.7). Default: reads `writePath.statistics`.
    */
   readonly statistics?: PlanningStatistics;
   /** The executor's per-row costs the cost model reads; default the executor's own. */
@@ -504,7 +503,9 @@ class ComposedEngine implements CatalogOwnerEngine {
     });
     this.#options = { ...options, executor: options.executor ?? createExecutor() };
     this.#now = options.now ?? Date.now;
-    this.#statistics = options.statistics ?? { table: () => null };
+    this.#statistics = options.statistics ?? {
+      table: (tableId) => this.#options.writePath.statistics(tableId),
+    };
     this.#rules = new RuleCache(options.governor);
     this.#plans = new PlanCache(options.governor, options.planCacheSize, options.planCacheBytes);
   }
@@ -519,7 +520,9 @@ class ComposedEngine implements CatalogOwnerEngine {
     for (const cache of this.#sessionPlans) cache.close();
     this.#sessionPlans.clear();
     this.#prepared = new WeakMap();
-    this.#statistics = { table: () => null };
+    this.#statistics = {
+      table: (tableId) => this.#options.writePath.statistics(tableId),
+    };
     this.#options.writePath = path;
     path.installFtsRenderer?.({
       ...ftsSemantics(),
@@ -576,6 +579,10 @@ class ComposedEngine implements CatalogOwnerEngine {
 
   get options(): ComposeOptions {
     return this.#options;
+  }
+
+  get statistics(): PlanningStatistics {
+    return this.#statistics;
   }
 
   now(): number {
@@ -1696,7 +1703,7 @@ class ComposedSession implements EngineSession {
       planner: options.planner,
       context: {
         catalog: tx.catalog,
-        statistics: options.statistics ?? { table: () => null },
+        statistics: this.#engine.statistics,
         costs: options.costs ?? EXECUTOR_COSTS,
       },
       governor: options.governor,
@@ -1967,7 +1974,7 @@ class ComposedSession implements EngineSession {
       const options = this.#engine.options;
       const lowered = options.planner.lower(body.sql, {
         catalog: statement.catalog,
-        statistics: options.statistics ?? { table: () => null },
+        statistics: this.#engine.statistics,
         costs: options.costs ?? EXECUTOR_COSTS,
         parameterTypes: body.bindings.map((b) => b.type),
       });
@@ -2466,7 +2473,7 @@ class ComposedSession implements EngineSession {
         { table: input.table, op: input.op, names: input.names },
         {
           catalog,
-          statistics: options.statistics ?? { table: () => null },
+          statistics: this.#engine.statistics,
           costs: options.costs ?? EXECUTOR_COSTS,
         },
       );

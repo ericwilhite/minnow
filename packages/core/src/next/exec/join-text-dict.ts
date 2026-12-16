@@ -334,11 +334,14 @@ export class BuildTextDict {
     count: number,
     batchLength: number,
     outer: boolean,
+    allMatched = false,
   ): DictionaryVector {
     const rowToCode = this.rowToCode;
     const outCodes = this.#outCodes;
     if (!outer && !this.hasNulls) {
-      if (rows === null) {
+      if (allMatched) {
+        for (let k = 0; k < count; k++) outCodes[k] = rowToCode[(heads[k] ?? 1) - 1] ?? 0;
+      } else if (rows === null) {
         for (let k = 0; k < count; k++) {
           const head = heads[k] ?? 0;
           if (head !== 0) outCodes[k] = rowToCode[head - 1] ?? 0;
@@ -408,6 +411,70 @@ export class BuildTextDict {
     };
   }
 
+  /** Returns a `DictionaryVector` view over build rows `[offset, offset + count)`. */
+  chunkVector(offset: number, count: number): DictionaryVector {
+    const codes = this.rowToCode.subarray(offset, offset + count);
+    if (!this.hasNulls) {
+      return {
+        form: "dictionary",
+        type: this.#type,
+        length: count,
+        validity: null,
+        codes,
+        dictionary: this.vector,
+        dictionaryId: this.id,
+      };
+    }
+    const words = (count + 31) >>> 5;
+    const validity = new Uint32Array(words).fill(0xffff_ffff);
+    const outCodes = new Int32Array(count);
+    let anyNull = false;
+    for (let i = 0; i < count; i++) {
+      const c = codes[i] ?? -1;
+      if (c < 0) {
+        validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+        outCodes[i] = 0;
+        anyNull = true;
+      } else {
+        outCodes[i] = c;
+      }
+    }
+    return {
+      form: "dictionary",
+      type: this.#type,
+      length: count,
+      validity: anyNull ? validity : null,
+      codes: outCodes,
+      dictionary: this.vector,
+      dictionaryId: this.id,
+    };
+  }
+
+  /** Creates a `BuildTextDict` directly from pre-captured dictionary buffers (ownership transferred). */
+  static fromCaptured(
+    type: PhysicalType,
+    vector: FlatVector,
+    rowToCode: Int32Array,
+    hasNulls: boolean,
+    charge: ByteCharge,
+    existingCharged: number,
+  ): BuildTextDict | null {
+    const outBytes = BATCH_ROWS * 4 + VALIDITY_WORDS * 4;
+    if (!charge.allocate(outBytes)) return null;
+    const outCodes = new Int32Array(BATCH_ROWS);
+    const outValidity = new Uint32Array(VALIDITY_WORDS);
+    return new BuildTextDict(
+      type,
+      vector,
+      rowToCode,
+      hasNulls,
+      outCodes,
+      outValidity,
+      charge,
+      existingCharged + outBytes,
+    );
+  }
+
   close(): void {
     if (this.#retainedBytes > 0) {
       this.#charge.free(this.#retainedBytes);
@@ -415,6 +482,200 @@ export class BuildTextDict {
     }
     this.#outCodes = EMPTY_I32;
     this.#outValidity = EMPTY_U32;
+  }
+}
+
+function nextPow2Cap(n: number): number {
+  let cap = 256;
+  while (cap < n) cap *= 2;
+  return cap;
+}
+
+/**
+ * Streaming capture for a dictionary-encoded build-side text column in `HashJoin`.
+ * When all build batches share one compact dictionary (<= MAX_JOIN_DICT_ENTRIES entries and
+ * <= MAX_JOIN_DICT_BYTES UTF-8 bytes, <= MAX_BUILD_DICT_ROWS rows), copies the dictionary once
+ * and appends codes directly, avoiding both `ColumnStore` string flattening and `BuildTextDict`
+ * re-hashing. Falls back cleanly on flat vectors, multiple dictionaries, cap overflow, or OOM.
+ */
+export class BuildDictCapture {
+  readonly #type: PhysicalType;
+  readonly #charge: ByteCharge;
+  #srcDictId: number | symbol | null = null;
+  #dictLen = 0;
+  #dictVector: FlatVector | null = null;
+  readonly #outDictId = newDictionaryId();
+  #rowToCode: Int32Array = EMPTY_I32;
+  #charged = 0;
+  rows = 0;
+  hasNulls = false;
+  #closed = false;
+
+  constructor(type: PhysicalType, charge: ByteCharge) {
+    this.#type = type;
+    this.#charge = charge;
+  }
+
+  /** Appends `count` rows of `vec` (using `ids` or contiguous `[from, from + count)`). */
+  tryAppend(vec: Vector, ids: ArrayLike<number> | null, from: number, count: number): boolean {
+    if (this.#closed) return false;
+    if (count === 0) return true;
+    if (this.rows + count > MAX_BUILD_DICT_ROWS) return false;
+    if (
+      vec.form !== "dictionary" ||
+      vec.dictionary.validity !== null ||
+      vec.dictionary.data.layout !== "varlen"
+    )
+      return false;
+    const dictLen = vec.dictionary.length;
+    if (dictLen === 0 || dictLen > MAX_JOIN_DICT_ENTRIES) return false;
+
+    if (this.#dictVector === null) {
+      if (this.rows !== 0) return false;
+      const dOff = vec.dictionary.data.offsets;
+      const totalBytes = dOff[dictLen] ?? 0;
+      if (totalBytes > MAX_JOIN_DICT_BYTES) return false;
+      const initCap = Math.min(MAX_BUILD_DICT_ROWS, nextPow2Cap(count));
+      const offBytes = (dictLen + 1) * 4;
+      const codeBytes = initCap * 4;
+      const need = totalBytes + offBytes + codeBytes;
+      if (!this.#charge.allocate(need)) return false;
+      this.#charged = need;
+      const bytes = vec.dictionary.data.bytes.slice(0, totalBytes);
+      const offsets = dOff.slice(0, dictLen + 1);
+      this.#dictVector = {
+        form: "flat",
+        type: this.#type,
+        length: dictLen,
+        validity: null,
+        data: { layout: "varlen", bytes, offsets },
+      };
+      this.#rowToCode = new Int32Array(initCap);
+      this.#srcDictId = vec.dictionaryId;
+      this.#dictLen = dictLen;
+    } else {
+      if (vec.dictionaryId !== this.#srcDictId || dictLen !== this.#dictLen) return false;
+      if (this.rows + count > this.#rowToCode.length) {
+        const nextCap = Math.min(MAX_BUILD_DICT_ROWS, nextPow2Cap(this.rows + count));
+        const nextBytes = nextCap * 4;
+        const oldBytes = this.#rowToCode.byteLength;
+        if (!this.#charge.allocate(nextBytes)) return false;
+        const grown = new Int32Array(nextCap);
+        grown.set(this.#rowToCode.subarray(0, this.rows));
+        this.#charge.free(oldBytes);
+        this.#charged = this.#charged - oldBytes + nextBytes;
+        this.#rowToCode = grown;
+      }
+    }
+
+    const dst = this.#rowToCode;
+    const base = this.rows;
+    const srcCodes = vec.codes;
+    const val = vec.validity;
+    if (val === null) {
+      if (ids === null) {
+        dst.set(srcCodes.subarray(from, from + count), base);
+      } else {
+        for (let i = 0; i < count; i++) dst[base + i] = srcCodes[ids[from + i] ?? 0] ?? 0;
+      }
+    } else if (ids === null) {
+      for (let i = 0; i < count; i++) {
+        const r = from + i;
+        if (((val[r >>> 5] ?? 0) & (1 << (r & 31))) === 0) {
+          dst[base + i] = -1;
+          this.hasNulls = true;
+        } else {
+          dst[base + i] = srcCodes[r] ?? 0;
+        }
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const r = ids[from + i] ?? 0;
+        if (((val[r >>> 5] ?? 0) & (1 << (r & 31))) === 0) {
+          dst[base + i] = -1;
+          this.hasNulls = true;
+        } else {
+          dst[base + i] = srcCodes[r] ?? 0;
+        }
+      }
+    }
+    this.rows += count;
+    return true;
+  }
+
+  truncate(rows: number): void {
+    this.rows = Math.max(0, Math.min(rows, this.rows));
+  }
+
+  /** Returns a `DictionaryVector` view over captured rows `[offset, offset + count)`. */
+  chunkVector(offset: number, count: number): DictionaryVector {
+    const dict = this.#dictVector;
+    if (dict === null) throw new TypeError("Empty BuildDictCapture");
+    const codes = this.#rowToCode.subarray(offset, offset + count);
+    if (!this.hasNulls) {
+      return {
+        form: "dictionary",
+        type: this.#type,
+        length: count,
+        validity: null,
+        codes,
+        dictionary: dict,
+        dictionaryId: this.#outDictId,
+      };
+    }
+    const words = (count + 31) >>> 5;
+    const validity = new Uint32Array(words).fill(0xffff_ffff);
+    const outCodes = new Int32Array(count);
+    let anyNull = false;
+    for (let i = 0; i < count; i++) {
+      const c = codes[i] ?? -1;
+      if (c < 0) {
+        validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+        outCodes[i] = 0;
+        anyNull = true;
+      } else {
+        outCodes[i] = c;
+      }
+    }
+    return {
+      form: "dictionary",
+      type: this.#type,
+      length: count,
+      validity: anyNull ? validity : null,
+      codes: outCodes,
+      dictionary: dict,
+      dictionaryId: this.#outDictId,
+    };
+  }
+
+  /** Converts to a `BuildTextDict` in O(1), transferring buffer ownership on success. */
+  finish(): BuildTextDict | null {
+    if (this.#closed || this.#dictVector === null || this.rows === 0) return null;
+    const dict = BuildTextDict.fromCaptured(
+      this.#type,
+      this.#dictVector,
+      this.#rowToCode,
+      this.hasNulls,
+      this.#charge,
+      this.#charged,
+    );
+    if (dict === null) return null;
+    this.#charged = 0;
+    this.#closed = true;
+    this.#dictVector = null;
+    this.#rowToCode = EMPTY_I32;
+    return dict;
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (this.#charged > 0) {
+      this.#charge.free(this.#charged);
+      this.#charged = 0;
+    }
+    this.#dictVector = null;
+    this.#rowToCode = EMPTY_I32;
   }
 }
 

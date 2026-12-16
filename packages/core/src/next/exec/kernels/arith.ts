@@ -513,32 +513,88 @@ class FloatNode extends BinaryNode {
       length,
     );
     let bad: boolean;
-    if (!this.#real && rows === IDENTITY && as === 1 && bs === 1) {
+    if (!this.#real && rows === IDENTITY && (as === 1 || bs === 1)) {
       let ok = true;
       const op = this.#op;
-      if (op === MUL) {
-        for (let i = 0; i < count; i++) {
-          const v = (a[i] ?? 0) * (b[i] ?? 0);
-          out[i] = v;
-          if (v === 0 || v - v !== 0) ok = false;
+      if (as === 1 && bs === 1) {
+        if (op === MUL) {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) * (b[i] ?? 0);
+            out[i] = v;
+            if (v === 0 || v - v !== 0) ok = false;
+          }
+        } else if (op === ADD) {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) + (b[i] ?? 0);
+            out[i] = v;
+            if (v - v !== 0) ok = false;
+          }
+        } else if (op === SUB) {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) - (b[i] ?? 0);
+            out[i] = v;
+            if (v - v !== 0) ok = false;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) / (b[i] ?? 0);
+            out[i] = v;
+            if (v === 0 || v - v !== 0) ok = false;
+          }
         }
-      } else if (op === ADD) {
-        for (let i = 0; i < count; i++) {
-          const v = (a[i] ?? 0) + (b[i] ?? 0);
-          out[i] = v;
-          if (v - v !== 0) ok = false;
-        }
-      } else if (op === SUB) {
-        for (let i = 0; i < count; i++) {
-          const v = (a[i] ?? 0) - (b[i] ?? 0);
-          out[i] = v;
-          if (v - v !== 0) ok = false;
+      } else if (as === 0 && bs === 1) {
+        const p = a[0] ?? 0;
+        if (op === SUB) {
+          for (let i = 0; i < count; i++) {
+            const v = p - (b[i] ?? 0);
+            out[i] = v;
+            if (v - v !== 0) ok = false;
+          }
+        } else if (op === ADD) {
+          for (let i = 0; i < count; i++) {
+            const v = p + (b[i] ?? 0);
+            out[i] = v;
+            if (v - v !== 0) ok = false;
+          }
+        } else if (op === MUL) {
+          for (let i = 0; i < count; i++) {
+            const v = p * (b[i] ?? 0);
+            out[i] = v;
+            if (v === 0 || v - v !== 0) ok = false;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const v = p / (b[i] ?? 0);
+            out[i] = v;
+            if (v === 0 || v - v !== 0) ok = false;
+          }
         }
       } else {
-        for (let i = 0; i < count; i++) {
-          const v = (a[i] ?? 0) / (b[i] ?? 0);
-          out[i] = v;
-          if (v === 0 || v - v !== 0) ok = false;
+        const q = b[0] ?? 0;
+        if (op === MUL) {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) * q;
+            out[i] = v;
+            if (v === 0 || v - v !== 0) ok = false;
+          }
+        } else if (op === ADD) {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) + q;
+            out[i] = v;
+            if (v - v !== 0) ok = false;
+          }
+        } else if (op === SUB) {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) - q;
+            out[i] = v;
+            if (v - v !== 0) ok = false;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) / q;
+            out[i] = v;
+            if (v === 0 || v - v !== 0) ok = false;
+          }
         }
       }
       bad = !ok;

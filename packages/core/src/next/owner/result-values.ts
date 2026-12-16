@@ -150,45 +150,145 @@ export function decodeFlat(
   out: Value[],
   offset: number,
 ): void {
-  const isValid = (row: number): boolean =>
-    validity === null || ((required(validity[row >>> 5]) >>> (row & 31)) & 1) !== 0;
+  if (length === 0) return;
+  if (validity !== null && (length - 1) >>> 5 >= validity.length) {
+    throw new ProtocolError("A result field is missing");
+  }
   switch (data.layout) {
     case "f64":
     case "f32": {
       const values = data.values;
-      for (let row = 0; row < length; row++)
-        out[offset + row] = isValid(row) ? required(values[row]) : null;
+      if (length > values.length) throw new ProtocolError("A result field is missing");
+      if (validity === null) {
+        for (let row = 0; row < length; row++) out[offset + row] = values[row] ?? 0;
+      } else {
+        for (let row = 0; row < length; row++)
+          out[offset + row] =
+            (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0 ? (values[row] ?? 0) : null;
+      }
       return;
     }
     case "i32":
       if (meta.type.kind !== "date") {
         const values = data.values;
-        for (let row = 0; row < length; row++)
-          out[offset + row] = isValid(row) ? required(values[row]) : null;
+        if (length > values.length) throw new ProtocolError("A result field is missing");
+        if (validity === null) {
+          for (let row = 0; row < length; row++) out[offset + row] = values[row] ?? 0;
+        } else {
+          for (let row = 0; row < length; row++)
+            out[offset + row] =
+              (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0 ? (values[row] ?? 0) : null;
+        }
         return;
       }
       break;
+    case "int64": {
+      const values = data.values;
+      if (
+        values.repr === "safe" &&
+        meta.type.kind !== "timestamp" &&
+        meta.type.kind !== "time" &&
+        meta.render === "number"
+      ) {
+        const raw = values.values;
+        if (length > raw.length) throw new ProtocolError("A result field is missing");
+        if (validity === null) {
+          for (let row = 0; row < length; row++) {
+            const v = raw[row] ?? 0;
+            out[offset + row] = Number.isSafeInteger(v) ? v : scalarValue(meta, data, row);
+          }
+        } else {
+          for (let row = 0; row < length; row++) {
+            if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              out[offset + row] = null;
+            } else {
+              const v = raw[row] ?? 0;
+              out[offset + row] = Number.isSafeInteger(v) ? v : scalarValue(meta, data, row);
+            }
+          }
+        }
+        return;
+      }
+      break;
+    }
     case "bool": {
       const values = data.values;
-      for (let row = 0; row < length; row++)
-        out[offset + row] = isValid(row) ? values[row] === 1 : null;
+      if (length > values.length) throw new ProtocolError("A result field is missing");
+      if (validity === null) {
+        for (let row = 0; row < length; row++) out[offset + row] = values[row] === 1;
+      } else {
+        for (let row = 0; row < length; row++)
+          out[offset + row] =
+            (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0 ? values[row] === 1 : null;
+      }
       return;
     }
     case "varlen":
       if (meta.type.kind !== "bytes" && meta.type.kind !== "array") {
         const { bytes, offsets } = data;
-        for (let row = 0; row < length; row++)
-          out[offset + row] = isValid(row)
-            ? utf8.decode(bytes.subarray(required(offsets[row]), required(offsets[row + 1])))
-            : null;
+        if (length >= offsets.length) throw new ProtocolError("A result field is missing");
+        // Bulk UTF-8 decode for contiguous 7-bit ASCII varlen columns: one TextDecoder call
+        // instead of one subarray + ICU boundary crossing per row.
+        if (validity === null && length >= 4) {
+          const base = offsets[0] ?? 0;
+          const end = offsets[length] ?? 0;
+          if (base >= 0 && end >= base && end <= bytes.length) {
+            let monotonic = true;
+            let prev = base;
+            for (let row = 1; row <= length; row++) {
+              const cur = offsets[row] ?? 0;
+              if (cur < prev) {
+                monotonic = false;
+                break;
+              }
+              prev = cur;
+            }
+            if (monotonic) {
+              let ascii = true;
+              for (let p = base; p < end; p++) {
+                if (((bytes[p] ?? 0) & 0x80) !== 0) {
+                  ascii = false;
+                  break;
+                }
+              }
+              if (ascii) {
+                const whole = utf8.decode(bytes.subarray(base, end));
+                for (let row = 0; row < length; row++) {
+                  out[offset + row] = whole.slice(
+                    (offsets[row] ?? 0) - base,
+                    (offsets[row + 1] ?? 0) - base,
+                  );
+                }
+                return;
+              }
+            }
+          }
+        }
+        if (validity === null) {
+          for (let row = 0; row < length; row++)
+            out[offset + row] = utf8.decode(bytes.subarray(offsets[row], offsets[row + 1]));
+        } else {
+          for (let row = 0; row < length; row++)
+            out[offset + row] =
+              (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0
+                ? utf8.decode(bytes.subarray(offsets[row], offsets[row + 1]))
+                : null;
+        }
         return;
       }
       break;
     default:
       break;
   }
-  for (let row = 0; row < length; row++)
-    out[offset + row] = isValid(row) ? scalarValue(meta, data, row) : null;
+  if (validity === null) {
+    for (let row = 0; row < length; row++) out[offset + row] = scalarValue(meta, data, row);
+  } else {
+    for (let row = 0; row < length; row++)
+      out[offset + row] =
+        (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0
+          ? scalarValue(meta, data, row)
+          : null;
+  }
 }
 
 /** Missing wire fields are protocol errors; SQL NULL slots are tested before reading. */

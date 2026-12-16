@@ -1093,7 +1093,7 @@ export class AggregateOperator implements Operator {
     let bytes = 0;
     const groups = this.#groups;
     if (groups !== null)
-      for (let c = 0; c < this.#keys.length; c++) bytes += groups.keyBytes(c, from, count);
+      for (let c = 0; c < this.#keys.length; c++) bytes += groups.keyVectorBytes(c, from, count);
     for (const aggregate of this.#aggregates)
       bytes += aggregate.accumulator.outputBytes(from, count);
     return bytes;
@@ -1289,11 +1289,12 @@ export class AggregateOperator implements Operator {
         this.#releaseOutput();
         throw error;
       }
-      const columns: FlatVector[] = [];
+      const columns: Vector[] = [];
       try {
         const groups = this.#groups;
         if (groups !== null)
-          for (let c = 0; c < this.#keys.length; c++) columns.push(groups.emitKey(c, from, count));
+          for (let c = 0; c < this.#keys.length; c++)
+            columns.push(groups.emitKeyVector(c, from, count));
         for (const aggregate of this.#aggregates)
           columns.push(
             aggregate.reads === "own" || aggregate.accumulator.emitAs === undefined

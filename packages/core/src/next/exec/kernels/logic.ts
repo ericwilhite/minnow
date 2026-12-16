@@ -132,9 +132,40 @@ class NotNode implements Compiled {
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const value = this.arg.evaluate(batch, rows);
+    const out = this.#out;
+    if (value.form === "flat") {
+      const src = (value.data as { values: Uint8Array }).values;
+      const dst = out.values;
+      const val = value.validity;
+      if (rows === null) {
+        const len = batch.length;
+        for (let i = 0; i < len; i++) dst[i] = (src[i] ?? 0) === 1 ? 0 : 1;
+        if (val === null) return out.publish(len, false);
+        const words = (len + 31) >>> 5;
+        out.validity.set(val.subarray(0, words));
+        return out.publish(len, true);
+      }
+      const active = rows.rows;
+      const count = rows.count;
+      if (val === null) {
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          dst[i] = (src[i] ?? 0) === 1 ? 0 : 1;
+        }
+        return out.publish(batch.length, false);
+      }
+      let anyNull = false;
+      for (let k = 0; k < count; k++) {
+        const i = active[k] ?? 0;
+        dst[i] = (src[i] ?? 0) === 1 ? 0 : 1;
+        const valid = ((val[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0;
+        setValidity(out.validity, i, valid);
+        if (!valid) anyNull = true;
+      }
+      return out.publish(batch.length, anyNull);
+    }
     const active = rowsIn(rows);
     const count = countIn(rows, batch.length);
-    const out = this.#out;
     let anyNull = false;
     for (let k = 0; k < count; k++) {
       const i = active[k] ?? 0;

@@ -316,8 +316,8 @@ class NativeResult<TRow> implements Result<TRow> {
     return values;
   }
   /** One whole column, decoded frame by frame. Flat vectors take the bulk decoder; a constant is
-   * decoded once and shared by every row; dictionary entries go through `#value`, which decodes
-   * each entry once and shares it with every row that names it. */
+   * decoded once and shared by every row; dictionary entries decode each used code once into a
+   * dense cache (sharing the same object references as `#value`) and scatter by code. */
   #decodeColumn(index: number): Value[] {
     const meta = required(this.#meta[index]);
     const out: Value[] = new Array<Value>(this.rowCount);
@@ -327,15 +327,66 @@ class NativeResult<TRow> implements Result<TRow> {
     let offset = 0;
     for (const frame of this.#frames) {
       const vector = required(frame.columns[index]);
-      if (vector.form === "flat")
-        decodeFlat(meta, vector.data, vector.validity, frame.rowCount, out, offset);
+      const n = frame.rowCount;
+      if (vector.form === "flat") decodeFlat(meta, vector.data, vector.validity, n, out, offset);
       else if (vector.form === "constant") {
-        const shared = frame.rowCount === 0 ? null : this.#value(index, offset, vector, 0);
-        for (let row = 0; row < frame.rowCount; row++) out[offset + row] = shared;
-      } else
-        for (let row = 0; row < frame.rowCount; row++)
-          out[offset + row] = this.#value(index, offset + row, vector, row);
-      offset += frame.rowCount;
+        const shared = n === 0 ? null : this.#value(index, offset, vector, 0);
+        for (let row = 0; row < n; row++) out[offset + row] = shared;
+      } else if (n > 0) {
+        const dicts = this.#dicts();
+        const dictId = vector.dictionary;
+        const dictSize = dicts.size(dictId);
+        const codes = vector.codes;
+        const validity = vector.validity;
+        if (n > codes.length || (validity !== null && (n - 1) >>> 5 >= validity.length)) {
+          throw new ProtocolError("A result field is missing");
+        }
+        const entryMap = (this.#entries ??= new Map<
+          number,
+          WeakMap<WireFlat, Map<number, Value>>
+        >());
+        let entries = entryMap.get(index);
+        if (entries === undefined) {
+          entries = new WeakMap<WireFlat, Map<number, Value>>();
+          entryMap.set(index, entries);
+        }
+        const byCode: Array<Value | undefined> = new Array<Value | undefined>(dictSize);
+        const resolveCode = (code: number): Value => {
+          const cached = byCode[code];
+          if (cached !== undefined) return cached;
+          const loc = dicts.locate(dictId, code);
+          let val: Value = null;
+          if (valid(loc.entries, loc.index)) {
+            let decoded = entries.get(loc.entries);
+            if (decoded === undefined) {
+              decoded = new Map<number, Value>();
+              entries.set(loc.entries, decoded);
+            }
+            if (!decoded.has(loc.index)) {
+              decoded.set(loc.index, scalarValue(meta, loc.entries.data, loc.index));
+            }
+            val = required(decoded.get(loc.index));
+          }
+          byCode[code] = val;
+          return val;
+        };
+        if (validity === null) {
+          for (let row = 0; row < n; row++) {
+            const code = codes[row] ?? 0;
+            out[offset + row] = byCode[code] !== undefined ? byCode[code] : resolveCode(code);
+          }
+        } else {
+          for (let row = 0; row < n; row++) {
+            if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              out[offset + row] = null;
+            } else {
+              const code = codes[row] ?? 0;
+              out[offset + row] = byCode[code] !== undefined ? byCode[code] : resolveCode(code);
+            }
+          }
+        }
+      }
+      offset += n;
     }
     return out;
   }
@@ -355,16 +406,32 @@ class NativeResult<TRow> implements Result<TRow> {
   }
   rows(): TRow[] {
     if (this.#rowsComplete) return this.#rows;
-    const names = this.columns.map((column) => column.name);
-    const columns = names.map((_, k) => this.values(k));
-    const width = names.length;
+    const width = this.columns.length;
+    const names = new Array<string>(width);
+    const columns = new Array<Value[]>(width);
+    let hasProto = false;
+    for (let k = 0; k < width; k++) {
+      const name = required(this.columns[k]).name;
+      names[k] = name;
+      if (name === "__proto__") hasProto = true;
+      columns[k] = this.values(k);
+    }
     const rows = this.#rows;
-    for (let i = 0; i < this.rowCount; i++) {
-      if (Object.hasOwn(rows, i)) continue;
-      const row = {} as Record<string, Value>;
-      for (let k = 0; k < width; k++)
-        setField(row, required(names[k]), required(columns[k])[i] ?? null);
-      rows[i] = row as TRow;
+    const rowCount = this.rowCount;
+    if (rows.length === 0 && !hasProto) {
+      rows.length = rowCount;
+      for (let i = 0; i < rowCount; i++) {
+        const row = {} as Record<string, Value>;
+        for (let k = 0; k < width; k++) row[names[k] ?? ""] = columns[k]?.[i] ?? null;
+        rows[i] = row as TRow;
+      }
+    } else {
+      for (let i = 0; i < rowCount; i++) {
+        if (Object.hasOwn(rows, i)) continue;
+        const row = {} as Record<string, Value>;
+        for (let k = 0; k < width; k++) setField(row, names[k] ?? "", columns[k]?.[i] ?? null);
+        rows[i] = row as TRow;
+      }
     }
     this.#rowsComplete = true;
     return rows;

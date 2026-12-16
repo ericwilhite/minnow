@@ -129,7 +129,7 @@ import { PageWriter, SpillFiles, SpilledRun, type DecodedPage } from "./spill-pa
 import { ColumnStore, nullConstant } from "./column-store.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { JoinTable, chunkKeys } from "./join-table.js";
-import { BuildTextDict, ProbeTextDict } from "./join-text-dict.js";
+import { BuildDictCapture, BuildTextDict, ProbeTextDict } from "./join-text-dict.js";
 import { JoinCheckpoint } from "./join-checkpoint.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
 
@@ -512,6 +512,13 @@ class Shared {
   readonly gatherColumns: readonly number[];
   readonly reuse: readonly number[];
   readonly unused: ReadonlySet<number>;
+  /** Build columns neither read nor used as join keys (omitted from Level.store completely). */
+  readonly droppedBuild: ReadonlySet<number>;
+  /**
+   * Non-key gathered text build columns eligible for streaming dictionary capture (inner/left
+   * without residual): maps build column index → index in `gatherColumns`.
+   */
+  readonly dictCaptureCols: ReadonlyMap<number, number>;
   readonly buildPart: ColumnStore;
   readonly profile: HashJoinProfile = {
     rowsOut: 0,
@@ -581,9 +588,20 @@ class Shared {
           ids: new Int32Array(1),
         };
       }
-    this.buildOut = new ColumnStore(spec.buildTypes, this.pool, {
-      targetBytes: BATCH_TARGET_BYTES,
-    });
+    this.unused = new Set(spec.unusedBuild ?? []);
+    const keyCols = new Set(spec.buildKeys);
+    const droppedBuild = new Set<number>();
+    for (const c of this.unused) {
+      if (!keyCols.has(c)) droppedBuild.add(c);
+    }
+    this.droppedBuild = droppedBuild;
+    this.buildOut = new ColumnStore(
+      spec.buildTypes,
+      this.pool,
+      droppedBuild.size > 0
+        ? { targetBytes: BATCH_TARGET_BYTES, skipped: droppedBuild }
+        : { targetBytes: BATCH_TARGET_BYTES },
+    );
     this.markOut = {
       form: "flat",
       type: { kind: "bool" },
@@ -605,10 +623,19 @@ class Shared {
     });
     this.reuse = reuse;
     // Unread build columns are emitted as NULL constants, never gathered (output demand).
-    this.unused = new Set(spec.unusedBuild ?? []);
     this.gatherColumns = this.buildColumns.filter(
       (c) => (reuse[c] ?? -1) < 0 && !this.unused.has(c),
     );
+    const dictCaptureCols = new Map<number, number>();
+    if ((spec.kind === "inner" || spec.kind === "left") && spec.residual === null) {
+      for (let j = 0; j < this.gatherColumns.length; j++) {
+        const col = this.gatherColumns[j] ?? -1;
+        if (col >= 0 && !keyCols.has(col) && spec.buildTypes[col]?.kind === "text") {
+          dictCaptureCols.set(col, j);
+        }
+      }
+    }
+    this.dictCaptureCols = dictCaptureCols;
     if (gatherObserver !== null) gatherObserver(context.relId, this.gatherColumns);
     this.buildPart = new ColumnStore(
       this.gatherColumns.map((c) => columnOf(spec.buildTypes, c)),
@@ -842,6 +869,12 @@ class Level {
   buildFast: Array<BuildFastCol | null> = [];
   /** Optional low-cardinality text dictionaries for `shared.gatherColumns` (indexed by gather pos). */
   buildDicts: Array<BuildTextDict | null> = [];
+  /** Streaming dictionary captures active during level-0 resident build (indexed by gather pos). */
+  dictCaptures: Array<BuildDictCapture | null> | null = null;
+  /** Gather positions where streaming capture failed/aborted (never retried on this level). */
+  #dictCaptureFailed: Uint8Array | null = null;
+  /** Gather positions whose `buildDicts[j]` holds exclusive column data not flattened into `store`. */
+  #dictExclusive: Uint8Array | null = null;
   /** True iff every column in `shared.gatherColumns` has a `buildFast` or `buildDicts` accelerator. */
   allBuildFast = false;
 
@@ -853,8 +886,59 @@ class Level {
     /** What its store and table are charged to (the pool for a chunk of chunk mode). */
     readonly charge: ByteCharge = shared.charge,
   ) {
-    this.store = new ColumnStore(shared.buildTypes, charge);
+    this.store = new ColumnStore(
+      shared.buildTypes,
+      charge,
+      shared.droppedBuild.size > 0 ? { skipped: shared.droppedBuild } : undefined,
+    );
     this.#tableCharge = charge;
+    if (level === 0 && shared.dictCaptureCols.size > 0) {
+      const n = shared.gatherColumns.length;
+      this.dictCaptures = new Array<BuildDictCapture | null>(n).fill(null);
+      this.#dictCaptureFailed = new Uint8Array(n);
+      this.#dictExclusive = new Uint8Array(n);
+    }
+  }
+
+  /** Returns true when at least one gathered build column lives exclusively in `buildDicts`. */
+  get hasExclusiveDict(): boolean {
+    const ex = this.#dictExclusive;
+    if (ex === null) return false;
+    for (const v of ex) if (v === 1) return true;
+    return false;
+  }
+
+  isExclusiveDict(gIdx: number): boolean {
+    return this.#dictExclusive?.[gIdx] === 1;
+  }
+
+  /** Chunk `k` of build column `c`, reading from an active capture or exclusive dict when present. */
+  chunkVector(c: number, k: number): Vector {
+    const j = this.shared.dictCaptureCols.get(c);
+    if (j !== undefined) {
+      const offset = k * this.store.chunkRows;
+      const len = Math.max(0, Math.min(this.store.chunkRows, this.store.rows - offset));
+      const capture = this.dictCaptures?.[j];
+      if (capture !== null && capture !== undefined) return capture.chunkVector(offset, len);
+      if (this.#dictExclusive?.[j] === 1) {
+        const dict = this.buildDicts[j];
+        if (dict !== null && dict !== undefined) return dict.chunkVector(offset, len);
+      }
+    }
+    return this.store.chunkVector(c, k);
+  }
+
+  #closeCaptures(): void {
+    const captures = this.dictCaptures;
+    if (captures === null) return;
+    for (let j = 0; j < captures.length; j++) {
+      const capture = captures[j];
+      if (capture !== null && capture !== undefined) {
+        capture.close();
+        captures[j] = null;
+      }
+    }
+    this.#dictCaptureFailed?.fill(1);
   }
 
   /** Every build row this level saw (resident or spilled, dropped rows excluded). */
@@ -877,6 +961,72 @@ class Level {
   ): MaybePromise<void> {
     this.shared.checkAborted();
     if (this.parts === null) {
+      const captures = this.dictCaptures;
+      const failed = this.#dictCaptureFailed;
+      if (captures !== null && failed !== null && count > 0) {
+        const rowsBefore = this.store.rows;
+        let storeVecs: Vector[] | null = null;
+        let overflowNeeded = false;
+        const sourceLen = vectors[0]?.length ?? from + count;
+        for (const [col, j] of this.shared.dictCaptureCols) {
+          if (failed[j] === 1) continue;
+          const vec = vectors[col];
+          if (vec === undefined) continue;
+          let capture = captures[j] ?? null;
+          if (capture === null) {
+            if (rowsBefore !== 0) {
+              failed[j] = 1;
+              continue;
+            }
+            const type = this.shared.spec.buildTypes[col];
+            if (type === undefined) {
+              failed[j] = 1;
+              continue;
+            }
+            capture = new BuildDictCapture(type, this.charge);
+            if (!capture.tryAppend(vec, ids, from, count)) {
+              capture.close();
+              failed[j] = 1;
+              continue;
+            }
+            captures[j] = capture;
+          } else if (!capture.tryAppend(vec, ids, from, count)) {
+            // Capture cannot absorb this batch: backfill prior rows into `this.store`.
+            const cap = capture;
+            const backfilled = this.store.backfillVarlenColumn(col, (off, len) =>
+              cap.chunkVector(off, len),
+            );
+            if (!backfilled) {
+              // Refused memory while backfilling: roll back any earlier captures appended in this
+              // batch and spill cleanly (overflow reads `capture.chunkVector` directly).
+              for (const [, oj] of this.shared.dictCaptureCols) {
+                const oc = captures[oj];
+                if (oc !== null && oc !== undefined && oc.rows > rowsBefore)
+                  oc.truncate(rowsBefore);
+              }
+              overflowNeeded = true;
+              break;
+            }
+            capture.close();
+            captures[j] = null;
+            failed[j] = 1;
+            continue;
+          }
+          storeVecs ??= vectors.slice();
+          const nullCol = this.shared.buildNulls[col];
+          if (nullCol !== undefined) storeVecs[col] = withLength(nullCol, sourceLen);
+        }
+        if (overflowNeeded) {
+          return this.#overflow().then(() => this.#route(vectors, ids, from, count));
+        }
+        const done = this.store.append(storeVecs ?? vectors, ids, from, count);
+        if (done === count) return;
+        for (const [, j] of this.shared.dictCaptureCols) {
+          const cap = captures[j];
+          if (cap !== null && cap !== undefined) cap.truncate(rowsBefore + done);
+        }
+        return this.#overflow().then(() => this.#route(vectors, ids, from + done, count - done));
+      }
       const done = this.store.append(vectors, ids, from, count);
       if (done === count) return;
       return this.#overflow().then(() => this.#route(vectors, ids, from + done, count - done));
@@ -963,11 +1113,12 @@ class Level {
     // Spill the resident rows chunk by chunk from the end, freeing each chunk as it goes.
     const store = this.store;
     for (let k = store.chunkCount - 1; k >= 0; k--) {
-      const vectors = store.types.map((_, c) => store.chunk(c, k));
+      const vectors = store.types.map((_, c) => this.chunkVector(c, k));
       const count = vectors[0]?.length ?? 0;
       await this.#route(vectors, null, 0, count);
       store.truncate(k * store.chunkRows);
     }
+    this.#closeCaptures();
     this.#dropTable();
   }
 
@@ -1174,14 +1325,12 @@ class Level {
       if (shared.kind === "mark") shared.resetKeys();
       shared.profile.table = table.kind;
       if (yield* this.#buildMatchState(slice)) {
-        yield* this.#buildAccelerators(slice);
-        return true;
+        return yield* this.#buildAccelerators(slice);
       }
       if (table.releaseOptionalCaches()) {
         this.#dropMatchState();
         if (yield* this.#buildMatchState(slice)) {
-          yield* this.#buildAccelerators(slice);
-          return true;
+          return yield* this.#buildAccelerators(slice);
         }
       }
       if (table.kind !== "direct") return this.#dropTable();
@@ -1207,7 +1356,7 @@ class Level {
     return shared.kind !== "mark" || (yield* this.#buildGroups(slice));
   }
 
-  *#buildAccelerators(slice: Slice): SlicedJob<void> {
+  *#buildAccelerators(slice: Slice): SlicedJob<boolean> {
     const shared = this.shared;
     const gather = shared.gatherColumns;
     const n = gather.length;
@@ -1215,7 +1364,7 @@ class Level {
     this.buildDicts = new Array<BuildTextDict | null>(n).fill(null);
     if (n === 0) {
       this.allBuildFast = true;
-      return;
+      return true;
     }
     const store = this.store;
     const chunkCount = store.chunkCount;
@@ -1247,6 +1396,22 @@ class Level {
         }
       }
       if (allowDict && this.level === 0 && type.kind === "text") {
+        const capture = this.dictCaptures?.[j] ?? null;
+        if (capture !== null && capture.rows === store.rows) {
+          const dict = capture.finish();
+          if (dict !== null) {
+            this.buildDicts[j] = dict;
+            if (this.dictCaptures !== null) this.dictCaptures[j] = null;
+            if (this.#dictExclusive !== null) this.#dictExclusive[j] = 1;
+            continue;
+          }
+          // Out-of-memory on BuildTextDict output scratch: backfill store so fallback works.
+          if (!store.backfillVarlenColumn(col, (off, len) => capture.chunkVector(off, len))) {
+            return false;
+          }
+          capture.close();
+          if (this.dictCaptures !== null) this.dictCaptures[j] = null;
+        }
         const dict = yield* BuildTextDict.buildJob(store, col, type, this.#tableCharge, slice);
         if (dict !== null) {
           this.buildDicts[j] = dict;
@@ -1255,16 +1420,35 @@ class Level {
       }
       allFast = false;
     }
+    // If any gather column lacks a fast/dict accelerator, `#emitAligned`/`#emitPairs` fall back
+    // to `ColumnStore.appendFrom(level.store, ...)`. Ensure any exclusive dict columns are
+    // materialized in `store` so every fallback path sees complete data.
+    if (!allFast && this.#dictExclusive !== null) {
+      for (let j = 0; j < n; j++) {
+        if (this.#dictExclusive[j] !== 1) continue;
+        const dict = this.buildDicts[j];
+        const col = gather[j] ?? -1;
+        if (dict !== null && dict !== undefined && col >= 0) {
+          if (!store.backfillVarlenColumn(col, (off, len) => dict.chunkVector(off, len))) {
+            return false;
+          }
+          this.#dictExclusive[j] = 0;
+        }
+      }
+    }
     this.allBuildFast = allFast;
+    return true;
   }
 
-  releaseOptionalBuildDicts(): boolean {
+  releaseOptionalBuildDicts(includeExclusive = false): boolean {
     let freed = false;
     for (let j = 0; j < this.buildDicts.length; j++) {
+      if (!includeExclusive && this.#dictExclusive?.[j] === 1) continue;
       const dict = this.buildDicts[j];
       if (dict !== null && dict !== undefined) {
         dict.close();
         this.buildDicts[j] = null;
+        if (this.#dictExclusive !== null) this.#dictExclusive[j] = 0;
         this.allBuildFast = false;
         freed = true;
       }
@@ -1289,7 +1473,7 @@ class Level {
   }
 
   #dropMatchState(): void {
-    this.releaseOptionalBuildDicts();
+    this.releaseOptionalBuildDicts(true);
     this.buildFast = [];
     this.buildDicts = [];
     this.allBuildFast = false;
@@ -1343,7 +1527,7 @@ class Level {
       const tMask = ~((1 << shared.correlated) - 1);
       for (let k = 0; k < this.store.chunkCount; k++) {
         const keys = chunkKeys(this.store, shared.spec.buildKeys, k);
-        const count = this.store.chunk(0, k).length;
+        const count = Math.min(this.store.chunkRows, this.store.rows - k * this.store.chunkRows);
         // Only the null masks are needed here: no hashing or encoding of the keys.
         keyNulls(keys, null, 0, count, shared.scratch.nulls);
         const base = k * this.store.chunkRows;
@@ -1461,6 +1645,7 @@ class Level {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#closeCaptures();
     this.#dropTable();
     this.store.close();
     const parts = this.parts;
@@ -2050,6 +2235,12 @@ class Prober {
       const chunkShift = level.store.chunkShift;
       const chunkMask = level.store.chunkMask;
       for (let c = 0; c < buildLen; c++) {
+        if (shared.unused.has(c)) {
+          const nulls = shared.buildNulls[c];
+          if (nulls === undefined) throw new RangeError("Unused build column out of range");
+          outCols[probeLen + c] = withLength(nulls, batch.length);
+          continue;
+        }
         const p = shared.reuse[c] ?? -1;
         if (p >= 0) {
           const pCol = columnOf(batch.columns, p);
@@ -2106,7 +2297,7 @@ class Prober {
       return shared.emit({
         length: batch.length,
         columns: [...batch.columns, ...shared.matchedBuildColumns(batch.columns, batch.length)],
-        selection: out,
+        selection: identity && out.count === batch.length ? null : out,
       });
     }
 
@@ -2129,6 +2320,7 @@ class Prober {
         }
       }
       if (out.count === 0) return DONE;
+      const allMatched = identity && out.count === batch.length;
       const rowsArg = identity ? null : resident.rows;
       const gatherLen = shared.gatherColumns.length;
       if (gatherLen > 0 && shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
@@ -2150,7 +2342,14 @@ class Prober {
         }
         const dict = level.buildDicts[gIdx];
         if (dict !== null && dict !== undefined) {
-          outCols[probeLen + c] = dict.gatherAligned(heads, rowsArg, count, batch.length, false);
+          outCols[probeLen + c] = dict.gatherAligned(
+            heads,
+            rowsArg,
+            count,
+            batch.length,
+            false,
+            allMatched,
+          );
         } else {
           const fast = level.buildFast[gIdx];
           if (fast !== null && fast !== undefined) {
@@ -2165,6 +2364,7 @@ class Prober {
               null,
               chunkShift,
               chunkMask,
+              allMatched,
             );
             outCols[probeLen + c] = dst;
           }
@@ -2175,7 +2375,7 @@ class Prober {
       return shared.emit({
         length: batch.length,
         columns: outCols,
-        selection: out,
+        selection: allMatched ? null : out,
       });
     }
 
@@ -2222,15 +2422,31 @@ class Prober {
       this.#phase = 3;
       return DONE;
     }
+    const buildCols = outer
+      ? shared.buildColumns.map((c) => store.chunkVector(c, 0))
+      : shared.matchedBuildColumns(batch.columns, batch.length);
+    if (level.hasExclusiveDict) {
+      const rowsArg = identity ? null : resident.rows;
+      const allMatched = !outer && identity && out.count === batch.length;
+      for (const [col, j] of shared.dictCaptureCols) {
+        if (!level.isExclusiveDict(j)) continue;
+        const dict = level.buildDicts[j];
+        if (dict !== null && dict !== undefined) {
+          buildCols[col] = dict.gatherAligned(
+            heads,
+            rowsArg,
+            count,
+            batch.length,
+            outer,
+            allMatched,
+          );
+        }
+      }
+    }
     return shared.emit({
       length: batch.length,
-      columns: [
-        ...batch.columns,
-        ...(outer
-          ? store.vectors().slice(0, shared.spec.buildTypes.length)
-          : shared.matchedBuildColumns(batch.columns, batch.length)),
-      ],
-      selection: out,
+      columns: [...batch.columns, ...buildCols],
+      selection: identity && out.count === batch.length ? null : out,
     });
   }
 
@@ -3283,14 +3499,21 @@ class Prober {
       );
     }
     const probeColumns = borrowProbe ? batch.columns : shared.matchedProbeColumns(taken);
+    const buildCols = borrowBuildFallback
+      ? shared.buildColumns.map((c) => level.chunkVector(c, 0))
+      : shared.matchedBuildColumns(probeColumns, taken);
+    if (!borrowBuildFallback && level.hasExclusiveDict) {
+      for (const [col, j] of shared.dictCaptureCols) {
+        if (!level.isExclusiveDict(j)) continue;
+        const dict = level.buildDicts[j];
+        if (dict !== null && dict !== undefined) {
+          buildCols[col] = dict.gatherPairs(shared.pairBuild, taken);
+        }
+      }
+    }
     const pairs: Batch = {
       length: taken,
-      columns: [
-        ...probeColumns,
-        ...(borrowBuildFallback
-          ? shared.buildColumns.map((c) => level.store.chunk(c, 0))
-          : shared.matchedBuildColumns(probeColumns, taken)),
-      ],
+      columns: [...probeColumns, ...buildCols],
       selection: null,
     };
     const residual = shared.spec.residual;
@@ -4492,6 +4715,7 @@ function gatherBuildFastAligned(
   validity: Uint32Array | null,
   chunkShift: number,
   chunkMask: number,
+  allMatched = false,
 ): void {
   dst.length = batchLength;
   dst.validity = validity;
@@ -4501,7 +4725,9 @@ function gatherBuildFastAligned(
     const d = dData.values;
     if (single !== null) {
       const s = single as Int32Array;
-      if (rows === null) {
+      if (allMatched) {
+        for (let k = 0; k < count; k++) d[k] = s[(heads[k] ?? 1) - 1] ?? 0;
+      } else if (rows === null) {
         for (let k = 0; k < count; k++) {
           const head = heads[k] ?? 0;
           if (head !== 0) d[k] = s[head - 1] ?? 0;
@@ -4514,7 +4740,13 @@ function gatherBuildFastAligned(
       }
     } else {
       const chunks = fast.chunks as readonly Int32Array[];
-      if (rows === null) {
+      if (allMatched) {
+        for (let k = 0; k < count; k++) {
+          const b = (heads[k] ?? 1) - 1;
+          const chunk = chunks[b >>> chunkShift];
+          d[k] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+        }
+      } else if (rows === null) {
         for (let k = 0; k < count; k++) {
           const head = heads[k] ?? 0;
           if (head !== 0) {
@@ -4544,7 +4776,9 @@ function gatherBuildFastAligned(
       dData.layout === "f64" ? dData.values : (dData.values as { values: Float64Array }).values;
     if (single !== null) {
       const s = single as Float64Array;
-      if (rows === null) {
+      if (allMatched) {
+        for (let k = 0; k < count; k++) d[k] = s[(heads[k] ?? 1) - 1] ?? 0;
+      } else if (rows === null) {
         for (let k = 0; k < count; k++) {
           const head = heads[k] ?? 0;
           if (head !== 0) d[k] = s[head - 1] ?? 0;
@@ -4557,7 +4791,13 @@ function gatherBuildFastAligned(
       }
     } else {
       const chunks = fast.chunks as readonly Float64Array[];
-      if (rows === null) {
+      if (allMatched) {
+        for (let k = 0; k < count; k++) {
+          const b = (heads[k] ?? 1) - 1;
+          const chunk = chunks[b >>> chunkShift];
+          d[k] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+        }
+      } else if (rows === null) {
         for (let k = 0; k < count; k++) {
           const head = heads[k] ?? 0;
           if (head !== 0) {
@@ -4939,7 +5179,7 @@ export class HashJoin {
         await level.flushStaging("probe");
         for (let k = 0; k < level.store.chunkCount; k++) {
           shared.checkAborted();
-          const columns: Vector[] = this.spec.buildTypes.map((_, c) => level.store.chunk(c, k));
+          const columns: Vector[] = this.spec.buildTypes.map((_, c) => level.chunkVector(c, k));
           const rows = columns[0]?.length ?? 0;
           if (matches)
             columns.push(
@@ -5707,7 +5947,7 @@ export class HashJoin {
         }
         const columns = [
           ...shared.probeNulls.map((vector) => withLength(vector, taken)),
-          ...shared.buildOut.vectors(),
+          ...shared.buildColumns.map((c) => shared.buildOut.chunkVector(c, 0)),
         ];
         if (shared.emit({ length: taken, columns, selection: null }) === BLOCKED) {
           await shared.waitDownstream();
