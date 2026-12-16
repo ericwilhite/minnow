@@ -130,6 +130,24 @@ function provenanceAvailable(): boolean {
   return building.length > 0 && declared.includes(building);
 }
 
+/**
+ * Derive the npm dist-tag for a prerelease version (e.g. `1.0.0-beta.1` -> `"beta"`).
+ * Stable versions return `undefined` so npm updates `latest`. A prerelease whose first
+ * identifier is not an alphabetic channel name throws rather than accidentally publishing
+ * a prerelease to `latest`.
+ */
+function prereleaseDistTag(version: string): string | undefined {
+  const dash = version.indexOf("-");
+  if (dash < 0) return undefined;
+  const channel = version.slice(dash + 1).split(".")[0] ?? "";
+  if (!/^[A-Za-z][0-9A-Za-z-]*$/.test(channel)) {
+    throw new Error(
+      `Prerelease version "${version}" must start with an alphabetic dist-tag channel (for example, "-beta.1").`,
+    );
+  }
+  return channel;
+}
+
 const provenance = provenanceAvailable();
 const candidates = publishable();
 assertR6ReleaseReady(
@@ -144,14 +162,22 @@ if (pending.length === 0) {
 }
 
 console.log(
-  `${dryRun ? "Would publish" : "Publishing"} ${pending.map((entry) => `${entry.name}@${entry.version}`).join(", ")}` +
-    `${provenance ? " with provenance" : ""}.`,
+  `${dryRun ? "Would publish" : "Publishing"} ${pending
+    .map((entry) => {
+      const distTag = prereleaseDistTag(entry.version);
+      return distTag === undefined
+        ? `${entry.name}@${entry.version}`
+        : `${entry.name}@${entry.version} (--tag ${distTag})`;
+    })
+    .join(", ")}${provenance ? " with provenance" : ""}.`,
 );
 
 for (const entry of pending) {
   refuseStrayFiles(entry);
 
+  const distTag = prereleaseDistTag(entry.version);
   const args = ["publish", "--access", "public"];
+  if (distTag !== undefined) args.push("--tag", distTag);
   if (provenance) args.push("--provenance");
   if (dryRun) args.push("--dry-run");
 

@@ -4,7 +4,7 @@ An embeddable SQL console, table explorer, and snapshot panel for Minnow. Mount 
 drawer in development or inline inside an app.
 
 ```bash
-npm install @minnowdb/devtools
+npm install @minnowdb/devtools@beta
 ```
 
 ```ts

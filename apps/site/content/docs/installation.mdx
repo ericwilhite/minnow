@@ -16,16 +16,16 @@ Start with `@minnowdb/core`. Add companion packages only when you need them:
 | `@minnowdb/export`   | Streaming CSV and NDJSON `ReadableStream` exporters over query cursors.                                   |
 
 ```bash
-npm install @minnowdb/core
+npm install @minnowdb/core@beta
 ```
 
 Add optional packages as needed:
 
 ```bash
-npm install @minnowdb/kysely kysely
-npm install @minnowdb/react
-npm install @minnowdb/devtools
-npm install @minnowdb/export
+npm install @minnowdb/kysely@beta kysely
+npm install @minnowdb/react@beta
+npm install @minnowdb/devtools@beta
+npm install @minnowdb/export@beta
 ```
 
 ## Browser requirements
@@ -38,11 +38,12 @@ Minnow runs in modern browsers (Chrome, Edge, Firefox, and Safari). It needs:
 
 Minnow does **not** require `SharedArrayBuffer`, `COOP`/`COEP` headers, or WebAssembly. It is a browser database — there is no Node.js runtime build, though `MemoryBackend` runs cleanly in Node-based test runners like Vitest.
 
-<Callout title="Upgrading from 0.x">
-  Minnow 1.0 introduces a brand-new stored format. Opening a 0.x database name with 1.0 refuses with
-  `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching your 0.x data. Starting from 1.0, every
-  future format change upgrades automatically on open. See [Support &
-  versioning](/docs/reference/versioning).
+<Callout title="Minnow 1.0 beta & stored format">
+  Minnow 1.0 is currently in beta (`1.0.0-beta.1`, published under the npm `@beta` tag while
+  `latest` stays on `0.x`). Opening a 0.x database name with 1.0 refuses immediately with
+  `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching your 0.x data. During the 1.0 beta, the
+  stored format may still change between beta builds; automatic on-open upgrades lock in starting
+  with `1.0.0` GA. See [Support & versioning](/docs/reference/versioning).
 </Callout>
 
 ## Standard browser setup (recommended)

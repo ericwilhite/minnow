@@ -1,23 +1,42 @@
 ---
 title: Support & versioning
-description: Semantic versioning, browser support, stored-format upgrade guarantees, and what changed from 0.x to 1.0.
+description: Semantic versioning, 1.0 beta status, browser support, and stored-format upgrade guarantees.
 ---
+
+<Callout title="Minnow 1.0 is in beta (1.0.0-beta.1)">
+  Install the 1.0 beta from npm with the `@beta` dist-tag (`npm install @minnowdb/core@beta`). The
+  `latest` tag stays on `0.x` until `1.0.0` GA.
+</Callout>
 
 ## Semantic versioning
 
-Starting with **1.0.0**, all `@minnowdb/*` packages follow standard semver:
+All `@minnowdb/*` packages follow standard semver:
 
-- **Major (`1.x` → `2.x`):** Shared across all five packages when a breaking public API change is made.
-- **Minor (`1.0` → `1.1`):** Backwards-compatible new features; individual companion packages can ship minor updates independently.
+- **Beta prereleases (`1.0.0-beta.x`):** Published under the npm `beta` dist-tag while we iterate
+  toward `1.0.0` GA.
+- **Major (`1.x` → `2.x`):** Shared across all five packages when a breaking public API change is
+  made.
+- **Minor (`1.0` → `1.1`):** Backwards-compatible new features; individual companion packages can
+  ship minor updates independently.
 - **Patch (`1.0.0` → `1.0.1`):** Bug fixes and performance improvements.
 
-Every published entry point is checked against a committed declaration snapshot in CI (`pnpm run api:check`) so accidental breaking changes cannot slip through.
+Every published entry point is checked against a committed declaration snapshot in CI
+(`pnpm run api:check`) so accidental breaking changes cannot slip through.
 
 ## Stored-data upgrade guarantee
 
-- **1.0 starts a fresh stored-format chain.** Minnow 1.0 does not convert 0.x databases: if you open a database name containing 0.x data, 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without mutating a single byte of the 0.x store.
-- **Automatic upgrades from 1.0 onward.** Every future stored-format change after 1.0 upgrades existing 1.0+ databases automatically on open — you never need a manual export/import to upgrade between supported versions.
-- **Forward protection.** If an older build opens a database written by a newer incompatible format, it refuses cleanly with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) without mutating the store.
+- **1.0 starts a fresh stored-format chain.** Minnow 1.0 does not convert 0.x databases: if you open
+  a database name containing 0.x data, 1.0 refuses immediately with `LegacyDataError`
+  (`MINNOW_LEGACY_DATA`) without mutating a single byte of the 0.x store.
+- **During the 1.0 beta (`1.0.0-beta.x`).** The on-disk stored format may still change between beta
+  builds as we finalize 1.0. Use portable snapshots (`exportSnapshot()` / `importSnapshot()`) if you
+  want to carry test data across beta builds.
+- **Automatic upgrades from `1.0.0` GA onward.** Starting with the final `1.0.0` release, every
+  future stored-format change upgrades existing 1.0+ databases automatically on open — you never
+  need a manual export/import to upgrade between supported releases.
+- **Forward protection.** If an older build opens a database written by a newer incompatible format,
+  it refuses cleanly with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) without mutating the
+  store.
 
 ## Browser support
 

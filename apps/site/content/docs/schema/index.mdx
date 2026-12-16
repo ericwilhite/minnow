@@ -56,22 +56,26 @@ export type NewCustomer = InferInsertRow<typeof customers>;
 
 ### Column builders
 
-| Builder                                  | SQL type                   | Notes                                                       |
-| ---------------------------------------- | -------------------------- | ----------------------------------------------------------- |
-| `column.boolean()`                       | `BOOLEAN`                  |                                                             |
-| `column.integer()`                       | `INTEGER`                  | Safe-integer column; supports `.unique().autoIncrement()`.  |
-| `column.number()`                        | `DOUBLE PRECISION`         | Floating-point numbers.                                     |
-| `column.string()`                        | `TEXT`                     | UTF-8 text.                                                 |
-| `column.numeric({ precision?, scale? })` | `NUMERIC`                  | Exact decimal string; writes accept strings or numbers.     |
-| `column.datetime()`                      | `TIMESTAMPTZ`              | UTC instant.                                                |
-| `column.timestamp()`                     | `TIMESTAMP`                | Timestamp without time zone.                                |
-| `column.date()` / `column.time()`        | `DATE` / `TIME`            | ISO calendar date / wall-clock time strings.                |
-| `column.interval()`                      | `INTERVAL`                 | PostgreSQL interval string.                                 |
-| `column.uuid()`                          | `UUID`                     | Canonical UUID string.                                      |
-| `column.json<T>()` / `column.jsonb<T>()` | `JSON` / `JSONB`           | Validated JSON text; optional `<T>` brands adapters' shape. |
-| `column.array(elementType)`              | `T[]`                      | Array column with declared SQL element type.                |
-| `column.enum([...])`                     | `TEXT` (closed set check)  | Restricts writes to a literal string union.                 |
-| `column.sqlEnum(name, [...])`            | `ENUM` (`CREATE TYPE ...`) | Named SQL enum domain.                                      |
+| Builder                                  | SQL type                   | Notes                                                        |
+| ---------------------------------------- | -------------------------- | ------------------------------------------------------------ |
+| `column.boolean()`                       | `BOOLEAN`                  |                                                              |
+| `column.smallint()`                      | `SMALLINT`                 | 16-bit signed integer (`number`).                            |
+| `column.integer()`                       | `INTEGER`                  | 32-bit signed integer; supports `.unique().autoIncrement()`. |
+| `column.bigint()`                        | `BIGINT`                   | 64-bit signed integer (`bigint`).                            |
+| `column.real()`                          | `REAL`                     | 32-bit floating-point number (`number`).                     |
+| `column.number()`                        | `DOUBLE PRECISION`         | 64-bit floating-point number (`number`).                     |
+| `column.string()`                        | `TEXT`                     | UTF-8 text.                                                  |
+| `column.bytea()`                         | `BYTEA`                    | Raw binary data (`Uint8Array`).                              |
+| `column.numeric({ precision?, scale? })` | `NUMERIC`                  | Exact decimal string; writes accept strings or numbers.      |
+| `column.datetime()`                      | `TIMESTAMPTZ`              | UTC instant.                                                 |
+| `column.timestamp()`                     | `TIMESTAMP`                | Timestamp without time zone.                                 |
+| `column.date()` / `column.time()`        | `DATE` / `TIME`            | ISO calendar date / wall-clock time strings.                 |
+| `column.interval()`                      | `INTERVAL`                 | PostgreSQL interval string.                                  |
+| `column.uuid()`                          | `UUID`                     | Canonical UUID string.                                       |
+| `column.json<T>()` / `column.jsonb<T>()` | `JSON` / `JSONB`           | Validated JSON text; optional `<T>` brands adapters' shape.  |
+| `column.array(elementType)`              | `T[]`                      | Array column with declared SQL element type.                 |
+| `column.enum([...])`                     | `TEXT` (closed set check)  | Restricts writes to a literal string union.                  |
+| `column.sqlEnum(name, [...])`            | `ENUM` (`CREATE TYPE ...`) | Named SQL enum domain.                                       |
 
 Every column is `NOT NULL` by default — chain `.nullable()` when `NULL` is allowed. You can also chain `.unique()` (scalar primary key), `.autoIncrement()` (on a `.unique()` integer column), `.default(value)`, `.defaultSql(expr)`, `.generatedSql(expr)`, `.renamedFrom(oldName)`, `.backfill(valueOrFn)`, and `.references("other_table", "col", { onDelete?, enforced? })`.
 
@@ -100,7 +104,7 @@ export const orderItems = table(
 );
 ```
 
-The DSL also includes `column.smallint()`, `column.bigint()`, `column.real()`, and `column.bytea()`. For secondary indexes, enums, sequences, triggers, or SQL DDL not covered by the DSL, run SQL (`CREATE INDEX`, `CREATE TYPE`, etc.) via `db.execute()`.
+For secondary indexes, standalone sequences, triggers, or SQL DDL not covered by the DSL, run SQL (`CREATE INDEX`, `CREATE TYPE`, etc.) via `db.execute()`.
 
 ## Running migrations
 

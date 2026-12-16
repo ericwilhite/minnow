@@ -7,10 +7,14 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
-## 1.0.0 — December 12, 2026
+## 1.0.0-beta.1 — December 15, 2026
 
-Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/react@1.0.0`,
-`@minnowdb/devtools@1.0.0`, `@minnowdb/export@1.0.0`.
+Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.1`,
+`@minnowdb/kysely@1.0.0-beta.1`, `@minnowdb/react@1.0.0-beta.1`,
+`@minnowdb/devtools@1.0.0-beta.1`, `@minnowdb/export@1.0.0-beta.1`.
+
+Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` stays on `0.x` until
+`1.0.0` GA).
 
 - **New 1.0 columnar engine & unified extent-space storage:** Replaces the 0.x block-store engine
   with a single elected owner worker + SharedWorker broker, WAL + dual checksummed root and
@@ -18,8 +22,8 @@ Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/r
   concurrent reads across and within tabs, automatic failover with an on-disk exactly-once request
   ledger, and a single `memoryLimitBytes` governor (128 MiB default) with automatic disk spilling
   for sorts, joins, aggregates, and windows.
-- **Expanded PostgreSQL 18.3 SQL parity (336 supported matrix forms, 15 fewer divergences):** Added
-  full `MERGE INTO`, `TRUNCATE TABLE`, `CREATE TABLE ... AS SELECT`, transactional DDL,
+- **Expanded PostgreSQL 18.3 SQL parity (336 supported matrix forms, 59 explicitly unsupported):**
+  Added full `MERGE INTO`, `TRUNCATE TABLE`, `CREATE TABLE ... AS SELECT`, transactional DDL,
   `ALTER TABLE ... ALTER COLUMN`, keyless SQL `UPDATE`/`DELETE`, `VARCHAR(n)` length enforcement,
   POSIX regex & `SIMILAR TO`, SQL/JSON 2023 (`JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`,
   `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`), arrays with 1-based subscripts,
@@ -28,13 +32,13 @@ Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/r
   / `ROLLUP` / `CUBE`, general recursive CTEs, ordered-set aggregates, `SERIAL` / `IDENTITY` /
   `nextval` / `currval` sequences (including `ALTER TABLE … ADD COLUMN` on empty tables; non-empty
   tables return `0A000`), consistent PostgreSQL lowercase folding for unquoted SQL identifiers
-  across DDL and DML (quoted identifiers match exact case — note this differs from 0.x's
-  case-insensitive fallback for unquoted identifiers, so double-quote mixed-case Schema DSL
-  identifiers in raw SQL), and
-  PostgreSQL-verified math, text, cast, and temporal/timezone functions.
-- **Stored-format reset (breaking):** 1.0 starts a new stored-format chain. Opening a 0.x database
-  name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without mutating
-  the 0.x store. Starting with 1.0.0, all future format changes upgrade automatically on open.
+  across DDL and DML (quoted identifiers match exact case — double-quote mixed-case Schema DSL
+  identifiers in raw SQL), and PostgreSQL-verified math, text, cast, and temporal/timezone
+  functions.
+- **Stored-format reset & beta notice (breaking):** 1.0 starts a new stored-format chain. Opening a
+  0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`)
+  without mutating the 0.x store. During the 1.0 beta, the stored format may still change between
+  beta builds; automatic on-open upgrades lock in starting with `1.0.0` GA.
 - **Columnar-first `Result` & exact JS types (breaking):** `query()` / `execute()` take positional
   `params` as the second argument and return `Result` (`.rows()`, `.tuples()`, `.column()`).
   `BIGINT` returns `bigint` (`COUNT(*)` returns `number`), `TIMESTAMP`/`TIMESTAMPTZ` returns

@@ -45,7 +45,7 @@ const FEATURES = [
   },
   {
     title: "No server or Wasm",
-    body: "Minnow is plain JavaScript, about 1 MiB gzipped with the engine and OPFS adapter. There is no database process, Wasm module, compile delay, or special hosting setup.",
+    body: "Minnow is plain JavaScript, about 1.1 MiB gzipped with the engine and OPFS adapter. There is no database process, Wasm module, compile delay, or special hosting setup.",
   },
   {
     title: "Safe across workers and tabs",
@@ -63,7 +63,7 @@ export default function HomePage() {
       <section className="mx-auto grid w-full max-w-[112rem] gap-12 px-4 pt-12 pb-20 sm:px-6 lg:grid-cols-[minmax(18rem,0.7fr)_minmax(0,1.3fr)] lg:gap-14 lg:px-8 lg:pt-16 xl:gap-20 2xl:px-12">
         <header className="lg:pt-8">
           <p className="text-sm font-semibold tracking-wide text-fd-primary uppercase">
-            Minnow database
+            Minnow 1.0 beta
           </p>
           <h1 className="mt-4 text-balance text-4xl leading-[1.05] font-semibold tracking-tight sm:text-5xl xl:text-6xl">
             A browser native SQL database
@@ -81,7 +81,7 @@ export default function HomePage() {
               Read the docs
             </Link>
             <code className="rounded-lg border border-fd-border px-4 py-2 text-sm">
-              npm install @minnowdb/core
+              npm install @minnowdb/core@beta
             </code>
           </div>
 

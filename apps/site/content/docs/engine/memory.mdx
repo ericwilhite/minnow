@@ -33,13 +33,15 @@ Every operator still requires a fixed minimum working buffer (for example, hash-
 
 ## Deletion-mark accounting
 
-In-memory deletion marks are held in a table of 16-byte slots that is at most three quarters full and doubles as it grows. A table's first mark costs 512 bytes: the table's 128, its slot array's 256 and eight slots. At steady state, a mark costs from about 21 to 43 bytes depending on how recently the table doubled. A table whose marks were partly pruned keeps its capacity until compaction retires the table's deleted runs.
+Deleted rows are tracked in a compact in-memory hash table of 16-byte slots (capped at 75% load factor) until background compaction retires the deleted runs. The first mark in a table reserves 512 bytes (table header plus initial 8-slot array); at steady state each live deletion mark accounts for roughly 21–43 bytes under `memoryLimitBytes`.
 
 ## Cancelling queries and writes
 
 Pass an `AbortSignal` to any `query()`, `execute()`, `cursor()`, `transaction()`, or batch write call:
 
 ```ts
+import { CancelledError } from "@minnowdb/core/client";
+
 const ac = new AbortController();
 setTimeout(() => ac.abort(), 5_000);
 
@@ -49,7 +51,7 @@ try {
   });
   console.log(res.rowCount);
 } catch (error) {
-  if (error instanceof Error && error.name === "AbortError") {
+  if (error instanceof CancelledError) {
     console.log("Query timed out");
   }
 }

@@ -182,7 +182,7 @@ importers:
         specifier: ^0.5.1
         version: 0.5.1
       '@minnowdb/core':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:packages/core
       '@minnowdb/core-layout10':
         specifier: npm:@minnowdb/core@0.15.0
@@ -203,10 +203,10 @@ importers:
         specifier: npm:@minnowdb/core@0.14.1
         version: '@minnowdb/core@0.14.1'
       '@minnowdb/kysely':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:packages/kysely
       '@minnowdb/react':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:packages/react
       '@playwright/test':
         specifier: ^1.62.1
@@ -269,13 +269,13 @@ importers:
   apps/site:
     dependencies:
       '@minnowdb/core':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../../packages/core
       '@minnowdb/devtools':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../../packages/devtools
       '@minnowdb/kysely':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../../packages/kysely
       fumadocs-core:
         specifier: ^16.14.4
@@ -362,19 +362,19 @@ importers:
         specifier: ^1.2.3
         version: 1.2.3
       '@minnowdb/core':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../core
 
   packages/export:
     dependencies:
       '@minnowdb/core':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../core
 
   packages/kysely:
     dependencies:
       '@minnowdb/core':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../core
     devDependencies:
       kysely:
@@ -384,10 +384,10 @@ importers:
   packages/react:
     devDependencies:
       '@minnowdb/core':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../core
       '@minnowdb/kysely':
-        specifier: '>=1.0.0 <2.0.0'
+        specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../kysely
       '@types/react':
         specifier: ^19.2.18

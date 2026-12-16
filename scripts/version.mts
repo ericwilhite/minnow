@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const versionsFile = path.join(repoRoot, "apps/site/public/versions.json");
 const changelogFile = path.join(repoRoot, "apps/site/content/docs/changelog.mdx");
-const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/;
+const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "peerDependencies"] as const;
 /** The package the docs describe, and the one the private manifests follow. */
 const ENGINE = "@minnowdb/core";
@@ -57,19 +57,44 @@ interface Version {
   major: number;
   minor: number;
   patch: number;
+  prerelease: readonly string[];
 }
 
 function parseVersion(version: string | undefined): Version | undefined {
   const parsed = SEMVER.exec(version ?? "");
   if (parsed === null) return undefined;
-  return { major: Number(parsed[1]), minor: Number(parsed[2]), patch: Number(parsed[3]) };
+  return {
+    major: Number(parsed[1]),
+    minor: Number(parsed[2]),
+    patch: Number(parsed[3]),
+    prerelease: parsed[4] === undefined ? [] : parsed[4].split("."),
+  };
 }
 
-/** Ordered comparison, so a dependency floor can be checked against what is actually installed. */
+function comparePrerelease(a: readonly string[], b: readonly string[]): number {
+  if (a.length === 0 && b.length === 0) return 0;
+  if (a.length === 0) return 1;
+  if (b.length === 0) return -1;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const left = a[i] ?? "";
+    const right = b[i] ?? "";
+    if (left === right) continue;
+    const leftNum = /^\d+$/.test(left);
+    const rightNum = /^\d+$/.test(right);
+    if (leftNum && rightNum) return Number(left) < Number(right) ? -1 : 1;
+    if (leftNum !== rightNum) return leftNum ? -1 : 1;
+    return left < right ? -1 : 1;
+  }
+  return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+}
+
+/** Ordered SemVer 2.0.0 comparison, so a dependency floor can be checked against what is actually installed. */
 function atMost(floor: Version, version: Version): boolean {
   if (floor.major !== version.major) return floor.major < version.major;
   if (floor.minor !== version.minor) return floor.minor < version.minor;
-  return floor.patch <= version.patch;
+  if (floor.patch !== version.patch) return floor.patch < version.patch;
+  return comparePrerelease(floor.prerelease, version.prerelease) <= 0;
 }
 
 /** The range a package depends on a sibling by: this version or later, inside the shared major. */
@@ -339,11 +364,12 @@ function set(argument: string, packageName: string | undefined): number {
   const published = packages.filter(isPublished);
   const currentMajor = parseVersion(published[0]?.manifest.version)?.major ?? 0;
 
+  const allFlag = packageName === "--all";
   const target =
-    packageName === undefined
+    packageName === undefined || allFlag
       ? undefined
       : published.find((entry) => entry.manifest.name === packageName);
-  if (packageName !== undefined && target === undefined) {
+  if (packageName !== undefined && !allFlag && target === undefined) {
     console.error(
       `"${packageName}" is not a published package. They are: ${published.map((entry) => entry.manifest.name).join(", ")}.`,
     );
@@ -352,6 +378,7 @@ function set(argument: string, packageName: string | undefined): number {
 
   // A major is the compatibility line, so it never moves for one package on its own.
   const wholeWorkspace =
+    allFlag ||
     argument === "major" ||
     (SEMVER.test(argument) && parseVersion(argument)?.major !== currentMajor);
 
@@ -363,7 +390,7 @@ function set(argument: string, packageName: string | undefined): number {
   }
   if (!wholeWorkspace && target === undefined) {
     console.error(
-      "Inside a major each package moves on its own, so this needs a package name:\n" +
+      "Inside a major each package moves on its own, so this needs a package name (or --all):\n" +
         `  npm run version:set -- ${argument} ${ENGINE}`,
     );
     return 2;

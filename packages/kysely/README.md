@@ -4,7 +4,7 @@ Run type-safe [Kysely](https://kysely.dev/) queries against Minnow's browser-loc
 Works with both a worker-backed `MinnowDatabaseClient` and a local `MinnowDatabase`.
 
 ```bash
-npm install @minnowdb/core @minnowdb/kysely kysely
+npm install @minnowdb/core@beta @minnowdb/kysely@beta kysely
 ```
 
 ```ts
