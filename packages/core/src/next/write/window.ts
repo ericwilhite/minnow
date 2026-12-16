@@ -6,26 +6,31 @@ import { encodeUtf8Into } from "../utf8.js";
 export class ByteWindow implements ByteSink {
   length = 0;
   readonly #view: DataView;
+  readonly #targetView: DataView;
+  readonly #targetEnd: number;
   constructor(
     readonly target: Uint8Array,
     readonly start: number,
     readonly scratch: Uint8Array,
   ) {
     this.#view = new DataView(scratch.buffer, scratch.byteOffset, scratch.byteLength);
+    this.#targetView = new DataView(target.buffer, target.byteOffset, target.byteLength);
+    this.#targetEnd = start + target.length;
   }
 
   ensure(extra: number): void {
     if (extra < 0) throw new RangeError("Negative byte count");
   }
   intersects(length: number): boolean {
-    return this.length < this.start + this.target.length && this.length + length > this.start;
+    return this.length < this.#targetEnd && this.length + length > this.start;
   }
   skip(length: number): void {
     this.length += length;
   }
   u8(value: number): void {
-    if (this.intersects(1)) this.target[this.length - this.start] = value;
-    this.length++;
+    const pos = this.length;
+    if (pos >= this.start && pos < this.#targetEnd) this.target[pos - this.start] = value;
+    this.length = pos + 1;
   }
   u16(value: number): void {
     this.u8(value);
@@ -38,14 +43,27 @@ export class ByteWindow implements ByteSink {
     this.u8(value >>> 24);
   }
   f64(value: number): void {
-    if (!this.intersects(8)) {
-      this.skip(8);
+    const pos = this.length;
+    const end = pos + 8;
+    if (pos >= this.start && end <= this.#targetEnd) {
+      this.#targetView.setFloat64(pos - this.start, value, true);
+      this.length = end;
+      return;
+    }
+    if (pos >= this.#targetEnd || end <= this.start) {
+      this.length = end;
       return;
     }
     this.#view.setFloat64(0, value, true);
     this.rawRange(this.scratch, 0, 8);
   }
   varuint(value: number): void {
+    if (value >= 0 && value < 0x80 && (value | 0) === value) {
+      const pos = this.length;
+      if (pos >= this.start && pos < this.#targetEnd) this.target[pos - this.start] = value;
+      this.length = pos + 1;
+      return;
+    }
     if (!(Number.isSafeInteger(value) && value >= 0)) throw new RangeError("Not a varuint");
     while (value >= 0x80) {
       this.u8((value % 0x80) | 0x80);
@@ -61,11 +79,28 @@ export class ByteWindow implements ByteSink {
   }
   rawRange(source: Uint8Array, from: number, to: number): void {
     const length = to - from;
-    const lo = Math.max(0, this.start - this.length);
-    const hi = Math.min(length, this.start + this.target.length - this.length);
-    if (hi > lo)
-      this.target.set(source.subarray(from + lo, from + hi), this.length + lo - this.start);
-    this.length += length;
+    const pos = this.length;
+    const end = pos + length;
+    if (pos >= this.start && end <= this.#targetEnd) {
+      const dstOffset = pos - this.start;
+      if (length <= 16) {
+        const target = this.target;
+        for (let k = 0; k < length; k++) target[dstOffset + k] = source[from + k] ?? 0;
+      } else {
+        this.target.set(
+          from === 0 && to === source.length ? source : source.subarray(from, to),
+          dstOffset,
+        );
+      }
+      this.length = end;
+      return;
+    }
+    if (pos < this.#targetEnd && end > this.start) {
+      const lo = pos < this.start ? this.start - pos : 0;
+      const hi = end > this.#targetEnd ? this.#targetEnd - pos : length;
+      if (hi > lo) this.target.set(source.subarray(from + lo, from + hi), pos + lo - this.start);
+    }
+    this.length = end;
   }
   raw(source: Uint8Array): void {
     this.rawRange(source, 0, source.length);

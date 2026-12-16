@@ -1,0 +1,539 @@
+/**
+ * Governed writeback cache for IndexedDB scratch payload (`IdbScratch`).
+ *
+ * Scratch space is owner-private and never recovered across leases (`storage/contract.ts`).
+ * Caching small/medium spill workloads in memory under the governor's `EvictableCacheLike`
+ * contract avoids hundreds of per-chunk IndexedDB transactions during bulk writes and queries
+ * while still spilling to IndexedDB whenever the cache cap is exceeded or memory pressure
+ * asks to evict.
+ *
+ * Every byte stored in the cache is charged to `CacheMemory` before copying (exact buffer
+ * bytes plus conservative per-entry and control overhead). Dirty evictions retain their charge
+ * until the native IndexedDB transaction settles, then wake the governor.
+ */
+import { ownedSignal } from "../signals.js";
+import { StoreClosedError, StoreCorruptionError, type DataRange } from "./contract.js";
+import type { CacheMemory, EvictableCacheLike } from "./extents.js";
+
+export const IDB_SCRATCH_CACHE_BYTES = 4 * 1024 * 1024;
+export const IDB_SCRATCH_CACHE_ENTRIES = 256;
+export const IDB_SCRATCH_ENTRY_BYTES = 256;
+export const IDB_SCRATCH_CONTROL_BYTES = 2048;
+
+export interface ScratchCacheBacking {
+  /** Writes one or more `(offset, bytes)` buffers in a single IDB transaction. */
+  writeBatch(
+    items: ReadonlyArray<{ readonly offset: number; readonly bytes: Uint8Array }>,
+    nativeSettled: () => void,
+  ): Promise<void>;
+  /** Reads `target.length` bytes at `offset` directly from IDB `spill`. */
+  readInto(offset: number, target: Uint8Array): Promise<void>;
+  /** Current durable end of IDB `spill` (opens lazily if needed). */
+  idbEnd(): Promise<number>;
+  /** Clears `ranges` from IDB `spill`. */
+  release(ranges: readonly DataRange[]): Promise<void>;
+  /** Truncates IDB `spill` at `size`. */
+  truncate(size: number): Promise<void>;
+  /** Drops lazy ByteStore boundary state in IDB. */
+  disposeBacking(): Promise<void>;
+}
+
+interface Entry {
+  readonly offset: number;
+  bytes: Uint8Array;
+  dirty: boolean;
+  inIdb: boolean;
+  touched: number;
+  pins: number;
+  retired: boolean;
+}
+
+export class IdbScratchCache implements EvictableCacheLike {
+  readonly #memory: CacheMemory;
+  #entries: Map<number, Entry> | null = null;
+  #lastRead: Entry | null = null;
+  #bytes = 0;
+  #detached = 0;
+  #logicalEnd = 0;
+  /** Starts true so startup `sweep()` (`truncate(0)`) clears leftover records from a prior owner. */
+  #hasIdbData = true;
+  #idbEndKnown = false;
+  #idbEnd = 0;
+  #maxCachedEnd = 0;
+  #retiring = false;
+  #unregistered = false;
+  #queue: Promise<unknown> = Promise.resolve();
+  #evicting = false;
+  #closed = false;
+  readonly #onLost: () => void;
+
+  constructor(
+    readonly backing: ScratchCacheBacking,
+    register: (cache: EvictableCacheLike) => CacheMemory,
+    readonly guard: () => void,
+    readonly signal: AbortSignal,
+  ) {
+    this.#memory = register(this);
+    this.#onLost = () => {
+      this.#closeSync();
+    };
+    if (signal.aborted) this.#onLost();
+    else ownedSignal(signal).addEventListener("abort", this.#onLost, { once: true });
+  }
+
+  get residentBytes(): number {
+    return this.#bytes;
+  }
+
+  get residentEntries(): number {
+    return (this.#entries?.size ?? 0) + this.#detached;
+  }
+
+  get evictableBytes(): number {
+    return this.#closed || this.#evicting ? 0 : this.#bytes;
+  }
+
+  get oldestUnusedAt(): number | undefined {
+    return this.#entries?.values().next().value?.touched;
+  }
+
+  #live(): void {
+    this.guard();
+    if (this.#closed) throw new StoreClosedError("Scratch cache closed");
+  }
+
+  #serial<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.#queue.then(async () => {
+      this.#live();
+      return await work();
+    });
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+
+  #oldest(): Entry | undefined {
+    return this.#entries?.values().next().value;
+  }
+
+  #touch(entry: Entry): void {
+    this.#entries?.delete(entry.offset);
+    this.#entries?.set(entry.offset, entry);
+    entry.touched = performance.now();
+  }
+
+  #finishMemory(): void {
+    if (this.#retiring && this.#bytes === 0 && !this.#unregistered) {
+      this.#unregistered = true;
+      this.#memory.unregister?.();
+    }
+  }
+
+  #releaseEntry(entry: Entry): void {
+    let released = entry.bytes.byteLength + IDB_SCRATCH_ENTRY_BYTES;
+    this.#bytes -= released;
+    if (this.#bytes === IDB_SCRATCH_CONTROL_BYTES) {
+      released += IDB_SCRATCH_CONTROL_BYTES;
+      this.#bytes = 0;
+    }
+    this.#memory.release(released);
+    this.#finishMemory();
+  }
+
+  #retire(entry: Entry): void {
+    if (entry.retired) return;
+    entry.retired = true;
+    if (this.#lastRead === entry) this.#lastRead = null;
+    if (entry.pins === 0) this.#releaseEntry(entry);
+    else this.#detached++;
+  }
+
+  #remove(entry: Entry): void {
+    const entries = this.#entries;
+    if (entries?.get(entry.offset) !== entry) return;
+    entries.delete(entry.offset);
+    if (entries.size === 0) {
+      this.#entries = null;
+      this.#maxCachedEnd = 0;
+    }
+    this.#retire(entry);
+  }
+
+  #discard(): void {
+    const entries = this.#entries;
+    this.#entries = null;
+    this.#lastRead = null;
+    this.#maxCachedEnd = 0;
+    if (entries !== null) for (const entry of entries.values()) this.#retire(entry);
+  }
+
+  #closeSync(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    ownedSignal(this.signal).removeEventListener("abort", this.#onLost);
+    this.#retiring = true;
+    this.#discard();
+    this.#finishMemory();
+  }
+
+  async #flushEntries(entries: readonly Entry[]): Promise<void> {
+    const dirty: Entry[] = [];
+    for (const entry of entries) if (entry.dirty) dirty.push(entry);
+    if (dirty.length === 0) return;
+    const items: Array<{ readonly offset: number; readonly bytes: Uint8Array }> = [];
+    let maxEnd = this.#idbEnd;
+    for (const entry of dirty) {
+      entry.pins++;
+      items.push({ offset: entry.offset, bytes: entry.bytes });
+      const end = entry.offset + entry.bytes.byteLength;
+      if (end > maxEnd) maxEnd = end;
+    }
+    let held = true;
+    const settled = () => {
+      if (!held) return;
+      held = false;
+      for (const entry of dirty) {
+        entry.pins--;
+        if (entry.retired && entry.pins === 0) {
+          this.#detached--;
+          this.#releaseEntry(entry);
+        }
+      }
+    };
+    await this.backing.writeBatch(items, settled);
+    this.#hasIdbData = true;
+    this.#idbEnd = maxEnd;
+    for (const entry of dirty) {
+      entry.dirty = false;
+      entry.inIdb = true;
+    }
+  }
+
+  /** Returns synchronously freed bytes. Dirty victims flush asynchronously in one batch. */
+  evict(bytes: number): number {
+    if (this.#closed || this.#evicting || bytes <= 0) return 0;
+    const entry = this.#oldest();
+    if (entry === undefined) return 0;
+    if (!entry.dirty) {
+      let freed = 0;
+      while (freed < bytes) {
+        const next = this.#oldest();
+        if (next === undefined || next.dirty) break;
+        const before = this.#bytes;
+        this.#remove(next);
+        freed += before - this.#bytes;
+      }
+      return freed;
+    }
+    this.#evicting = true;
+    void this.#serial(async () => {
+      const victims: Entry[] = [];
+      let planned = 0;
+      if (this.#entries !== null) {
+        for (const candidate of this.#entries.values()) {
+          victims.push(candidate);
+          planned += candidate.bytes.byteLength + IDB_SCRATCH_ENTRY_BYTES;
+          if (planned >= bytes) break;
+        }
+      }
+      if (victims.length > 0) {
+        await this.#flushEntries(victims);
+        for (const victim of victims) this.#remove(victim);
+      }
+    }).then(
+      () => {
+        this.#evicting = false;
+        this.#memory.release(0);
+      },
+      () => {
+        this.#evicting = false;
+        this.#discard();
+        this.#memory.release(0);
+      },
+    );
+    return 0;
+  }
+
+  #recomputeEnds(): void {
+    let maxEnd = 0;
+    if (this.#entries !== null) {
+      for (const entry of this.#entries.values()) {
+        const end = entry.offset + entry.bytes.byteLength;
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+    this.#maxCachedEnd = maxEnd;
+    this.#logicalEnd = Math.max(maxEnd, this.#hasIdbData ? this.#idbEnd : 0);
+  }
+
+  async #ensureIdbEnd(): Promise<number> {
+    if (!this.#hasIdbData) return 0;
+    if (!this.#idbEndKnown) {
+      this.#idbEnd = await this.backing.idbEnd();
+      this.#idbEndKnown = true;
+      if (this.#idbEnd === 0) this.#hasIdbData = false;
+      if (this.#idbEnd > this.#logicalEnd) this.#logicalEnd = this.#idbEnd;
+    }
+    return this.#idbEnd;
+  }
+
+  async write(offset: number, bytes: Uint8Array): Promise<void> {
+    if (offset % 4096 !== 0 || offset < 0) throw new RangeError("Unaligned scratch extent");
+    this.#live();
+    if (bytes.length === 0) return;
+    // Copy caller bytes immediately if we might queue behind async work; or wait on serial first?
+    // Caller owns `bytes` until `write()` settles (contract.ts), so reading inside `#serial` is safe.
+    await this.#serial(async () => {
+      const end = offset + bytes.length;
+      if (end > this.#logicalEnd) this.#logicalEnd = end;
+
+      // Fast path: exact overwrite of an existing cached extent with identical length.
+      const exact = this.#entries?.get(offset);
+      if (exact?.bytes.byteLength === bytes.length && exact.pins === 0) {
+        exact.bytes.set(bytes);
+        exact.dirty = true;
+        this.#touch(exact);
+        return;
+      }
+
+      // Resolve any overlapping cached entries.
+      if (this.#entries !== null && offset < this.#maxCachedEnd) {
+        const covered: Entry[] = [];
+        const straddling: Entry[] = [];
+        for (const entry of this.#entries.values()) {
+          const eStart = entry.offset;
+          const eEnd = eStart + entry.bytes.byteLength;
+          if (eEnd <= offset || eStart >= end) continue;
+          if (eStart >= offset && eEnd <= end) covered.push(entry);
+          else straddling.push(entry);
+        }
+        if (straddling.length > 0) {
+          await this.#flushEntries(straddling);
+          for (const entry of straddling) this.#remove(entry);
+        }
+        for (const entry of covered) {
+          // If the covered entry was already written to IDB, overwriting it in cache shadows IDB
+          // as long as our new entry stays dirty; if our new entry falls through to IDB, IDB write clears it.
+          this.#remove(entry);
+        }
+      }
+
+      const cost = bytes.length + IDB_SCRATCH_ENTRY_BYTES;
+      const canFitCap = cost + IDB_SCRATCH_CONTROL_BYTES <= IDB_SCRATCH_CACHE_BYTES;
+      if (canFitCap) {
+        // Evict oldest entries in one batch until the new entry fits the cache cap.
+        const toFlush: Entry[] = [];
+        const toRemove: Entry[] = [];
+        let projectedEntries = this.residentEntries;
+        let projectedBytes = this.#bytes;
+        if (this.#entries !== null) {
+          for (const victim of this.#entries.values()) {
+            const needControl = projectedBytes === 0 ? IDB_SCRATCH_CONTROL_BYTES : 0;
+            if (
+              projectedEntries < IDB_SCRATCH_CACHE_ENTRIES &&
+              projectedBytes + cost + needControl <= IDB_SCRATCH_CACHE_BYTES
+            )
+              break;
+            toRemove.push(victim);
+            if (victim.dirty) toFlush.push(victim);
+            projectedEntries--;
+            projectedBytes -= victim.bytes.byteLength + IDB_SCRATCH_ENTRY_BYTES;
+            if (projectedBytes === IDB_SCRATCH_CONTROL_BYTES) projectedBytes = 0;
+          }
+        }
+        if (toFlush.length > 0) await this.#flushEntries(toFlush);
+        for (const victim of toRemove) this.#remove(victim);
+
+        const charge = cost + (this.#bytes === 0 ? IDB_SCRATCH_CONTROL_BYTES : 0);
+        if (
+          this.residentEntries < IDB_SCRATCH_CACHE_ENTRIES &&
+          this.#bytes + charge <= IDB_SCRATCH_CACHE_BYTES &&
+          this.#memory.charge(charge)
+        ) {
+          let owned: Uint8Array;
+          try {
+            owned = new Uint8Array(bytes.length);
+          } catch (error) {
+            this.#memory.release(charge);
+            throw error;
+          }
+          owned.set(bytes);
+          this.#entries ??= new Map();
+          const created: Entry = {
+            offset,
+            bytes: owned,
+            dirty: true,
+            inIdb: false,
+            touched: performance.now(),
+            pins: 0,
+            retired: false,
+          };
+          this.#entries.set(offset, created);
+          this.#bytes += charge;
+          if (end > this.#maxCachedEnd) this.#maxCachedEnd = end;
+          return;
+        }
+      }
+
+      // Direct write-through to IDB (too large for cache or governor refused charge).
+      await this.backing.writeBatch([{ offset, bytes }], () => undefined);
+      this.#hasIdbData = true;
+      if (end > this.#idbEnd) this.#idbEnd = end;
+      if (end > this.#logicalEnd) this.#logicalEnd = end;
+    });
+  }
+
+  async readInto(offset: number, target: Uint8Array): Promise<void> {
+    this.#live();
+    await this.#serial(async () => {
+      const length = target.length;
+      const end = offset + length;
+      const idbEnd = this.#hasIdbData ? await this.#ensureIdbEnd() : 0;
+      const logicalEnd = Math.max(this.#logicalEnd, idbEnd);
+      if (offset < 0 || end > logicalEnd)
+        throw new StoreCorruptionError("Read outside the scratch space");
+      if (length === 0) return;
+
+      // Fast path 1: last-read entry covers `[offset, end)` (sequential chunk reads).
+      const last = this.#lastRead;
+      if (
+        last !== null &&
+        !last.retired &&
+        last.offset <= offset &&
+        last.offset + last.bytes.byteLength >= end
+      ) {
+        target.set(last.bytes.subarray(offset - last.offset, end - last.offset));
+        this.#touch(last);
+        return;
+      }
+
+      // Fast path 2: exact offset match in cache.
+      const exact = this.#entries?.get(offset);
+      if (exact !== undefined && exact.bytes.byteLength >= length) {
+        target.set(exact.bytes.subarray(0, length));
+        this.#touch(exact);
+        this.#lastRead = exact;
+        return;
+      }
+
+      // Fast path 3: any single cached entry covers `[offset, end)`.
+      if (this.#entries !== null && offset < this.#maxCachedEnd) {
+        for (const entry of this.#entries.values()) {
+          if (entry.offset <= offset && entry.offset + entry.bytes.byteLength >= end) {
+            target.set(entry.bytes.subarray(offset - entry.offset, end - entry.offset));
+            this.#touch(entry);
+            this.#lastRead = entry;
+            return;
+          }
+        }
+      }
+
+      // General path: fill from IDB if any IDB data exists below `end`, then overlay cached entries.
+      if (this.#hasIdbData && offset < idbEnd) {
+        const readEnd = Math.min(end, idbEnd);
+        const readLen = readEnd - offset;
+        if (readLen === length) {
+          await this.backing.readInto(offset, target);
+        } else {
+          target.fill(0, readLen);
+          await this.backing.readInto(offset, target.subarray(0, readLen));
+        }
+      } else {
+        target.fill(0);
+      }
+
+      if (this.#entries !== null && offset < this.#maxCachedEnd) {
+        const touched: Entry[] = [];
+        for (const entry of this.#entries.values()) {
+          const eStart = entry.offset;
+          const eEnd = eStart + entry.bytes.byteLength;
+          if (eEnd <= offset || eStart >= end) continue;
+          const lo = Math.max(offset, eStart);
+          const hi = Math.min(end, eEnd);
+          target.set(entry.bytes.subarray(lo - eStart, hi - eStart), lo - offset);
+          touched.push(entry);
+        }
+        for (const entry of touched) this.#touch(entry);
+      }
+    });
+  }
+
+  async release(ranges: readonly DataRange[]): Promise<void> {
+    this.#live();
+    if (ranges.length === 0) return;
+    await this.#serial(async () => {
+      const idbRanges: DataRange[] = [];
+      const idbEnd = this.#hasIdbData ? await this.#ensureIdbEnd() : 0;
+      for (const range of ranges) {
+        const rStart = range.offset;
+        const rEnd = rStart + range.length;
+        if (rEnd <= rStart) continue;
+        if (this.#entries !== null && rStart < this.#maxCachedEnd) {
+          const toRemove: Entry[] = [];
+          const straddling: Entry[] = [];
+          for (const entry of this.#entries.values()) {
+            const eStart = entry.offset;
+            const eEnd = eStart + entry.bytes.byteLength;
+            if (eEnd <= rStart || eStart >= rEnd) continue;
+            if (eStart >= rStart && eEnd <= rEnd) toRemove.push(entry);
+            else straddling.push(entry);
+          }
+          if (straddling.length > 0) {
+            await this.#flushEntries(straddling);
+            for (const entry of straddling) this.#remove(entry);
+          }
+          for (const entry of toRemove) this.#remove(entry);
+        }
+        if (this.#hasIdbData && rStart < Math.max(idbEnd, this.#idbEnd)) {
+          idbRanges.push(range);
+        }
+      }
+      if (idbRanges.length > 0) {
+        await this.backing.release(idbRanges);
+        this.#idbEnd = await this.backing.idbEnd();
+        this.#idbEndKnown = true;
+        if (this.#idbEnd === 0) this.#hasIdbData = false;
+      }
+      this.#recomputeEnds();
+    });
+  }
+
+  async truncate(size: number): Promise<void> {
+    this.#live();
+    await this.#serial(async () => {
+      if (size <= 0) {
+        this.#discard();
+      } else if (this.#entries !== null && size < this.#maxCachedEnd) {
+        const toRemove: Entry[] = [];
+        const straddling: Entry[] = [];
+        for (const entry of this.#entries.values()) {
+          const eStart = entry.offset;
+          const eEnd = eStart + entry.bytes.byteLength;
+          if (eStart >= size) toRemove.push(entry);
+          else if (eEnd > size) straddling.push(entry);
+        }
+        if (straddling.length > 0) {
+          await this.#flushEntries(straddling);
+          for (const entry of straddling) this.#remove(entry);
+        }
+        for (const entry of toRemove) this.#remove(entry);
+      }
+      if (this.#hasIdbData) {
+        await this.backing.truncate(size);
+        this.#idbEnd = size === 0 ? 0 : await this.backing.idbEnd();
+        this.#idbEndKnown = true;
+        if (this.#idbEnd === 0) this.#hasIdbData = false;
+      }
+      this.#recomputeEnds();
+    });
+  }
+
+  async dispose(): Promise<void> {
+    const run = this.#queue.then(async () => {
+      this.#discard();
+      await this.backing.disposeBacking();
+      if (this.#hasIdbData) this.#idbEndKnown = false;
+    });
+    this.#queue = run.catch(() => undefined);
+    await run;
+  }
+}

@@ -2845,7 +2845,6 @@ export class TableWriterImpl implements TableWriter {
           count,
         )) {
           const appended =
-            rows === null &&
             typeof rowIds === "number" &&
             noNulls &&
             delta.addOrderedBatch(keys.writer.bytes, keys.offsets, part, rowIds + offset, seq);
@@ -3551,7 +3550,7 @@ export class TableWriterImpl implements TableWriter {
   ): void {
     const tx = this.statement.tx;
     const seq = this.statement.seq;
-    const ids = rowIds.slice(from, from + count);
+    const ids = from === 0 && count === rowIds.length ? rowIds : rowIds.slice(from, from + count);
     // A version deleted later in the statement (an update's old row) needs no foreign-key check.
     if (this.statement.childChecks.length > 0) {
       let deleted = this.statement.deleted.get(this.tableId);
@@ -3560,12 +3559,24 @@ export class TableWriterImpl implements TableWriter {
     }
     // Tombstones go to the newest memtable, full or not (no freeze just for them).
     const live = tx.hooks.liveMemtable(this.tableId, 0).memtable;
-    const keysPerRow: Uint8Array[][] = ids.map(() => []);
+    const indexCount = this.def.indexes.length;
+    const keysPerRow = new Array<Uint8Array[]>(ids.length);
+    if (indexCount !== 1) {
+      for (let k = 0; k < ids.length; k++) keysPerRow[k] = [];
+    }
     for (const index of this.def.indexes) {
       if (this.statement.catalog.index(index.id)?.invalid === true) {
-        for (const keys of keysPerRow) keys.push(NULL_KEY);
+        if (indexCount === 1) {
+          for (let k = 0; k < ids.length; k++) keysPerRow[k] = [NULL_KEY];
+        } else {
+          for (let k = 0; k < ids.length; k++) keysPerRow[k]?.push(NULL_KEY);
+        }
         continue;
       }
+      const noNulls = index.columnIds.every((id) => {
+        const vector = old[this.#columnIndex(id)];
+        return vector?.form === "flat" && vector.validity === null;
+      });
       const delta = live.deltas.get(index.id);
       const first = delta?.entryCount ?? 0;
       try {
@@ -3576,18 +3587,24 @@ export class TableWriterImpl implements TableWriter {
           rowIds.length,
           from,
           count,
-        ))
+        )) {
+          const bytes = keys.writer.bytes;
+          const offsets = keys.offsets;
           for (let k = 0; k < part; k++) {
             const at = offset + k;
-            if (this.#hasNullKey(index, old, from + at)) {
-              keysPerRow[at]?.push(NULL_KEY);
+            if (!noNulls && this.#hasNullKey(index, old, from + at)) {
+              if (indexCount === 1) keysPerRow[at] = [NULL_KEY];
+              else keysPerRow[at]?.push(NULL_KEY);
               continue;
             }
-            const start = keys.offsets[k] ?? 0,
-              end = keys.offsets[k + 1] ?? 0;
-            keysPerRow[at]?.push(keys.writer.bytes.slice(start, end));
-            delta?.add(keys.writer.bytes, start, end, ids[at] ?? 0, seq, true);
+            const start = offsets[k] ?? 0,
+              end = offsets[k + 1] ?? 0;
+            const copied = bytes.slice(start, end);
+            if (indexCount === 1) keysPerRow[at] = [copied];
+            else keysPerRow[at]?.push(copied);
+            delta?.add(bytes, start, end, ids[at] ?? 0, seq, true);
           }
+        }
       } finally {
         if (delta !== undefined && delta.entryCount > first)
           tx.undo.push({
@@ -3600,9 +3617,14 @@ export class TableWriterImpl implements TableWriter {
       }
     }
     const indexIds = this.def.indexes.map((index) => index.id);
-    ids.forEach((rowId, k) => {
+    const statementOrdinal = this.statement.ordinal;
+    const tableId = this.tableId;
+    const schemaVersion = this.def.schemaVersion;
+    const segments = table.segments;
+    for (let k = 0; k < ids.length; k++) {
+      const rowId = ids[k] ?? 0;
       const locator = table.locator(rowId);
-      const segment = table.segments[Math.floor(locator / 65_536)];
+      const segment = segments[Math.floor(locator / 65_536)];
       const position = locator % 65_536;
       const keys = keysPerRow[k] ?? [];
       if (segment?.kind === "memory") {
@@ -3610,13 +3632,13 @@ export class TableWriterImpl implements TableWriter {
         memtable.deletions.set(position, seq);
         tx.undo.push({
           kind: "memDelete",
-          statement: this.statement.ordinal,
-          tableId: this.tableId,
+          statement: statementOrdinal,
+          tableId,
           memtable,
           position,
           rowId,
           keys,
-          schemaVersion: this.def.schemaVersion,
+          schemaVersion,
           indexIds,
         });
       } else if (segment?.kind === "group") {
@@ -3624,18 +3646,18 @@ export class TableWriterImpl implements TableWriter {
         deletes.add(segment.group.groupId, position, seq);
         tx.undo.push({
           kind: "groupDelete",
-          statement: this.statement.ordinal,
-          tableId: this.tableId,
+          statement: statementOrdinal,
+          tableId,
           deletes,
           groupId: segment.group.groupId,
           position,
           rowId,
           keys,
-          schemaVersion: this.def.schemaVersion,
+          schemaVersion,
           indexIds,
         });
       }
-    });
+    }
   }
 
   conflicts(batch: Batch, arbiters: readonly number[], out: ConflictOutput): MaybePromise<void> {
@@ -3712,18 +3734,30 @@ export class TableWriterImpl implements TableWriter {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
     const view = this.statement.view.internalTable(this.tableId);
+    const viewIndexes = indexes.map((index) => new ViewIndex(index, table));
+    const noNulls = indexes.map((index) =>
+      index.columnIds.every((id) => {
+        const vector = batch.columns[this.#columnIndex(id)];
+        return vector?.form === "flat" && vector.validity === null;
+      }),
+    );
     const seen = indexes.map(() => new Map<string, number>());
+    const rowTexts = new Array<string | undefined>(indexes.length);
     const found: number[] = [];
+    const indexCount = indexes.length;
     const decide = (k: number, from = 0, resolved = false): MaybePromise<void> => {
       for (; k < rows.length; k++) {
         const row = rows[k] ?? 0;
-        out.kinds[row] = ConflictKind.none;
-        for (let i = from; i < indexes.length; i++) {
+        if (from === 0) out.kinds[row] = ConflictKind.none;
+        for (let i = from; i < indexCount; i++) {
           const index = need(indexes[i]);
-          if (this.#hasNullKey(index, batch.columns, row)) continue;
+          if (!noNulls[i] && this.#hasNullKey(index, batch.columns, row)) {
+            rowTexts[i] = undefined;
+            continue;
+          }
           const key = need(keyed[i]?.[k]);
           if (!resolved) {
-            const result = new ViewIndex(index, table).resolve(key, found);
+            const result = need(viewIndexes[i]).resolve(key, found);
             // Completion already filled `found`, even when optional cache admission failed.
             if (result instanceof Promise) return result.then(() => decide(k, i, true));
           }
@@ -3739,6 +3773,7 @@ export class TableWriterImpl implements TableWriter {
             break;
           }
           const text = byteString(key);
+          rowTexts[i] = text;
           const earlier = seen[i]?.get(text);
           if (earlier !== undefined) {
             out.kinds[row] = ConflictKind.batch;
@@ -3747,13 +3782,13 @@ export class TableWriterImpl implements TableWriter {
             break;
           }
         }
-        if (out.kinds[row] === ConflictKind.none)
-          for (let i = 0; i < indexes.length; i++) {
-            const index = need(indexes[i]);
-            if (this.#hasNullKey(index, batch.columns, row)) continue;
-            const text = byteString(need(keyed[i]?.[k]));
-            if (!seen[i]?.has(text)) seen[i]?.set(text, row);
+        if (out.kinds[row] === ConflictKind.none) {
+          for (let i = 0; i < indexCount; i++) {
+            const text = rowTexts[i];
+            const map = seen[i];
+            if (text !== undefined && map !== undefined && !map.has(text)) map.set(text, row);
           }
+        }
         from = 0;
       }
       return undefined;

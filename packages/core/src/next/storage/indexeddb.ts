@@ -92,9 +92,10 @@ import {
   type DeleteLockManagerLike,
   type OwnerIdentity,
 } from "./owner-identity.js";
-import { ByteStore, inOrder } from "./idb-bytes.js";
+import { ByteStore, IDB_RECORD_BYTES, inOrder } from "./idb-bytes.js";
 import type { CacheMemory, EvictableCacheLike } from "./extents.js";
 import { IdbMetadataCache, type MetadataCacheBacking } from "./idb-metadata-cache.js";
+import { IdbScratchCache } from "./idb-scratch-cache.js";
 import { IDB_STORES, type IdbDatabaseLike, type IdbTransactionLike } from "./idb-like.js";
 import { chooseRoot, decodeRootSlot, encodeRootSlot } from "./root-slot.js";
 import { preparedRoot } from "./root-memory.js";
@@ -442,6 +443,7 @@ class IdbLease implements OwnerLease {
   readonly #closeConnection: () => Promise<ReleaseReport>;
   #metadataCache: IdbMetadataCache | null = null;
   #metadataUsers = 0;
+  registerCache: ((cache: EvictableCacheLike) => CacheMemory) | null = null;
 
   metadataCache(register: (cache: EvictableCacheLike) => CacheMemory): IdbMetadataCache {
     this.guard();
@@ -650,6 +652,11 @@ class IdbSession implements StoreSession {
   #closed = false;
   #closing: Promise<void> | null = null;
   #queue: QueuedWrite[] = [];
+  #lastDataWrite: {
+    readonly offset: number;
+    readonly chunks: Uint8Array[];
+    length: number;
+  } | null = null;
   #queuedSpaces = new Set<ByteStore>();
   #queuedExtra = new Set<string>();
   #queuedBytes = 0;
@@ -742,6 +749,7 @@ class IdbSession implements StoreSession {
       releaseLog?.();
       throw error;
     }
+    this.#lastDataWrite = null;
     this.#queue.push(write);
     if (releaseLog !== undefined) this.#queuedLogReleases.push(releaseLog);
     for (const space of spaces) this.#queuedSpaces.add(space);
@@ -775,6 +783,7 @@ class IdbSession implements StoreSession {
     const spaces = [...new Set([...this.#queuedSpaces, ...(barrier?.spaces ?? [])])];
     const extra = [...this.#queuedExtra, ...(barrier?.extra ?? [])];
     this.#queue = [];
+    this.#lastDataWrite = null;
     this.#queuedSpaces = new Set();
     this.#queuedExtra = new Set();
     this.#queuedBytes = 0;
@@ -962,9 +971,42 @@ class IdbSession implements StoreSession {
     const whole = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
     const copy = options?.transfer === true && whole ? bytes : copyOf(bytes);
     this.#queuedDataEnd = Math.max(this.#queuedDataEnd, offset + bytes.length);
-    await this.#enqueue([this.#data], [], bytes.length, (tx, next) => {
-      this.#data.write(tx, offset, copy, next);
+    const prev = this.#lastDataWrite;
+    if (
+      prev !== null &&
+      this.#queue.length > 0 &&
+      prev.offset + prev.length === offset &&
+      prev.length + copy.length <= IDB_RECORD_BYTES
+    ) {
+      this.#lease.guard();
+      prev.chunks.push(copy);
+      prev.length += copy.length;
+      this.#queuedBytes += copy.length;
+      if (!this.#batching || this.#queuedBytes >= IDB_BATCH_BYTES) {
+        await this.#commit();
+      }
+      return;
+    }
+    const batchId = this.#batch;
+    const run = { offset, chunks: [copy], length: copy.length };
+    await this.#enqueue([this.#data], [], copy.length, (tx, next) => {
+      if (run.chunks.length === 1) {
+        const only = run.chunks[0];
+        run.chunks.length = 0;
+        if (only !== undefined) this.#data.write(tx, run.offset, only, next);
+        else next();
+        return;
+      }
+      const merged = new Uint8Array(run.length);
+      let pos = 0;
+      for (const chunk of run.chunks) {
+        merged.set(chunk, pos);
+        pos += chunk.length;
+      }
+      run.chunks.length = 0;
+      this.#data.write(tx, run.offset, merged, next);
     });
+    if (this.#batch === batchId) this.#lastDataWrite = run;
   }
 
   #currentDataLength(): number {
@@ -1328,14 +1370,108 @@ class IdbMetadata implements MetadataCacheBacking {
   }
 }
 
+/** Owner-private 4 KiB scratch allocator pages in `meta` under non-negative integer keys. */
+class IdbScratchMetadataBacking implements MetadataCacheBacking {
+  /** Starts true so startup `sweep()` clears leftover scratch metadata from a prior crashed owner. */
+  #idbDirty = true;
+
+  constructor(
+    readonly lease: IdbLease,
+    readonly retainNative: () => () => void,
+  ) {}
+
+  validate(page: number, bytes: Uint8Array, writing: boolean): void {
+    if (!Number.isSafeInteger(page) || page < 0 || bytes.byteLength !== 4096)
+      throw new RangeError("Invalid scratch metadata page");
+    if (
+      writing &&
+      (!(bytes.buffer instanceof ArrayBuffer) ||
+        bytes.byteOffset !== 0 ||
+        bytes.byteLength !== bytes.buffer.byteLength)
+    )
+      throw new TypeError("Scratch metadata requires a standalone prepaid page");
+  }
+
+  async read(page: number, target: Uint8Array): Promise<void> {
+    await this.load(page, target);
+  }
+
+  async load(page: number, target: Uint8Array): Promise<number> {
+    this.validate(page, target, false);
+    await this.lease.read(
+      ["meta"],
+      (tx) =>
+        tx.store("meta").get(page, (value) => {
+          if (!(value instanceof ArrayBuffer) || value.byteLength !== target.length)
+            throw new StoreCorruptionError("Missing scratch metadata page");
+          target.set(new Uint8Array(value));
+        }),
+      this.retainNative(),
+    );
+    return target.length;
+  }
+
+  async write(page: number, bytes: Uint8Array): Promise<void> {
+    this.validate(page, bytes, true);
+    this.#idbDirty = true;
+    await this.lease.write(
+      ["meta"],
+      "relaxed",
+      (tx) => tx.store("meta").put(page, bytes.buffer),
+      this.retainNative(),
+    );
+  }
+
+  async writeRetained(page: number, bytes: Uint8Array, nativeSettled: () => void): Promise<void> {
+    let queued = false;
+    try {
+      this.validate(page, bytes, true);
+      this.#idbDirty = true;
+      const done = this.retainNative();
+      const settled = () => {
+        try {
+          done();
+        } finally {
+          nativeSettled();
+        }
+      };
+      const write = this.lease.write(
+        ["meta"],
+        "relaxed",
+        (tx) => tx.store("meta").put(page, bytes.buffer),
+        settled,
+      );
+      queued = true;
+      await write;
+    } finally {
+      if (!queued) nativeSettled();
+    }
+  }
+
+  async reset(): Promise<void> {
+    this.lease.guard();
+    if (!this.#idbDirty) return;
+    await this.lease.write(
+      ["meta"],
+      "relaxed",
+      (tx) => tx.store("meta").deleteRange({ lower: 0, upper: Number.MAX_SAFE_INTEGER }),
+      this.retainNative(),
+    );
+    this.#idbDirty = false;
+  }
+}
+
 /** The spill store under the epoch fence: a byte space in `spill`, relaxed, never recovered. */
 class IdbScratch implements ScratchSpace {
   readonly #lease: IdbLease;
   #space: Promise<ByteStore> | null = null;
+  #used = false;
   /** Mutations run one after another, preserving native index and boundary state in call order. */
   #chain: Promise<void> = Promise.resolve();
   /** Optional backend registration. Lazy scratch keeps no resident record directory. */
   #memory: CacheMemory | null = null;
+  #cache: IdbScratchCache | null = null;
+  #metadataCache: IdbMetadataCache | null = null;
 
   #nativePending = 0;
   #nativeWait: Promise<void> | null = null;
@@ -1363,9 +1499,40 @@ class IdbScratch implements ScratchSpace {
 
   constructor(lease: IdbLease) {
     this.#lease = lease;
+    const register = lease.registerCache;
+    if (register !== null) {
+      this.#cache = new IdbScratchCache(
+        {
+          writeBatch: (items, nativeSettled) => this.#writeBatchDirect(items, nativeSettled),
+          readInto: (offset, target) => this.#readIntoDirect(offset, target),
+          idbEnd: async () => (await this.#spill()).end,
+          release: (ranges) => this.#releaseDirect(ranges),
+          truncate: (size) => this.#truncateDirect(size),
+          disposeBacking: () => this.#disposeDirect(),
+        },
+        register,
+        () => this.#lease.guard(),
+        this.#lease.signal,
+      );
+    }
   }
 
   metadata(): ScratchMetadata {
+    const register = this.#lease.registerCache;
+    if (register !== null) {
+      this.#metadataCache ??= new IdbMetadataCache(
+        new IdbScratchMetadataBacking(this.#lease, () => this.#retainNative()),
+        register,
+        () => this.#lease.guard(),
+        this.#lease.signal,
+      );
+      const cache = this.#metadataCache;
+      return {
+        read: (page, target) => cache.read(page, target),
+        write: (page, bytes) => cache.write(page, bytes),
+        reset: () => cache.reset(),
+      };
+    }
     const check = (page: number, bytes: Uint8Array) => {
       if (!Number.isSafeInteger(page) || page < 0 || bytes.byteLength !== 4096)
         throw new RangeError("Invalid scratch metadata page");
@@ -1413,7 +1580,8 @@ class IdbScratch implements ScratchSpace {
 
   /** Installs backend accounting before first use; the native scratch index stays on disk. */
   chargeTo(memory: CacheMemory): void {
-    if (this.#space !== null) throw new TypeError("chargeTo after the spill space was opened");
+    if (this.#space !== null || this.#used)
+      throw new TypeError("chargeTo after the spill space was opened");
     this.#memory = memory;
   }
 
@@ -1422,6 +1590,14 @@ class IdbScratch implements ScratchSpace {
    * use discovers the boundaries again without materializing the record directory. The spill service calls this at sweep and close.
    */
   async dispose(): Promise<void> {
+    if (this.#cache !== null) {
+      await this.#cache.dispose();
+      return;
+    }
+    await this.#disposeDirect();
+  }
+
+  async #disposeDirect(): Promise<void> {
     const disposing = this.#chain.then(async () => {
       await this.#settledNative();
       const space = this.#space;
@@ -1432,9 +1608,25 @@ class IdbScratch implements ScratchSpace {
     await disposing;
   }
 
-  #mutate(body: (spill: ByteStore, tx: IdbTransactionLike) => void): Promise<void> {
+  #mutate(
+    body: (spill: ByteStore, tx: IdbTransactionLike) => void,
+    extraSettled?: () => void,
+  ): Promise<void> {
+    let queued = false;
     const run = this.#chain.then(async () => {
       const spill = await this.#spill();
+      const done = this.#retainNative();
+      const settled =
+        extraSettled === undefined
+          ? done
+          : () => {
+              try {
+                done();
+              } finally {
+                extraSettled();
+              }
+            };
+      queued = true;
       await transact(
         this.#lease,
         [spill],
@@ -1443,14 +1635,44 @@ class IdbScratch implements ScratchSpace {
           body(spill, tx);
         },
         [],
-        this.#retainNative(),
+        settled,
       );
     });
     this.#chain = run.catch(() => undefined);
-    return run;
+    return extraSettled === undefined
+      ? run
+      : run.finally(() => {
+          if (!queued) extraSettled();
+        });
+  }
+
+  async #writeBatchDirect(
+    items: ReadonlyArray<{ readonly offset: number; readonly bytes: Uint8Array }>,
+    nativeSettled: () => void,
+  ): Promise<void> {
+    if (items.length === 0) {
+      nativeSettled();
+      return;
+    }
+    await this.#mutate((spill, tx) => {
+      inOrder(
+        items.length,
+        (at, next) => {
+          const item = items[at];
+          if (item === undefined) next();
+          else spill.write(tx, item.offset, item.bytes, next);
+        },
+        () => undefined,
+      );
+    }, nativeSettled);
   }
 
   async write(offset: number, bytes: Uint8Array): Promise<void> {
+    this.#used = true;
+    if (this.#cache !== null) {
+      await this.#cache.write(offset, bytes);
+      return;
+    }
     if (offset % 4096 !== 0 || offset < 0) throw new RangeError("Unaligned scratch extent");
     const copy = copyOf(bytes);
     await this.#mutate((spill, tx) => {
@@ -1459,6 +1681,15 @@ class IdbScratch implements ScratchSpace {
   }
 
   async readInto(offset: number, target: Uint8Array): Promise<void> {
+    this.#used = true;
+    if (this.#cache !== null) {
+      await this.#cache.readInto(offset, target);
+      return;
+    }
+    await this.#readIntoDirect(offset, target);
+  }
+
+  async #readIntoDirect(offset: number, target: Uint8Array): Promise<void> {
     this.#lease.guard();
     const spill = await this.#spill();
     if (offset < 0 || offset + target.length > spill.end)
@@ -1474,6 +1705,15 @@ class IdbScratch implements ScratchSpace {
 
   /** Chunked like `releaseData` (`RELEASE_CHUNK`, a task between transactions). */
   async release(ranges: readonly DataRange[]): Promise<void> {
+    this.#used = true;
+    if (this.#cache !== null) {
+      await this.#cache.release(ranges);
+      return;
+    }
+    await this.#releaseDirect(ranges);
+  }
+
+  async #releaseDirect(ranges: readonly DataRange[]): Promise<void> {
     const runs = chunksOf(ranges.map(({ offset, length }) => ({ offset, length }))).map(
       (chunk, index) => {
         if (index > 0) this.#chain = this.#chain.then(yieldTask);
@@ -1494,6 +1734,15 @@ class IdbScratch implements ScratchSpace {
   }
 
   async truncate(size: number): Promise<void> {
+    this.#used = true;
+    if (this.#cache !== null) {
+      await this.#cache.truncate(size);
+      return;
+    }
+    await this.#truncateDirect(size);
+  }
+
+  async #truncateDirect(size: number): Promise<void> {
     await this.#mutate((spill, tx) => {
       spill.clear(tx, size, Infinity, () => undefined);
     });
@@ -1565,6 +1814,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
     // reads/writes; full physical index checks run in audit and test-build open.
     const memory = options.memory ?? accounting?.memory ?? null;
     const registerCache = options.registerCache ?? accounting?.registerCache ?? null;
+    if (registerCache !== null && owned.registerCache === null) owned.registerCache = registerCache;
     const data = await ByteStore.openLazy(owned.database, "data", memory);
     const log = await ByteStore.openLazy(owned.database, "log", memory).catch((error: unknown) => {
       data.close();
@@ -1634,6 +1884,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
         const lease = new IdbLease(authority, opened, authority.identity.epoch, () =>
           opened.drainAndClose(drainMs, settleMs),
         );
+        lease.registerCache = options.registerCache ?? null;
         leases.add(lease);
         accepted = true;
         return lease;

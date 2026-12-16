@@ -375,19 +375,23 @@ export class KeyDelta implements OrderHost {
   }
 
   #compareEntry(a: number, b: number): number {
-    const ka = this.keyOf(a),
-      kb = this.keyOf(b);
+    const ka = this._keyOf[a] ?? 0,
+      kb = this._keyOf[b] ?? 0;
+    if (ka !== kb) {
+      if (this._ascendingKeys) return ka - kb;
+      const c = compareBytes(
+        this._arena,
+        this._keyStart[ka] ?? 0,
+        this._keyEnd[ka] ?? 0,
+        this._arena,
+        this._keyStart[kb] ?? 0,
+        this._keyEnd[kb] ?? 0,
+      );
+      if (c !== 0) return c;
+    }
     return (
-      compareBytes(
-        this._arena,
-        this.keyStart(ka),
-        this.keyEnd(ka),
-        this._arena,
-        this.keyStart(kb),
-        this.keyEnd(kb),
-      ) ||
-      this.rowId(a) - this.rowId(b) ||
-      Number(this.isTombstone(a)) - Number(this.isTombstone(b)) ||
+      (this._rowIds[a] ?? 0) - (this._rowIds[b] ?? 0) ||
+      (this._tombstones[a] ?? 0) - (this._tombstones[b] ?? 0) ||
       a - b
     );
   }
@@ -419,9 +423,10 @@ export class KeyDelta implements OrderHost {
   }
 
   /**
-   * Validates a strictly ascending batch of five-byte keys (INT/DATE's normal equality form).
-   * Complete unsigned payloads prove order; exactly one byte boundary check joins prior keys.
-   * All validation precedes mutation. Other layouts, duplicates or disorder use ordinary add.
+   * Validates a strictly ascending batch of five-byte (INT/DATE) or nine-byte (DOUBLE/BIGINT/TIMESTAMP)
+   * keys in normal equality form. Complete unsigned payloads prove order; exactly one byte boundary
+   * check joins prior keys. All validation precedes mutation. Other layouts, duplicates or disorder
+   * use ordinary add.
    */
   addOrderedBatch(
     bytes: Uint8Array,
@@ -432,21 +437,49 @@ export class KeyDelta implements OrderHost {
   ): boolean {
     if (!this._ascendingKeys || count === 0) return false;
     const first = offsets[0] ?? 0;
+    const width = (offsets[1] ?? 0) - first;
+    if (width !== 5 && width !== 9) return false;
     const tag = bytes[first];
-    let previous = -1;
-    for (let k = 0; k < count; k++) {
-      const start = offsets[k] ?? 0,
-        end = offsets[k + 1] ?? 0;
-      if (end - start !== 5 || start < 0 || end > bytes.length || bytes[start] !== tag)
-        return false;
-      const word =
-        (((bytes[start + 1] ?? 0) << 24) |
-          ((bytes[start + 2] ?? 0) << 16) |
-          ((bytes[start + 3] ?? 0) << 8) |
-          (bytes[start + 4] ?? 0)) >>>
-        0;
-      if (word <= previous) return false;
-      previous = word;
+    if (width === 5) {
+      let previous = -1;
+      for (let k = 0; k < count; k++) {
+        const start = offsets[k] ?? 0,
+          end = offsets[k + 1] ?? 0;
+        if (end - start !== 5 || start < 0 || end > bytes.length || bytes[start] !== tag)
+          return false;
+        const word =
+          (((bytes[start + 1] ?? 0) << 24) |
+            ((bytes[start + 2] ?? 0) << 16) |
+            ((bytes[start + 3] ?? 0) << 8) |
+            (bytes[start + 4] ?? 0)) >>>
+          0;
+        if (word <= previous) return false;
+        previous = word;
+      }
+    } else {
+      let prevHi = -1;
+      let prevLo = 0;
+      for (let k = 0; k < count; k++) {
+        const start = offsets[k] ?? 0,
+          end = offsets[k + 1] ?? 0;
+        if (end - start !== 9 || start < 0 || end > bytes.length || bytes[start] !== tag)
+          return false;
+        const hi =
+          (((bytes[start + 1] ?? 0) << 24) |
+            ((bytes[start + 2] ?? 0) << 16) |
+            ((bytes[start + 3] ?? 0) << 8) |
+            (bytes[start + 4] ?? 0)) >>>
+          0;
+        const lo =
+          (((bytes[start + 5] ?? 0) << 24) |
+            ((bytes[start + 6] ?? 0) << 16) |
+            ((bytes[start + 7] ?? 0) << 8) |
+            (bytes[start + 8] ?? 0)) >>>
+          0;
+        if (hi < prevHi || (hi === prevHi && lo <= prevLo)) return false;
+        prevHi = hi;
+        prevLo = lo;
+      }
     }
     if (
       this.keyCount > 0 &&
@@ -821,68 +854,96 @@ export class KeyDelta implements OrderHost {
       for (let slot = 0; slot < keyCount;) {
         yield* checkpoint(check);
         const limit = Math.min(slot + keySlice, keyCount);
-        slot = this.#emitSingles(order, slot, limit, bound, visit, keep, singles);
+        while (slot < limit) {
+          slot = this.#emitSingles(order, slot, limit, bound, visit, keep, singles);
+          if (slot >= limit) break;
+          const keySlot = order === null ? slot++ : (order[slot++] ?? 0);
+          const start = starts[keySlot] ?? 0;
+          const end = ends[keySlot] ?? 0;
+          const head = this._head[keySlot] ?? -1;
+          const second = head >= 0 ? (next[head] ?? -1) : -1;
+          if (second >= 0 && (next[second] ?? -1) < 0) {
+            const ok1 =
+              (seqs[head] ?? 0) <= bound &&
+              (keep === null || keep(rowIds[head] ?? 0, tombstones[head] === 1));
+            const ok2 =
+              (seqs[second] ?? 0) <= bound &&
+              (keep === null || keep(rowIds[second] ?? 0, tombstones[second] === 1));
+            if (ok1 || ok2) {
+              const kh = this.keyHash(keySlot);
+              const bh = this.keyBloomHash(keySlot);
+              if (ok1 && ok2) {
+                const firstFirst = compareEntries(head, second) <= 0;
+                const e1 = firstFirst ? head : second;
+                const e2 = firstFirst ? second : head;
+                visit(arena, start, end, rowIds[e1] ?? 0, tombstones[e1] === 1, kh, bh, false);
+                visit(arena, start, end, rowIds[e2] ?? 0, tombstones[e2] === 1, kh, bh, false);
+              } else {
+                const e = ok1 ? head : second;
+                visit(arena, start, end, rowIds[e] ?? 0, tombstones[e] === 1, kh, bh, false);
+              }
+            }
+            continue;
+          }
+          if (scratch.length === 0) {
+            this.#reserve(16 * 4, workspace);
+            workspaceBytes += 16 * 4;
+            scratch = new Int32Array(16);
+          }
+          let count = 0;
+          let walked = 0;
+          let forward = true;
+          let reverse = true;
+          for (let entry = head; entry >= 0; entry = next[entry] ?? -1) {
+            if ((walked++ & 127) === 0) yield* checkpoint(check);
+            if ((seqs[entry] ?? 0) > bound) continue;
+            const rowId = rowIds[entry] ?? 0;
+            const tombstone = tombstones[entry] === 1;
+            if (keep !== null && !keep(rowId, tombstone)) continue;
+            if (count >= scratch.length) {
+              const bytes = scratch.byteLength * 2;
+              this.#reserve(bytes, workspace);
+              workspaceBytes += bytes;
+              const prior = scratch;
+              const grown: Int32Array = new Int32Array(scratch.length * 2);
+              grown.set(prior);
+              scratch = grown;
+              this.#free(prior.byteLength, workspace);
+              workspaceBytes -= prior.byteLength;
+            }
+            if (count > 0) {
+              const comparison = compareEntries(scratch[count - 1] ?? 0, entry);
+              forward &&= comparison <= 0;
+              reverse &&= comparison >= 0;
+            }
+            scratch[count++] = entry;
+          }
+          if (!forward && !reverse) yield* sortIndices(scratch, count, compareEntries, check);
+          for (let from = 0; from < count; from += 128) {
+            yield* checkpoint(check);
+            emitEntries(
+              scratch,
+              from,
+              Math.min(from + 128, count),
+              reverse,
+              count,
+              rowIds,
+              tombstones,
+              arena,
+              start,
+              end,
+              this.keyHash(keySlot),
+              this.keyBloomHash(keySlot),
+              visit,
+            );
+            if (from + 128 < count) {
+              const drained = visit.flush?.();
+              if (drained instanceof Promise) yield drained;
+            }
+          }
+        }
         const drained = visit.flush?.();
         if (drained instanceof Promise) yield drained;
-        if (slot === limit) continue;
-        const keySlot = order === null ? slot++ : (order[slot++] ?? 0);
-        const start = starts[keySlot] ?? 0;
-        const end = ends[keySlot] ?? 0;
-        const head = this._head[keySlot] ?? -1;
-        if (scratch.length === 0) {
-          this.#reserve(16 * 4, workspace);
-          workspaceBytes += 16 * 4;
-          scratch = new Int32Array(16);
-        }
-        let count = 0;
-        let walked = 0;
-        let forward = true;
-        let reverse = true;
-        for (let entry = head; entry >= 0; entry = next[entry] ?? -1) {
-          if ((walked++ & 127) === 0) yield* checkpoint(check);
-          if ((seqs[entry] ?? 0) > bound) continue;
-          const rowId = rowIds[entry] ?? 0;
-          const tombstone = tombstones[entry] === 1;
-          if (keep !== null && !keep(rowId, tombstone)) continue;
-          if (count >= scratch.length) {
-            const bytes = scratch.byteLength * 2;
-            this.#reserve(bytes, workspace);
-            workspaceBytes += bytes;
-            const prior = scratch;
-            const grown: Int32Array = new Int32Array(scratch.length * 2);
-            grown.set(prior);
-            scratch = grown;
-            this.#free(prior.byteLength, workspace);
-            workspaceBytes -= prior.byteLength;
-          }
-          if (count > 0) {
-            const comparison = compareEntries(scratch[count - 1] ?? 0, entry);
-            forward &&= comparison <= 0;
-            reverse &&= comparison >= 0;
-          }
-          scratch[count++] = entry;
-        }
-        if (!forward && !reverse) yield* sortIndices(scratch, count, compareEntries, check);
-        for (let from = 0; from < count; from += 128) {
-          yield* checkpoint(check);
-          emitEntries(
-            scratch,
-            from,
-            Math.min(from + 128, count),
-            reverse,
-            count,
-            rowIds,
-            tombstones,
-            arena,
-            start,
-            end,
-            this.keyHash(keySlot),
-            this.keyBloomHash(keySlot),
-            visit,
-          );
-          const drained = visit.flush?.();
-          if (drained instanceof Promise) yield drained;
-        }
       }
     } finally {
       this.#free(workspaceBytes, workspace);

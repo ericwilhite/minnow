@@ -348,6 +348,64 @@ export class OrderedEntries {
     if (this.#capacity) this.host.orderFree(ORDER_HEADER_BYTES + this.#capacity * 4);
     this.#capacity = capacity;
   }
+  #lastLeaf = -1;
+
+  /** Binary search within one leaf `leafIdx` for first entry >= `entry`. */
+  #leafSeekEntry(leafIdx: number, entry: number): number {
+    const id = this.#id(leafIdx),
+      slab = this.#slab(id),
+      base = this.#base(id),
+      host = this.host;
+    let a = 0,
+      b = slab[base] ?? 0;
+    while (a < b) {
+      const m = (a + b) >>> 1;
+      if (host.orderCompare(slab[base + 1 + m] ?? 0, entry) < 0) a = m + 1;
+      else b = m;
+    }
+    return leafIdx * LEAF + a;
+  }
+
+  /** First entry in `#tail` >= `entry`, using `#lastLeaf` locality hint without closure allocation. */
+  #tailSeekEntry(entry: number): number {
+    const count = this.#count;
+    if (count === 0) return 0;
+    const host = this.host;
+    const hint = this.#lastLeaf;
+    if (hint >= 0 && hint < count) {
+      const id = this.#id(hint),
+        slab = this.#slab(id),
+        base = this.#base(id),
+        last = slab[base + (slab[base] ?? 0)] ?? 0;
+      if (host.orderCompare(last, entry) >= 0) {
+        if (hint === 0) return this.#leafSeekEntry(0, entry);
+        const prevId = this.#id(hint - 1),
+          prevSlab = this.#slab(prevId),
+          prevBase = this.#base(prevId),
+          prevLast = prevSlab[prevBase + (prevSlab[prevBase] ?? 0)] ?? 0;
+        if (host.orderCompare(prevLast, entry) < 0) return this.#leafSeekEntry(hint, entry);
+      } else if (hint + 1 < count) {
+        const nextId = this.#id(hint + 1),
+          nextSlab = this.#slab(nextId),
+          nextBase = this.#base(nextId),
+          nextLast = nextSlab[nextBase + (nextSlab[nextBase] ?? 0)] ?? 0;
+        if (host.orderCompare(nextLast, entry) >= 0) return this.#leafSeekEntry(hint + 1, entry);
+      }
+    }
+    let lo = 0,
+      hi = count;
+    while (lo < hi) {
+      const m = (lo + hi) >>> 1,
+        id = this.#id(m),
+        slab = this.#slab(id),
+        base = this.#base(id);
+      if (host.orderCompare(slab[base + (slab[base] ?? 0)] ?? 0, entry) < 0) lo = m + 1;
+      else hi = m;
+    }
+    if (lo === count) return lo * LEAF;
+    return this.#leafSeekEntry(lo, entry);
+  }
+
   /** First entry for which cmp(entry) >= 0; sentinel after the last leaf at EOF. */
   #tailSeek(cmp: (entry: number) => number): number {
     let lo = 0,
@@ -486,8 +544,8 @@ export class OrderedEntries {
       position =
         afterLast || this.host.orderCompare(slab[base + count] ?? 0, entry) < 0
           ? (this.#count - 1) * LEAF + count
-          : this.#tailSeek((e) => this.host.orderCompare(e, entry));
-    } else position = this.#tailSeek((e) => this.host.orderCompare(e, entry));
+          : this.#tailSeekEntry(entry);
+    } else position = 0;
     let i = Math.floor(position / LEAF),
       at = position % LEAF;
     if (i === this.#count) {
@@ -532,12 +590,14 @@ export class OrderedEntries {
         slab = rightSlab;
         base = rightBase;
         at -= LEAF / 2;
+        i++;
       }
     }
     const count = slab[base] ?? 0;
     slab.copyWithin(base + 2 + at, base + 1 + at, base + 1 + count);
     slab[base + 1 + at] = entry;
     slab[base] = count + 1;
+    this.#lastLeaf = i;
     this.version++;
   }
   remove(entry: number): void {
@@ -548,7 +608,7 @@ export class OrderedEntries {
       this.version++;
       return;
     }
-    const position = this.#tailSeek((e) => this.host.orderCompare(e, entry));
+    const position = this.#tailSeekEntry(entry);
     if (this.#tailAt(position) !== entry) throw new TypeError("Ordered delta entry is missing");
     const i = Math.floor(position / LEAF),
       at = position % LEAF,
@@ -562,6 +622,9 @@ export class OrderedEntries {
       this.#order.copyWithin(i, i + 1, this.#count);
       this.#count--;
       this.#freeLeaf(id);
+      this.#lastLeaf = -1;
+    } else {
+      this.#lastLeaf = i;
     }
     this.version++;
   }

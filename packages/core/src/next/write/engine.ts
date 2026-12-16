@@ -249,7 +249,7 @@ import {
   COMMIT_BUFFER_OVERHEAD,
 } from "./commit-buffers.js";
 import { ByteWindow } from "./window.js";
-import { sortDeleteOrder, streamBody } from "./stream-body.js";
+import { prepareStreamPlan, sortDeleteOrder, streamBody } from "./stream-body.js";
 import { MemtableMemoryError } from "./bytes.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { ByteWriter } from "./bytes.js";
@@ -6396,23 +6396,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let orderBytes: Uint8Array | null = null;
     let loan: Loan | null = null;
     try {
+      const plan = await prepareStreamPlan(tx, staged, () => this.#check());
       let deletes = 0;
       let unordered = false;
-      let previousRow = -Infinity;
-      // Deletes a later TRUNCATE in this transaction discarded are not in the body.
-      const discarded = tx.discardedByTruncate();
-      for (let k = 0; k < tx.undo.length; k++) {
-        if ((k & 1023) === 0) {
-          this.#check();
-          if (taskClock.due()) await yieldTask();
+      for (const effect of plan.effects) {
+        if (effect.kind === "deletes") {
+          deletes += effect.count;
+          if (!effect.ordered) unordered = true;
         }
-        const entry = need(tx.undo[k]);
-        if ((entry.kind === "memDelete" || entry.kind === "groupDelete") && !discarded(k)) {
-          deletes++;
-          unordered ||= entry.rowId < previousRow;
-          previousRow = entry.rowId;
-        }
-        if (entry.kind === "catalog") previousRow = -Infinity;
       }
       let order: Int32Array | undefined;
       if (
@@ -6425,10 +6416,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#check();
         orderBytes = this.#commitBuffers.create(deletes * 4);
         order = new Int32Array(orderBytes.buffer);
-        await sortDeleteOrder(tx, staged, order, () => this.#check());
+        await sortDeleteOrder(tx, staged, order, () => this.#check(), plan);
       }
       const counter = new ByteWindow(scratch.subarray(0, 0), 0, scratch);
-      const effectCount = await streamBody(tx, request, staged, counter, () => this.#check());
+      const effectCount = await streamBody(
+        tx,
+        request,
+        staged,
+        counter,
+        () => this.#check(),
+        undefined,
+        plan,
+      );
       if (effectCount === 0) {
         this.release(tx);
         this.#afterAppend();
@@ -6446,6 +6445,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             new ByteWindow(body, offset, scratch),
             () => this.#check(),
             order,
+            plan,
           );
         },
         tx.ftsEffect === null ? undefined : (last) => this.#sealFtsClaim(tx, last),
