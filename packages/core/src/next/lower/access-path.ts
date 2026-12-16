@@ -44,9 +44,9 @@ export const INDEX_RANGE_MAX_FRACTION = 0.05;
 export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.005;
 /**
  * Static probe-count ceiling relative to table rows for literal `= ANY(array)` plans
- * (~75 µs/probe vs ~0.15 µs/row columnar scan; parameterized arrays use the same runtime gate).
+ * (~75 µs/probe vs ~0.04–0.09 µs/row lazy-column scan; parameterized arrays use the same runtime gate).
  */
-const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 600;
+const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 1800;
 
 const DEFAULT_EQ_SEL = 0.005;
 const DEFAULT_INEQ_SEL = 1 / 3;

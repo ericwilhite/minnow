@@ -24,5 +24,6 @@ export {
   LIVE_UNACKED_DROP_MS,
 } from "../../live/constants.js";
 export type { LiveDelivery, LiveHandle } from "../../live/runtime.js";
+// eslint-disable-next-line @typescript-eslint/no-deprecated -- Re-exported for compatibility until removal.
 export type { LiveQuery } from "../api.js";
 export { MemoryAdmissionError } from "../../memory-values.js";

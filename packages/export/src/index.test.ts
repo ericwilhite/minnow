@@ -306,4 +306,29 @@ describe("streaming exports", () => {
     );
     expect(await text(streamCsv(nanArraySource, "SELECT"))).toBe('arr\r\n"[1,""NaN""]"\r\n');
   });
+
+  it("rejects invalid dates in CSV and changing cursor columns in NDJSON", async () => {
+    const badDateSource: QueryCursorSource = {
+      cursor() {
+        return (async function* () {
+          yield fakeFrame(["d"], [[new Date(Number.NaN)]]);
+          return undefined;
+        })() as AsyncIterableIterator<ExportCursorFrame>;
+      },
+    };
+    await expect(text(streamCsv(badDateSource, "SELECT"))).rejects.toThrow("invalid Date");
+
+    const driftingSource: QueryCursorSource = {
+      cursor() {
+        return (async function* () {
+          yield fakeFrame(["a"], [[1]]);
+          yield fakeFrame(["b"], [[2]]);
+          return undefined;
+        })() as AsyncIterableIterator<ExportCursorFrame>;
+      },
+    };
+    await expect(text(streamNdjson(driftingSource, "SELECT"))).rejects.toThrow(
+      "Query cursor columns changed",
+    );
+  });
 });

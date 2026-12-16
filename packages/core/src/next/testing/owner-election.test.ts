@@ -985,7 +985,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     };
     const client = new ProtocolClient();
     const first = fake();
-    await client.connect(first as unknown as MessagePort);
+    await client.connect(first);
     const begin = client.begin(1);
     const beginSeq = sent.at(-1)?.seq as number;
     first.onmessage?.({
@@ -1012,7 +1012,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     const commit = client.commit(1);
     const commitSeq = sent.at(-1)?.seq as number;
     sent.length = 0;
-    await client.reconnect(fake() as unknown as MessagePort);
+    await client.reconnect(fake());
     // Both are resent, in send order, and neither may run on the new owner: its ledger answers.
     const resent = sent.filter((message) => message.retry === true);
     expect(resent.map((message) => [message.seq, message.resendable])).toEqual([

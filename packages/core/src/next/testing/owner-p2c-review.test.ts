@@ -245,7 +245,7 @@ describe("finding 4: close() discards pending releases", () => {
       },
     };
     const client = new ProtocolClient();
-    await client.connect(port as unknown as MessagePort);
+    await client.connect(port);
     const query = client.query("SELECT 1");
     const seq = sent.at(-1)?.seq as number;
     port.onmessage?.({

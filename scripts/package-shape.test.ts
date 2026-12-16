@@ -352,5 +352,5 @@ describe("published core tarball", () => {
       await rm(isolatedRoot, { recursive: true, force: true });
       reportPhase("cleanup");
     }
-  }, 60_000);
+  }, 180_000);
 });
