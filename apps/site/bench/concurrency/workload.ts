@@ -47,7 +47,7 @@ function isRetryableFailoverError(error: unknown): {
     return { retryable: false, effect: "unknown" };
   }
   const name = "name" in error ? String(error.name) : "";
-  const message = "message" in error ? String(error.message) : "";
+  const code = "code" in error ? String(error.code) : "";
   const effect =
     "effect" in error && (error.effect === "none" || error.effect === "unknown")
       ? error.effect
@@ -57,7 +57,10 @@ function isRetryableFailoverError(error: unknown): {
     name === "OutcomeUnknownError" ||
     name === "OwnerUnreachableError" ||
     name === "OwnerUnresponsiveError" ||
-    /session lost|owner|reconnect/i.test(message)
+    code === "MINNOW_SESSION_LOST" ||
+    code === "MINNOW_OUTCOME_UNKNOWN" ||
+    code === "MINNOW_OWNER_UNREACHABLE" ||
+    code === "MINNOW_OWNER_UNRESPONSIVE"
   ) {
     return { retryable: true, effect };
   }
@@ -84,7 +87,7 @@ export async function executeAtomicTransfer(
   let toId =
     ((base + 1 + (base % Math.max(1, params.accountsCount - 1))) % params.accountsCount) + 1;
   if (toId === fromId) toId = (fromId % params.accountsCount) + 1;
-  const committedAtMs = Math.round(sharedWallNowMs());
+  let committedAtMs = Math.round(sharedWallNowMs());
 
   try {
     await client.transaction(async (tx) => {
@@ -114,6 +117,9 @@ export async function executeAtomicTransfer(
         "UPDATE accounts SET balance = balance + $1, version = version + 1 WHERE account_id = $2",
         [params.amount, toId],
       );
+      // Stamp right before the final INSERT + COMMIT so propagation latency excludes lock wait,
+      // balance reads, and the two account UPDATEs.
+      committedAtMs = Math.round(sharedWallNowMs());
       await tx.execute(
         "INSERT INTO transfers (transfer_id, tab_id, seq, from_id, to_id, amount, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         [transferId, params.tabId, params.seq, fromId, toId, params.amount, committedAtMs],
@@ -181,7 +187,7 @@ export interface RunPeerWorkloadOptions {
     retries: number;
     liveUpdates: number;
   }) => void;
-  onPostCrashCommit?: (atMs: number) => void;
+  onPostCrashCommit?: (commitStartedWallMs: number, commitFinishedWallMs: number) => void;
 }
 
 export async function runPeerWorkload(options: RunPeerWorkloadOptions): Promise<TabRunReport> {
@@ -255,6 +261,7 @@ export async function runPeerWorkload(options: RunPeerWorkloadOptions): Promise<
   const writerLoop = async (workerIndex: number): Promise<void> => {
     while (running()) {
       const seq = ++nextSeq;
+      const attemptStartedWallMs = sharedWallNowMs();
       try {
         const res = await executeAtomicTransfer(options.client, {
           tabId: options.tabId,
@@ -268,7 +275,7 @@ export async function runPeerWorkload(options: RunPeerWorkloadOptions): Promise<
           commits += 1;
           commitLatenciesMs.push(res.latencyMs);
           committedTransfers.push(res.record);
-          options.onPostCrashCommit?.(sharedWallNowMs());
+          options.onPostCrashCommit?.(attemptStartedWallMs, sharedWallNowMs());
         } else {
           retries += 1;
         }

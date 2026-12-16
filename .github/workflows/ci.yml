@@ -1,5 +1,5 @@
-# Two lanes with automatic escalation so a PR cannot pass a relaxed gate and then fail on main
-# or during release.
+# Two lanes with automatic escalation so release, infrastructure, and merge-queue candidates run
+# the full main gate, while ordinary PRs keep fast feedback with full whole-repo static parity.
 #
 # - Every pull request runs the EXACT same whole-repo static checks as main (`version:check`,
 #   whole-repo `format`, clean `typecheck`, whole-repo `lint`, `site:build`, `api:check:built`,

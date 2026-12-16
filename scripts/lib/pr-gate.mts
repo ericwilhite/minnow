@@ -38,12 +38,19 @@ const PUBLISHABLE_MANIFEST = /^packages\/[^/]+\/package\.json$/u;
 
 const FULL_CI_INFRA_PATTERNS: readonly RegExp[] = [
   /^\.github\/(workflows|actions)\//u,
+  /^\.githooks\//u,
+  /^pnpm-lock\.yaml$/u,
+  /^pnpm-workspace\.yaml$/u,
+  /^package\.json$/u,
   /^vitest[^/]*\.config\.ts$/u,
   /^playwright[^/]*\.config\./u,
+  /^playwright\.shared\.mjs$/u,
   /^eslint\.config\./u,
-  /^tsconfig[^/]*\.json$/u,
+  /(?:^|\/)tsconfig[^/]*\.json$/u,
+  /^scripts\/ci-install\.sh$/u,
   /^scripts\/(version|publish-packages|release-preflight|consumer-smoke|fast-check|pr-gate|check-package-coverage)\.mts$/u,
-  /^scripts\/prepare-package\.mjs$/u,
+  /^scripts\/(prepare-package|strip-dist-comments|test-parts|test-shards|check-parts)\.m?js$/u,
+  /^scripts\/(test-parts|test-shards|check-parts|browser-gate)\.mts$/u,
   /^scripts\/lib\/(release|pr-gate|affected-tests|r6-acceptance|browser-gate)\.mts$/u,
 ];
 

@@ -22,8 +22,7 @@ on:
 # workflow, and `id-token: write` is what lets it prove it is this workflow. The same token signs
 # the provenance attestation on each published version. `contents: write` is for the tags.
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 # Two runs publishing at once would race for the same version.
 concurrency: release
@@ -149,6 +148,9 @@ jobs:
     name: Publish new versions to npm
     needs: [detect, conformance, browser-conformance]
     if: needs.detect.outputs.has_pending == 'true'
+    permissions:
+      contents: write
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:

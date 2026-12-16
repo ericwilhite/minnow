@@ -125,8 +125,11 @@ export function ConcurrencyDemo() {
     await Promise.all([...unique].map((handle) => handle.close().catch(() => undefined)));
   }, []);
 
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       void teardown();
     };
   }, [teardown]);
@@ -141,6 +144,7 @@ export function ConcurrencyDemo() {
 
     try {
       await teardown();
+      if (!mountedRef.current) return;
 
       const makeClient = (id: ClientInfo["id"]) =>
         connectTrackedMinnowClient({
@@ -156,7 +160,15 @@ export function ConcurrencyDemo() {
         });
 
       const writerA = await makeClient("writer-a");
+      if (!mountedRef.current) {
+        await writerA.close().catch(() => undefined);
+        return;
+      }
       await writerA.client.ready();
+      if (!mountedRef.current) {
+        await writerA.close().catch(() => undefined);
+        return;
+      }
       const brokerActive = writerA.usesBroker;
       setUsesBroker(brokerActive);
 
@@ -164,6 +176,14 @@ export function ConcurrencyDemo() {
       let reader: TrackedMinnowClient;
       if (brokerActive) {
         [writerB, reader] = await Promise.all([makeClient("writer-b"), makeClient("reader")]);
+        if (!mountedRef.current) {
+          await Promise.all([
+            writerA.close().catch(() => undefined),
+            writerB.close().catch(() => undefined),
+            reader.close().catch(() => undefined),
+          ]);
+          return;
+        }
         await Promise.all([writerB.client.ready(), reader.client.ready()]);
       } else {
         // Without SharedWorker, share one worker client across the three logical roles.
@@ -171,6 +191,12 @@ export function ConcurrencyDemo() {
         reader = writerA;
         updateClientMeta("writer-b", { status: "ready", hostingOwner: false, ownerBoots: 0 });
         updateClientMeta("reader", { status: "ready", hostingOwner: false, ownerBoots: 0 });
+      }
+      if (!mountedRef.current) {
+        await Promise.all(
+          [...new Set([writerA, writerB, reader])].map((h) => h.close().catch(() => undefined)),
+        );
+        return;
       }
 
       handlesRef.current = { writerA, writerB, reader };
@@ -330,34 +356,41 @@ export function ConcurrencyDemo() {
       );
 
       let debitApplied!: () => void;
-      const debitReady = new Promise<void>((resolve) => {
+      let debitFailed!: (error: unknown) => void;
+      const debitReady = new Promise<void>((resolve, reject) => {
         debitApplied = resolve;
+        debitFailed = reject;
       });
 
-      const txPromise = writerA.client.transaction(async (tx) => {
-        await tx.execute(
-          "UPDATE accounts SET balance = balance - 250, version = version + 1 WHERE account_id = 1",
-        );
-        const inside = await tx.query<{ balance: number }>(
-          "SELECT balance FROM accounts WHERE account_id = 1",
-        );
-        aliceDuringTx = numericCell(inside.rows()[0]?.balance);
-        debitApplied();
-        await new Promise((resolve) => setTimeout(resolve, 450));
-        await tx.execute(
-          "UPDATE accounts SET balance = balance + 250, version = version + 1 WHERE account_id = 2",
-        );
-        seqRef.current.a += 1;
-        await tx.execute(
-          "INSERT INTO transfers (transfer_id, tab_id, seq, from_id, to_id, amount, created_at) VALUES ($1, $2, $3, 1, 2, 250, $4)",
-          [
-            `demo-tx:${String(seqRef.current.a)}`,
-            "demo-a",
-            seqRef.current.a,
-            Math.round(sharedWallNowMs()),
-          ],
-        );
-      });
+      const txPromise = writerA.client
+        .transaction(async (tx) => {
+          await tx.execute(
+            "UPDATE accounts SET balance = balance - 250, version = version + 1 WHERE account_id = 1",
+          );
+          const inside = await tx.query<{ balance: number }>(
+            "SELECT balance FROM accounts WHERE account_id = 1",
+          );
+          aliceDuringTx = numericCell(inside.rows()[0]?.balance);
+          debitApplied();
+          await new Promise((resolve) => setTimeout(resolve, 450));
+          await tx.execute(
+            "UPDATE accounts SET balance = balance + 250, version = version + 1 WHERE account_id = 2",
+          );
+          seqRef.current.a += 1;
+          await tx.execute(
+            "INSERT INTO transfers (transfer_id, tab_id, seq, from_id, to_id, amount, created_at) VALUES ($1, $2, $3, 1, 2, 250, $4)",
+            [
+              `demo-tx:${String(seqRef.current.a)}`,
+              "demo-a",
+              seqRef.current.a,
+              Math.round(sharedWallNowMs()),
+            ],
+          );
+        })
+        .catch((error: unknown) => {
+          debitFailed(error);
+          throw error;
+        });
 
       await debitReady;
       const t0 = performance.now();
@@ -436,7 +469,9 @@ export function ConcurrencyDemo() {
       const survived = afterCount >= beforeCount + 1 && total === EXPECTED_TOTAL;
       appendLog(
         survived ? "ok" : "warn",
-        `Failover complete in ${formatMs(recoveryMs)}: new owner elected, WAL replayed, ${String(afterCount)} transfers intact (0 lost), balance $${total.toLocaleString("en-US")}.`,
+        survived
+          ? `Failover complete in ${formatMs(recoveryMs)}: new owner elected, WAL replayed, ${String(afterCount)} transfers intact (0 lost), balance $${total.toLocaleString("en-US")}.`
+          : `Failover check warning after ${formatMs(recoveryMs)}: expected at least ${String(beforeCount + 1)} transfers and $${EXPECTED_TOTAL.toLocaleString("en-US")}, observed ${String(afterCount)} transfers and $${total.toLocaleString("en-US")}.`,
       );
     } catch (error) {
       appendLog(

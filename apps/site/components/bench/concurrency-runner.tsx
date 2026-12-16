@@ -186,6 +186,13 @@ function CompanionTabRunner({ sessionId }: { sessionId: string }) {
       }
 
       if (msg.type === "prepare") {
+        // Ignore runs where this companion tab was opened after Run was pressed and not invited.
+        if (
+          msg.config.participantTabIds !== undefined &&
+          !msg.config.participantTabIds.includes(tabId)
+        ) {
+          return;
+        }
         void (async () => {
           stopFlagRef.current = false;
           activeConfigRef.current = msg.config;
@@ -514,13 +521,21 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
           };
           pendingFailoverRef.current = eventRecord;
           failoversRef.current.push(eventRecord);
+        } else {
+          // Anchor failover timing to the confirmed worker termination timestamp on the host tab.
+          pendingFailoverRef.current.triggeredAtMs = msg.crashedAtMs;
+          pendingFailoverRef.current.crashedHostLabel = msg.crashedLabel;
         }
         return;
       }
 
       if (msg.type === "report") {
         const collector = reportCollectorRef.current;
-        if (collector !== null && collector.runId === msg.runId) {
+        if (
+          collector !== null &&
+          collector.runId === msg.runId &&
+          collector.expectedTabIds.has(msg.report.tabId)
+        ) {
           collector.reports.set(msg.report.tabId, msg.report);
           if (collector.reports.size >= collector.expectedTabIds.size) {
             collector.onAllReceived?.();
@@ -542,16 +557,31 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
     };
   }, [running, sessionId, tabId]);
 
-  const markFailoverRecovered = useCallback((atMs: number, fallbackLabel: string) => {
-    const pending = pendingFailoverRef.current;
-    if (pending === null) return;
-    if (atMs < pending.triggeredAtMs) return;
-    const ownerEntry = activeHandlesRef.current.find((h) => h.tracked.isHostingOwner());
-    pending.recoveredAtMs = atMs;
-    pending.recoveryMs = Math.max(0, atMs - pending.triggeredAtMs);
-    pending.recoveredByLabel = ownerEntry?.label ?? fallbackLabel;
-    pendingFailoverRef.current = null;
+  useEffect(() => {
+    return () => {
+      stopFlagRef.current = true;
+      for (const entry of activeHandlesRef.current) {
+        void entry.tracked.close().catch(() => undefined);
+      }
+      activeHandlesRef.current = [];
+    };
   }, []);
+
+  const markFailoverRecovered = useCallback(
+    (commitStartedWallMs: number, commitFinishedWallMs: number, fallbackLabel: string) => {
+      const pending = pendingFailoverRef.current;
+      if (pending === null) return;
+      // Only count commits that started after the confirmed kill timestamp so pre-kill in-flight
+      // replies from the old owner cannot falsely close failover recovery in ~1 ms.
+      if (commitStartedWallMs < pending.triggeredAtMs) return;
+      const ownerEntry = activeHandlesRef.current.find((h) => h.tracked.isHostingOwner());
+      pending.recoveredAtMs = commitFinishedWallMs;
+      pending.recoveryMs = Math.max(0, commitFinishedWallMs - pending.triggeredAtMs);
+      pending.recoveredByLabel = ownerEntry?.label ?? fallbackLabel;
+      pendingFailoverRef.current = null;
+    },
+    [],
+  );
 
   const triggerOwnerCrash = useCallback(() => {
     const runId = activeRunIdRef.current;
@@ -563,8 +593,9 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
     if (localHost !== undefined) {
       const killed = localHost.tracked.terminateActiveOwnerWorker();
       if (killed) {
+        const killedAtMs = sharedWallNowMs();
         const record: FailoverEvent = {
-          triggeredAtMs: now,
+          triggeredAtMs: killedAtMs,
           recoveredAtMs: null,
           recoveryMs: null,
           crashedHostLabel: localHost.label,
@@ -579,18 +610,13 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
       }
     }
 
-    // Otherwise broadcast crash request to companion tabs (one of them hosts the owner).
+    // Otherwise broadcast crash request only if a connected companion tab hosts the owner.
     const peerHost = peers.find((peer) => peer.hostingOwner);
-    const record: FailoverEvent = {
-      triggeredAtMs: now,
-      recoveredAtMs: null,
-      recoveryMs: null,
-      crashedHostLabel: peerHost?.label ?? "Remote owner tab",
-      recoveredByLabel: null,
-    };
-    pendingFailoverRef.current = record;
-    failoversRef.current.push(record);
-    setStatusMessage(`Sending abrupt owner-crash signal to ${record.crashedHostLabel}…`);
+    if (peerHost === undefined) {
+      setStatusMessage("No active owner worker currently hosted to terminate.");
+      return;
+    }
+    setStatusMessage(`Sending abrupt owner-crash signal to ${peerHost.label}…`);
     channelRef.current?.postMessage({
       type: "crash-owner",
       runId,
@@ -627,6 +653,7 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
   }, []);
 
   const runBenchmark = useCallback(async () => {
+    if (activeRunIdRef.current !== null) return;
     setRunning(true);
     setErrorMessage(null);
     setSummary(null);
@@ -732,8 +759,8 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
               onTelemetry: (snap) => {
                 telemetryMap.set(entry.id, snap);
               },
-              onPostCrashCommit: (atMs) => {
-                markFailoverRecovered(atMs, entry.label);
+              onPostCrashCommit: (startedAtMs, finishedAtMs) => {
+                markFailoverRecovered(startedAtMs, finishedAtMs, entry.label);
               },
             }),
           ),
@@ -776,6 +803,7 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
           durationMs,
           writersPerTab,
           readersPerTab,
+          participantTabIds: activePeers.map((p) => p.tabId),
         };
 
         setStatusMessage(
@@ -889,8 +917,8 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
           onTelemetry: (snap) => {
             Object.assign(controllerTelemetry, snap);
           },
-          onPostCrashCommit: (atMs) => {
-            markFailoverRecovered(atMs, controllerLabel);
+          onPostCrashCommit: (startedAtMs, finishedAtMs) => {
+            markFailoverRecovered(startedAtMs, finishedAtMs, controllerLabel);
           },
         });
 

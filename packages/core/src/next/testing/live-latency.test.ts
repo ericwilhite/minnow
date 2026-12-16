@@ -107,6 +107,7 @@ describe("live query scheduling latency and unkeyed suppression", () => {
           );
         });
         expect(notifications).toBe(notificationsAfterInit);
+        expect(store.getSnapshot()).toBe(initialSnap);
         expect(store.getSnapshot().rows).toBe(initialSnap.rows);
 
         // Updating `label` changes projected rows and notifies once.

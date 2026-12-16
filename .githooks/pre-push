@@ -29,23 +29,30 @@ if [ ! -t 0 ]; then
   done
 fi
 
+is_release=0
+gate_json=$(pnpm exec vite-node scripts/pr-gate.mts --json)
+if printf '%s' "$gate_json" | grep -q '"releasePr":true'; then
+  is_release=1
+fi
+
 if [ "${MINNOW_PRE_PUSH:-}" = full ]; then
   printf 'pre-push: running pnpm run check\n'
   pnpm run check
+  if [ "$is_release" -eq 1 ]; then
+    printf 'pre-push: release change detected — running release preflight\n'
+    pnpm run release:preflight -- --built --skip-consumer
+  fi
   exit 0
 fi
 
 if [ "$pushing_main" -eq 1 ] && [ "${MINNOW_PRE_PUSH:-}" != fast ]; then
   printf 'pre-push: pushing directly to main — running pnpm run check (MINNOW_PRE_PUSH=fast to override)\n'
   pnpm run check
-  exit 0
-fi
-
-is_release=0
-if gate_json=$(pnpm exec vite-node scripts/pr-gate.mts --json 2>/dev/null); then
-  if printf '%s' "$gate_json" | grep -q '"releasePr":true'; then
-    is_release=1
+  if [ "$is_release" -eq 1 ]; then
+    printf 'pre-push: release change detected on main — running release preflight\n'
+    pnpm run release:preflight -- --built --skip-consumer
   fi
+  exit 0
 fi
 
 if [ "$is_release" -eq 1 ]; then

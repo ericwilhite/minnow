@@ -170,4 +170,42 @@ describe("concurrency benchmark protocol & invariants", () => {
     expect(summary.retryRatePct).toBeCloseTo(2, 3);
     expect(summary.failovers[0]?.recoveryMs).toBe(120);
   });
+
+  it("fails verification when non-retryable errors occurred, zero commits ran, or unexpected rows exist", () => {
+    const withErrors = verifyLedgerIntegrity({
+      expectedTotalBalance: 80_000,
+      observedTotalBalance: 80_000,
+      reports: [makeReport({ errors: 2 })],
+      storedTransfers: [
+        { transferId: "tab-1:1", tabId: "tab-1", seq: 1 },
+        { transferId: "tab-1:2", tabId: "tab-1", seq: 2 },
+      ],
+      storageCheckOk: true,
+    });
+    expect(withErrors.passed).toBe(false);
+    expect(withErrors.nonRetryableErrors).toBe(2);
+
+    const zeroCommits = verifyLedgerIntegrity({
+      expectedTotalBalance: 80_000,
+      observedTotalBalance: 80_000,
+      reports: [makeReport({ commits: 0, committedTransfers: [] })],
+      storedTransfers: [],
+      storageCheckOk: true,
+    });
+    expect(zeroCommits.passed).toBe(false);
+
+    const extraRow = verifyLedgerIntegrity({
+      expectedTotalBalance: 80_000,
+      observedTotalBalance: 80_000,
+      reports: [makeReport()],
+      storedTransfers: [
+        { transferId: "tab-1:1", tabId: "tab-1", seq: 1 },
+        { transferId: "tab-1:2", tabId: "tab-1", seq: 2 },
+        { transferId: "uninvited:1", tabId: "uninvited", seq: 1 },
+      ],
+      storageCheckOk: true,
+    });
+    expect(extraRow.passed).toBe(false);
+    expect(extraRow.unexpectedExtraTransfers).toBe(1);
+  });
 });

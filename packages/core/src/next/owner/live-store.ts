@@ -520,7 +520,8 @@ export class NativeLiveStore<R extends object = Row> {
         retained = true;
         this.#state.ready(this.#details.rows, version, this.#details.reset, true);
       } else {
-        const previous = this.#state.getSnapshot().rows;
+        const previousSnap = this.#state.getSnapshot();
+        const previous = previousSnap.rows;
         const prevRowBytes = this.#unkeyedRowBytes;
         const len = rows.length;
         const ownedArr = new Array<R>(len);
@@ -544,8 +545,14 @@ export class NativeLiveStore<R extends object = Row> {
             nextRowsBytes += 40 + rb;
           }
         }
-        const owned = allSame && !delivery.reset ? previous : Object.freeze(ownedArr);
         if (!this.#current(token, signal)) return;
+        if (allSame && !delivery.reset && previousSnap.status === "ready") {
+          // Keep the committed snapshot, rows, and result strictly identical when projected rows
+          // did not change, so `getSnapshot()` never mutates silently without notifying listeners.
+          if (this.#current(token)) this.#settle();
+          return;
+        }
+        const owned = allSame && !delivery.reset ? previous : Object.freeze(ownedArr);
         install();
         this.#unkeyedRowsBytes = nextRowsBytes;
         this.#unkeyedRowBytes = nextRowBytes;

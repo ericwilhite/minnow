@@ -26,6 +26,8 @@ export interface ConcurrencyRunConfig {
   durationMs: number;
   writersPerTab: number;
   readersPerTab: number;
+  /** Explicit companion tab IDs invited to this run; uninvited late tabs ignore prepare/start. */
+  participantTabIds?: string[];
 }
 
 export interface CommittedTransferRecord {
@@ -74,6 +76,8 @@ export interface IntegrityVerification {
   distinctTransfers: number;
   missingCommitIds: string[];
   duplicateTransfers: number;
+  unexpectedExtraTransfers: number;
+  nonRetryableErrors: number;
   survivingClosedTabCommits: number;
   nonMonotonicPeers: string[];
   tornReads: number;
@@ -286,10 +290,14 @@ export function verifyLedgerIntegrity(input: {
   }
 
   const tornReads = input.reports.reduce((total, report) => total + report.tornReads, 0);
+  const nonRetryableErrors = input.reports.reduce((total, report) => total + report.errors, 0);
+  const hasCommits = expectedById.size > 0 || survivingClosedTabCommits > 0;
   const balanceConserved = input.observedTotalBalance === input.expectedTotalBalance;
   const storageCheckIssues = [...(input.storageCheckIssues ?? [])];
   const passed =
     balanceConserved &&
+    hasCommits &&
+    nonRetryableErrors === 0 &&
     missingCommitIds.length === 0 &&
     duplicateTransfers === 0 &&
     unexpectedExtraTransfers === 0 &&
@@ -307,6 +315,8 @@ export function verifyLedgerIntegrity(input: {
     distinctTransfers: storedIds.size,
     missingCommitIds,
     duplicateTransfers,
+    unexpectedExtraTransfers,
+    nonRetryableErrors,
     survivingClosedTabCommits,
     nonMonotonicPeers: [...nonMonotonicPeers],
     tornReads,

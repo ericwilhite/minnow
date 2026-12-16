@@ -63,7 +63,7 @@ Facts about this repository that are easy to get wrong:
   **working tree**, not the pushed commits: with several sessions sharing this tree, a red gate
   may come from another session's in-flight edits, not yours. `MINNOW_PRE_PUSH=full git push`
   runs the whole `pnpm run check` instead. Escape hatch: `git push --no-verify`, only when you know
-  why the gate is red. In CI, every pull request runs the full whole-repo static suite (matching `main`), targeted companion-package coverage / site browser / consumer checks when relevant, and automatically escalates to the full `main` gate (plus release preflight and conformance for release PRs) before merge; `gh workflow run CI --ref <branch>` runs the whole gate on any branch.
+  why the gate is red. In CI, every pull request runs the full whole-repo static suite (matching `main`) plus affected unit tests and targeted companion-package coverage / site browser / consumer checks when relevant; release PRs and CI/dependency/test-infra PRs (and `merge_group` candidates when Merge Queue is enabled) automatically escalate to the full `main` gate (plus release preflight and conformance for release PRs) before merge; `gh workflow run CI --ref <branch>` runs the whole gate on any branch.
 - **`scripts/` is type-checked by its own project, not `tsc -b`.** `scripts/tsconfig.json`
   (noEmit) covers `scripts/**` and the root vitest/playwright configs, and `pnpm run typecheck`
   runs it — plus `packages/core/browser` and `packages/core/browser-tests` — after the package

@@ -46,15 +46,16 @@ export default function BenchmarksPage() {
           The harness uses matching declared indexes and leaves query-planner and memory settings at
           their shipped defaults. SQLite runs PRAGMA optimize after loading; PGlite and DuckDB-Wasm
           run ANALYZE. Minnow uses gzip blocks with selectable durability (strict by default);
-          PGlite uses relaxed reads and strict writes; SQLite keeps its default durability (flushing
-          on <code>xSync</code>); DuckDB-Wasm (v1.32.0, vendored locally with zero CDN fetches and
-          extension autoloading disabled) opens an OPFS database file (<code>opfs://</code> in{" "}
-          <code>READ_WRITE</code> mode), runs <code>CHECKPOINT</code>, closes and reopens the file
-          in a fresh worker to verify non-zero OPFS bytes and surviving rows, and checkpoints every
-          timed write. Note that DuckDB-Wasm 1.32.0&rsquo;s OPFS worker leaves{" "}
-          <code>syncFile()</code> as a no-op, so writes are written through to the OPFS file and
-          flushed on close rather than synced per write. If a browser context cannot open an OPFS
-          file, DuckDB-Wasm reports itself unavailable rather than silently falling back to{" "}
+          PGlite flushes IDBFS strictly on writes (and on reads in strict mode, switching reads to
+          relaxed IDBFS only when relaxed durability is selected); SQLite keeps its default
+          durability (flushing on <code>xSync</code>); DuckDB-Wasm (v1.32.0, vendored locally with
+          zero CDN fetches and extension autoloading disabled) opens an OPFS database file (
+          <code>opfs://</code> in <code>READ_WRITE</code> mode), runs <code>CHECKPOINT</code>,
+          closes and reopens the file in a fresh worker to verify non-zero OPFS bytes and surviving
+          rows, and checkpoints every timed write. Note that DuckDB-Wasm 1.32.0&rsquo;s OPFS worker
+          leaves <code>syncFile()</code> as a no-op, so writes are written through to the OPFS file
+          and flushed on close rather than synced per write. If a browser context cannot open an
+          OPFS file, DuckDB-Wasm reports itself unavailable rather than silently falling back to{" "}
           <code>:memory:</code>. These storage costs differ, so the timings are not isolated
           executor costs. Each database persists to browser storage (OPFS or IndexedDB), named per
           engine above and reported exactly as the engine installed it once a run has finished. The

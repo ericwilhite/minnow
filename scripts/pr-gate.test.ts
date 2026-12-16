@@ -171,8 +171,17 @@ describe("planPrGate", () => {
   it("escalates CI/workflow/config PRs and full-ci labeled PRs to full CI without release conformance", () => {
     for (const file of [
       ".github/workflows/ci.yml",
+      ".githooks/pre-push",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml",
+      "package.json",
       "vitest.config.ts",
+      "playwright.shared.mjs",
       "eslint.config.js",
+      "packages/core/tsconfig.json",
+      "scripts/ci-install.sh",
+      "scripts/strip-dist-comments.mjs",
+      "scripts/test-parts.mjs",
       "scripts/version.mts",
     ]) {
       const plan = planPrGate({ changedFiles: [file], ...emptyReads });

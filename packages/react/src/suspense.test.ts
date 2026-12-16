@@ -492,3 +492,65 @@ it("supports class-based LiveExternalStore instances with prototype methods", as
     container.remove();
   }
 });
+
+it("routes a mounted useSuspenseLiveQuery closed-store rejection to ErrorBoundary without flashing fallback", async () => {
+  const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  let closed = false;
+  const listeners = new Set<() => void>();
+  const readySnapshot: Snapshot = { status: "ready", rows: [{ id: 1 }] };
+  const loadingSnapshot: Snapshot = { status: "loading", rows: [] };
+  const store: RefreshableLiveExternalStore<Snapshot> = {
+    getSnapshot: () => (closed ? loadingSnapshot : readySnapshot),
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    refresh: () => (closed ? Promise.reject(new Error("Live store is closed")) : Promise.resolve()),
+  };
+
+  let fallbackRenders = 0;
+  function Fallback(): ReactNode {
+    fallbackRenders += 1;
+    return createElement("span", null, "loading");
+  }
+  function View(): ReactNode {
+    const snapshot = useSuspenseLiveQuery(store);
+    return createElement("span", null, `id:${String(snapshot.rows[0]?.id)}`);
+  }
+
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          ErrorBoundary,
+          { children: null },
+          createElement(Suspense, { fallback: createElement(Fallback) }, createElement(View)),
+        ),
+      );
+    });
+    expect(container.textContent).toBe("id:1");
+    expect(fallbackRenders).toBe(0);
+
+    // Transitioning to closed/loading triggers background refreshOnce() -> forceErrorRender -> ErrorBoundary
+    // without ever re-suspending into the Suspense fallback.
+    await act(async () => {
+      closed = true;
+      for (const listener of [...listeners]) listener();
+      await wait(30);
+    });
+    const errorDeadline = Date.now() + 2_000;
+    while (!container.textContent.startsWith("caught:") && Date.now() < errorDeadline) {
+      await act(() => wait(10));
+    }
+    expect(container.textContent).toBe("caught:Live store is closed");
+    expect(fallbackRenders).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});

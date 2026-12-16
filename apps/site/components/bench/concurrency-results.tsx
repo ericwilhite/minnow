@@ -157,9 +157,14 @@ export function ConcurrencyResults({ summary }: { summary: ConcurrencyRunSummary
             }`}
           />
           <InvariantBadge
-            ok={integrity.duplicateTransfers === 0}
+            ok={integrity.duplicateTransfers === 0 && integrity.unexpectedExtraTransfers === 0}
             label="Exactly-once ledger"
-            detail={`${integrity.distinctTransfers.toLocaleString("en-US")} distinct transfer IDs (${String(integrity.duplicateTransfers)} duplicates)`}
+            detail={`${integrity.distinctTransfers.toLocaleString("en-US")} distinct transfer IDs (${String(integrity.duplicateTransfers)} duplicates, ${String(integrity.unexpectedExtraTransfers)} unexpected)`}
+          />
+          <InvariantBadge
+            ok={integrity.nonRetryableErrors === 0 && summary.totalCommits > 0}
+            label="Error-free write progress"
+            detail={`${summary.totalCommits.toLocaleString("en-US")} committed transfers, ${String(integrity.nonRetryableErrors)} non-retryable errors`}
           />
           <InvariantBadge
             ok={integrity.nonMonotonicPeers.length === 0}
