@@ -18,6 +18,9 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { GroupTable } from "../exec/agg/groups.js";
 import { accumulatorFor } from "../exec/agg/states.js";
 import { HashJoin, hashJoinMinimumBytes, type HashJoinSpec } from "../exec/join.js";
+import { SortDictionary } from "../exec/sort-dictionary.js";
+import { mergeSortUint32x1, mergeSortUint32x2 } from "../exec/sort-keys.js";
+import { Slice } from "../exec/slices.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { encodeFloatPage, PageScratch } from "../page/encode.js";
@@ -464,6 +467,79 @@ describe("S4 OLAP executor optimizations", () => {
         table.close();
       }
       expect(charge.held).toBe(0);
+    });
+  });
+
+  describe("SortDictionary dynamic sizing & small-sort specialized merge kernels", () => {
+    it("starts small (< 8 KiB) for small dictionaries and grows seamlessly across doublings", () => {
+      const charge = memoryCharge();
+      const dict = new SortDictionary(TEXT, charge);
+      const slice = new Slice(1000);
+      expect(dict.init()).toBe(true);
+      // Small initial footprint instead of ~400 KiB eager allocation.
+      expect(charge.held).toBeLessThan(8 * 1024);
+      try {
+        const small = texts(["north", "south", "east", "west", "north", "west"]);
+        const genSmall = dict.translate(small, slice);
+        let step = genSmall.next();
+        while (!step.done) step = genSmall.next();
+        expect(step.value).not.toBeNull();
+        expect(dict.vector().length).toBe(4);
+        expect(charge.held).toBeLessThan(8 * 1024);
+
+        // Grow past 128 -> 256 -> 512 entries seamlessly.
+        const many = texts(Array.from({ length: 600 }, (_, i) => `region-${String(i % 400)}`));
+        const genMany = dict.translate(many, slice);
+        let stepMany = genMany.next();
+        while (!stepMany.done) stepMany = genMany.next();
+        const codes = stepMany.value;
+        expect(codes).not.toBeNull();
+        expect(dict.vector().length).toBe(404);
+        expect(codes?.[0]).toBe(codes?.[400]);
+        expect(codes?.[399]).not.toBe(codes?.[0]);
+      } finally {
+        dict.close();
+      }
+      expect(charge.held).toBe(0);
+    });
+
+    it("stably sorts 1-word and 2-word uint32 keys for both tiny (<= 16) and multi-pass (n = 500) runs", () => {
+      const slice = new Slice(1000);
+      for (const n of [4, 16, 500]) {
+        const ids1 = Int32Array.from({ length: n }, (_, i) => i);
+        const temp1 = new Int32Array(n);
+        const w0 = Uint32Array.from({ length: n }, (_, i) => (n - i) % 13);
+        const g1 = mergeSortUint32x1(ids1, temp1, w0, slice);
+        while (!g1.next().done) {
+          /* drain */
+        }
+        for (let i = 1; i < n; i++) {
+          const a = ids1[i - 1] ?? 0;
+          const b = ids1[i] ?? 0;
+          const ka = w0[a] ?? 0;
+          const kb = w0[b] ?? 0;
+          expect(ka).toBeLessThanOrEqual(kb);
+          if (ka === kb) expect(a).toBeLessThan(b); // stability
+        }
+
+        const ids2 = Int32Array.from({ length: n }, (_, i) => i);
+        const temp2 = new Int32Array(n);
+        const w1 = Uint32Array.from({ length: n }, (_, i) => (i * 7) % 5);
+        const g2 = mergeSortUint32x2(ids2, temp2, w0, w1, slice);
+        while (!g2.next().done) {
+          /* drain */
+        }
+        for (let i = 1; i < n; i++) {
+          const a = ids2[i - 1] ?? 0;
+          const b = ids2[i] ?? 0;
+          const a0 = w0[a] ?? 0;
+          const b0 = w0[b] ?? 0;
+          const a1 = w1[a] ?? 0;
+          const b1 = w1[b] ?? 0;
+          expect(a0 < b0 || (a0 === b0 && a1 <= b1)).toBe(true);
+          if (a0 === b0 && a1 === b1) expect(a).toBeLessThan(b); // stability
+        }
+      }
     });
   });
 

@@ -23,6 +23,8 @@ import {
   RadixScratch,
   isByteCollation,
   mergeSortJob,
+  mergeSortUint32x1,
+  mergeSortUint32x2,
   msdSort4,
   msdStackWords,
 } from "./sort-keys.js";
@@ -725,19 +727,27 @@ export class ColumnarSortOperator implements Operator {
       );
     } else {
       for (let i = 0; i < n; i++) this.#ids[i] = i;
-      yield* mergeSortJob(
-        this.#ids,
-        this.#temporary,
-        (a, b) => {
-          for (const column of this.#words) {
-            const x = column[a] ?? 0,
-              y = column[b] ?? 0;
-            if (x !== y) return x < y ? -1 : 1;
-          }
-          return 0;
-        },
-        this.#slice,
-      );
+      const w0 = this.#words[0];
+      const w1 = this.#words[1];
+      if (this.#words.length === 1 && w0 !== undefined) {
+        yield* mergeSortUint32x1(this.#ids, this.#temporary, w0, this.#slice);
+      } else if (this.#words.length === 2 && w0 !== undefined && w1 !== undefined) {
+        yield* mergeSortUint32x2(this.#ids, this.#temporary, w0, w1, this.#slice);
+      } else {
+        yield* mergeSortJob(
+          this.#ids,
+          this.#temporary,
+          (a, b) => {
+            for (const column of this.#words) {
+              const x = column[a] ?? 0,
+                y = column[b] ?? 0;
+              if (x !== y) return x < y ? -1 : 1;
+            }
+            return 0;
+          },
+          this.#slice,
+        );
+      }
     }
     for (let c = 0; c < this.spec.types.length; c++)
       this.#columns.push(yield* gatherSource(this.#store, c, this.#slice));

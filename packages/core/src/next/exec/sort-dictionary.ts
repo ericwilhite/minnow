@@ -9,17 +9,21 @@ import {
 import type { ByteCharge } from "../vector/varlen.js";
 import type { Slice, SlicedJob } from "./slices.js";
 
-const LIMIT = 32768,
-  SLOTS = 65536;
-const BASE = 256 + SLOTS * 4 + (LIMIT + 1) * 4 + 4096;
+const MAX_LIMIT = 32768;
+const INIT_LIMIT = 128;
+const INIT_SLOTS = INIT_LIMIT * 2;
+const INIT_BYTES = 1024;
+const INIT_BASE = 256 + INIT_SLOTS * 4 + (INIT_LIMIT + 1) * 4 + INIT_LIMIT * 4 + INIT_BYTES;
 export class SortDictionary {
   readonly #id = newDictionaryId();
   #slots = new Int32Array(0);
   #offsets = new Int32Array(0);
+  #hashes = new Uint32Array(0);
   #bytes = new Uint8Array(0);
   #cache = new WeakMap<FlatVector, Int32Array>();
   #vector: FlatVector | null = null;
   #charged = 0;
+  #limit = 0;
   #size = 0;
   #used = 0;
   constructor(
@@ -27,17 +31,47 @@ export class SortDictionary {
     readonly charge: ByteCharge,
   ) {}
   init(): boolean {
-    if (!this.charge.allocate(BASE)) return false;
-    this.#charged = BASE;
+    if (!this.charge.allocate(INIT_BASE)) return false;
+    this.#charged = INIT_BASE;
     try {
-      this.#slots = new Int32Array(SLOTS).fill(-1);
-      this.#offsets = new Int32Array(LIMIT + 1);
-      this.#bytes = new Uint8Array(4096);
+      this.#slots = new Int32Array(INIT_SLOTS).fill(-1);
+      this.#offsets = new Int32Array(INIT_LIMIT + 1);
+      this.#hashes = new Uint32Array(INIT_LIMIT);
+      this.#bytes = new Uint8Array(INIT_BYTES);
+      this.#limit = INIT_LIMIT;
       return true;
     } catch (error) {
       this.close();
       throw error;
     }
+  }
+  #growTable(): boolean {
+    if (this.#limit >= MAX_LIMIT) return false;
+    const nextLimit = Math.min(MAX_LIMIT, this.#limit * 2);
+    const nextSlotsLen = nextLimit * 2;
+    const needed = nextSlotsLen * 4 + (nextLimit + 1) * 4 + nextLimit * 4;
+    if (!this.charge.allocate(needed)) return false;
+    this.#charged += needed;
+    const oldBytes = this.#slots.byteLength + this.#offsets.byteLength + this.#hashes.byteLength;
+    const nextSlots = new Int32Array(nextSlotsLen).fill(-1);
+    const nextOffsets = new Int32Array(nextLimit + 1);
+    const nextHashes = new Uint32Array(nextLimit);
+    nextOffsets.set(this.#offsets.subarray(0, this.#size + 1));
+    nextHashes.set(this.#hashes.subarray(0, this.#size));
+    const mask = nextSlotsLen - 1;
+    for (let c = 0; c < this.#size; c++) {
+      let s = (nextHashes[c] ?? 0) & mask;
+      while (nextSlots[s] !== -1) s = (s + 1) & mask;
+      nextSlots[s] = c;
+    }
+    this.#slots = nextSlots;
+    this.#offsets = nextOffsets;
+    this.#hashes = nextHashes;
+    this.#limit = nextLimit;
+    this.#vector = null;
+    this.charge.free(oldBytes);
+    this.#charged -= oldBytes;
+    return true;
   }
   *translate(source: FlatVector, slice: Slice): SlicedJob<Int32Array | null> {
     const data = source.data;
@@ -90,12 +124,18 @@ export class SortDictionary {
         hash = Math.imul(hash ^ (data.bytes[at] ?? 0), 16777619);
         if ((at & 1023) === 1023 && slice.due()) yield;
       }
-      let slot = hash & (SLOTS - 1),
+      let mask = this.#slots.length - 1;
+      let slot = hash & mask,
         code: number;
       for (;;) {
         code = this.#slots[slot] ?? -1;
         if (code < 0) {
-          if (this.#size === LIMIT) return false;
+          if (this.#size === this.#limit) {
+            if (!this.#growTable()) return false;
+            mask = this.#slots.length - 1;
+            slot = hash & mask;
+            while (this.#slots[slot] !== -1) slot = (slot + 1) & mask;
+          }
           const needed = this.#used + (to - from);
           if (needed > this.#bytes.length) {
             const capacity = Math.max(needed, this.#bytes.length * 2);
@@ -105,11 +145,13 @@ export class SortDictionary {
             next.set(this.#bytes);
             const previous = this.#bytes.length;
             this.#bytes = next;
+            this.#vector = null;
             this.charge.free(previous);
             this.#charged -= previous;
           }
           code = this.#size++;
           this.#slots[slot] = code;
+          this.#hashes[code] = hash >>> 0;
           this.#bytes.set(data.bytes.subarray(from, to), this.#used);
           this.#used = needed;
           this.#offsets[this.#size] = needed;
@@ -123,7 +165,7 @@ export class SortDictionary {
           if ((k & 1023) === 1023 && slice.due()) yield;
         }
         if (equal) break;
-        slot = (slot + 1) & (SLOTS - 1);
+        slot = (slot + 1) & mask;
         if (slice.tick()) yield;
       }
       codes[entry] = code;
@@ -156,9 +198,11 @@ export class SortDictionary {
   close(): void {
     this.#slots = new Int32Array(0);
     this.#offsets = new Int32Array(0);
+    this.#hashes = new Uint32Array(0);
     this.#bytes = new Uint8Array(0);
     this.#cache = new WeakMap();
     this.#vector = null;
+    this.#limit = 0;
     this.#size = 0;
     this.#used = 0;
     if (this.#charged) this.charge.free(this.#charged);

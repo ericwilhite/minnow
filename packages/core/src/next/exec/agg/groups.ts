@@ -767,17 +767,8 @@ class NumberKeys implements KeyColumn {
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     this.count = countNow;
     if (split < 0) return;
-    let low = this.#min;
-    let high = this.#max;
-    const nullId = this.#nullId;
-    for (let id = 0; id < countNow; id++) {
-      if (id === nullId) continue;
-      const kv = keys[id] ?? 0;
-      if (kv < low) low = kv;
-      if (kv > high) high = kv;
-    }
-    this.#min = low;
-    this.#max = high;
+    let batchLow = Infinity;
+    let batchHigh = -Infinity;
     let allInt32 = true;
     if (rows === IDENTITY) {
       for (let i = split; i < count; i++) {
@@ -787,8 +778,8 @@ class NumberKeys implements KeyColumn {
           allInt32 = false;
           break;
         }
-        if (iv < low) low = iv;
-        if (iv > high) high = iv;
+        if (iv < batchLow) batchLow = iv;
+        if (iv > batchHigh) batchHigh = iv;
       }
     } else {
       for (let k = split; k < count; k++) {
@@ -798,11 +789,32 @@ class NumberKeys implements KeyColumn {
           allInt32 = false;
           break;
         }
-        if (iv < low) low = iv;
-        if (iv > high) high = iv;
+        if (iv < batchLow) batchLow = iv;
+        if (iv > batchHigh) batchHigh = iv;
       }
     }
-    if (allInt32 && this.#tryDirect(low, high)) {
+    // Fast-path O(1) bounds when existing keys all reside inside `[base, base + span - 1]` and
+    // expanding upward from `base` stays within direct-table capacity (avoids scanning `0..countNow`).
+    let directExpanded = false;
+    if (allInt32 && batchLow >= base) {
+      const boundHigh = Math.max(base + span - 1, batchHigh);
+      directExpanded = this.#tryDirect(base, boundHigh);
+    }
+    if (allInt32 && !directExpanded) {
+      let low = Math.min(this.#min, batchLow);
+      let high = Math.max(this.#max, batchHigh);
+      const nullId = this.#nullId;
+      for (let id = 0; id < countNow; id++) {
+        if (id === nullId) continue;
+        const kv = keys[id] ?? 0;
+        if (kv < low) low = kv;
+        if (kv > high) high = kv;
+      }
+      this.#min = low;
+      this.#max = high;
+      directExpanded = this.#tryDirect(low, high);
+    }
+    if (directExpanded) {
       const nextDirect = this.#direct;
       if (nextDirect !== null) {
         const nextBase = this.#base;

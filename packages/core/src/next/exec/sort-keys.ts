@@ -320,6 +320,129 @@ export function* mergeSortJob(
     }
 }
 
+/**
+ * Specialized stable merge sort for small (`n < SMALL_SORT`) 1-word uint32 keys: avoids
+ * per-comparison comparator closures and per-comparison `slice.tick()` calls.
+ */
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+export function* mergeSortUint32x1(
+  ids: Int32Array,
+  temp: Int32Array,
+  w0: Uint32Array,
+  slice: Slice,
+): Generator<void, void, void> {
+  const n = ids.length;
+  const run = 16;
+  for (let lo = 0; lo < n; lo += run) {
+    const hi = lo + run < n ? lo + run : n;
+    for (let i = lo + 1; i < hi; i++) {
+      const value = ids[i] as number;
+      const kv = w0[value] as number;
+      let j = i - 1;
+      for (; j >= lo; j--) {
+        const cur = ids[j] as number;
+        if ((w0[cur] as number) <= kv) break;
+        ids[j + 1] = cur;
+      }
+      ids[j + 1] = value;
+    }
+  }
+  if (n <= run) return;
+  let from: Int32Array = ids;
+  let to: Int32Array = temp.subarray(0, n);
+  for (let width = run; width < n; width *= 2) {
+    for (let lo = 0; lo < n; lo += 2 * width) {
+      const mid = lo + width < n ? lo + width : n;
+      const hi = lo + 2 * width < n ? lo + 2 * width : n;
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      while (i < mid && j < hi) {
+        const a = from[i] as number;
+        const b = from[j] as number;
+        if ((w0[a] as number) <= (w0[b] as number)) {
+          to[k++] = a;
+          i++;
+        } else {
+          to[k++] = b;
+          j++;
+        }
+      }
+      while (i < mid) to[k++] = from[i++] as number;
+      while (j < hi) to[k++] = from[j++] as number;
+    }
+    const swap = from;
+    from = to;
+    to = swap;
+    if (slice.due()) yield;
+  }
+  if (from !== ids) ids.set(from);
+}
+
+/**
+ * Specialized stable merge sort for small (`n < SMALL_SORT`) 2-word uint32 keys: avoids
+ * per-comparison comparator closures and per-comparison `slice.tick()` calls.
+ */
+export function* mergeSortUint32x2(
+  ids: Int32Array,
+  temp: Int32Array,
+  w0: Uint32Array,
+  w1: Uint32Array,
+  slice: Slice,
+): Generator<void, void, void> {
+  const n = ids.length;
+  const run = 16;
+  for (let lo = 0; lo < n; lo += run) {
+    const hi = lo + run < n ? lo + run : n;
+    for (let i = lo + 1; i < hi; i++) {
+      const value = ids[i] as number;
+      const k0 = w0[value] as number;
+      const k1 = w1[value] as number;
+      let j = i - 1;
+      for (; j >= lo; j--) {
+        const cur = ids[j] as number;
+        const c0 = w0[cur] as number;
+        if (c0 < k0 || (c0 === k0 && (w1[cur] as number) <= k1)) break;
+        ids[j + 1] = cur;
+      }
+      ids[j + 1] = value;
+    }
+  }
+  if (n <= run) return;
+  let from: Int32Array = ids;
+  let to: Int32Array = temp.subarray(0, n);
+  for (let width = run; width < n; width *= 2) {
+    for (let lo = 0; lo < n; lo += 2 * width) {
+      const mid = lo + width < n ? lo + width : n;
+      const hi = lo + 2 * width < n ? lo + 2 * width : n;
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      while (i < mid && j < hi) {
+        const a = from[i] as number;
+        const b = from[j] as number;
+        const a0 = w0[a] as number;
+        const b0 = w0[b] as number;
+        if (a0 < b0 || (a0 === b0 && (w1[a] as number) <= (w1[b] as number))) {
+          to[k++] = a;
+          i++;
+        } else {
+          to[k++] = b;
+          j++;
+        }
+      }
+      while (i < mid) to[k++] = from[i++] as number;
+      while (j < hi) to[k++] = from[j++] as number;
+    }
+    const swap = from;
+    from = to;
+    to = swap;
+    if (slice.due()) yield;
+  }
+  if (from !== ids) ids.set(from);
+}
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+
 // --- compare mode -------------------------------------------------------------------------
 
 function bit(validity: Validity | null, row: number): boolean {
