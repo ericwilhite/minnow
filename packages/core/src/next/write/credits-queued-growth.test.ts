@@ -578,7 +578,7 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
       // It asked the governor once: a re-check never withdrew it to queue again as the youngest.
       expect(asks, `${label}: the growth asked the governor once`).toBe(1);
       // Once no growth waits, each account's `free` is the grant's own again (`#watchFrees`).
-      for (const account of [credits.commits, credits.merge])
+      for (const account of [credits.metadata, credits.commits, credits.merge])
         expect(ownFree(account), `${label}: ${account.label}'s own free reinstalled`).toBe(true);
       if (prepared !== null) expect(await prepared, label).toBe("merge step refused");
       if (later !== null) {
@@ -605,3 +605,55 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
     }
   reach.assertReached();
 }, 120_000);
+
+it("recomputes prepareCommit metadata demand when a concurrent metadata buffer frees while waiting", async () => {
+  const governor = new Governor(24 * MiB);
+  const credits = await WriteCredits.open(governor, {
+    rows: 2 * MiB,
+    metadata: 1 * MiB,
+    commits: 4 * MiB,
+    merge: 0,
+  });
+  const tempBytes = 64 * 1024;
+  const headroom = 1 * MiB;
+  expect(credits.rows.allocate(credits.rows.held)).toBe(true);
+  expect(credits.metadata.allocate(tempBytes)).toBe(true);
+  await credits.prepareMetadata(headroom);
+  // Drain commit credit below its floor so prepareCommit must grow commits while preserving headroom.
+  credits.commits.release(credits.commits.held - 128 * 1024);
+  // Pin enough memory in another holder so commits + (tempBytes + headroom) is 32 KiB short,
+  // while commits + headroom alone fits with 32 KiB to spare once tempBytes frees.
+  const usable = governor.capBytes - governor.reserveBytes;
+  const missingCommits = credits.minimum.commits - credits.commits.held;
+  const otherBytes = usable - governor.usedBytes - (missingCommits - 32 * 1024);
+  const other = await governor.admit({
+    label: "other holder",
+    minimumBytes: otherBytes,
+    spillable: false,
+  });
+  try {
+    let settled = false;
+    const ready = Promise.resolve(credits.prepareCommit()).then(() => {
+      settled = true;
+    });
+    await turn();
+    expect(settled, "waits while temporary metadata buffer keeps demand 32 KiB over free").toBe(
+      false,
+    );
+    // Freeing the temporary metadata buffer lowers live metadata demand so prepareCommit completes
+    // without waiting for `other` to release.
+    credits.metadata.free(tempBytes);
+    await ready;
+    expect(settled).toBe(true);
+    expect(credits.commits.held).toBeGreaterThanOrEqual(credits.minimum.commits);
+    expect(credits.metadata.held).toBeGreaterThanOrEqual(headroom);
+    for (const account of [credits.metadata, credits.commits, credits.merge])
+      expect(ownFree(account)).toBe(true);
+  } finally {
+    other.close();
+    for (const grant of [credits.rows, credits.metadata, credits.commits, credits.merge])
+      grant.free(grant.allocated);
+    credits.close();
+  }
+  expect(governor.usedBytes).toBe(0);
+});
