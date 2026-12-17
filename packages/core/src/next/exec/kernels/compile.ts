@@ -20,8 +20,12 @@ import type { PhysicalType } from "../../types.js";
 import type { MaybePromise } from "../../access/key-index.js";
 import { SequenceExhaustedError, type SequenceAccess } from "../../access/write-path.js";
 import { samePhysicalType } from "../../types.js";
+import { int64At } from "../../vector/int64.js";
 import {
   allocateFlat,
+  coefficientAt,
+  scaleAt,
+  specialAt,
   type Batch,
   type FlatVector,
   type Int64Values,
@@ -41,7 +45,12 @@ import { compileSqlJson } from "./sql-json.js";
 import { compileArray } from "./array.js";
 import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
-import { compileTemporalExtract, compileTemporalFunction } from "./temporal-functions.js";
+import {
+  compileCalendarMonthIndex,
+  compileTemporalExtract,
+  compileTemporalFunction,
+  parseCalendarMonthUnit,
+} from "./temporal-functions.js";
 import { compileExtremum, compileText } from "./text.js";
 import { compileCast } from "./cast.js";
 import { compileCompare, compileDistinctFrom } from "./compare.js";
@@ -570,6 +579,8 @@ export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled
 
 function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: CompileContext): Compiled {
   const { arena } = context;
+  const fusedMonthIndex = tryCompileCalendarMonthIndex(expr, context);
+  if (fusedMonthIndex !== null) return fusedMonthIndex;
   const args = expr.args.map((arg) => compileExpr(arg, context));
   const binding = (context.resolveCall ?? bindCall)(
     expr.fn,
@@ -737,4 +748,323 @@ function isRowIndependent(expr: ScalarExpr): boolean {
   if (expr.op === "literal" || expr.op === "param") return true;
   if (expr.op === "cast") return isRowIndependent(expr.input);
   return false;
+}
+
+function isPureScalarExpr(expr: ScalarExpr): boolean {
+  switch (expr.op) {
+    case "column":
+    case "literal":
+    case "param":
+      return true;
+    case "cast":
+      return isPureScalarExpr(expr.input);
+    case "compare":
+    case "distinctFrom":
+      return isPureScalarExpr(expr.left) && isPureScalarExpr(expr.right);
+    case "and":
+    case "or":
+      return expr.args.every(isPureScalarExpr);
+    case "not":
+    case "isNull":
+      return isPureScalarExpr(expr.arg);
+    case "case":
+      return (
+        expr.branches.every((b) => isPureScalarExpr(b.when) && isPureScalarExpr(b.then)) &&
+        (expr.otherwise === null || isPureScalarExpr(expr.otherwise))
+      );
+    case "inList":
+      return isPureScalarExpr(expr.arg) && expr.list.every(isPureScalarExpr);
+    case "like":
+      return isPureScalarExpr(expr.arg) && isPureScalarExpr(expr.pattern);
+    case "call":
+      if (
+        expr.fn === "random" ||
+        expr.fn === "gen_random_uuid" ||
+        expr.fn === "nextval" ||
+        expr.fn === "currval"
+      ) {
+        return false;
+      }
+      return expr.args.every(isPureScalarExpr);
+  }
+}
+
+function sameLiteralSlot(a: FlatVector, b: FlatVector): boolean {
+  const aValid = a.validity === null || ((a.validity[0] ?? 0) & 1) !== 0;
+  const bValid = b.validity === null || ((b.validity[0] ?? 0) & 1) !== 0;
+  if (aValid !== bValid) return false;
+  if (!aValid) return true;
+  const ad = a.data;
+  const bd = b.data;
+  if (ad.layout !== bd.layout) return false;
+  switch (ad.layout) {
+    case "bool":
+    case "i32":
+    case "f32":
+    case "f64":
+      return Object.is(ad.values[0], (bd as typeof ad).values[0]);
+    case "int64":
+      return int64At(ad.values, 0) === int64At((bd as typeof ad).values, 0);
+    case "decimal": {
+      const bDec = bd as typeof ad;
+      return (
+        specialAt(ad, 0) === specialAt(bDec, 0) &&
+        scaleAt(ad, 0) === scaleAt(bDec, 0) &&
+        coefficientAt(ad, 0) === coefficientAt(bDec, 0)
+      );
+    }
+    case "varlen": {
+      const bVar = bd as typeof ad;
+      const aStart = ad.offsets[0] ?? 0;
+      const aEnd = ad.offsets[1] ?? 0;
+      const bStart = bVar.offsets[0] ?? 0;
+      const bEnd = bVar.offsets[1] ?? 0;
+      if (aEnd - aStart !== bEnd - bStart) return false;
+      for (let i = 0, len = aEnd - aStart; i < len; i++) {
+        if (ad.bytes[aStart + i] !== bVar.bytes[bStart + i]) return false;
+      }
+      return true;
+    }
+    case "fixed16": {
+      const bFixed = bd as typeof ad;
+      for (let i = 0; i < 16; i++) {
+        if (ad.bytes[i] !== bFixed.bytes[i]) return false;
+      }
+      return true;
+    }
+    case "interval": {
+      const bInt = bd as typeof ad;
+      return (
+        ad.months[0] === bInt.months[0] &&
+        ad.days[0] === bInt.days[0] &&
+        int64At(ad.micros, 0) === int64At(bInt.micros, 0)
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+function sameScalarExpr(a: ScalarExpr, b: ScalarExpr): boolean {
+  if (a === b) return true;
+  if (a.op !== b.op || !samePhysicalType(a.type, b.type)) return false;
+  switch (a.op) {
+    case "column":
+      return a.index === (b as typeof a).index;
+    case "param":
+      return a.slot === (b as typeof a).slot;
+    case "literal":
+      return sameLiteralSlot(a.value, (b as typeof a).value);
+    case "cast": {
+      const bc = b as typeof a;
+      return (
+        a.assignment === bc.assignment &&
+        a.jsonCanonical === bc.jsonCanonical &&
+        sameScalarExpr(a.input, bc.input)
+      );
+    }
+    case "call": {
+      const bc = b as typeof a;
+      if (a.fn !== bc.fn || a.args.length !== bc.args.length) return false;
+      for (let i = 0; i < a.args.length; i++) {
+        const ai = a.args[i];
+        const bi = bc.args[i];
+        if (ai === undefined || bi === undefined || !sameScalarExpr(ai, bi)) return false;
+      }
+      return true;
+    }
+    case "compare": {
+      const bc = b as typeof a;
+      return (
+        a.cmp === bc.cmp &&
+        a.collation === bc.collation &&
+        sameScalarExpr(a.left, bc.left) &&
+        sameScalarExpr(a.right, bc.right)
+      );
+    }
+    case "distinctFrom": {
+      const bd = b as typeof a;
+      return (
+        a.negated === bd.negated &&
+        sameScalarExpr(a.left, bd.left) &&
+        sameScalarExpr(a.right, bd.right)
+      );
+    }
+    case "and":
+    case "or": {
+      const bj = b as typeof a;
+      if (a.args.length !== bj.args.length) return false;
+      for (let i = 0; i < a.args.length; i++) {
+        const ai = a.args[i];
+        const bi = bj.args[i];
+        if (ai === undefined || bi === undefined || !sameScalarExpr(ai, bi)) return false;
+      }
+      return true;
+    }
+    case "not":
+      return sameScalarExpr(a.arg, (b as typeof a).arg);
+    case "isNull": {
+      const bn = b as typeof a;
+      return a.negated === bn.negated && sameScalarExpr(a.arg, bn.arg);
+    }
+    case "case": {
+      const bc = b as typeof a;
+      if (a.branches.length !== bc.branches.length) return false;
+      for (let i = 0; i < a.branches.length; i++) {
+        const ab = a.branches[i];
+        const bb = bc.branches[i];
+        if (
+          ab === undefined ||
+          bb === undefined ||
+          !sameScalarExpr(ab.when, bb.when) ||
+          !sameScalarExpr(ab.then, bb.then)
+        ) {
+          return false;
+        }
+      }
+      if (a.otherwise === null || bc.otherwise === null) return a.otherwise === bc.otherwise;
+      return sameScalarExpr(a.otherwise, bc.otherwise);
+    }
+    case "inList": {
+      const bi = b as typeof a;
+      if (
+        a.negated !== bi.negated ||
+        a.collation !== bi.collation ||
+        a.list.length !== bi.list.length ||
+        !sameScalarExpr(a.arg, bi.arg)
+      ) {
+        return false;
+      }
+      for (let i = 0; i < a.list.length; i++) {
+        const al = a.list[i];
+        const bl = bi.list[i];
+        if (al === undefined || bl === undefined || !sameScalarExpr(al, bl)) return false;
+      }
+      return true;
+    }
+    case "like": {
+      const bl = b as typeof a;
+      return (
+        a.mode === bl.mode &&
+        a.negated === bl.negated &&
+        a.escape === bl.escape &&
+        a.collation === bl.collation &&
+        sameScalarExpr(a.arg, bl.arg) &&
+        sameScalarExpr(a.pattern, bl.pattern)
+      );
+    }
+  }
+}
+
+function isConstTwelveZeroScale(expr: ScalarExpr): boolean {
+  let cur: ScalarExpr = expr;
+  while (cur.op === "cast") {
+    const t = cur.type;
+    if (t.kind === "decimal") {
+      if (t.scale !== null && t.scale !== 0) return false;
+      if (t.precision !== null && t.precision < 2) return false;
+    } else if (t.kind !== "int32" && t.kind !== "int64" && t.kind !== "float64") {
+      return false;
+    }
+    cur = cur.input;
+  }
+  if (cur.op !== "literal") return false;
+  const flat = cur.value;
+  if (flat.validity !== null && ((flat.validity[0] ?? 0) & 1) === 0) return false;
+  const data = flat.data;
+  switch (data.layout) {
+    case "i32":
+      return (data.values[0] ?? 0) === 12;
+    case "int64":
+      return data.values.repr === "safe"
+        ? (data.values.values[0] ?? 0) === 12
+        : (data.values.values[0] ?? 0n) === 12n;
+    case "f64":
+    case "f32":
+      return (data.values[0] ?? 0) === 12;
+    case "decimal":
+      return specialAt(data, 0) === 0 && scaleAt(data, 0) === 0 && coefficientAt(data, 0) === 12n;
+    default:
+      return false;
+  }
+}
+
+function matchExtractYearOrMonth(
+  expr: ScalarExpr,
+  expectedUnit: "year" | "month",
+  targetKind: "decimal" | "float64",
+): ScalarExpr | null {
+  let inner = expr;
+  if (
+    targetKind === "float64" &&
+    inner.op === "cast" &&
+    inner.type.kind === "float64" &&
+    inner.input.type.kind === "decimal"
+  ) {
+    inner = inner.input;
+  }
+  if (inner.op !== "call") return null;
+  if (inner.fn !== "extract" && inner.fn !== "date_part") return null;
+  if (inner.args.length !== 2) return null;
+  if (targetKind === "decimal" && inner.type.kind !== "decimal") return null;
+  if (targetKind === "float64" && inner.type.kind !== "float64" && inner.type.kind !== "decimal") {
+    return null;
+  }
+  const [fieldExpr, inputExpr] = inner.args;
+  if (fieldExpr === undefined || inputExpr === undefined) return null;
+  if (fieldExpr.op !== "literal" || fieldExpr.type.kind !== "text") return null;
+  if (fieldExpr.value.validity !== null && ((fieldExpr.value.validity[0] ?? 0) & 1) === 0) {
+    return null;
+  }
+  if (fieldExpr.value.data.layout !== "varlen") return null;
+  if (parseCalendarMonthUnit(fieldExpr.value.data, 0) !== expectedUnit) return null;
+  if (inputExpr.type.kind !== "date" && inputExpr.type.kind !== "timestamp") return null;
+  return inputExpr;
+}
+
+function matchMulYearBy12(expr: ScalarExpr, targetKind: "decimal" | "float64"): ScalarExpr | null {
+  if (expr.op !== "call" || expr.fn !== "mul" || expr.args.length !== 2) return null;
+  if (expr.type.kind !== targetKind) return null;
+  if (
+    expr.type.kind === "decimal" &&
+    ((expr.type.scale !== null && expr.type.scale !== 0) || expr.type.precision !== null)
+  ) {
+    return null;
+  }
+  const [a, b] = expr.args;
+  if (a === undefined || b === undefined) return null;
+  if (isConstTwelveZeroScale(b)) {
+    return matchExtractYearOrMonth(a, "year", targetKind);
+  }
+  if (isConstTwelveZeroScale(a)) {
+    return matchExtractYearOrMonth(b, "year", targetKind);
+  }
+  return null;
+}
+
+function tryCompileCalendarMonthIndex(
+  expr: Extract<ScalarExpr, { op: "call" }>,
+  context: CompileContext,
+): Compiled | null {
+  if (expr.fn !== "add" || expr.args.length !== 2) return null;
+  const targetKind = expr.type.kind;
+  if (targetKind !== "decimal" && targetKind !== "float64") return null;
+  if (
+    expr.type.kind === "decimal" &&
+    ((expr.type.scale !== null && expr.type.scale !== 0) || expr.type.precision !== null)
+  ) {
+    return null;
+  }
+  const [left, right] = expr.args;
+  if (left === undefined || right === undefined) return null;
+  let yearInput = matchMulYearBy12(left, targetKind);
+  let monthInput = yearInput !== null ? matchExtractYearOrMonth(right, "month", targetKind) : null;
+  if (yearInput === null || monthInput === null) {
+    yearInput = matchMulYearBy12(right, targetKind);
+    monthInput = yearInput !== null ? matchExtractYearOrMonth(left, "month", targetKind) : null;
+  }
+  if (yearInput === null || monthInput === null) return null;
+  if (!sameScalarExpr(yearInput, monthInput)) return null;
+  if (!isPureScalarExpr(yearInput)) return null;
+  return compileCalendarMonthIndex(expr.type, compileExpr(yearInput, context), context.arena);
 }

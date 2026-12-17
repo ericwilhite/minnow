@@ -26,6 +26,44 @@ const MAX_SAFE = IMPORTED_MAX_SAFE;
 const IDENTITY = IMPORTED_IDENTITY;
 
 const MAX_PER_GROUP = 256;
+/**
+ * Per-bucket growth candidates of one `growthBytes` call (slack to the next resize, and its byte
+ * delta). Module scratch: the call is synchronous and never re-entered, and it runs once per
+ * batch per DISTINCT aggregate, so it must not allocate.
+ */
+const GROW_SLACKS = new Float64Array(MAX_PER_GROUP);
+const GROW_DELTAS = new Float64Array(MAX_PER_GROUP);
+
+/**
+ * The most bytes `rows` new members can make `candidates` buckets grow by. Bucket `i` resizes only
+ * after `slacks[i]` more members and then grows by `deltas[i]` bytes, so at most `maxResizes`
+ * buckets (counted by ascending slack) can cross their limit: the sum of the `maxResizes` largest
+ * deltas is a strict upper bound that avoids quadratic over-reservation across 256 groups. The
+ * two orders are independent (one only counts, the other only sums), so each column is sorted on
+ * its own, numerically and in place, without allocating a record per bucket.
+ */
+export function boundedResizeBytes(
+  slacks: Float64Array,
+  deltas: Float64Array,
+  candidates: number,
+  rows: number,
+): number {
+  if (candidates <= 0) return 0;
+  if (candidates > 1) slacks.subarray(0, candidates).sort();
+  let remainingRows = rows;
+  let maxResizes = 0;
+  for (let i = 0; i < candidates; i++) {
+    const slack = slacks[i] ?? 0;
+    if (remainingRows < slack) break;
+    remainingRows -= slack;
+    maxResizes++;
+  }
+  if (maxResizes === 0) return 0;
+  if (maxResizes < candidates) deltas.subarray(0, candidates).sort();
+  let bytes = 0;
+  for (let i = candidates - maxResizes; i < candidates; i++) bytes += deltas[i] ?? 0;
+  return bytes;
+}
 const INIT_CAP = 16;
 const OVERFLOW_INIT_CAP = 256;
 const MIN_BITSET_PROMOTE_CAP = 2048;
@@ -141,6 +179,13 @@ export function supportsPrimitiveDistinct(type: PhysicalType): boolean {
 /** Whether a batch vector can contain a non-int32 value that requires upgrading from 4B `i32` mode. */
 function batchNeedsWide(vector: Vector, family: Family): boolean {
   if (family === "i32") return false;
+  if (
+    vector.form === "constant" &&
+    vector.value.validity !== null &&
+    ((vector.value.validity[0] ?? 0) & 1) === 0
+  ) {
+    return false;
+  }
   const flat = flatOf(vector);
   const data = flat.data;
   const n = flat.length;
@@ -163,7 +208,7 @@ function batchNeedsWide(vector: Vector, family: Family): boolean {
       }
       const tail = n & 31;
       if (tail > 0) {
-        let word = (val[fullWords] as number) & ((1 << tail) - 1);
+        let word = (val[fullWords] as number) & (((1 << tail) >>> 0) - 1);
         const base = fullWords << 5;
         while (word !== 0) {
           const lsb = word & -word;
@@ -198,7 +243,7 @@ function batchNeedsWide(vector: Vector, family: Family): boolean {
       }
       const tail = n & 31;
       if (tail > 0) {
-        let word = (val[fullWords] as number) & ((1 << tail) - 1);
+        let word = (val[fullWords] as number) & (((1 << tail) >>> 0) - 1);
         const base = fullWords << 5;
         while (word !== 0) {
           const lsb = word & -word;
@@ -216,6 +261,36 @@ function batchNeedsWide(vector: Vector, family: Family): boolean {
     return false;
   }
   const words = int64Words(data.values.values);
+  if (val !== null) {
+    const fullWords = n >>> 5;
+    for (let w = 0; w < fullWords; w++) {
+      let word = val[w] as number;
+      if (word === 0) continue;
+      const base = w << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const i = base + (31 - Math.clz32(lsb));
+        const lo = (words[i * 2] ?? 0) | 0;
+        const hi = (words[i * 2 + 1] ?? 0) | 0;
+        if (hi !== lo >> 31) return true;
+        word ^= lsb;
+      }
+    }
+    const tail = n & 31;
+    if (tail > 0) {
+      let word = (val[fullWords] as number) & (((1 << tail) >>> 0) - 1);
+      const base = fullWords << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const i = base + (31 - Math.clz32(lsb));
+        const lo = (words[i * 2] ?? 0) | 0;
+        const hi = (words[i * 2 + 1] ?? 0) | 0;
+        if (hi !== lo >> 31) return true;
+        word ^= lsb;
+      }
+    }
+    return false;
+  }
   for (let i = 0; i < n; i++) {
     const lo = (words[i * 2] ?? 0) | 0;
     const hi = (words[i * 2 + 1] ?? 0) | 0;
@@ -241,6 +316,13 @@ function setRangeInfo(wide: boolean, allNonNegInt32: boolean, maxInt: number): B
 
 /** Scans a batch vector for wide values and non-negative int32 upper bound (used when bitsets are active). */
 function batchRangeInfo(vector: Vector, family: Family): BatchRangeInfo {
+  if (
+    vector.form === "constant" &&
+    vector.value.validity !== null &&
+    ((vector.value.validity[0] ?? 0) & 1) === 0
+  ) {
+    return setRangeInfo(false, true, 0);
+  }
   const flat = flatOf(vector);
   const data = flat.data;
   const n = flat.length;
@@ -259,29 +341,32 @@ function batchRangeInfo(vector: Vector, family: Family): BatchRangeInfo {
           while (word !== 0) {
             const lsb = word & -word;
             const v = values[base + (31 - Math.clz32(lsb))] as number;
-            if (v < 0) allNonNegInt32 = false;
-            else if (v > maxInt) maxInt = v;
             word ^= lsb;
+            if (v >>> 0 <= maxInt) continue;
+            if (v < 0) allNonNegInt32 = false;
+            else maxInt = v;
           }
         }
         const tail = n & 31;
         if (tail > 0) {
-          let word = (val[fullWords] as number) & ((1 << tail) - 1);
+          let word = (val[fullWords] as number) & (((1 << tail) >>> 0) - 1);
           const base = fullWords << 5;
           while (word !== 0) {
             const lsb = word & -word;
             const v = values[base + (31 - Math.clz32(lsb))] as number;
-            if (v < 0) allNonNegInt32 = false;
-            else if (v > maxInt) maxInt = v;
             word ^= lsb;
+            if (v >>> 0 <= maxInt) continue;
+            if (v < 0) allNonNegInt32 = false;
+            else maxInt = v;
           }
         }
         return setRangeInfo(false, allNonNegInt32, maxInt);
       }
       for (let i = 0; i < n; i++) {
         const v = values[i] as number;
+        if (v >>> 0 <= maxInt) continue;
         if (v < 0) allNonNegInt32 = false;
-        else if (v > maxInt) maxInt = v;
+        else maxInt = v;
       }
       return setRangeInfo(false, allNonNegInt32, maxInt);
     }
@@ -292,7 +377,6 @@ function batchRangeInfo(vector: Vector, family: Family): BatchRangeInfo {
       return setRangeInfo(true, false, 0);
     }
     const values = data.values;
-    let wide = false;
     if (val !== null) {
       const fullWords = n >>> 5;
       for (let w = 0; w < fullWords; w++) {
@@ -302,86 +386,134 @@ function batchRangeInfo(vector: Vector, family: Family): BatchRangeInfo {
         while (word !== 0) {
           const lsb = word & -word;
           const v = values[base + (31 - Math.clz32(lsb))] as number;
-          const iv = v | 0;
-          if (iv !== v) {
-            wide = true;
-            allNonNegInt32 = false;
-          } else if (iv < 0) {
-            allNonNegInt32 = false;
-          } else if (iv > maxInt) {
-            maxInt = iv;
-          }
           word ^= lsb;
+          const iv = v | 0;
+          if (iv !== v) return setRangeInfo(true, false, 0);
+          if (iv >>> 0 <= maxInt) continue;
+          if (iv < 0) allNonNegInt32 = false;
+          else maxInt = iv;
         }
       }
       const tail = n & 31;
       if (tail > 0) {
-        let word = (val[fullWords] as number) & ((1 << tail) - 1);
+        let word = (val[fullWords] as number) & (((1 << tail) >>> 0) - 1);
         const base = fullWords << 5;
         while (word !== 0) {
           const lsb = word & -word;
           const v = values[base + (31 - Math.clz32(lsb))] as number;
-          const iv = v | 0;
-          if (iv !== v) {
-            wide = true;
-            allNonNegInt32 = false;
-          } else if (iv < 0) {
-            allNonNegInt32 = false;
-          } else if (iv > maxInt) {
-            maxInt = iv;
-          }
           word ^= lsb;
+          const iv = v | 0;
+          if (iv !== v) return setRangeInfo(true, false, 0);
+          if (iv >>> 0 <= maxInt) continue;
+          if (iv < 0) allNonNegInt32 = false;
+          else maxInt = iv;
         }
       }
-      return setRangeInfo(wide, allNonNegInt32, maxInt);
+      return setRangeInfo(false, allNonNegInt32, maxInt);
     }
     for (let i = 0; i < n; i++) {
       const v = values[i] as number;
       const iv = v | 0;
-      if (iv !== v) {
-        wide = true;
-        allNonNegInt32 = false;
-      } else if (iv < 0) {
-        allNonNegInt32 = false;
-      } else if (iv > maxInt) {
-        maxInt = iv;
-      }
+      if (iv !== v) return setRangeInfo(true, false, 0);
+      if (iv >>> 0 <= maxInt) continue;
+      if (iv < 0) allNonNegInt32 = false;
+      else maxInt = iv;
     }
-    return setRangeInfo(wide, allNonNegInt32, maxInt);
+    return setRangeInfo(false, allNonNegInt32, maxInt);
   }
-  if (data.layout !== "int64") return { wide: true, allNonNegInt32: false, maxInt: 0 };
+  if (data.layout !== "int64") return setRangeInfo(true, false, 0);
   if (data.values.repr === "safe") {
     const values = data.values.values;
-    let wide = false;
+    if (val !== null) {
+      const fullWords = n >>> 5;
+      for (let w = 0; w < fullWords; w++) {
+        let word = val[w] as number;
+        if (word === 0) continue;
+        const base = w << 5;
+        while (word !== 0) {
+          const lsb = word & -word;
+          const v = values[base + (31 - Math.clz32(lsb))] as number;
+          word ^= lsb;
+          const iv = v | 0;
+          if (iv !== v) return setRangeInfo(true, false, 0);
+          if (iv >>> 0 <= maxInt) continue;
+          if (iv < 0) allNonNegInt32 = false;
+          else maxInt = iv;
+        }
+      }
+      const tail = n & 31;
+      if (tail > 0) {
+        let word = (val[fullWords] as number) & (((1 << tail) >>> 0) - 1);
+        const base = fullWords << 5;
+        while (word !== 0) {
+          const lsb = word & -word;
+          const v = values[base + (31 - Math.clz32(lsb))] as number;
+          word ^= lsb;
+          const iv = v | 0;
+          if (iv !== v) return setRangeInfo(true, false, 0);
+          if (iv >>> 0 <= maxInt) continue;
+          if (iv < 0) allNonNegInt32 = false;
+          else maxInt = iv;
+        }
+      }
+      return setRangeInfo(false, allNonNegInt32, maxInt);
+    }
     for (let i = 0; i < n; i++) {
       const v = values[i] as number;
       const iv = v | 0;
-      if (iv !== v) {
-        wide = true;
-        allNonNegInt32 = false;
-      } else if (iv < 0) {
-        allNonNegInt32 = false;
-      } else if (iv > maxInt) {
-        maxInt = iv;
-      }
+      if (iv !== v) return setRangeInfo(true, false, 0);
+      if (iv >>> 0 <= maxInt) continue;
+      if (iv < 0) allNonNegInt32 = false;
+      else maxInt = iv;
     }
-    return { wide, allNonNegInt32, maxInt };
+    return setRangeInfo(false, allNonNegInt32, maxInt);
   }
   const words = int64Words(data.values.values);
-  let wide = false;
+  if (val !== null) {
+    const fullWords = n >>> 5;
+    for (let w = 0; w < fullWords; w++) {
+      let word = val[w] as number;
+      if (word === 0) continue;
+      const base = w << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const i = base + (31 - Math.clz32(lsb));
+        word ^= lsb;
+        const lo = (words[i * 2] ?? 0) | 0;
+        const hi = (words[i * 2 + 1] ?? 0) | 0;
+        if (hi !== lo >> 31) return setRangeInfo(true, false, 0);
+        if (lo >>> 0 <= maxInt) continue;
+        if (lo < 0) allNonNegInt32 = false;
+        else maxInt = lo;
+      }
+    }
+    const tail = n & 31;
+    if (tail > 0) {
+      let word = (val[fullWords] as number) & (((1 << tail) >>> 0) - 1);
+      const base = fullWords << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const i = base + (31 - Math.clz32(lsb));
+        word ^= lsb;
+        const lo = (words[i * 2] ?? 0) | 0;
+        const hi = (words[i * 2 + 1] ?? 0) | 0;
+        if (hi !== lo >> 31) return setRangeInfo(true, false, 0);
+        if (lo >>> 0 <= maxInt) continue;
+        if (lo < 0) allNonNegInt32 = false;
+        else maxInt = lo;
+      }
+    }
+    return setRangeInfo(false, allNonNegInt32, maxInt);
+  }
   for (let i = 0; i < n; i++) {
     const lo = (words[i * 2] ?? 0) | 0;
     const hi = (words[i * 2 + 1] ?? 0) | 0;
-    if (hi !== lo >> 31) {
-      wide = true;
-      allNonNegInt32 = false;
-    } else if (lo < 0) {
-      allNonNegInt32 = false;
-    } else if (lo > maxInt) {
-      maxInt = lo;
-    }
+    if (hi !== lo >> 31) return setRangeInfo(true, false, 0);
+    if (lo >>> 0 <= maxInt) continue;
+    if (lo < 0) allNonNegInt32 = false;
+    else maxInt = lo;
   }
-  return { wide, allNonNegInt32, maxInt };
+  return setRangeInfo(false, allNonNegInt32, maxInt);
 }
 
 interface GroupBucket {
@@ -419,7 +551,9 @@ export class PrimitiveDistinct {
   #groupBits: Array<Uint32Array | null> | null = null;
   #groupBitRanges: Int32Array | null = null;
   #activePerGroup = 0;
+  #createdPerGroup = 0;
   #bitsetGroups = 0;
+  #minBitRange = 0;
   /** Overflow flat table for groups `>= MAX_PER_GROUP`. */
   #ovWide = false;
   #ovCap = 0;
@@ -446,6 +580,20 @@ export class PrimitiveDistinct {
     }
   }
 
+  #refreshMinBitRange(): void {
+    if (this.#bitsetGroups === 0 || this.#groupBitRanges === null) {
+      this.#minBitRange = 0;
+      return;
+    }
+    let min = 0x7fff_ffff;
+    const ranges = this.#groupBitRanges;
+    for (let g = 0, n = this.#activePerGroup; g < n; g++) {
+      const r = ranges[g] as number;
+      if (r > 0 && r < min) min = r;
+    }
+    this.#minBitRange = min === 0x7fff_ffff ? 0 : min;
+  }
+
   #setGroupBitset(group: number, bits: Uint32Array | null, bitRange: number): void {
     if (bits !== null && this.#groupBits === null) {
       const bytes = MAX_PER_GROUP * 12 + 2 * OBJECT_OVERHEAD_BYTES;
@@ -457,17 +605,33 @@ export class PrimitiveDistinct {
       this.#groupBits[group] = bits;
       this.#groupBitRanges[group] = bitRange;
     }
+    this.#refreshMinBitRange();
   }
 
   growthBytes(vector: Vector, rows: number, groupCount = MAX_PER_GROUP + 1): number {
     if (rows <= 0) return 0;
+    const perGroupLimit = Math.min(Math.max(1, groupCount), MAX_PER_GROUP);
     const range = this.#bitsetGroups > 0 ? batchRangeInfo(vector, this.#family) : null;
     const wide = range !== null ? range.wide : batchNeedsWide(vector, this.#family);
-    const perGroupLimit = Math.min(Math.max(1, groupCount), MAX_PER_GROUP);
+    // O(1) fast exit when every active group is already in direct-bitset mode and covers the batch.
+    if (
+      !wide &&
+      range !== null &&
+      range.allNonNegInt32 &&
+      groupCount <= MAX_PER_GROUP &&
+      this.#bitsetGroups === perGroupLimit &&
+      this.#activePerGroup === perGroupLimit &&
+      this.#createdPerGroup === perGroupLimit &&
+      range.maxInt < this.#minBitRange
+    ) {
+      return 4096;
+    }
     let deltaSum = 0;
     let maxOverlap = 0;
     let missingCount = 0;
-    let growCandidates: Array<{ readonly slack: number; readonly delta: number }> | null = null;
+    const slacks = GROW_SLACKS;
+    const deltas = GROW_DELTAS;
+    let candidates = 0;
     for (let g = 0; g < perGroupLimit; g++) {
       const bucket = this.#groups[g];
       if (bucket === null || bucket === undefined) {
@@ -504,33 +668,12 @@ export class PrimitiveDistinct {
         // A single wide row can trigger an upgrade regardless of slack.
         deltaSum += delta;
       } else {
-        growCandidates ??= [];
-        growCandidates.push({ slack: Math.max(1, bucket.limit - bucket.size + 1), delta });
+        slacks[candidates] = Math.max(1, bucket.limit - bucket.size + 1);
+        deltas[candidates] = delta;
+        candidates++;
       }
     }
-    if (growCandidates !== null && growCandidates.length > 0) {
-      // Bound simultaneous resizes across buckets by the batch size `rows`: at most `maxResizes`
-      // buckets can cross `limit` (by ascending slack), so summing the `maxResizes` largest deltas
-      // is a strict upper bound that avoids quadratic over-reservation across 256 groups.
-      if (growCandidates.length > 1) {
-        growCandidates.sort((a, b) => a.slack - b.slack);
-      }
-      let remainingRows = rows;
-      let maxResizes = 0;
-      for (const candidate of growCandidates) {
-        if (remainingRows < candidate.slack) break;
-        remainingRows -= candidate.slack;
-        maxResizes++;
-      }
-      if (maxResizes > 0) {
-        if (maxResizes < growCandidates.length) {
-          growCandidates.sort((a, b) => b.delta - a.delta);
-        }
-        for (let i = 0; i < maxResizes; i++) {
-          deltaSum += growCandidates[i]?.delta ?? 0;
-        }
-      }
-    }
+    deltaSum += boundedResizeBytes(slacks, deltas, candidates, rows);
     if (missingCount > 0) {
       const k = Math.min(missingCount, rows);
       const slotBytes = wide ? 8 : 4;
@@ -599,6 +742,7 @@ export class PrimitiveDistinct {
       i64,
     };
     this.#groups[group] = bucket;
+    this.#createdPerGroup++;
     if (group >= this.#activePerGroup) this.#activePerGroup = group + 1;
     return bucket;
   }
@@ -635,8 +779,8 @@ export class PrimitiveDistinct {
           bucket.cap = 0;
           bucket.mask = 0;
           bucket.limit = 0;
-          this.#setGroupBitset(bucket.group, bits, bitRange);
           this.#bitsetGroups++;
+          this.#setGroupBitset(bucket.group, bits, bitRange);
           return true;
         }
       }
@@ -680,12 +824,12 @@ export class PrimitiveDistinct {
     this.#memory.give(bits.byteLength);
     bucket.bits = null;
     bucket.bitRange = 0;
+    this.#bitsetGroups--;
     this.#setGroupBitset(bucket.group, null, 0);
     bucket.i32 = next;
     bucket.cap = cap;
     bucket.mask = mask;
     bucket.limit = loadLimit(cap);
-    this.#bitsetGroups--;
   }
 
   #insertBitsetI32(bucket: GroupBucket, v: number, minIncoming = 1): boolean {
@@ -765,13 +909,13 @@ export class PrimitiveDistinct {
       this.#memory.give(bits.byteLength);
       bucket.bits = null;
       bucket.bitRange = 0;
+      this.#bitsetGroups--;
       this.#setGroupBitset(bucket.group, null, 0);
       bucket.f64 = next;
       bucket.cap = cap;
       bucket.mask = mask;
       bucket.limit = loadLimit(cap);
       bucket.wide = true;
-      this.#bitsetGroups--;
       return;
     }
     const old = bucket.i32;
@@ -834,13 +978,13 @@ export class PrimitiveDistinct {
       this.#memory.give(bits.byteLength);
       bucket.bits = null;
       bucket.bitRange = 0;
+      this.#bitsetGroups--;
       this.#setGroupBitset(bucket.group, null, 0);
       bucket.i64 = next;
       bucket.cap = cap;
       bucket.mask = mask;
       bucket.limit = loadLimit(cap);
       bucket.wide = true;
-      this.#bitsetGroups--;
       return;
     }
     const old = bucket.i32;
@@ -1384,18 +1528,16 @@ export class PrimitiveDistinct {
         const group = gids[i] as number;
         const raw = values[i] as number;
         const iv = raw | 0;
-        if (iv === raw && group >>> 8 === 0) {
-          const bits = groupBits[group] as Uint32Array | null;
-          if (bits !== null && iv > 0 && iv < (groupBitRanges[group] as number)) {
-            const w = iv >>> 5;
-            const m = 1 << (iv & 31);
-            const cur = bits[w] as number;
-            if ((cur & m) !== 0) continue;
-            bits[w] = cur | m;
-            (buckets[group] as GroupBucket).size++;
-            outRows[outCount++] = i;
-            continue;
-          }
+        if (iv === raw && group >>> 8 === 0 && iv > 0 && iv < (groupBitRanges[group] as number)) {
+          const bits = groupBits[group] as Uint32Array;
+          const w = iv >>> 5;
+          const m = 1 << (iv & 31);
+          const cur = bits[w] as number;
+          if ((cur & m) !== 0) continue;
+          bits[w] = cur | m;
+          (buckets[group] as GroupBucket).size++;
+          outRows[outCount++] = i;
+          continue;
         }
         if (this.#insertF64(group, raw)) outRows[outCount++] = i;
       }
@@ -1478,26 +1620,160 @@ export class PrimitiveDistinct {
     const buckets = this.#groups;
     const fullWords = count >>> 5;
     const tail = count & 31;
-    const words = tail > 0 ? fullWords + 1 : fullWords;
-    const tailMask = tail > 0 ? (1 << tail) - 1 : -1;
-    for (let wi = 0; wi < words; wi++) {
-      let word = wi === fullWords ? (validity[wi] as number) & tailMask : (validity[wi] as number);
+    const tailMask = tail > 0 ? ((1 << tail) >>> 0) - 1 : 0;
+    if (scalar) {
+      const bucket = (buckets[0] as GroupBucket | null) ?? this.#createGroup(0, false);
+      if (!bucket.wide && bucket.bits !== null) {
+        let bits = bucket.bits;
+        let bitRange = bucket.bitRange;
+        let size = bucket.size;
+        for (let wi = 0; wi <= fullWords; wi++) {
+          let word =
+            wi < fullWords
+              ? (validity[wi] as number)
+              : tail > 0
+                ? (validity[wi] as number) & tailMask
+                : 0;
+          if (word === 0) continue;
+          const base = wi << 5;
+          while (word !== 0) {
+            const lsb = word & -word;
+            const i = base + (31 - Math.clz32(lsb));
+            word ^= lsb;
+            const raw = values[i] as number;
+            const iv = raw | 0;
+            if (iv === raw && iv > 0 && iv < bitRange) {
+              const w = iv >>> 5;
+              const m = 1 << (iv & 31);
+              const cur = bits[w] as number;
+              if ((cur & m) !== 0) continue;
+              bits[w] = cur | m;
+              size++;
+              outRows[outCount++] = i;
+              continue;
+            }
+            bucket.size = size;
+            const added =
+              iv === raw && iv !== 0
+                ? this.#insertBitsetI32(bucket, iv, 1)
+                : this.#insertF64(0, raw);
+            if (added) outRows[outCount++] = i;
+            const refreshed = this.#groups[0]?.bits ?? null;
+            if (refreshed === null) {
+              while (word !== 0) {
+                const l2 = word & -word;
+                const j = base + (31 - Math.clz32(l2));
+                word ^= l2;
+                if (this.#insertF64(0, values[j] as number)) outRows[outCount++] = j;
+              }
+              for (let wj = wi + 1; wj <= fullWords; wj++) {
+                let w2 =
+                  wj < fullWords
+                    ? (validity[wj] as number)
+                    : tail > 0
+                      ? (validity[wj] as number) & tailMask
+                      : 0;
+                if (w2 === 0) continue;
+                const b2 = wj << 5;
+                while (w2 !== 0) {
+                  const l2 = w2 & -w2;
+                  const j = b2 + (31 - Math.clz32(l2));
+                  w2 ^= l2;
+                  if (this.#insertF64(0, values[j] as number)) outRows[outCount++] = j;
+                }
+              }
+              return outCount;
+            }
+            bits = refreshed;
+            bitRange = bucket.bitRange;
+            size = bucket.size;
+          }
+        }
+        bucket.size = size;
+        return outCount;
+      }
+      for (let wi = 0; wi <= fullWords; wi++) {
+        let word =
+          wi < fullWords
+            ? (validity[wi] as number)
+            : tail > 0
+              ? (validity[wi] as number) & tailMask
+              : 0;
+        if (word === 0) continue;
+        const base = wi << 5;
+        while (word !== 0) {
+          const lsb = word & -word;
+          const i = base + (31 - Math.clz32(lsb));
+          word ^= lsb;
+          if (this.#insertF64(0, values[i] as number)) outRows[outCount++] = i;
+        }
+      }
+      return outCount;
+    }
+
+    let groupBits = this.#groupBits;
+    let groupBitRanges = this.#groupBitRanges;
+    if (
+      groupBits !== null &&
+      groupBitRanges !== null &&
+      this.#bitsetGroups > 0 &&
+      this.#bitsetGroups === this.#activePerGroup
+    ) {
+      for (let wi = 0; wi <= fullWords; wi++) {
+        let word =
+          wi < fullWords
+            ? (validity[wi] as number)
+            : tail > 0
+              ? (validity[wi] as number) & tailMask
+              : 0;
+        if (word === 0) continue;
+        const base = wi << 5;
+        while (word !== 0) {
+          const lsb = word & -word;
+          const i = base + (31 - Math.clz32(lsb));
+          word ^= lsb;
+          const group = gids[i] as number;
+          const raw = values[i] as number;
+          const iv = raw | 0;
+          if (iv === raw && group >>> 8 === 0 && iv > 0 && iv < (groupBitRanges[group] as number)) {
+            const bits = groupBits[group] as Uint32Array;
+            const w = iv >>> 5;
+            const m = 1 << (iv & 31);
+            const cur = bits[w] as number;
+            if ((cur & m) !== 0) continue;
+            bits[w] = cur | m;
+            (buckets[group] as GroupBucket).size++;
+            outRows[outCount++] = i;
+            continue;
+          }
+          if (this.#insertF64(group, raw)) outRows[outCount++] = i;
+        }
+      }
+      return outCount;
+    }
+
+    for (let wi = 0; wi <= fullWords; wi++) {
+      let word =
+        wi < fullWords
+          ? (validity[wi] as number)
+          : tail > 0
+            ? (validity[wi] as number) & tailMask
+            : 0;
       if (word === 0) continue;
       const base = wi << 5;
       while (word !== 0) {
         const lsb = word & -word;
         const i = base + (31 - Math.clz32(lsb));
         word ^= lsb;
-        const group = scalar ? 0 : (gids[i] as number);
+        const group = gids[i] as number;
         const raw = values[i] as number;
         const iv = raw | 0;
         if (iv === raw && iv !== 0 && group >>> 8 === 0) {
-          const groupBits = this.#groupBits;
-          const groupBitRanges = this.#groupBitRanges;
           if (groupBits !== null && groupBitRanges !== null) {
-            const bits = groupBits[group] as Uint32Array | null;
-            if (bits !== null) {
-              if (iv > 0 && iv < (groupBitRanges[group] as number)) {
+            const bitRange = groupBitRanges[group] as number;
+            if (bitRange > 0) {
+              if (iv > 0 && iv < bitRange) {
+                const bits = groupBits[group] as Uint32Array;
                 const w = iv >>> 5;
                 const m = 1 << (iv & 31);
                 const cur = bits[w] as number;
@@ -1528,6 +1804,8 @@ export class PrimitiveDistinct {
             if (cur === iv) continue;
             if (bucket.size + 1 > bucket.limit) {
               if (this.#growGroupI32(bucket, bucket.size + 1, iv)) {
+                groupBits = this.#groupBits;
+                groupBitRanges = this.#groupBitRanges;
                 if (this.#insertBitsetI32(bucket, iv, 1)) outRows[outCount++] = i;
                 continue;
               }
@@ -1543,6 +1821,229 @@ export class PrimitiveDistinct {
           }
         }
         if (this.#insertF64(group, raw)) outRows[outCount++] = i;
+        groupBits = this.#groupBits;
+        groupBitRanges = this.#groupBitRanges;
+      }
+    }
+    return outCount;
+  }
+
+  /** Fast path for flat `i32`/`date` vectors with a validity bitmap using word-level `clz32` loops. */
+  #filterValidI32(
+    values: Int32Array,
+    validity: Uint32Array,
+    gids: Int32Array,
+    count: number,
+    scalar: boolean,
+    outRows: Uint16Array,
+  ): number {
+    let outCount = 0;
+    const buckets = this.#groups;
+    const fullWords = count >>> 5;
+    const tail = count & 31;
+    const tailMask = tail > 0 ? ((1 << tail) >>> 0) - 1 : 0;
+    if (scalar) {
+      const bucket = (buckets[0] as GroupBucket | null) ?? this.#createGroup(0, false);
+      if (!bucket.wide && bucket.bits !== null) {
+        let bits = bucket.bits;
+        let bitRange = bucket.bitRange;
+        let size = bucket.size;
+        for (let wi = 0; wi <= fullWords; wi++) {
+          let word =
+            wi < fullWords
+              ? (validity[wi] as number)
+              : tail > 0
+                ? (validity[wi] as number) & tailMask
+                : 0;
+          if (word === 0) continue;
+          const base = wi << 5;
+          while (word !== 0) {
+            const lsb = word & -word;
+            const i = base + (31 - Math.clz32(lsb));
+            word ^= lsb;
+            const iv = values[i] as number;
+            if (iv > 0 && iv < bitRange) {
+              const w = iv >>> 5;
+              const m = 1 << (iv & 31);
+              const cur = bits[w] as number;
+              if ((cur & m) !== 0) continue;
+              bits[w] = cur | m;
+              size++;
+              outRows[outCount++] = i;
+              continue;
+            }
+            if (iv === 0) {
+              if (!bucket.hasZero) {
+                bucket.hasZero = true;
+                outRows[outCount++] = i;
+              }
+              continue;
+            }
+            bucket.size = size;
+            if (this.#insertBitsetI32(bucket, iv, 1)) outRows[outCount++] = i;
+            const refreshed = this.#groups[0]?.bits ?? null;
+            if (refreshed === null) {
+              while (word !== 0) {
+                const l2 = word & -word;
+                const j = base + (31 - Math.clz32(l2));
+                word ^= l2;
+                if (this.#insertI32(0, values[j] as number)) outRows[outCount++] = j;
+              }
+              for (let wj = wi + 1; wj <= fullWords; wj++) {
+                let w2 =
+                  wj < fullWords
+                    ? (validity[wj] as number)
+                    : tail > 0
+                      ? (validity[wj] as number) & tailMask
+                      : 0;
+                if (w2 === 0) continue;
+                const b2 = wj << 5;
+                while (w2 !== 0) {
+                  const l2 = w2 & -w2;
+                  const j = b2 + (31 - Math.clz32(l2));
+                  w2 ^= l2;
+                  if (this.#insertI32(0, values[j] as number)) outRows[outCount++] = j;
+                }
+              }
+              return outCount;
+            }
+            bits = refreshed;
+            bitRange = bucket.bitRange;
+            size = bucket.size;
+          }
+        }
+        bucket.size = size;
+        return outCount;
+      }
+      for (let wi = 0; wi <= fullWords; wi++) {
+        let word =
+          wi < fullWords
+            ? (validity[wi] as number)
+            : tail > 0
+              ? (validity[wi] as number) & tailMask
+              : 0;
+        if (word === 0) continue;
+        const base = wi << 5;
+        while (word !== 0) {
+          const lsb = word & -word;
+          const i = base + (31 - Math.clz32(lsb));
+          word ^= lsb;
+          if (this.#insertI32(0, values[i] as number)) outRows[outCount++] = i;
+        }
+      }
+      return outCount;
+    }
+
+    let groupBits = this.#groupBits;
+    let groupBitRanges = this.#groupBitRanges;
+    if (
+      groupBits !== null &&
+      groupBitRanges !== null &&
+      this.#bitsetGroups > 0 &&
+      this.#bitsetGroups === this.#activePerGroup
+    ) {
+      for (let wi = 0; wi <= fullWords; wi++) {
+        let word =
+          wi < fullWords
+            ? (validity[wi] as number)
+            : tail > 0
+              ? (validity[wi] as number) & tailMask
+              : 0;
+        if (word === 0) continue;
+        const base = wi << 5;
+        while (word !== 0) {
+          const lsb = word & -word;
+          const i = base + (31 - Math.clz32(lsb));
+          word ^= lsb;
+          const group = gids[i] as number;
+          const iv = values[i] as number;
+          if (group >>> 8 === 0 && iv > 0 && iv < (groupBitRanges[group] as number)) {
+            const bits = groupBits[group] as Uint32Array;
+            const w = iv >>> 5;
+            const m = 1 << (iv & 31);
+            const cur = bits[w] as number;
+            if ((cur & m) !== 0) continue;
+            bits[w] = cur | m;
+            (buckets[group] as GroupBucket).size++;
+            outRows[outCount++] = i;
+            continue;
+          }
+          if (this.#insertI32(group, iv)) outRows[outCount++] = i;
+        }
+      }
+      return outCount;
+    }
+
+    for (let wi = 0; wi <= fullWords; wi++) {
+      let word =
+        wi < fullWords
+          ? (validity[wi] as number)
+          : tail > 0
+            ? (validity[wi] as number) & tailMask
+            : 0;
+      if (word === 0) continue;
+      const base = wi << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const i = base + (31 - Math.clz32(lsb));
+        word ^= lsb;
+        const group = gids[i] as number;
+        const iv = values[i] as number;
+        if (iv !== 0 && group >>> 8 === 0) {
+          if (groupBits !== null && groupBitRanges !== null) {
+            const bitRange = groupBitRanges[group] as number;
+            if (bitRange > 0) {
+              if (iv > 0 && iv < bitRange) {
+                const bits = groupBits[group] as Uint32Array;
+                const w = iv >>> 5;
+                const m = 1 << (iv & 31);
+                const cur = bits[w] as number;
+                if ((cur & m) !== 0) continue;
+                bits[w] = cur | m;
+                (buckets[group] as GroupBucket).size++;
+                outRows[outCount++] = i;
+                continue;
+              }
+              const bucket = buckets[group] as GroupBucket;
+              if (this.#insertBitsetI32(bucket, iv, 1)) outRows[outCount++] = i;
+              continue;
+            }
+          }
+          const bucket = buckets[group] as GroupBucket | null;
+          if (bucket !== null && !bucket.wide && bucket.bits === null) {
+            let slots = bucket.i32;
+            let mask = bucket.mask;
+            let h = Math.imul(iv, 0x9e3779b1);
+            h ^= h >>> 16;
+            h = Math.imul(h, 0x85ebca6b);
+            let s = (h ^ (h >>> 13)) & mask;
+            let cur = slots[s] as number;
+            while (cur !== 0 && cur !== iv) {
+              s = (s + 1) & mask;
+              cur = slots[s] as number;
+            }
+            if (cur === iv) continue;
+            if (bucket.size + 1 > bucket.limit) {
+              if (this.#growGroupI32(bucket, bucket.size + 1, iv)) {
+                groupBits = this.#groupBits;
+                groupBitRanges = this.#groupBitRanges;
+                if (this.#insertBitsetI32(bucket, iv, 1)) outRows[outCount++] = i;
+                continue;
+              }
+              slots = bucket.i32;
+              mask = bucket.mask;
+              s = hashI32(iv) & mask;
+              while (slots[s] !== 0) s = (s + 1) & mask;
+            }
+            slots[s] = iv;
+            bucket.size++;
+            outRows[outCount++] = i;
+            continue;
+          }
+        }
+        if (this.#insertI32(group, iv)) outRows[outCount++] = i;
+        groupBits = this.#groupBits;
+        groupBitRanges = this.#groupBitRanges;
       }
     }
     return outCount;
@@ -1662,28 +2163,58 @@ export class PrimitiveDistinct {
       }
       return outCount;
     }
+    let groupBits = this.#groupBits;
+    let groupBitRanges = this.#groupBitRanges;
+    if (
+      groupBits !== null &&
+      groupBitRanges !== null &&
+      this.#bitsetGroups > 0 &&
+      this.#bitsetGroups === this.#activePerGroup
+    ) {
+      for (let i = 0; i < count; i++) {
+        const group = gids[i] as number;
+        const iv = values[i] as number;
+        if (group >>> 8 === 0 && iv > 0 && iv < (groupBitRanges[group] as number)) {
+          const bits = groupBits[group] as Uint32Array;
+          const w = iv >>> 5;
+          const m = 1 << (iv & 31);
+          const cur = bits[w] as number;
+          if ((cur & m) !== 0) continue;
+          bits[w] = cur | m;
+          (buckets[group] as GroupBucket).size++;
+          outRows[outCount++] = i;
+          continue;
+        }
+        if (this.#insertI32(group, iv)) outRows[outCount++] = i;
+      }
+      return outCount;
+    }
     for (let i = 0; i < count; i++) {
       const group = gids[i] as number;
       const iv = values[i] as number;
       if (iv !== 0 && group >>> 8 === 0) {
-        const bucket = buckets[group] as GroupBucket | null;
-        if (bucket !== null && !bucket.wide) {
-          const bits = bucket.bits;
-          if (bits !== null) {
-            if (iv > 0 && iv < bucket.bitRange) {
+        if (groupBits !== null && groupBitRanges !== null) {
+          const bitRange = groupBitRanges[group] as number;
+          if (bitRange > 0) {
+            if (iv > 0 && iv < bitRange) {
+              const bits = groupBits[group] as Uint32Array;
               const w = iv >>> 5;
               const m = 1 << (iv & 31);
               const cur = bits[w] as number;
               if ((cur & m) !== 0) continue;
               bits[w] = cur | m;
-              bucket.size++;
+              (buckets[group] as GroupBucket).size++;
               outRows[outCount++] = i;
               continue;
             }
+            const bucket = buckets[group] as GroupBucket;
             const rem = countRemainingGroup(gids, i, count, group);
             if (this.#insertBitsetI32(bucket, iv, rem)) outRows[outCount++] = i;
             continue;
           }
+        }
+        const bucket = buckets[group] as GroupBucket | null;
+        if (bucket !== null && !bucket.wide && bucket.bits === null) {
           let slots = bucket.i32;
           let mask = bucket.mask;
           let h = Math.imul(iv, 0x9e3779b1);
@@ -1699,6 +2230,8 @@ export class PrimitiveDistinct {
           if (bucket.size + 1 > bucket.limit) {
             const rem = countRemainingGroup(gids, i, count, group);
             if (this.#growGroupI32(bucket, bucket.size + rem, iv)) {
+              groupBits = this.#groupBits;
+              groupBitRanges = this.#groupBitRanges;
               if (this.#insertBitsetI32(bucket, iv, rem)) outRows[outCount++] = i;
               continue;
             }
@@ -1714,6 +2247,8 @@ export class PrimitiveDistinct {
         }
       }
       if (this.#insertI32(group, iv)) outRows[outCount++] = i;
+      groupBits = this.#groupBits;
+      groupBitRanges = this.#groupBitRanges;
     }
     return outCount;
   }
@@ -1868,29 +2403,62 @@ export class PrimitiveDistinct {
       }
       return outCount;
     }
+    let groupBits = this.#groupBits;
+    let groupBitRanges = this.#groupBitRanges;
+    if (
+      groupBits !== null &&
+      groupBitRanges !== null &&
+      this.#bitsetGroups > 0 &&
+      this.#bitsetGroups === this.#activePerGroup
+    ) {
+      for (let i = 0; i < count; i++) {
+        const group = gids[i] as number;
+        const v = values[i] as number;
+        const iv = v | 0;
+        if (iv === v && group >>> 8 === 0 && iv > 0 && iv < (groupBitRanges[group] as number)) {
+          const bits = groupBits[group] as Uint32Array;
+          const w = iv >>> 5;
+          const m = 1 << (iv & 31);
+          const cur = bits[w] as number;
+          if ((cur & m) !== 0) continue;
+          bits[w] = cur | m;
+          (buckets[group] as GroupBucket).size++;
+          outRows[outCount++] = i;
+          continue;
+        }
+        const added =
+          iv === v ? this.#insertI32(group, iv) : this.#insertI64(group, safeToLo(v), safeToHi(v));
+        if (added) outRows[outCount++] = i;
+      }
+      return outCount;
+    }
     for (let i = 0; i < count; i++) {
       const group = gids[i] as number;
       const v = values[i] as number;
       const iv = v | 0;
       if (iv === v && iv !== 0 && group >>> 8 === 0) {
-        const bucket = buckets[group] as GroupBucket | null;
-        if (bucket !== null && !bucket.wide) {
-          const bits = bucket.bits;
-          if (bits !== null) {
-            if (iv > 0 && iv < bucket.bitRange) {
+        if (groupBits !== null && groupBitRanges !== null) {
+          const bitRange = groupBitRanges[group] as number;
+          if (bitRange > 0) {
+            if (iv > 0 && iv < bitRange) {
+              const bits = groupBits[group] as Uint32Array;
               const w = iv >>> 5;
               const m = 1 << (iv & 31);
               const cur = bits[w] as number;
               if ((cur & m) !== 0) continue;
               bits[w] = cur | m;
-              bucket.size++;
+              (buckets[group] as GroupBucket).size++;
               outRows[outCount++] = i;
               continue;
             }
+            const bucket = buckets[group] as GroupBucket;
             const rem = countRemainingGroup(gids, i, count, group);
             if (this.#insertBitsetI32(bucket, iv, rem)) outRows[outCount++] = i;
             continue;
           }
+        }
+        const bucket = buckets[group] as GroupBucket | null;
+        if (bucket !== null && !bucket.wide && bucket.bits === null) {
           let slots = bucket.i32;
           let mask = bucket.mask;
           let h = Math.imul(iv, 0x9e3779b1);
@@ -1906,6 +2474,8 @@ export class PrimitiveDistinct {
           if (bucket.size + 1 > bucket.limit) {
             const rem = countRemainingGroup(gids, i, count, group);
             if (this.#growGroupI32(bucket, bucket.size + rem, iv)) {
+              groupBits = this.#groupBits;
+              groupBitRanges = this.#groupBitRanges;
               if (this.#insertBitsetI32(bucket, iv, rem)) outRows[outCount++] = i;
               continue;
             }
@@ -1923,6 +2493,8 @@ export class PrimitiveDistinct {
       const added =
         iv === v ? this.#insertI32(group, iv) : this.#insertI64(group, safeToLo(v), safeToHi(v));
       if (added) outRows[outCount++] = i;
+      groupBits = this.#groupBits;
+      groupBitRanges = this.#groupBitRanges;
     }
     return outCount;
   }
@@ -1968,10 +2540,76 @@ export class PrimitiveDistinct {
       return out;
     }
 
+    // Hot path: flat nullable int32/date (e.g. COUNT(DISTINCT CASE WHEN ... THEN id END)).
+    if (rows === null && validity !== null && vector.form === "flat" && data.layout === "i32") {
+      out.count = this.#filterValidI32(data.values, validity, gids, count, scalar, outRows);
+      return out;
+    }
+
     // Hot path: flat non-null safe int64/time/timestamp.
     if (dense && data.layout === "int64" && data.values.repr === "safe") {
       out.count = this.#filterDenseSafeI64(data.values.values, gids, count, scalar, outRows);
       return out;
+    }
+
+    // Hot path: selected flat non-null f64/i32 when all active per-group buckets are bitsets.
+    if (
+      vector.form === "flat" &&
+      validity === null &&
+      !scalar &&
+      this.#groupBits !== null &&
+      this.#groupBitRanges !== null &&
+      this.#bitsetGroups > 0 &&
+      this.#bitsetGroups === this.#activePerGroup
+    ) {
+      const groupBits = this.#groupBits;
+      const groupBitRanges = this.#groupBitRanges;
+      const buckets = this.#groups;
+      if (data.layout === "f64") {
+        const values = data.values;
+        for (let k = 0; k < count; k++) {
+          const row = active[k] as number;
+          const group = gids[row] as number;
+          const raw = values[row] as number;
+          const iv = raw | 0;
+          if (iv === raw && group >>> 8 === 0 && iv > 0 && iv < (groupBitRanges[group] as number)) {
+            const bits = groupBits[group] as Uint32Array;
+            const w = iv >>> 5;
+            const m = 1 << (iv & 31);
+            const cur = bits[w] as number;
+            if ((cur & m) !== 0) continue;
+            bits[w] = cur | m;
+            (buckets[group] as GroupBucket).size++;
+            outRows[outCount++] = row;
+            continue;
+          }
+          if (this.#insertF64(group, raw)) outRows[outCount++] = row;
+        }
+        out.count = outCount;
+        return out;
+      }
+      if (data.layout === "i32") {
+        const values = data.values;
+        for (let k = 0; k < count; k++) {
+          const row = active[k] as number;
+          const group = gids[row] as number;
+          const iv = values[row] as number;
+          if (group >>> 8 === 0 && iv > 0 && iv < (groupBitRanges[group] as number)) {
+            const bits = groupBits[group] as Uint32Array;
+            const w = iv >>> 5;
+            const m = 1 << (iv & 31);
+            const cur = bits[w] as number;
+            if ((cur & m) !== 0) continue;
+            bits[w] = cur | m;
+            (buckets[group] as GroupBucket).size++;
+            outRows[outCount++] = row;
+            continue;
+          }
+          if (this.#insertI32(group, iv)) outRows[outCount++] = row;
+        }
+        out.count = outCount;
+        return out;
+      }
     }
 
     const codes = vector.form === "dictionary" ? vector.codes : null;
@@ -2250,7 +2888,9 @@ export class PrimitiveDistinct {
     this.#groupBits = null;
     this.#groupBitRanges = null;
     this.#activePerGroup = 0;
+    this.#createdPerGroup = 0;
     this.#bitsetGroups = 0;
+    this.#minBitRange = 0;
     this.#ovCap = 0;
     this.#ovMask = 0;
     this.#ovLimit = 0;
