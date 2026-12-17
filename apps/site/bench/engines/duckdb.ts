@@ -31,7 +31,7 @@ import type {
 
 export const DUCKDB_REQUIRED_PACKAGE_VERSION = "1.32.0";
 export const DUCKDB_PERSISTENCE_LABEL =
-  "OPFS · persistent DuckDB database file (CHECKPOINT verified on reopen; flushed on close)";
+  "OPFS · persistent DuckDB file + WAL (CHECKPOINT on load/close; flushed on close)";
 
 const BATCH_ROWS = 50_000;
 const SQL_DIRECT_ROW_LIMIT = 100;
@@ -135,7 +135,7 @@ async function removeOpfsEntries(fileName: string): Promise<void> {
 
 async function openDuckdbOpfs(fileName: string): Promise<OpenDuckdbInstance> {
   // Refuse to open unless OPFS is genuinely available — never fall back to `:memory:`.
-  await requireOpfsRoot();
+  const root = await requireOpfsRoot();
   if (typeof Worker !== "function") {
     throw new Error(
       "DuckDB-Wasm requires Web Worker support to open a durable OPFS database (in-memory fallback is disabled).",
@@ -156,9 +156,25 @@ async function openDuckdbOpfs(fileName: string): Promise<OpenDuckdbInstance> {
   const worker = new Worker(bundle.mainWorker);
   const database = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
   const opfsUri = opfsUriFor(fileName);
+  const walFileName = `${fileName}.wal`;
+  const walUri = `${opfsUri}.wal`;
   let connection: DuckDB.AsyncDuckDBConnection | undefined;
   try {
     await database.instantiate(bundle.mainModule);
+    // DuckDB-Wasm 1.32.0's `prepareDBFileHandle` skips `registerFileHandleAsync` whenever a file's
+    // size is 0 (`!fromCached && handle.getSize()`). On reopen after a clean CHECKPOINT + stale WAL
+    // removal, the `.duckdb` file is non-empty while `.duckdb.wal` is newly created at 0 bytes;
+    // skipping WAL registration causes the very first write commit (`CREATE TABLE`, `INSERT`,
+    // `UPDATE`, `UPSERT`, `CREATE INDEX`) to fail with
+    // `TransactionContext Error: Failed to commit: File is not opened in write mode`.
+    // Registering the OPFS WAL file handle explicitly up front ensures DuckDB opens it writable.
+    const walHandle = await root.getFileHandle(walFileName, { create: true });
+    await database.registerFileHandle(
+      walUri,
+      walHandle,
+      duckdb.DuckDBDataProtocol.BROWSER_FSACCESS,
+      true,
+    );
     await database.open({
       path: opfsUri,
       accessMode: duckdb.DuckDBAccessMode.READ_WRITE,
@@ -185,7 +201,7 @@ async function openDuckdbOpfs(fileName: string): Promise<OpenDuckdbInstance> {
     };
   } catch (error) {
     if (connection !== undefined) await connection.close().catch(() => undefined);
-    await database.dropFiles([opfsUri, `${opfsUri}.wal`]).catch(() => undefined);
+    await database.dropFiles([opfsUri, walUri]).catch(() => undefined);
     await database.terminate().catch(() => undefined);
     worker.terminate();
     const detail = error instanceof Error ? error.message : String(error);
@@ -469,10 +485,10 @@ export const duckdbDriver: EngineDriver = {
         await instance.connection.query("ROLLBACK").catch(() => undefined);
         throw error;
       }
-      // DuckDB-Wasm 1.32.0's OPFS runtime leaves syncFile() as a no-op (flush() runs only in
-      // closeFile/dropFile). CHECKPOINT writes the transaction through to the OPFS database file;
-      // final OS-level flush happens when the session closes.
-      await instance.connection.query("CHECKPOINT");
+      // Commits land in DuckDB's OPFS WAL (`opfs://...duckdb.wal`) without forcing a full-DB
+      // CHECKPOINT on every single write, keeping writes apples-to-apples with WAL/journal commits
+      // in Minnow and SQLite. `close()` checkpoints the WAL into the `.duckdb` file and flushes.
+      // Note: DuckDB-Wasm 1.32.0 leaves `syncFile()` as a no-op, so OS-level flush runs on close.
     };
 
     return {

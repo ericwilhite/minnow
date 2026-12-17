@@ -41,11 +41,12 @@ import { xxHash32, xxHash32View } from "../../hash/xxhash32.js";
 import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
-import { MAX_SAFE } from "../../vector/int64.js";
+import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
 import { compareBytes, type ByteCharge } from "../../vector/varlen.js";
 import type { RankColumn } from "./group-top-n.js";
 import {
-  BATCH_ROWS,
+  BATCH_ROWS as IMPORTED_BATCH_ROWS,
+  newDictionaryId,
   type FlatVector,
   type Selection,
   type Validity,
@@ -53,7 +54,11 @@ import {
   type VectorData,
 } from "../../vector/vector.js";
 import { int64Words } from "../kernels/limbs.js";
-import { IDENTITY, flatOf, isValidSlot, slotOf } from "../kernels/vectors.js";
+import { IDENTITY as IMPORTED_IDENTITY, flatOf, isValidSlot, slotOf } from "../kernels/vectors.js";
+
+const MAX_SAFE = IMPORTED_MAX_SAFE;
+const BATCH_ROWS = IMPORTED_BATCH_ROWS;
+const IDENTITY = IMPORTED_IDENTITY;
 import { GroupValues } from "./values.js";
 import { arrayGrowth, payloadBytes } from "./growth.js";
 
@@ -254,6 +259,14 @@ interface KeyColumn {
   assign(key: Vector, length: number, rows: Selection | null, ids: Int32Array): void;
   /** The key values of ids from … from + count − 1, or of `ids[0 … count)` when given. */
   emit(type: PhysicalType, from: number, count: number, ids: Int32Array | null): FlatVector;
+  /** Optional dictionary-preserving output for borrowed pipeline batches (falls back to `emit`). */
+  outputVectorBytes?(
+    type: PhysicalType,
+    from: number,
+    count: number,
+    ids: Int32Array | null,
+  ): number;
+  emitVector?(type: PhysicalType, from: number, count: number, ids: Int32Array | null): Vector;
   /** An upper bound of the bytes `emit` allocates for the same ids. */
   outputBytes(type: PhysicalType, from: number, count: number, ids: Int32Array | null): number;
   /** Optional direct read-only ranking view for GroupTopN (immutable during finish). */
@@ -334,6 +347,121 @@ class IdColumns {
 }
 
 const EMPTY_F64 = new Float64Array(0);
+const EMPTY_I32 = new Int32Array(0);
+
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+/**
+ * Standalone tight direct-mode f64 key assignment loops so V8 compiles each loop on its own
+ * without slow-path register pressure. Returns `countNow` when all `count` rows completed,
+ * or `~stopIdx` (with `DIRECT_OUT_COUNT[0] = countNow`) on the first row requiring key-array
+ * growth, direct-table widening, or hash fallback.
+ */
+const DIRECT_OUT_COUNT = new Int32Array(1);
+
+function assignDirectF64Dense(
+  values: Float64Array,
+  count: number,
+  direct: Int32Array,
+  base: number,
+  span: number,
+  keys: Float64Array,
+  keyCap: number,
+  countNow: number,
+  ids: Int32Array,
+): number {
+  if (
+    count >= 4 &&
+    (values[0] === values[1] || values[1] === values[2] || values[2] === values[3])
+  ) {
+    let lastV = NaN;
+    let lastId = -1;
+    for (let i = 0; i < count; i++) {
+      const v = values[i] as number;
+      if (v === lastV) {
+        ids[i] = lastId;
+        continue;
+      }
+      const iv = v | 0;
+      const slot = iv - base;
+      if (iv !== v || slot >>> 0 >= span) {
+        DIRECT_OUT_COUNT[0] = countNow;
+        return ~i;
+      }
+      let id = (direct[slot] as number) - 1;
+      if (id < 0) {
+        if (countNow >= keyCap) {
+          DIRECT_OUT_COUNT[0] = countNow;
+          return ~i;
+        }
+        id = countNow++;
+        keys[id] = iv;
+        direct[slot] = id + 1;
+      }
+      lastV = iv;
+      lastId = id;
+      ids[i] = id;
+    }
+    return countNow;
+  }
+  for (let i = 0; i < count; i++) {
+    const v = values[i] as number;
+    const iv = v | 0;
+    const slot = iv - base;
+    if (iv !== v || slot >>> 0 >= span) {
+      DIRECT_OUT_COUNT[0] = countNow;
+      return ~i;
+    }
+    let id = (direct[slot] as number) - 1;
+    if (id < 0) {
+      if (countNow >= keyCap) {
+        DIRECT_OUT_COUNT[0] = countNow;
+        return ~i;
+      }
+      id = countNow++;
+      keys[id] = iv;
+      direct[slot] = id + 1;
+    }
+    ids[i] = id;
+  }
+  return countNow;
+}
+
+function assignDirectF64Selected(
+  values: Float64Array,
+  rows: Uint16Array,
+  count: number,
+  direct: Int32Array,
+  base: number,
+  span: number,
+  keys: Float64Array,
+  keyCap: number,
+  countNow: number,
+  ids: Int32Array,
+): number {
+  for (let k = 0; k < count; k++) {
+    const i = rows[k] as number;
+    const v = values[i] as number;
+    const iv = v | 0;
+    const slot = iv - base;
+    if (iv !== v || slot >>> 0 >= span) {
+      DIRECT_OUT_COUNT[0] = countNow;
+      return ~k;
+    }
+    let id = (direct[slot] as number) - 1;
+    if (id < 0) {
+      if (countNow >= keyCap) {
+        DIRECT_OUT_COUNT[0] = countNow;
+        return ~k;
+      }
+      id = countNow++;
+      keys[id] = iv;
+      direct[slot] = id + 1;
+    }
+    ids[i] = id;
+  }
+  return countNow;
+}
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 
 /**
  * bool, float4, float8 keys: direct-mapped int32 array while flat f64 keys are exact int32s in
@@ -373,15 +501,15 @@ class NumberKeys implements KeyColumn {
   growthBytes(key: Vector, rows: number): number {
     const groups = this.count + rows;
     const slotLen = this.#slotIds === null ? 0 : this.#slotIds.length;
-    const hashGrowth =
+    const hashTableGrowth =
       arrayGrowth(slotLen, Math.max(INIT_SLOTS, 2 * groups), 12, true) +
       arrayGrowth(
         this.#hashes === null ? 0 : this.#hashes.length,
         Math.max(INIT_SLOTS, groups),
         4,
         true,
-      ) +
-      arrayGrowth(this.#keys.length, groups, 8);
+      );
+    const keyGrowth = arrayGrowth(this.#keys.length, groups, 8);
     if (
       key.form === "flat" &&
       key.validity === null &&
@@ -391,9 +519,9 @@ class NumberKeys implements KeyColumn {
       let slots = this.#slotIds === null ? INIT_SLOTS : this.#slotIds.length;
       while (slots < 2 * (this.count + Math.max(BATCH_ROWS, rows))) slots *= 2;
       const directBudget = Math.min(4 * DIRECT_MAX_SPAN, 12 * Math.max(DIRECT_MIN_SPAN, slots));
-      return hashGrowth + directBudget;
+      return keyGrowth + Math.max(hashTableGrowth, directBudget);
     }
-    return hashGrowth;
+    return keyGrowth + hashTableGrowth;
   }
 
   readonly #memory: Charged;
@@ -407,6 +535,12 @@ class NumberKeys implements KeyColumn {
   /** Direct mode for exact int32 values in float64 columns; null when hashing. */
   #direct: Int32Array | null = null;
   #base = 0;
+  get directTable(): Int32Array | null {
+    return this.#direct;
+  }
+  get directBase(): number {
+    return this.#base;
+  }
   #min = Infinity;
   #max = -Infinity;
   #hashOnly = false;
@@ -427,12 +561,18 @@ class NumberKeys implements KeyColumn {
   }
   #toDirect(low: number, span: number): void {
     const direct = this.#memory.make(Int32Array, span);
-    const keys = this.#keys;
-    for (let id = 0; id < this.count; id++) {
-      if (id === this.#nullId) continue;
-      direct[(keys[id] ?? 0) - low] = id + 1;
+    const old = this.#direct;
+    if (old !== null && low === this.#base && old.length <= span) {
+      direct.set(old);
+      this.#memory.give(old.byteLength);
+    } else {
+      const keys = this.#keys;
+      for (let id = 0; id < this.count; id++) {
+        if (id === this.#nullId) continue;
+        direct[(keys[id] ?? 0) - low] = id + 1;
+      }
+      if (old !== null) this.#memory.give(old.byteLength);
     }
-    if (this.#direct !== null) this.#memory.give(this.#direct.byteLength);
     this.#direct = direct;
     this.#base = low;
   }
@@ -440,13 +580,27 @@ class NumberKeys implements KeyColumn {
     const span = max - min + 1;
     let slots = INIT_SLOTS;
     while (slots < 2 * (this.count + BATCH_ROWS)) slots *= 2;
-    if (span <= 0 || span > DIRECT_MAX_SPAN || span > Math.max(DIRECT_MIN_SPAN, 2 * slots))
-      return false;
-    const slack = Math.min(span >>> 2, (DIRECT_MAX_SPAN - span) >>> 1);
-    const low = Math.max(-0x8000_0000, min - slack);
+    const cap = Math.min(DIRECT_MAX_SPAN, Math.max(DIRECT_MIN_SPAN, 2 * slots));
+    if (span <= 0 || span > cap) return false;
+    const old = this.#direct;
     this.#min = min;
     this.#max = max;
-    this.#toDirect(low, span + 2 * slack);
+    if (old !== null && min >= this.#base && max - this.#base + 1 <= cap) {
+      const target = Math.min(cap, Math.max(max - this.#base + 1, old.length * 4));
+      this.#toDirect(this.#base, target);
+      return true;
+    }
+    if (old === null && min >= 0 && max < Math.min(cap, DIRECT_MIN_SPAN)) {
+      this.#toDirect(0, Math.min(cap, DIRECT_MIN_SPAN));
+      return true;
+    }
+    const slack = Math.min(span >>> 2, (cap - span) >>> 1);
+    const low = Math.max(-0x8000_0000, min - slack);
+    const target = Math.min(
+      cap,
+      Math.max(DIRECT_MIN_SPAN, span + 2 * slack, old !== null ? old.length * 2 : 0),
+    );
+    this.#toDirect(low, target);
     return true;
   }
   #toHash(): void {
@@ -535,73 +689,86 @@ class NumberKeys implements KeyColumn {
     let keys = this.#keys;
     let keyCap = keys.length;
     let countNow = this.count;
-    let min = this.#min;
-    let max = this.#max;
+    const res =
+      rows === IDENTITY
+        ? assignDirectF64Dense(values, count, direct, base, span, keys, keyCap, countNow, ids)
+        : assignDirectF64Selected(
+            values,
+            rows,
+            count,
+            direct,
+            base,
+            span,
+            keys,
+            keyCap,
+            countNow,
+            ids,
+          );
+    if (res >= 0) {
+      this.count = res;
+      return;
+    }
+    const pos = ~res;
+    countNow = DIRECT_OUT_COUNT[0] ?? countNow;
     let split = -1;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
     if (rows === IDENTITY) {
-      for (let i = 0; i < count; i++) {
-        const v = values[i] ?? 0;
+      for (let i = pos; i < count; i++) {
+        const v = values[i] as number;
         const iv = v | 0;
-        if (iv !== v) {
-          split = i;
-          break;
-        }
         const slot = iv - base;
-        if (slot >>> 0 >= span) {
+        if (iv !== v || slot >>> 0 >= span) {
           split = i;
           break;
         }
-        let id = (direct[slot] ?? 0) - 1;
+        let id = (direct[slot] as number) - 1;
         if (id < 0) {
           id = countNow++;
           if (id >= keyCap) {
             this.count = countNow;
-            keys = this.#keys = this.#memory.float64(keys, grownCapacity(keyCap, keyCap + 1));
+            let nextCap = grownCapacity(keyCap, keyCap + 1);
+            const target = Math.min(span, countNow + (count - i - 1));
+            while (nextCap < target) nextCap = grownCapacity(nextCap, nextCap + 1);
+            keys = this.#keys = this.#memory.float64(keys, nextCap);
             keyCap = keys.length;
           }
           keys[id] = iv;
           direct[slot] = id + 1;
-          if (iv < min) min = iv;
-          if (iv > max) max = iv;
         }
         ids[i] = id;
       }
     } else {
-      for (let k = 0; k < count; k++) {
-        const i = rows[k] ?? 0;
-        const v = values[i] ?? 0;
+      for (let k = pos; k < count; k++) {
+        const i = rows[k] as number;
+        const v = values[i] as number;
         const iv = v | 0;
-        if (iv !== v) {
-          split = k;
-          break;
-        }
         const slot = iv - base;
-        if (slot >>> 0 >= span) {
+        if (iv !== v || slot >>> 0 >= span) {
           split = k;
           break;
         }
-        let id = (direct[slot] ?? 0) - 1;
+        let id = (direct[slot] as number) - 1;
         if (id < 0) {
           id = countNow++;
           if (id >= keyCap) {
             this.count = countNow;
-            keys = this.#keys = this.#memory.float64(keys, grownCapacity(keyCap, keyCap + 1));
+            let nextCap = grownCapacity(keyCap, keyCap + 1);
+            const target = Math.min(span, countNow + (count - k - 1));
+            while (nextCap < target) nextCap = grownCapacity(nextCap, nextCap + 1);
+            keys = this.#keys = this.#memory.float64(keys, nextCap);
             keyCap = keys.length;
           }
           keys[id] = iv;
           direct[slot] = id + 1;
-          if (iv < min) min = iv;
-          if (iv > max) max = iv;
         }
         ids[i] = id;
       }
     }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     this.count = countNow;
-    this.#min = min;
-    this.#max = max;
     if (split < 0) return;
-    let low = min;
-    let high = max;
+    let batchLow = Infinity;
+    let batchHigh = -Infinity;
     let allInt32 = true;
     if (rows === IDENTITY) {
       for (let i = split; i < count; i++) {
@@ -611,8 +778,8 @@ class NumberKeys implements KeyColumn {
           allInt32 = false;
           break;
         }
-        if (iv < low) low = iv;
-        if (iv > high) high = iv;
+        if (iv < batchLow) batchLow = iv;
+        if (iv > batchHigh) batchHigh = iv;
       }
     } else {
       for (let k = split; k < count; k++) {
@@ -622,27 +789,53 @@ class NumberKeys implements KeyColumn {
           allInt32 = false;
           break;
         }
-        if (iv < low) low = iv;
-        if (iv > high) high = iv;
+        if (iv < batchLow) batchLow = iv;
+        if (iv > batchHigh) batchHigh = iv;
       }
     }
-    if (allInt32 && this.#tryDirect(low, high)) {
+    // Fast-path O(1) bounds when existing keys all reside inside `[base, base + span - 1]` and
+    // expanding upward from `base` stays within direct-table capacity (avoids scanning `0..countNow`).
+    let directExpanded = false;
+    if (allInt32 && batchLow >= base) {
+      const boundHigh = Math.max(base + span - 1, batchHigh);
+      directExpanded = this.#tryDirect(base, boundHigh);
+    }
+    if (allInt32 && !directExpanded) {
+      let low = Math.min(this.#min, batchLow);
+      let high = Math.max(this.#max, batchHigh);
+      const nullId = this.#nullId;
+      for (let id = 0; id < countNow; id++) {
+        if (id === nullId) continue;
+        const kv = keys[id] ?? 0;
+        if (kv < low) low = kv;
+        if (kv > high) high = kv;
+      }
+      this.#min = low;
+      this.#max = high;
+      directExpanded = this.#tryDirect(low, high);
+    }
+    if (directExpanded) {
       const nextDirect = this.#direct;
       if (nextDirect !== null) {
         const nextBase = this.#base;
+        const nextSpan = nextDirect.length;
         let kArr = this.#keys;
         let kCap = kArr.length;
         let cNow = this.count;
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
         if (rows === IDENTITY) {
           for (let i = split; i < count; i++) {
-            const iv = (values[i] ?? 0) | 0;
+            const iv = (values[i] as number) | 0;
             const slot = iv - nextBase;
-            let id = (nextDirect[slot] ?? 0) - 1;
+            let id = (nextDirect[slot] as number) - 1;
             if (id < 0) {
               id = cNow++;
               if (id >= kCap) {
                 this.count = cNow;
-                kArr = this.#keys = this.#memory.float64(kArr, grownCapacity(kCap, kCap + 1));
+                let nextCap = grownCapacity(kCap, kCap + 1);
+                const target = Math.min(nextSpan, cNow + (count - i - 1));
+                while (nextCap < target) nextCap = grownCapacity(nextCap, nextCap + 1);
+                kArr = this.#keys = this.#memory.float64(kArr, nextCap);
                 kCap = kArr.length;
               }
               kArr[id] = iv;
@@ -652,15 +845,18 @@ class NumberKeys implements KeyColumn {
           }
         } else {
           for (let k = split; k < count; k++) {
-            const i = rows[k] ?? 0;
-            const iv = (values[i] ?? 0) | 0;
+            const i = rows[k] as number;
+            const iv = (values[i] as number) | 0;
             const slot = iv - nextBase;
-            let id = (nextDirect[slot] ?? 0) - 1;
+            let id = (nextDirect[slot] as number) - 1;
             if (id < 0) {
               id = cNow++;
               if (id >= kCap) {
                 this.count = cNow;
-                kArr = this.#keys = this.#memory.float64(kArr, grownCapacity(kCap, kCap + 1));
+                let nextCap = grownCapacity(kCap, kCap + 1);
+                const target = Math.min(nextSpan, cNow + (count - k - 1));
+                while (nextCap < target) nextCap = grownCapacity(nextCap, nextCap + 1);
+                kArr = this.#keys = this.#memory.float64(kArr, nextCap);
                 kCap = kArr.length;
               }
               kArr[id] = iv;
@@ -669,6 +865,7 @@ class NumberKeys implements KeyColumn {
             ids[i] = id;
           }
         }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
         this.count = cNow;
         return;
       }
@@ -921,6 +1118,20 @@ class NumberKeys implements KeyColumn {
     const keys = this.#keys;
     const nullId = this.#nullId;
     const layout = layoutOf(type);
+    if (layout === "f64" && nullId < 0) {
+      if (ids === null) {
+        return {
+          form: "flat",
+          type,
+          length: count,
+          validity: null,
+          data: { layout: "f64", values: keys.slice(from, from + count) },
+        };
+      }
+      const values = new Float64Array(count);
+      for (let k = 0; k < count; k++) values[k] = keys[ids[k] ?? 0] ?? 0;
+      return { form: "flat", type, length: count, validity: null, data: { layout: "f64", values } };
+    }
     const values =
       layout === "bool"
         ? new Uint8Array(count)
@@ -1052,6 +1263,12 @@ class Int32Keys implements KeyColumn {
   /** Direct mode: id + 1 of key `#base + k` at k (0: unseen); null in hash mode. */
   #direct: Int32Array | null = null;
   #base = 0;
+  get directTable(): Int32Array | null {
+    return this.#direct;
+  }
+  get directBase(): number {
+    return this.#base;
+  }
   /** The keys' range seen so far (no keys: +∞ … −∞). */
   #min = Infinity;
   #max = -Infinity;
@@ -1582,17 +1799,47 @@ class Int32Keys implements KeyColumn {
  * its two's-complement words; a BigInt64Array is read through a Uint32Array view). The same value
  * in either representation is the same key. No BigInt, no Map: every key is in charged arrays.
  */
+const INV_TWO32 = 1 / TWO32;
+
+function hashSafeInt64(v: number): number {
+  const h = Math.imul((v | 0) ^ Math.imul((v * INV_TWO32) | 0, 0x85ebca6b), 0x9e3779b1);
+  return h ^ (h >>> 16);
+}
+
 class Int64Keys implements KeyColumn {
   lookup(key: Vector, row: number): number {
     if (!isValidSlot(key, row)) return this.#nullId;
     const [flat, index] = slotOf(key, row),
       data = flat.data;
     if (data.layout !== "int64") throw new TypeError("Int64 lookup");
+    if (this.#safeMode) {
+      let value: number;
+      if (data.values.repr === "safe") {
+        value = data.values.values[index] ?? 0;
+      } else {
+        const words = int64Words(data.values.values);
+        const low = words[2 * index] ?? 0;
+        const high = words[2 * index + 1] ?? 0;
+        value = high * TWO32 + (low >>> 0);
+        if (value > MAX_SAFE || value < -MAX_SAFE) return -1;
+      }
+      const slotVals = this.#safeSlotVals;
+      const slotIds = this.#safeSlotIds;
+      const mask = this.#mask;
+      let slot = hashSafeInt64(value) & mask;
+      for (;;) {
+        const entry = slotIds[slot] ?? 0;
+        if (entry === 0) return -1;
+        if (slotVals[slot] === value) return entry - 1;
+        slot = (slot + 1) & mask;
+      }
+    }
     let low: number, high: number;
     if (data.values.repr === "safe") {
       const value = data.values.values[index] ?? 0;
-      low = value | 0;
-      high = Math.floor(value / TWO32) | 0;
+      const h = value >= 0 ? (value * INV_TWO32) | 0 : Math.floor(value * INV_TWO32);
+      low = (value - h * TWO32) | 0;
+      high = h | 0;
     } else {
       const words = int64Words(data.values.values);
       low = words[2 * index] ?? 0;
@@ -1607,10 +1854,19 @@ class Int64Keys implements KeyColumn {
     }
   }
 
-  growthBytes(_key: Vector, rows: number): number {
+  growthBytes(key: Vector, rows: number): number {
     const groups = this.count + rows;
+    const keyLen = this.#safeMode ? this.#safeKeys.length : this.#keys.length / 2;
+    let extra = 0;
+    if (this.#safeMode) {
+      const d = flatOf(key).data;
+      if (d.layout === "int64" && d.values.repr !== "safe") {
+        extra = (this.#mask + 1) * 12 + this.#safeKeys.length * 8;
+      }
+    }
     return (
-      arrayGrowth(this.#keys.length / 2, groups, 8) +
+      extra +
+      arrayGrowth(keyLen, groups, 8) +
       // Int64 triples rehash at half full, unlike Int32Keys' three-quarter table.
       // Fund the new table (including overlap) before #id can cross that boundary.
       arrayGrowth(this.#mask + 1, 2 * groups, 12, true)
@@ -1618,17 +1874,87 @@ class Int64Keys implements KeyColumn {
   }
 
   readonly #memory: Charged;
+  #safeMode = true;
+  #safeSlotVals: Float64Array;
+  #safeSlotIds: Int32Array;
+  #safeKeys: Float64Array;
   /** Slot s: low word at 3s, high word at 3s + 1, id + 1 at 3s + 2 (0: empty). */
-  #table: Int32Array;
-  #mask = 1023;
-  /** Each id's (low, high) words, for output and rehashing. */
-  #keys: Int32Array;
+  #table: Int32Array = EMPTY_I32;
+  #mask = 255;
+  /** Each id's (low, high) words, for output and rehashing (words mode). */
+  #keys: Int32Array = EMPTY_I32;
   count = 0;
   #nullId = -1;
   constructor(memory: Charged) {
     this.#memory = memory;
-    this.#table = memory.make(Int32Array, 3 * 1024);
-    this.#keys = memory.make(Int32Array, 2 * 1024);
+    this.#safeSlotVals = memory.make(Float64Array, 256);
+    this.#safeSlotIds = memory.make(Int32Array, 256);
+    this.#safeKeys = memory.make(Float64Array, 256);
+  }
+  #growSafe(): void {
+    const size = 2 * (this.#mask + 1);
+    const slotVals = this.#memory.make(Float64Array, size);
+    let slotIds: Int32Array;
+    try {
+      slotIds = this.#memory.make(Int32Array, size);
+    } catch (error) {
+      this.#memory.give(slotVals.byteLength);
+      throw error;
+    }
+    this.#memory.give(this.#safeSlotVals.byteLength + this.#safeSlotIds.byteLength);
+    const mask = size - 1;
+    const keys = this.#safeKeys;
+    const nullId = this.#nullId;
+    for (let id = 0; id < this.count; id++) {
+      if (id === nullId) continue;
+      const v = keys[id] ?? 0;
+      let s = hashSafeInt64(v) & mask;
+      while (slotIds[s] !== 0) s = (s + 1) & mask;
+      slotVals[s] = v;
+      slotIds[s] = id + 1;
+    }
+    this.#safeSlotVals = slotVals;
+    this.#safeSlotIds = slotIds;
+    this.#mask = mask;
+  }
+  #toWords(): void {
+    if (!this.#safeMode) return;
+    const size = this.#mask + 1;
+    const keyCap = this.#safeKeys.length;
+    const table = this.#memory.make(Int32Array, 3 * size);
+    let keys: Int32Array;
+    try {
+      keys = this.#memory.make(Int32Array, 2 * keyCap);
+    } catch (error) {
+      this.#memory.give(table.byteLength);
+      throw error;
+    }
+    const mask = size - 1;
+    const safeKeys = this.#safeKeys;
+    const nullId = this.#nullId;
+    for (let id = 0; id < this.count; id++) {
+      if (id === nullId) continue;
+      const v = safeKeys[id] ?? 0;
+      const h = v >= 0 ? (v * INV_TWO32) | 0 : Math.floor(v * INV_TWO32);
+      const low = (v - h * TWO32) | 0;
+      const high = h | 0;
+      keys[2 * id] = low;
+      keys[2 * id + 1] = high;
+      let s = hashWords(low, high) & mask;
+      while (table[3 * s + 2] !== 0) s = (s + 1) & mask;
+      table[3 * s] = low;
+      table[3 * s + 1] = high;
+      table[3 * s + 2] = id + 1;
+    }
+    this.#memory.give(
+      this.#safeSlotVals.byteLength + this.#safeSlotIds.byteLength + this.#safeKeys.byteLength,
+    );
+    this.#safeSlotVals = EMPTY_F64;
+    this.#safeSlotIds = EMPTY_I32;
+    this.#safeKeys = EMPTY_F64;
+    this.#table = table;
+    this.#keys = keys;
+    this.#safeMode = false;
   }
   #grow(): void {
     const size = 2 * (this.#mask + 1);
@@ -1651,11 +1977,37 @@ class Int64Keys implements KeyColumn {
   }
   #newId(): number {
     const id = this.count++;
+    if (this.#safeMode) {
+      if (id >= this.#safeKeys.length)
+        this.#safeKeys = this.#memory.float64(
+          this.#safeKeys,
+          grownCapacity(this.#safeKeys.length, this.#safeKeys.length + 1),
+        );
+      return id;
+    }
     if (2 * id + 1 >= this.#keys.length)
       this.#keys = this.#memory.int32(
         this.#keys,
         grownCapacity(this.#keys.length, this.#keys.length + 1),
       );
+    return id;
+  }
+  #idSafe(v: number): number {
+    const slotVals = this.#safeSlotVals;
+    const slotIds = this.#safeSlotIds;
+    const mask = this.#mask;
+    let s = hashSafeInt64(v) & mask;
+    for (;;) {
+      const entry = slotIds[s] ?? 0;
+      if (entry === 0) break;
+      if (slotVals[s] === v) return entry - 1;
+      s = (s + 1) & mask;
+    }
+    const id = this.#newId();
+    this.#safeKeys[id] = v;
+    slotVals[s] = v;
+    slotIds[s] = id + 1;
+    if (2 * this.count > mask + 1) this.#growSafe();
     return id;
   }
   #id(low: number, high: number): number {
@@ -1686,6 +2038,125 @@ class Int64Keys implements KeyColumn {
     const validity = constant ? key.value.validity : key.validity;
     const codes = key.form === "dictionary" ? key.codes : null;
     const safe = data.values.repr === "safe" ? data.values.values : null;
+    if (safe !== null && this.#safeMode && key.form === "flat" && validity === null && count > 0) {
+      let slotVals = this.#safeSlotVals;
+      let slotIds = this.#safeSlotIds;
+      let mask = this.#mask;
+      let lastVal = NaN;
+      let lastId = -1;
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      if (selection === null) {
+        for (let i = 0; i < count; i++) {
+          const v = safe[i] as number;
+          if (v === lastVal) {
+            ids[i] = lastId;
+            continue;
+          }
+          const h = Math.imul((v | 0) ^ Math.imul((v * INV_TWO32) | 0, 0x85ebca6b), 0x9e3779b1);
+          let s = (h ^ (h >>> 16)) & mask;
+          const firstEntry = slotIds[s] as number;
+          if (firstEntry !== 0 && (slotVals[s] as number) === v) {
+            const id = firstEntry - 1;
+            lastVal = v;
+            lastId = id;
+            ids[i] = id;
+            continue;
+          }
+          let id = -1;
+          if (firstEntry !== 0) {
+            s = (s + 1) & mask;
+            for (;;) {
+              const entry = slotIds[s] as number;
+              if (entry === 0) break;
+              if ((slotVals[s] as number) === v) {
+                id = entry - 1;
+                break;
+              }
+              s = (s + 1) & mask;
+            }
+          }
+          if (id < 0) {
+            id = this.#newId();
+            this.#safeKeys[id] = v;
+            slotVals[s] = v;
+            slotIds[s] = id + 1;
+            if (2 * this.count > mask + 1) {
+              this.#growSafe();
+              slotVals = this.#safeSlotVals;
+              slotIds = this.#safeSlotIds;
+              mask = this.#mask;
+            }
+          }
+          lastVal = v;
+          lastId = id;
+          ids[i] = id;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const i = rows[k] as number;
+          const v = safe[i] as number;
+          if (v === lastVal) {
+            ids[i] = lastId;
+            continue;
+          }
+          const h = Math.imul((v | 0) ^ Math.imul((v * INV_TWO32) | 0, 0x85ebca6b), 0x9e3779b1);
+          let s = (h ^ (h >>> 16)) & mask;
+          const firstEntry = slotIds[s] as number;
+          if (firstEntry !== 0 && (slotVals[s] as number) === v) {
+            const id = firstEntry - 1;
+            lastVal = v;
+            lastId = id;
+            ids[i] = id;
+            continue;
+          }
+          let id = -1;
+          if (firstEntry !== 0) {
+            s = (s + 1) & mask;
+            for (;;) {
+              const entry = slotIds[s] as number;
+              if (entry === 0) break;
+              if ((slotVals[s] as number) === v) {
+                id = entry - 1;
+                break;
+              }
+              s = (s + 1) & mask;
+            }
+          }
+          if (id < 0) {
+            id = this.#newId();
+            this.#safeKeys[id] = v;
+            slotVals[s] = v;
+            slotIds[s] = id + 1;
+            if (2 * this.count > mask + 1) {
+              this.#growSafe();
+              slotVals = this.#safeSlotVals;
+              slotIds = this.#safeSlotIds;
+              mask = this.#mask;
+            }
+          }
+          lastVal = v;
+          lastId = id;
+          ids[i] = id;
+        }
+      }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+      return;
+    }
+    if (safe !== null && this.#safeMode) {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] ?? 0;
+        const validRow = constant ? 0 : i;
+        if (validity !== null && ((validity[validRow >>> 5] ?? 0) & (1 << (validRow & 31))) === 0) {
+          if (this.#nullId < 0) this.#nullId = this.#newId();
+          ids[i] = this.#nullId;
+          continue;
+        }
+        const slot = constant ? 0 : codes !== null ? (codes[i] ?? 0) : i;
+        ids[i] = this.#idSafe(safe[slot] ?? 0);
+      }
+      return;
+    }
+    if (this.#safeMode) this.#toWords();
     const words = data.values.repr === "int64" ? int64Words(data.values.values) : null;
     for (let k = 0; k < count; k++) {
       const i = rows[k] ?? 0;
@@ -1700,7 +2171,7 @@ class Int64Keys implements KeyColumn {
       let high: number;
       if (safe !== null) {
         const v = safe[slot] ?? 0;
-        const h = Math.floor(v / TWO32);
+        const h = v >= 0 ? (v * INV_TWO32) | 0 : Math.floor(v * INV_TWO32);
         low = (v - h * TWO32) | 0;
         high = h | 0;
       } else {
@@ -1715,22 +2186,34 @@ class Int64Keys implements KeyColumn {
   }
   emit(type: PhysicalType, from: number, count: number, ids: Int32Array | null): FlatVector {
     const validity = validityFromNull(this.#nullId, ids, from, count);
-    const keys = this.#keys;
     const nullId = this.#nullId;
-    const at = (k: number) => (ids === null ? from + k : (ids[k] ?? 0));
-    const valueOf = (id: number) => (keys[2 * id + 1] ?? 0) * TWO32 + ((keys[2 * id] ?? 0) >>> 0);
-    let safe = true;
-    for (let k = 0; k < count; k++) {
-      const id = at(k);
-      if (id === nullId) continue;
-      const value = valueOf(id);
-      if (value > MAX_SAFE || value < -MAX_SAFE) safe = false;
-    }
-    if (safe) {
+    if (this.#safeMode) {
+      const safeKeys = this.#safeKeys;
+      if (ids === null && nullId < 0) {
+        return {
+          form: "flat",
+          type,
+          length: count,
+          validity: null,
+          data: {
+            layout: "int64",
+            values: { repr: "safe", values: safeKeys.slice(from, from + count) },
+          },
+        };
+      }
       const values = new Float64Array(count);
-      for (let k = 0; k < count; k++) {
-        const id = at(k);
-        values[k] = id === nullId ? 0 : valueOf(id);
+      if (ids === null) {
+        for (let k = 0; k < count; k++) {
+          const id = from + k;
+          if (id !== nullId) values[k] = safeKeys[id] ?? 0;
+        }
+      } else if (nullId < 0) {
+        for (let k = 0; k < count; k++) values[k] = safeKeys[ids[k] ?? 0] ?? 0;
+      } else {
+        for (let k = 0; k < count; k++) {
+          const id = ids[k] ?? 0;
+          if (id !== nullId) values[k] = safeKeys[id] ?? 0;
+        }
       }
       return {
         form: "flat",
@@ -1740,20 +2223,88 @@ class Int64Keys implements KeyColumn {
         data: { layout: "int64", values: { repr: "safe", values } },
       };
     }
-    const values = new BigInt64Array(count);
-    const out = int64Words(values);
-    for (let k = 0; k < count; k++) {
-      const id = at(k);
-      if (id === nullId) continue;
-      out[2 * k] = keys[2 * id] ?? 0;
-      out[2 * k + 1] = keys[2 * id + 1] ?? 0;
+    const keys = this.#keys;
+    // Check safety over the distinct keys (often far fewer than `count` when `ids !== null`)
+    // or directly while building `Float64Array`, falling back to `BigInt64Array` only if unsafe.
+    const values = new Float64Array(count);
+    let safe = true;
+    if (ids === null) {
+      if (nullId < 0) {
+        for (let k = 0; k < count; k++) {
+          const id = from + k;
+          const v = (keys[2 * id + 1] ?? 0) * TWO32 + ((keys[2 * id] ?? 0) >>> 0);
+          if (v > MAX_SAFE || v < -MAX_SAFE) {
+            safe = false;
+            break;
+          }
+          values[k] = v;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const id = from + k;
+          if (id === nullId) continue;
+          const v = (keys[2 * id + 1] ?? 0) * TWO32 + ((keys[2 * id] ?? 0) >>> 0);
+          if (v > MAX_SAFE || v < -MAX_SAFE) {
+            safe = false;
+            break;
+          }
+          values[k] = v;
+        }
+      }
+    } else if (nullId < 0) {
+      for (let k = 0; k < count; k++) {
+        const id = ids[k] ?? 0;
+        const v = (keys[2 * id + 1] ?? 0) * TWO32 + ((keys[2 * id] ?? 0) >>> 0);
+        if (v > MAX_SAFE || v < -MAX_SAFE) {
+          safe = false;
+          break;
+        }
+        values[k] = v;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const id = ids[k] ?? 0;
+        if (id === nullId) continue;
+        const v = (keys[2 * id + 1] ?? 0) * TWO32 + ((keys[2 * id] ?? 0) >>> 0);
+        if (v > MAX_SAFE || v < -MAX_SAFE) {
+          safe = false;
+          break;
+        }
+        values[k] = v;
+      }
+    }
+    if (safe) {
+      return {
+        form: "flat",
+        type,
+        length: count,
+        validity,
+        data: { layout: "int64", values: { repr: "safe", values } },
+      };
+    }
+    const big = new BigInt64Array(count);
+    const out = int64Words(big);
+    if (ids === null) {
+      for (let k = 0; k < count; k++) {
+        const id = from + k;
+        if (id === nullId) continue;
+        out[2 * k] = keys[2 * id] ?? 0;
+        out[2 * k + 1] = keys[2 * id + 1] ?? 0;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const id = ids[k] ?? 0;
+        if (id === nullId) continue;
+        out[2 * k] = keys[2 * id] ?? 0;
+        out[2 * k + 1] = keys[2 * id + 1] ?? 0;
+      }
     }
     return {
       form: "flat",
       type,
       length: count,
       validity,
-      data: { layout: "int64", values: { repr: "int64", values } },
+      data: { layout: "int64", values: { repr: "int64", values: big } },
     };
   }
   close(): void {
@@ -1887,15 +2438,28 @@ class ByteKeys implements KeyColumn {
   }
 
   growthBytes(key: Vector, rows: number): number {
-    const extra = key.form === "dictionary" ? Math.max(rows, key.dictionary.length + 1) : rows;
-    const groups = this.count + extra;
+    if (key.form === "dictionary") {
+      const sameId = this.#dictionaryId === key.dictionaryId;
+      const dictLen = key.dictionary.length;
+      const remainingEntries = sameId ? Math.max(0, dictLen - this.#translatedCount) : dictLen;
+      const mayAddNull = this.#nullId < 0 && key.validity !== null ? 1 : 0;
+      const extra = Math.min(rows, remainingEntries + mayAddNull);
+      const transGrowth = arrayGrowth(this.#translation.length, dictLen, 4, true);
+      if (extra === 0) return transGrowth;
+      const groups = this.count + extra;
+      const addedPayload = remainingEntries > 0 ? payloadBytes(key) : 0;
+      return (
+        arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
+        arrayGrowth(this.#hashes.length, groups, 4, true) +
+        this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + addedPayload) +
+        transGrowth
+      );
+    }
+    const groups = this.count + rows;
     return (
       arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
       arrayGrowth(this.#hashes.length, groups, 4, true) +
-      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + payloadBytes(key)) +
-      (key.form === "dictionary"
-        ? arrayGrowth(this.#translation.length, key.dictionary.length, 4, true)
-        : 0)
+      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + payloadBytes(key))
     );
   }
 
@@ -1914,6 +2478,8 @@ class ByteKeys implements KeyColumn {
   #dictionaryLength = 0;
   #translatedCount = 0;
   #isIdentity = true;
+  #emitDict: FlatVector | null = null;
+  #emitDictId: number | null = null;
   #translation: Int32Array;
   constructor(readonly memory: Charged) {
     this.#translation = memory.make(Int32Array, 0);
@@ -2504,6 +3070,35 @@ class ByteKeys implements KeyColumn {
   get dictionaryIsIdentity(): boolean {
     return this.#isIdentity && this.#translatedCount > 0;
   }
+  /** True when every entry in the current dictionary has been translated to its own code. */
+  get dictionaryIsFullIdentity(): boolean {
+    return (
+      this.#isIdentity &&
+      this.#dictionaryLength > 0 &&
+      this.#translatedCount === this.#dictionaryLength
+    );
+  }
+  /** Prepares and returns the translation buffer for `key` without scanning the batch. */
+  prepareDictionary(key: Extract<Vector, { form: "dictionary" }>): Int32Array {
+    return this.#dictionary(key);
+  }
+  /** Upper bound on how many new canonical IDs `key` can still produce from untranslated codes. */
+  get dictionaryUntranslated(): number {
+    return this.#dictionaryLength - this.#translatedCount;
+  }
+  /** Lazily interns a single untranslated dictionary code, preserving borrowed-byte cleanup. */
+  translateCode(data: VectorData, code: number): number {
+    try {
+      const id = this.#slotId(data, code);
+      this.#translation[code] = id;
+      if (id !== code) this.#isIdentity = false;
+      this.#translatedCount++;
+      return id;
+    } finally {
+      this.#source = EMPTY;
+      this.#sourceView = EMPTY_VIEW;
+    }
+  }
   /** Intern selected dictionary entries, without materializing a row-ID vector.
    * Never inspect unused entries: their bytes need not belong to this query. */
   dictionaryIds(
@@ -2518,29 +3113,33 @@ class ByteKeys implements KeyColumn {
       const codes = key.codes;
       const data = key.dictionary.data;
       const dictLen = this.#dictionaryLength;
+      let translated = this.#translatedCount;
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
       if (selection === null) {
         for (let i = 0; i < length; i++) {
-          const code = codes[i] ?? 0;
-          if ((translation[code] ?? -1) < 0) {
+          const code = codes[i] as number;
+          if ((translation[code] as number) < 0) {
             const id = this.#slotId(data, code);
             translation[code] = id;
             if (id !== code) this.#isIdentity = false;
-            if (++this.#translatedCount === dictLen) break;
+            if (++translated === dictLen) break;
           }
         }
       } else {
         const rows = selection.rows,
           count = selection.count;
         for (let k = 0; k < count; k++) {
-          const code = codes[rows[k] ?? 0] ?? 0;
-          if ((translation[code] ?? -1) < 0) {
+          const code = codes[rows[k] as number] as number;
+          if ((translation[code] as number) < 0) {
             const id = this.#slotId(data, code);
             translation[code] = id;
             if (id !== code) this.#isIdentity = false;
-            if (++this.#translatedCount === dictLen) break;
+            if (++translated === dictLen) break;
           }
         }
       }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+      this.#translatedCount = translated;
       return translation;
     } finally {
       this.#source = EMPTY;
@@ -2648,6 +3247,60 @@ class ByteKeys implements KeyColumn {
   outputBytes(type: PhysicalType, from: number, count: number, ids: Int32Array | null): number {
     if (layoutOf(type) === "fixed16") return validityBytes(count) + 16 * count;
     return validityBytes(count) + this.#arena.span(from, count, ids) + 4 * (count + 1);
+  }
+  outputVectorBytes(
+    type: PhysicalType,
+    from: number,
+    count: number,
+    ids: Int32Array | null,
+  ): number {
+    if (
+      ids !== null &&
+      layoutOf(type) === "varlen" &&
+      this.count > 0 &&
+      this.count <= 16_384 &&
+      (this.#arena.starts[this.count] ?? 0) <= 65_536 &&
+      this.count * 2 <= count
+    )
+      return this.#nullId < 0 ? 0 : validityBytes(count);
+    return this.outputBytes(type, from, count, ids);
+  }
+  emitVector(type: PhysicalType, from: number, count: number, ids: Int32Array | null): Vector {
+    if (
+      ids !== null &&
+      layoutOf(type) === "varlen" &&
+      this.count > 0 &&
+      this.count <= 16_384 &&
+      (this.#arena.starts[this.count] ?? 0) <= 65_536 &&
+      this.count * 2 <= count
+    ) {
+      if (this.#emitDict === null || this.#emitDictId === null) {
+        const arena = this.#arena;
+        this.#emitDictId = newDictionaryId();
+        this.#emitDict = {
+          form: "flat",
+          type,
+          length: this.count,
+          validity: null,
+          data: {
+            layout: "varlen",
+            bytes: arena.bytes.subarray(0, arena.starts[this.count] ?? 0),
+            offsets: arena.starts.subarray(0, this.count + 1),
+          },
+        };
+      }
+      const validity = validityFromNull(this.#nullId, ids, from, count);
+      return {
+        form: "dictionary",
+        type,
+        length: count,
+        validity,
+        dictionary: this.#emitDict,
+        dictionaryId: this.#emitDictId,
+        codes: ids,
+      };
+    }
+    return this.emit(type, from, count, ids);
   }
   emit(type: PhysicalType, from: number, count: number, ids: Int32Array | null): FlatVector {
     const validity = validityFromNull(this.#nullId, ids, from, count);
@@ -2850,6 +3503,14 @@ const DIRECT_BITS = 16;
  */
 class TupleKeys {
   lookup(ids: readonly Int32Array[], row: number): number {
+    if (this.#primary !== null) {
+      const pv = ids[this.#primaryCol]?.[row] ?? -1;
+      if (pv < 0 || pv >= this.#primary.length) return -1;
+      const g = (this.#primary[pv] ?? 0) - 1;
+      if (g < 0) return -1;
+      for (let c = 0; c < this.width; c++) if (this.columnIds[c]?.[g] !== ids[c]?.[row]) return -1;
+      return g;
+    }
     let h = 0x2545f491,
       slot = 0,
       shift = 0;
@@ -2883,9 +3544,14 @@ class TupleKeys {
 
   growthBytes(rows: number): number {
     const groups = this.count + rows;
+    const primaryGrowth =
+      this.#primary === null
+        ? 0
+        : arrayGrowth(this.#primary.length, Math.max(INIT_SLOTS, 2 * groups), 4, true);
     return (
       arrayGrowth(this.#hashes.length, groups, 4) +
       this.columnIds.reduce((n, ids) => n + arrayGrowth(ids.length, groups, 4), 0) +
+      primaryGrowth +
       (this.#slots === null
         ? arrayGrowth(0, Math.max(INIT_SLOTS, 2 * groups), 8, true)
         : this.#slots.growthBytes(groups)) +
@@ -2898,9 +3564,16 @@ class TupleKeys {
   readonly columnIds: Int32Array[];
   #hashes: Int32Array;
   count = 0;
-  /** Direct mode: bits per column, and the slot → group id + 1 table; null once hashing. */
+  /** Direct mode: bits per column, and the slot → group id + 1 table; null once past DIRECT_BITS. */
   #bits: number[];
   #direct: Int32Array | null;
+  /**
+   * Primary-column direct index (when past DIRECT_BITS and each value of `#primaryCol` has mapped
+   * to at most one group so far — e.g. grouping by a key + functionally-determined attributes).
+   * Falls back seamlessly to `#slots` hash mode on the first collision.
+   */
+  #primary: Int32Array | null = null;
+  #primaryCol = -1;
   /** Per batch row: the direct slot, or the running hash. */
   readonly #rowKeys: Int32Array;
   constructor(
@@ -2921,7 +3594,35 @@ class TupleKeys {
     return this.#direct !== null;
   }
 
-  /** Widens the direct table's radices for `counts`, rebuilding it, or switches to hashing. */
+  /** Migrates all existing groups from `#direct` or `#primary` into `#slots` open-addressed hashing. */
+  #toHash(): void {
+    if (this.#direct !== null) {
+      this.memory.give(this.#direct.byteLength);
+      this.#direct = null;
+    }
+    if (this.#primary !== null) {
+      this.memory.give(this.#primary.byteLength);
+      this.#primary = null;
+      this.#primaryCol = -1;
+    }
+    let initSize = INIT_SLOTS;
+    while (initSize < 2 * Math.max(1, this.count)) initSize *= 2;
+    const slots = (this.#slots = new Slots(this.memory, initSize));
+    for (let g = 0; g < this.count; g++) {
+      const h = this.#hashOfGroup(g);
+      this.#hashes[g] = h;
+      let s = h & slots.mask;
+      while (slots.ids[s] !== 0) s = (s + 1) & slots.mask;
+      slots.ids[s] = g + 1;
+      slots.hashes[s] = h;
+      if (slots.full(g + 1)) slots.grow(this.#hashes, g + 1, null);
+      // The table never passes half full (so every probe ends at an empty slot).
+      if (slots.full(g + 1))
+        throw new Error("TupleKeys: the slot table is more than half full while migrating");
+    }
+  }
+
+  /** Widens the direct table's radices for `counts`, rebuilding it, or switches to primary/hashing. */
   #fit(counts: readonly number[]): boolean {
     let changed = false;
     for (let c = 0; c < this.width; c++) {
@@ -2936,24 +3637,45 @@ class TupleKeys {
     const total = this.#bits.reduce((a, b) => a + b, 0);
     const old = this.#direct;
     if (total > DIRECT_BITS) {
-      // Hash from now on: place every group in the slot table.
-      if (old !== null) this.memory.give(old.byteLength);
-      this.#direct = null;
-      let initSize = INIT_SLOTS;
-      while (initSize < 2 * Math.max(1, this.count)) initSize *= 2;
-      const slots = (this.#slots = new Slots(this.memory, initSize));
-      for (let g = 0; g < this.count; g++) {
-        const h = this.#hashOfGroup(g);
-        this.#hashes[g] = h;
-        let s = h & slots.mask;
-        while (slots.ids[s] !== 0) s = (s + 1) & slots.mask;
-        slots.ids[s] = g + 1;
-        slots.hashes[s] = h;
-        if (slots.full(g + 1)) slots.grow(this.#hashes, g + 1, null);
-        // The table never passes half full (so every probe ends at an empty slot).
-        if (slots.full(g + 1))
-          throw new Error("TupleKeys: the slot table is more than half full while migrating");
+      // Try primary-column direct index on the highest-cardinality column when width >= 2
+      // and its existing values are 1-to-1 with groups; otherwise fall back straight to hashing.
+      if (this.width >= 2) {
+        let bestCol = 0;
+        let bestCount = counts[0] ?? 0;
+        for (let c = 1; c < this.width; c++) {
+          const n = counts[c] ?? 0;
+          if (n > bestCount) {
+            bestCount = n;
+            bestCol = c;
+          }
+        }
+        if (bestCount > 0 && bestCount >= this.count) {
+          let cap = INIT_SLOTS;
+          while (cap < bestCount) cap *= 2;
+          const primary = this.memory.make(Int32Array, cap);
+          const col = this.columnIds[bestCol];
+          let unique = col !== undefined;
+          if (unique && col !== undefined) {
+            for (let g = 0; g < this.count; g++) {
+              const v = col[g] ?? 0;
+              if (v < 0 || v >= cap || primary[v] !== 0) {
+                unique = false;
+                break;
+              }
+              primary[v] = g + 1;
+            }
+          }
+          if (unique) {
+            if (old !== null) this.memory.give(old.byteLength);
+            this.#direct = null;
+            this.#primary = primary;
+            this.#primaryCol = bestCol;
+            return false;
+          }
+          this.memory.give(primary.byteLength);
+        }
       }
+      this.#toHash();
       return false;
     }
     const table = this.memory.make(Int32Array, 1 << total);
@@ -3002,6 +3724,280 @@ class TupleKeys {
     return g;
   }
 
+  /**
+   * Read-only fused probe for 2-key `(dict, direct-f64)` or `(direct-f64, dict)` when both the
+   * numeric key column and the tuple table are already direct-mapped. Avoids writing/reading the
+   * intermediate per-column ID buffer on hit batches; returns `false` without mutating any state
+   * on the first unseen/out-of-range row so the caller falls back cleanly to the standard path.
+   */
+  probeDictAndDirectF64(
+    dictMap: Int32Array,
+    codes: Int32Array,
+    dictFullIdentity: boolean,
+    numDirect: Int32Array,
+    numBase: number,
+    numValues: Float64Array,
+    dictFirst: boolean,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): boolean {
+    const direct = this.#direct;
+    if (direct === null) return false;
+    const shift1 = this.#bits[0] ?? 0;
+    const span = numDirect.length;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    if (rows === IDENTITY) {
+      if (dictFirst) {
+        if (dictFullIdentity) {
+          for (let row = 0; row < count; row++) {
+            const v = numValues[row] as number;
+            const iv = v | 0;
+            if (iv !== v) return false;
+            const nSlot = iv - numBase;
+            if (nSlot >>> 0 >= span) return false;
+            const y1 = numDirect[nSlot] as number;
+            if (y1 === 0) return false;
+            const g1 = direct[(codes[row] as number) | ((y1 - 1) << shift1)] as number;
+            if (g1 === 0) return false;
+            gids[row] = g1 - 1;
+          }
+        } else {
+          for (let row = 0; row < count; row++) {
+            const x = dictMap[codes[row] as number] as number;
+            if (x < 0) return false;
+            const v = numValues[row] as number;
+            const iv = v | 0;
+            if (iv !== v) return false;
+            const nSlot = iv - numBase;
+            if (nSlot >>> 0 >= span) return false;
+            const y1 = numDirect[nSlot] as number;
+            if (y1 === 0) return false;
+            const g1 = direct[x | ((y1 - 1) << shift1)] as number;
+            if (g1 === 0) return false;
+            gids[row] = g1 - 1;
+          }
+        }
+      } else if (dictFullIdentity) {
+        for (let row = 0; row < count; row++) {
+          const v = numValues[row] as number;
+          const iv = v | 0;
+          if (iv !== v) return false;
+          const nSlot = iv - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const x1 = numDirect[nSlot] as number;
+          if (x1 === 0) return false;
+          const g1 = direct[(x1 - 1) | ((codes[row] as number) << shift1)] as number;
+          if (g1 === 0) return false;
+          gids[row] = g1 - 1;
+        }
+      } else {
+        for (let row = 0; row < count; row++) {
+          const y = dictMap[codes[row] as number] as number;
+          if (y < 0) return false;
+          const v = numValues[row] as number;
+          const iv = v | 0;
+          if (iv !== v) return false;
+          const nSlot = iv - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const x1 = numDirect[nSlot] as number;
+          if (x1 === 0) return false;
+          const g1 = direct[(x1 - 1) | (y << shift1)] as number;
+          if (g1 === 0) return false;
+          gids[row] = g1 - 1;
+        }
+      }
+    } else if (dictFirst) {
+      if (dictFullIdentity) {
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] as number;
+          const v = numValues[row] as number;
+          const iv = v | 0;
+          if (iv !== v) return false;
+          const nSlot = iv - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const y1 = numDirect[nSlot] as number;
+          if (y1 === 0) return false;
+          const g1 = direct[(codes[row] as number) | ((y1 - 1) << shift1)] as number;
+          if (g1 === 0) return false;
+          gids[row] = g1 - 1;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] as number;
+          const x = dictMap[codes[row] as number] as number;
+          if (x < 0) return false;
+          const v = numValues[row] as number;
+          const iv = v | 0;
+          if (iv !== v) return false;
+          const nSlot = iv - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const y1 = numDirect[nSlot] as number;
+          if (y1 === 0) return false;
+          const g1 = direct[x | ((y1 - 1) << shift1)] as number;
+          if (g1 === 0) return false;
+          gids[row] = g1 - 1;
+        }
+      }
+    } else if (dictFullIdentity) {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const v = numValues[row] as number;
+        const iv = v | 0;
+        if (iv !== v) return false;
+        const nSlot = iv - numBase;
+        if (nSlot >>> 0 >= span) return false;
+        const x1 = numDirect[nSlot] as number;
+        if (x1 === 0) return false;
+        const g1 = direct[(x1 - 1) | ((codes[row] as number) << shift1)] as number;
+        if (g1 === 0) return false;
+        gids[row] = g1 - 1;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const y = dictMap[codes[row] as number] as number;
+        if (y < 0) return false;
+        const v = numValues[row] as number;
+        const iv = v | 0;
+        if (iv !== v) return false;
+        const nSlot = iv - numBase;
+        if (nSlot >>> 0 >= span) return false;
+        const x1 = numDirect[nSlot] as number;
+        if (x1 === 0) return false;
+        const g1 = direct[(x1 - 1) | (y << shift1)] as number;
+        if (g1 === 0) return false;
+        gids[row] = g1 - 1;
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    return true;
+  }
+
+  /**
+   * Read-only fused probe for 2-key `(dict, direct-i32)` or `(direct-i32, dict)` when both the
+   * int32 key column and the tuple table are already direct-mapped.
+   */
+  probeDictAndDirectI32(
+    dictMap: Int32Array,
+    codes: Int32Array,
+    dictFullIdentity: boolean,
+    numDirect: Int32Array,
+    numBase: number,
+    numValues: Int32Array,
+    dictFirst: boolean,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): boolean {
+    const direct = this.#direct;
+    if (direct === null) return false;
+    const shift1 = this.#bits[0] ?? 0;
+    const span = numDirect.length;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    if (rows === IDENTITY) {
+      if (dictFirst) {
+        if (dictFullIdentity) {
+          for (let row = 0; row < count; row++) {
+            const nSlot = (numValues[row] as number) - numBase;
+            if (nSlot >>> 0 >= span) return false;
+            const y1 = numDirect[nSlot] as number;
+            if (y1 === 0) return false;
+            const g1 = direct[(codes[row] as number) | ((y1 - 1) << shift1)] as number;
+            if (g1 === 0) return false;
+            gids[row] = g1 - 1;
+          }
+        } else {
+          for (let row = 0; row < count; row++) {
+            const x = dictMap[codes[row] as number] as number;
+            if (x < 0) return false;
+            const nSlot = (numValues[row] as number) - numBase;
+            if (nSlot >>> 0 >= span) return false;
+            const y1 = numDirect[nSlot] as number;
+            if (y1 === 0) return false;
+            const g1 = direct[x | ((y1 - 1) << shift1)] as number;
+            if (g1 === 0) return false;
+            gids[row] = g1 - 1;
+          }
+        }
+      } else if (dictFullIdentity) {
+        for (let row = 0; row < count; row++) {
+          const nSlot = (numValues[row] as number) - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const x1 = numDirect[nSlot] as number;
+          if (x1 === 0) return false;
+          const g1 = direct[(x1 - 1) | ((codes[row] as number) << shift1)] as number;
+          if (g1 === 0) return false;
+          gids[row] = g1 - 1;
+        }
+      } else {
+        for (let row = 0; row < count; row++) {
+          const y = dictMap[codes[row] as number] as number;
+          if (y < 0) return false;
+          const nSlot = (numValues[row] as number) - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const x1 = numDirect[nSlot] as number;
+          if (x1 === 0) return false;
+          const g1 = direct[(x1 - 1) | (y << shift1)] as number;
+          if (g1 === 0) return false;
+          gids[row] = g1 - 1;
+        }
+      }
+    } else if (dictFirst) {
+      if (dictFullIdentity) {
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] as number;
+          const nSlot = (numValues[row] as number) - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const y1 = numDirect[nSlot] as number;
+          if (y1 === 0) return false;
+          const g1 = direct[(codes[row] as number) | ((y1 - 1) << shift1)] as number;
+          if (g1 === 0) return false;
+          gids[row] = g1 - 1;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] as number;
+          const x = dictMap[codes[row] as number] as number;
+          if (x < 0) return false;
+          const nSlot = (numValues[row] as number) - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const y1 = numDirect[nSlot] as number;
+          if (y1 === 0) return false;
+          const g1 = direct[x | ((y1 - 1) << shift1)] as number;
+          if (g1 === 0) return false;
+          gids[row] = g1 - 1;
+        }
+      }
+    } else if (dictFullIdentity) {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const nSlot = (numValues[row] as number) - numBase;
+        if (nSlot >>> 0 >= span) return false;
+        const x1 = numDirect[nSlot] as number;
+        if (x1 === 0) return false;
+        const g1 = direct[(x1 - 1) | ((codes[row] as number) << shift1)] as number;
+        if (g1 === 0) return false;
+        gids[row] = g1 - 1;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const y = dictMap[codes[row] as number] as number;
+        if (y < 0) return false;
+        const nSlot = (numValues[row] as number) - numBase;
+        if (nSlot >>> 0 >= span) return false;
+        const x1 = numDirect[nSlot] as number;
+        if (x1 === 0) return false;
+        const g1 = direct[(x1 - 1) | (y << shift1)] as number;
+        if (g1 === 0) return false;
+        gids[row] = g1 - 1;
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    return true;
+  }
+
   /** Mixed dictionary + pre-assigned canonical ID 2-key direct lookup (e.g. (dict, i32) or (i32, dict)). */
   dictAndIds2(
     dictMap: Int32Array,
@@ -3018,19 +4014,26 @@ class TupleKeys {
     if (!this.#fit(counts)) return false;
     const direct = this.#direct;
     const shift1 = this.#bits[0] ?? 0;
+    let cap = this.#hashes.length;
+    let countNow = this.count;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    let ca = this.columnIds[0] as Int32Array;
+    let cb = this.columnIds[1] as Int32Array;
     if (rows === IDENTITY) {
       if (dictFirst) {
         if (dictIdentity) {
           for (let row = 0; row < count; row++) {
-            const x = codes[row] ?? 0;
-            const y = otherIds[row] ?? 0;
+            const x = codes[row] as number;
+            const y = otherIds[row] as number;
             const slot = x | (y << shift1);
-            let g = (direct[slot] ?? 0) - 1;
+            let g = (direct[slot] as number) - 1;
             if (g < 0) {
-              g = this.#reserveGroup(0);
-              const ca = this.columnIds[0],
-                cb = this.columnIds[1];
-              if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+              g = countNow++;
+              if (g >= cap) {
+                cap = this.#growColumns2(countNow, count - row - 1);
+                ca = this.columnIds[0] as Int32Array;
+                cb = this.columnIds[1] as Int32Array;
+              }
               ca[g] = x;
               cb[g] = y;
               direct[slot] = g + 1;
@@ -3039,15 +4042,17 @@ class TupleKeys {
           }
         } else {
           for (let row = 0; row < count; row++) {
-            const x = dictMap[codes[row] ?? 0] ?? 0;
-            const y = otherIds[row] ?? 0;
+            const x = dictMap[codes[row] as number] as number;
+            const y = otherIds[row] as number;
             const slot = x | (y << shift1);
-            let g = (direct[slot] ?? 0) - 1;
+            let g = (direct[slot] as number) - 1;
             if (g < 0) {
-              g = this.#reserveGroup(0);
-              const ca = this.columnIds[0],
-                cb = this.columnIds[1];
-              if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+              g = countNow++;
+              if (g >= cap) {
+                cap = this.#growColumns2(countNow, count - row - 1);
+                ca = this.columnIds[0] as Int32Array;
+                cb = this.columnIds[1] as Int32Array;
+              }
               ca[g] = x;
               cb[g] = y;
               direct[slot] = g + 1;
@@ -3058,15 +4063,17 @@ class TupleKeys {
       } else {
         if (dictIdentity) {
           for (let row = 0; row < count; row++) {
-            const x = otherIds[row] ?? 0;
-            const y = codes[row] ?? 0;
+            const x = otherIds[row] as number;
+            const y = codes[row] as number;
             const slot = x | (y << shift1);
-            let g = (direct[slot] ?? 0) - 1;
+            let g = (direct[slot] as number) - 1;
             if (g < 0) {
-              g = this.#reserveGroup(0);
-              const ca = this.columnIds[0],
-                cb = this.columnIds[1];
-              if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+              g = countNow++;
+              if (g >= cap) {
+                cap = this.#growColumns2(countNow, count - row - 1);
+                ca = this.columnIds[0] as Int32Array;
+                cb = this.columnIds[1] as Int32Array;
+              }
               ca[g] = x;
               cb[g] = y;
               direct[slot] = g + 1;
@@ -3075,15 +4082,17 @@ class TupleKeys {
           }
         } else {
           for (let row = 0; row < count; row++) {
-            const x = otherIds[row] ?? 0;
-            const y = dictMap[codes[row] ?? 0] ?? 0;
+            const x = otherIds[row] as number;
+            const y = dictMap[codes[row] as number] as number;
             const slot = x | (y << shift1);
-            let g = (direct[slot] ?? 0) - 1;
+            let g = (direct[slot] as number) - 1;
             if (g < 0) {
-              g = this.#reserveGroup(0);
-              const ca = this.columnIds[0],
-                cb = this.columnIds[1];
-              if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+              g = countNow++;
+              if (g >= cap) {
+                cap = this.#growColumns2(countNow, count - row - 1);
+                ca = this.columnIds[0] as Int32Array;
+                cb = this.columnIds[1] as Int32Array;
+              }
               ca[g] = x;
               cb[g] = y;
               direct[slot] = g + 1;
@@ -3092,20 +4101,82 @@ class TupleKeys {
           }
         }
       }
+    } else if (dictFirst) {
+      if (dictIdentity) {
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] as number;
+          const x = codes[row] as number;
+          const y = otherIds[row] as number;
+          const slot = x | (y << shift1);
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - k - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+            }
+            ca[g] = x;
+            cb[g] = y;
+            direct[slot] = g + 1;
+          }
+          gids[row] = g;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] as number;
+          const x = dictMap[codes[row] as number] as number;
+          const y = otherIds[row] as number;
+          const slot = x | (y << shift1);
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - k - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+            }
+            ca[g] = x;
+            cb[g] = y;
+            direct[slot] = g + 1;
+          }
+          gids[row] = g;
+        }
+      }
+    } else if (dictIdentity) {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const x = otherIds[row] as number;
+        const y = codes[row] as number;
+        const slot = x | (y << shift1);
+        let g = (direct[slot] as number) - 1;
+        if (g < 0) {
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumns2(countNow, count - k - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+          }
+          ca[g] = x;
+          cb[g] = y;
+          direct[slot] = g + 1;
+        }
+        gids[row] = g;
+      }
     } else {
       for (let k = 0; k < count; k++) {
-        const row = rows[k] ?? 0;
-        const d = dictIdentity ? (codes[row] ?? 0) : (dictMap[codes[row] ?? 0] ?? 0);
-        const o = otherIds[row] ?? 0;
-        const x = dictFirst ? d : o;
-        const y = dictFirst ? o : d;
+        const row = rows[k] as number;
+        const x = otherIds[row] as number;
+        const y = dictMap[codes[row] as number] as number;
         const slot = x | (y << shift1);
-        let g = (direct[slot] ?? 0) - 1;
+        let g = (direct[slot] as number) - 1;
         if (g < 0) {
-          g = this.#reserveGroup(0);
-          const ca = this.columnIds[0],
-            cb = this.columnIds[1];
-          if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumns2(countNow, count - k - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+          }
           ca[g] = x;
           cb[g] = y;
           direct[slot] = g + 1;
@@ -3113,7 +4184,194 @@ class TupleKeys {
         gids[row] = g;
       }
     }
+    this.count = countNow;
     return true;
+  }
+
+  #growColumns2(countNow: number, remaining: number): number {
+    this.count = countNow;
+    let size = 2 * this.#hashes.length;
+    const target = countNow + remaining;
+    while (size < target) size *= 2;
+    this.#hashes = this.memory.int32(this.#hashes, size);
+    this.columnIds[0] = this.memory.int32(this.columnIds[0] as Int32Array, size);
+    this.columnIds[1] = this.memory.int32(this.columnIds[1] as Int32Array, size);
+    return size;
+  }
+
+  #growColumns3(countNow: number, remaining: number): number {
+    this.count = countNow;
+    let size = 2 * this.#hashes.length;
+    const target = countNow + remaining;
+    while (size < target) size *= 2;
+    this.#hashes = this.memory.int32(this.#hashes, size);
+    this.columnIds[0] = this.memory.int32(this.columnIds[0] as Int32Array, size);
+    this.columnIds[1] = this.memory.int32(this.columnIds[1] as Int32Array, size);
+    this.columnIds[2] = this.memory.int32(this.columnIds[2] as Int32Array, size);
+    return size;
+  }
+
+  #growColumnsN(countNow: number, remaining: number): number {
+    this.count = countNow;
+    let size = 2 * this.#hashes.length;
+    const target = countNow + remaining;
+    while (size < target) size *= 2;
+    this.#hashes = this.memory.int32(this.#hashes, size);
+    for (let c = 0; c < this.width; c++) {
+      this.columnIds[c] = this.memory.int32(this.columnIds[c] as Int32Array, size);
+    }
+    return size;
+  }
+
+  /** True when the current direct table already fits 2-key counts without resizing or spilling to hash. */
+  fitsCurrent2(count0: number, count1: number): boolean {
+    return (
+      this.#direct !== null &&
+      this.width === 2 &&
+      count0 <= 1 << (this.#bits[0] as number) &&
+      count1 <= 1 << (this.#bits[1] as number)
+    );
+  }
+
+  /**
+   * Fused lazy dictionary translation + 2-key direct lookup when `fitsCurrent2` already holds
+   * for the worst-case post-batch counts (`a.count + remA`, `b.count + remB`). Avoids a separate
+   * `dictionaryIds` pre-scan over the batch when some dictionary codes never appear in the stream.
+   */
+  dictionaries2Lazy(
+    aKeys: ByteKeys,
+    bKeys: ByteKeys,
+    aMap: Int32Array,
+    bMap: Int32Array,
+    aData: VectorData,
+    bData: VectorData,
+    ac: Int32Array,
+    bc: Int32Array,
+    aFullIdentity: boolean,
+    bFullIdentity: boolean,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): void {
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    const direct = this.#direct as Int32Array;
+    const shift1 = this.#bits[0] as number;
+    let ca = this.columnIds[0] as Int32Array;
+    let cb = this.columnIds[1] as Int32Array;
+    let cap = this.#hashes.length;
+    let countNow = this.count;
+    if (rows === IDENTITY) {
+      if (aFullIdentity && !bFullIdentity) {
+        for (let row = 0; row < count; row++) {
+          const x = ac[row] as number;
+          const bCode = bc[row] as number;
+          let y = bMap[bCode] as number;
+          if (y < 0) {
+            this.count = countNow;
+            y = bKeys.translateCode(bData, bCode);
+          }
+          const slot = x | (y << shift1);
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - row - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+            }
+            ca[g] = x;
+            cb[g] = y;
+            direct[slot] = g + 1;
+          }
+          gids[row] = g;
+        }
+      } else if (!aFullIdentity && bFullIdentity) {
+        for (let row = 0; row < count; row++) {
+          const aCode = ac[row] as number;
+          let x = aMap[aCode] as number;
+          if (x < 0) {
+            this.count = countNow;
+            x = aKeys.translateCode(aData, aCode);
+          }
+          const y = bc[row] as number;
+          const slot = x | (y << shift1);
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - row - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+            }
+            ca[g] = x;
+            cb[g] = y;
+            direct[slot] = g + 1;
+          }
+          gids[row] = g;
+        }
+      } else {
+        for (let row = 0; row < count; row++) {
+          const aCode = ac[row] as number;
+          let x = aMap[aCode] as number;
+          if (x < 0) {
+            this.count = countNow;
+            x = aKeys.translateCode(aData, aCode);
+          }
+          const bCode = bc[row] as number;
+          let y = bMap[bCode] as number;
+          if (y < 0) {
+            this.count = countNow;
+            y = bKeys.translateCode(bData, bCode);
+          }
+          const slot = x | (y << shift1);
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - row - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+            }
+            ca[g] = x;
+            cb[g] = y;
+            direct[slot] = g + 1;
+          }
+          gids[row] = g;
+        }
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const aCode = ac[row] as number;
+        let x = aFullIdentity ? aCode : (aMap[aCode] as number);
+        if (x < 0) {
+          this.count = countNow;
+          x = aKeys.translateCode(aData, aCode);
+        }
+        const bCode = bc[row] as number;
+        let y = bFullIdentity ? bCode : (bMap[bCode] as number);
+        if (y < 0) {
+          this.count = countNow;
+          y = bKeys.translateCode(bData, bCode);
+        }
+        const slot = x | (y << shift1);
+        let g = (direct[slot] as number) - 1;
+        if (g < 0) {
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumns2(countNow, count - k - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+          }
+          ca[g] = x;
+          cb[g] = y;
+          direct[slot] = g + 1;
+        }
+        gids[row] = g;
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    this.count = countNow;
   }
 
   /** Dictionary-native 2-key direct lookup; translations are owned canonical IDs.
@@ -3131,38 +4389,67 @@ class TupleKeys {
   ): boolean {
     if (this.#direct === null) return false;
     if (!this.#fit(counts)) return false;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
     const direct = this.#direct;
-    const shift1 = this.#bits[0] ?? 0;
+    const shift1 = this.#bits[0] as number;
+    let ca = this.columnIds[0] as Int32Array;
+    let cb = this.columnIds[1] as Int32Array;
+    let cap = this.#hashes.length;
+    let countNow = this.count;
     if (rows === IDENTITY) {
       if (identity) {
         for (let row = 0; row < count; row++) {
-          const x = ac[row] ?? 0;
-          const y = bc[row] ?? 0;
+          const x = ac[row] as number;
+          const y = bc[row] as number;
           const slot = x | (y << shift1);
-          let g = (direct[slot] ?? 0) - 1;
+          let g = (direct[slot] as number) - 1;
           if (g < 0) {
-            g = this.#reserveGroup(0);
-            const ca = this.columnIds[0],
-              cb = this.columnIds[1];
-            if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - row - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+            }
             ca[g] = x;
             cb[g] = y;
             direct[slot] = g + 1;
           }
           gids[row] = g;
         }
-        return true;
+      } else {
+        for (let row = 0; row < count; row++) {
+          const x = a[ac[row] as number] as number;
+          const y = b[bc[row] as number] as number;
+          const slot = x | (y << shift1);
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - row - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+            }
+            ca[g] = x;
+            cb[g] = y;
+            direct[slot] = g + 1;
+          }
+          gids[row] = g;
+        }
       }
-      for (let row = 0; row < count; row++) {
-        const x = a[ac[row] ?? 0] ?? 0,
-          y = b[bc[row] ?? 0] ?? 0;
+    } else if (identity) {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const x = ac[row] as number;
+        const y = bc[row] as number;
         const slot = x | (y << shift1);
-        let g = (direct[slot] ?? 0) - 1;
+        let g = (direct[slot] as number) - 1;
         if (g < 0) {
-          g = this.#reserveGroup(0);
-          const ca = this.columnIds[0],
-            cb = this.columnIds[1];
-          if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumns2(countNow, count - k - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+          }
           ca[g] = x;
           cb[g] = y;
           direct[slot] = g + 1;
@@ -3171,16 +4458,18 @@ class TupleKeys {
       }
     } else {
       for (let k = 0; k < count; k++) {
-        const row = rows[k] ?? 0,
-          x = a[ac[row] ?? 0] ?? 0,
-          y = b[bc[row] ?? 0] ?? 0;
+        const row = rows[k] as number;
+        const x = a[ac[row] as number] as number;
+        const y = b[bc[row] as number] as number;
         const slot = x | (y << shift1);
-        let g = (direct[slot] ?? 0) - 1;
+        let g = (direct[slot] as number) - 1;
         if (g < 0) {
-          g = this.#reserveGroup(0);
-          const ca = this.columnIds[0],
-            cb = this.columnIds[1];
-          if (!ca || !cb) throw new Error("Missing dictionary tuple columns");
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumns2(countNow, count - k - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+          }
           ca[g] = x;
           cb[g] = y;
           direct[slot] = g + 1;
@@ -3188,6 +4477,7 @@ class TupleKeys {
         gids[row] = g;
       }
     }
+    this.count = countNow;
     return true;
   }
 
@@ -3209,22 +4499,29 @@ class TupleKeys {
     if (this.#direct === null) return false;
     if (!this.#fit(counts)) return false;
     const direct = this.#direct;
-    const shift1 = this.#bits[0] ?? 0,
-      shift2 = shift1 + (this.#bits[1] ?? 0);
+    const shift1 = this.#bits[0] as number;
+    const shift2 = shift1 + (this.#bits[1] as number);
+    let ca = this.columnIds[0] as Int32Array;
+    let cb = this.columnIds[1] as Int32Array;
+    let cd = this.columnIds[2] as Int32Array;
+    let cap = this.#hashes.length;
+    let countNow = this.count;
     if (rows === IDENTITY) {
       if (identity) {
         for (let row = 0; row < count; row++) {
-          const x = ac[row] ?? 0,
-            y = bc[row] ?? 0,
-            z = cc[row] ?? 0;
+          const x = ac[row] as number;
+          const y = bc[row] as number;
+          const z = cc[row] as number;
           const slot = x | (y << shift1) | (z << shift2);
-          let g = (direct[slot] ?? 0) - 1;
+          let g = (direct[slot] as number) - 1;
           if (g < 0) {
-            g = this.#reserveGroup(0);
-            const ca = this.columnIds[0],
-              cb = this.columnIds[1],
-              cd = this.columnIds[2];
-            if (!ca || !cb || !cd) throw new Error("Missing dictionary tuple columns");
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns3(countNow, count - row - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+              cd = this.columnIds[2] as Int32Array;
+            }
             ca[g] = x;
             cb[g] = y;
             cd[g] = z;
@@ -3232,41 +4529,45 @@ class TupleKeys {
           }
           gids[row] = g;
         }
-        return true;
-      }
-      for (let row = 0; row < count; row++) {
-        const x = a[ac[row] ?? 0] ?? 0,
-          y = b[bc[row] ?? 0] ?? 0,
-          z = c[cc[row] ?? 0] ?? 0;
-        const slot = x | (y << shift1) | (z << shift2);
-        let g = (direct[slot] ?? 0) - 1;
-        if (g < 0) {
-          g = this.#reserveGroup(0);
-          const ca = this.columnIds[0],
-            cb = this.columnIds[1],
-            cd = this.columnIds[2];
-          if (!ca || !cb || !cd) throw new Error("Missing dictionary tuple columns");
-          ca[g] = x;
-          cb[g] = y;
-          cd[g] = z;
-          direct[slot] = g + 1;
+      } else {
+        for (let row = 0; row < count; row++) {
+          const x = a[ac[row] as number] as number;
+          const y = b[bc[row] as number] as number;
+          const z = c[cc[row] as number] as number;
+          const slot = x | (y << shift1) | (z << shift2);
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns3(countNow, count - row - 1);
+              ca = this.columnIds[0] as Int32Array;
+              cb = this.columnIds[1] as Int32Array;
+              cd = this.columnIds[2] as Int32Array;
+            }
+            ca[g] = x;
+            cb[g] = y;
+            cd[g] = z;
+            direct[slot] = g + 1;
+          }
+          gids[row] = g;
         }
-        gids[row] = g;
       }
     } else {
       for (let k = 0; k < count; k++) {
-        const row = rows[k] ?? 0,
-          x = a[ac[row] ?? 0] ?? 0,
-          y = b[bc[row] ?? 0] ?? 0,
-          z = c[cc[row] ?? 0] ?? 0;
+        const row = rows[k] as number;
+        const x = identity ? (ac[row] as number) : (a[ac[row] as number] as number);
+        const y = identity ? (bc[row] as number) : (b[bc[row] as number] as number);
+        const z = identity ? (cc[row] as number) : (c[cc[row] as number] as number);
         const slot = x | (y << shift1) | (z << shift2);
-        let g = (direct[slot] ?? 0) - 1;
+        let g = (direct[slot] as number) - 1;
         if (g < 0) {
-          g = this.#reserveGroup(0);
-          const ca = this.columnIds[0],
-            cb = this.columnIds[1],
-            cd = this.columnIds[2];
-          if (!ca || !cb || !cd) throw new Error("Missing dictionary tuple columns");
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumns3(countNow, count - k - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+            cd = this.columnIds[2] as Int32Array;
+          }
           ca[g] = x;
           cb[g] = y;
           cd[g] = z;
@@ -3275,7 +4576,352 @@ class TupleKeys {
         gids[row] = g;
       }
     }
+    this.count = countNow;
     return true;
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+
+  #assignDirect3(
+    ids: readonly Int32Array[],
+    direct: Int32Array,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): void {
+    const keys = this.#rowKeys;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    const col0 = ids[0] ?? keys;
+    const col1 = ids[1] ?? keys;
+    const col2 = ids[2] ?? keys;
+    const shift1 = this.#bits[0] as number;
+    const shift2 = shift1 + (this.#bits[1] as number);
+    let cap = this.#hashes.length;
+    let countNow = this.count;
+    let ca = this.columnIds[0] as Int32Array;
+    let cb = this.columnIds[1] as Int32Array;
+    let cc = this.columnIds[2] as Int32Array;
+    if (rows === IDENTITY) {
+      for (let i = 0; i < count; i++) {
+        const x = col0[i] as number;
+        const y = col1[i] as number;
+        const z = col2[i] as number;
+        const slot = x | (y << shift1) | (z << shift2);
+        let g = (direct[slot] as number) - 1;
+        if (g < 0) {
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumns3(countNow, count - i - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+            cc = this.columnIds[2] as Int32Array;
+          }
+          ca[g] = x;
+          cb[g] = y;
+          cc[g] = z;
+          direct[slot] = g + 1;
+        }
+        gids[i] = g;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] as number;
+        const x = col0[i] as number;
+        const y = col1[i] as number;
+        const z = col2[i] as number;
+        const slot = x | (y << shift1) | (z << shift2);
+        let g = (direct[slot] as number) - 1;
+        if (g < 0) {
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumns3(countNow, count - k - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+            cc = this.columnIds[2] as Int32Array;
+          }
+          ca[g] = x;
+          cb[g] = y;
+          cc[g] = z;
+          direct[slot] = g + 1;
+        }
+        gids[i] = g;
+      }
+    }
+    this.count = countNow;
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  }
+
+  #assignDirect4(
+    ids: readonly Int32Array[],
+    direct: Int32Array,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): void {
+    const keys = this.#rowKeys;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    const col0 = ids[0] ?? keys;
+    const col1 = ids[1] ?? keys;
+    const col2 = ids[2] ?? keys;
+    const col3 = ids[3] ?? keys;
+    const shift1 = this.#bits[0] as number;
+    const shift2 = shift1 + (this.#bits[1] as number);
+    const shift3 = shift2 + (this.#bits[2] as number);
+    let cap = this.#hashes.length;
+    let countNow = this.count;
+    let ca = this.columnIds[0] as Int32Array;
+    let cb = this.columnIds[1] as Int32Array;
+    let cc = this.columnIds[2] as Int32Array;
+    let cd = this.columnIds[3] as Int32Array;
+    if (rows === IDENTITY) {
+      for (let i = 0; i < count; i++) {
+        const x = col0[i] as number;
+        const y = col1[i] as number;
+        const z = col2[i] as number;
+        const w = col3[i] as number;
+        const slot = x | (y << shift1) | (z << shift2) | (w << shift3);
+        let g = (direct[slot] as number) - 1;
+        if (g < 0) {
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumnsN(countNow, count - i - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+            cc = this.columnIds[2] as Int32Array;
+            cd = this.columnIds[3] as Int32Array;
+          }
+          ca[g] = x;
+          cb[g] = y;
+          cc[g] = z;
+          cd[g] = w;
+          direct[slot] = g + 1;
+        }
+        gids[i] = g;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] as number;
+        const x = col0[i] as number;
+        const y = col1[i] as number;
+        const z = col2[i] as number;
+        const w = col3[i] as number;
+        const slot = x | (y << shift1) | (z << shift2) | (w << shift3);
+        let g = (direct[slot] as number) - 1;
+        if (g < 0) {
+          g = countNow++;
+          if (g >= cap) {
+            cap = this.#growColumnsN(countNow, count - k - 1);
+            ca = this.columnIds[0] as Int32Array;
+            cb = this.columnIds[1] as Int32Array;
+            cc = this.columnIds[2] as Int32Array;
+            cd = this.columnIds[3] as Int32Array;
+          }
+          ca[g] = x;
+          cb[g] = y;
+          cc[g] = z;
+          cd[g] = w;
+          direct[slot] = g + 1;
+        }
+        gids[i] = g;
+      }
+    }
+    this.count = countNow;
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  }
+
+  #assignPrimary4(
+    ids: readonly Int32Array[],
+    primary: Int32Array,
+    pCol: number,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): number {
+    const keys = this.#rowKeys;
+    const dense = rows === IDENTITY;
+    let cap = this.#hashes.length;
+    let countNow = this.count;
+    let collided = -1;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    const colP = ids[pCol] ?? keys;
+    const col0 = ids[0] ?? keys;
+    const col1 = ids[1] ?? keys;
+    const col2 = ids[2] ?? keys;
+    const col3 = ids[3] ?? keys;
+    let c0 = this.columnIds[0] as Int32Array;
+    let c1 = this.columnIds[1] as Int32Array;
+    let c2 = this.columnIds[2] as Int32Array;
+    let c3 = this.columnIds[3] as Int32Array;
+    if (dense) {
+      for (let i = 0; i < count; i++) {
+        const pv = colP[i] as number;
+        const x = col0[i] as number;
+        const y = col1[i] as number;
+        const z = col2[i] as number;
+        const w = col3[i] as number;
+        const entry = primary[pv] as number;
+        if (entry > 0) {
+          const g = entry - 1;
+          if (c0[g] === x && c1[g] === y && c2[g] === z && c3[g] === w) {
+            gids[i] = g;
+            continue;
+          }
+          collided = i;
+          break;
+        }
+        const g = countNow++;
+        if (g >= cap) {
+          cap = this.#growColumnsN(countNow, count - i - 1);
+          c0 = this.columnIds[0] as Int32Array;
+          c1 = this.columnIds[1] as Int32Array;
+          c2 = this.columnIds[2] as Int32Array;
+          c3 = this.columnIds[3] as Int32Array;
+        }
+        c0[g] = x;
+        c1[g] = y;
+        c2[g] = z;
+        c3[g] = w;
+        primary[pv] = g + 1;
+        gids[i] = g;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] as number;
+        const pv = colP[i] as number;
+        const x = col0[i] as number;
+        const y = col1[i] as number;
+        const z = col2[i] as number;
+        const w = col3[i] as number;
+        const entry = primary[pv] as number;
+        if (entry > 0) {
+          const g = entry - 1;
+          if (c0[g] === x && c1[g] === y && c2[g] === z && c3[g] === w) {
+            gids[i] = g;
+            continue;
+          }
+          collided = k;
+          break;
+        }
+        const g = countNow++;
+        if (g >= cap) {
+          cap = this.#growColumnsN(countNow, count - k - 1);
+          c0 = this.columnIds[0] as Int32Array;
+          c1 = this.columnIds[1] as Int32Array;
+          c2 = this.columnIds[2] as Int32Array;
+          c3 = this.columnIds[3] as Int32Array;
+        }
+        c0[g] = x;
+        c1[g] = y;
+        c2[g] = z;
+        c3[g] = w;
+        primary[pv] = g + 1;
+        gids[i] = g;
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    this.count = countNow;
+    return collided;
+  }
+
+  #assignPrimary5(
+    ids: readonly Int32Array[],
+    primary: Int32Array,
+    pCol: number,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): number {
+    const keys = this.#rowKeys;
+    const dense = rows === IDENTITY;
+    let cap = this.#hashes.length;
+    let countNow = this.count;
+    let collided = -1;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    const colP = ids[pCol] ?? keys;
+    const col0 = ids[0] ?? keys;
+    const col1 = ids[1] ?? keys;
+    const col2 = ids[2] ?? keys;
+    const col3 = ids[3] ?? keys;
+    const col4 = ids[4] ?? keys;
+    let c0 = this.columnIds[0] as Int32Array;
+    let c1 = this.columnIds[1] as Int32Array;
+    let c2 = this.columnIds[2] as Int32Array;
+    let c3 = this.columnIds[3] as Int32Array;
+    let c4 = this.columnIds[4] as Int32Array;
+    if (dense) {
+      for (let i = 0; i < count; i++) {
+        const pv = colP[i] as number;
+        const x = col0[i] as number;
+        const y = col1[i] as number;
+        const z = col2[i] as number;
+        const w = col3[i] as number;
+        const u = col4[i] as number;
+        const entry = primary[pv] as number;
+        if (entry > 0) {
+          const g = entry - 1;
+          if (c0[g] === x && c1[g] === y && c2[g] === z && c3[g] === w && c4[g] === u) {
+            gids[i] = g;
+            continue;
+          }
+          collided = i;
+          break;
+        }
+        const g = countNow++;
+        if (g >= cap) {
+          cap = this.#growColumnsN(countNow, count - i - 1);
+          c0 = this.columnIds[0] as Int32Array;
+          c1 = this.columnIds[1] as Int32Array;
+          c2 = this.columnIds[2] as Int32Array;
+          c3 = this.columnIds[3] as Int32Array;
+          c4 = this.columnIds[4] as Int32Array;
+        }
+        c0[g] = x;
+        c1[g] = y;
+        c2[g] = z;
+        c3[g] = w;
+        c4[g] = u;
+        primary[pv] = g + 1;
+        gids[i] = g;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] as number;
+        const pv = colP[i] as number;
+        const x = col0[i] as number;
+        const y = col1[i] as number;
+        const z = col2[i] as number;
+        const w = col3[i] as number;
+        const u = col4[i] as number;
+        const entry = primary[pv] as number;
+        if (entry > 0) {
+          const g = entry - 1;
+          if (c0[g] === x && c1[g] === y && c2[g] === z && c3[g] === w && c4[g] === u) {
+            gids[i] = g;
+            continue;
+          }
+          collided = k;
+          break;
+        }
+        const g = countNow++;
+        if (g >= cap) {
+          cap = this.#growColumnsN(countNow, count - k - 1);
+          c0 = this.columnIds[0] as Int32Array;
+          c1 = this.columnIds[1] as Int32Array;
+          c2 = this.columnIds[2] as Int32Array;
+          c3 = this.columnIds[3] as Int32Array;
+          c4 = this.columnIds[4] as Int32Array;
+        }
+        c0[g] = x;
+        c1[g] = y;
+        c2[g] = z;
+        c3[g] = w;
+        c4[g] = u;
+        primary[pv] = g + 1;
+        gids[i] = g;
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    this.count = countNow;
+    return collided;
   }
 
   /** `counts[c]`: column c's value count after this batch's ids were assigned. */
@@ -3291,68 +4937,331 @@ class TupleKeys {
     const direct = this.#direct;
     if (direct !== null) {
       if (this.width === 2) {
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
         const col0 = ids[0] ?? keys;
         const col1 = ids[1] ?? keys;
         const shift1 = this.#bits[0] ?? 0;
+        let cap = this.#hashes.length;
+        let countNow = this.count;
+        let ca = this.columnIds[0] as Int32Array;
+        let cb = this.columnIds[1] as Int32Array;
         if (rows === IDENTITY) {
           for (let i = 0; i < count; i++) {
-            const x = col0[i] ?? 0;
-            const y = col1[i] ?? 0;
+            const x = col0[i] as number;
+            const y = col1[i] as number;
             const slot = x | (y << shift1);
-            let g = (direct[slot] ?? 0) - 1;
+            let g = (direct[slot] as number) - 1;
             if (g < 0) {
-              g = this.#reserveGroup(0);
-              const ca = this.columnIds[0],
-                cb = this.columnIds[1];
-              if (ca !== undefined) ca[g] = x;
-              if (cb !== undefined) cb[g] = y;
+              g = countNow++;
+              if (g >= cap) {
+                cap = this.#growColumns2(countNow, count - i - 1);
+                ca = this.columnIds[0] as Int32Array;
+                cb = this.columnIds[1] as Int32Array;
+              }
+              ca[g] = x;
+              cb[g] = y;
               direct[slot] = g + 1;
             }
             gids[i] = g;
           }
         } else {
           for (let k = 0; k < count; k++) {
-            const i = rows[k] ?? 0;
-            const x = col0[i] ?? 0;
-            const y = col1[i] ?? 0;
+            const i = rows[k] as number;
+            const x = col0[i] as number;
+            const y = col1[i] as number;
             const slot = x | (y << shift1);
-            let g = (direct[slot] ?? 0) - 1;
+            let g = (direct[slot] as number) - 1;
             if (g < 0) {
-              g = this.#reserveGroup(0);
-              const ca = this.columnIds[0],
-                cb = this.columnIds[1];
-              if (ca !== undefined) ca[g] = x;
-              if (cb !== undefined) cb[g] = y;
+              g = countNow++;
+              if (g >= cap) {
+                cap = this.#growColumns2(countNow, count - k - 1);
+                ca = this.columnIds[0] as Int32Array;
+                cb = this.columnIds[1] as Int32Array;
+              }
+              ca[g] = x;
+              cb[g] = y;
               direct[slot] = g + 1;
             }
             gids[i] = g;
           }
         }
+        this.count = countNow;
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+        return;
+      }
+      if (this.width === 3) {
+        this.#assignDirect3(ids, direct, rows, count, gids);
+        return;
+      }
+      if (this.width === 4) {
+        this.#assignDirect4(ids, direct, rows, count, gids);
         return;
       }
       // Column by column: each row's direct slot.
       let shift = 0;
-      for (let c = 0; c < this.width; c++) {
-        const column = ids[c] ?? keys;
-        if (c === 0) for (let k = 0; k < count; k++) keys[rows[k] ?? 0] = column[rows[k] ?? 0] ?? 0;
-        else
-          for (let k = 0; k < count; k++) {
-            const i = rows[k] ?? 0;
-            keys[i] = (keys[i] ?? 0) | ((column[i] ?? 0) << shift);
-          }
-        shift += this.#bits[c] ?? 0;
-      }
-      for (let k = 0; k < count; k++) {
-        const i = rows[k] ?? 0;
-        const slot = keys[i] ?? 0;
-        let g = (direct[slot] ?? 0) - 1;
-        if (g < 0) {
-          g = this.#newGroup(ids, i, 0);
-          direct[slot] = g + 1;
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      if (rows === IDENTITY) {
+        for (let c = 0; c < this.width; c++) {
+          const column = ids[c] ?? keys;
+          if (c === 0) for (let i = 0; i < count; i++) keys[i] = column[i] as number;
+          else
+            for (let i = 0; i < count; i++) {
+              keys[i] = (keys[i] as number) | ((column[i] as number) << shift);
+            }
+          shift += this.#bits[c] as number;
         }
-        gids[i] = g;
+        for (let i = 0; i < count; i++) {
+          const slot = keys[i] as number;
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = this.#newGroup(ids, i, 0);
+            direct[slot] = g + 1;
+          }
+          gids[i] = g;
+        }
+      } else {
+        for (let c = 0; c < this.width; c++) {
+          const column = ids[c] ?? keys;
+          if (c === 0)
+            for (let k = 0; k < count; k++) {
+              const i = rows[k] as number;
+              keys[i] = column[i] as number;
+            }
+          else
+            for (let k = 0; k < count; k++) {
+              const i = rows[k] as number;
+              keys[i] = (keys[i] as number) | ((column[i] as number) << shift);
+            }
+          shift += this.#bits[c] as number;
+        }
+        for (let k = 0; k < count; k++) {
+          const i = rows[k] as number;
+          const slot = keys[i] as number;
+          let g = (direct[slot] as number) - 1;
+          if (g < 0) {
+            g = this.#newGroup(ids, i, 0);
+            direct[slot] = g + 1;
+          }
+          gids[i] = g;
+        }
       }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
       return;
+    }
+    let startK = 0;
+    if (this.#primary !== null) {
+      const pCol = this.#primaryCol;
+      const need = counts[pCol] ?? 0;
+      if (need > this.#primary.length) {
+        let cap = this.#primary.length;
+        while (cap < need) cap *= 2;
+        this.#primary = this.memory.int32(this.#primary, cap);
+      }
+      const primary = this.#primary;
+      const dense = rows === IDENTITY;
+      let cap = this.#hashes.length;
+      let countNow = this.count;
+      let collided = -1;
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      if (this.width === 2) {
+        const colP = ids[pCol] ?? keys;
+        const oCol = 1 - pCol;
+        const colO = ids[oCol] ?? keys;
+        let cP = this.columnIds[pCol] as Int32Array;
+        let cO = this.columnIds[oCol] as Int32Array;
+        if (dense) {
+          for (let i = 0; i < count; i++) {
+            const pv = colP[i] as number;
+            const ov = colO[i] as number;
+            const entry = primary[pv] as number;
+            if (entry > 0) {
+              const g = entry - 1;
+              if (cO[g] === ov) {
+                gids[i] = g;
+                continue;
+              }
+              collided = i;
+              break;
+            }
+            const g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - i - 1);
+              cP = this.columnIds[pCol] as Int32Array;
+              cO = this.columnIds[oCol] as Int32Array;
+            }
+            cP[g] = pv;
+            cO[g] = ov;
+            primary[pv] = g + 1;
+            gids[i] = g;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const i = rows[k] as number;
+            const pv = colP[i] as number;
+            const ov = colO[i] as number;
+            const entry = primary[pv] as number;
+            if (entry > 0) {
+              const g = entry - 1;
+              if (cO[g] === ov) {
+                gids[i] = g;
+                continue;
+              }
+              collided = k;
+              break;
+            }
+            const g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns2(countNow, count - k - 1);
+              cP = this.columnIds[pCol] as Int32Array;
+              cO = this.columnIds[oCol] as Int32Array;
+            }
+            cP[g] = pv;
+            cO[g] = ov;
+            primary[pv] = g + 1;
+            gids[i] = g;
+          }
+        }
+      } else if (this.width === 3) {
+        const o1 = pCol === 0 ? 1 : 0;
+        const o2 = pCol === 2 ? 1 : 2;
+        const colP = ids[pCol] ?? keys;
+        const col1 = ids[o1] ?? keys;
+        const col2 = ids[o2] ?? keys;
+        let cP = this.columnIds[pCol] as Int32Array;
+        let c1 = this.columnIds[o1] as Int32Array;
+        let c2 = this.columnIds[o2] as Int32Array;
+        if (dense) {
+          for (let i = 0; i < count; i++) {
+            const pv = colP[i] as number;
+            const y = col1[i] as number;
+            const z = col2[i] as number;
+            const entry = primary[pv] as number;
+            if (entry > 0) {
+              const g = entry - 1;
+              if (c1[g] === y && c2[g] === z) {
+                gids[i] = g;
+                continue;
+              }
+              collided = i;
+              break;
+            }
+            const g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns3(countNow, count - i - 1);
+              cP = this.columnIds[pCol] as Int32Array;
+              c1 = this.columnIds[o1] as Int32Array;
+              c2 = this.columnIds[o2] as Int32Array;
+            }
+            cP[g] = pv;
+            c1[g] = y;
+            c2[g] = z;
+            primary[pv] = g + 1;
+            gids[i] = g;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const i = rows[k] as number;
+            const pv = colP[i] as number;
+            const y = col1[i] as number;
+            const z = col2[i] as number;
+            const entry = primary[pv] as number;
+            if (entry > 0) {
+              const g = entry - 1;
+              if (c1[g] === y && c2[g] === z) {
+                gids[i] = g;
+                continue;
+              }
+              collided = k;
+              break;
+            }
+            const g = countNow++;
+            if (g >= cap) {
+              cap = this.#growColumns3(countNow, count - k - 1);
+              cP = this.columnIds[pCol] as Int32Array;
+              c1 = this.columnIds[o1] as Int32Array;
+              c2 = this.columnIds[o2] as Int32Array;
+            }
+            cP[g] = pv;
+            c1[g] = y;
+            c2[g] = z;
+            primary[pv] = g + 1;
+            gids[i] = g;
+          }
+        }
+      } else if (this.width === 4) {
+        collided = this.#assignPrimary4(ids, primary, pCol, rows, count, gids);
+        countNow = this.count;
+      } else if (this.width === 5) {
+        collided = this.#assignPrimary5(ids, primary, pCol, rows, count, gids);
+        countNow = this.count;
+      } else {
+        const width = this.width;
+        const colP = ids[pCol] ?? keys;
+        const colIds = this.columnIds;
+        if (dense) {
+          for (let i = 0; i < count; i++) {
+            const pv = colP[i] as number;
+            const entry = primary[pv] as number;
+            if (entry > 0) {
+              const g = entry - 1;
+              let same = true;
+              for (let c = 0; c < width; c++) {
+                if (c !== pCol && (colIds[c] as Int32Array)[g] !== (ids[c] as Int32Array)[i]) {
+                  same = false;
+                  break;
+                }
+              }
+              if (same) {
+                gids[i] = g;
+                continue;
+              }
+              collided = i;
+              break;
+            }
+            const g = countNow++;
+            if (g >= cap) cap = this.#growColumnsN(countNow, count - i - 1);
+            for (let c = 0; c < width; c++) {
+              (colIds[c] as Int32Array)[g] = (ids[c] as Int32Array)[i] as number;
+            }
+            primary[pv] = g + 1;
+            gids[i] = g;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const i = rows[k] as number;
+            const pv = colP[i] as number;
+            const entry = primary[pv] as number;
+            if (entry > 0) {
+              const g = entry - 1;
+              let same = true;
+              for (let c = 0; c < width; c++) {
+                if (c !== pCol && (colIds[c] as Int32Array)[g] !== (ids[c] as Int32Array)[i]) {
+                  same = false;
+                  break;
+                }
+              }
+              if (same) {
+                gids[i] = g;
+                continue;
+              }
+              collided = k;
+              break;
+            }
+            const g = countNow++;
+            if (g >= cap) cap = this.#growColumnsN(countNow, count - k - 1);
+            for (let c = 0; c < width; c++) {
+              (colIds[c] as Int32Array)[g] = (ids[c] as Int32Array)[i] as number;
+            }
+            primary[pv] = g + 1;
+            gids[i] = g;
+          }
+        }
+      }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+      this.count = countNow;
+      if (collided < 0) return;
+      this.#toHash();
+      startK = collided;
     }
     if (this.width === 2) {
       const col0 = ids[0] ?? keys;
@@ -3369,7 +5278,7 @@ class TupleKeys {
       let cap = hashes.length;
       let countNow = this.count;
       const dense = rows === IDENTITY;
-      for (let k = 0; k < count; k++) {
+      for (let k = startK; k < count; k++) {
         const i = dense ? k : (rows[k] ?? 0);
         const x = col0[i] ?? 0;
         const y = col1[i] ?? 0;
@@ -3439,7 +5348,7 @@ class TupleKeys {
       let cap = hashes.length;
       let countNow = this.count;
       const dense = rows === IDENTITY;
-      for (let k = 0; k < count; k++) {
+      for (let k = startK; k < count; k++) {
         const i = dense ? k : (rows[k] ?? 0);
         const x = col0[i] ?? 0;
         const y = col1[i] ?? 0;
@@ -3591,6 +5500,10 @@ export class GroupTable {
   readonly #tuple: TupleKeys | null = null;
   /** Per key column: this batch's value ids (several keys only). */
   readonly #ids: Int32Array[] = [];
+  /** Reusable per-batch view passed to TupleKeys (may alias identity dictionary codes directly). */
+  readonly #passIds: Int32Array[] = [];
+  /** Reusable per-column distinct counts array (avoids per-batch .map allocation). */
+  readonly #counts: number[] = [];
   /** Selected rows using the dictionary-native tuple kernel (diagnostics). */
   dictionaryRows = 0;
 
@@ -3603,11 +5516,17 @@ export class GroupTable {
   ) {
     this.#memory = new Charged(charge);
     try {
-      for (const type of keyTypes) this.#columns.push(keyColumnFor(type, this.#memory));
+      for (const type of keyTypes) {
+        this.#columns.push(keyColumnFor(type, this.#memory));
+        this.#counts.push(0);
+      }
       if (keyTypes.length > 1) {
         this.#tuple = new TupleKeys(keyTypes.length, this.#memory, capacity);
-        while (this.#ids.length < keyTypes.length)
-          this.#ids.push(this.#memory.make(Int32Array, capacity));
+        while (this.#ids.length < keyTypes.length) {
+          const buf = this.#memory.make(Int32Array, capacity);
+          this.#ids.push(buf);
+          this.#passIds.push(buf);
+        }
       }
     } catch (error) {
       this.close();
@@ -3640,6 +5559,29 @@ export class GroupTable {
       ka.dictionary.validity === null &&
       kb.dictionary.validity === null
     ) {
+      const aMap = a.prepareDictionary(ka);
+      const bMap = b.prepareDictionary(kb);
+      const remA = a.dictionaryUntranslated;
+      const remB = b.dictionaryUntranslated;
+      if ((remA > 0 || remB > 0) && this.#tuple.fitsCurrent2(a.count + remA, b.count + remB)) {
+        this.#tuple.dictionaries2Lazy(
+          a,
+          b,
+          aMap,
+          bMap,
+          ka.dictionary.data,
+          kb.dictionary.data,
+          ka.codes,
+          kb.codes,
+          a.dictionaryIsFullIdentity,
+          b.dictionaryIsFullIdentity,
+          rows === null ? IDENTITY : rows.rows,
+          rows === null ? length : rows.count,
+          gids,
+        );
+        this.dictionaryRows += rows === null ? length : rows.count;
+        return;
+      }
       const ac = a.dictionaryIds(ka, length, rows),
         bc = b.dictionaryIds(kb, length, rows);
       if (
@@ -3670,6 +5612,56 @@ export class GroupTable {
       ka.validity === null &&
       ka.dictionary.validity === null
     ) {
+      // Single-pass fused probe when the numeric key and tuple table are already direct-mapped.
+      if (
+        kb.form === "flat" &&
+        kb.validity === null &&
+        this.#tuple.fitsCurrent2(a.count, b.count)
+      ) {
+        if (b instanceof NumberKeys && kb.data.layout === "f64" && b.directTable !== null) {
+          const ac = a.prepareDictionary(ka);
+          const rRows = rows === null ? IDENTITY : rows.rows;
+          const rCount = rows === null ? length : rows.count;
+          if (
+            this.#tuple.probeDictAndDirectF64(
+              ac,
+              ka.codes,
+              a.dictionaryIsFullIdentity,
+              b.directTable,
+              b.directBase,
+              kb.data.values,
+              true,
+              rRows,
+              rCount,
+              gids,
+            )
+          ) {
+            this.dictionaryRows += rCount;
+            return;
+          }
+        } else if (b instanceof Int32Keys && kb.data.layout === "i32" && b.directTable !== null) {
+          const ac = a.prepareDictionary(ka);
+          const rRows = rows === null ? IDENTITY : rows.rows;
+          const rCount = rows === null ? length : rows.count;
+          if (
+            this.#tuple.probeDictAndDirectI32(
+              ac,
+              ka.codes,
+              a.dictionaryIsFullIdentity,
+              b.directTable,
+              b.directBase,
+              kb.data.values,
+              true,
+              rRows,
+              rCount,
+              gids,
+            )
+          ) {
+            this.dictionaryRows += rCount;
+            return;
+          }
+        }
+      }
       const ac = a.dictionaryIds(ka, length, rows);
       const idsB = this.#ids[1];
       if (idsB !== undefined) {
@@ -3730,6 +5722,55 @@ export class GroupTable {
       kb.validity === null &&
       kb.dictionary.validity === null
     ) {
+      if (
+        ka.form === "flat" &&
+        ka.validity === null &&
+        this.#tuple.fitsCurrent2(a.count, b.count)
+      ) {
+        if (a instanceof NumberKeys && ka.data.layout === "f64" && a.directTable !== null) {
+          const bc = b.prepareDictionary(kb);
+          const rRows = rows === null ? IDENTITY : rows.rows;
+          const rCount = rows === null ? length : rows.count;
+          if (
+            this.#tuple.probeDictAndDirectF64(
+              bc,
+              kb.codes,
+              b.dictionaryIsFullIdentity,
+              a.directTable,
+              a.directBase,
+              ka.data.values,
+              false,
+              rRows,
+              rCount,
+              gids,
+            )
+          ) {
+            this.dictionaryRows += rCount;
+            return;
+          }
+        } else if (a instanceof Int32Keys && ka.data.layout === "i32" && a.directTable !== null) {
+          const bc = b.prepareDictionary(kb);
+          const rRows = rows === null ? IDENTITY : rows.rows;
+          const rCount = rows === null ? length : rows.count;
+          if (
+            this.#tuple.probeDictAndDirectI32(
+              bc,
+              kb.codes,
+              b.dictionaryIsFullIdentity,
+              a.directTable,
+              a.directBase,
+              ka.data.values,
+              false,
+              rRows,
+              rCount,
+              gids,
+            )
+          ) {
+            this.dictionaryRows += rCount;
+            return;
+          }
+        }
+      }
       const bc = b.dictionaryIds(kb, length, rows);
       const idsA = this.#ids[0];
       if (idsA !== undefined) {
@@ -3817,19 +5858,63 @@ export class GroupTable {
         return;
       }
     }
-    const target = (c: number): Int32Array => (this.#tuple === null ? gids : this.#ids[c]) ?? gids;
-    this.#columns.forEach((column, c) => {
-      const key = keys[c];
-      if (key === undefined) throw new RangeError(`Group key ${String(c)} missing`);
-      column.assign(key, length, rows, target(c));
-    });
-    if (this.#tuple === null) return;
+    if (this.#tuple === null) {
+      const column = this.#columns[0];
+      const key = keys[0];
+      if (column === undefined || key === undefined) throw new RangeError("Group key 0 missing");
+      column.assign(key, length, rows, gids);
+      return;
+    }
+    const cols = this.#columns;
+    const ids = this.#ids;
+    const passIds = this.#passIds;
+    const counts = this.#counts;
+    for (let col = 0; col < cols.length; col++) {
+      const column = cols[col];
+      const key = keys[col];
+      const dst = ids[col];
+      if (column === undefined || key === undefined || dst === undefined)
+        throw new RangeError(`Group key ${String(col)} missing`);
+      if (
+        this.dictionaryNative &&
+        column instanceof ByteKeys &&
+        key.form === "dictionary" &&
+        key.validity === null &&
+        key.dictionary.validity === null
+      ) {
+        const map = column.dictionaryIds(key, length, rows);
+        if (column.dictionaryIsIdentity) {
+          passIds[col] = key.codes;
+          counts[col] = column.count;
+          continue;
+        }
+        const codes = key.codes;
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+        if (rows === null) {
+          for (let i = 0; i < length; i++) dst[i] = map[codes[i] as number] as number;
+        } else {
+          const selRows = rows.rows;
+          const selCount = rows.count;
+          for (let k = 0; k < selCount; k++) {
+            const r = selRows[k] as number;
+            dst[r] = map[codes[r] as number] as number;
+          }
+        }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+        passIds[col] = dst;
+        counts[col] = column.count;
+        continue;
+      }
+      column.assign(key, length, rows, dst);
+      passIds[col] = dst;
+      counts[col] = column.count;
+    }
     this.#tuple.assign(
-      this.#ids,
+      passIds,
       rows === null ? IDENTITY : rows.rows,
       rows === null ? length : rows.count,
       gids,
-      this.#columns.map((column) => column.count),
+      counts,
     );
   }
 
@@ -3867,6 +5952,26 @@ export class GroupTable {
     const [column, type, ids] = this.#column(c);
     if (ids === null) return column.emit(type, from, count, null);
     return column.emit(type, 0, count, ids.subarray(from, from + count));
+  }
+
+  /** Upper bound for `emitKeyVector(c, from, count)` (may return a zero-copy dictionary view). */
+  keyVectorBytes(c: number, from: number, count: number): number {
+    const [column, type, ids] = this.#column(c);
+    if (ids === null) return column.outputBytes(type, from, count, null);
+    const slice = ids.subarray(from, from + count);
+    return column.outputVectorBytes !== undefined
+      ? column.outputVectorBytes(type, 0, count, slice)
+      : column.outputBytes(type, 0, count, slice);
+  }
+
+  /** Key column `c` of groups [from, from + count), preserving dictionary form when compact. */
+  emitKeyVector(c: number, from: number, count: number): Vector {
+    const [column, type, ids] = this.#column(c);
+    if (ids === null) return column.emit(type, from, count, null);
+    const slice = ids.subarray(from, from + count);
+    return column.emitVector !== undefined
+      ? column.emitVector(type, 0, count, slice)
+      : column.emit(type, 0, count, slice);
   }
 
   /** Direct read-only ranking view for single-key GroupTopN. */

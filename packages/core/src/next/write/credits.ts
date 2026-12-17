@@ -54,6 +54,8 @@ interface OwnWait {
   readonly grant: Grant;
   readonly wanted: number;
   readonly metadata: number;
+  readonly liveWanted?: () => number;
+  readonly liveMetadata?: () => number;
   readonly nativeMinimum: boolean;
   /** The bytes it asks the governor for, and whether it may use the progress reserve. */
   readonly ask: number;
@@ -204,7 +206,15 @@ export class WriteCredits {
     if (this.#nativeReady() && this.metadata.held >= metadata) {
       return this.prepareMetadata(headroom, signal, includesProgress);
     }
-    return this.#growTo(this.metadata, metadata, signal, 0, includesProgress, undefined, true);
+    return this.#growTo(
+      this.metadata,
+      () => this.metadata.allocated + headroom,
+      signal,
+      0,
+      includesProgress,
+      undefined,
+      true,
+    );
   }
 
   get hasLoans(): boolean {
@@ -350,11 +360,12 @@ export class WriteCredits {
       }
       return undefined;
     }
+    const headroom = this.#metadataHeadroom;
     return this.#growTo(
       this.commits,
       this.minimum.commits,
       signal,
-      this.metadata.allocated + this.#metadataHeadroom,
+      () => this.metadata.allocated + headroom,
       false,
       "commit",
     );
@@ -382,7 +393,7 @@ export class WriteCredits {
     // for idle in its own accounts (`#ownCreditFreed`). Watched only while such growth waits
     // (`#watchFrees`): otherwise `free` is the grant's own, called directly. It is set as an own
     // property here, so watching swaps its value and never changes the grant's shape.
-    for (const account of [commits, merge]) {
+    for (const account of [metadata, commits, merge]) {
       // eslint-disable-next-line @typescript-eslint/unbound-method -- the method itself, re-installed
       const free = account.free;
       account.free = free;
@@ -584,6 +595,32 @@ export class WriteCredits {
     return released;
   }
 
+  /** Return idle credit above the owner's fixed floors (row minimum, commit window, merge floor,
+   * and funded metadata headroom) once a flush settles and the writer turn is free. Keeps the
+   * commit and merge floors intact (review #51) while releasing multi-MiB post-flush spikes back
+   * to the governor before `#room` evicts hot page caches. Pass `reclaimRows = false` to trim
+   * only commit/merge/metadata excess without disturbing a small row buffer. */
+  reclaimIdleAboveFloors(includeRows = true): number {
+    const working = this.#workingMinimum();
+    const released =
+      (includeRows
+        ? releaseIdle(this.rows, Math.max(this.#rowMinimum, this.#rowsKept, working.rows ?? 0))
+        : 0) +
+      releaseIdle(
+        this.metadata,
+        Math.max(
+          this.metadata.allocated + this.#metadataHeadroom,
+          working.metadata ?? 0,
+          this.#commitMetadataFunding,
+          this.#mergeMetadataFunding,
+        ),
+      ) +
+      releaseIdle(this.commits, Math.max(this.minimum.commits, this.#commitFloor())) +
+      releaseIdle(this.merge, Math.max(this.minimum.merge, this.#mergeFloor, working.merge ?? 0));
+    if (released) this.#changed?.();
+    return released;
+  }
+
   /** Phase settlement may expose idle credit without freeing a live buffer. Wake
    * already queued admissions so they can ask our cooperative reclaimer again. */
   notifyReclaimable(): void {
@@ -713,7 +750,7 @@ export class WriteCredits {
     if (before !== this.#metadataHeadroom) this.#changed?.();
     return this.#growTo(
       this.metadata,
-      wanted,
+      () => this.metadata.allocated + bytes,
       signal,
       0,
       includesProgress,
@@ -774,9 +811,9 @@ export class WriteCredits {
 
   async #growTo(
     grant: Grant,
-    wanted: number,
+    wantedInput: number | (() => number),
     signal?: AbortSignal,
-    metadata = 0,
+    metadataInput: number | (() => number) = 0,
     includesProgress = false,
     funding?: "commit" | "merge",
     nativeMinimum = false,
@@ -791,13 +828,16 @@ export class WriteCredits {
       // The owner's cancellation (`#check`), then the statement's: each read from its own signal.
       this.#check();
       signal?.throwIfAborted();
+      const wanted = typeof wantedInput === "function" ? wantedInput() : wantedInput;
+      const metadata = typeof metadataInput === "function" ? metadataInput() : metadataInput;
       if (this.#grown(grant, wanted, metadata, nativeMinimum)) {
         this.#rememberFundedMetadata(grant, wanted, metadata, funding);
         return;
       }
-      // Progress: the credit the owner's accounts hold (each served wait raises it).
+      // Progress: the credit the owner's accounts hold minus live demand (each served wait raises
+      // holdings; freeing a concurrent metadata allocation lowers live demand).
       if (RETRY_GUARD_LIMIT !== null) {
-        guard.round(accounts.reduce((sum, account) => sum + account.held, 0));
+        guard.round(accounts.reduce((sum, account) => sum + account.held, 0) - wanted - metadata);
       }
       this.#changed?.(true);
       const { floors, desired } = this.#desired(grant, wanted, metadata, nativeMinimum);
@@ -889,6 +929,8 @@ export class WriteCredits {
         grant,
         wanted,
         metadata,
+        ...(typeof wantedInput === "function" ? { liveWanted: wantedInput } : {}),
+        ...(typeof metadataInput === "function" ? { liveMetadata: metadataInput } : {}),
         nativeMinimum,
         ask: parts.reduce((sum, part) => sum + part.minimumBytes, 0),
         includesProgress,
@@ -1093,7 +1135,10 @@ export class WriteCredits {
       if (this.#closed) return;
       for (const wait of [...this.#ownWaits]) {
         if (wait.left) continue;
-        if (this.#fundable(wait))
+        const shrunk =
+          (wait.liveMetadata !== undefined && wait.liveMetadata() < wait.metadata) ||
+          (wait.liveWanted !== undefined && wait.liveWanted() < wait.wanted);
+        if (shrunk || this.#fundable(wait))
           wait.withdraw.abort(new Error("The owner's own idle credit funds this growth"));
         else this.#surrender(wait);
       }
@@ -1226,7 +1271,7 @@ export class WriteCredits {
           this.merge,
           wanted,
           signal,
-          metadata,
+          () => this.metadata.allocated + headroom,
           complete,
           complete ? "merge" : undefined,
         );

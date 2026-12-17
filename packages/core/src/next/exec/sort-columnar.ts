@@ -23,6 +23,8 @@ import {
   RadixScratch,
   isByteCollation,
   mergeSortJob,
+  mergeSortUint32x1,
+  mergeSortUint32x2,
   msdSort4,
   msdStackWords,
 } from "./sort-keys.js";
@@ -120,7 +122,8 @@ export class ColumnarSortOperator implements Operator {
   #dictionaries: Array<SortDictionary | null> = [];
   #dictionaryInitialized = false;
   readonly #slice: Slice;
-  readonly #abort = ownedController();
+  #abort: AbortController | null = null;
+  #aborted = false;
   readonly #onAbort: () => void;
   readonly closed: Promise<void>;
   readonly #resolveClosed: () => void;
@@ -214,9 +217,17 @@ export class ColumnarSortOperator implements Operator {
     };
   }
 
+  #abortSignal(): AbortSignal {
+    if (this.#abort === null) {
+      this.#abort = ownedController();
+      if (this.#aborted) this.#abort.abort(this.#reason);
+    }
+    return this.#abort.signal;
+  }
+
   #check(): void {
     this.context.signal?.throwIfAborted();
-    if (this.#abort.signal.aborted) throw this.#reason;
+    if (this.#aborted) throw this.#reason;
     if (this.#done) throw new TypeError("Columnar sort is closed");
   }
 
@@ -510,12 +521,12 @@ export class ColumnarSortOperator implements Operator {
         if (property === "close" || property === "onReclaimRequest") return () => undefined;
         if (property === "free")
           return (bytes: number) => {
-            if (this.#abort.signal.aborted) this.#deferredFree += bytes;
+            if (this.#aborted) this.#deferredFree += bytes;
             else target.free(bytes);
           };
         if (property === "release")
           return (bytes: number) => {
-            if (!this.#abort.signal.aborted) target.release(bytes);
+            if (!this.#aborted) target.release(bytes);
           };
         if (property === "borrow")
           return async (bytes: number, signal?: AbortSignal): Promise<Loan> => {
@@ -524,7 +535,7 @@ export class ColumnarSortOperator implements Operator {
             return {
               bytes: loan.bytes,
               repay: () => {
-                if (this.#abort.signal.aborted) return;
+                if (this.#aborted) return;
                 loan.repay();
                 this.#loans.delete(loan);
               },
@@ -538,7 +549,7 @@ export class ColumnarSortOperator implements Operator {
       ...this.context,
       grant,
       columnar: false,
-      signal: this.#abort.signal,
+      signal: this.#abortSignal(),
     }));
     for (let k = 0; k < this.#store.chunkCount; k++) {
       this.#check();
@@ -589,7 +600,7 @@ export class ColumnarSortOperator implements Operator {
 
   reclaim(): void | Promise<void> {
     if (this.#checkpointWork) return this.#checkpointWork;
-    if (this.#done || this.#finishing || this.#abort.signal.aborted) return;
+    if (this.#done || this.#finishing || this.#aborted) return;
     if (this.#fallback !== null) {
       const work = this.#fallback.reclaim();
       return isPromise(work) ? this.#track(work) : work;
@@ -609,7 +620,7 @@ export class ColumnarSortOperator implements Operator {
         // Cancelled by its signal or aborted by its owner: that abort frees this sort's
         // memory. Its reason belongs to its own statement and never answers another
         // statement's request for room.
-        const cancelled = this.#done || this.#abort.signal.aborted;
+        const cancelled = this.#done || this.#aborted;
         this.abort(error);
         if (!cancelled) throw error;
       },
@@ -716,19 +727,27 @@ export class ColumnarSortOperator implements Operator {
       );
     } else {
       for (let i = 0; i < n; i++) this.#ids[i] = i;
-      yield* mergeSortJob(
-        this.#ids,
-        this.#temporary,
-        (a, b) => {
-          for (const column of this.#words) {
-            const x = column[a] ?? 0,
-              y = column[b] ?? 0;
-            if (x !== y) return x < y ? -1 : 1;
-          }
-          return 0;
-        },
-        this.#slice,
-      );
+      const w0 = this.#words[0];
+      const w1 = this.#words[1];
+      if (this.#words.length === 1 && w0 !== undefined) {
+        yield* mergeSortUint32x1(this.#ids, this.#temporary, w0, this.#slice);
+      } else if (this.#words.length === 2 && w0 !== undefined && w1 !== undefined) {
+        yield* mergeSortUint32x2(this.#ids, this.#temporary, w0, w1, this.#slice);
+      } else {
+        yield* mergeSortJob(
+          this.#ids,
+          this.#temporary,
+          (a, b) => {
+            for (const column of this.#words) {
+              const x = column[a] ?? 0,
+                y = column[b] ?? 0;
+              if (x !== y) return x < y ? -1 : 1;
+            }
+            return 0;
+          },
+          this.#slice,
+        );
+      }
     }
     for (let c = 0; c < this.spec.types.length; c++)
       this.#columns.push(yield* gatherSource(this.#store, c, this.#slice));
@@ -1061,9 +1080,10 @@ export class ColumnarSortOperator implements Operator {
     this.abort(new Error("Columnar sort discarded"));
   }
   abort(reason: unknown): void {
-    if (this.#done || this.#abort.signal.aborted) return;
+    if (this.#done || this.#aborted) return;
+    this.#aborted = true;
     this.#reason = reason;
-    this.#abort.abort(reason);
+    this.#abort?.abort(reason);
     this.#fallback?.abort(reason);
     // A suspended append/replay/downstream still borrows these buffers and their charges.
     void Promise.allSettled([

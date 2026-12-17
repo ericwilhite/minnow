@@ -1,13 +1,15 @@
 #!/bin/sh
 # A local gate, run before anything leaves the machine.
 #
-# `pnpm run check:fast`: the version check, Prettier and ESLint on the files changed since the
-# merge base with origin/main, the whole typecheck, and only the unit tests those changes can
-# affect, selected as a pull request's CI lane selects them. A branch stacked on another branch
-# compares with origin/main unless MINNOW_FAST_BASE names its base. It fits an 8 GiB machine in
-# minutes. The whole gate (coverage floors, every unit test, oldest Node, browsers) runs in CI on
-# every push to main; `MINNOW_PRE_PUSH=full git push` runs `pnpm run check` here instead.
-# `git push --no-verify` skips the hook.
+# - Ordinary feature branches run `pnpm run check:fast`: version check, API declaration contract,
+#   Prettier and ESLint on changed files (whole repo on lint/config/release changes), whole
+#   typecheck, and affected unit tests.
+# - Pushing a branch with a release/version change automatically escalates to full static parity
+#   (`pnpm run check:fast -- --full-static`) plus `pnpm run release:preflight -- --built --skip-consumer`.
+# - Pushing directly to `refs/heads/main` automatically runs the full `pnpm run check` gate unless
+#   `MINNOW_PRE_PUSH=fast` is explicitly set.
+# - `MINNOW_PRE_PUSH=full git push` always runs `pnpm run check`.
+# - `git push --no-verify` skips the hook.
 #
 # It checks the working tree, not the commits being pushed, which is deliberate: this repository
 # is often worked on by more than one session at a time, and a file left unformatted or broken by
@@ -18,9 +20,46 @@ set -e
 # Clear them so tests that create temporary git fixtures cannot accidentally target this repo.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 
+pushing_main=0
+if [ ! -t 0 ]; then
+  while read -r _local_ref _local_sha remote_ref _remote_sha; do
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+      pushing_main=1
+    fi
+  done
+fi
+
+is_release=0
+gate_json=$(pnpm exec vite-node scripts/pr-gate.mts --json)
+if printf '%s' "$gate_json" | grep -q '"releasePr":true'; then
+  is_release=1
+fi
+
 if [ "${MINNOW_PRE_PUSH:-}" = full ]; then
   printf 'pre-push: running pnpm run check\n'
   pnpm run check
+  if [ "$is_release" -eq 1 ]; then
+    printf 'pre-push: release change detected — running release preflight\n'
+    pnpm run release:preflight -- --built --skip-consumer
+  fi
+  exit 0
+fi
+
+if [ "$pushing_main" -eq 1 ] && [ "${MINNOW_PRE_PUSH:-}" != fast ]; then
+  printf 'pre-push: pushing directly to main — running pnpm run check (MINNOW_PRE_PUSH=fast to override)\n'
+  pnpm run check
+  if [ "$is_release" -eq 1 ]; then
+    printf 'pre-push: release change detected on main — running release preflight\n'
+    pnpm run release:preflight -- --built --skip-consumer
+  fi
+  exit 0
+fi
+
+if [ "$is_release" -eq 1 ]; then
+  printf 'pre-push: release change detected — running full static parity + affected tests + release preflight\n'
+  pnpm run check:fast -- --full-static
+  pnpm run release:preflight -- --built --skip-consumer
+  printf 'pre-push: release preflight passed (run "pnpm run release:preflight" for full Chromium consumer smoke).\n'
 else
   printf 'pre-push: running pnpm run check:fast (MINNOW_PRE_PUSH=full for the whole gate)\n'
   pnpm run check:fast

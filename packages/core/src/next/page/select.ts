@@ -16,7 +16,7 @@
  * page; no row loop does BigInt work.
  */
 import type { PageEntry } from "../format/manifest.js";
-import { PageEncoding } from "../format/manifest.js";
+import { PageEncoding as IMPORTED_PageEncoding } from "../format/manifest.js";
 import type { FlatVector } from "../vector/vector.js";
 import {
   checkDictionaryCodes,
@@ -30,8 +30,11 @@ import {
   ValueNotLoadedError,
 } from "./decode.js";
 import { compareBytes } from "../vector/varlen.js";
-import { ValueTag } from "./format.js";
+import { ValueTag as IMPORTED_ValueTag } from "./format.js";
 import { compareFloat, type CompiledPredicate } from "./predicate.js";
+
+const PageEncoding = IMPORTED_PageEncoding;
+const ValueTag = IMPORTED_ValueTag;
 
 type Rows = Uint16Array | Uint32Array | Int32Array;
 
@@ -138,6 +141,16 @@ function wordRanges(compiled: CompiledPredicate): WordRanges {
     );
   }
   return { words: Float64Array.from(out), count: out.length / 4 };
+}
+
+const wordRangesCache = new WeakMap<CompiledPredicate, WordRanges>();
+function cachedWordRanges(compiled: CompiledPredicate): WordRanges {
+  let cached = wordRangesCache.get(compiled);
+  if (cached === undefined) {
+    cached = wordRanges(compiled);
+    wordRangesCache.set(compiled, cached);
+  }
+  return cached;
 }
 
 function inWordRanges(high: number, low: number, ranges: WordRanges): boolean {
@@ -383,17 +396,52 @@ export function selectPage(
       const values = view.plain as Float64Array | Float32Array;
       const single = compiled.floats.length === 1 ? compiled.floats[0] : undefined;
       if (single?.low != null && single.high !== null && !compiled.specials.nan) {
-        // A closed or open finite range, NaN excluded: two comparisons per value.
-        const low = single.low.value;
-        const high = single.high.value;
-        const lowIn = single.low.inclusive;
-        const highIn = single.high.inclusive;
-        each((row) => {
-          const value = values[row] ?? 0;
-          return (lowIn ? value >= low : value > low) && (highIn ? value <= high : value < high);
-        });
-      } else each((row) => floatMatches(values[row] ?? 0, compiled));
-      return count;
+        return values instanceof Float64Array
+          ? scanFloatRange(
+              values,
+              rows,
+              validity,
+              from,
+              to,
+              first,
+              single.low.value,
+              single.high.value,
+              single.low.inclusive,
+              single.high.inclusive,
+              out,
+              at,
+            )
+          : scanFloatRange(
+              values,
+              rows,
+              validity,
+              from,
+              to,
+              first,
+              single.low.value,
+              single.high.value,
+              single.low.inclusive,
+              single.high.inclusive,
+              out,
+              at,
+            );
+      }
+      if (rows === null && validity === null) {
+        let w = at;
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+        for (let row = from; row < to; row++) {
+          if (floatMatches(values[row] as number, compiled)) out[w++] = first + row;
+        }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+        return w - at;
+      }
+      let w = at;
+      for (let k = from; k < to; k++) {
+        const row = rows === null ? k : (rows[k] ?? 0) - first;
+        if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) continue;
+        if (floatMatches(values[row] ?? 0, compiled)) out[w++] = first + row;
+      }
+      return w - at;
     }
     case ValueTag.i32:
       if (view.kind === PageEncoding.plain) {
@@ -476,6 +524,75 @@ function rangeKernel(
 }
 
 /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style -- [from, to) is within typed-array bounds */
+function scanFloatRange(
+  values: Float64Array | Float32Array,
+  rows: Rows | null,
+  validity: Uint32Array | null,
+  from: number,
+  to: number,
+  first: number,
+  low: number,
+  high: number,
+  lowIn: boolean,
+  highIn: boolean,
+  out: Uint16Array,
+  at: number,
+): number {
+  let w = at;
+  if (rows === null && validity === null) {
+    if (lowIn && highIn) {
+      if (low === high) {
+        for (let row = from; row < to; row++) {
+          if ((values[row] as number) === low) out[w++] = first + row;
+        }
+      } else {
+        for (let row = from; row < to; row++) {
+          const v = values[row] as number;
+          if (v >= low && v <= high) out[w++] = first + row;
+        }
+      }
+    } else if (lowIn) {
+      for (let row = from; row < to; row++) {
+        const v = values[row] as number;
+        if (v >= low && v < high) out[w++] = first + row;
+      }
+    } else if (highIn) {
+      for (let row = from; row < to; row++) {
+        const v = values[row] as number;
+        if (v > low && v <= high) out[w++] = first + row;
+      }
+    } else {
+      for (let row = from; row < to; row++) {
+        const v = values[row] as number;
+        if (v > low && v < high) out[w++] = first + row;
+      }
+    }
+    return w - at;
+  }
+  if (rows !== null && validity === null) {
+    if (lowIn && highIn && low === high) {
+      for (let k = from; k < to; k++) {
+        const pos = rows[k] as number;
+        if ((values[pos - first] as number) === low) out[w++] = pos;
+      }
+      return w - at;
+    }
+    for (let k = from; k < to; k++) {
+      const pos = rows[k] as number;
+      const v = values[pos - first] as number;
+      if ((lowIn ? v >= low : v > low) && (highIn ? v <= high : v < high)) out[w++] = pos;
+    }
+    return w - at;
+  }
+  for (let k = from; k < to; k++) {
+    const row = rows === null ? k : (rows[k] as number) - first;
+    if (validity !== null && (((validity[row >>> 5] as number) >>> (row & 31)) & 1) === 0) continue;
+    const v = values[row] as number;
+    if ((lowIn ? v >= low : v > low) && (highIn ? v <= high : v < high)) out[w++] = first + row;
+  }
+  return w - at;
+}
+
 function scan8(
   values: Uint8Array,
   from: number,
@@ -942,12 +1059,74 @@ function decodedPage(
   const { view, entry, compiled, scratch } = context;
   const first = entry.firstRow;
   const validity = view.validity;
+  // Plain int64 / special-free dec64 pages already store little-endian (lo, hi) Int32 pairs in
+  // `view.plain`: evaluate directly in place without decoding through BigInt64Array.
+  if (
+    view.kind === PageEncoding.plain &&
+    view.specials === null &&
+    (view.tag === ValueTag.i64 || view.tag === ValueTag.dec64) &&
+    view.plain instanceof Int32Array
+  ) {
+    const words = cachedWordRanges(compiled);
+    if (words.count === 0) return 0;
+    const pairs = view.plain;
+    let w = at;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    if (words.count === 1) {
+      const rw = words.words;
+      const aHigh = rw[0] as number;
+      const aLow = rw[1] as number;
+      const bHigh = rw[2] as number;
+      const bLow = rw[3] as number;
+      if (rows === null && validity === null) {
+        for (let row = from; row < to; row++) {
+          const base = row << 1;
+          const hi = pairs[base + 1] as number;
+          if (hi < aHigh || hi > bHigh) continue;
+          const lo = (pairs[base] as number) >>> 0;
+          if ((hi > aHigh || lo >= aLow) && (hi < bHigh || lo <= bLow)) out[w++] = first + row;
+        }
+        return w - at;
+      }
+      if (rows !== null && validity === null) {
+        for (let k = from; k < to; k++) {
+          const pos = rows[k] as number;
+          const base = (pos - first) << 1;
+          const hi = pairs[base + 1] as number;
+          if (hi < aHigh || hi > bHigh) continue;
+          const lo = (pairs[base] as number) >>> 0;
+          if ((hi > aHigh || lo >= aLow) && (hi < bHigh || lo <= bLow)) out[w++] = pos;
+        }
+        return w - at;
+      }
+      for (let k = from; k < to; k++) {
+        const row = rows === null ? k : (rows[k] as number) - first;
+        if (validity !== null && (((validity[row >>> 5] as number) >>> (row & 31)) & 1) === 0)
+          continue;
+        const base = row << 1;
+        const hi = pairs[base + 1] as number;
+        if (hi < aHigh || hi > bHigh) continue;
+        const lo = (pairs[base] as number) >>> 0;
+        if ((hi > aHigh || lo >= aLow) && (hi < bHigh || lo <= bLow)) out[w++] = first + row;
+      }
+      return w - at;
+    }
+    for (let k = from; k < to; k++) {
+      const row = rows === null ? k : (rows[k] as number) - first;
+      if (validity !== null && (((validity[row >>> 5] as number) >>> (row & 31)) & 1) === 0)
+        continue;
+      const base = row << 1;
+      if (inWordRanges(pairs[base + 1] as number, (pairs[base] as number) >>> 0, words))
+        out[w++] = first + row;
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    return w - at;
+  }
   const chunk = Math.max(1, scratch.int32.length);
   // Bounds prepared once per page.
-  const int32 =
-    view.tag === ValueTag.i32 ? numberRanges(compiled, 0n, -(2n ** 31n), 2n ** 31n - 1n) : null;
+  const int32 = view.tag === ValueTag.i32 ? i32PlainRanges(compiled) : null;
   const words =
-    view.tag === ValueTag.i64 || view.tag === ValueTag.dec64 ? wordRanges(compiled) : null;
+    view.tag === ValueTag.i64 || view.tag === ValueTag.dec64 ? cachedWordRanges(compiled) : null;
   const limbs = view.tag === ValueTag.dec128 ? limbRanges(compiled) : null;
   const pairs = new Int32Array(
     scratch.int64.buffer,

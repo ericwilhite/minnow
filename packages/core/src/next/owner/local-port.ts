@@ -170,6 +170,29 @@ function deliverNext(): void {
   schedule();
 }
 
+/** Message currently being posted with exclusive ownership (zero-copy on `LocalPort`). */
+let ownedInFlight: object | null = null;
+
+/**
+ * Posts a freshly constructed message whose entire object graph and buffers are exclusively owned
+ * by this single delivery (the sender retains zero references to it). On a `LocalPort`, skips
+ * `localClone` while still invoking `port.postMessage(message, transfer)` so spies and real
+ * `MessagePort`s behave identically.
+ */
+export function postOwnedMessage(
+  port: { postMessage(message: unknown, transfer: Transferable[]): void },
+  message: object,
+  transfer: Transferable[],
+): void {
+  const prev = ownedInFlight;
+  ownedInFlight = message;
+  try {
+    port.postMessage(message, transfer);
+  } finally {
+    ownedInFlight = prev;
+  }
+}
+
 /** One end of a `createLocalChannel` pair. */
 export class LocalPort implements ProtocolPort {
   #onmessage: ((event: MessageEvent) => void) | null = null;
@@ -210,7 +233,9 @@ export class LocalPort implements ProtocolPort {
 
   postMessage(message: unknown, transfer?: Transferable[]): void {
     // Cloned (and transferred) even when it goes nowhere: a real port detaches a transfer too.
-    const data = localClone(message, transfer);
+    // Exclusively owned server replies posted via `postOwnedMessage` skip the clone on `LocalPort`.
+    const data =
+      ownedInFlight !== null && message === ownedInFlight ? message : localClone(message, transfer);
     const peer = this.#peer;
     if (this.#closed || peer === null || peer.#closed) return;
     if (!peer.#started) {

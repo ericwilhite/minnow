@@ -161,8 +161,7 @@ export interface ComposeOptions {
   readonly planner: StatementPlanner;
   /**
    * The planning statistics lowering costs plans with (lower/statistics.ts), read synchronously
-   * per table; the write path provides them (ruling R17.7). Default: none, so lowering plans with
-   * its defaults.
+   * per table; the write path provides them (ruling R17.7). Default: reads `writePath.statistics`.
    */
   readonly statistics?: PlanningStatistics;
   /** The executor's per-row costs the cost model reads; default the executor's own. */
@@ -196,6 +195,8 @@ const ROW_LOCK_COMMANDS: Readonly<Record<Exclude<LoweredRowLocking, "none">, str
   noKeyUpdate: "SELECT FOR NO KEY UPDATE",
   update: "SELECT FOR UPDATE",
 };
+const EMPTY_PIN_OPTIONS: Readonly<{ atLeastLsn?: number }> = {};
+
 const DEFAULT_TRANSACTION_MODES: AppliedTransactionModes = {
   readOnly: false,
   isolation: "repeatable read",
@@ -504,7 +505,9 @@ class ComposedEngine implements CatalogOwnerEngine {
     });
     this.#options = { ...options, executor: options.executor ?? createExecutor() };
     this.#now = options.now ?? Date.now;
-    this.#statistics = options.statistics ?? { table: () => null };
+    this.#statistics = options.statistics ?? {
+      table: (tableId) => this.#options.writePath.statistics(tableId),
+    };
     this.#rules = new RuleCache(options.governor);
     this.#plans = new PlanCache(options.governor, options.planCacheSize, options.planCacheBytes);
   }
@@ -519,7 +522,9 @@ class ComposedEngine implements CatalogOwnerEngine {
     for (const cache of this.#sessionPlans) cache.close();
     this.#sessionPlans.clear();
     this.#prepared = new WeakMap();
-    this.#statistics = { table: () => null };
+    this.#statistics = this.#options.statistics ?? {
+      table: (tableId) => this.#options.writePath.statistics(tableId),
+    };
     this.#options.writePath = path;
     path.installFtsRenderer?.({
       ...ftsSemantics(),
@@ -576,6 +581,10 @@ class ComposedEngine implements CatalogOwnerEngine {
 
   get options(): ComposeOptions {
     return this.#options;
+  }
+
+  get statistics(): PlanningStatistics {
+    return this.#statistics;
   }
 
   now(): number {
@@ -972,6 +981,20 @@ function controlOf(lowered: LoweredStatement): PlannedStatement["control"] {
   return "other";
 }
 
+function isSyncEligibleQuery(lowered: LoweredStatement): boolean {
+  if (lowered.kind !== "query") return false;
+  if (lowered.pointRead) return true;
+  if (
+    lowered.plan.volatile ||
+    lowered.reads.length !== 0 ||
+    lowered.plan.initPlans.length !== 0 ||
+    lowered.plan.hasRowLocking === true
+  )
+    return false;
+  const root = lowered.plan.root;
+  return root.op === "values" || (root.op === "project" && root.input.op === "values");
+}
+
 function toPlanned(lowered: LoweredStatement): PlannedStatement {
   const columns =
     lowered.kind === "query" || lowered.kind === "modify"
@@ -988,7 +1011,7 @@ function toPlanned(lowered: LoweredStatement): PlannedStatement {
     control: controlOf(lowered),
     catalogVersion: lowered.catalogVersion,
     lowered,
-    pointRead: lowered.kind === "query" && lowered.pointRead,
+    pointRead: isSyncEligibleQuery(lowered),
   };
 }
 
@@ -1186,7 +1209,7 @@ class ComposedSession implements EngineSession {
   }
 
   #pinOptions() {
-    return this.#lastCommitLsn === null ? {} : { atLeastLsn: this.#lastCommitLsn };
+    return this.#lastCommitLsn === null ? EMPTY_PIN_OPTIONS : { atLeastLsn: this.#lastCommitLsn };
   }
 
   #rules(catalog: () => CatalogView) {
@@ -1219,25 +1242,50 @@ class ComposedSession implements EngineSession {
   ): Execution {
     const prepared = this.#engine.prepare(plan);
     const options = this.#engine.options;
+    const statementTime =
+      plan.clockSlot === null && plan.initPlans.length === 0 ? 0n : this.#statementTime();
+    const sequences =
+      context.queryOnly === true
+        ? this.#readSequences
+        : guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal);
+    if (target.statement === null) {
+      return prepared.execute({
+        parameters: params,
+        statementTime,
+        reads: options.reads,
+        governor: options.governor,
+        spill: options.spill,
+        queryId: this.#engine.nextQueryId(),
+        sequences,
+        sequenceSession: this.sequences,
+        signal: context.signal,
+        resultWindowBytes: context.windowBytes,
+        resultFrameRows: context.frameRows,
+        ...(context.outputBuffers !== undefined ? { outputBuffers: context.outputBuffers } : {}),
+        returning,
+        snapshot: target.snapshot,
+        statement: null,
+        ...(target.writerHoldings !== undefined ? { writerHoldings: target.writerHoldings } : {}),
+      });
+    }
     return prepared.execute({
       parameters: params,
-      ...(input === undefined ? {} : { input }),
-      statementTime: this.#statementTime(),
+      ...(input !== undefined ? { input } : {}),
+      statementTime,
       reads: options.reads,
       governor: options.governor,
       spill: options.spill,
       queryId: this.#engine.nextQueryId(),
-      sequences:
-        context.queryOnly === true
-          ? this.#readSequences
-          : guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
+      sequences,
       sequenceSession: this.sequences,
       signal: context.signal,
       resultWindowBytes: context.windowBytes,
       resultFrameRows: context.frameRows,
-      ...(context.outputBuffers ? { outputBuffers: context.outputBuffers } : {}),
+      ...(context.outputBuffers !== undefined ? { outputBuffers: context.outputBuffers } : {}),
       returning,
-      ...target,
+      snapshot: null,
+      statement: target.statement,
+      ...(target.rowRules !== undefined ? { rowRules: target.rowRules } : {}),
     });
   }
 
@@ -1314,7 +1362,7 @@ class ComposedSession implements EngineSession {
     context: RunContext,
   ): SyncRun | { readonly continued: Run } | null {
     const lowered = statement.lowered;
-    if (lowered.kind !== "query" || !lowered.pointRead) return null;
+    if (lowered.kind !== "query" || !statement.pointRead) return null;
     const refused = this.#guard(statement);
     if (refused !== null) {
       this.fail();
@@ -1344,11 +1392,12 @@ class ComposedSession implements EngineSession {
       throw error;
     }
     const summary = execution.summary;
-    if (
-      execution.state === "executed" &&
-      summary !== null &&
-      this.#engine.durable(summary.requiresLsn) === null
-    ) {
+    const durability =
+      execution.state === "executed" && summary !== null
+        ? this.#engine.durable(summary.requiresLsn)
+        : null;
+    if (durability !== null) durability.catch(() => undefined);
+    if (execution.state === "executed" && summary !== null && durability === null) {
       const frames: ResultFrame[] = [];
       for (let frame = execution.results.poll(); frame !== null; frame = execution.results.poll()) {
         if (frame === undefined) throw new TypeError("An executed query left a frame pending");
@@ -1696,7 +1745,7 @@ class ComposedSession implements EngineSession {
       planner: options.planner,
       context: {
         catalog: tx.catalog,
-        statistics: options.statistics ?? { table: () => null },
+        statistics: this.#engine.statistics,
         costs: options.costs ?? EXECUTOR_COSTS,
       },
       governor: options.governor,
@@ -1967,7 +2016,7 @@ class ComposedSession implements EngineSession {
       const options = this.#engine.options;
       const lowered = options.planner.lower(body.sql, {
         catalog: statement.catalog,
-        statistics: options.statistics ?? { table: () => null },
+        statistics: this.#engine.statistics,
         costs: options.costs ?? EXECUTOR_COSTS,
         parameterTypes: body.bindings.map((b) => b.type),
       });
@@ -2466,7 +2515,7 @@ class ComposedSession implements EngineSession {
         { table: input.table, op: input.op, names: input.names },
         {
           catalog,
-          statistics: options.statistics ?? { table: () => null },
+          statistics: this.#engine.statistics,
           costs: options.costs ?? EXECUTOR_COSTS,
         },
       );
@@ -2810,8 +2859,9 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
           throw new TypeError(`Batch write column ${String(i)} validity length mismatch`);
         break;
       case "f64":
+      case "date_ms":
         if (!(col.values instanceof Float64Array) || col.values.length !== rows)
-          throw new TypeError(`Batch write column ${String(i)} f64 buffer length mismatch`);
+          throw new TypeError(`Batch write column ${String(i)} ${col.kind} buffer length mismatch`);
         if (
           col.validity !== null &&
           (!(col.validity instanceof Uint32Array) || col.validity.length < validityWords)

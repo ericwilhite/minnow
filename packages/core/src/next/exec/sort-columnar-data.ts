@@ -379,22 +379,95 @@ export function* rankDictionary(
   if (data.layout !== "varlen") throw new TypeError("Expected varlen sort dictionary");
   const d = vec.length;
   for (let i = 0; i < d; i++) order[i] = i;
-  const bytes = data.bytes;
-  const offsets = data.offsets;
-  yield* mergeSortJob(
-    order,
-    temp,
-    (a, b) =>
-      compareRanges(
-        bytes,
-        offsets[a] ?? 0,
-        offsets[a + 1] ?? 0,
-        bytes,
-        offsets[b] ?? 0,
-        offsets[b + 1] ?? 0,
-      ),
-    slice,
-  );
+  if (d > 1) {
+    const bytes = data.bytes;
+    const offsets = data.offsets;
+    if (d <= 2_048) {
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      const run = 16;
+      for (let lo = 0; lo < d; lo += run) {
+        const hi = lo + run < d ? lo + run : d;
+        for (let i = lo + 1; i < hi; i++) {
+          const v = order[i] as number;
+          const vs = offsets[v] as number;
+          const ve = offsets[v + 1] as number;
+          let j = i - 1;
+          for (; j >= lo; j--) {
+            const cur = order[j] as number;
+            if (
+              compareRanges(
+                bytes,
+                offsets[cur] as number,
+                offsets[cur + 1] as number,
+                bytes,
+                vs,
+                ve,
+              ) <= 0
+            )
+              break;
+            order[j + 1] = cur;
+          }
+          order[j + 1] = v;
+        }
+      }
+      if (d > run) {
+        let from: Int32Array = order;
+        let to: Int32Array = temp.subarray(0, d);
+        for (let width = run; width < d; width *= 2) {
+          for (let lo = 0; lo < d; lo += 2 * width) {
+            const mid = lo + width < d ? lo + width : d;
+            const hi = lo + 2 * width < d ? lo + 2 * width : d;
+            let i = lo;
+            let j = mid;
+            let k = lo;
+            while (i < mid && j < hi) {
+              const a = from[i] as number;
+              const b = from[j] as number;
+              if (
+                compareRanges(
+                  bytes,
+                  offsets[a] as number,
+                  offsets[a + 1] as number,
+                  bytes,
+                  offsets[b] as number,
+                  offsets[b + 1] as number,
+                ) <= 0
+              ) {
+                to[k++] = a;
+                i++;
+              } else {
+                to[k++] = b;
+                j++;
+              }
+            }
+            while (i < mid) to[k++] = from[i++] as number;
+            while (j < hi) to[k++] = from[j++] as number;
+          }
+          const swap = from;
+          from = to;
+          to = swap;
+          if (slice.due()) yield;
+        }
+        if (from !== order) order.set(from);
+      }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    } else {
+      yield* mergeSortJob(
+        order,
+        temp,
+        (a, b) =>
+          compareRanges(
+            bytes,
+            offsets[a] ?? 0,
+            offsets[a + 1] ?? 0,
+            bytes,
+            offsets[b] ?? 0,
+            offsets[b + 1] ?? 0,
+          ),
+        slice,
+      );
+    }
+  }
   if (direction === "desc") {
     for (let r = 0; r < d; r++) ranks[order[r] ?? 0] = d - 1 - r;
   } else {

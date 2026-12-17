@@ -16,9 +16,32 @@ import { StoreClosedError, StoreCorruptionError, type DataRange } from "./contra
 import type { CacheMemory, EvictableCacheLike } from "./extents.js";
 
 export const IDB_SCRATCH_CACHE_BYTES = 4 * 1024 * 1024;
+export const IDB_SCRATCH_CACHE_MIN_BYTES = IDB_SCRATCH_CACHE_BYTES;
+export const IDB_SCRATCH_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const IDB_SCRATCH_CACHE_ENTRIES = 256;
 export const IDB_SCRATCH_ENTRY_BYTES = 256;
 export const IDB_SCRATCH_CONTROL_BYTES = 2048;
+
+/** Scales the IndexedDB scratch writeback cache ceiling with the governor cap: 4 MiB floor up to
+ * 16 MiB at 256 MiB (`clamp(floor(cap / 16), 4 MiB, 16 MiB)`). */
+export function idbScratchCacheBytesFor(capBytes?: number): number {
+  if (capBytes === undefined || !Number.isFinite(capBytes) || capBytes <= 0) {
+    return IDB_SCRATCH_CACHE_MIN_BYTES;
+  }
+  return Math.min(
+    IDB_SCRATCH_CACHE_MAX_BYTES,
+    Math.max(IDB_SCRATCH_CACHE_MIN_BYTES, Math.floor(capBytes / 16)),
+  );
+}
+
+export interface IdbScratchCacheOptions {
+  /** Explicit byte ceiling override (takes precedence over governor cap scaling). */
+  readonly maxBytes?: number;
+  /** Governor cap in bytes used to scale the cache ceiling when `maxBytes` is omitted. */
+  readonly capBytes?: number;
+  /** Explicit entry-count ceiling override. */
+  readonly maxEntries?: number;
+}
 
 export interface ScratchCacheBacking {
   /** Writes one or more `(offset, bytes)` buffers in a single IDB transaction. */
@@ -50,6 +73,8 @@ interface Entry {
 
 export class IdbScratchCache implements EvictableCacheLike {
   readonly #memory: CacheMemory;
+  readonly #maxBytes: number;
+  readonly #maxEntries: number;
   #entries: Map<number, Entry> | null = null;
   #lastRead: Entry | null = null;
   #bytes = 0;
@@ -73,13 +98,47 @@ export class IdbScratchCache implements EvictableCacheLike {
     register: (cache: EvictableCacheLike) => CacheMemory,
     readonly guard: () => void,
     readonly signal: AbortSignal,
+    options?: IdbScratchCacheOptions,
   ) {
     this.#memory = register(this);
+    const memoryCap = (this.#memory as CacheMemory & { readonly capBytes?: unknown }).capBytes;
+    const resolvedCap =
+      options?.capBytes ??
+      (typeof memoryCap === "number" && Number.isFinite(memoryCap) && memoryCap > 0
+        ? memoryCap
+        : undefined);
+    if (options?.maxBytes !== undefined) {
+      if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) {
+        throw new RangeError("Scratch cache maxBytes must be a positive safe integer");
+      }
+      this.#maxBytes = options.maxBytes;
+    } else {
+      this.#maxBytes = idbScratchCacheBytesFor(resolvedCap);
+    }
+    if (options?.maxEntries !== undefined) {
+      if (!Number.isSafeInteger(options.maxEntries) || options.maxEntries <= 0) {
+        throw new RangeError("Scratch cache maxEntries must be a positive safe integer");
+      }
+      this.#maxEntries = options.maxEntries;
+    } else {
+      this.#maxEntries = Math.max(
+        IDB_SCRATCH_CACHE_ENTRIES,
+        Math.round((this.#maxBytes / IDB_SCRATCH_CACHE_BYTES) * IDB_SCRATCH_CACHE_ENTRIES),
+      );
+    }
     this.#onLost = () => {
       this.#closeSync();
     };
     if (signal.aborted) this.#onLost();
     else ownedSignal(signal).addEventListener("abort", this.#onLost, { once: true });
+  }
+
+  get maxBytes(): number {
+    return this.#maxBytes;
+  }
+
+  get maxEntries(): number {
+    return this.#maxEntries;
   }
 
   get residentBytes(): number {
@@ -330,7 +389,7 @@ export class IdbScratchCache implements EvictableCacheLike {
       }
 
       const cost = bytes.length + IDB_SCRATCH_ENTRY_BYTES;
-      const canFitCap = cost + IDB_SCRATCH_CONTROL_BYTES <= IDB_SCRATCH_CACHE_BYTES;
+      const canFitCap = cost + IDB_SCRATCH_CONTROL_BYTES <= this.#maxBytes;
       if (canFitCap) {
         const coveredSet = covered.length > 0 ? new Set(covered) : null;
         let coveredReleasableCount = 0;
@@ -352,8 +411,8 @@ export class IdbScratchCache implements EvictableCacheLike {
             if (coveredSet?.has(victim)) continue;
             const needControl = projectedBytes === 0 ? IDB_SCRATCH_CONTROL_BYTES : 0;
             if (
-              projectedEntries < IDB_SCRATCH_CACHE_ENTRIES &&
-              projectedBytes + cost + needControl <= IDB_SCRATCH_CACHE_BYTES
+              projectedEntries < this.#maxEntries &&
+              projectedBytes + cost + needControl <= this.#maxBytes
             )
               break;
             toRemove.push(victim);
@@ -384,8 +443,8 @@ export class IdbScratchCache implements EvictableCacheLike {
           (hadControl ? this.#bytes - releasableBytes : IDB_SCRATCH_CONTROL_BYTES) + cost;
         const delta = bytesAfter - this.#bytes;
         if (
-          entriesAfter < IDB_SCRATCH_CACHE_ENTRIES &&
-          bytesAfter <= IDB_SCRATCH_CACHE_BYTES &&
+          entriesAfter < this.#maxEntries &&
+          bytesAfter <= this.#maxBytes &&
           (delta <= 0 || this.#memory.charge(delta))
         ) {
           let owned: Uint8Array;

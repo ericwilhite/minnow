@@ -192,6 +192,10 @@ function toMarkdown(page) {
     /<DevtoolsDemo[^>]*\/>/g,
     `_A button here on the site mounts the floating panel over the page: ${url("/docs/devtools/")}_`,
   );
+  body = body.replace(
+    /<ConcurrencyDemo[^>]*\/>/g,
+    `_An interactive single-tab concurrency demo runs here on the site (3 independent Minnow 1.0 clients over 1 elected owner worker, testing MVCC snapshot isolation, live-query updates, and owner-crash failover): ${url("/docs/engine/transactions/")} — and the multi-tab stress benchmark lives at ${url("/benchmarks/concurrency/")}._`,
+  );
   body = outsideCode(body, absoluteLinks);
 
   const leftover = /<\/?[A-Z][A-Za-z]*/.exec(proseOnly(body));
@@ -314,7 +318,8 @@ write(
     "## Optional",
     "",
     `- [Console](${url("/#console")}): a live database of ~590,000 rows, generated in the browser, with SQL and TypeScript editors backed by the published declarations.`,
-    `- [Benchmarks](${url("/benchmarks/")}): Minnow against SQLite Wasm and PGlite, run in the visitor's browser.`,
+    `- [Benchmarks](${url("/benchmarks/")}): Minnow against SQLite Wasm, PGlite, and DuckDB-Wasm, run in the visitor's browser.`,
+    `- [Concurrency & Resiliency Benchmark](${url("/benchmarks/concurrency/")}): live single-tab multi-client and real multi-tab / multi-window stress benchmark with owner-kill failover and ledger invariant verification.`,
     `- [Source](https://github.com/ericwilhite/minnow): the repository, MIT licensed.`,
     "",
   ].join("\n"),
@@ -333,7 +338,7 @@ write(
   ].join("\n"),
 );
 
-const staticPages = ["/", "/benchmarks/", ...everyPage.map(pagePath)];
+const staticPages = ["/", "/benchmarks/", "/benchmarks/concurrency/", ...everyPage.map(pagePath)];
 write(
   "/sitemap.xml",
   [

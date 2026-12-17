@@ -147,11 +147,17 @@ export function combineValidity(
 ): Validity | null {
   if (left === null && right === null) return null;
   const words = (length + 31) >>> 5;
-  if (left === null)
-    target.set(right!.subarray(0, words)); // eslint-disable-line @typescript-eslint/no-non-null-assertion
-  else if (right === null) target.set(left.subarray(0, words));
-  else
-    for (let word = 0; word < words; word++) target[word] = (left[word] ?? 0) & (right[word] ?? 0);
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (left === null) {
+    const r = right as Validity;
+    for (let word = 0; word < words; word++) target[word] = r[word] as number;
+  } else if (right === null) {
+    for (let word = 0; word < words; word++) target[word] = left[word] as number;
+  } else {
+    for (let word = 0; word < words; word++)
+      target[word] = (left[word] as number) & (right[word] as number);
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   return target;
 }
 

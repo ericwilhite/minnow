@@ -2,11 +2,18 @@
  * Publishes any package whose version is not on the registry yet.
  *
  * The version in the manifest is the release. There is nothing else to remember: bump a package
- * with `npm run version:set`, push it, and once CI is green this publishes exactly the packages
+ * with `pnpm run version:set`, push it, and once CI is green this publishes exactly the packages
  * whose version npm does not already have, then tags each one. Major 1+ additionally requires
  * committed qualified R6 acceptance evidence, checked before registry access. Re-running publishes nothing,
  * because the registry is the record of what has shipped — so a rerun after a failure is safe,
  * and a push that changes no version is a no-op.
+ *
+ * Flags:
+ *   --detect          Check R6 readiness + registry status only; write `has_pending` / `pending`
+ *                     to GITHUB_OUTPUT when `--github-output` is passed, and exit 0.
+ *   --github-output   With `--detect`, append outputs to `$GITHUB_OUTPUT` and `$GITHUB_STEP_SUMMARY`.
+ *   --json            With `--detect`, print JSON `{ hasPending, pending, alreadyPublished }`.
+ *   --dry-run         Validate every pending package and run `npm publish --dry-run`.
  *
  * In CI there is no token: npm is configured to trust the release workflow and hands it a
  * short-lived credential when it asks, which is also what signs the provenance attestation.
@@ -17,26 +24,26 @@
  * the first place — a trusted publisher can only be configured for a package that exists.
  */
 import { assertR6ReleaseReady } from "./lib/r6-acceptance.mts";
+import {
+  findPublishablePackages,
+  prereleaseDistTag,
+  type PublishablePackage,
+} from "./lib/release.mts";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const dryRun = process.argv.includes("--dry-run");
+const argv = process.argv.slice(2);
+const dryRun = argv.includes("--dry-run");
+const detectOnly = argv.includes("--detect");
+const writeGithubOutput = argv.includes("--github-output");
+const emitJson = argv.includes("--json");
 const inCI = process.env.GITHUB_ACTIONS === "true";
 
 interface Manifest {
-  name?: string;
-  version?: string;
-  private?: boolean;
   repository?: { url?: string } | string;
-}
-
-interface Publishable {
-  name: string;
-  version: string;
-  directory: string;
 }
 
 function run(
@@ -48,44 +55,12 @@ function run(
   return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
-/** Every publishable package in the workspace, read from the manifests rather than a list here. */
-function publishable(): Publishable[] {
-  return readdirSync(path.join(repoRoot, "packages"), { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => ({
-      directory: path.join(repoRoot, "packages", entry.name),
-      file: path.join(repoRoot, "packages", entry.name, "package.json"),
-    }))
-    .filter(({ file }) => existsSync(file))
-    .map(({ directory, file }) => ({
-      directory,
-      manifest: JSON.parse(readFileSync(file, "utf8")) as Manifest,
-    }))
-    .filter(
-      (
-        entry,
-      ): entry is {
-        directory: string;
-        manifest: Manifest & { name: string; version: string };
-      } =>
-        entry.manifest.private !== true &&
-        typeof entry.manifest.name === "string" &&
-        typeof entry.manifest.version === "string",
-    )
-    .map(({ directory, manifest }) => ({
-      name: manifest.name,
-      version: manifest.version,
-      directory,
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-}
-
 /**
  * Whether the registry already has this exact version. A missing package and a missing version
  * both answer no; anything else — a network failure, an expired token — throws, because treating
  * "I could not tell" as "already published" would skip a release in silence.
  */
-function alreadyPublished(entry: Publishable): boolean {
+function alreadyPublished(entry: PublishablePackage): boolean {
   const result = run("npm", ["view", `${entry.name}@${entry.version}`, "version"]);
   if (result.status === 0 && result.stdout.trim().length > 0) return true;
   if (/E404|404 Not Found|No match found/.test(result.stderr)) return false;
@@ -96,15 +71,18 @@ function alreadyPublished(entry: Publishable): boolean {
  * What a package would actually ship. Tests and build metadata are compiled into `dist` beside
  * the code, so an unguarded `files` field publishes them — 40% of the engine's tarball, once.
  */
-function packedFiles(entry: Publishable): string[] {
+function packedFiles(entry: PublishablePackage): string[] {
   const result = run("npm", ["pack", "--dry-run", "--json"], entry.directory);
   if (result.status !== 0)
     throw new Error(`npm pack ${entry.name} failed:\n${result.stderr.trim()}`);
-  const [report] = JSON.parse(result.stdout) as Array<{ files: Array<{ path: string }> }>;
+  const jsonStart = result.stdout.indexOf("[");
+  const [report] = JSON.parse(
+    jsonStart >= 0 ? result.stdout.slice(jsonStart) : result.stdout,
+  ) as Array<{ files: Array<{ path: string }> }>;
   return (report?.files ?? []).map((file) => file.path);
 }
 
-function refuseStrayFiles(entry: Publishable): void {
+function refuseStrayFiles(entry: PublishablePackage): void {
   const stray = packedFiles(entry).filter((file) =>
     /\.(test|spec)\.|\.tsbuildinfo$|\.map$/.test(file),
   );
@@ -130,35 +108,66 @@ function provenanceAvailable(): boolean {
   return building.length > 0 && declared.includes(building);
 }
 
-/**
- * Derive the npm dist-tag for a prerelease version (e.g. `1.0.0-beta.1` -> `"beta"`).
- * Stable versions return `undefined` so npm updates `latest`. A prerelease whose first
- * identifier is not an alphabetic channel name throws rather than accidentally publishing
- * a prerelease to `latest`.
- */
-function prereleaseDistTag(version: string): string | undefined {
-  const dash = version.indexOf("-");
-  if (dash < 0) return undefined;
-  const channel = version.slice(dash + 1).split(".")[0] ?? "";
-  if (!/^[A-Za-z][0-9A-Za-z-]*$/.test(channel)) {
-    throw new Error(
-      `Prerelease version "${version}" must start with an alphabetic dist-tag channel (for example, "-beta.1").`,
-    );
-  }
-  return channel;
-}
-
 const provenance = provenanceAvailable();
-const candidates = publishable();
+const candidates = findPublishablePackages(repoRoot);
 assertR6ReleaseReady(
   candidates.map((entry) => entry.version),
   repoRoot,
 );
-const pending = candidates.filter((entry) => !alreadyPublished(entry));
+
+const pending: PublishablePackage[] = [];
+const publishedAlready: PublishablePackage[] = [];
+for (const entry of candidates) {
+  if (alreadyPublished(entry)) publishedAlready.push(entry);
+  else pending.push(entry);
+}
+
+// Validate every pending dist-tag before publishing or announcing pending packages.
+for (const entry of pending) {
+  prereleaseDistTag(entry.version);
+}
+
+if (detectOnly) {
+  const pendingIds = pending.map((entry) => `${entry.name}@${entry.version}`);
+  const alreadyIds = publishedAlready.map((entry) => `${entry.name}@${entry.version}`);
+  if (writeGithubOutput && process.env.GITHUB_OUTPUT) {
+    appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      `has_pending=${pending.length > 0 ? "true" : "false"}\npending=${pendingIds.join(",")}\n`,
+    );
+  }
+  if (writeGithubOutput && process.env.GITHUB_STEP_SUMMARY) {
+    const summary =
+      pending.length > 0
+        ? `### Release pending for ${String(pending.length)} package(s)\n${pendingIds.map((id) => `- \`${id}\``).join("\n")}\n`
+        : "### No unpublished package versions — skipping release conformance and npm publish\n";
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+  }
+  if (emitJson) {
+    process.stdout.write(
+      `${JSON.stringify({
+        hasPending: pending.length > 0,
+        pending: pendingIds,
+        alreadyPublished: alreadyIds,
+      })}\n`,
+    );
+  } else if (pending.length === 0) {
+    console.log("Every package's version is already on npm. Nothing to publish.");
+  } else {
+    console.log(`Pending publication (${String(pending.length)}): ${pendingIds.join(", ")}.`);
+  }
+  process.exit(0);
+}
 
 if (pending.length === 0) {
   console.log("Every package's version is already on npm. Nothing to publish.");
   process.exit(0);
+}
+
+// Validate every pending tarball BEFORE publishing the first package so a stray file in a later
+// package cannot leave a half-published release on npm.
+for (const entry of pending) {
+  refuseStrayFiles(entry);
 }
 
 console.log(
@@ -173,8 +182,6 @@ console.log(
 );
 
 for (const entry of pending) {
-  refuseStrayFiles(entry);
-
   const distTag = prereleaseDistTag(entry.version);
   const args = ["publish", "--access", "public"];
   if (distTag !== undefined) args.push("--tag", distTag);

@@ -9,7 +9,7 @@ In a real browser app, you want the database off the main thread **and** safe wh
 
 1. **One tab hosts the owner worker.** Tabs coordinate with browser Web Locks (`navigator.locks`) so exactly one dedicated Web Worker opens OPFS or IndexedDB storage for a database at any time.
 2. **Other tabs connect over a MessagePort.** The SharedWorker broker connects every tab directly to the owner worker. Non-owner tabs load only the lightweight client — zero engine or storage code runs in them.
-3. **Failover is automatic.** If the hosting tab closes, reloads, freezes, or its worker crashes, another tab automatically wins the lock, starts a fresh owner worker, replays the WAL, and reconnects every other tab.
+3. **Failover is automatic.** If the hosting tab closes, reloads, steps down on a `freeze` lifecycle event, or its worker crashes, another tab automatically wins the lock, starts a fresh owner worker, replays the WAL, and reconnects every other tab. (If the OS freezes a tab abruptly without firing a `freeze` event, that tab holds its Web Lock until it thaws or is discarded.)
 4. **Writes are exactly-once across failovers.** An on-disk request ledger remembers recently committed sequences so an unanswered write retried during failover commits at most once.
 
 ## Wiring it up
@@ -38,6 +38,11 @@ If a user leaves an old tab open after you deploy a new version of your app, pas
 ## Single-tab / no-broker mode
 
 If you don't need multi-tab sharing (for example, inside an isolated worker or a browser extension background script), pass `openBroker: null`. If a second tab tries to open the same database while the first holds the lock without a broker, it refuses cleanly with `OwnerUnreachableError`.
+
+## Try it in your browser
+
+- **Single-tab live demo:** connect 3 independent clients to 1 elected owner worker and trigger live failover on [Transactions & concurrency](/docs/engine/transactions#try-it-live-single-tab-concurrency).
+- **Multi-tab stress benchmark:** open companion tabs, run synchronized concurrent writers and lock-free readers, measure cross-tab `liveQuery()` propagation latency, and kill the owner worker or tab mid-flight on the [Concurrency & Resiliency Benchmark](/benchmarks/concurrency/).
 
 ## Bundler tips (Vite, Webpack, Next.js)
 

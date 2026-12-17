@@ -84,38 +84,172 @@ class JunctionNode implements Compiled {
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const out = this.#out;
+    const outVals = out.values;
+    const outValidity = out.validity;
     const active = rowsIn(rows);
     const count = countIn(rows, batch.length);
     const neutral = this.and ? TRUE : FALSE;
-    for (let k = 0; k < count; k++) {
-      const i = active[k] ?? 0;
-      out.values[i] = neutral;
-      setValidity(out.validity, i, true);
+    if (count === 0) return out.publish(batch.length, false);
+    if (this.args.length === 0) {
+      if (rows === null) outVals.fill(neutral, 0, count);
+      else for (let k = 0; k < count; k++) outVals[active[k] ?? 0] = neutral;
+      return out.publish(batch.length, false);
     }
+    const words = (batch.length + 31) >>> 5;
     let pending = this.#pending;
-    pending.rows.set(active.subarray(0, count));
-    pending.count = count;
     let next = this.#next;
     let anyNull = false;
-    for (const arg of this.args) {
-      if (pending.count === 0) break;
-      const value = arg.evaluate(batch, pending);
-      next.count = 0;
-      for (let k = 0; k < pending.count; k++) {
-        const i = pending.rows[k] ?? 0;
-        const truth = truthAt(value, i);
-        if (truth === this.#decides) {
-          out.values[i] = truth;
-          setValidity(out.validity, i, true);
-          continue;
+    const isAnd = this.and;
+    const decides = this.#decides;
+
+    for (let argIdx = 0; argIdx < this.args.length; argIdx++) {
+      if (argIdx > 0 && pending.count === 0) break;
+      const arg = this.args[argIdx];
+      if (arg === undefined) continue;
+      // Pass `rows` directly to the first argument so dense batches keep IDENTITY fast paths.
+      const value = argIdx === 0 ? arg.evaluate(batch, rows) : arg.evaluate(batch, pending);
+      const dense = argIdx === 0 && rows === null;
+      const srcRows = argIdx === 0 ? active : pending.rows;
+      const srcCount = argIdx === 0 ? count : pending.count;
+      const nextRows = next.rows;
+      let nextCount = 0;
+
+      if (value.form === "flat" && value.data.layout === "bool") {
+        const vals = value.data.values;
+        const val = value.validity;
+        if (val === null) {
+          /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+          if (argIdx === this.args.length - 1 && !anyNull) {
+            if (dense) {
+              for (let i = 0; i < srcCount; i++) outVals[i] = vals[i] as number;
+            } else {
+              for (let k = 0; k < srcCount; k++) {
+                const i = srcRows[k] as number;
+                outVals[i] = vals[i] as number;
+              }
+            }
+            return out.publish(batch.length, false);
+          }
+          if (isAnd) {
+            if (dense) {
+              for (let i = 0; i < srcCount; i++) {
+                if ((vals[i] as number) === 1) {
+                  nextRows[nextCount++] = i;
+                } else {
+                  outVals[i] = 0;
+                }
+              }
+            } else if (!anyNull) {
+              for (let k = 0; k < srcCount; k++) {
+                const i = srcRows[k] as number;
+                if ((vals[i] as number) === 1) {
+                  nextRows[nextCount++] = i;
+                } else {
+                  outVals[i] = 0;
+                }
+              }
+            } else {
+              for (let k = 0; k < srcCount; k++) {
+                const i = srcRows[k] as number;
+                if ((vals[i] as number) === 1) {
+                  nextRows[nextCount++] = i;
+                } else {
+                  outVals[i] = 0;
+                  outValidity[i >>> 5] = (outValidity[i >>> 5] as number) | (1 << (i & 31));
+                }
+              }
+            }
+          } else if (dense) {
+            for (let i = 0; i < srcCount; i++) {
+              if ((vals[i] as number) === 1) {
+                outVals[i] = 1;
+              } else {
+                nextRows[nextCount++] = i;
+              }
+            }
+          } else if (!anyNull) {
+            for (let k = 0; k < srcCount; k++) {
+              const i = srcRows[k] as number;
+              if ((vals[i] as number) === 1) {
+                outVals[i] = 1;
+              } else {
+                nextRows[nextCount++] = i;
+              }
+            }
+          } else {
+            for (let k = 0; k < srcCount; k++) {
+              const i = srcRows[k] as number;
+              if ((vals[i] as number) === 1) {
+                outVals[i] = 1;
+                outValidity[i >>> 5] = (outValidity[i >>> 5] as number) | (1 << (i & 31));
+              } else {
+                nextRows[nextCount++] = i;
+              }
+            }
+          }
+          /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+        } else if (isAnd) {
+          for (let k = 0; k < srcCount; k++) {
+            const i = dense ? k : (srcRows[k] ?? 0);
+            if ((((val[i >>> 5] ?? 0) >>> (i & 31)) & 1) === 0) {
+              if (!anyNull) {
+                outValidity.fill(0xffff_ffff, 0, words);
+                anyNull = true;
+              }
+              outValidity[i >>> 5] = (outValidity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+              nextRows[nextCount++] = i;
+            } else if (vals[i] === 1) {
+              nextRows[nextCount++] = i;
+            } else {
+              outVals[i] = 0;
+              if (anyNull) outValidity[i >>> 5] = (outValidity[i >>> 5] ?? 0) | (1 << (i & 31));
+            }
+          }
+        } else {
+          for (let k = 0; k < srcCount; k++) {
+            const i = dense ? k : (srcRows[k] ?? 0);
+            if ((((val[i >>> 5] ?? 0) >>> (i & 31)) & 1) === 0) {
+              if (!anyNull) {
+                outValidity.fill(0xffff_ffff, 0, words);
+                anyNull = true;
+              }
+              outValidity[i >>> 5] = (outValidity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+              nextRows[nextCount++] = i;
+            } else if (vals[i] === 1) {
+              outVals[i] = 1;
+              if (anyNull) outValidity[i >>> 5] = (outValidity[i >>> 5] ?? 0) | (1 << (i & 31));
+            } else {
+              nextRows[nextCount++] = i;
+            }
+          }
         }
-        if (truth === NULL) {
-          setValidity(out.validity, i, false);
-          anyNull = true;
+      } else {
+        for (let k = 0; k < srcCount; k++) {
+          const i = dense ? k : (srcRows[k] ?? 0);
+          const truth = truthAt(value, i);
+          if (truth === decides) {
+            outVals[i] = truth;
+            if (anyNull) outValidity[i >>> 5] = (outValidity[i >>> 5] ?? 0) | (1 << (i & 31));
+            continue;
+          }
+          if (truth === NULL) {
+            if (!anyNull) {
+              outValidity.fill(0xffff_ffff, 0, words);
+              anyNull = true;
+            }
+            outValidity[i >>> 5] = (outValidity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+          }
+          nextRows[nextCount++] = i;
         }
-        next.rows[next.count++] = i;
       }
+      next.count = nextCount;
       [pending, next] = [next, pending];
+    }
+
+    const finalRows = pending.rows;
+    const finalCount = pending.count;
+    for (let k = 0; k < finalCount; k++) {
+      outVals[finalRows[k] ?? 0] = neutral;
     }
     return out.publish(batch.length, anyNull);
   }
@@ -132,9 +266,40 @@ class NotNode implements Compiled {
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const value = this.arg.evaluate(batch, rows);
+    const out = this.#out;
+    if (value.form === "flat") {
+      const src = (value.data as { values: Uint8Array }).values;
+      const dst = out.values;
+      const val = value.validity;
+      if (rows === null) {
+        const len = batch.length;
+        for (let i = 0; i < len; i++) dst[i] = (src[i] ?? 0) === 1 ? 0 : 1;
+        if (val === null) return out.publish(len, false);
+        const words = (len + 31) >>> 5;
+        out.validity.set(val.subarray(0, words));
+        return out.publish(len, true);
+      }
+      const active = rows.rows;
+      const count = rows.count;
+      if (val === null) {
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          dst[i] = (src[i] ?? 0) === 1 ? 0 : 1;
+        }
+        return out.publish(batch.length, false);
+      }
+      let anyNull = false;
+      for (let k = 0; k < count; k++) {
+        const i = active[k] ?? 0;
+        dst[i] = (src[i] ?? 0) === 1 ? 0 : 1;
+        const valid = ((val[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0;
+        setValidity(out.validity, i, valid);
+        if (!valid) anyNull = true;
+      }
+      return out.publish(batch.length, anyNull);
+    }
     const active = rowsIn(rows);
     const count = countIn(rows, batch.length);
-    const out = this.#out;
     let anyNull = false;
     for (let k = 0; k < count; k++) {
       const i = active[k] ?? 0;
@@ -168,12 +333,48 @@ class TestNode implements Compiled {
     const [ifFalse, ifTrue, ifNull] = [this.holds[1], this.holds[0], this.holds[2]];
     if (this.arg.type.kind !== "bool") {
       // IS [NOT] NULL over any type: validity only.
-      for (let k = 0; k < count; k++) {
-        const i = active[k] ?? 0;
-        const valid =
-          value.form === "constant" ? validAt(value.value.validity, 0) : validAt(value.validity, i);
-        values[i] = (valid ? ifTrue : ifNull) ? 1 : 0;
+      const tVal = ifTrue ? 1 : 0;
+      const nVal = ifNull ? 1 : 0;
+      if (value.form === "constant") {
+        const fill = validAt(value.value.validity, 0) ? tVal : nVal;
+        if (rows === null) values.fill(fill, 0, batch.length);
+        else for (let k = 0; k < count; k++) values[active[k] ?? 0] = fill;
+        return this.#out.publish(batch.length, false);
       }
+      const val = value.validity;
+      if (val === null) {
+        if (rows === null) values.fill(tVal, 0, batch.length);
+        else for (let k = 0; k < count; k++) values[active[k] ?? 0] = tVal;
+        return this.#out.publish(batch.length, false);
+      }
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      if (rows === null) {
+        const len = batch.length;
+        const fullWords = len >>> 5;
+        for (let w = 0; w < fullWords; w++) {
+          const word = val[w] as number;
+          const base = w << 5;
+          if (word === 0xffffffff) {
+            values.fill(tVal, base, base + 32);
+          } else if (word === 0) {
+            values.fill(nVal, base, base + 32);
+          } else {
+            for (let b = 0; b < 32; b++) values[base + b] = (word >>> b) & 1 ? tVal : nVal;
+          }
+        }
+        const tail = len & 31;
+        if (tail > 0) {
+          const word = val[fullWords] as number;
+          const base = fullWords << 5;
+          for (let b = 0; b < tail; b++) values[base + b] = (word >>> b) & 1 ? tVal : nVal;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const i = active[k] as number;
+          values[i] = ((val[i >>> 5] as number) >>> (i & 31)) & 1 ? tVal : nVal;
+        }
+      }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     } else
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;

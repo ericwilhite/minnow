@@ -3,8 +3,11 @@
  * pages, with one cached page, two I/O frames and sixteen pooled release descriptors. The owner
  * admits SCRATCH_CONTROL_BYTES before construction; this fixed workspace remains charged until
  * all file I/O and releases settle. Metadata growth never asks an operator for more memory.
- * Optional 256 KiB batching uses the operator's budget; refusal selects direct writes. File
- * handles retain scalar chain coordinates, never a resident extent list or per-page batch map.
+ * Optional batching (256 KiB, stepping down to 64 KiB / 16 KiB under tight budgets; refusal
+ * selects direct writes) uses the operator's budget. A batched file defers its first scratch
+ * extent allocation until the batch overflows, so small spills read back from the already-charged
+ * batch and close with zero scratch or metadata I/O. File handles retain scalar chain coordinates,
+ * never a resident extent list or per-page batch map.
  * Allocator operations are serialized, with no admission wait while holding that serialization.
  * Released ranges become reusable only after the native release succeeds. Nothing is recovered:
  * startup sweep discards payload and private allocator pages under the owner's fence.
@@ -26,8 +29,10 @@ import {
   type SpillService,
 } from "./contract.js";
 
-/** The batch buffer a file asks its budget for. */
+/** The preferred batch buffer a file asks its budget for. */
 export const SPILL_BATCH_BYTES = 256 * 1024;
+/** Stepped fallback batch sizes when a tight or bounded budget refuses 256 KiB. */
+const SPILL_BATCH_FALLBACKS = [SPILL_BATCH_BYTES, 64 * 1024, 16 * 1024] as const;
 
 function spillError(error: unknown): Error {
   return error instanceof StoreQuotaError
@@ -166,7 +171,7 @@ export class ScratchSpillService implements SpillService {
     return this.#generation;
   }
 
-  allocate(bytes: number, chain: RangeChain): Promise<DataRange> {
+  allocate(bytes: number, chain: RangeChain, minOffset = 0): Promise<DataRange> {
     const size = Math.ceil(bytes / DATA_ALIGN) * DATA_ALIGN;
     if (!Number.isSafeInteger(size) || size <= 0)
       return Promise.reject(new RangeError("Invalid spill allocation"));
@@ -186,8 +191,11 @@ export class ScratchSpillService implements SpillService {
         offset = chain.tail === 0 ? null : await this.#ranges.take(size, after);
         fromFree = offset !== null;
         if (offset === null && chain.tail !== 0 && after === this.#end) offset = this.#end;
+        // When a file flushed a deferred batch 0 to a non-zero disk offset, keep later extents at
+        // or above `minOffset` so they can never alias batch 0's `[0, minOffset)` logical offsets,
+        // while still reusing any free hole at or above `minOffset`.
         if (offset === null) {
-          offset = await this.#ranges.take(size, null);
+          offset = await this.#ranges.take(size, null, minOffset);
           fromFree = offset !== null;
         }
         offset ??= this.#end;
@@ -269,6 +277,10 @@ export class ScratchSpillService implements SpillService {
   }
 
   async release(file: ScratchSpillFile): Promise<void> {
+    if (file.chain.head === 0 && !this.#leakedOnQuota && this.#failure === null) {
+      this.#unlink(file);
+      return;
+    }
     try {
       await this.#serial(async () => {
         const ranges = this.#ranges,
@@ -350,8 +362,16 @@ class ScratchSpillFile implements SpillFile {
   #closing: Promise<void> | null = null;
   /** The batch buffer, or null when the budget refused it or the file is closed. */
   #batch: Uint8Array | null;
-  /** Where the batch's bytes will go: the scratch offset of its first byte, once allocated. */
+  /** Exact byte charge held on `#budget` for `#batch` (0 when `#batch` is null). */
+  #batchBytes = 0;
+  /** Valid bytes currently buffered inside `#batch`. */
   #batchLength = 0;
+  /** True while batch 0 stays in RAM without an allocated scratch extent yet. */
+  #batchDeferred = false;
+  /** Non-zero disk offset where a deferred batch 0 was flushed, when another file held offset 0. */
+  #deferredDiskOffset = 0;
+  /** Logical byte length of a deferred batch 0 that flushed to `#deferredDiskOffset > 0`. */
+  #deferredSize = 0;
   #length = 0;
   #state: "open" | "closed" | "dead" = "open";
   /** Appends and reads run one at a time (the batch buffer is shared state). */
@@ -369,7 +389,15 @@ class ScratchSpillFile implements SpillFile {
     this.queryId = queryId;
     this.#budget = budget;
     this.generation = generation;
-    this.#batch = budget.allocate(SPILL_BATCH_BYTES) ? new Uint8Array(SPILL_BATCH_BYTES) : null;
+    let allocated = 0;
+    for (const candidate of SPILL_BATCH_FALLBACKS) {
+      if (budget.allocate(candidate)) {
+        allocated = candidate;
+        break;
+      }
+    }
+    this.#batchBytes = allocated;
+    this.#batch = allocated > 0 ? new Uint8Array(allocated) : null;
   }
 
   get length(): number {
@@ -406,7 +434,7 @@ class ScratchSpillFile implements SpillFile {
       }
       // No batch buffer, or a page larger than it: flush what is batched, then write it alone.
       await this.#flush();
-      const extent = await this.#service.allocate(page.length, this.chain);
+      const extent = await this.#service.allocate(page.length, this.chain, this.#deferredSize);
       this.#extentBytes += extent.length;
       await this.#service.write(extent.offset, page);
       this.#length += page.length;
@@ -414,17 +442,25 @@ class ScratchSpillFile implements SpillFile {
     });
   }
 
-  /** Copies a page into the batch, reserving the batch's extent with its first page. */
+  /** Copies a page into the batch, deferring batch 0's extent allocation until flush. */
   async #placeInBatch(page: Uint8Array, checksum: number): Promise<SpillPageRef> {
     const batch = this.#batch;
     if (batch === null) throw new Error("No batch buffer");
     if (this.#batchLength === 0) {
-      this.#batchExtent = await this.#service.allocate(batch.length, this.chain);
-      this.#extentBytes += this.#batchExtent.length;
+      if (this.chain.head === 0) {
+        this.#batchDeferred = true;
+      } else {
+        this.#batchExtent = await this.#service.allocate(
+          batch.length,
+          this.chain,
+          this.#deferredSize,
+        );
+        this.#extentBytes += this.#batchExtent.length;
+      }
     }
-    const extent = this.#batchExtent;
-    if (extent === null) throw new Error("No batch extent");
-    const offset = extent.offset + this.#batchLength;
+    const baseOffset = this.#batchDeferred ? 0 : this.#batchExtent?.offset;
+    if (baseOffset === undefined) throw new Error("No batch extent");
+    const offset = baseOffset + this.#batchLength;
     batch.set(page, this.#batchLength);
     this.#batchLength += page.length;
     this.#length += page.length;
@@ -436,8 +472,27 @@ class ScratchSpillFile implements SpillFile {
   /** Writes the batch into its extent and returns the extent's unused tail. */
   async #flush(): Promise<void> {
     const batch = this.#batch;
+    if (batch === null || this.#batchLength === 0) return;
+    if (this.#batchDeferred) {
+      const length = this.#batchLength;
+      let extent = this.#batchExtent;
+      if (extent === null || extent.length < length) {
+        extent = await this.#service.allocate(length, this.chain);
+        this.#extentBytes += extent.length;
+        this.#batchExtent = extent;
+      }
+      await this.#service.write(extent.offset, batch.subarray(0, length));
+      this.#batchDeferred = false;
+      this.#batchLength = 0;
+      this.#batchExtent = null;
+      if (extent.offset > 0) {
+        this.#deferredDiskOffset = extent.offset;
+        this.#deferredSize = length;
+      }
+      return;
+    }
     const extent = this.#batchExtent;
-    if (batch === null || extent === null || this.#batchLength === 0) return;
+    if (extent === null) return;
     await this.#service.write(extent.offset, batch.subarray(0, this.#batchLength));
     // The batch's reservation is the tail of the last entry: give back its unused part there.
     const freed = await this.#service.trim(extent, this.#batchLength, this.chain);
@@ -461,18 +516,33 @@ class ScratchSpillFile implements SpillFile {
   }
 
   async #fill(ref: SpillPageRef, target: Uint8Array): Promise<void> {
-    const inBatch = this.#batchExtent === null ? -1 : ref.offset - this.#batchExtent.offset;
-    if (inBatch >= 0 && inBatch + ref.length <= this.#batchLength && this.#batch !== null)
-      target.set(this.#batch.subarray(inBatch, inBatch + ref.length));
-    else await this.#service.readInto(ref.offset, target);
+    if (this.#batchDeferred) {
+      if (ref.offset >= 0 && ref.offset + ref.length <= this.#batchLength && this.#batch !== null)
+        target.set(this.#batch.subarray(ref.offset, ref.offset + ref.length));
+      else throw new SpillCorruptionError(`Spill page at ${String(ref.offset)} is out of range`);
+    } else if (this.#deferredSize > 0 && ref.offset < this.#deferredSize) {
+      await this.#service.readInto(this.#deferredDiskOffset + ref.offset, target);
+    } else {
+      const inBatch = this.#batchExtent === null ? -1 : ref.offset - this.#batchExtent.offset;
+      if (inBatch >= 0 && inBatch + ref.length <= this.#batchLength && this.#batch !== null)
+        target.set(this.#batch.subarray(inBatch, inBatch + ref.length));
+      else await this.#service.readInto(ref.offset, target);
+    }
     if (xxHash32(target) !== ref.checksum)
       throw new SpillCorruptionError(`Spill page at ${String(ref.offset)} failed verification`);
   }
 
   #dropBatch(): void {
     if (this.#batch === null) return;
+    const charged = this.#batchBytes;
     this.#batch = null;
-    this.#budget.free(SPILL_BATCH_BYTES);
+    this.#batchBytes = 0;
+    this.#batchLength = 0;
+    this.#batchDeferred = false;
+    this.#batchExtent = null;
+    this.#deferredDiskOffset = 0;
+    this.#deferredSize = 0;
+    if (charged > 0) this.#budget.free(charged);
   }
 
   /** Every caller shares one cleanup (review B1-p2b finding 4): all resolve when it is done. */

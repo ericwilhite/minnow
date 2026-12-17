@@ -175,6 +175,7 @@ const changesNothing = (pending: { readonly body: Body; readonly resendable: boo
 export interface ProtocolCallOptions {
   readonly signal?: AbortSignal;
   readonly mutation?: boolean;
+  readonly transfer?: readonly Transferable[];
 }
 
 /** Caller outcome and retained-input lifetime differ after OutcomeUnknown. */
@@ -298,6 +299,10 @@ interface Pending {
   cancelRequested: boolean;
   /** Caller got unknown; retain the wire identity, but no longer retain result payloads. */
   abandoned: boolean;
+  /** Exclusively-owned buffers to transfer zero-copy on first post; cleared once posted. */
+  transfer: Transferable[] | null;
+  /** True once `transfer` buffers were moved by `postMessage` (body buffers are detached). */
+  bodyTransferred: boolean;
   readonly resolve: (result: ClientResult) => void;
   readonly reject: (error: unknown) => void;
   readonly retire: () => void;
@@ -1650,6 +1655,8 @@ export class ProtocolClient {
     // it bound a listener for the settled request on the caller's signal's follower, which nothing
     // removed (#84 round 9 review, P3: 24 of 24 closed clients kept while the signal lived).
     const signal = options.signal;
+    const transfer =
+      options.transfer !== undefined && options.transfer.length > 0 ? [...options.transfer] : null;
     if (signal?.aborted) return this.#refuse(new CancelledError(), cursor, signal.reason);
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
     if (this.#superseded !== null) return this.#refuse(this.#superseded, cursor);
@@ -1714,6 +1721,8 @@ export class ProtocolClient {
       cancelCleanup: null,
       cancelRequested: false,
       abandoned: false,
+      transfer,
+      bodyTransferred: false,
       resolve,
       reject,
       retire,
@@ -1826,6 +1835,12 @@ export class ProtocolClient {
     pending.sentOn = this.#generation;
     const releases = this.#takeReleases();
     let body = pending.body;
+    const resendable = pending.resendable;
+    if (retry && pending.bodyTransferred && body.t === "write") {
+      // Only non-resendable (in-transaction) writes transfer buffers; on reconnect the server
+      // answers from the ledger or reports SessionLostError without reading `columns`.
+      body = { ...body, names: [], columns: [], rowCount: 0 };
+    }
     pending.sentKnownColumnsVersion = -1;
     if (
       !retry &&
@@ -1858,7 +1873,7 @@ export class ProtocolClient {
       }
     }
     const cancelled = retry && (pending.cancelRequested || pending.signal?.aborted === true);
-    port.postMessage({
+    const message = {
       ...body,
       ...(releases === null ? {} : { releases }),
       ...(cancelled ? { cancelled: true } : {}),
@@ -1866,10 +1881,21 @@ export class ProtocolClient {
       sentAtMs: pending.sentAtMs,
       resolvedThrough: this.#sequencer.resolvedThrough,
       live: this.#livenessHeld,
-      resendable: pending.resendable,
+      resendable,
       retry,
       generation: pending.generation,
-    });
+    };
+    // Transfer buffers zero-copy only when the request is not resendable (inside an explicit
+    // transaction): autocommit writes (`resendable: true`) must keep `pending.body` intact so a
+    // reconnect before owner admission can transparently resend the full write exactly once.
+    const transfer = !retry && !pending.resendable ? pending.transfer : null;
+    if (transfer !== null && transfer.length > 0) {
+      port.postMessage(message, transfer);
+      pending.transfer = null;
+      pending.bodyTransferred = true;
+    } else {
+      port.postMessage(message);
+    }
     if (
       !cancelled &&
       (pending.cancelRequested || pending.signal?.aborted) &&
@@ -1941,6 +1967,7 @@ export class ProtocolClient {
     if (unblocked) this.#livenessWaiter = null;
     pending.cancelCleanup?.();
     pending.cancelCleanup = null;
+    pending.transfer = null;
     for (const [id, uses] of this.#heldReleases)
       if (uses.delete(seq) && uses.size === 0) {
         this.#heldReleases.delete(id);

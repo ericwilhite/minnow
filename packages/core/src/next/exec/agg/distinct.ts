@@ -37,21 +37,32 @@ function supportsSuffixType(type: PhysicalType): boolean {
 }
 
 export class DistinctSet {
-  growthBytes(vector: Vector, rows: number): number {
+  growthBytes(
+    vector: Vector,
+    rows: number,
+    groupCount = BITMAP_GROUPS + 1,
+    scalar = false,
+  ): number {
     const migrate =
       this.#suffix !== null && this.#suffix.active ? Math.min(8, this.#suffix.count) : 0;
     const values = this.#values.groupCount + rows + migrate,
       pairs = this.#size + rows + migrate;
+    const usesBitmaps = this.#bitmaps !== null && this.#bitmapMode !== false;
+    const usesPairs = !scalar && (!usesBitmaps || groupCount > BITMAP_GROUPS);
+    const usesSeen = scalar && !usesBitmaps;
     let bytes =
       4096 +
       this.#values.growthBytes([vector], rows + migrate) +
       migrate * 64 +
-      arrayGrowth(this.#slots.length, 2 * pairs, 4, true) +
-      arrayGrowth(this.#groups.length, pairs, 8, true) +
-      arrayGrowth(this.#seen.length, values, 1);
-    if (this.#bitmaps !== null) {
+      (usesPairs
+        ? arrayGrowth(this.#slots.length, 2 * pairs, 4, true) +
+          arrayGrowth(this.#groups.length, pairs, 8, true)
+        : 0) +
+      (usesSeen ? arrayGrowth(this.#seen.length, values, 1) : 0);
+    if (usesBitmaps && this.#bitmaps !== null) {
       const words = Math.ceil(values / 32);
-      for (let group = 0; group < BITMAP_GROUPS; group++)
+      const limit = Math.min(scalar ? 1 : Math.max(1, groupCount), BITMAP_GROUPS);
+      for (let group = 0; group < limit; group++)
         bytes +=
           arrayGrowth(this.#bitmaps[group]?.length ?? 0, words, 4, true) +
           2 * OBJECT_OVERHEAD_BYTES;

@@ -525,6 +525,14 @@ export class OrderedEntries {
     return this.#choose(a, b, direction);
   }
   /** afterLast is a caller's proof that this entry is greater than every retained entry. */
+  /** Fast bulk linear append for a batch of strictly ascending entries `[startEntry, startEntry + count)`. */
+  addLinearBatch(startEntry: number, count: number): boolean {
+    if (this.#count !== 0 || startEntry !== this.#linear) return false;
+    this.#linear += count;
+    this.version += count;
+    return true;
+  }
+
   add(entry: number, afterLast = false): void {
     if (
       this.#count === 0 &&

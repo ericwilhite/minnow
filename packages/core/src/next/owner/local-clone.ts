@@ -144,12 +144,17 @@ class Walk {
 
   #array(source: unknown[]): unknown[] {
     const length = source.length;
-    const copy: unknown[] = [];
+    const copy = new Array<unknown>(length);
     this.#seen.set(source, copy);
     for (let i = 0; i < length; i++) {
       const item = source[i];
+      const t = typeof item;
+      if (t === "number" || t === "string" || t === "boolean" || item === null) {
+        copy[i] = item;
+        continue;
+      }
       if (item === undefined && !(i in source)) throw BAIL;
-      copy.push(this.value(item, copy, i));
+      copy[i] = this.value(item, copy, i);
     }
     return copy;
   }

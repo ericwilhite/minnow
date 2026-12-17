@@ -176,8 +176,40 @@ export default tseslint.config(
     rules: { "no-restricted-imports": "off" },
   },
   {
+    // PostgreSQL preserves leading U+FEFF (BOM) as an ordinary character; bare TextDecoder()
+    // defaults to ignoreBOM: false and silently strips it.
+    files: ["packages/core/src/next/**/*.ts"],
+    ignores: [
+      "packages/core/src/next/**/*.test.ts",
+      "packages/core/src/next/**/*.test-support.ts",
+      "packages/core/src/next/**/test-support.ts",
+      "packages/core/src/next/**/space-test-support.ts",
+      "packages/core/src/next/**/retirement-test-support.ts",
+      "packages/core/src/next/**/sim-*.ts",
+      "packages/core/src/next/**/chaos-workload.ts",
+      "packages/core/src/next/testing/**/*.ts",
+    ],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "NewExpression[callee.name='TextDecoder'][arguments.length<2]",
+          message:
+            "Pass { ignoreBOM: true } to TextDecoder so leading U+FEFF is preserved (matching PostgreSQL).",
+        },
+        {
+          selector:
+            "NewExpression[callee.name='TextDecoder'][arguments.length>=2]:not(:has(ObjectExpression > Property[key.name='ignoreBOM'][value.value=true]))",
+          message:
+            "Pass { ignoreBOM: true } to TextDecoder so leading U+FEFF is preserved (matching PostgreSQL).",
+        },
+      ],
+    },
+  },
+  {
     // A key delta's fields stay named (key-delta-layout.test.ts): `#` fields are keyed stores,
     // and past 12 of them a delta can become a dictionary that holds more than it charges.
+    // Keep the TextDecoder BOM selectors here too because flat config replaces rule options.
     files: ["packages/core/src/next/write/key-hash.ts"],
     rules: {
       "no-restricted-syntax": [
@@ -187,6 +219,17 @@ export default tseslint.config(
             "ClassDeclaration[id.name='KeyDelta'] > ClassBody > PropertyDefinition[key.type='PrivateIdentifier']",
           message:
             "KeyDelta's fields are TypeScript-private (`private _x`), not `#`: see its class comment.",
+        },
+        {
+          selector: "NewExpression[callee.name='TextDecoder'][arguments.length<2]",
+          message:
+            "Pass { ignoreBOM: true } to TextDecoder so leading U+FEFF is preserved (matching PostgreSQL).",
+        },
+        {
+          selector:
+            "NewExpression[callee.name='TextDecoder'][arguments.length>=2]:not(:has(ObjectExpression > Property[key.name='ignoreBOM'][value.value=true]))",
+          message:
+            "Pass { ignoreBOM: true } to TextDecoder so leading U+FEFF is preserved (matching PostgreSQL).",
         },
       ],
     },

@@ -1,10 +1,13 @@
 /** MATCH is non-strict: NULL cells do not hide a match in another field. */
 import {
+  compileAsciiFtsQuery,
+  scanAsciiUtf8Cell,
   tokenize,
   termMatches,
   fullTermsMask,
   tokenizeQuery,
   validateFtsQuery,
+  type AsciiFtsQuery,
   type FtsQueryTerm,
 } from "../../full-text.js";
 import { Slice, runToEnd, type SlicedJob } from "../slices.js";
@@ -76,6 +79,8 @@ export class FtsMatchNode implements Compiled {
   readonly #out;
   #termsReady = false;
   #terms: readonly FtsQueryTerm[] = [];
+  #ascii: AsciiFtsQuery | null = null;
+  readonly #maskScratch = new Int32Array(1);
   #prepared = false;
   #failed = false;
   #error: unknown;
@@ -96,6 +101,7 @@ export class FtsMatchNode implements Compiled {
       const query = this.args[0];
       if (!query) throw new TypeError("MATCH requires a query");
       this.#terms = queryTerms(queryText(query.evaluate(batch, selection)));
+      this.#ascii = compileAsciiFtsQuery(this.#terms);
       this.#termsReady = true;
     }
     const inputs = this.args.slice(1).map((arg) => arg.evaluate(batch, selection));
@@ -105,11 +111,31 @@ export class FtsMatchNode implements Compiled {
     const rows = rowsIn(selection),
       count = countIn(selection, batch.length),
       full = fullTermsMask(this.#terms.length);
+    const ascii = this.#ascii;
+    const maskScratch = this.#maskScratch;
+    const hasTerms = this.#terms.length > 0;
     for (let k = 0; k < count; k++) {
       const row = rows[k] ?? 0;
       let any = false,
         mask = 0;
       for (const input of inputs) {
+        if (ascii !== null && input.type.kind === "text") {
+          if (!isValidSlot(input, row)) continue;
+          const data = flatOf(input).data;
+          if (data.layout === "varlen") {
+            const slot = slotIndex(input, row);
+            const start = data.offsets[slot] ?? 0;
+            const end = data.offsets[slot + 1] ?? 0;
+            maskScratch[0] = mask;
+            const cellLen = scanAsciiUtf8Cell(data.bytes, start, end, ascii, null, maskScratch);
+            if (cellLen >= 0) {
+              any = true;
+              mask = maskScratch[0];
+              if (hasTerms && mask === full) break;
+              continue;
+            }
+          }
+        }
         const rendered = ftsValue(input, row);
         if (rendered !== undefined) {
           any = true;
@@ -122,17 +148,16 @@ export class FtsMatchNode implements Compiled {
               if (!query) throw new Error("FTS query term vanished");
               if (!(mask & (1 << term)) && termMatches(token, query)) mask |= 1 << term;
             }
-            if ((t & 63) === 0 && slice.due()) yield;
+            if ((t & 63) === 63 && slice.due()) yield;
           }
-          if (this.#terms.length > 0 && mask === full) break;
+          if (hasTerms && mask === full) break;
         }
-        if (slice.due()) yield;
       }
       if (any) {
         this.#out.validity[row >>> 5] = (this.#out.validity[row >>> 5] ?? 0) | (1 << (row & 31));
-        output.data.values[row] = Number(this.#terms.length > 0 && mask === full);
+        output.data.values[row] = Number(hasTerms && mask === full);
       }
-      if (slice.due()) yield;
+      if ((k & 63) === 63 && slice.due()) yield;
     }
     output.length = batch.length;
     output.validity = this.#out.validity;

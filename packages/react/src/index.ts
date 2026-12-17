@@ -1,4 +1,4 @@
-import { useCallback, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useReducer, useRef, useSyncExternalStore } from "react";
 
 /** The framework-neutral contract implemented by Minnow live and keyed queries. */
 export interface LiveExternalStore<out TSnapshot> {
@@ -34,8 +34,26 @@ interface StatusSnapshot {
 }
 export type SettledLiveSnapshot<TSnapshot> = Exclude<TSnapshot, { readonly status: "loading" }>;
 
+interface BoundStore<TSnapshot> {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => TSnapshot;
+}
+
 const refreshes = new WeakMap<object, Promise<void>>();
 const refreshErrors = new WeakMap<object, unknown>();
+const boundStores = new WeakMap<object, BoundStore<unknown>>();
+
+function bindStore<TSnapshot>(query: LiveExternalStore<TSnapshot>): BoundStore<TSnapshot> {
+  let bound = boundStores.get(query);
+  if (bound === undefined) {
+    bound = {
+      subscribe: (listener: () => void) => query.subscribe(listener),
+      getSnapshot: () => query.getSnapshot(),
+    };
+    boundStores.set(query, bound);
+  }
+  return bound as BoundStore<TSnapshot>;
+}
 
 function refreshOnce(store: RefreshableLiveExternalStore<unknown>): Promise<void> {
   const key = store as object;
@@ -64,28 +82,75 @@ function refreshOnce(store: RefreshableLiveExternalStore<unknown>): Promise<void
   return refresh;
 }
 
-/**
- * Read a Minnow live-query snapshot with React's concurrent-safe external-store primitive.
- * The same snapshot is used for server rendering so the hook needs no browser-only fallback.
- */
-export function useLiveQuery<TSnapshot>(
+function readLiveQuery<TSnapshot>(
   query: LiveExternalStore<TSnapshot>,
-  options: UseLiveQueryOptions = {},
+  suspense: boolean,
+  staleWhileRevalidate: boolean,
 ): TSnapshot {
-  const previous = useRef<TSnapshot | undefined>(undefined);
-  const subscribe = useCallback((listener: () => void) => query.subscribe(listener), [query]);
-  const getSnapshot = useCallback(() => query.getSnapshot(), [query]);
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const previousReady = useRef<TSnapshot | undefined>(undefined);
+  const settledForQuery = useRef<{
+    query: LiveExternalStore<TSnapshot>;
+    snapshot: TSnapshot;
+  } | null>(null);
+  const [, forceErrorRender] = useReducer((count: number) => count + 1, 0);
+  const bound = bindStore(query);
+  const snapshot = useSyncExternalStore(bound.subscribe, bound.getSnapshot, bound.getSnapshot);
   const status = (snapshot as StatusSnapshot | null)?.status;
+  const committedReady = status === "ready" ? snapshot : undefined;
+
+  // Record the last ready snapshot only on commit so abandoned concurrent renders never poison
+  // `staleWhileRevalidate` or mounted-Suspense preservation, and never retain an `"error"` snapshot
+  // as the stale value when switching queries. Clear any cached refresh error once committed in a
+  // settled state, and kick background refreshes for already-mounted Suspense queries from commit
+  // rather than render (avoiding synchronous-store update-during-render warnings and wasted work on
+  // aborted concurrent renders).
+  useEffect(() => {
+    if (committedReady !== undefined) {
+      if (staleWhileRevalidate) {
+        previousReady.current = committedReady;
+      }
+      if (suspense) {
+        settledForQuery.current = { query, snapshot: committedReady };
+      }
+    } else if (!staleWhileRevalidate) {
+      previousReady.current = undefined;
+    }
+  }, [query, suspense, staleWhileRevalidate, committedReady]);
+
+  useEffect(() => {
+    if (status !== "loading") {
+      refreshErrors.delete(query);
+      return;
+    }
+    if (!suspense) return;
+    const mountedReady = settledForQuery.current;
+    if (mountedReady?.query !== query) return;
+    if (refreshErrors.has(query)) {
+      forceErrorRender();
+      return;
+    }
+    const refresh = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
+    if (typeof refresh !== "function") return;
+    let active = true;
+    try {
+      void refreshOnce(query as RefreshableLiveExternalStore<unknown>).catch(() => {
+        if (active && refreshErrors.has(query)) {
+          forceErrorRender();
+        }
+      });
+    } catch (error: unknown) {
+      refreshErrors.set(query, error);
+      forceErrorRender();
+    }
+    return () => {
+      active = false;
+    };
+  }, [query, suspense, status]);
+
   if (status !== "loading") {
-    refreshErrors.delete(query);
-    previous.current = snapshot;
     return snapshot;
   }
-  if (options.staleWhileRevalidate === true && previous.current !== undefined) {
-    return previous.current;
-  }
-  if (options.suspense === true) {
+  if (suspense) {
     if (refreshErrors.has(query)) {
       const error = refreshErrors.get(query);
       const retry = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
@@ -103,6 +168,18 @@ export function useLiveQuery<TSnapshot>(
       // instead of re-suspending in an infinite render loop (e.g. after db.close()/store.close()).
       throw error;
     }
+    // Suspense applies only while the query has never produced a settled ready snapshot: on
+    // reconnect, owner failover, or `store.refresh()`, keep the mounted ready snapshot visible
+    // instead of unmounting content into the fallback. The commit effect above drives the
+    // background `refreshOnce()` and routes any terminal rejection to ErrorBoundary via
+    // `forceErrorRender()`.
+    const mountedReady = settledForQuery.current;
+    if (mountedReady !== null && mountedReady.query === query) {
+      return mountedReady.snapshot;
+    }
+    if (staleWhileRevalidate && previousReady.current !== undefined) {
+      return previousReady.current;
+    }
     const refresh = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
     if (typeof refresh !== "function") {
       throw new TypeError("A suspense live query must provide refresh()");
@@ -111,21 +188,38 @@ export function useLiveQuery<TSnapshot>(
     // eslint-disable-next-line @typescript-eslint/only-throw-error
     throw refreshOnce(query as RefreshableLiveExternalStore<unknown>);
   }
+  if (staleWhileRevalidate && previousReady.current !== undefined) {
+    return previousReady.current;
+  }
   return snapshot;
+}
+
+/**
+ * Read a Minnow live-query snapshot with React's concurrent-safe external-store primitive.
+ * The same snapshot is used for server rendering so the hook needs no browser-only fallback.
+ */
+export function useLiveQuery<TSnapshot>(
+  query: LiveExternalStore<TSnapshot>,
+  options?: UseLiveQueryOptions,
+): TSnapshot {
+  return readLiveQuery(query, options?.suspense === true, options?.staleWhileRevalidate === true);
 }
 
 /** Suspense-first form whose return type excludes the cold `loading` snapshot. */
 export function useSuspenseLiveQuery<TSnapshot extends StatusSnapshot>(
   query: RefreshableLiveExternalStore<TSnapshot>,
-  options: Omit<UseLiveQueryOptions, "suspense"> = {},
+  options?: Omit<UseLiveQueryOptions, "suspense">,
 ): SettledLiveSnapshot<TSnapshot> {
-  return useLiveQuery(query, { ...options, suspense: true }) as SettledLiveSnapshot<TSnapshot>;
+  return readLiveQuery(
+    query,
+    true,
+    options?.staleWhileRevalidate === true,
+  ) as SettledLiveSnapshot<TSnapshot>;
 }
 
-interface SelectionCache<TSnapshot, TSelected> {
-  snapshot: TSnapshot;
-  select: (snapshot: TSnapshot) => TSelected;
-  selected: TSelected;
+interface SelectorCommitState<TSelected> {
+  hasValue: boolean;
+  value: TSelected;
 }
 
 /**
@@ -141,19 +235,55 @@ export function useLiveSelector<TSnapshot, TSelected>(
   options: UseLiveSelectorOptions<TSnapshot, TSelected>,
 ): TSelected {
   const { select, isEqual = Object.is } = options;
-  const cache = useRef<SelectionCache<TSnapshot, TSelected> | undefined>(undefined);
-  const getSelected = useCallback((): TSelected => {
-    const snapshot = query.getSnapshot();
-    const cached = cache.current;
-    if (cached?.snapshot === snapshot && cached.select === select) return cached.selected;
-    const selected = select(snapshot);
-    if (cached !== undefined && isEqual(cached.selected, selected)) {
-      cache.current = { snapshot, select, selected: cached.selected };
-      return cached.selected;
-    }
-    cache.current = { snapshot, select, selected };
-    return selected;
-  }, [query, select, isEqual]);
-  const subscribe = useCallback((listener: () => void) => query.subscribe(listener), [query]);
-  return useSyncExternalStore(subscribe, getSelected, getSelected);
+  const bound = bindStore(query);
+  const instRef = useRef<SelectorCommitState<TSelected> | null>(null);
+  let inst: SelectorCommitState<TSelected>;
+  if (instRef.current === null) {
+    inst = { hasValue: false, value: undefined as TSelected };
+    instRef.current = inst;
+  } else {
+    inst = instRef.current;
+  }
+
+  const getSelected = useMemo((): (() => TSelected) => {
+    let hasMemo = false;
+    let memoizedSnapshot: TSnapshot;
+    let memoizedSelection: TSelected;
+
+    return (): TSelected => {
+      const nextSnapshot = bound.getSnapshot();
+      if (!hasMemo) {
+        const nextSelection = select(nextSnapshot);
+        const resolved =
+          inst.hasValue && isEqual(inst.value, nextSelection) ? inst.value : nextSelection;
+        hasMemo = true;
+        memoizedSnapshot = nextSnapshot;
+        memoizedSelection = resolved;
+        return resolved;
+      }
+
+      if (Object.is(memoizedSnapshot, nextSnapshot)) {
+        return memoizedSelection;
+      }
+
+      const nextSelection = select(nextSnapshot);
+      if (isEqual(memoizedSelection, nextSelection)) {
+        memoizedSnapshot = nextSnapshot;
+        return memoizedSelection;
+      }
+
+      memoizedSnapshot = nextSnapshot;
+      memoizedSelection = nextSelection;
+      return nextSelection;
+    };
+  }, [bound, select, isEqual, inst]);
+
+  const value = useSyncExternalStore(bound.subscribe, getSelected, getSelected);
+
+  useEffect(() => {
+    inst.hasValue = true;
+    inst.value = value;
+  }, [inst, value]);
+
+  return value;
 }

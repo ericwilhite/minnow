@@ -737,7 +737,7 @@ describe("1.0 owner/entries barrel layer", () => {
     expect(rootEntry.MinnowDatabase).toBe(MinnowDatabase);
     expect(rootEntry.MinnowDatabaseClient).toBe(MinnowDatabaseClient);
     expect(rootEntry.DEFAULT_MEMORY_LIMIT_BYTES).toBe(DEFAULT_MEMORY_LIMIT_BYTES);
-    expect(rootEntry.DEFAULT_MEMORY_LIMIT_BYTES).toBe(128 * 1024 * 1024);
+    expect(rootEntry.DEFAULT_MEMORY_LIMIT_BYTES).toBe(256 * 1024 * 1024);
     expect(rootEntry.StoreConflictError).toBe(StoreConflictError);
     expect(rootEntry.MemoryAdmissionError).toBe(MemoryAdmissionError);
     expect(rootEntry.formatTimestamp).toBe(formatTimestamp);

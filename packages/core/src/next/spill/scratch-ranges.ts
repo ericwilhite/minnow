@@ -235,8 +235,12 @@ export class ScratchRanges {
     await this.recycle(id);
     return next;
   }
-  /** Consume the beginning of a tracked run; exact placement only follows an allocated tail. */
-  async take(bytes: number, at: number | null): Promise<number | null> {
+  /**
+   * Consume a run of `bytes` from the free list. When `at !== null`, only an exact match at `at`
+   * (following an allocated tail) is accepted. When `at === null`, any free run (or its aligned
+   * tail) at or above `minOffset` may be reused without splitting a free-list entry.
+   */
+  async take(bytes: number, at: number | null, minOffset = 0): Promise<number | null> {
     let id = this.free.head,
       previous = 0,
       visited = 0;
@@ -246,10 +250,24 @@ export class ScratchRanges {
       for (let i = 0; i < this.count; i++) {
         const offset = this.offset(i),
           length = this.length(i);
-        if ((at === null || at === offset) && length >= bytes) {
+        if (at !== null) {
+          if (at === offset && length >= bytes) {
+            if (length === bytes) await this.#remove(this.free, id, previous, i);
+            else this.pair(i, offset + bytes, length - bytes);
+            return offset;
+          }
+          continue;
+        }
+        if (offset >= minOffset && length >= bytes) {
           if (length === bytes) await this.#remove(this.free, id, previous, i);
           else this.pair(i, offset + bytes, length - bytes);
           return offset;
+        }
+        if (offset < minOffset && length > bytes && offset + length - bytes >= minOffset) {
+          // Take from the end of a straddling free run: preserves alignment and avoids splitting.
+          const tailOffset = offset + length - bytes;
+          this.pair(i, offset, length - bytes);
+          return tailOffset;
         }
       }
       previous = id;

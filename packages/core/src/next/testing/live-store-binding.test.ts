@@ -549,3 +549,60 @@ for (const seed of seedsFor("next-live-store-capture", [8898, 8899]))
     );
     reach.assertReached();
   }, 120000);
+
+it("advances unkeyed live query version while preserving frozen rows reference on no-op dependent write", async () => {
+  const f = await setup();
+  try {
+    const db = new MinnowDatabaseClient(f.client, { ready: Promise.resolve() });
+    await db.execute("CREATE TABLE t(id INT PRIMARY KEY, v INT, hidden INT)");
+    await db.execute("CREATE TABLE other(id INT PRIMARY KEY)");
+    await db.execute("INSERT INTO t VALUES (1, 10, 0), (2, 20, 0)");
+
+    const store = db.liveQuery<{ id: number; v: number }>("SELECT id, v FROM t ORDER BY id");
+    let notifications = 0;
+    const stop = store.subscribe(() => {
+      notifications += 1;
+    });
+    try {
+      await store.refresh();
+      const first = store.getSnapshot();
+      expect(first.status).toBe("ready");
+      if (first.status !== "ready") throw new Error("expected ready snapshot");
+      expect(first.rows).toEqual([
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+      ]);
+
+      // A write to a dependent table column not in the projection leaves rows equal,
+      // yet advances the committed snapshot version while preserving exact rows reference.
+      const beforeNotifications = notifications;
+      await db.execute("UPDATE t SET hidden = hidden + 1 WHERE id = 1");
+      await publicationTurn();
+      await until(() => {
+        const current = store.getSnapshot();
+        return current.status === "ready" && current.version > first.version;
+      });
+      const afterNoOp = store.getSnapshot();
+      expect(afterNoOp.status).toBe("ready");
+      if (afterNoOp.status !== "ready") throw new Error("expected ready snapshot");
+      expect(afterNoOp.version).toBeGreaterThan(first.version);
+      expect(afterNoOp.rows).toBe(first.rows);
+      expect(afterNoOp.reset).toBe(false);
+      expect(afterNoOp.result?.rows()).toEqual(first.rows);
+      expect(notifications).toBeGreaterThan(beforeNotifications);
+
+      // An unrelated table write does not trigger a spurious delivery or snapshot change.
+      const afterNoOpNotifications = notifications;
+      await db.execute("INSERT INTO other VALUES (1)");
+      await publicationTurn();
+      expect(store.getSnapshot()).toBe(afterNoOp);
+      expect(notifications).toBe(afterNoOpNotifications);
+    } finally {
+      stop();
+      await store.close();
+    }
+    expect(store.usedBytes).toBe(0);
+  } finally {
+    await f.close();
+  }
+});

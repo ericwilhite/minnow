@@ -119,6 +119,10 @@ export class PreparationGovernor implements MemoryGovernor {
   get peakBytes(): number {
     return this.governor.peakBytes;
   }
+  /** Bytes currently held in this attempt's preparation credit (available to fund fixed buffers). */
+  get preparationCreditBytes(): number {
+    return this.#credit?.held ?? 0;
+  }
   /** Whether admissions are still preparation admissions (before the reservation). */
   get preparing(): boolean {
     return this.#preparing;

@@ -59,11 +59,11 @@ Pass `{ staleWhileRevalidate: true }` to avoid loading flashes when the user swi
 const snap = useLiveQuery(store, { staleWhileRevalidate: true });
 ```
 
-While the new store is `"loading"`, `snap` keeps showing the previous store's rows until the new result arrives.
+While a store is `"loading"` — whether switching to a new store or reloading — `snap` keeps showing the previous `"ready"` snapshot's rows until the new result arrives (`"error"` snapshots are not retained across switches).
 
 ## `useSuspenseLiveQuery`
 
-Use `useSuspenseLiveQuery` inside a `<Suspense>` boundary when you want React to suspend during the initial `"loading"` state. The returned snapshot is always settled (`"ready"` or `"error"`). If the underlying live store or database is closed (or `refresh()` rejects while the store stays `"loading"`), the hook throws the rejection into the nearest React `ErrorBoundary` instead of suspending indefinitely and starts a background retry so resetting the boundary recovers if a custom store's `refresh()` later succeeds:
+Use `useSuspenseLiveQuery` inside a `<Suspense>` boundary when you want React to suspend only during the initial cold `"loading"` state. Once a store has settled to `"ready"`, subsequent `"loading"` transitions (such as owner failover, reconnect, or `store.refresh()`) keep the mounted `"ready"` rows visible without re-suspending into the fallback. The returned snapshot is always settled (`"ready"` or `"error"`). If the underlying live store or database is closed (or `refresh()` rejects while the store stays `"loading"`), the hook throws the rejection into the nearest React `ErrorBoundary` instead of suspending indefinitely and starts a background retry so resetting the boundary recovers if a custom store's `refresh()` later succeeds:
 
 ```tsx
 import { useSuspenseLiveQuery } from "@minnowdb/react";

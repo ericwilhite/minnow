@@ -7,14 +7,21 @@ Browser tabs have strict memory limits and no graceful OOM handler — if a data
 
 ## One cap: `memoryLimitBytes`
 
-By default, Minnow caps its working memory at **128 MiB** (`134_217_728` bytes). You can raise or lower it when opening the database or booting the worker:
+By default, Minnow caps its working memory at **256 MiB** (`268_435_456` bytes). You can raise or lower it when opening the database or booting the worker:
 
 ```ts
 const db = await MinnowDatabase.open({
   backend,
-  memoryLimitBytes: 64 * 1024 * 1024, // 64 MiB
+  memoryLimitBytes: 128 * 1024 * 1024, // 128 MiB
 });
 ```
+
+<Callout title="Mobile browsers and total JS heap">
+  `memoryLimitBytes` bounds **engine-managed working memory**, not the browser's total JavaScript
+  heap or DOM footprint. On memory-constrained mobile browsers such as iOS Safari, pass a lower cap
+  like `memoryLimitBytes: 128 * 1024 * 1024` (128 MiB) or `64 * 1024 * 1024` (64 MiB) so the tab
+  keeps generous headroom for your application UI.
+</Callout>
 
 Every major consumer in the engine is accounted under this one cap:
 
@@ -29,7 +36,7 @@ Once a query completes and transfers its `Result` to your app, those result buff
 
 When a large `ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, or window function needs more memory than fits in `memoryLimitBytes`, Minnow spills temporary runs to scratch extents on storage and merges them in bounded passes instead of failing.
 
-Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as an extreme cap with very wide rows or a very deep multi-way join tree (e.g. 17+ simultaneous hash joins under the default 128 MiB cap) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
+Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (e.g. 68–101+ simultaneous hash joins under the default 256 MiB cap, or 36–49+ under a 128 MiB cap, depending on projected column widths) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
 
 ## Deletion-mark accounting
 

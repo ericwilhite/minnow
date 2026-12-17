@@ -28,7 +28,7 @@ const EMPTY_I32 = new Int32Array(0),
 
 export class StarLookups {
   readonly #memory: Charged;
-  readonly #buckets: StarBuckets;
+  readonly #buckets: StarBuckets | null;
   #maps: readonly [Int32Array, Int32Array, Int32Array];
   #aGroups: Int32Array;
   #factA: Int32Array;
@@ -41,7 +41,10 @@ export class StarLookups {
   readonly #clock: TaskClock;
   #a = 0;
   #hasNullA = false;
+  #hasNullB = false;
   #hasNullC = false;
+  #dimCounts: [number, number, number] = [0, 0, 0];
+  #dimDone: [boolean, boolean, boolean] = [false, false, false];
   #emitted = 0;
   #cDone = false;
   #factsDone = false;
@@ -74,9 +77,15 @@ export class StarLookups {
         this.#memory.make(Int32Array, bound.domains[1]),
         this.#memory.make(Int32Array, bound.domains[2]),
       ];
-      this.#aGroups = this.#memory.make(Int32Array, bound.a);
-      this.#factA = this.#memory.make(Int32Array, bound.facts);
-      this.#factB = this.#memory.make(Int32Array, bound.facts);
+      if (shape.order === "right-deep") {
+        this.#aGroups = this.#memory.make(Int32Array, bound.a);
+        this.#factA = this.#memory.make(Int32Array, bound.facts);
+        this.#factB = this.#memory.make(Int32Array, bound.facts);
+      } else {
+        this.#aGroups = EMPTY_I32;
+        this.#factA = EMPTY_I32;
+        this.#factB = EMPTY_I32;
+      }
       this.#keys = [
         this.#memory.make(Int32Array, BATCH_ROWS),
         this.#memory.make(Int32Array, BATCH_ROWS),
@@ -120,8 +129,12 @@ export class StarLookups {
           data: { layout: "f64", values: this.#values },
         },
       ];
-      buckets = new StarBuckets(bound.facts, bound.a, bound.b, charge);
-      this.#buckets = buckets;
+      if (shape.order === "right-deep") {
+        buckets = new StarBuckets(bound.facts, bound.a, bound.b, charge);
+        this.#buckets = buckets;
+      } else {
+        this.#buckets = null;
+      }
     } catch (error) {
       buckets?.close();
       this.#memory.close();
@@ -173,12 +186,49 @@ export class StarLookups {
       abort: (reason) => this.abort(reason),
     };
   }
-  dimension(axis: 0 | 2): Operator {
-    const dim = axis === 0 ? this.shape.a : this.shape.c,
+  hasDimensionRows(axis: 0 | 1 | 2): boolean {
+    return this.#dimCounts[axis] > 0;
+  }
+  dimension(axis: 0 | 1 | 2): Operator {
+    const dim = axis === 0 ? this.shape.a : axis === 1 ? this.shape.b : this.shape.c,
       map = this.#maps[axis];
+    if (this.shape.order === "left-deep") {
+      return this.#port(
+        (batch) => {
+          if (
+            this.#dimDone[axis] ||
+            (axis === 0 && !this.#dimDone[1]) ||
+            (axis === 2 && !this.#dimDone[0])
+          )
+            throw new Error("Star dimension outside native source phase");
+          const active = batch.selection?.rows ?? IDENTITY,
+            n = batch.selection?.count ?? batch.length;
+          for (let i = 0; i < n; i++) {
+            const row = active[i] ?? 0,
+              key = this.#code(batch.columns[dim.key], row),
+              group = this.#code(batch.columns[dim.group], row);
+            if (key === null || key < 0 || key >= map.length || map[key] !== 0)
+              throw new Error("Star dimension violated its PK/domain certificate");
+            if (group === null) {
+              if (axis === 0) this.#hasNullA = true;
+              else if (axis === 1) this.#hasNullB = true;
+              else this.#hasNullC = true;
+            }
+            map[key] = group === null ? 1 : group + 2;
+            this.#dimCounts[axis]++;
+          }
+        },
+        () => {
+          this.#dimDone[axis] = true;
+        },
+      );
+    }
     return this.#port(
       (batch) => {
-        if (axis === 2 ? this.#cDone || this.#factsDone : !this.#factsDone || this.#aDone)
+        if (
+          axis === 1 ||
+          (axis === 2 ? this.#cDone || this.#factsDone : !this.#factsDone || this.#aDone)
+        )
           throw new Error("Star dimension outside native source phase");
         const active = batch.selection?.rows ?? IDENTITY,
           n = batch.selection?.count ?? batch.length;
@@ -260,6 +310,7 @@ export class StarLookups {
           const factA = this.#factA;
           const factB = this.#factB;
           const buckets = this.#buckets;
+          if (buckets === null) throw new Error("Missing star buckets");
           for (let row = 0; row < n; row++) {
             const cc = cv[row] ?? 0;
             if (cc < 0 || cc >= cLen)
@@ -302,6 +353,7 @@ export class StarLookups {
             if (flat.data.layout !== "f64") throw new Error("Star SUM lacks float8 payload");
             value = flat.data.values[at] ?? 0;
           }
+          if (this.#buckets === null) throw new Error("Missing star buckets");
           const record = this.#buckets.stage(c - 2, value);
           this.#factA[record] = a;
           this.#factB[record] = b;
@@ -320,17 +372,42 @@ export class StarLookups {
     return this.#start(this.#linkJob()) === "blocked" ? this.ready() : undefined;
   }
   *#linkJob(): SlicedJob<void> {
+    const buckets = this.#buckets;
+    if (buckets === null) throw new Error("Missing star buckets");
     const amap = this.#maps[0];
-    for (let row = 0; row < this.#buckets.rows; row++) {
+    for (let row = 0; row < buckets.rows; row++) {
       const a = (amap[this.#factA[row] ?? 0] ?? 0) - 1;
-      if (a >= 0) this.#buckets.link(row, a, this.#factB[row] ?? 0);
+      if (a >= 0) buckets.link(row, a, this.#factB[row] ?? 0);
       if ((row & 8191) === 8191 && this.#clock.due(YIELD_INTERVAL_MS)) yield;
     }
     this.#linked = true;
   }
-  /** Consume a B prefix completely before the scanner may request another item. */
+  /** Consume a B prefix (right-deep) or stream fact batches directly (left-deep). */
   probe(downstream: Operator): Operator {
     this.#check();
+    if (this.shape.order === "left-deep") {
+      if (this.#bDone) throw new Error("Star probe outside native source phase");
+      return {
+        push: (batch) => {
+          this.#check();
+          return this.#start(this.#probeLeftDeepJob(batch, downstream));
+        },
+        ready: () => this.ready(),
+        finish: () => {
+          this.#check();
+          if (this.#pending !== null) throw new Error("Star probe finished before readiness");
+          this.#bDone = true;
+          return this.replay(downstream);
+        },
+        abort: (reason) => {
+          try {
+            downstream.abort(reason);
+          } finally {
+            this.abort(reason);
+          }
+        },
+      };
+    }
     if (!this.#linked || this.#bDone) throw new Error("Star B outside native source phase");
     return {
       push: (batch) => {
@@ -353,7 +430,184 @@ export class StarLookups {
       },
     };
   }
+  *#probeLeftDeepJob(batch: Batch, downstream: Operator): SlicedJob<void> {
+    if (!this.#dimDone[0] || !this.#dimDone[1] || !this.#dimDone[2])
+      throw new Error("Star facts outside native source phase");
+    const active = batch.selection?.rows ?? IDENTITY,
+      n = batch.selection?.count ?? batch.length,
+      [ak, bk, ck] = this.shape.factKeys,
+      ka = batch.columns[ak],
+      kb = batch.columns[bk],
+      kc = batch.columns[ck];
+    if (
+      ka?.form !== "flat" ||
+      ka.data.layout !== "i32" ||
+      kb?.form !== "flat" ||
+      kb.data.layout !== "i32" ||
+      kc?.form !== "flat" ||
+      kc.data.layout !== "i32"
+    )
+      throw new Error("Star facts lack encoded query IDs");
+    const av = ka.data.values,
+      bv = kb.data.values,
+      cv = kc.data.values,
+      amask = ka.validity,
+      bmask = kb.validity,
+      cmask = kc.validity,
+      [amap, bmap, cmap] = this.#maps,
+      vector = batch.columns[this.shape.factValue];
+    if (av.length < batch.length || bv.length < batch.length || cv.length < batch.length || !vector)
+      throw new Error("Incomplete star fact batch");
+    let payload: Float64Array | null = null,
+      payloadMask: Uint32Array | null = null;
+    if (vector.form === "flat" && vector.data.layout === "f64") {
+      payload = vector.data.values;
+      payloadMask = vector.validity;
+    }
+    const [ao, bo, co] = this.#keys;
+    const values = this.#values;
+    const [am, bm, cm, vm] = this.#validity;
+    const outVecs = this.#outVectors;
+    const aLen = amap.length,
+      bLen = bmap.length,
+      cLen = cmap.length;
+    const noDimNulls = !this.#hasNullA && !this.#hasNullB && !this.#hasNullC;
+    let out = 0,
+      anull = false,
+      bnull = false,
+      cnull = false,
+      vnull = false;
+    const flush = (): PushResult => {
+      for (let axis = 0; axis < 3; axis++) {
+        const index = this.shape.groups[axis],
+          vec = outVecs[axis],
+          validity = this.#validity[axis];
+        if (index === undefined || !vec || !validity) throw new Error("Missing star group output");
+        const nullable = axis === 0 ? anull : axis === 1 ? bnull : cnull;
+        vec.length = out;
+        vec.validity = nullable ? validity : null;
+        this.#columns[index] = vec;
+      }
+      const valVec = outVecs[3];
+      valVec.length = out;
+      valVec.validity = vnull ? vm : null;
+      this.#columns[this.shape.value] = valVec;
+      this.#emitted += out;
+      const pushResult = downstream.push({
+        length: out,
+        columns: this.#columns,
+        selection: null,
+      });
+      out = 0;
+      anull = false;
+      bnull = false;
+      cnull = false;
+      vnull = false;
+      return pushResult;
+    };
+    if (
+      batch.selection === null &&
+      amask === null &&
+      bmask === null &&
+      cmask === null &&
+      payload !== null &&
+      payloadMask === null &&
+      noDimNulls
+    ) {
+      for (let row = 0; row < n; row++) {
+        const cc = cv[row] ?? 0;
+        if (cc < 0 || cc >= cLen) throw new RangeError("Star query ID exceeds its exact domain");
+        const cmv = cmap[cc] ?? 0;
+        if (cmv === 0) continue;
+        const aa = av[row] ?? 0;
+        if (aa < 0 || aa >= aLen) throw new RangeError("Star query ID exceeds its exact domain");
+        const amv = amap[aa] ?? 0;
+        if (amv === 0) continue;
+        const bb = bv[row] ?? 0;
+        if (bb < 0 || bb >= bLen) throw new RangeError("Star query ID exceeds its exact domain");
+        const bmv = bmap[bb] ?? 0;
+        if (bmv === 0) continue;
+        ao[out] = amv - 2;
+        bo[out] = bmv - 2;
+        co[out] = cmv - 2;
+        values[out] = payload[row] ?? 0;
+        out++;
+        if (out === BATCH_ROWS) {
+          if (flush() === "blocked") yield downstream.ready();
+          this.#check();
+        }
+      }
+      if (out > 0) {
+        if (flush() === "blocked") yield downstream.ready();
+        this.#check();
+      }
+      return;
+    }
+    for (const validity of this.#validity) validity.fill(0);
+    for (let i = 0; i < n; i++) {
+      const row = active[i] ?? 0;
+      if (cmask !== null && ((cmask[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+      const cc = cv[row] ?? 0;
+      if (cc < 0 || cc >= cLen) throw new RangeError("Star query ID exceeds its exact domain");
+      const cmv = cmap[cc] ?? 0;
+      if (cmv === 0) continue;
+      if (
+        (amask !== null && ((amask[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) ||
+        (bmask !== null && ((bmask[row >>> 5] ?? 0) & (1 << (row & 31))) === 0)
+      )
+        continue;
+      const aa = av[row] ?? 0,
+        bb = bv[row] ?? 0;
+      if (aa < 0 || aa >= aLen || bb < 0 || bb >= bLen)
+        throw new RangeError("Star query ID exceeds its exact domain");
+      const amv = amap[aa] ?? 0,
+        bmv = bmap[bb] ?? 0;
+      if (amv === 0 || bmv === 0) continue;
+      let val: number | null = null;
+      if (payload !== null) {
+        if (payloadMask === null || ((payloadMask[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0)
+          val = payload[row] ?? 0;
+      } else if (isValidSlot(vector, row)) {
+        const [flat, at] = slotOf(vector, row);
+        if (flat.data.layout !== "f64") throw new Error("Star SUM lacks float8 payload");
+        val = flat.data.values[at] ?? 0;
+      }
+      const ag = amv - 2,
+        bg = bmv - 2,
+        cg = cmv - 2,
+        bit = 1 << (out & 31),
+        word = out >>> 5;
+      ao[out] = Math.max(0, ag);
+      bo[out] = Math.max(0, bg);
+      co[out] = Math.max(0, cg);
+      if (ag < 0) anull = true;
+      else am[word] = (am[word] ?? 0) | bit;
+      if (bg < 0) bnull = true;
+      else bm[word] = (bm[word] ?? 0) | bit;
+      if (cg < 0) cnull = true;
+      else cm[word] = (cm[word] ?? 0) | bit;
+      if (val === null) {
+        values[out] = 0;
+        vnull = true;
+      } else {
+        values[out] = val;
+        vm[word] = (vm[word] ?? 0) | bit;
+      }
+      out++;
+      if (out === BATCH_ROWS) {
+        if (flush() === "blocked") yield downstream.ready();
+        this.#check();
+        for (const validity of this.#validity) validity.fill(0);
+      }
+    }
+    if (out > 0) {
+      if (flush() === "blocked") yield downstream.ready();
+      this.#check();
+    }
+  }
   *#probeJob(batch: Batch, downstream: Operator): SlicedJob<void> {
+    const buckets = this.#buckets;
+    if (buckets === null) throw new Error("Missing star buckets");
     const active = batch.selection?.rows ?? IDENTITY,
       n = batch.selection?.count ?? batch.length,
       dim = this.shape.b,
@@ -365,9 +619,9 @@ export class StarLookups {
         group = this.#code(batch.columns[dim.group], row);
       if (b === null || b < 0 || b >= map.length)
         throw new RangeError("Star B key exceeds its exact domain");
-      this.#buckets.beginB(this.#a, b);
+      buckets.beginB(this.#a, b);
       for (;;) {
-        const step = this.#buckets.read(this.#keys[2], this.#keys[0], this.#keys[1]);
+        const step = buckets.read(this.#keys[2], this.#keys[0], this.#keys[1]);
         if (step.length > 0) {
           this.#output(step.length, group ?? -1);
           this.#emitted += step.length;
@@ -385,13 +639,15 @@ export class StarLookups {
     }
   }
   #output(n: number, bGroup: number): void {
+    const buckets = this.#buckets;
+    if (buckets === null) throw new Error("Missing star buckets");
     const [ao, bo, co] = this.#keys;
     const aGroups = this.#aGroups;
-    const groupCodes = this.#buckets.groupCodes;
-    const bucketValues = this.#buckets.values;
+    const groupCodes = buckets.groupCodes;
+    const bucketValues = buckets.values;
     const values = this.#values;
     const outVecs = this.#outVectors;
-    if (!this.#hasNullA && !this.#hasNullC && bGroup >= 0 && !this.#buckets.hasNullValues) {
+    if (!this.#hasNullA && !this.#hasNullC && bGroup >= 0 && !buckets.hasNullValues) {
       bo.fill(bGroup, 0, n);
       for (let i = 0; i < n; i++) {
         const record = co[i] ?? 0;
@@ -435,7 +691,7 @@ export class StarLookups {
       if (c < 0) cnull = true;
       else cm[word] = (cm[word] ?? 0) | bit;
       values[i] = bucketValues[record] ?? 0;
-      if (this.#buckets.isNull(record)) vnull = true;
+      if (buckets.isNull(record)) vnull = true;
       else vm[word] = (vm[word] ?? 0) | bit;
     }
     for (let axis = 0; axis < 3; axis++) {
@@ -544,7 +800,7 @@ export class StarLookups {
     if (this.#closed) return;
     this.#closed = true;
     this.#columns.length = 0;
-    this.#buckets.close();
+    this.#buckets?.close();
     this.#maps = [EMPTY_I32, EMPTY_I32, EMPTY_I32];
     this.#aGroups = EMPTY_I32;
     this.#factA = EMPTY_I32;

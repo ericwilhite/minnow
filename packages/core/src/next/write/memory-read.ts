@@ -17,6 +17,7 @@ import {
   type ChunkOutput,
   type ChunkResult,
   type MemoryChunkStep,
+  type MemoryOutputLayout,
   type MemoryReadContext,
   type MemoryReadHint,
   type MemoryReadRequest,
@@ -419,6 +420,79 @@ function* wait<T>(value: MaybePromise<T>): Generator<Promise<unknown>, T, unknow
 const RESIDENT_RUN_ROWS = 256;
 const RESIDENT_RUN_BYTES = 256 * 1024;
 
+/** Shared frozen hint token (ownership is validated via `MemoryReads.#hints`). */
+const HINT_TOKEN: Readonly<Record<string, never>> = Object.freeze({});
+
+/** Precomputed frozen output layouts and per-row fixed byte widths by physical layout. */
+const LAYOUT_SAMPLES: readonly PhysicalType[] = [
+  { kind: "bool" },
+  { kind: "int32", bits: 32 },
+  { kind: "float32" },
+  { kind: "float64" },
+  { kind: "int64" },
+  { kind: "uuid" },
+  { kind: "interval" },
+  { kind: "text" },
+  { kind: "decimal", precision: 18, scale: 2 },
+];
+const FROZEN_LAYOUTS = new Map<string, MemoryOutputLayout>();
+const FIXED_ROW_BYTES = new Map<string, number>();
+for (const sample of LAYOUT_SAMPLES) {
+  const layout = layoutOf(sample);
+  const shape = Object.freeze(memoryOutputLayout(sample));
+  FROZEN_LAYOUTS.set(layout, shape);
+  FIXED_ROW_BYTES.set(layout, memoryOutputBytes(shape, 1, 0) - 4 - (layout === "varlen" ? 4 : 0));
+}
+
+function frozenLayoutOf(type: PhysicalType): MemoryOutputLayout {
+  return FROZEN_LAYOUTS.get(layoutOf(type)) ?? Object.freeze(memoryOutputLayout(type));
+}
+
+function fixedRowBytesOf(type: PhysicalType): number {
+  const layout = layoutOf(type);
+  return (
+    FIXED_ROW_BYTES.get(layout) ??
+    memoryOutputBytes(memoryOutputLayout(type), 1, 0) - 4 - (layout === "varlen" ? 4 : 0)
+  );
+}
+
+function buildRequiredNeed(
+  columnId: number,
+  flat: FlatVector,
+  source: FlatVector,
+  slot: number,
+  start: number,
+  written: number,
+  nextBytes: number,
+): MemoryOutputNeed {
+  const shape = memoryRowLayout(source, slot);
+  // Preserve lanes already used by the completed prefix as well as the next row.
+  const target = flat.data;
+  const preparedInteger =
+    target.layout === "int64"
+      ? target.values.repr
+      : target.layout === "interval"
+        ? target.micros.repr
+        : target.layout === "decimal" && target.coefficients.repr !== "wide"
+          ? target.coefficients.repr
+          : null;
+  const ranks = { safe: 0, int64: 1, int128: 2 };
+  const integer =
+    shape.integer !== null &&
+    preparedInteger !== null &&
+    ranks[preparedInteger] > ranks[shape.integer]
+      ? preparedInteger
+      : shape.integer;
+  const merged = {
+    ...shape,
+    integer,
+    validity: shape.validity || flat.validity !== null,
+    scales: shape.scales || (target.layout === "decimal" && target.scales !== null),
+    specials: shape.specials || (target.layout === "decimal" && target.specials !== null),
+  };
+  return memoryNeed(columnId, start + written, written + 1, merged, nextBytes);
+}
+
 function* pause(check: () => void): Generator<Promise<unknown>, void, unknown> {
   check();
   if (taskClock.due()) {
@@ -427,18 +501,244 @@ function* pause(check: () => void): Generator<Promise<unknown>, void, unknown> {
   }
 }
 
+interface ChunkHandoff {
+  readonly kind: "handoff";
+  readonly written: number;
+  readonly bytes: number;
+  readonly yieldFirst: boolean;
+  readonly required: MemoryOutputNeed | undefined;
+}
+
+type ChunkSyncOutcome = { readonly kind: "done"; readonly result: ChunkResult } | ChunkHandoff;
+
 /** Segment-owned token validation holds descriptors only, never producer payloads. */
 export class MemoryReads {
   #hints = new WeakSet<MemoryReadHint>();
+  #lastHint: MemoryReadHint | null = null;
   constructor(readonly source: MemoryReadSource) {}
   /** Ending the explicit lease invalidates its lower-cost hints. */
   invalidateHints(): void {
     this.#hints = new WeakSet();
+    this.#lastHint = null;
+  }
+
+  #checkContext(context: MemoryReadContext): void {
+    context.signal.throwIfAborted();
+    const memo = context.readers;
+    // The memo reads under its own signal (`MemoryReadContext.readers`), and keeps what it reads.
+    if (memo !== undefined && context.signal !== memo.signal)
+      throw new TypeError("A memo read must use its memo's signal");
+    if (memo !== undefined && context.once === true)
+      throw new TypeError("A one-pass read cannot keep readers in a memo");
   }
 
   hint(request: MemoryReadRequest, context: MemoryReadContext): MaybePromise<MemoryReadHint> {
     this.#validate(request);
+    this.#checkContext(context);
+    if (!context.budget.allocate(1024)) throw new PageBudgetError(1024);
+    try {
+      const fast = this.#hintSync(request, context);
+      if (fast !== null) return fast;
+    } finally {
+      context.budget.free(1024);
+    }
     return this.#during(context, (ctx, check) => this.#hint(request, ctx, check));
+  }
+
+  /**
+   * Synchronous resident fast path for `hint`: avoids allocating a per-call `AbortController`,
+   * snapshot watch, `SpaceReader` wrapper, generator, and `Object.freeze` transitions when every
+   * requested column is currently resident (or schema-missing) and the task clock is not due.
+   * Returns `null` when any column is published or `taskClock.due()`, delegating to `#during`.
+   */
+  #hintSync(input: MemoryReadRequest, context: MemoryReadContext): MemoryReadHint | null {
+    if (taskClock.due()) return null;
+    const rows = Math.min(
+      input.maxRows,
+      this.source.rowCount - input.chunk * MEMORY_CHUNK_ROWS - input.startRow,
+      MEMORY_CHUNK_ROWS - input.startRow,
+    );
+    const retained = this.source.retained?.(input.chunk) === true;
+    const colCount = input.columns.length;
+    const charge = (retained ? 4096 : WORK) + rows * 8 + 256 + colCount * 256;
+    if (!context.budget.allocate(charge)) throw new PageBudgetError(charge);
+    try {
+      const cols = input.columns.slice();
+      const request: MemoryReadRequest = {
+        columns: cols,
+        chunk: input.chunk,
+        startRow: input.startRow,
+        maxRows: input.maxRows,
+        targetBytes: input.targetBytes,
+      };
+      const colShapes = new Array<MemoryOutputLayout>(colCount);
+      let colIsVarlen: Uint8Array | null = null;
+      let colVarlenBytes: Float64Array | null = null;
+      let colVectors: Array<FlatVector | null> | null = null;
+      let colMissing: Array<FlatVector | null> | null = null;
+      const seenSet: Set<number> | null = colCount > 8 ? new Set<number>() : null;
+      let allFastVarlen = true;
+      let totalFastVarlen = 0;
+      let rowBytes = 0;
+      let offsetBytes = 0;
+      for (let c = 0; c < colCount; c++) {
+        const id = cols[c];
+        if (id === undefined) throw new RangeError("Invalid memory read columns");
+        if (seenSet !== null) {
+          if (seenSet.has(id)) throw new RangeError("Invalid memory read columns");
+          seenSet.add(id);
+        } else {
+          for (let j = 0; j < c; j++) {
+            if (cols[j] === id) throw new RangeError("Invalid memory read columns");
+          }
+        }
+        const type = this.source.column(id)?.type;
+        if (type === undefined) throw new RangeError("Invalid memory read columns");
+        const layout = layoutOf(type);
+        const isVarlen = layout === "varlen";
+        colShapes[c] = frozenLayoutOf(type);
+        rowBytes += fixedRowBytesOf(type);
+        const missing = this.source.missing?.(id) ?? null;
+        const vector = missing !== null ? null : this.source.resident(id, input.chunk);
+        if (missing === null && vector === null) return null;
+        if (isVarlen) {
+          offsetBytes += 4;
+          if (
+            colIsVarlen === null ||
+            colVarlenBytes === null ||
+            colVectors === null ||
+            colMissing === null
+          ) {
+            colIsVarlen = new Uint8Array(colCount);
+            colVarlenBytes = new Float64Array(colCount);
+            colVectors = new Array<FlatVector | null>(colCount).fill(null);
+            colMissing = new Array<FlatVector | null>(colCount).fill(null);
+          }
+          colIsVarlen[c] = 1;
+          colMissing[c] = missing;
+          colVectors[c] = vector;
+          if (missing !== null) {
+            const bytes = memoryValueBytes(missing, 0) * rows;
+            colVarlenBytes[c] = bytes;
+            totalFastVarlen += bytes;
+          } else if (
+            vector !== null &&
+            vector.validity === null &&
+            vector.data.layout === "varlen"
+          ) {
+            const sOff = vector.data.offsets;
+            const bytes = (sOff[input.startRow + rows] ?? 0) - (sOff[input.startRow] ?? 0);
+            colVarlenBytes[c] = bytes;
+            totalFastVarlen += bytes;
+          } else {
+            allFastVarlen = false;
+          }
+        }
+      }
+      let count = 0;
+      let outputBytes = 0;
+      let exactColumnTotals = false;
+      const fullFastBytes = allFastVarlen
+        ? totalFastVarlen + rows * rowBytes + offsetBytes + colCount * ((rows + 31) >>> 5) * 4
+        : Infinity;
+      if (
+        allFastVarlen &&
+        Number.isSafeInteger(fullFastBytes) &&
+        (rows <= 1 || fullFastBytes <= input.targetBytes)
+      ) {
+        count = rows;
+        outputBytes = fullFastBytes;
+        exactColumnTotals = true;
+      } else {
+        const widths = colIsVarlen !== null ? new Float64Array(rows) : null;
+        if (
+          colIsVarlen !== null &&
+          colVarlenBytes !== null &&
+          colVectors !== null &&
+          colMissing !== null &&
+          widths !== null
+        ) {
+          for (let c = 0; c < colCount; c++) {
+            if (colIsVarlen[c] === 0) continue;
+            let colSum = 0;
+            const missing = colMissing[c];
+            if (missing !== null && missing !== undefined) {
+              const bytes = memoryValueBytes(missing, 0);
+              for (let r = 0; r < rows; r++) widths[r] = (widths[r] ?? 0) + bytes;
+              colSum = bytes * rows;
+            } else {
+              const vector = colVectors[c];
+              if (vector === null || vector === undefined) return null;
+              for (let r = 0; r < rows; r++) {
+                const b = memoryValueBytes(vector, input.startRow + r);
+                widths[r] = (widths[r] ?? 0) + b;
+                colSum += b;
+              }
+            }
+            colVarlenBytes[c] = colSum;
+          }
+        }
+        let payload = 0;
+        for (let n = 1; n <= rows; n++) {
+          if (widths !== null) payload += widths[n - 1] ?? 0;
+          const bytes = payload + n * rowBytes + offsetBytes + colCount * ((n + 31) >>> 5) * 4;
+          if (!Number.isSafeInteger(bytes))
+            throw new RangeError("Memory read size exceeds safe accounting units");
+          if (n > 1 && bytes > input.targetBytes) break;
+          count = n;
+          outputBytes = bytes;
+          if (bytes > input.targetBytes) break;
+        }
+        exactColumnTotals = count === rows;
+      }
+      const outputs = new Array<MemoryOutputNeed>(colCount);
+      for (let c = 0; c < colCount; c++) {
+        const id = cols[c];
+        const shape = colShapes[c];
+        if (id === undefined || shape === undefined) throw new RangeError("Missing memory column");
+        let bytes = 0;
+        if (
+          colIsVarlen !== null &&
+          colVarlenBytes !== null &&
+          colVectors !== null &&
+          colMissing !== null &&
+          colIsVarlen[c] === 1
+        ) {
+          if (exactColumnTotals) {
+            bytes = colVarlenBytes[c] ?? 0;
+          } else {
+            const missing = colMissing[c];
+            if (missing !== null && missing !== undefined) {
+              bytes = memoryValueBytes(missing, 0) * count;
+            } else {
+              const vector = colVectors[c];
+              if (vector === null || vector === undefined) return null;
+              for (let r = 0; r < count; r++) bytes += memoryValueBytes(vector, input.startRow + r);
+            }
+          }
+        }
+        outputs[c] = memoryNeed(id, input.startRow, count, shape, bytes);
+      }
+      context.signal.throwIfAborted();
+      this.source.check();
+      const hint: MemoryReadHint = {
+        request,
+        rowCount: count,
+        outputs,
+        outputBytes,
+        residentBytes: retained ? 0 : MEMORY_READ_RESIDENT_BYTES,
+        scratchBytes:
+          1024 + (retained ? 4096 : WORK + DECODER_SCRATCH) + rows * 8 + 256 + colCount * 256,
+        ioBytes: retained ? 0 : MAX_READ_BYTES,
+        oversized: outputBytes > input.targetBytes,
+        token: HINT_TOKEN,
+      };
+      this.#hints.add(hint);
+      this.#lastHint = hint;
+      return hint;
+    } finally {
+      context.budget.free(charge);
+    }
   }
   /** One-row sizing of a run of rows from the memtable's summaries (`MemorySegment.readSummary`). */
   summary(
@@ -472,7 +772,79 @@ export class MemoryReads {
   ): MaybePromise<readonly ChunkResult[] | null> {
     if (request.maxRows !== 1) throw new RangeError("A row read reads one row");
     this.#validate(request);
+    this.#checkContext(context);
+    if (!context.budget.allocate(1024)) throw new PageBudgetError(1024);
+    let fellBack = false;
+    try {
+      const hint = this.#hintSync(request, context);
+      if (hint === null) {
+        fellBack = true;
+      } else if (hint.rowCount === 0) {
+        return null;
+      } else {
+        const out = prepare(hint.outputs);
+        const cols = hint.request.columns;
+        const results = new Array<ChunkResult>(cols.length);
+        for (let c = 0; c < cols.length; c++) {
+          const columnId = cols[c];
+          const target = out[c];
+          if (columnId === undefined || target === undefined)
+            throw new RangeError("Missing row output");
+          const step = this.#chunkSync(columnId, target, hint, context);
+          if (step.kind === "done") {
+            results[c] = step.result;
+          } else {
+            // Rare: published or clock due mid-row — finish remaining columns through `#during`.
+            fellBack = true;
+            const startCol = c;
+            const handoff = step;
+            context.budget.free(1024);
+            return this.#during(context, (ctx, check) =>
+              this.#rowResume(hint, out, results, startCol, handoff, ctx, check),
+            );
+          }
+        }
+        return results;
+      }
+    } finally {
+      if (!fellBack) context.budget.free(1024);
+    }
+    // `fellBack === true` only when `#hintSync` returned `null` (1024 was not freed yet).
+    context.budget.free(1024);
     return this.#during(context, (ctx, check) => this.#row(request, ctx, check, prepare));
+  }
+
+  *#rowResume(
+    hint: MemoryReadHint,
+    out: readonly ChunkOutput[],
+    results: ChunkResult[],
+    startCol: number,
+    firstHandoff: ChunkHandoff,
+    context: RoutedRead,
+    check: () => void,
+  ): Generator<Promise<unknown>, readonly ChunkResult[] | null, unknown> {
+    const cols = hint.request.columns;
+    for (let c = startCol; c < cols.length; c++) {
+      const columnId = cols[c];
+      const target = out[c];
+      if (columnId === undefined || target === undefined)
+        throw new RangeError("Missing row output");
+      results[c] =
+        c === startCol
+          ? yield* this.#chunk(
+              columnId,
+              target,
+              hint,
+              context,
+              check,
+              firstHandoff.written,
+              firstHandoff.bytes,
+              firstHandoff.yieldFirst,
+              firstHandoff.required,
+            )
+          : yield* this.#chunk(columnId, target, hint, context, check);
+    }
+    return results;
   }
 
   *#row(
@@ -504,14 +876,144 @@ export class MemoryReads {
     const hint = step.hint,
       request = hint.request;
     if (
-      !this.#hints.has(hint) ||
-      !Object.isFrozen(hint.token) ||
+      (hint !== this.#lastHint && !this.#hints.has(hint)) ||
+      (hint.token !== HINT_TOKEN && !Object.isFrozen(hint.token)) ||
       request.chunk !== chunk ||
       request.startRow !== start ||
       !request.columns.includes(columnId)
     )
       throw new TypeError("Memory read hint does not name this segment, column and interval");
-    return this.#during(step.context, (ctx, check) => this.#chunk(columnId, out, hint, ctx, check));
+    const context = step.context;
+    this.#checkContext(context);
+    if (!context.budget.allocate(1024)) throw new PageBudgetError(1024);
+    let outcome: ChunkSyncOutcome;
+    try {
+      outcome = this.#chunkSync(columnId, out, hint, context);
+    } finally {
+      context.budget.free(1024);
+    }
+    if (outcome.kind === "done") return outcome.result;
+    return this.#during(context, (ctx, check) =>
+      this.#chunk(
+        columnId,
+        out,
+        hint,
+        ctx,
+        check,
+        outcome.written,
+        outcome.bytes,
+        outcome.yieldFirst,
+        outcome.required,
+      ),
+    );
+  }
+
+  /**
+   * Synchronous resident fast path for `chunk`: copies resident runs directly without creating
+   * an `AbortController`, snapshot watch, `SpaceReader` wrapper, or generator. Checks
+   * `context.signal.throwIfAborted()`, `this.source.check()`, and `taskClock.due()` on every
+   * `RESIDENT_RUN_ROWS` / `RESIDENT_RUN_BYTES` boundary; hands off cleanly to `#during` if the
+   * segment publishes or the task clock becomes due.
+   */
+  #chunkSync(
+    columnId: number,
+    out: ChunkOutput,
+    hint: MemoryReadHint,
+    context: MemoryReadContext,
+  ): ChunkSyncOutcome {
+    const r = hint.request;
+    const first = r.chunk * MEMORY_CHUNK_ROWS;
+    const start = r.startRow;
+    const length = Math.min(MEMORY_CHUNK_ROWS, this.source.rowCount - first);
+    const type = this.source.column(columnId)?.type;
+    if (type === undefined) throw new RangeError("Missing memory column");
+    const retained = this.source.retained?.(r.chunk) === true;
+    const work = retained ? 4096 : WORK;
+    if (!context.budget.allocate(work)) throw new PageBudgetError(work);
+    try {
+      out.flat.length = 0;
+      let written = 0;
+      let bytes = 0;
+      let required: MemoryOutputNeed | undefined;
+      const rowCount = hint.rowCount;
+      for (let full = false; written < rowCount && !full;) {
+        context.signal.throwIfAborted();
+        this.source.check();
+        if (taskClock.due()) {
+          return { kind: "handoff", written, bytes, yieldFirst: true, required: undefined };
+        }
+        const missing = this.source.missing?.(columnId) ?? null;
+        const vector = missing ?? this.source.resident(columnId, r.chunk);
+        if (vector === null) {
+          return { kind: "handoff", written, bytes, yieldFirst: false, required: undefined };
+        }
+        const runStart = written;
+        const end = Math.min(rowCount, written + RESIDENT_RUN_ROWS);
+        const until = bytes + RESIDENT_RUN_BYTES;
+        if (missing === null) {
+          const copied = copyMemoryRun(
+            vector,
+            start + written,
+            out.flat,
+            out.codes,
+            written,
+            end - written,
+            bytes,
+            until,
+          );
+          if (copied >= 0) {
+            bytes = copied;
+            written = end;
+            continue;
+          }
+        }
+        for (; written < end && bytes < until; written++) {
+          const slot = missing === null ? start + written : 0;
+          const size = memoryValueBytes(vector, slot);
+          if (written !== runStart && size > RESIDENT_RUN_BYTES) break;
+          const nextBytes = bytes + size;
+          if (
+            out.codes.length <= written ||
+            !acceptsMemoryRow(out.flat, vector, slot, written, nextBytes)
+          ) {
+            required = buildRequiredNeed(
+              columnId,
+              out.flat,
+              vector,
+              slot,
+              start,
+              written,
+              nextBytes,
+            );
+            full = true;
+            break;
+          }
+          bytes = nextBytes;
+          copyMemoryRow(vector, slot, out.flat, written);
+          out.codes[written] = written;
+        }
+      }
+      context.signal.throwIfAborted();
+      this.source.check();
+      if (taskClock.due()) {
+        return { kind: "handoff", written, bytes, yieldFirst: true, required };
+      }
+      out.flat.length = written;
+      const complete = start + written === length;
+      return {
+        kind: "done",
+        result: {
+          vector: out.flat,
+          firstRow: start,
+          rowCount: written,
+          complete,
+          reason: required !== undefined ? "need" : complete ? null : "full",
+          ...(required === undefined ? {} : { need: required }),
+        },
+      };
+    } finally {
+      context.budget.free(work);
+    }
   }
 
   #validate(r: MemoryReadRequest): void {
@@ -1146,6 +1648,7 @@ export class MemoryReads {
         token: Object.freeze({}),
       });
       this.#hints.add(hint);
+      this.#lastHint = hint;
       return hint;
     } finally {
       context.budget.free(charge);
@@ -1158,6 +1661,10 @@ export class MemoryReads {
     hint: MemoryReadHint,
     context: RoutedRead,
     check: () => void,
+    initialWritten = 0,
+    initialBytes = 0,
+    yieldFirst = false,
+    initialRequired?: MemoryOutputNeed,
   ): Generator<Promise<unknown>, ChunkResult, unknown> {
     const r = hint.request,
       first = r.chunk * MEMORY_CHUNK_ROWS,
@@ -1170,10 +1677,10 @@ export class MemoryReads {
     const work = retained ? 4096 : WORK;
     if (!context.budget.allocate(work)) throw new PageBudgetError(work);
     try {
-      out.flat.length = 0;
-      let written = 0,
-        bytes = 0,
-        required: MemoryOutputNeed | undefined;
+      if (initialWritten === 0) out.flat.length = 0;
+      let written = initialWritten,
+        bytes = initialBytes,
+        required: MemoryOutputNeed | undefined = initialRequired;
       const accept = (
         source: FlatVector,
         row: number,
@@ -1184,79 +1691,69 @@ export class MemoryReads {
           out.codes.length <= written ||
           !acceptsMemoryRow(out.flat, source, row, written, nextBytes)
         ) {
-          const shape = memoryRowLayout(source, row);
-          // Preserve lanes already used by the completed prefix as well as the next row.
-          const target = out.flat.data;
-          const preparedInteger =
-            target.layout === "int64"
-              ? target.values.repr
-              : target.layout === "interval"
-                ? target.micros.repr
-                : target.layout === "decimal" && target.coefficients.repr !== "wide"
-                  ? target.coefficients.repr
-                  : null;
-          const ranks = { safe: 0, int64: 1, int128: 2 };
-          const integer =
-            shape.integer !== null &&
-            preparedInteger !== null &&
-            ranks[preparedInteger] > ranks[shape.integer]
-              ? preparedInteger
-              : shape.integer;
-          const merged = {
-            ...shape,
-            integer,
-            validity: shape.validity || out.flat.validity !== null,
-            scales: shape.scales || (target.layout === "decimal" && target.scales !== null),
-            specials: shape.specials || (target.layout === "decimal" && target.specials !== null),
-          };
-          required = memoryNeed(columnId, start + written, written + 1, merged, nextBytes);
+          required = buildRequiredNeed(columnId, out.flat, source, row, start, written, nextBytes);
           return false;
         }
         bytes = nextBytes;
         return true;
       };
       let published = false;
-      // Resident rows in runs between checkpoints (`RESIDENT_RUN_ROWS`): each run reads the
-      // resident vector once, after its checkpoint, and copies its rows in one straight loop.
-      // Capacity and layout are still accepted row by row.
-      for (let full = false; written < hint.rowCount && !full;) {
-        yield* pause(check);
-        const missing = this.source.missing?.(columnId) ?? null;
-        const vector = missing ?? this.source.resident(columnId, r.chunk);
-        if (vector === null) {
-          published = true;
-          break;
-        }
-        const runStart = written,
-          end = Math.min(hint.rowCount, written + RESIDENT_RUN_ROWS),
-          until = bytes + RESIDENT_RUN_BYTES;
-        if (missing === null) {
-          const copied = copyMemoryRun(
-            vector,
-            start + written,
-            out.flat,
-            out.codes,
-            written,
-            end - written,
-            bytes,
-            until,
-          );
-          if (copied >= 0) {
-            bytes = copied;
-            written = end;
-            continue;
+      let pendingYield = yieldFirst;
+      let yieldedFinal = false;
+      if (pendingYield && (required !== undefined || written >= hint.rowCount)) {
+        pendingYield = false;
+        yieldedFinal = true;
+        yield yieldTask();
+        check();
+      } else {
+        // Resident rows in runs between checkpoints (`RESIDENT_RUN_ROWS`): each run reads the
+        // resident vector once, after its checkpoint, and copies its rows in one straight loop.
+        // Capacity and layout are still accepted row by row.
+        for (let full = false; written < hint.rowCount && !full;) {
+          if (pendingYield) {
+            pendingYield = false;
+            yield yieldTask();
+            check();
+          } else {
+            yield* pause(check);
           }
-        }
-        for (; written < end && bytes < until; written++) {
-          const slot = missing === null ? start + written : 0;
-          const size = memoryValueBytes(vector, slot);
-          if (written !== runStart && size > RESIDENT_RUN_BYTES) break;
-          if (!accept(vector, slot, size)) {
-            full = true;
+          const missing = this.source.missing?.(columnId) ?? null;
+          const vector = missing ?? this.source.resident(columnId, r.chunk);
+          if (vector === null) {
+            published = true;
             break;
           }
-          copyMemoryRow(vector, slot, out.flat, written);
-          out.codes[written] = written;
+          const runStart = written,
+            end = Math.min(hint.rowCount, written + RESIDENT_RUN_ROWS),
+            until = bytes + RESIDENT_RUN_BYTES;
+          if (missing === null) {
+            const copied = copyMemoryRun(
+              vector,
+              start + written,
+              out.flat,
+              out.codes,
+              written,
+              end - written,
+              bytes,
+              until,
+            );
+            if (copied >= 0) {
+              bytes = copied;
+              written = end;
+              continue;
+            }
+          }
+          for (; written < end && bytes < until; written++) {
+            const slot = missing === null ? start + written : 0;
+            const size = memoryValueBytes(vector, slot);
+            if (written !== runStart && size > RESIDENT_RUN_BYTES) break;
+            if (!accept(vector, slot, size)) {
+              full = true;
+              break;
+            }
+            copyMemoryRow(vector, slot, out.flat, written);
+            out.codes[written] = written;
+          }
         }
       }
       if (published) {
@@ -1346,7 +1843,7 @@ export class MemoryReads {
         });
       }
       if (published) check();
-      else yield* pause(check);
+      else if (!yieldedFinal) yield* pause(check);
       out.flat.length = written;
       const complete = start + written === length;
       return {

@@ -27,6 +27,7 @@
  * one fsync each) and never views (structured clone would copy the whole underlying buffer).
  */
 import { DURABLE_FORMATS, DurableFormatError } from "../durable-format.js";
+import { SpaceFailedError } from "../storage-errors.js";
 import { isLegacyIndexedDb, LegacyDataError, refuseLegacyIndexedDb } from "./legacy-data.js";
 import { StoreQuotaError } from "./contract.js";
 
@@ -164,11 +165,56 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
       );
     };
   });
+  let closed = false;
+  let connectionLost: Error | null = null;
+  const markLost = (error: unknown, fallbackMessage: string): Error => {
+    connectionLost ??= error instanceof Error ? error : new Error(fallbackMessage);
+    if (!closed) {
+      closed = true;
+      database.onclose = null;
+      database.onversionchange = null;
+      try {
+        database.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    return connectionLost;
+  };
+  const isConnectionLostError = (error: unknown): boolean => {
+    const name = errorName(error);
+    return name === "InvalidStateError" || name === "UnknownError";
+  };
+  database.onversionchange = () => {
+    markLost(null, `IndexedDB ${name} connection closed by versionchange`);
+  };
+  database.onclose = () => {
+    if (!closed) {
+      markLost(null, `IndexedDB ${name} connection closed unexpectedly`);
+    }
+  };
   return {
     transaction(stores, mode, durability, body) {
+      if (connectionLost !== null) {
+        return Promise.reject(new SpaceFailedError(connectionLost));
+      }
       return new Promise<void>((resolve, reject) => {
         let failure: Error | null = null;
-        const tx = database.transaction([...stores], mode, { durability });
+        let tx: IDBTransaction;
+        try {
+          tx = database.transaction([...stores], mode, { durability });
+        } catch (error) {
+          if (!closed && isConnectionLostError(error)) {
+            reject(
+              new SpaceFailedError(
+                markLost(error, `IndexedDB ${name} connection lost (${errorName(error)})`),
+              ),
+            );
+            return;
+          }
+          reject(error instanceof Error ? error : new Error(String(error)));
+          return;
+        }
         const fail = (error: unknown) => {
           failure ??= error instanceof Error ? error : new Error(String(error));
           try {
@@ -192,11 +238,22 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
         };
         tx.onabort = () => {
           const cause = failure ?? tx.error;
-          reject(
-            errorName(cause) === "QuotaExceededError"
-              ? new StoreQuotaError(`IndexedDB refused space (${errorName(cause)})`)
-              : (cause ?? new Error("IndexedDB transaction aborted")),
-          );
+          if (errorName(cause) === "QuotaExceededError") {
+            reject(new StoreQuotaError(`IndexedDB refused space (${errorName(cause)})`));
+            return;
+          }
+          if (
+            connectionLost !== null ||
+            (!closed && failure === null && isConnectionLostError(cause))
+          ) {
+            reject(
+              new SpaceFailedError(
+                markLost(cause, `IndexedDB ${name} connection lost during transaction`),
+              ),
+            );
+            return;
+          }
+          reject(cause ?? new Error("IndexedDB transaction aborted"));
         };
         const wrap = (name: string): IdbStoreLike => {
           const store = tx.objectStore(name);
@@ -241,6 +298,9 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
       });
     },
     close() {
+      closed = true;
+      database.onclose = null;
+      database.onversionchange = null;
       database.close();
     },
   };

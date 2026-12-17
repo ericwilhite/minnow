@@ -19,6 +19,7 @@ export interface StarLookupDimension {
   readonly book: number;
 }
 export interface StarLookupShape {
+  readonly order: "right-deep" | "left-deep";
   readonly fact: Scan;
   readonly a: StarLookupDimension;
   readonly b: StarLookupDimension;
@@ -64,20 +65,42 @@ export function starLookupShape(shape: StarDictionaryShape): StarLookupShape | n
     last = strip(aggregate.input);
   if (aggregate.groupBy.length !== 3 || aggregate.aggregates.length !== 2 || last.op !== "join")
     return null;
-  const middle = strip(last.right);
-  if (middle.op !== "join") return null;
-  const first = strip(middle.right);
-  if (first.op !== "join") return null;
+  let order: "right-deep" | "left-deep";
+  let middle: Rel;
+  let first: Rel;
+  let fs: Rel;
+  let cs: Rel;
+  let as: Rel;
+  let bs: Rel;
+  const rightMiddle = strip(last.right);
+  const leftMiddle = strip(last.left);
+  if (rightMiddle.op === "join" && strip(rightMiddle.right).op === "join") {
+    order = "right-deep";
+    middle = rightMiddle;
+    first = strip(rightMiddle.right);
+    if (first.op !== "join") return null;
+    fs = strip(first.left);
+    cs = strip(first.right);
+    as = strip(middle.left);
+    bs = strip(last.left);
+  } else if (leftMiddle.op === "join" && strip(leftMiddle.left).op === "join") {
+    order = "left-deep";
+    middle = leftMiddle;
+    first = strip(leftMiddle.left);
+    if (first.op !== "join") return null;
+    fs = strip(first.left);
+    cs = strip(first.right);
+    as = strip(middle.right);
+    bs = strip(last.right);
+  } else {
+    return null;
+  }
   // The lookup stores one key per dimension. The dictionary recipe also
   // supports composite joins, which must retain all their native key checks.
   if (
     [first, middle, last].some((join) => join.leftKeys.length !== 1 || join.rightKeys.length !== 1)
   )
     return null;
-  const fs = strip(first.left),
-    cs = strip(first.right),
-    as = strip(middle.left),
-    bs = strip(last.left);
   if (
     fs.op !== "scan" ||
     as.op !== "scan" ||
@@ -102,8 +125,9 @@ export function starLookupShape(shape: StarDictionaryShape): StarLookupShape | n
     const dim = scans.get(source.id),
       left = keyOrigin(join.left, join.leftKeys[0]),
       right = keyOrigin(join.right, join.rightKeys[0]),
-      dimKey = i === 2 ? right : left,
-      factKey = i === 2 ? left : right,
+      dimOnRight = order === "left-deep" || i === 2,
+      dimKey = dimOnRight ? right : left,
+      factKey = dimOnRight ? left : right,
       group = groups.filter((g) => g.origin?.scan === source.id);
     if (
       !dim ||
@@ -157,6 +181,7 @@ export function starLookupShape(shape: StarDictionaryShape): StarLookupShape | n
   )
     return null;
   return {
+    order,
     fact,
     a,
     b,
@@ -214,16 +239,21 @@ export function starLookupBound(
     return null;
   // PK uniqueness and a complete exact domain bound (not NDV) cap dimension rows.
   const a = Math.min(ar, da),
-    b = db,
-    buckets = StarBuckets.bytes(facts, a, b);
-  if (buckets === null) return null;
-  const bytes =
-    buckets +
-    8 * facts + // charged A/B query-ID sidecars while native source barriers remain
-    4 * (da + db + dc + a + b) +
-    BATCH_ROWS * (3 * 4 + 8) +
-    4 * (BATCH_ROWS / 32) * 4 +
-    (192 << 10);
+    b = db;
+  let bytes: number;
+  if (lookup.order === "left-deep") {
+    bytes = 4 * (da + db + dc) + BATCH_ROWS * (3 * 4 + 8) + 4 * (BATCH_ROWS / 32) * 4 + (192 << 10);
+  } else {
+    const buckets = StarBuckets.bytes(facts, a, b);
+    if (buckets === null) return null;
+    bytes =
+      buckets +
+      8 * facts + // charged A/B query-ID sidecars while native source barriers remain
+      4 * (da + db + dc + a + b) +
+      BATCH_ROWS * (3 * 4 + 8) +
+      4 * (BATCH_ROWS / 32) * 4 +
+      (192 << 10);
+  }
   let owner: Join | undefined,
     minimum = 0;
   for (const join of lookup.joins) {

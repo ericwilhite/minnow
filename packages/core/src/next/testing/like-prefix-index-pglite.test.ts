@@ -182,9 +182,29 @@ describe("LIKE constant-prefix index range pushdown (PGlite differential + EXPLA
       const bomExp = await db.explain("SELECT id, code FROM items WHERE code LIKE '\ufeffa%'");
       expect(bomExp.text).toContain("indexRange");
 
+      const utf8NoBom = new TextDecoder("utf-8", { ignoreBOM: true });
+      const decodeHexUtf8 = (hex: string): string => {
+        const bytes = new Uint8Array(hex.length / 2);
+        for (let i = 0; i < bytes.length; i++) {
+          bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+        }
+        return utf8NoBom.decode(bytes);
+      };
+
       for (const sql of queries) {
         const minnowRows = await queryObjects(db, sql);
-        const pgRows = (await pg.query(sql)).rows;
+        // PGlite's JS wire decoder strips leading U+FEFF (BOM), so read raw UTF-8 bytes from
+        // PostgreSQL and decode with ignoreBOM: true to verify exact PostgreSQL behavior.
+        const pgSql = sql.replace(
+          "SELECT id, code FROM items",
+          "SELECT id, encode(convert_to(code, 'UTF8'), 'hex') AS code_hex FROM items",
+        );
+        const pgRows = (await pg.query<{ id: number; code_hex: string | null }>(pgSql)).rows.map(
+          (r) => ({
+            id: r.id,
+            code: r.code_hex === null ? null : decodeHexUtf8(r.code_hex),
+          }),
+        );
         expect(minnowRows, `mismatch for: ${sql}`).toEqual(pgRows);
       }
 
@@ -209,10 +229,21 @@ describe("LIKE constant-prefix index range pushdown (PGlite differential + EXPLA
         "UPDATE items SET tenant_id = 9 WHERE code LIKE 'VIP-%-end'",
       );
       expect(updateExp.text).toContain("indexRange");
+      const pgAllItems = async () =>
+        (
+          await pg.query<{ id: number; tenant_id: number; code_hex: string | null }>(
+            "SELECT id, tenant_id, encode(convert_to(code, 'UTF8'), 'hex') AS code_hex FROM items ORDER BY id",
+          )
+        ).rows.map((r) => ({
+          id: r.id,
+          tenant_id: r.tenant_id,
+          code: r.code_hex === null ? null : decodeHexUtf8(r.code_hex),
+        }));
+
       await db.execute("UPDATE items SET tenant_id = 9 WHERE code LIKE 'VIP-%-end'");
       await pg.exec("UPDATE items SET tenant_id = 9 WHERE code LIKE 'VIP-%-end'");
       expect(await queryObjects(db, "SELECT id, tenant_id, code FROM items ORDER BY id")).toEqual(
-        (await pg.query("SELECT id, tenant_id, code FROM items ORDER BY id")).rows,
+        await pgAllItems(),
       );
 
       const deleteExp = await db.explain("DELETE FROM items WHERE code LIKE 'café%'");
@@ -220,7 +251,7 @@ describe("LIKE constant-prefix index range pushdown (PGlite differential + EXPLA
       await db.execute("DELETE FROM items WHERE code LIKE 'café%'");
       await pg.exec("DELETE FROM items WHERE code LIKE 'café%'");
       expect(await queryObjects(db, "SELECT id, tenant_id, code FROM items ORDER BY id")).toEqual(
-        (await pg.query("SELECT id, tenant_id, code FROM items ORDER BY id")).rows,
+        await pgAllItems(),
       );
 
       const bomDeleteExp = await db.explain("DELETE FROM items WHERE code LIKE '\ufeffa%'");
@@ -228,7 +259,7 @@ describe("LIKE constant-prefix index range pushdown (PGlite differential + EXPLA
       await db.execute("DELETE FROM items WHERE code LIKE '\ufeffa%'");
       await pg.exec("DELETE FROM items WHERE code LIKE '\ufeffa%'");
       expect(await queryObjects(db, "SELECT id, tenant_id, code FROM items ORDER BY id")).toEqual(
-        (await pg.query("SELECT id, tenant_id, code FROM items ORDER BY id")).rows,
+        await pgAllItems(),
       );
     } finally {
       await db.close();

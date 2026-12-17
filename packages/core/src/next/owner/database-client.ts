@@ -60,15 +60,18 @@ import type {
 export type { UpsertConflictOperator, UpsertConflictWhere, UpsertOptions };
 import { resultColumn } from "./api.js";
 import { ProtocolClient, type ProtocolTask } from "./client.js";
-import { callResult, callTask, type RequestBody } from "./client-call.js";
+import { callResult, callTask, cancelledReason, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
 import { writeColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
+import type { WireInputColumn } from "./frame.js";
+import { localClone } from "./local-clone.js";
 import {
   DEFAULT_RESULT_WINDOW_BYTES,
   type WireUpsertConflictWhere,
   type WireValue,
 } from "./protocol.js";
+import { decodeResult } from "./result.js";
 import { NativeLiveStore, type NativeLiveOptions } from "./live-store.js";
 
 const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
@@ -280,6 +283,23 @@ function normalizeConflictWhere(raw: unknown): WireUpsertConflictWhere {
   };
 }
 
+function collectColumnTransfer(columns: readonly WireInputColumn[]): ArrayBuffer[] {
+  const buffers = new Set<ArrayBuffer>();
+  for (const col of columns) {
+    if (col.kind === "values") continue;
+    if (col.kind === "utf8") {
+      if (col.bytes.buffer instanceof ArrayBuffer) buffers.add(col.bytes.buffer);
+      if (col.offsets.buffer instanceof ArrayBuffer) buffers.add(col.offsets.buffer);
+    } else if (col.values.buffer instanceof ArrayBuffer) {
+      buffers.add(col.values.buffer);
+    }
+    if (col.validity !== null && col.validity.buffer instanceof ArrayBuffer) {
+      buffers.add(col.validity.buffer);
+    }
+  }
+  return [...buffers];
+}
+
 class ClientSql implements SqlExecutor {
   constructor(
     protected readonly shared: Shared,
@@ -465,24 +485,45 @@ class ClientSql implements SqlExecutor {
       op === "upsert" && options.conflictWhere !== undefined
         ? normalizeConflictWhere(options.conflictWhere)
         : undefined;
-    return this.request(
-      {
-        t: "write",
-        session: this.session,
-        table,
-        op,
-        ...writeColumns(rows),
-        returning: options.returning ?? null,
-        ignoreConflicts: options.ignoreConflicts ?? false,
-        ...(conflictWhere === undefined ? {} : { conflictWhere }),
-        result: {
-          windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
-          frameRows: null,
-          wantRows: true,
-          buffered: true,
-        },
+    const prepared = writeColumns(rows);
+    const rawBody = {
+      t: "write" as const,
+      session: this.session,
+      table,
+      op,
+      names: prepared.names,
+      columns: prepared.columns,
+      rowCount: prepared.rowCount,
+      returning: options.returning ?? null,
+      ignoreConflicts: options.ignoreConflicts ?? false,
+      ...(conflictWhere === undefined ? {} : { conflictWhere }),
+      result: {
+        windowBytes: DEFAULT_RESULT_WINDOW_BYTES,
+        frameRows: null,
+        wantRows: true,
+        buffered: true,
       },
-      options,
+    };
+    this.check();
+    const signal = this.signal(options.signal);
+    signal?.throwIfAborted();
+    const input =
+      prepared.transfer.length > 0 ? localClone(rawBody, prepared.transfer) : localClone(rawBody);
+    const wireTransfer = collectColumnTransfer(input.columns);
+    const task = this.shared.protocol.send(
+      input,
+      signal === undefined
+        ? wireTransfer.length > 0
+          ? { transfer: wireTransfer }
+          : {}
+        : wireTransfer.length > 0
+          ? { signal, transfer: wireTransfer }
+          : { signal },
+    );
+    return this.track(
+      task.promise.then(decodeResult<Row>, (error: unknown) => {
+        throw cancelledReason(error, signal);
+      }),
     );
   }
   insert(table: string, rows: WriteInput, options: InsertOptions = {}): Promise<Result> {

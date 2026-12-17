@@ -13,12 +13,17 @@
  */
 
 import { assertWellFormedString } from "../block-format/unicode.js";
-import { MAX_FTS_QUERY_CHARACTERS } from "./limits.js";
 import {
-  MAX_FTS_QUERY_TERMS,
-  MAX_FTS_TOKENS_PER_DOCUMENT,
-  MAX_INDEXED_STRING_CHARACTERS,
+  MAX_FTS_QUERY_CHARACTERS as IMPORTED_MAX_FTS_QUERY_CHARACTERS,
+  MAX_FTS_QUERY_TERMS as IMPORTED_MAX_FTS_QUERY_TERMS,
+  MAX_FTS_TOKENS_PER_DOCUMENT as IMPORTED_MAX_FTS_TOKENS_PER_DOCUMENT,
+  MAX_INDEXED_STRING_CHARACTERS as IMPORTED_MAX_INDEXED_STRING_CHARACTERS,
 } from "./limits.js";
+
+const MAX_FTS_QUERY_CHARACTERS = IMPORTED_MAX_FTS_QUERY_CHARACTERS;
+const MAX_FTS_QUERY_TERMS = IMPORTED_MAX_FTS_QUERY_TERMS;
+const MAX_FTS_TOKENS_PER_DOCUMENT = IMPORTED_MAX_FTS_TOKENS_PER_DOCUMENT;
+const MAX_INDEXED_STRING_CHARACTERS = IMPORTED_MAX_INDEXED_STRING_CHARACTERS;
 /** Whole visible corpus, before filtering; one frequency per query term. */
 export interface FtsStats {
   docCount: number;
@@ -88,19 +93,185 @@ function emitRun(tokens: string[], run: string): void {
 
 /** Tokenizes one cell's text: NFKC, locale-independent lowercase, letter/number runs. */
 export function tokenize(text: string): string[] {
-  if (text.length > MAX_INDEXED_STRING_CHARACTERS) {
+  const len = text.length;
+  if (len > MAX_INDEXED_STRING_CHARACTERS) {
     throw new RangeError(
       `Full-text values cannot exceed ${String(MAX_INDEXED_STRING_CHARACTERS)} characters`,
     );
   }
-  assertWellFormedString(text, "Full-text value");
+  // Pure-ASCII fast path: ASCII (< 0x80) is always well-formed UTF-16, invariant under NFKC,
+  // never CJK, and its [\p{L}\p{N}] class is exact [0-9A-Za-z]. Any code unit >= 0x80 falls
+  // back to the full Unicode pipeline below.
   const tokens: string[] = [];
+  let i = 0;
+  let ascii = true;
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c >= 0x80) {
+      ascii = false;
+      break;
+    }
+    if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (c >= 65 && c <= 90)) {
+      const start = i;
+      let hasUpper = c >= 65 && c <= 90;
+      i++;
+      while (i < len) {
+        const ch = text.charCodeAt(i);
+        if (ch >= 0x80) {
+          ascii = false;
+          break;
+        }
+        if ((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)) {
+          i++;
+        } else if (ch >= 65 && ch <= 90) {
+          hasUpper = true;
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (!ascii) break;
+      if (tokens.length < MAX_FTS_TOKENS_PER_DOCUMENT) {
+        const end = i - start > MAX_TOKEN_LENGTH ? start + MAX_TOKEN_LENGTH : i;
+        const slice = text.slice(start, end);
+        tokens.push(hasUpper ? slice.toLowerCase() : slice);
+      }
+    } else {
+      i++;
+    }
+  }
+  if (ascii) return tokens;
+
+  assertWellFormedString(text, "Full-text value");
+  tokens.length = 0;
   const normalized = text.normalize("NFKC").toLowerCase();
   for (const match of normalized.matchAll(TOKEN_RUN)) {
     emitRun(tokens, match[0]);
     if (tokens.length >= MAX_FTS_TOKENS_PER_DOCUMENT) break;
   }
   return tokens;
+}
+
+/** Precompiled ASCII-only query term matcher for zero-allocation UTF-8 byte scanning. */
+export interface AsciiFtsQuery {
+  readonly terms: readonly Uint8Array[];
+  readonly prefix: Uint8Array;
+  /** For each lowercase ASCII byte 0..127, bitmask of query term indices starting with that byte. */
+  readonly firstByteMask: Uint32Array;
+}
+
+/** Returns a compiled ASCII byte matcher when all query terms are pure ASCII and <= 32 terms. */
+export function compileAsciiFtsQuery(terms: readonly FtsQueryTerm[]): AsciiFtsQuery | null {
+  if (terms.length > 32) return null;
+  const encoded: Uint8Array[] = [];
+  const prefix = new Uint8Array(terms.length);
+  const firstByteMask = new Uint32Array(128);
+  for (let t = 0; t < terms.length; t++) {
+    const q = terms[t];
+    if (q === undefined) return null;
+    const s = q.term;
+    if (s.length === 0) return null;
+    const bytes = new Uint8Array(s.length);
+    for (let j = 0; j < s.length; j++) {
+      const code = s.charCodeAt(j);
+      if (code >= 0x80) return null;
+      bytes[j] = code;
+    }
+    encoded.push(bytes);
+    prefix[t] = q.prefix ? 1 : 0;
+    const b0 = bytes[0] ?? 0;
+    firstByteMask[b0] = (firstByteMask[b0] ?? 0) | (1 << t);
+  }
+  return { terms: encoded, prefix, firstByteMask };
+}
+
+/**
+ * Scans one UTF-8 text cell directly without decoding strings or allocating token arrays.
+ * Returns the cell's token count when every byte is pure ASCII (`< 0x80`), or `-1` if any
+ * non-ASCII byte is encountered (caller must fall back to full UTF-8 decode + `tokenize()`).
+ * When `frequencies` is provided, increments per-term counts; always returns matched term bitmask
+ * in `outMask[0]` if provided.
+ */
+export function scanAsciiUtf8Cell(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  query: AsciiFtsQuery,
+  frequencies: Int32Array | null,
+  outMask?: Int32Array,
+): number {
+  const byteLen = end - start;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (byteLen > MAX_INDEXED_STRING_CHARACTERS) {
+    // Only throw if pure ASCII (where byte length === UTF-16 code unit length); non-ASCII may be
+    // shorter in UTF-16 and must check character length after UTF-8 decoding.
+    for (let p = start; p < end; p++) {
+      if ((bytes[p] as number) >= 0x80) return -1;
+    }
+    throw new RangeError(
+      `Full-text values cannot exceed ${String(MAX_INDEXED_STRING_CHARACTERS)} characters`,
+    );
+  }
+  const firstByteMask = query.firstByteMask;
+  const termBytes = query.terms;
+  const termPrefix = query.prefix;
+  let cellTokens = 0;
+  let mask = outMask !== undefined ? (outMask[0] as number) : 0;
+  let p = start;
+  while (p < end) {
+    const b = bytes[p] as number;
+    if (b >= 0x80) return -1;
+    if ((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || (b >= 65 && b <= 90)) {
+      const rStart = p;
+      const firstLower = b >= 65 && b <= 90 ? b | 32 : b;
+      p++;
+      while (p < end) {
+        const c = bytes[p] as number;
+        if (c >= 0x80) return -1;
+        if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (c >= 65 && c <= 90)) {
+          p++;
+        } else {
+          break;
+        }
+      }
+      if (cellTokens < MAX_FTS_TOKENS_PER_DOCUMENT) {
+        cellTokens++;
+        let cand = firstByteMask[firstLower] as number;
+        if (cand !== 0) {
+          const rawLen = p - rStart;
+          const tokLen = rawLen > MAX_TOKEN_LENGTH ? MAX_TOKEN_LENGTH : rawLen;
+          while (cand !== 0) {
+            const lsb = cand & -cand;
+            const t = 31 - Math.clz32(lsb);
+            cand ^= lsb;
+            const tb = termBytes[t] as Uint8Array;
+            const tLen = tb.length;
+            const isPref = (termPrefix[t] as number) !== 0;
+            if (isPref ? tokLen >= tLen : tokLen === tLen) {
+              let eq = true;
+              for (let j = 1; j < tLen; j++) {
+                const cb = bytes[rStart + j] as number;
+                const lb = cb >= 65 && cb <= 90 ? cb | 32 : cb;
+                if (lb !== (tb[j] as number)) {
+                  eq = false;
+                  break;
+                }
+              }
+              if (eq) {
+                mask |= lsb;
+                if (frequencies !== null) frequencies[t] = (frequencies[t] as number) + 1;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      p++;
+    }
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  if (outMask !== undefined) outMask[0] = mask;
+  return cellTokens;
 }
 
 /**
@@ -247,7 +418,7 @@ export function bm25Score(
 
 /** Sums the contributions of every query term for one document. */
 export function bm25DocumentScore(
-  frequencies: readonly number[],
+  frequencies: ArrayLike<number>,
   docLength: number,
   stats: FtsStats,
 ): number {

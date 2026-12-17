@@ -7,9 +7,16 @@ import type { MaybePromise } from "../../access/key-index.js";
 import type { Grant } from "../../memory/governor.js";
 import type { Rel } from "../../ir/ir.js";
 import type { SpillService } from "../../spill/contract.js";
-import { BATCH_ROWS, type Batch, type Selection } from "../../vector/vector.js";
+import {
+  BATCH_ROWS as IMPORTED_BATCH_ROWS,
+  type Batch,
+  type Selection,
+} from "../../vector/vector.js";
 import type { CompileContext } from "../kernels/compile.js";
-import { OutputArena, IDENTITY } from "../kernels/vectors.js";
+import { OutputArena, IDENTITY as IMPORTED_IDENTITY } from "../kernels/vectors.js";
+
+const BATCH_ROWS = IMPORTED_BATCH_ROWS;
+const IDENTITY = IMPORTED_IDENTITY;
 import {
   afterYield,
   yieldTask,
@@ -87,9 +94,9 @@ export class HybridAggregateOperator implements Operator {
   readonly #pages: PageWriter;
   readonly #io: SpillIo;
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
-  readonly #residentRows: Uint16Array;
-  readonly #newRows: Uint16Array;
-  readonly #ids: Int32Array;
+  #residentRows: Uint16Array | null = null;
+  #newRows: Uint16Array | null = null;
+  #ids: Int32Array | null = null;
   readonly #controller = ownedController();
   readonly #parentAbort: () => void;
   #workspace: HashWorkspace;
@@ -155,9 +162,6 @@ export class HybridAggregateOperator implements Operator {
     );
     if (!this.#ioPool.allocate(8 * BATCH_ROWS + PASS_METADATA_BYTES))
       throw new Error("Hybrid row routing was not admitted");
-    this.#residentRows = new Uint16Array(BATCH_ROWS);
-    this.#newRows = new Uint16Array(BATCH_ROWS);
-    this.#ids = new Int32Array(BATCH_ROWS);
     this.#workspace = new HashWorkspace(this.#hashGrant, shared.hashMinimum, () =>
       this.#grants.stateCapacity(this.#hashGrant),
     );
@@ -539,21 +543,24 @@ export class HybridAggregateOperator implements Operator {
       );
       let resident = 0,
         spilled = 0;
+      const residentRows = (this.#residentRows ??= new Uint16Array(BATCH_ROWS));
+      const newRows = (this.#newRows ??= new Uint16Array(BATCH_ROWS));
+      const ids = (this.#ids ??= new Int32Array(BATCH_ROWS));
       const count = batch.selection?.count ?? batch.length;
       for (let k = 0; k < count; k++) {
         const row = batch.selection?.rows[k] ?? k,
           id = frozen.find(k);
-        if (id < 0) this.#newRows[spilled++] = row;
+        if (id < 0) newRows[spilled++] = row;
         else {
-          this.#ids[row] = id;
-          this.#residentRows[resident++] = row;
+          ids[row] = id;
+          residentRows[resident++] = row;
         }
       }
       // IDs and row ordinals now own the result; no encoded lookup key survives
       // into partition-key resize or row staging on this same I/O account.
       frozen.releaseBorrow();
       if (resident > 0) {
-        const selection: Selection = { rows: this.#residentRows, count: resident },
+        const selection: Selection = { rows: residentRows, count: resident },
           selected = { ...batch, selection };
         if (
           !(await this.#workspace.prepare(
@@ -569,11 +576,11 @@ export class HybridAggregateOperator implements Operator {
           );
           return;
         }
-        this.#hash.pushPrepared(selected, this.#ids, this.#resident);
+        this.#hash.pushPrepared(selected, ids, this.#resident);
         this.profile.residentRows += resident;
       }
       if (spilled > 0) {
-        await parts.write({ ...batch, selection: { rows: this.#newRows, count: spilled } });
+        await parts.write({ ...batch, selection: { rows: newRows, count: spilled } });
         this.profile.spilledRows += spilled;
         this.profile.spilledBytes = this.#files.written;
       }

@@ -74,7 +74,9 @@ export class ResultSink implements Operator {
   #zeroSent = 0;
   readonly #dictionaries: ResultDictionaries;
   #dictionaryPlan: DictionaryPlan | null = null;
-  readonly #abort = ownedController();
+  #abort: AbortController | null = null;
+  #aborted = false;
+  #abortReason: unknown = undefined;
   readonly #frames = new Set<FrameStore>();
   readonly #ownedAllocations = new Set<ResultBuffers>();
   readonly #creditWaiters = new Set<() => void>();
@@ -143,7 +145,7 @@ export class ResultSink implements Operator {
         throw new Error("Result-owned allocation exceeds its admitted delivery minimum");
       await abortable(
         new Promise<void>((resolve) => this.#creditWaiters.add(resolve)),
-        this.#abort.signal,
+        this.#abortSignal(),
       );
     }
   }
@@ -191,7 +193,7 @@ export class ResultSink implements Operator {
       this.#check();
       await abortable(
         new Promise<void>((resolve) => this.#creditWaiters.add(resolve)),
-        this.#abort.signal,
+        this.#abortSignal(),
       );
     }
     this.#check();
@@ -287,7 +289,7 @@ export class ResultSink implements Operator {
       for (;;) {
         const waiting = this.#waiting;
         this.#waiting = null;
-        if (waiting !== null) await abortable(waiting, this.#abort.signal);
+        if (waiting !== null) await abortable(waiting, this.#abortSignal());
         this.#check();
         if (this.#hasWaiting()) continue;
         if (this.#batch === null || this.#drain() === "ready") return;
@@ -327,8 +329,8 @@ export class ResultSink implements Operator {
         );
       }
       this.#pending = frame;
-      return this.grant.borrow(this.#metadataBytes, this.#abort.signal).then((loan) => {
-        if (this.#abort.signal.aborted) {
+      return this.grant.borrow(this.#metadataBytes, this.#abortSignal()).then((loan) => {
+        if (this.#aborted) {
           if (this.grant.loaned > 0) loan.repay();
           this.#check();
         }
@@ -364,7 +366,11 @@ export class ResultSink implements Operator {
 
   /** Stops production; already offered frames retain their credit until released or discarded. */
   abort(reason: unknown): void {
-    if (!this.#abort.signal.aborted) this.#abort.abort(reason);
+    if (!this.#aborted) {
+      this.#aborted = true;
+      this.#abortReason = reason;
+      this.#abort?.abort(reason);
+    }
     this.#releaseInput();
     this.#dictionaries.close();
     for (const wake of this.#creditWaiters) wake();
@@ -623,8 +629,8 @@ export class ResultSink implements Operator {
             needed += bigintBytes(data.coefficients.values[slot] ?? 0n);
         }
         this.#wait(
-          this.grant.borrow(needed, this.#abort.signal).then((loan) => {
-            if (this.#abort.signal.aborted) {
+          this.grant.borrow(needed, this.#abortSignal()).then((loan) => {
+            if (this.#aborted) {
               if (this.grant.loaned > 0) loan.repay();
               this.#check();
             }
@@ -673,8 +679,16 @@ export class ResultSink implements Operator {
     transfer?.release();
   }
 
+  #abortSignal(): AbortSignal {
+    if (this.#abort === null) {
+      this.#abort = ownedController();
+      if (this.#aborted) this.#abort.abort(this.#abortReason);
+    }
+    return this.#abort.signal;
+  }
+
   #check(): void {
-    this.#abort.signal.throwIfAborted();
+    if (this.#aborted) this.#abortSignal().throwIfAborted();
   }
 
   #hasWaiting(): boolean {

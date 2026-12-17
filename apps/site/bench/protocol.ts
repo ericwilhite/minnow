@@ -4,6 +4,7 @@
  * both sides of the worker boundary and must stay free of heavy imports.
  */
 import type { DurabilityMode } from "./benchmark";
+export type { DurabilityMode };
 
 export const protocolVersion = 1;
 

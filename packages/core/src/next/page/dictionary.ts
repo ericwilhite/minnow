@@ -8,7 +8,12 @@
  * first. A refused insert returns −1; the caller falls back to plain pages.
  */
 import type { ByteCharge } from "../vector/varlen.js";
-import { hashBytes } from "./sketch.js";
+import { hashBytes as sharedHashBytes } from "./sketch.js";
+
+// Module-local copies of imported bindings read inside per-row loops. A local binding is a
+// plain constant load; an imported one is a live-binding read on every iteration, which V8 does
+// not hoist out of the loop (and is a getter call under SSR-style module transforms).
+const hashBytes = sharedHashBytes;
 
 export const DEFAULT_DICTIONARY_ENTRIES = 65_536;
 export const DEFAULT_DICTIONARY_BYTES = 256 * 1024;

@@ -15394,3 +15394,52 @@ export const LOCAL_CLONE_REACH = [
   "own __proto__ key holding a primitive",
   "own __proto__ key holding an object",
 ] as const;
+
+/**
+ * Leading U+FEFF (BOM) must survive every UTF-8 decode path verbatim, matching PostgreSQL
+ * (next/testing/bom-utf8-decode.test.ts).
+ */
+export const BOM_UTF8_DECODE_REACH = [
+  "BOM result decode",
+  "ASCII after BOM",
+  "multibyte UTF-8 after BOM",
+  "multiple leading BOMs",
+  "empty after BOM",
+  "keyed live query",
+  "GROUP BY",
+  "SIMILAR TO",
+  "ORDER BY collation",
+  "json literal cast",
+  "ARRAY text and enum",
+] as const;
+
+/** Lowering CSE hoists only pure, unconditional repeated subexpressions and preserves SQL errors. */
+export const LOWERING_CSE_REACH = [
+  "hoisted subexpression",
+  "project CSE",
+  "filter CSE",
+  "aggregate CSE",
+  "nested CSE",
+  "mixed unconditional and conditional",
+  "conditional-only guarded",
+  "volatile unhoisted",
+] as const;
+
+/**
+ * Uniqueness/FD aggregate pushdown, dead aggregate pruning, and semi/anti/mark DISTINCT
+ * elimination (next/lower/aggregate-pushdown.ts, next/testing/s3-planner-rewrites.test.ts).
+ */
+export const PLANNER_REWRITES_REACH = [
+  "single-level aggregate pushdown",
+  "multi-level FD aggregate pushdown",
+  "dead aggregate pruned",
+  "semi/anti/mark distinct eliminated",
+  "null and unmatched FK preserved",
+  "non-unique RHS guarded",
+  "non-FD grouped RHS guarded",
+  "filtered RHS guarded",
+  "throwing unmatched expr guarded",
+  "non-canonical computed FD guarded",
+  "not-in duplicates and nulls",
+  "empty left or right",
+] as const;

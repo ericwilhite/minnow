@@ -137,7 +137,7 @@ export class ExternalCall {
     this.#valueGrant =
       this.#previous === null ? null : host.grants.fork(sortMinimumBytes(this.#types), slot + 1);
     this.#ordinalGrant =
-      prefix && this.#previous !== null
+      prefix && this.#previous !== null && call.fn !== "count"
         ? host.grants.fork(sortMinimumBytes(this.#types), slot + 2)
         : null;
     this.#prefixOrdinal =
@@ -236,8 +236,33 @@ export class ExternalCall {
     if (!this.#values || !this.#prefixOrdinal) throw new Error("Missing prefix membership sort");
     if (
       isValidSlot(value, 0) &&
-      this.#values.push({ length: 1, columns: [value, this.#prefixOrdinal], selection: null }) ===
-        "blocked"
+      this.#values.push({
+        length: 1,
+        columns: [value, { ...this.#prefixOrdinal, length: 1 }],
+        selection: null,
+      }) === "blocked"
+    )
+      await this.#values.ready();
+  }
+  async restoreMembers(value: Vector, from: number, count: number): Promise<void> {
+    if (!this.#values || !this.#prefixOrdinal) throw new Error("Missing prefix membership sort");
+    let kept = 0;
+    for (let i = 0; i < count; i++) {
+      const row = from + i;
+      if (isValidSlot(value, row)) this.#rows[kept++] = row;
+    }
+    this.#selection.count = kept;
+    if (kept === 0) return;
+    const ord: Vector =
+      this.#prefixOrdinal.length === value.length
+        ? this.#prefixOrdinal
+        : { ...this.#prefixOrdinal, length: value.length };
+    if (
+      this.#values.push({
+        length: value.length,
+        columns: [value, ord],
+        selection: this.#selection,
+      }) === "blocked"
     )
       await this.#values.ready();
   }
@@ -311,40 +336,93 @@ export class ExternalCall {
       value = batch.columns[0];
     if (previous === null || value === undefined)
       throw new Error("Missing external DISTINCT state");
+    const length = batch.length;
+    if (length === 0) return;
+    await this.host.pace();
+    const ordinal = this.prefix ? batch.columns[1] : undefined;
+    if (this.prefix && !ordinal) throw new Error("Missing prefix member ordinal");
+    const ordFlat =
+      ordinal?.form === "flat" && ordinal.data.layout === "f64" ? ordinal.data.values : null;
+    const flatF64 =
+      value.form === "flat" && (value.data.layout === "f64" || value.data.layout === "f32")
+        ? value.data.values
+        : null;
+    const flatI32 =
+      value.form === "flat" && (value.data.layout === "i32" || value.data.layout === "bool")
+        ? value.data.values
+        : null;
+    const flatSafeI64 =
+      value.form === "flat" && value.data.layout === "int64" && value.data.values.repr === "safe"
+        ? value.data.values.values
+        : null;
+    const flatBigI64 =
+      value.form === "flat" && value.data.layout === "int64" && value.data.values.repr === "int64"
+        ? value.data.values.values
+        : null;
+    const valueTypes = [value.type];
+    const valueArr = [value];
     let kept = 0;
-    for (let row = 0; row < batch.length; row++) {
-      await this.host.pace();
-      if (
-        previous.rows > 0 &&
-        keysEqual([value.type], VALUE_ORDER, previous.vectors(), 0, [value], row)
-      )
-        continue;
-      previous.reset(true);
-      this.#pool.settle();
-      const size = this.#widthAt(value, row);
-      await this.#room(externalCallStepBytes(externalCallMinimum(this.call), size));
-      if (this.#pool.withStep(() => previous.append([value], null, row, 1)) !== 1)
-        throw new Error("External DISTINCT capture exceeded its admitted step");
+    for (let row = 0; row < length; row++) {
+      let dup: boolean;
+      if (row === 0) {
+        dup =
+          previous.rows > 0 &&
+          keysEqual(valueTypes, VALUE_ORDER, previous.vectors(), 0, valueArr, 0);
+      } else if (flatF64 !== null) {
+        const a = flatF64[row - 1] ?? 0;
+        const b = flatF64[row] ?? 0;
+        dup = a === b || (a !== a && b !== b);
+      } else if (flatI32 !== null) {
+        dup = flatI32[row - 1] === flatI32[row];
+      } else if (flatSafeI64 !== null) {
+        dup = flatSafeI64[row - 1] === flatSafeI64[row];
+      } else if (flatBigI64 !== null) {
+        dup = flatBigI64[row - 1] === flatBigI64[row];
+      } else {
+        dup = keysEqual(valueTypes, VALUE_ORDER, valueArr, row - 1, valueArr, row);
+      }
+      if (dup) continue;
       if (this.prefix) {
-        const ordinal = batch.columns[1];
-        if (!ordinal) throw new Error("Missing prefix member ordinal");
-        const [flat, at] = slotOf(ordinal, row);
-        if (flat.data.layout !== "f64") throw new Error("Invalid prefix member ordinal");
-        if ((flat.data.values[at] ?? -1) < 0) continue;
+        let ordVal: number;
+        if (ordFlat !== null) {
+          ordVal = ordFlat[row] ?? -1;
+        } else if (ordinal !== undefined) {
+          const [flat, at] = slotOf(ordinal, row);
+          if (flat.data.layout !== "f64") throw new Error("Invalid prefix member ordinal");
+          ordVal = flat.data.values[at] ?? -1;
+        } else {
+          throw new Error("Missing prefix member ordinal");
+        }
+        if (ordVal < 0) continue;
       }
       this.#rows[kept++] = row;
     }
+    const last = length - 1;
+    previous.reset(true);
+    this.#pool.settle();
+    const lastSize = this.#widthAt(value, last);
+    const stepSize =
+      this.call.fn === "count"
+        ? lastSize
+        : Math.max(
+            lastSize,
+            (this.#largest = Math.max(this.#largest, this.#width(value, this.#rows, kept))),
+          );
+    await this.#room(externalCallStepBytes(externalCallMinimum(this.call), stepSize));
+    if (this.#pool.withStep(() => previous.append(valueArr, null, last, 1)) !== 1)
+      throw new Error("External DISTINCT capture exceeded its admitted step");
+    if (kept === 0) return;
     if (this.#ordinals) {
       if (
-        kept &&
         this.#ordinals.push({ ...batch, selection: { rows: this.#rows, count: kept } }) ===
-          "blocked"
+        "blocked"
       )
         await this.#ordinals.ready();
-    } else
+    } else {
       this.#pool.withStep(() =>
         this.#accumulator.update(value, ZERO_GROUPS, this.#rows, kept, true),
       );
+    }
   }
 
   async emit(): Promise<Vector> {

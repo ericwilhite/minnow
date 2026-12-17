@@ -5,9 +5,15 @@
 import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type { FlatVector } from "../../vector/vector.js";
+import { ColumnStore } from "../column-store.js";
 import type { AggregateOperator, CheckpointCall } from "./aggregate.js";
 import { HashTape, type TapeDirectory } from "./hash-tape.js";
 import { StateRow, StateReader } from "./state-row.js";
+
+const BATCH_ROW_MAX_BYTES = 4096;
+const BATCH_CHUNK_ROWS = 512;
+const BATCH_TARGET_BYTES = 65536;
+const BATCH_HEADER = { run: 0, partition: 0 };
 
 interface Lane {
   readonly tape: HashTape;
@@ -95,7 +101,7 @@ export class GroupCheckpoint {
   }
   /** Sorted restoration needs exact fields and logical membership, not global IDs. */
   async *records(): AsyncGenerator<
-    { kind: "state" | "member"; call: number; columns: readonly FlatVector[] },
+    { kind: "state" | "member"; call: number; columns: readonly FlatVector[]; length?: number },
     void,
     void
   > {
@@ -110,8 +116,7 @@ export class GroupCheckpoint {
       if (lane.types)
         for await (const batch of lane.tape.read(lane.types)) {
           await this.#pace();
-          if (batch.length !== 1) throw new Error("Expected one saved member row");
-          yield { kind: "member", call, columns: batch.columns };
+          yield { kind: "member", call, columns: batch.columns, length: batch.length };
         }
   }
 
@@ -121,6 +126,82 @@ export class GroupCheckpoint {
     const wait = io.pace?.();
     if (wait) await wait;
   }
+
+  async #saveBatched(
+    items: Iterable<{ readonly call: number; fill: (row: StateRow) => void } | undefined>,
+    lanes: Map<number, Lane>,
+    charge: ByteCharge,
+  ): Promise<void> {
+    const io = this.directory.io;
+    let activeCall = -1;
+    let activeLane: Lane | null = null;
+    let staging: ColumnStore | null = null;
+    let stagedCount = 0;
+    const flushAndClose = async () => {
+      if (staging !== null && activeLane !== null) {
+        if (staging.rows > 0) await io.flush(staging, activeLane.tape, BATCH_HEADER);
+        staging.close();
+      }
+      staging = null;
+      activeLane = null;
+      activeCall = -1;
+      io.pages.shrinkIf(true);
+      io.pool.settle();
+    };
+    try {
+      for (const item of items) {
+        if (item === undefined || (++stagedCount & 63) === 0) await this.#pace();
+        if (item === undefined) continue;
+        if (item.call !== activeCall) {
+          await flushAndClose();
+          activeCall = item.call;
+          activeLane = this.#lane(lanes, item.call);
+        }
+        const lane: Lane | null = activeLane;
+        if (lane === null) throw new Error("Missing checkpoint lane");
+        const measured = new StateRow(charge, true);
+        let bytes: number;
+        let payloadBytes: number;
+        try {
+          item.fill(measured);
+          bytes = measured.byteLength;
+          payloadBytes = measured.payloadBytes;
+        } finally {
+          measured.close();
+        }
+        if (payloadBytes > BATCH_ROW_MAX_BYTES) {
+          await flushAndClose();
+          await this.#row(charge, item.fill, lane);
+          activeCall = item.call;
+          activeLane = lane;
+          continue;
+        }
+        await io.need(bytes + BATCH_TARGET_BYTES + 65536);
+        const row = new StateRow(charge);
+        try {
+          item.fill(row);
+          lane.types ??= row.columns.map((column) => column.type);
+          if (lane.types.length !== row.columns.length)
+            throw new Error("Checkpoint schema changed");
+          staging ??= new ColumnStore(lane.types, io.pool, {
+            chunkRows: BATCH_CHUNK_ROWS,
+            targetBytes: BATCH_TARGET_BYTES,
+            varlenBytes: 4096,
+          });
+          await io.stage(staging, lane.tape, BATCH_HEADER, row.columns, null, 0, 1);
+        } finally {
+          row.close();
+        }
+      }
+      await flushAndClose();
+    } finally {
+      if (staging !== null) {
+        staging.close();
+        staging = null;
+      }
+    }
+  }
+
   /** Call only at a transition boundary. No borrowed input is retained or re-evaluated. */
   async save(hash: AggregateOperator, groups: number, charge: ByteCharge): Promise<void> {
     if (this.#written) throw new Error("A checkpoint is immutable");
@@ -142,26 +223,33 @@ export class GroupCheckpoint {
         );
       }
     }
-    for (const value of hash.distinctValues()) {
-      await this.#pace();
-      await this.#row(
-        charge,
-        (row) => hash.saveMember(value.call, value.id, row),
-        this.#lane(this.#values, value.call),
-      );
+    const saveKeys = (group: number, row: StateRow): void => this.#saveKeys(hash, group, row);
+    function* valueItems() {
+      for (const value of hash.distinctValues()) {
+        yield {
+          call: value.call,
+          fill: (row: StateRow) => hash.saveMember(value.call, value.id, row),
+        };
+      }
     }
-    for (const member of hash.distinctMembers()) {
-      await this.#pace();
-      if (!member || member.group >= groups) continue;
-      await this.#row(
-        charge,
-        (row) => {
-          this.#saveKeys(hash, member.group, row);
-          hash.saveMember(member.call, member.id, row);
-        },
-        this.#lane(this.#members, member.call),
-      );
+    await this.#saveBatched(valueItems(), this.#values, charge);
+    function* memberItems() {
+      for (const member of hash.distinctMembers()) {
+        if (!member) {
+          yield undefined;
+          continue;
+        }
+        if (member.group >= groups) continue;
+        yield {
+          call: member.call,
+          fill: (row: StateRow) => {
+            saveKeys(member.group, row);
+            hash.saveMember(member.call, member.id, row);
+          },
+        };
+      }
     }
+    await this.#saveBatched(memberItems(), this.#members, charge);
   }
   #group(hash: AggregateOperator, columns: readonly FlatVector[], row: number): number {
     if (this.keyCount === 0) return 0;
@@ -197,7 +285,7 @@ export class GroupCheckpoint {
         await this.#pace();
         const value = batch.columns[0];
         if (!value) throw new Error("Missing DISTINCT registry value");
-        hash.restoreDistinctValue(call, value, 0);
+        for (let r = 0; r < batch.length; r++) hash.restoreDistinctValue(call, value, r);
       }
     }
     for (const [call, lane] of this.#members) {
@@ -205,11 +293,13 @@ export class GroupCheckpoint {
       for await (const batch of lane.tape.read(lane.types)) {
         await this.#pace();
         const columns = batch.columns,
-          group = this.#group(hash, columns, 0),
           value = columns[this.keyCount];
         if (!value) throw new Error("Missing DISTINCT checkpoint value");
-        if (hash.groupCount !== this.#groups) throw new Error("Unknown membership group");
-        hash.restoreMember(call, group, value, 0);
+        for (let r = 0; r < batch.length; r++) {
+          const group = this.#group(hash, columns, r);
+          if (hash.groupCount !== this.#groups) throw new Error("Unknown membership group");
+          hash.restoreMember(call, group, value, r);
+        }
       }
     }
   }

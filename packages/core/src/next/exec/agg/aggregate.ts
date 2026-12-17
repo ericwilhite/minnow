@@ -50,6 +50,7 @@ import {
   type TaskClock,
 } from "../pipeline.js";
 import { DistinctSet } from "./distinct.js";
+import { PrimitiveDistinct, supportsPrimitiveDistinct } from "./primitive-distinct.js";
 import { ScalarByteDistinct, supportsScalarByteDistinct } from "./scalar-byte-distinct.js";
 import {
   GroupTopN,
@@ -63,7 +64,13 @@ import { PackedAverages } from "./packed-averages.js";
 import { TypedLayout, typedLayoutCalls } from "./typed-layout.js";
 import { PackedIntegers, packedIntegerCalls } from "./packed-integers.js";
 import type { PageColumnMap, ScanPageColumn } from "../page-consumer.js";
-import { accumulatorFor, fusedSums, updateGroupedPair, type Accumulator } from "./states.js";
+import {
+  accumulatorFor,
+  fusedSums,
+  updateGroupedPair,
+  updateGroupedTriple,
+  type Accumulator,
+} from "./states.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 
@@ -94,7 +101,7 @@ interface CompiledAggregate {
   readonly argument: Compiled | null;
   readonly sourceColumn: number | null;
   readonly filter: Predicate | null;
-  readonly distinct: DistinctSet | ScalarByteDistinct | null;
+  readonly distinct: DistinctSet | ScalarByteDistinct | PrimitiveDistinct | null;
   readonly selection: Selection;
   /** The output's type and, for a shared state, which of its results it reads. */
   readonly type: PhysicalType;
@@ -162,6 +169,8 @@ export interface AggregateOptions {
   readonly packedIntegers?: boolean;
   /** False retains the former separate numeric banks (benchmark control). */
   readonly typedLayout?: boolean;
+  /** Aggregate indices whose float64 AVG input is certified safe (N <= 2^26, |v| <= 1e120). */
+  readonly safeFloatAvgs?: ReadonlySet<number>;
 }
 
 /** Refuses what the operator cannot compile, before anything is allocated. */
@@ -373,6 +382,7 @@ export class AggregateOperator implements Operator {
           rel.groupBy.length === 0 && options.scalarByteDistinct !== false,
           packedMembers.get(k),
           options.batchDictionaryMinMax === true,
+          options.safeFloatAvgs?.has(k) === true,
         );
         this.#aggregates.push(compiled);
         if (sharing) shared.set(key, compiled);
@@ -441,6 +451,7 @@ export class AggregateOperator implements Operator {
     scalarBytes: boolean,
     packed?: Accumulator,
     batchDictionaryMinMax = false,
+    safeAverage = false,
   ): CompiledAggregate {
     const [arg] = call.args;
     const argument =
@@ -453,9 +464,9 @@ export class AggregateOperator implements Operator {
         call.type,
         argument?.type ?? null,
         this.#charge,
-        { batchDictionaryMinMax },
+        { batchDictionaryMinMax, safeAverage },
       );
-    let distinct: DistinctSet | ScalarByteDistinct | null = null;
+    let distinct: DistinctSet | ScalarByteDistinct | PrimitiveDistinct | null = null;
     let filter: Predicate | null;
     let selection: Selection;
     // Every fallible step after the accumulator is inside this scope, so a failure closes it.
@@ -465,12 +476,15 @@ export class AggregateOperator implements Operator {
         call.distinct && argument !== null
           ? scalarBytes && call.fn === "count" && supportsScalarByteDistinct(argument.type)
             ? new ScalarByteDistinct(argument.type, this.#charge)
-            : new DistinctSet(
-                argument.type,
-                this.#charge,
-                capacity,
-                groupedBitmap && call.fn === "count",
-              )
+            : (this.rel.groupBy.length === 0 ? scalarBytes : groupedBitmap) &&
+                supportsPrimitiveDistinct(argument.type)
+              ? new PrimitiveDistinct(argument.type, this.#charge)
+              : new DistinctSet(
+                  argument.type,
+                  this.#charge,
+                  capacity,
+                  groupedBitmap && call.fn === "count",
+                )
           : null;
       this.#takeArena(context, 2 * capacity);
       selection = { rows: new Uint16Array(capacity), count: 0 };
@@ -498,7 +512,7 @@ export class AggregateOperator implements Operator {
         call.filter === null && !call.distinct
           ? call.fn === "count_star" && call.args.length === 0
             ? null
-            : (call.fn === "sum" || call.fn === "count") &&
+            : (call.fn === "sum" || call.fn === "count" || call.fn === "avg") &&
                 call.args.length === 1 &&
                 arg?.op === "column"
               ? arg.index
@@ -546,7 +560,13 @@ export class AggregateOperator implements Operator {
       if (a.distinct !== null) {
         if (value === null)
           throw new Error("Hybrid DISTINCT argument must be materialized before routing");
-        bytes += a.distinct.growthBytes(value, countIn(batch.selection, batch.length));
+        const batchRows = countIn(batch.selection, batch.length);
+        bytes +=
+          a.distinct instanceof DistinctSet
+            ? a.distinct.growthBytes(value, batchRows, groups, this.#groups === null)
+            : a.distinct instanceof PrimitiveDistinct
+              ? a.distinct.growthBytes(value, batchRows, this.#groups === null ? 1 : groups)
+              : a.distinct.growthBytes(value, batchRows);
       }
     }
     return bytes;
@@ -814,6 +834,38 @@ export class AggregateOperator implements Operator {
         );
         index += 4;
         continue;
+      }
+      const third = this.#aggregates[index + 2];
+      if (
+        !scalar &&
+        this.#groupedUpdateFusion &&
+        next?.updates === true &&
+        third?.updates === true &&
+        aggregate.groupedColumn === null &&
+        typeof next.groupedColumn === "number" &&
+        typeof third.groupedColumn === "number"
+      ) {
+        const middle = batch.columns[next.groupedColumn];
+        const right = batch.columns[third.groupedColumn];
+        const rows = sorted ?? batch.selection;
+        if (
+          middle !== undefined &&
+          right !== undefined &&
+          updateGroupedTriple(
+            aggregate.accumulator,
+            next.accumulator,
+            third.accumulator,
+            null,
+            middle,
+            right,
+            gids,
+            rowsIn(rows),
+            countIn(rows, length),
+          )
+        ) {
+          index += 2;
+          continue;
+        }
       }
       if (
         !scalar &&
@@ -1093,7 +1145,7 @@ export class AggregateOperator implements Operator {
     let bytes = 0;
     const groups = this.#groups;
     if (groups !== null)
-      for (let c = 0; c < this.#keys.length; c++) bytes += groups.keyBytes(c, from, count);
+      for (let c = 0; c < this.#keys.length; c++) bytes += groups.keyVectorBytes(c, from, count);
     for (const aggregate of this.#aggregates)
       bytes += aggregate.accumulator.outputBytes(from, count);
     return bytes;
@@ -1289,11 +1341,12 @@ export class AggregateOperator implements Operator {
         this.#releaseOutput();
         throw error;
       }
-      const columns: FlatVector[] = [];
+      const columns: Vector[] = [];
       try {
         const groups = this.#groups;
         if (groups !== null)
-          for (let c = 0; c < this.#keys.length; c++) columns.push(groups.emitKey(c, from, count));
+          for (let c = 0; c < this.#keys.length; c++)
+            columns.push(groups.emitKeyVector(c, from, count));
         for (const aggregate of this.#aggregates)
           columns.push(
             aggregate.reads === "own" || aggregate.accumulator.emitAs === undefined

@@ -291,11 +291,465 @@ function extractCalendarField(
   return [BigInt(n), 0, 0];
 }
 
+const MAX_SAFE_BIG = 9_007_199_254_740_991n;
+
+/**
+ * Lazy calendar day lookup table covering 1900-01-01 .. 2100-12-31 (73,414 days, ~293 KiB).
+ * Each entry packs `(year << 12) | (quarter << 9) | (month << 5) | day` (all years AD 1900..2100).
+ * Days outside this range fall back to exact Hinnant civil-calendar arithmetic (preserving
+ * PostgreSQL's no-year-0 BC numbering).
+ */
+const DAY_TABLE_MIN = -36_524; // 1900-01-01 (days since 2000-01-01)
+const DAY_TABLE_MAX = 36_889; // 2100-12-31 (days since 2000-01-01)
+const DAY_TABLE_LEN = DAY_TABLE_MAX - DAY_TABLE_MIN + 1;
+const DAY_TABLE_OFFSET = -DAY_TABLE_MIN;
+
+const UNIT_YEAR = 0;
+const UNIT_MONTH = 1;
+const UNIT_DAY = 2;
+const UNIT_QUARTER = 3;
+const UNIT_DOW = 4;
+const UNIT_ISODOW = 5;
+
+let dayTableCache: Int32Array | null = null;
+
+function getDayTable(): Int32Array {
+  if (dayTableCache !== null) return dayTableCache;
+  const table = new Int32Array(DAY_TABLE_LEN);
+  let idx = 0;
+  for (let year = 1900; year <= 2100; year++) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    for (let month = 1; month <= 12; month++) {
+      const quarter = Math.floor((month - 1) / 3) + 1;
+      const ym = (year << 12) | (quarter << 9) | (month << 5);
+      const dim =
+        month === 2
+          ? leap
+            ? 29
+            : 28
+          : month === 4 || month === 6 || month === 9 || month === 11
+            ? 30
+            : 31;
+      for (let day = 1; day <= dim; day++) {
+        table[idx++] = ym | day;
+      }
+    }
+  }
+  dayTableCache = table;
+  return table;
+}
+
+/** Exact civil-calendar fallback for finite days outside [1900-01-01, 2100-12-31] (including BC). */
+function extractCalendarSlowInt(days: number, unitCode: number): number {
+  const z = days + PG_EPOCH_UNIX_DAYS + 719_468;
+  const era = Math.floor(z / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365,
+  );
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  if (unitCode === UNIT_MONTH) return month;
+  if (unitCode === UNIT_YEAR) {
+    const astroYear = yoe + era * 400 + (month <= 2 ? 1 : 0);
+    return astroYear <= 0 ? astroYear - 1 : astroYear;
+  }
+  if (unitCode === UNIT_DAY) return doy - Math.floor((153 * mp + 2) / 5) + 1;
+  return Math.floor((month - 1) / 3) + 1;
+}
+
+function fastUnitCode(unit: TemporalField): number {
+  switch (unit) {
+    case "year":
+      return UNIT_YEAR;
+    case "month":
+      return UNIT_MONTH;
+    case "day":
+      return UNIT_DAY;
+    case "quarter":
+      return UNIT_QUARTER;
+    case "dow":
+      return UNIT_DOW;
+    case "isodow":
+      return UNIT_ISODOW;
+    default:
+      return -1;
+  }
+}
+
+const US_PER_DAY = 86_400_000_000;
+const INV_US_PER_DAY = 1 / US_PER_DAY;
+/** 2^21: a high word strictly inside ±2^21 keeps `high * 2^32 + low` inside ±(2^53 − 1). */
+const SAFE_HIGH_WORD = 0x20_0000;
+
+/**
+ * Widens active valid BigInt64 timestamps into `out` as exact doubles via two 32-bit word reads
+ * per row. Returns false if any active valid value leaves the safe integer range.
+ */
+function widenSafeInt64(
+  values: BigInt64Array,
+  out: Float64Array,
+  rows: Uint16Array,
+  selection: Selection | null,
+  validity: Uint32Array | null,
+  count: number,
+): boolean {
+  const words = new Int32Array(values.buffer, values.byteOffset, values.length * 2);
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (validity === null) {
+    if (selection === null) {
+      for (let row = 0; row < count; row++) {
+        const high = words[2 * row + 1] as number;
+        if (high <= -SAFE_HIGH_WORD || high >= SAFE_HIGH_WORD) return false;
+        out[row] = high * 4_294_967_296 + ((words[2 * row] as number) >>> 0);
+      }
+      return true;
+    }
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] as number;
+      const high = words[2 * row + 1] as number;
+      if (high <= -SAFE_HIGH_WORD || high >= SAFE_HIGH_WORD) return false;
+      out[row] = high * 4_294_967_296 + ((words[2 * row] as number) >>> 0);
+    }
+    return true;
+  }
+  if (selection === null) {
+    for (let row = 0; row < count; row++) {
+      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+      const high = words[2 * row + 1] as number;
+      if (high <= -SAFE_HIGH_WORD || high >= SAFE_HIGH_WORD) return false;
+      out[row] = high * 4_294_967_296 + ((words[2 * row] as number) >>> 0);
+    }
+    return true;
+  }
+  for (let k = 0; k < count; k++) {
+    const row = rows[k] as number;
+    if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+    const high = words[2 * row + 1] as number;
+    if (high <= -SAFE_HIGH_WORD || high >= SAFE_HIGH_WORD) return false;
+    out[row] = high * 4_294_967_296 + ((words[2 * row] as number) >>> 0);
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  return true;
+}
+
+const MONTH_IDX_MIN_MICROS = DAY_TABLE_MIN * US_PER_DAY;
+const MONTH_IDX_MAX_MICROS = (DAY_TABLE_MAX + 1) * US_PER_DAY;
+
+let monthIndexTableCache: Uint16Array | null = null;
+
+/**
+ * Lazy exact `year * 12 + month` lookup table covering 1900-01-01 .. 2100-12-31 (73,414 days,
+ * ~146 KiB). Values lie in 22,801 .. 25,212 (Uint16); multi-year datasets stay L1-resident.
+ */
+function getMonthIndexTable(): Uint16Array {
+  if (monthIndexTableCache !== null) return monthIndexTableCache;
+  const table = new Uint16Array(DAY_TABLE_LEN);
+  let idx = 0;
+  for (let year = 1900; year <= 2100; year++) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    for (let month = 1; month <= 12; month++) {
+      const value = year * 12 + month;
+      const dim =
+        month === 2
+          ? leap
+            ? 29
+            : 28
+          : month === 4 || month === 6 || month === 9 || month === 11
+            ? 30
+            : 31;
+      for (let day = 0; day < dim; day++) {
+        table[idx++] = value;
+      }
+    }
+  }
+  monthIndexTableCache = table;
+  return table;
+}
+
+/** Exact `pgYear * 12 + month` fallback for finite days outside 1900..2100 (including BC). */
+function calendarMonthIndexSlow(days: number): number {
+  const z = days + PG_EPOCH_UNIX_DAYS + 719_468;
+  const era = Math.floor(z / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365,
+  );
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  const astroYear = yoe + era * 400 + (month <= 2 ? 1 : 0);
+  const pgYear = astroYear <= 0 ? astroYear - 1 : astroYear;
+  return pgYear * 12 + month;
+}
+
+/** Dense non-null safe timestamp -> `year * 12 + month`; false if any value leaves ±8e15 µs. */
+function monthIndexDenseTimestamp(
+  vals: Float64Array,
+  count: number,
+  outArr: Float64Array,
+): boolean {
+  const table = getMonthIndexTable();
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  for (let i = 0; i < count; i++) {
+    const raw = vals[i] as number;
+    if (raw >= MONTH_IDX_MIN_MICROS && raw < MONTH_IDX_MAX_MICROS) {
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
+      outArr[i] = table[days + DAY_TABLE_OFFSET] as number;
+      continue;
+    }
+    if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
+    let days = Math.floor(raw * INV_US_PER_DAY);
+    const dayStart = days * US_PER_DAY;
+    if (dayStart > raw) days -= 1;
+    else if (dayStart + US_PER_DAY <= raw) days += 1;
+    outArr[i] = calendarMonthIndexSlow(days);
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  return true;
+}
+
+/** Dense non-null date -> `year * 12 + month`; false on ±Infinity sentinel. */
+function monthIndexDenseDate(vals: Int32Array, count: number, outArr: Float64Array): boolean {
+  const table = getMonthIndexTable();
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  for (let i = 0; i < count; i++) {
+    const days = vals[i] as number;
+    const idx = days + DAY_TABLE_OFFSET;
+    if (idx >>> 0 < DAY_TABLE_LEN) {
+      outArr[i] = table[idx] as number;
+      continue;
+    }
+    if (days === DATE_POS_INFINITY || days === DATE_NEG_INFINITY) return false;
+    outArr[i] = calendarMonthIndexSlow(days);
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  return true;
+}
+
+/** Recognizes constant EXTRACT/DATE_PART unit tokens that decode to `"year"` or `"month"`. */
+export function parseCalendarMonthUnit(data: VarlenData, slot: number): "year" | "month" | null {
+  const start = data.offsets[slot] ?? 0;
+  const end = Math.min(data.offsets[slot + 1] ?? 0, start + 10);
+  let token = "";
+  for (let at = start; at < end; at++) {
+    const b = data.bytes[at] ?? 0;
+    if (b === 0) break;
+    token += String.fromCharCode(b >= 65 && b <= 90 ? b + 32 : b);
+  }
+  const field = EXTRACT_TOKENS.get(token);
+  return field === "year" || field === "month" ? field : null;
+}
+
+function isAllValidBits(validity: Uint32Array, count: number): boolean {
+  const full = count >>> 5;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  for (let w = 0; w < full; w++) {
+    if ((validity[w] as number) !== 0xffff_ffff) return false;
+  }
+  const rem = count & 31;
+  if (rem !== 0) {
+    const mask = ((1 << rem) >>> 0) - 1;
+    if (((validity[full] as number) & mask) !== mask) return false;
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  return true;
+}
+
+/** Dense non-null safe timestamp extraction into `outArr`; false if any value leaves ±8e15 µs. */
+function extractDenseTimestamp(
+  unitCode: number,
+  vals: Float64Array,
+  count: number,
+  outArr: Float64Array,
+): boolean {
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (unitCode === UNIT_DOW) {
+    for (let i = 0; i < count; i++) {
+      const raw = vals[i] as number;
+      if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
+      const r = (days + 6) % 7;
+      outArr[i] = r < 0 ? r + 7 : r + 0;
+    }
+    return true;
+  }
+  if (unitCode === UNIT_ISODOW) {
+    for (let i = 0; i < count; i++) {
+      const raw = vals[i] as number;
+      if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
+      const r = (days + 5) % 7;
+      outArr[i] = (r < 0 ? r + 7 : r) + 1;
+    }
+    return true;
+  }
+  const table = getDayTable();
+  if (unitCode === UNIT_YEAR) {
+    for (let i = 0; i < count; i++) {
+      const raw = vals[i] as number;
+      if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
+      const idx = days + DAY_TABLE_OFFSET;
+      outArr[i] =
+        idx >>> 0 < DAY_TABLE_LEN
+          ? (table[idx] as number) >>> 12
+          : extractCalendarSlowInt(days, UNIT_YEAR);
+    }
+    return true;
+  }
+  if (unitCode === UNIT_MONTH) {
+    for (let i = 0; i < count; i++) {
+      const raw = vals[i] as number;
+      if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
+      const idx = days + DAY_TABLE_OFFSET;
+      outArr[i] =
+        idx >>> 0 < DAY_TABLE_LEN
+          ? ((table[idx] as number) >>> 5) & 15
+          : extractCalendarSlowInt(days, UNIT_MONTH);
+    }
+    return true;
+  }
+  if (unitCode === UNIT_DAY) {
+    for (let i = 0; i < count; i++) {
+      const raw = vals[i] as number;
+      if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
+      const idx = days + DAY_TABLE_OFFSET;
+      outArr[i] =
+        idx >>> 0 < DAY_TABLE_LEN
+          ? (table[idx] as number) & 31
+          : extractCalendarSlowInt(days, UNIT_DAY);
+    }
+    return true;
+  }
+  for (let i = 0; i < count; i++) {
+    const raw = vals[i] as number;
+    if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
+    let days = Math.floor(raw * INV_US_PER_DAY);
+    const dayStart = days * US_PER_DAY;
+    if (dayStart > raw) days -= 1;
+    else if (dayStart + US_PER_DAY <= raw) days += 1;
+    const idx = days + DAY_TABLE_OFFSET;
+    outArr[i] =
+      idx >>> 0 < DAY_TABLE_LEN
+        ? ((table[idx] as number) >>> 9) & 7
+        : extractCalendarSlowInt(days, UNIT_QUARTER);
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  return true;
+}
+
+/** Dense non-null date extraction into `outArr`; false on ±Infinity sentinel. */
+function extractDenseDate(
+  unitCode: number,
+  vals: Int32Array,
+  count: number,
+  outArr: Float64Array,
+): boolean {
+  if (unitCode === UNIT_DOW) {
+    for (let i = 0; i < count; i++) {
+      const days = vals[i] ?? 0;
+      if (days === DATE_POS_INFINITY || days === DATE_NEG_INFINITY) return false;
+      const r = (days + 6) % 7;
+      outArr[i] = r < 0 ? r + 7 : r + 0;
+    }
+    return true;
+  }
+  if (unitCode === UNIT_ISODOW) {
+    for (let i = 0; i < count; i++) {
+      const days = vals[i] ?? 0;
+      if (days === DATE_POS_INFINITY || days === DATE_NEG_INFINITY) return false;
+      const r = (days + 5) % 7;
+      outArr[i] = (r < 0 ? r + 7 : r) + 1;
+    }
+    return true;
+  }
+  const table = getDayTable();
+  if (unitCode === UNIT_YEAR) {
+    for (let i = 0; i < count; i++) {
+      const days = vals[i] ?? 0;
+      if (days === DATE_POS_INFINITY || days === DATE_NEG_INFINITY) return false;
+      const idx = days + DAY_TABLE_OFFSET;
+      outArr[i] =
+        idx >= 0 && idx < DAY_TABLE_LEN
+          ? (table[idx] ?? 0) >>> 12
+          : extractCalendarSlowInt(days, UNIT_YEAR);
+    }
+    return true;
+  }
+  if (unitCode === UNIT_MONTH) {
+    for (let i = 0; i < count; i++) {
+      const days = vals[i] ?? 0;
+      if (days === DATE_POS_INFINITY || days === DATE_NEG_INFINITY) return false;
+      const idx = days + DAY_TABLE_OFFSET;
+      outArr[i] =
+        idx >= 0 && idx < DAY_TABLE_LEN
+          ? ((table[idx] ?? 0) >>> 5) & 15
+          : extractCalendarSlowInt(days, UNIT_MONTH);
+    }
+    return true;
+  }
+  if (unitCode === UNIT_DAY) {
+    for (let i = 0; i < count; i++) {
+      const days = vals[i] ?? 0;
+      if (days === DATE_POS_INFINITY || days === DATE_NEG_INFINITY) return false;
+      const idx = days + DAY_TABLE_OFFSET;
+      outArr[i] =
+        idx >= 0 && idx < DAY_TABLE_LEN
+          ? (table[idx] ?? 0) & 31
+          : extractCalendarSlowInt(days, UNIT_DAY);
+    }
+    return true;
+  }
+  for (let i = 0; i < count; i++) {
+    const days = vals[i] ?? 0;
+    if (days === DATE_POS_INFINITY || days === DATE_NEG_INFINITY) return false;
+    const idx = days + DAY_TABLE_OFFSET;
+    outArr[i] =
+      idx >= 0 && idx < DAY_TABLE_LEN
+        ? ((table[idx] ?? 0) >>> 9) & 7
+        : extractCalendarSlowInt(days, UNIT_QUARTER);
+  }
+  return true;
+}
+
+interface Int128ExtractBuffers {
+  readonly output: FlatVector;
+  readonly limbs: Uint32Array;
+  readonly scales: Uint16Array;
+  readonly specials: Uint8Array;
+}
+
 class TemporalExtract implements Compiled {
-  readonly #output: FlatVector;
-  readonly #limbs: Uint32Array | null;
-  readonly #scales: Uint16Array | null;
-  readonly #specials: Uint8Array | null;
+  readonly #capacity: number;
+  readonly #floatOutput: FlatVector | null;
+  readonly #safeOutput: FlatVector | null;
+  #int128Output: FlatVector | null = null;
+  #limbs: Uint32Array | null = null;
+  #scales: Uint16Array | null = null;
+  #specials: Uint8Array | null = null;
+  readonly #safeCoeffs: Float64Array | null;
   readonly #floats: Float64Array | null;
   readonly #validity: Uint32Array;
   constructor(
@@ -305,75 +759,315 @@ class TemporalExtract implements Compiled {
     arena: OutputArena,
   ) {
     const floating = type.kind === "float64";
-    arena.take(arena.capacity * (floating ? 8 : 19) + 4096);
-    const limbs = floating ? null : new Uint32Array(arena.capacity * 4);
-    const scales = floating ? null : new Uint16Array(arena.capacity);
-    const specials = floating ? null : new Uint8Array(arena.capacity);
-    const floats = floating ? new Float64Array(arena.capacity) : null;
-    this.#limbs = limbs;
-    this.#scales = scales;
-    this.#specials = specials;
-    this.#floats = floats;
+    this.#capacity = arena.capacity;
+    arena.take(arena.capacity * (floating ? 8 : 27) + 4096);
     this.#validity = arena.validity();
-    this.#output = {
-      form: "flat",
-      type,
-      length: 0,
-      validity: this.#validity,
-      data:
-        floats !== null
-          ? { layout: "f64", values: floats }
-          : {
-              layout: "decimal",
-              scale: null,
-              scales: scales ?? new Uint16Array(0),
-              coefficients: { repr: "int128", limbs: limbs ?? new Uint32Array(0) },
-              specials: specials ?? new Uint8Array(0),
-            },
+    if (floating) {
+      const floats = new Float64Array(arena.capacity);
+      this.#floats = floats;
+      this.#safeCoeffs = null;
+      this.#floatOutput = {
+        form: "flat",
+        type,
+        length: 0,
+        validity: this.#validity,
+        data: { layout: "f64", values: floats },
+      };
+      this.#safeOutput = null;
+    } else {
+      const safeCoeffs = new Float64Array(arena.capacity);
+      this.#floats = null;
+      this.#safeCoeffs = safeCoeffs;
+      this.#floatOutput = null;
+      this.#safeOutput = {
+        form: "flat",
+        type,
+        length: 0,
+        validity: this.#validity,
+        data: {
+          layout: "decimal",
+          scale: 0,
+          scales: null,
+          coefficients: { repr: "safe", values: safeCoeffs },
+          specials: null,
+        },
+      };
+    }
+  }
+  #ensureInt128(): Int128ExtractBuffers {
+    if (
+      this.#int128Output === null ||
+      this.#limbs === null ||
+      this.#scales === null ||
+      this.#specials === null
+    ) {
+      const limbs = new Uint32Array(this.#capacity * 4);
+      const scales = new Uint16Array(this.#capacity);
+      const specials = new Uint8Array(this.#capacity);
+      this.#limbs = limbs;
+      this.#scales = scales;
+      this.#specials = specials;
+      this.#int128Output = {
+        form: "flat",
+        type: this.type,
+        length: 0,
+        validity: this.#validity,
+        data: {
+          layout: "decimal",
+          scale: null,
+          scales,
+          coefficients: { repr: "int128", limbs },
+          specials,
+        },
+      };
+    }
+    return {
+      output: this.#int128Output,
+      limbs: this.#limbs,
+      scales: this.#scales,
+      specials: this.#specials,
     };
+  }
+  #allNullOutput(length: number): FlatVector {
+    this.#validity.fill(0);
+    if (this.#floatOutput !== null) {
+      this.#floatOutput.length = length;
+      this.#floatOutput.validity = this.#validity;
+      return this.#floatOutput;
+    }
+    this.#safeCoeffs?.fill(0, 0, length);
+    const out = this.#safeOutput;
+    if (out === null) throw new TypeError("TemporalExtract: missing safe output");
+    out.length = length;
+    out.validity = this.#validity;
+    return out;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const fieldV = this.field.evaluate(batch, rows);
     const inputV = this.input.evaluate(batch, rows);
     const fd = flatOf(fieldV).data as VarlenData;
     const id = flatOf(inputV).data;
-    this.#validity.fill(0);
-    if (this.#specials !== null) this.#specials.fill(0);
     const active = rowsIn(rows);
     const count = countIn(rows, batch.length);
     const inputType = this.input.type;
+    const constField = fieldV.form === "constant";
+    if (constField && !isValidSlot(fieldV, 0)) {
+      return this.#allNullOutput(batch.length);
+    }
+    // PostgreSQL STRICT semantics: parse the constant unit lazily only once at least one active
+    // row has a non-NULL input, so all-NULL inputs return NULL instead of throwing unit errors.
+    let constUnit: TemporalField | null = null;
+    if (constField) {
+      let hasNonNullInput = false;
+      if (inputV.form === "constant") {
+        hasNonNullInput = count > 0 && isValidSlot(inputV, 0);
+      } else if (inputV.validity === null) {
+        hasNonNullInput = count > 0;
+      } else {
+        const iv = inputV.validity;
+        for (let k = 0; k < count; k++) {
+          const row = rows === null ? k : (active[k] ?? 0);
+          if ((((iv[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0) {
+            hasNonNullInput = true;
+            break;
+          }
+        }
+      }
+      if (!hasNonNullInput) {
+        return this.#allNullOutput(batch.length);
+      }
+      constUnit = parseExtractField(fd, 0, inputType);
+    }
+
+    // Fast allocation-free lookup-table path for common calendar extractions over finite
+    // safe timestamps/dates (including flat BigInt64 timestamps widened in place when safe).
+    const unitCode = constUnit !== null ? fastUnitCode(constUnit) : -1;
+    if (
+      unitCode >= 0 &&
+      inputV.form === "flat" &&
+      ((id.layout === "int64" && inputType.kind !== "time") ||
+        (id.layout === "i32" && inputType.kind === "date"))
+    ) {
+      const validity = inputV.validity;
+      const allValid = validity === null || (rows === null && isAllValidBits(validity, count));
+      const outValidity = this.#validity;
+      const outArr = this.#floats ?? this.#safeCoeffs;
+      if (outArr === null) throw new TypeError("TemporalExtract: missing output buffer");
+      const isDate = id.layout === "i32";
+      let safeTsVals: Float64Array | null = null;
+      if (id.layout === "int64") {
+        if (id.values.repr === "safe") {
+          safeTsVals = id.values.values;
+        } else if (widenSafeInt64(id.values.values, outArr, active, rows, validity, count)) {
+          safeTsVals = outArr;
+        }
+      }
+      if (id.layout === "i32" || safeTsVals !== null) {
+        const tsVals = safeTsVals;
+        let ok = true;
+        if (rows === null && allValid) {
+          ok =
+            id.layout === "i32"
+              ? extractDenseDate(unitCode, id.values, count, outArr)
+              : tsVals !== null && extractDenseTimestamp(unitCode, tsVals, count, outArr);
+        } else {
+          const safeVals = id.layout === "i32" ? id.values : tsVals;
+          if (safeVals === null) throw new TypeError("TemporalExtract: missing safe buffer");
+          const table = unitCode <= UNIT_QUARTER ? getDayTable() : null;
+          if (validity !== null) outValidity.fill(0);
+          for (let k = 0; k < count; k++) {
+            const row = rows === null ? k : (active[k] ?? 0);
+            if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              outArr[row] = 0;
+              continue;
+            }
+            let days: number;
+            if (isDate) {
+              const raw = safeVals[row] ?? 0;
+              if (raw === DATE_POS_INFINITY || raw === DATE_NEG_INFINITY) {
+                ok = false;
+                break;
+              }
+              days = raw;
+            } else {
+              const raw = safeVals[row] ?? 0;
+              // Stay well within safe JS integer range (|raw| <= 8e15 µs covers ~253 years around 2000).
+              if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) {
+                ok = false;
+                break;
+              }
+              days = Math.floor(raw * INV_US_PER_DAY);
+              const dayStart = days * US_PER_DAY;
+              if (dayStart > raw) days -= 1;
+              else if (dayStart + US_PER_DAY <= raw) days += 1;
+            }
+            let n: number;
+            if (unitCode === UNIT_DOW) {
+              const r = (days + 6) % 7;
+              n = r < 0 ? r + 7 : r + 0;
+            } else if (unitCode === UNIT_ISODOW) {
+              const r = (days + 5) % 7;
+              n = (r < 0 ? r + 7 : r) + 1;
+            } else {
+              const idx = days + DAY_TABLE_OFFSET;
+              if (table !== null && idx >= 0 && idx < DAY_TABLE_LEN) {
+                const packed = table[idx] ?? 0;
+                n =
+                  unitCode === UNIT_YEAR
+                    ? packed >>> 12
+                    : unitCode === UNIT_MONTH
+                      ? (packed >>> 5) & 15
+                      : unitCode === UNIT_DAY
+                        ? packed & 31
+                        : (packed >>> 9) & 7;
+              } else {
+                n = extractCalendarSlowInt(days, unitCode);
+              }
+            }
+            outArr[row] = n;
+            if (validity !== null) {
+              outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
+            }
+          }
+        }
+        if (ok) {
+          const out = this.#floatOutput ?? this.#safeOutput;
+          if (out === null) throw new TypeError("TemporalExtract: missing output");
+          out.length = batch.length;
+          out.validity = allValid ? null : outValidity;
+          return out;
+        }
+      }
+    }
+
+    const outValidity = this.#validity;
+    outValidity.fill(0);
+    const floats = this.#floats;
+    if (floats !== null && this.#floatOutput !== null) {
+      for (let k = 0; k < count; k++) {
+        const row = active[k] ?? 0;
+        if (!isValidSlot(fieldV, row) || !isValidSlot(inputV, row)) continue;
+        const unit = constUnit ?? parseExtractField(fd, slotIndex(fieldV, row), inputType);
+        const ii = slotIndex(inputV, row);
+        const rawDays = id.layout === "i32" ? (id.values[ii] ?? 0) : 0;
+        const rawMicros = id.layout === "int64" ? int64At(id.values, ii) : 0n;
+        const extracted = extractCalendarField(unit, inputType, rawDays, rawMicros);
+        if (extracted === null) continue;
+        const [coeff, scale, special] = extracted;
+        if (special === 2) floats[row] = Infinity;
+        else if (special === 3) floats[row] = -Infinity;
+        else if (scale === 0) floats[row] = Number(coeff);
+        else {
+          const factor = 10n ** BigInt(scale);
+          floats[row] = Number(coeff / factor) + Number(coeff % factor) / 10 ** scale;
+        }
+        outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
+      }
+      this.#floatOutput.length = batch.length;
+      this.#floatOutput.validity = outValidity;
+      return this.#floatOutput;
+    }
+
+    const safeCoeffs = this.#safeCoeffs;
+    const safeOutput = this.#safeOutput;
+    if (safeCoeffs === null || safeOutput === null)
+      throw new TypeError("TemporalExtract: missing decimal output");
+    let wide: Int128ExtractBuffers | null = null;
     for (let k = 0; k < count; k++) {
       const row = active[k] ?? 0;
-      if (!isValidSlot(fieldV, row) || !isValidSlot(inputV, row)) continue;
-      const unit = parseExtractField(fd, slotIndex(fieldV, row), inputType);
+      if (!isValidSlot(fieldV, row) || !isValidSlot(inputV, row)) {
+        if (wide === null) safeCoeffs[row] = 0;
+        continue;
+      }
+      const unit = constUnit ?? parseExtractField(fd, slotIndex(fieldV, row), inputType);
       const ii = slotIndex(inputV, row);
       const rawDays = id.layout === "i32" ? (id.values[ii] ?? 0) : 0;
       const rawMicros = id.layout === "int64" ? int64At(id.values, ii) : 0n;
       const extracted = extractCalendarField(unit, inputType, rawDays, rawMicros);
-      if (extracted === null) continue;
+      if (extracted === null) {
+        if (wide === null) safeCoeffs[row] = 0;
+        continue;
+      }
       const [coeff, scale, special] = extracted;
-      if (this.#floats !== null) {
-        if (special === 2) this.#floats[row] = Infinity;
-        else if (special === 3) this.#floats[row] = -Infinity;
-        else if (scale === 0) this.#floats[row] = Number(coeff);
-        else {
-          const factor = 10n ** BigInt(scale);
-          this.#floats[row] = Number(coeff / factor) + Number(coeff % factor) / 10 ** scale;
+      if (
+        wide === null &&
+        special === 0 &&
+        scale === 0 &&
+        coeff >= -MAX_SAFE_BIG &&
+        coeff <= MAX_SAFE_BIG
+      ) {
+        safeCoeffs[row] = Number(coeff) + 0;
+      } else {
+        if (wide === null) {
+          wide = this.#ensureInt128();
+          wide.specials.fill(0);
+          for (let p = 0; p < k; p++) {
+            const prevRow = active[p] ?? 0;
+            if ((((outValidity[prevRow >>> 5] ?? 0) >>> (prevRow & 31)) & 1) === 0) continue;
+            setInt128(wide.limbs, prevRow, BigInt(safeCoeffs[prevRow] ?? 0));
+            wide.scales[prevRow] = 0;
+            wide.specials[prevRow] = 0;
+          }
         }
-      } else if (this.#specials !== null && this.#limbs !== null && this.#scales !== null) {
-        this.#specials[row] = special;
+        wide.specials[row] = special;
         if (special === 0) {
-          setInt128(this.#limbs, row, coeff);
-          this.#scales[row] = scale;
+          setInt128(wide.limbs, row, coeff);
+          wide.scales[row] = scale;
         } else {
-          setInt128(this.#limbs, row, 0n);
-          this.#scales[row] = 0;
+          setInt128(wide.limbs, row, 0n);
+          wide.scales[row] = 0;
         }
       }
-      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
     }
-    this.#output.length = batch.length;
-    return this.#output;
+    if (wide === null) {
+      safeOutput.length = batch.length;
+      safeOutput.validity = outValidity;
+      return safeOutput;
+    }
+    wide.output.length = batch.length;
+    wide.output.validity = outValidity;
+    return wide.output;
   }
 }
 
@@ -1580,6 +2274,176 @@ class ToTimestampNode implements Compiled {
   }
 }
 
+class CalendarMonthIndex implements Compiled {
+  readonly #output: FlatVector;
+  readonly #outArr: Float64Array;
+  readonly #validity: Uint32Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly input: Compiled,
+    arena: OutputArena,
+  ) {
+    if (type.kind !== "float64" && type.kind !== "decimal")
+      throw new TypeError(`CalendarMonthIndex expects decimal or float64, got ${type.kind}`);
+    if (input.type.kind !== "date" && input.type.kind !== "timestamp")
+      throw new TypeError(`CalendarMonthIndex expects date or timestamp, got ${input.type.kind}`);
+    arena.take(arena.capacity * 8 + 4096);
+    const outArr = new Float64Array(arena.capacity);
+    this.#outArr = outArr;
+    this.#validity = arena.validity();
+    this.#output =
+      type.kind === "float64"
+        ? {
+            form: "flat",
+            type,
+            length: 0,
+            validity: this.#validity,
+            data: { layout: "f64", values: outArr },
+          }
+        : {
+            form: "flat",
+            type,
+            length: 0,
+            validity: this.#validity,
+            data: {
+              layout: "decimal",
+              scale: 0,
+              scales: null,
+              coefficients: { repr: "safe", values: outArr },
+              specials: null,
+            },
+          };
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    const inputV = this.input.evaluate(batch, rows);
+    const id = flatOf(inputV).data;
+    const active = rowsIn(rows);
+    const count = countIn(rows, batch.length);
+    const outArr = this.#outArr;
+    const outValidity = this.#validity;
+    const isDate = this.input.type.kind === "date";
+
+    if (inputV.form === "flat" && (isDate ? id.layout === "i32" : id.layout === "int64")) {
+      const validity = inputV.validity;
+      const allValid = validity === null || (rows === null && isAllValidBits(validity, count));
+      let safeTsVals: Float64Array | null = null;
+      if (!isDate && id.layout === "int64") {
+        if (id.values.repr === "safe") {
+          safeTsVals = id.values.values;
+        } else if (widenSafeInt64(id.values.values, outArr, active, rows, validity, count)) {
+          safeTsVals = outArr;
+        }
+      }
+      if (id.layout === "i32" || safeTsVals !== null) {
+        const tsVals = safeTsVals;
+        let ok = true;
+        if (rows === null && allValid) {
+          ok =
+            id.layout === "i32"
+              ? monthIndexDenseDate(id.values, count, outArr)
+              : tsVals !== null && monthIndexDenseTimestamp(tsVals, count, outArr);
+        } else {
+          const table = getMonthIndexTable();
+          if (validity !== null) outValidity.fill(0);
+          if (id.layout === "i32") {
+            const dateVals = id.values;
+            for (let k = 0; k < count; k++) {
+              const row = rows === null ? k : (active[k] ?? 0);
+              if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+                outArr[row] = 0;
+                continue;
+              }
+              const days = dateVals[row] ?? 0;
+              const idx = days + DAY_TABLE_OFFSET;
+              if (idx >>> 0 < DAY_TABLE_LEN) {
+                outArr[row] = table[idx] ?? 0;
+              } else {
+                if (days === DATE_POS_INFINITY || days === DATE_NEG_INFINITY) {
+                  ok = false;
+                  break;
+                }
+                outArr[row] = calendarMonthIndexSlow(days);
+              }
+              if (validity !== null) {
+                outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
+              }
+            }
+          } else if (tsVals !== null) {
+            for (let k = 0; k < count; k++) {
+              const row = rows === null ? k : (active[k] ?? 0);
+              if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+                outArr[row] = 0;
+                continue;
+              }
+              const raw = tsVals[row] ?? 0;
+              if (raw >= MONTH_IDX_MIN_MICROS && raw < MONTH_IDX_MAX_MICROS) {
+                let days = Math.floor(raw * INV_US_PER_DAY);
+                const dayStart = days * US_PER_DAY;
+                if (dayStart > raw) days -= 1;
+                else if (dayStart + US_PER_DAY <= raw) days += 1;
+                outArr[row] = table[days + DAY_TABLE_OFFSET] ?? 0;
+              } else {
+                if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) {
+                  ok = false;
+                  break;
+                }
+                let days = Math.floor(raw * INV_US_PER_DAY);
+                const dayStart = days * US_PER_DAY;
+                if (dayStart > raw) days -= 1;
+                else if (dayStart + US_PER_DAY <= raw) days += 1;
+                outArr[row] = calendarMonthIndexSlow(days);
+              }
+              if (validity !== null) {
+                outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
+              }
+            }
+          }
+        }
+        if (ok) {
+          this.#output.length = batch.length;
+          this.#output.validity = allValid ? null : outValidity;
+          return this.#output;
+        }
+      }
+    }
+
+    // General path: constants, dictionaries, ±Infinity (-> NULL since EXTRACT(month) is NULL),
+    // and arbitrary BigInt64 timestamps outside ±8e15 µs (including BC and far-future dates).
+    const table = getMonthIndexTable();
+    outValidity.fill(0);
+    for (let k = 0; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (!isValidSlot(inputV, row)) {
+        outArr[row] = 0;
+        continue;
+      }
+      const ii = slotIndex(inputV, row);
+      let days: number;
+      if (isDate) {
+        const rawDays = id.layout === "i32" ? (id.values[ii] ?? 0) : 0;
+        if (rawDays === DATE_POS_INFINITY || rawDays === DATE_NEG_INFINITY) {
+          outArr[row] = 0;
+          continue;
+        }
+        days = rawDays;
+      } else {
+        const rawMicros = id.layout === "int64" ? int64At(id.values, ii) : 0n;
+        if (rawMicros === TIMESTAMP_POS_INFINITY || rawMicros === TIMESTAMP_NEG_INFINITY) {
+          outArr[row] = 0;
+          continue;
+        }
+        days = splitTimestamp(rawMicros)[0];
+      }
+      const idx = days + DAY_TABLE_OFFSET;
+      outArr[row] = idx >>> 0 < DAY_TABLE_LEN ? (table[idx] ?? 0) : calendarMonthIndexSlow(days);
+      outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#output.length = batch.length;
+    this.#output.validity = outValidity;
+    return this.#output;
+  }
+}
+
 export function compileTemporalExtract(
   type: PhysicalType,
   field: Compiled,
@@ -1587,6 +2451,14 @@ export function compileTemporalExtract(
   arena: OutputArena,
 ): Compiled {
   return new TemporalExtract(type, field, input, arena);
+}
+
+export function compileCalendarMonthIndex(
+  type: PhysicalType,
+  input: Compiled,
+  arena: OutputArena,
+): Compiled {
+  return new CalendarMonthIndex(type, input, arena);
 }
 
 export function compileTemporalFunction(

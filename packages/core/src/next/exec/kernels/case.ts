@@ -17,7 +17,7 @@ import type { Batch, FlatVector, Selection, Vector, VectorData } from "../../vec
 import { truthAt } from "./logic.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
 import {
-  IDENTITY,
+  IDENTITY as IMPORTED_IDENTITY,
   copyFixedSlot,
   flatOf,
   nullConstant,
@@ -26,6 +26,8 @@ import {
   type Compiled,
   type OutputArena,
 } from "./vectors.js";
+
+const IDENTITY = IMPORTED_IDENTITY;
 
 const TRUE = 1;
 const EMPTY = new Uint8Array(0);
@@ -140,8 +142,33 @@ class Assembler {
     }
   }
 
+  /** The fixed output vector for direct numeric fast paths, or null for varlen/decimal/int64-wide. */
+  fixedNumeric(): {
+    readonly vector: FlatVector;
+    readonly values: Float64Array | Float32Array | Int32Array | Uint8Array;
+  } | null {
+    const out = this.#fixed;
+    if (out === null) return null;
+    const data = out.data;
+    if (
+      data.layout === "bool" ||
+      data.layout === "i32" ||
+      data.layout === "f32" ||
+      data.layout === "f64"
+    )
+      return { vector: out, values: data.values };
+    if (data.layout === "int64" && data.values.repr === "safe")
+      return { vector: out, values: data.values.values };
+    return null;
+  }
+
   /** The output over `parts`; `missing` rows (a CASE without ELSE, an all-null COALESCE) are null. */
-  assemble(length: number, parts: readonly Part[], missing: Selection | null): Vector {
+  assemble(
+    length: number,
+    parts: readonly Part[],
+    missing: Selection | null,
+    partsAlreadyValid = false,
+  ): Vector {
     // In a borrowed expression frame, a sole branch already has every computed value.
     // Other slots are unspecified by Compiled; no bytes need copying or growing.
     const part = parts[0];
@@ -153,7 +180,7 @@ class Assembler {
       (missing === null || missing.count === 0)
     )
       return { ...part.vector, type: this.type, length };
-    const validity = this.#validityOf(parts, missing);
+    const validity = this.#validityOf(parts, missing, partsAlreadyValid);
     switch (this.#layout) {
       case "varlen":
         return this.#varlen(length, parts, validity);
@@ -165,21 +192,37 @@ class Assembler {
   }
 
   /** Null when every part is all-valid and no row is missing; else the computed rows' bits. */
-  #validityOf(parts: readonly Part[], missing: Selection | null): Uint32Array | null {
+  #validityOf(
+    parts: readonly Part[],
+    missing: Selection | null,
+    partsAlreadyValid = false,
+  ): Uint32Array | null {
     if (missing === null || missing.count === 0) {
+      if (partsAlreadyValid) return null;
       let valid = true;
       for (const part of parts) if (!allValid(part.vector)) valid = false;
       if (valid) return null;
     }
     const validity = this.#validity;
-    for (const part of parts) {
-      const { vector, rows } = part;
-      for (let k = 0; k < rows.count; k++) {
-        const i = rows.rows[k] ?? 0;
-        const bit = isValidSlot(vector, i) ? 1 : 0;
-        const mask = 1 << (i & 31);
-        const word = i >>> 5;
-        validity[word] = ((validity[word] ?? 0) & ~mask) | (-bit & mask);
+    if (partsAlreadyValid) {
+      // Every row in `parts` is guaranteed valid; only `missing` rows are null.
+      for (const part of parts) {
+        const { rows } = part;
+        for (let k = 0; k < rows.count; k++) {
+          const i = rows.rows[k] ?? 0;
+          validity[i >>> 5] = (validity[i >>> 5] ?? 0) | (1 << (i & 31));
+        }
+      }
+    } else {
+      for (const part of parts) {
+        const { vector, rows } = part;
+        for (let k = 0; k < rows.count; k++) {
+          const i = rows.rows[k] ?? 0;
+          const bit = isValidSlot(vector, i) ? 1 : 0;
+          const mask = 1 << (i & 31);
+          const word = i >>> 5;
+          validity[word] = ((validity[word] ?? 0) & ~mask) | (-bit & mask);
+        }
       }
     }
     if (missing !== null)
@@ -466,12 +509,15 @@ class CoalesceNode implements Compiled {
   readonly #a: Selection;
   readonly #b: Selection;
   readonly #parts: Parts;
+  readonly #constSecond: boolean;
   constructor(
     readonly type: PhysicalType,
     readonly args: readonly Compiled[],
     arena: OutputArena,
+    constSecond = false,
   ) {
     if (args.length >= NONE) throw new TypeError("too many COALESCE arguments");
+    this.#constSecond = constSecond;
     this.#parts = new Parts(args.length, type);
     arena.onVarlenRetire(() => this.#parts.retire());
     this.#assembler = new Assembler(type, arena);
@@ -480,6 +526,233 @@ class CoalesceNode implements Compiled {
     this.#b = selection(arena);
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
+    const arg0 = this.args[0];
+    if (arg0 === undefined) return { ...nullConstant(this.type), length: batch.length };
+    const v0 = arg0.evaluate(batch, rows);
+    if (allValid(v0)) {
+      return v0.type === this.type && v0.length === batch.length
+        ? v0
+        : { ...v0, type: this.type, length: batch.length };
+    }
+    // Fast path for 2-argument COALESCE(flat_numeric, non-null_numeric_constant_or_flat):
+    // scans validity words directly, avoids building `kept` and running Assembler.#validityOf,
+    // and copies dense arrays with one TypedArray.set() + null-slot patch (or fill + valid-bit
+    // scatter when the fallback is a constant and the input is mostly NULL, e.g. LEFT JOIN).
+    if (this.args.length === 2 && v0.form === "flat" && v0.validity !== null) {
+      const src0 = numberArray(v0);
+      const target = this.#assembler.fixedNumeric();
+      if (src0 !== null && target !== null) {
+        const v0Val = v0.validity;
+        if (this.#constSecond && rows === null) {
+          const length = batch.length;
+          const fullWords = length >>> 5;
+          const tail = length & 31;
+          const tailMask = tail > 0 ? (1 << tail) - 1 : 0;
+          let firstNull = -1;
+          let zeroWords = 0;
+          /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+          for (let w = 0; w < fullWords; w++) {
+            const word = v0Val[w] as number;
+            if (word !== 0xffffffff) {
+              if (firstNull < 0) {
+                const inv = ~word;
+                firstNull = (w << 5) + (31 - Math.clz32(inv & -inv));
+              }
+              if (word === 0) zeroWords++;
+            }
+          }
+          if (tail > 0) {
+            const word = (v0Val[fullWords] as number) & tailMask;
+            if (word !== tailMask) {
+              if (firstNull < 0) {
+                const inv = ~word & tailMask;
+                firstNull = (fullWords << 5) + (31 - Math.clz32(inv & -inv));
+              }
+              if (word === 0) zeroWords++;
+            }
+          }
+          if (firstNull < 0) {
+            return v0.type === this.type && v0.length === length
+              ? v0
+              : { ...v0, type: this.type, length };
+          }
+          const arg1 = this.args[1];
+          if (arg1 !== undefined) {
+            const rest = this.#a;
+            rest.rows[0] = firstNull;
+            rest.count = 1;
+            const v1 = arg1.evaluate(batch, rest);
+            const src1 = numberArray(v1);
+            if (src1 !== null && v1.form === "constant" && allValid(v1)) {
+              const outVec = target.vector;
+              const outVals = target.values;
+              const fill = src1[0] as number;
+              if (zeroWords >= fullWords >>> 1) {
+                // Sparse non-null (common after LEFT JOIN): fill with constant, scatter valid slots.
+                outVals.fill(fill, 0, length);
+                for (let w = 0; w < fullWords; w++) {
+                  let word = v0Val[w] as number;
+                  if (word === 0) continue;
+                  const base = w << 5;
+                  if (word === 0xffffffff) {
+                    for (let b = 0; b < 32; b++) outVals[base + b] = src0[base + b] as number;
+                  } else {
+                    while (word !== 0) {
+                      const lsb = word & -word;
+                      const i = base + (31 - Math.clz32(lsb));
+                      outVals[i] = src0[i] as number;
+                      word ^= lsb;
+                    }
+                  }
+                }
+                if (tail > 0) {
+                  let word = (v0Val[fullWords] as number) & tailMask;
+                  const base = fullWords << 5;
+                  while (word !== 0) {
+                    const lsb = word & -word;
+                    const i = base + (31 - Math.clz32(lsb));
+                    outVals[i] = src0[i] as number;
+                    word ^= lsb;
+                  }
+                }
+              } else {
+                // Dense non-null: bulk copy src0, patch null slots with fill.
+                outVals.set((src0 as Float64Array).subarray(0, length));
+                for (let w = 0; w < fullWords; w++) {
+                  let inv = ~(v0Val[w] as number);
+                  if (inv === 0) continue;
+                  const base = w << 5;
+                  if (inv === -1) {
+                    outVals.fill(fill, base, base + 32);
+                  } else {
+                    while (inv !== 0) {
+                      const lsb = inv & -inv;
+                      outVals[base + (31 - Math.clz32(lsb))] = fill;
+                      inv ^= lsb;
+                    }
+                  }
+                }
+                if (tail > 0) {
+                  let inv = ~(v0Val[fullWords] as number) & tailMask;
+                  const base = fullWords << 5;
+                  while (inv !== 0) {
+                    const lsb = inv & -inv;
+                    outVals[base + (31 - Math.clz32(lsb))] = fill;
+                    inv ^= lsb;
+                  }
+                }
+              }
+              /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+              outVec.length = length;
+              outVec.validity = null;
+              return outVec;
+            }
+          }
+        }
+        const rest = this.#a;
+        const restRows = rest.rows;
+        let restCount = 0;
+        if (rows === null) {
+          const length = batch.length;
+          const fullWords = length >>> 5;
+          for (let w = 0; w < fullWords; w++) {
+            let inv = ~(v0Val[w] ?? 0);
+            if (inv === 0) continue;
+            const base = w << 5;
+            while (inv !== 0) {
+              const lsb = inv & -inv;
+              restRows[restCount++] = base + (31 - Math.clz32(lsb));
+              inv ^= lsb;
+            }
+          }
+          const tail = length & 31;
+          if (tail > 0) {
+            const base = fullWords << 5;
+            let inv = ~(v0Val[fullWords] ?? 0) & ((1 << tail) - 1);
+            while (inv !== 0) {
+              const lsb = inv & -inv;
+              restRows[restCount++] = base + (31 - Math.clz32(lsb));
+              inv ^= lsb;
+            }
+          }
+        } else {
+          const source = rows.rows;
+          const count = rows.count;
+          for (let k = 0; k < count; k++) {
+            const i = source[k] ?? 0;
+            if (((v0Val[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) restRows[restCount++] = i;
+          }
+        }
+        if (restCount === 0) {
+          return v0.type === this.type && v0.length === batch.length
+            ? v0
+            : { ...v0, type: this.type, length: batch.length };
+        }
+        rest.count = restCount;
+        const arg1 = this.args[1];
+        if (arg1 !== undefined) {
+          const v1 = arg1.evaluate(batch, rest);
+          const src1 = numberArray(v1);
+          if (src1 !== null && allValid(v1)) {
+            const outVec = target.vector;
+            const outVals = target.values;
+            if (rows === null) {
+              outVals.set((src0 as Float64Array).subarray(0, batch.length));
+            } else {
+              const source = rows.rows;
+              const count = rows.count;
+              for (let k = 0; k < count; k++) {
+                const i = source[k] ?? 0;
+                outVals[i] = src0[i] ?? 0;
+              }
+            }
+            if (v1.form === "constant") {
+              const fill = src1[0] ?? 0;
+              for (let k = 0; k < restCount; k++) outVals[restRows[k] ?? 0] = fill;
+            } else {
+              for (let k = 0; k < restCount; k++) {
+                const i = restRows[k] ?? 0;
+                outVals[i] = src1[i] ?? 0;
+              }
+            }
+            outVec.length = batch.length;
+            outVec.validity = null;
+            return outVec;
+          }
+          // Fall through to general Assembler with v0/v1 already evaluated (never re-evaluate!).
+          const parts = this.#parts;
+          parts.reset();
+          const kept0 = this.#kept[0];
+          const kept1 = this.#kept[1];
+          const miss = this.#b;
+          if (kept0 !== undefined && kept1 !== undefined) {
+            kept0.count = 0;
+            const source = rows === null ? IDENTITY : rows.rows;
+            const count = rows === null ? batch.length : rows.count;
+            for (let k = 0; k < count; k++) {
+              const i = source[k] ?? 0;
+              if (((v0Val[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) kept0.rows[kept0.count++] = i;
+            }
+            if (kept0.count > 0) parts.push(v0, kept0);
+            kept1.count = 0;
+            miss.count = 0;
+            for (let k = 0; k < restCount; k++) {
+              const i = restRows[k] ?? 0;
+              if (isValidSlot(v1, i)) kept1.rows[kept1.count++] = i;
+              else miss.rows[miss.count++] = i;
+            }
+            if (kept1.count > 0) parts.push(v1, kept1);
+            return this.#assembler.assemble(
+              batch.length,
+              parts.list,
+              miss.count > 0 ? miss : null,
+              true,
+            );
+          }
+        }
+      }
+    }
+
     const parts = this.#parts;
     parts.reset();
     let pending: Selection | null = rows;
@@ -488,7 +761,7 @@ class CoalesceNode implements Compiled {
       const arg = this.args[a];
       if (arg === undefined) break;
       if (pending !== null && pending.count === 0) break;
-      const value = arg.evaluate(batch, pending);
+      const value = a === 0 ? v0 : arg.evaluate(batch, pending);
       const kept = this.#kept[a];
       if (kept === undefined) break;
       const source = pending === null ? IDENTITY : pending.rows;
@@ -505,7 +778,7 @@ class CoalesceNode implements Compiled {
       rest = rest === this.#a ? this.#b : this.#a;
     }
     const missing = pending !== null && pending.count > 0 ? pending : null;
-    return this.#assembler.assemble(batch.length, parts.list, missing);
+    return this.#assembler.assemble(batch.length, parts.list, missing, true);
   }
 }
 
@@ -522,6 +795,7 @@ export function compileCoalesce(
   type: PhysicalType,
   args: readonly Compiled[],
   arena: OutputArena,
+  constSecond = false,
 ): Compiled {
-  return new CoalesceNode(type, args, arena);
+  return new CoalesceNode(type, args, arena, constSecond);
 }

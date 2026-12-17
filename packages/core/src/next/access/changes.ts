@@ -46,6 +46,55 @@ interface ObserverCell {
   readonly listener: (change: CommittedChange) => void;
 }
 
+const rawSetImmediate = typeof setImmediate === "function" ? setImmediate : null;
+const rawClearImmediate = typeof clearImmediate === "function" ? clearImmediate : null;
+const nativeSetImmediate: ((callback: () => void) => unknown) | null =
+  rawSetImmediate !== null ? (callback) => rawSetImmediate(callback) : null;
+const nativeClearImmediate: ((handle: unknown) => void) | null =
+  rawClearImmediate !== null
+    ? (handle) => {
+        rawClearImmediate(handle as ReturnType<typeof setImmediate>);
+      }
+    : null;
+let feedChannelSender: MessagePort | null = null;
+const feedChannelQueue: Array<() => void> = [];
+
+function scheduleFeedTask(callback: () => void): () => void {
+  let cancelled = false;
+  if (nativeSetImmediate !== null) {
+    const handle = nativeSetImmediate(() => {
+      if (!cancelled) callback();
+    });
+    return () => {
+      cancelled = true;
+      nativeClearImmediate?.(handle);
+    };
+  }
+  if (typeof MessageChannel === "function") {
+    if (feedChannelSender === null) {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => {
+        feedChannelQueue.shift()?.();
+      };
+      feedChannelSender = port2;
+    }
+    feedChannelQueue.push(() => {
+      if (!cancelled) callback();
+    });
+    feedChannelSender.postMessage(null);
+    return () => {
+      cancelled = true;
+    };
+  }
+  const timer = setTimeout(() => {
+    if (!cancelled) callback();
+  }, 0);
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+  };
+}
+
 /** Single-writer preparation and allocation-free publication. Not a persistent log. */
 export class ChangeFeed {
   readonly #listeners = new Set<ObserverCell>();
@@ -82,9 +131,9 @@ export class ChangeFeed {
   };
   #queuedPublication = false;
   #dispatching = false;
-  #timer: ReturnType<typeof setTimeout> | null = null;
+  #cancelTask: (() => void) | null = null;
   readonly #deliver = () => {
-    this.#timer = null;
+    this.#cancelTask = null;
     if (this.#closed || !this.#queuedPublication) return;
     this.#copy(this.#queued, this.#dispatch);
     this.#queuedPublication = false;
@@ -152,7 +201,7 @@ export class ChangeFeed {
   /** True while a coalesced table-scoped dispatch is already scheduled or actively delivering.
    * Callers polling probe() can defer global invalidation until the queued task delivers. */
   hasPendingDispatch(): boolean {
-    return !this.#closed && (this.#timer !== null || this.#dispatching);
+    return !this.#closed && (this.#cancelTask !== null || this.#dispatching);
   }
   observe(listener: (change: CommittedChange) => void): () => void {
     if (this.#closed) throw new Error("Publication feed is closed");
@@ -312,11 +361,11 @@ export class ChangeFeed {
     for (let i = 0; i < from.tableCount; i++) into.tables[i] = from.tables[i] ?? 0;
   }
   #schedule(): void {
-    if (this.#closed || !this.#queuedPublication || this.#timer !== null || this.#dispatching)
+    if (this.#closed || !this.#queuedPublication || this.#cancelTask !== null || this.#dispatching)
       return;
     // A scheduling failure cannot cross the outcome boundary. probe() still recovers it.
     try {
-      this.#timer = setTimeout(this.#deliver, 0);
+      this.#cancelTask = scheduleFeedTask(this.#deliver);
     } catch {
       /* Poll recovers the hint. */
     }
@@ -361,8 +410,8 @@ export class ChangeFeed {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    if (this.#timer !== null) clearTimeout(this.#timer);
-    this.#timer = null;
+    if (this.#cancelTask !== null) this.#cancelTask();
+    this.#cancelTask = null;
     this.#queuedPublication = false;
     this.#dropPending();
     this.#dropHistory();

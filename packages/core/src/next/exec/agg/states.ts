@@ -37,11 +37,11 @@ import {
   groupAggregateCoefficient,
   type GroupAggregateRecord,
 } from "../../page/group-aggregate.js";
-import { MAX_SAFE } from "../../vector/int64.js";
+import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
 import { compareBytes } from "../../vector/varlen.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import {
-  BATCH_ROWS,
+  BATCH_ROWS as IMPORTED_BATCH_ROWS,
   type FlatVector,
   type Int64Values,
   type Validity,
@@ -71,7 +71,7 @@ import {
   specialAt,
   type DecimalData,
 } from "../kernels/numeric.js";
-import { IDENTITY, flatOf } from "../kernels/vectors.js";
+import { IDENTITY as IMPORTED_IDENTITY, flatOf } from "../kernels/vectors.js";
 import { Charged, grownCapacity } from "./groups.js";
 import { bigintBytes } from "../../memory/governor.js";
 import { GroupValues } from "./values.js";
@@ -80,12 +80,18 @@ import type { StateRow, StateReader } from "./state-row.js";
 import type { RankColumn } from "./group-top-n.js";
 
 import {
-  PageEncoding,
+  PageEncoding as IMPORTED_PageEncoding,
   type PageEntry,
   type EncodedPageCheck,
   type EncodedPageKernel,
 } from "../../page/consume.js";
-import { ValueTag } from "../../page/format.js";
+import { ValueTag as IMPORTED_ValueTag } from "../../page/format.js";
+
+const MAX_SAFE = IMPORTED_MAX_SAFE;
+const BATCH_ROWS = IMPORTED_BATCH_ROWS;
+const IDENTITY = IMPORTED_IDENTITY;
+const PageEncoding = IMPORTED_PageEncoding;
+const ValueTag = IMPORTED_ValueTag;
 import { countPageRows } from "./page-count.js";
 import {
   sumDec64For8Page,
@@ -264,17 +270,71 @@ function validAt(validity: Validity | null, row: number): boolean {
   return validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0;
 }
 
+/** Uniform scale of a decimal batch: `data.scale`, slot 0 for a constant, or a shared per-slot scale. */
+function batchUniformScale(
+  reader: Reader,
+  data: DecimalData,
+  rows: Uint16Array,
+  count: number,
+): number | null {
+  if (data.scale !== null) return data.scale;
+  if (reader.stride === 0) return data.scales?.[0] ?? 0;
+  const scales = data.scales;
+  if (scales === null || reader.codes !== null || count === 0) return null;
+  const validity = reader.validity;
+  if (validity === null) {
+    if (rows === IDENTITY) {
+      const s0 = scales[0] ?? 0;
+      for (let i = 1; i < count; i++) {
+        if (scales[i] !== s0) return null;
+      }
+      return s0;
+    }
+    const s0 = scales[rows[0] ?? 0] ?? 0;
+    for (let k = 1; k < count; k++) {
+      if (scales[rows[k] ?? 0] !== s0) return null;
+    }
+    return s0;
+  }
+  let s0 = -1;
+  for (let k = 0; k < count; k++) {
+    const i = rows === IDENTITY ? k : (rows[k] ?? 0);
+    if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) continue;
+    const s = scales[i] ?? 0;
+    if (s0 < 0) s0 = s;
+    else if (s !== s0) return null;
+  }
+  return s0 < 0 ? null : s0;
+}
+
 /** Validity of `present[from … from + count)` (1: has a value); null when every one has. */
 /** Bytes of a validity bitmap for `count` slots. */
 const validityBytes = (count: number): number => 4 * ((count + 31) >>> 5);
 
 function validityFrom(present: Uint8Array, from: number, count: number): Validity | null {
-  let any = false;
-  for (let k = 0; k < count; k++) if (present[from + k] === 0) any = true;
-  if (!any) return null;
+  if (count === 0) return null;
+  if (!present.subarray(from, from + count).includes(0)) return null;
   const validity = new Uint32Array((count + 31) >>> 5);
   for (let k = 0; k < count; k++)
     if (present[from + k] !== 0) validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
+  return validity;
+}
+
+function validityFromCounts(counts: Float64Array, from: number, count: number): Validity | null {
+  let any = false;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  for (let k = 0; k < count; k++) {
+    if ((counts[from + k] as number) <= 0) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return null;
+  const validity = new Uint32Array((count + 31) >>> 5);
+  for (let k = 0; k < count; k++)
+    if ((counts[from + k] as number) > 0)
+      validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   return validity;
 }
 
@@ -419,6 +479,21 @@ class CountAccumulator implements Accumulator {
   ): boolean {
     return this.star && sum.updateCounted(this.#counts, vector, gids, rows, count);
   }
+  /** Borrow COUNT(*) state for a synchronous COUNT(*) + SUM(float8) + certified safe AVG(float8). */
+  updateWithSumAndSafeAvg(
+    sum: FloatSumAccumulator,
+    avg: FloatSumAccumulator,
+    sumVector: Vector,
+    avgVector: Vector,
+    gids: Int32Array,
+    rows: Uint16Array,
+    count: number,
+  ): boolean {
+    return (
+      this.star &&
+      sum.updateCountedWithSafeAvg(this.#counts, avg, sumVector, avgVector, gids, rows, count)
+    );
+  }
   /** Borrow COUNT(*) state for a synchronous, independent int32 SUM update. */
   updateWithIntSum(
     sum: IntegerSumAccumulator,
@@ -472,20 +547,22 @@ class CountAccumulator implements Accumulator {
       }
       return true;
     }
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
     if (rows === IDENTITY) {
       for (let i = 0; i < count; i++) {
-        const g = gids[i] ?? 0;
-        countsA[g] = (countsA[g] ?? 0) + 1;
-        countsB[g] = (countsB[g] ?? 0) + (((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1);
+        const g = gids[i] as number;
+        countsA[g] = (countsA[g] as number) + 1;
+        countsB[g] = (countsB[g] as number) + (((validity[i >>> 5] as number) >>> (i & 31)) & 1);
       }
     } else {
       for (let k = 0; k < count; k++) {
-        const i = rows[k] ?? 0;
-        const g = gids[i] ?? 0;
-        countsA[g] = (countsA[g] ?? 0) + 1;
-        countsB[g] = (countsB[g] ?? 0) + (((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1);
+        const i = rows[k] as number;
+        const g = gids[i] as number;
+        countsA[g] = (countsA[g] as number) + 1;
+        countsB[g] = (countsB[g] as number) + (((validity[i >>> 5] as number) >>> (i & 31)) & 1);
       }
     }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     return true;
   }
   /** Counts as plain numbers (AVG reads them). */
@@ -1418,6 +1495,7 @@ function exactSumValid(
   return s0;
 }
 
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
 /** Float sums of grouped rows without NULLs until the first non-finite sum; returns that row. */
 function sumDense(
   sums: Float64Array,
@@ -1427,26 +1505,103 @@ function sumDense(
   rows: Uint16Array,
   count: number,
 ): number {
+  if (count === 0) return 0;
   let k = 0;
   if (rows === IDENTITY) {
+    if (count >= 4 && gids[0] === gids[1] && gids[2] === gids[3]) {
+      let prevG = gids[0] as number;
+      let acc = (sums[prevG] as number) + (values[0] as number);
+      if (acc - acc !== 0) return 0;
+      has[prevG] = 1;
+      for (k = 1; k < count; k++) {
+        const g = gids[k] as number;
+        if (g === prevG) {
+          const next = acc + (values[k] as number);
+          if (next - next !== 0) {
+            sums[prevG] = acc;
+            return k;
+          }
+          acc = next;
+        } else {
+          sums[prevG] = acc;
+          prevG = g;
+          const next = (sums[g] as number) + (values[k] as number);
+          if (next - next !== 0) return k;
+          acc = next;
+          has[g] = 1;
+        }
+      }
+      sums[prevG] = acc;
+      return count;
+    }
+    const end4 = count - 3;
+    for (; k < end4; k += 4) {
+      const g0 = gids[k] as number;
+      const n0 = (sums[g0] as number) + (values[k] as number);
+      if (n0 - n0 !== 0) return k;
+      sums[g0] = n0;
+      has[g0] = 1;
+      const g1 = gids[k + 1] as number;
+      const n1 = (sums[g1] as number) + (values[k + 1] as number);
+      if (n1 - n1 !== 0) return k + 1;
+      sums[g1] = n1;
+      has[g1] = 1;
+      const g2 = gids[k + 2] as number;
+      const n2 = (sums[g2] as number) + (values[k + 2] as number);
+      if (n2 - n2 !== 0) return k + 2;
+      sums[g2] = n2;
+      has[g2] = 1;
+      const g3 = gids[k + 3] as number;
+      const n3 = (sums[g3] as number) + (values[k + 3] as number);
+      if (n3 - n3 !== 0) return k + 3;
+      sums[g3] = n3;
+      has[g3] = 1;
+    }
     for (; k < count; k++) {
-      const g = gids[k] ?? 0;
-      const next = (sums[g] ?? 0) + (values[k] ?? 0);
-      if (next - next !== 0) break;
+      const g = gids[k] as number;
+      const next = (sums[g] as number) + (values[k] as number);
+      if (next - next !== 0) return k;
       sums[g] = next;
       has[g] = 1;
     }
-    return k;
+    return count;
+  }
+  const end4 = count - 3;
+  for (; k < end4; k += 4) {
+    const i0 = rows[k] as number;
+    const g0 = gids[i0] as number;
+    const n0 = (sums[g0] as number) + (values[i0] as number);
+    if (n0 - n0 !== 0) return k;
+    sums[g0] = n0;
+    has[g0] = 1;
+    const i1 = rows[k + 1] as number;
+    const g1 = gids[i1] as number;
+    const n1 = (sums[g1] as number) + (values[i1] as number);
+    if (n1 - n1 !== 0) return k + 1;
+    sums[g1] = n1;
+    has[g1] = 1;
+    const i2 = rows[k + 2] as number;
+    const g2 = gids[i2] as number;
+    const n2 = (sums[g2] as number) + (values[i2] as number);
+    if (n2 - n2 !== 0) return k + 2;
+    sums[g2] = n2;
+    has[g2] = 1;
+    const i3 = rows[k + 3] as number;
+    const g3 = gids[i3] as number;
+    const n3 = (sums[g3] as number) + (values[i3] as number);
+    if (n3 - n3 !== 0) return k + 3;
+    sums[g3] = n3;
+    has[g3] = 1;
   }
   for (; k < count; k++) {
-    const i = rows[k] ?? 0;
-    const g = gids[i] ?? 0;
-    const next = (sums[g] ?? 0) + (values[i] ?? 0);
-    if (next - next !== 0) break;
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    const next = (sums[g] as number) + (values[i] as number);
+    if (next - next !== 0) return k;
     sums[g] = next;
     has[g] = 1;
   }
-  return k;
+  return count;
 }
 
 /**
@@ -1481,13 +1636,13 @@ function averageDense(
   let k = 0;
   if (rows === IDENTITY) {
     for (; k < count; k++) {
-      const g = gids[k] ?? 0;
-      const v = values[k] ?? 0;
-      const before = counts[g] ?? 0;
+      const g = gids[k] as number;
+      const v = values[k] as number;
+      const before = counts[g] as number;
       const n = before + 1;
-      const sum = (sums[g] ?? 0) + v;
+      const sum = (sums[g] as number) + v;
       const t = v * n - sum;
-      const sxx = before > 0 ? (squares[g] ?? 0) + (t * t) / (n * before) : 0;
+      const sxx = before > 0 ? (squares[g] as number) + (t * t) / (n * before) : 0;
       if (sum - sum !== 0 || sxx - sxx !== 0) break;
       sums[g] = sum;
       counts[g] = n;
@@ -1496,20 +1651,155 @@ function averageDense(
     return k;
   }
   for (; k < count; k++) {
-    const i = rows[k] ?? 0;
-    const g = gids[i] ?? 0;
-    const v = values[i] ?? 0;
-    const before = counts[g] ?? 0;
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    const v = values[i] as number;
+    const before = counts[g] as number;
     const n = before + 1;
-    const sum = (sums[g] ?? 0) + v;
+    const sum = (sums[g] as number) + v;
     const t = v * n - sum;
-    const sxx = before > 0 ? (squares[g] ?? 0) + (t * t) / (n * before) : 0;
+    const sxx = before > 0 ? (squares[g] as number) + (t * t) / (n * before) : 0;
     if (sum - sum !== 0 || sxx - sxx !== 0) break;
     sums[g] = sum;
     counts[g] = n;
     squares[g] = sxx;
   }
   return k;
+}
+
+/** Certified safe AVG(float64) over non-null grouped rows: N <= 2^26 and |v| <= 1e120 (< 2^400). */
+function averageDenseSafe(
+  sums: Float64Array,
+  counts: Float64Array,
+  values: Float64Array,
+  gids: Int32Array,
+  rows: Uint16Array,
+  count: number,
+): void {
+  if (rows === IDENTITY) {
+    for (let k = 0; k < count; k++) {
+      const g = gids[k] as number;
+      sums[g] = (sums[g] as number) + (values[k] as number);
+      counts[g] = (counts[g] as number) + 1;
+    }
+    return;
+  }
+  for (let k = 0; k < count; k++) {
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    sums[g] = (sums[g] as number) + (values[i] as number);
+    counts[g] = (counts[g] as number) + 1;
+  }
+}
+
+/** Fused COUNT(*) + SUM(x) + certified safe AVG(x) on the same non-null flat f64 column. */
+function countedSumAvgSameDense(
+  counts: Float64Array,
+  sums: Float64Array,
+  has: Uint8Array,
+  avgSums: Float64Array,
+  avgCounts: Float64Array,
+  values: Float64Array,
+  gids: Int32Array,
+  rows: Uint16Array,
+  count: number,
+): void {
+  if (rows === IDENTITY) {
+    for (let k = 0; k < count; k++) {
+      const g = gids[k] as number;
+      const v = values[k] as number;
+      counts[g] = (counts[g] as number) + 1;
+      sums[g] = (sums[g] as number) + v;
+      has[g] = 1;
+      avgSums[g] = (avgSums[g] as number) + v;
+      avgCounts[g] = (avgCounts[g] as number) + 1;
+    }
+    return;
+  }
+  for (let k = 0; k < count; k++) {
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    const v = values[i] as number;
+    counts[g] = (counts[g] as number) + 1;
+    sums[g] = (sums[g] as number) + v;
+    has[g] = 1;
+    avgSums[g] = (avgSums[g] as number) + v;
+    avgCounts[g] = (avgCounts[g] as number) + 1;
+  }
+}
+
+/** Fused COUNT(*) + SUM(x) + certified safe AVG(y) on two non-null flat f64 columns. */
+function countedSumAvgDiffDense(
+  counts: Float64Array,
+  sums: Float64Array,
+  has: Uint8Array,
+  avgSums: Float64Array,
+  avgCounts: Float64Array,
+  sumValues: Float64Array,
+  avgValues: Float64Array,
+  gids: Int32Array,
+  rows: Uint16Array,
+  count: number,
+): number {
+  let k = 0;
+  if (rows === IDENTITY) {
+    for (; k < count; k++) {
+      const g = gids[k] as number;
+      const next = (sums[g] as number) + (sumValues[k] as number);
+      if (next - next !== 0) break;
+      counts[g] = (counts[g] as number) + 1;
+      sums[g] = next;
+      has[g] = 1;
+      avgSums[g] = (avgSums[g] as number) + (avgValues[k] as number);
+      avgCounts[g] = (avgCounts[g] as number) + 1;
+    }
+    return k;
+  }
+  for (; k < count; k++) {
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    const next = (sums[g] as number) + (sumValues[i] as number);
+    if (next - next !== 0) break;
+    counts[g] = (counts[g] as number) + 1;
+    sums[g] = next;
+    has[g] = 1;
+    avgSums[g] = (avgSums[g] as number) + (avgValues[i] as number);
+    avgCounts[g] = (avgCounts[g] as number) + 1;
+  }
+  return k;
+}
+
+/** Fused SUM(x) + certified safe AVG(x) on the same non-null flat f64 column. */
+function sumAndSafeAvgSameDense(
+  sums: Float64Array,
+  has: Uint8Array,
+  avgSums: Float64Array,
+  avgCounts: Float64Array,
+  values: Float64Array,
+  gids: Int32Array,
+  rows: Uint16Array,
+  count: number,
+): void {
+  if (rows === IDENTITY) {
+    for (let k = 0; k < count; k++) {
+      const g = gids[k] as number;
+      const v = values[k] as number;
+      sums[g] = (sums[g] as number) + v;
+      has[g] = 1;
+      avgSums[g] = (avgSums[g] as number) + v;
+      avgCounts[g] = (avgCounts[g] as number) + 1;
+    }
+    return;
+  }
+  for (let k = 0; k < count; k++) {
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    const v = values[i] as number;
+    sums[g] = (sums[g] as number) + v;
+    has[g] = 1;
+    avgSums[g] = (avgSums[g] as number) + v;
+    avgCounts[g] = (avgCounts[g] as number) + 1;
+  }
 }
 
 /** Dense pair loops stop before committing either state at the first non-finite result. */
@@ -1525,21 +1815,21 @@ function countedSumDense(
   let k = 0;
   if (rows === IDENTITY) {
     for (; k < count; k++) {
-      const g = gids[k] ?? 0,
-        next = (sums[g] ?? 0) + (values[k] ?? 0);
+      const g = gids[k] as number;
+      const next = (sums[g] as number) + (values[k] as number);
       if (next - next !== 0) break;
-      counts[g] = (counts[g] ?? 0) + 1;
+      counts[g] = (counts[g] as number) + 1;
       sums[g] = next;
       has[g] = 1;
     }
     return k;
   }
   for (; k < count; k++) {
-    const i = rows[k] ?? 0,
-      g = gids[i] ?? 0,
-      next = (sums[g] ?? 0) + (values[i] ?? 0);
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    const next = (sums[g] as number) + (values[i] as number);
     if (next - next !== 0) break;
-    counts[g] = (counts[g] ?? 0) + 1;
+    counts[g] = (counts[g] as number) + 1;
     sums[g] = next;
     has[g] = 1;
   }
@@ -1559,9 +1849,9 @@ function twoSumsDense(
   let k = 0;
   if (rows === IDENTITY) {
     for (; k < count; k++) {
-      const g = gids[k] ?? 0,
-        a = (sums[g] ?? 0) + (values[k] ?? 0),
-        b = (other[g] ?? 0) + (otherValues[k] ?? 0);
+      const g = gids[k] as number;
+      const a = (sums[g] as number) + (values[k] as number);
+      const b = (other[g] as number) + (otherValues[k] as number);
       if (a - a !== 0 || b - b !== 0) break;
       sums[g] = a;
       has[g] = 1;
@@ -1571,10 +1861,10 @@ function twoSumsDense(
     return k;
   }
   for (; k < count; k++) {
-    const i = rows[k] ?? 0,
-      g = gids[i] ?? 0,
-      a = (sums[g] ?? 0) + (values[i] ?? 0),
-      b = (other[g] ?? 0) + (otherValues[i] ?? 0);
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    const a = (sums[g] as number) + (values[i] as number);
+    const b = (other[g] as number) + (otherValues[i] as number);
     if (a - a !== 0 || b - b !== 0) break;
     sums[g] = a;
     has[g] = 1;
@@ -1583,6 +1873,7 @@ function twoSumsDense(
   }
   return k;
 }
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 
 /**
  * Adjacent grouped COUNT(*)/SUM(float8) or SUM(float8)/SUM(float8) updates. Callers must
@@ -1610,12 +1901,43 @@ export function updateGroupedPair(
       return first.updateWithCount(second, right, gids, rows, count);
     return false;
   }
-  return (
+  if (
     first instanceof FloatSumAccumulator &&
     second instanceof FloatSumAccumulator &&
-    left !== null &&
-    first.updateTogether(second, left, right, gids, rows, count)
-  );
+    left !== null
+  ) {
+    if (second.safeAverage) return first.updateWithSafeAvg(second, left, right, gids, rows, count);
+    return first.updateTogether(second, left, right, gids, rows, count);
+  }
+  return false;
+}
+
+/**
+ * Adjacent grouped COUNT(*) + SUM(float8) + certified safe AVG(float8) in one pass.
+ * Independent state is preserved (SUM starts from -0, AVG from +0) with identical error order.
+ */
+export function updateGroupedTriple(
+  first: Accumulator,
+  second: Accumulator,
+  third: Accumulator,
+  left: Vector | null,
+  middle: Vector | null,
+  right: Vector | null,
+  gids: Int32Array,
+  rows: Uint16Array,
+  count: number,
+): boolean {
+  if (
+    left !== null ||
+    middle === null ||
+    right === null ||
+    !(first instanceof CountAccumulator) ||
+    !(second instanceof FloatSumAccumulator) ||
+    !(third instanceof FloatSumAccumulator) ||
+    !third.safeAverage
+  )
+    return false;
+  return first.updateWithSumAndSafeAvg(second, third, middle, right, gids, rows, count);
 }
 
 class FloatSumAccumulator implements Accumulator {
@@ -1680,7 +2002,7 @@ class FloatSumAccumulator implements Accumulator {
   save(group: number, row: StateRow): void {
     row.float64(this.#sums, group);
     row.number(this.average ? (this.#counts[group] ?? 0) : (this.#has[group] ?? 0));
-    if (this.average) row.float64(this.#squares, group);
+    if (this.average && !this.safeAverage) row.float64(this.#squares, group);
     else row.number(0);
   }
   restore(group: number, row: StateReader): void {
@@ -1689,7 +2011,8 @@ class FloatSumAccumulator implements Accumulator {
     const count = row.number();
     if (this.average) {
       this.#counts[group] = count;
-      row.float64(this.#squares, group);
+      if (this.safeAverage) row.number();
+      else row.float64(this.#squares, group);
     } else {
       this.#has[group] = count;
       row.number();
@@ -1697,7 +2020,7 @@ class FloatSumAccumulator implements Accumulator {
   }
 
   growthBytes(groups: number): number {
-    return arrayGrowth(this.#sums.length, groups, this.average ? 24 : 9);
+    return arrayGrowth(this.#sums.length, groups, this.average ? (this.safeAverage ? 16 : 24) : 9);
   }
 
   readonly #memory: Charged;
@@ -1708,26 +2031,35 @@ class FloatSumAccumulator implements Accumulator {
   /**
    * AVG only: the sum of squared deviations (float8_accum's Sxx, Youngs–Cramer). AVG does not
    * output it, but PostgreSQL raises 22003 when it overflows from finite inputs.
+   * Omitted when `safeAverage` is proven by a whole-scan certificate (N <= 2^26, |v| <= 1e120).
    */
   #squares: Float64Array = new Float64Array(0);
   constructor(
     readonly type: PhysicalType,
     charge: ByteCharge,
     readonly average: boolean,
+    readonly safeAverage = false,
   ) {
     this.#memory = new Charged(charge);
   }
   grow(groups: number): void {
-    if (groups <= this.#sums.length) return;
-    const capacity = grownCapacity(this.#sums.length, groups);
     const before = this.#sums.length;
+    if (groups <= before) return;
+    let capacity: number;
+    if (before === 0) {
+      capacity = groups >= 64 ? 1 << (32 - Math.clz32(groups - 1)) : groups;
+    } else if (before === 4096) {
+      capacity = Math.max(groups, 16_384);
+    } else {
+      capacity = grownCapacity(before, groups);
+    }
     this.#sums = this.#memory.float64(this.#sums, capacity);
     // SUM starts from −0, the additive identity (PostgreSQL's first value is the state, so
     // SUM(−0) is −0); AVG's sum starts from 0 (float8_accum's initial {0,0,0}).
     if (!this.average) this.#sums.fill(-0, before);
     if (this.average) {
       this.#counts = this.#memory.float64(this.#counts, capacity);
-      this.#squares = this.#memory.float64(this.#squares, capacity);
+      if (!this.safeAverage) this.#squares = this.#memory.float64(this.#squares, capacity);
     } else this.#has = this.#memory.uint8(this.#has, capacity);
   }
   floatTransition(group: number): readonly [number, number, number] {
@@ -1748,7 +2080,8 @@ class FloatSumAccumulator implements Accumulator {
       this.#sums[g] = n === 0 && !this.average ? -0 : (state[at + value] ?? 0);
       if (this.average) {
         this.#counts[g] = n;
-        this.#squares[g] = square === undefined ? 0 : (state[at + square] ?? 0);
+        if (!this.safeAverage)
+          this.#squares[g] = square === undefined ? 0 : (state[at + square] ?? 0);
       } else this.#has[g] = n > 0 ? 1 : 0;
     }
   }
@@ -1855,6 +2188,109 @@ class FloatSumAccumulator implements Accumulator {
     return true;
   }
 
+  /** COUNT(*) + SUM(float8) + certified safe AVG(float8) in one pass. */
+  updateCountedWithSafeAvg(
+    counts: Float64Array,
+    avg: FloatSumAccumulator,
+    sumVector: Vector,
+    avgVector: Vector,
+    gids: Int32Array,
+    rows: Uint16Array,
+    count: number,
+  ): boolean {
+    if (
+      this.average ||
+      !avg.safeAverage ||
+      this.type.kind !== "float64" ||
+      avg.type.kind !== "float64" ||
+      sumVector.form !== "flat" ||
+      avgVector.form !== "flat" ||
+      sumVector.data.layout !== "f64" ||
+      avgVector.data.layout !== "f64" ||
+      sumVector.validity !== null ||
+      avgVector.validity !== null
+    )
+      return false;
+    const sumValues = sumVector.data.values;
+    const avgValues = avgVector.data.values;
+    if (sumVector === avgVector) {
+      countedSumAvgSameDense(
+        counts,
+        this.#sums,
+        this.#has,
+        avg.#sums,
+        avg.#counts,
+        sumValues,
+        gids,
+        rows,
+        count,
+      );
+      return true;
+    }
+    const k = countedSumAvgDiffDense(
+      counts,
+      this.#sums,
+      this.#has,
+      avg.#sums,
+      avg.#counts,
+      sumValues,
+      avgValues,
+      gids,
+      rows,
+      count,
+    );
+    if (k < count) {
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      for (let j = k; j < count; j++) {
+        const g = gids[rows[j] as number] as number;
+        counts[g] = (counts[g] as number) + 1;
+      }
+      this.#exact(sumValues, null, gids, rows, k, count, false, false);
+      for (let j = k; j < count; j++) {
+        const i = rows[j] as number;
+        const g = gids[i] as number;
+        avg.#sums[g] = (avg.#sums[g] as number) + (avgValues[i] as number);
+        avg.#counts[g] = (avg.#counts[g] as number) + 1;
+      }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    }
+    return true;
+  }
+
+  /** SUM(float8) + certified safe AVG(float8) on the same flat f64 column. */
+  updateWithSafeAvg(
+    avg: FloatSumAccumulator,
+    left: Vector,
+    right: Vector,
+    gids: Int32Array,
+    rows: Uint16Array,
+    count: number,
+  ): boolean {
+    if (
+      this === avg ||
+      this.average ||
+      !avg.safeAverage ||
+      left !== right ||
+      this.type.kind !== "float64" ||
+      avg.type.kind !== "float64" ||
+      left.form !== "flat" ||
+      left.data.layout !== "f64" ||
+      left.validity !== null
+    )
+      return false;
+    sumAndSafeAvgSameDense(
+      this.#sums,
+      this.#has,
+      avg.#sums,
+      avg.#counts,
+      left.data.values,
+      gids,
+      rows,
+      count,
+    );
+    return true;
+  }
+
   /**
    * AVG(float4 / float8): PostgreSQL's float8_accum, in float8. N += 1, Sx += v, and from the
    * second value Sxx += (v·N − Sx)² / (N·(N − 1)); an infinite Sx or Sxx is 22003 when the old Sx
@@ -1870,6 +2306,46 @@ class FloatSumAccumulator implements Accumulator {
   ): void {
     const sums = this.#sums;
     const counts = this.#counts;
+    if (this.safeAverage) {
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      if (validity === null) {
+        if (scalar) {
+          let sum = sums[0] as number;
+          if (rows === IDENTITY) {
+            for (let k = 0; k < count; k++) sum += values[k] as number;
+          } else {
+            for (let k = 0; k < count; k++) sum += values[rows[k] as number] as number;
+          }
+          sums[0] = sum;
+          counts[0] = (counts[0] as number) + count;
+        } else {
+          averageDenseSafe(sums, counts, values, gids, rows, count);
+        }
+        return;
+      }
+      if (scalar) {
+        let sum = sums[0] as number;
+        let n = counts[0] as number;
+        for (let k = 0; k < count; k++) {
+          const i = rows[k] as number;
+          if (((validity[i >>> 5] as number) & (1 << (i & 31))) === 0) continue;
+          sum += values[i] as number;
+          n += 1;
+        }
+        sums[0] = sum;
+        counts[0] = n;
+        return;
+      }
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] as number;
+        if (((validity[i >>> 5] as number) & (1 << (i & 31))) === 0) continue;
+        const g = gids[i] as number;
+        sums[g] = (sums[g] as number) + (values[i] as number);
+        counts[g] = (counts[g] as number) + 1;
+      }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+      return;
+    }
     const squares = this.#squares;
     // The common case, tight; it stops at the first non-finite state for the exact loop below.
     let k =
@@ -1942,14 +2418,9 @@ class FloatSumAccumulator implements Accumulator {
     return validityBytes(count) + 8 * count;
   }
   emit(from: number, count: number): FlatVector {
-    const present = new Uint8Array(count);
-    for (let k = 0; k < count; k++)
-      present[k] = this.average
-        ? (this.#counts[from + k] ?? 0) > 0
-          ? 1
-          : 0
-        : (this.#has[from + k] ?? 0);
-    const validity = validityFrom(present, 0, count);
+    const validity = this.average
+      ? validityFromCounts(this.#counts, from, count)
+      : validityFrom(this.#has, from, count);
     if (this.type.kind === "float32") {
       const out = Float32Array.from(this.#sums.subarray(from, from + count));
       return {
@@ -1961,8 +2432,10 @@ class FloatSumAccumulator implements Accumulator {
       };
     }
     const out = this.#sums.slice(from, from + count);
-    if (this.average)
-      for (let k = 0; k < count; k++) out[k] = (out[k] ?? 0) / (this.#counts[from + k] ?? 1);
+    if (this.average) {
+      const counts = this.#counts;
+      for (let k = 0; k < count; k++) out[k] = (out[k] ?? 0) / (counts[from + k] ?? 1);
+    }
     return {
       form: "flat",
       type: this.type,
@@ -2247,12 +2720,8 @@ class DecimalSumAccumulator implements Accumulator {
     const reader = readerOf(vector);
     if (reader.empty) return;
     const data = reader.flat.data as DecimalData;
-    const uniform = data.scale;
-    if (
-      uniform !== null &&
-      data.specials === null &&
-      (this.#scale === SCALE_NONE || this.#scale === uniform)
-    ) {
+    const uniform = data.specials === null ? batchUniformScale(reader, data, rows, count) : null;
+    if (uniform !== null && (this.#scale === SCALE_NONE || this.#scale === uniform)) {
       if (this.#uniformBatch(reader, data, uniform, gids, rows, count, scalar)) return;
     }
     this.#rowByRow(reader, data, gids, rows, count, scalar);
@@ -2549,8 +3018,17 @@ class DecimalSumAccumulator implements Accumulator {
     const data = vector.data as DecimalData;
     const precision = this.#precision;
     if (precision === null || precision > 12 || data.specials !== null) return null;
-    const scale = data.scale;
-    if (scale === null || (this.#scale !== SCALE_NONE && this.#scale !== scale)) return null;
+    let scale = data.scale;
+    if (scale === null) {
+      const scales = data.scales;
+      if (scales === null || count === 0) return null;
+      const s0 = scales[0] ?? 0;
+      for (let i = 1; i < count; i++) {
+        if (scales[i] !== s0) return null;
+      }
+      scale = s0;
+    }
+    if (this.#scale !== SCALE_NONE && this.#scale !== scale) return null;
     if (data.coefficients.repr !== "safe" || count > BATCH_ROWS) return null;
     this.#scale = scale;
     return data.coefficients.values;
@@ -3026,34 +3504,35 @@ class MinMaxAccumulator implements Accumulator {
       return;
     }
     const reader = readerOf(vector);
-    if (reader.empty) return;
+    if (reader.empty || count === 0) return;
     const values = this.#values;
     const has = this.#has;
     const better = this.max ? 1 : -1;
     const data = reader.flat.data;
-    if (
+    const decimalUniform =
       data.layout === "decimal" &&
       data.coefficients.repr === "safe" &&
-      data.scale !== null &&
       data.specials === null &&
       reader.codes === null &&
       reader.stride === 1 &&
       this.#has.length <= FIXED_GROUPS &&
       this.#winners.length >= this.#has.length
-    ) {
+        ? batchUniformScale(reader, data, rows, count)
+        : null;
+    if (data.layout === "decimal" && data.coefficients.repr === "safe" && decimalUniform !== null) {
       const winners = this.#winners;
       const coefficients = data.coefficients.values;
       const groups = has.length;
       if (
         (this.#decimalScaleState === 0 ||
-          (this.#decimalScaleState === 1 && this.#decimalScale === data.scale)) &&
+          (this.#decimalScaleState === 1 && this.#decimalScale === decimalUniform)) &&
         this.#numeric.length >= groups
       ) {
         // Uniform safe decimal scale across batches: track exact winning coefficients in `#numeric`
         // and write into GroupValues only when a group strictly improves (equal values at the same
         // scale are bit-identical in SQL value and display representation).
         this.#decimalScaleState = 1;
-        this.#decimalScale = data.scale;
+        this.#decimalScale = decimalUniform;
         const numeric = this.#numeric;
         winners.fill(-1, 0, groups);
         if (reader.validity === null && rows === IDENTITY && !scalar) {
@@ -3752,7 +4231,7 @@ export function accumulatorFor(
   type: PhysicalType,
   input: PhysicalType | null,
   charge: ByteCharge,
-  options: { readonly batchDictionaryMinMax?: boolean } = {},
+  options: { readonly batchDictionaryMinMax?: boolean; readonly safeAverage?: boolean } = {},
 ): Accumulator {
   switch (fn) {
     case "count_star":
@@ -3766,7 +4245,12 @@ export function accumulatorFor(
       if (kind === "int32" || kind === "int64")
         return new IntegerSumAccumulator(type, charge, average);
       if (kind === "float64" || kind === "float32")
-        return new FloatSumAccumulator(type, charge, average);
+        return new FloatSumAccumulator(
+          type,
+          charge,
+          average,
+          average && kind === "float64" && options.safeAverage === true,
+        );
       if (kind === "decimal") return new DecimalSumAccumulator(type, input, charge, average);
       throw new UnsupportedPlanError(`${fn} over ${String(kind)}`, { construct: "aggregate" });
     }

@@ -36,6 +36,8 @@ import {
 } from "../vector/array-value.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { sqlTypeName } from "./result.js";
+
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 import {
   boolLiteral,
   bytesLiteral,
@@ -821,7 +823,7 @@ export function coerce(
     typed.expr.value.data.layout === "varlen"
   ) {
     const data = typed.expr.value.data;
-    const text = new TextDecoder().decode(
+    const text = UTF8_DECODER.decode(
       data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0),
     );
     return { expr: constantOf(text, type, context), nullable: typed.nullable, big: false };

@@ -76,6 +76,8 @@ import { resultColumn } from "./result.js";
 import { lowerTableRules } from "./rules.js";
 import { classifyStatement } from "./statement.js";
 import { ctasDataClause } from "./ctas.js";
+import { optimizePlannerRewrites } from "./aggregate-pushdown.js";
+import { eliminateCommonSubexpressions } from "./cse.js";
 import { integerLiteralValue } from "./literals.js";
 import { createTriggerChange, protectTriggerChange } from "./triggers.js";
 import { rowOutputName } from "../../engine/json-call-sources.js";
@@ -154,8 +156,23 @@ function physicalPlan(
   plan: Planning,
   catalog: CatalogView,
 ): PhysicalPlan {
+  const initSlots = new Set(plan.builder.initPlans.map((entry) => entry.slot));
+  const nextId = () => plan.builder.id();
+  const optimizedRoot = eliminateCommonSubexpressions(
+    optimizePlannerRewrites(root, catalog, nextId, initSlots),
+    nextId,
+    initSlots,
+  );
+  const optimizedInitPlans = plan.builder.initPlans.map((entry) => ({
+    slot: entry.slot,
+    plan: eliminateCommonSubexpressions(
+      optimizePlannerRewrites(entry.plan, catalog, nextId, initSlots),
+      nextId,
+      initSlots,
+    ),
+  }));
   return {
-    root,
+    root: optimizedRoot,
     ...(plan.builder.ftsQueries.length ? { ftsQueries: [...plan.builder.ftsQueries] } : {}),
     ...(plan.builder.ftsParameters.size
       ? {
@@ -169,7 +186,7 @@ function physicalPlan(
     parameters: [...plan.state.parameters.settled(), ...plan.builder.slots],
     placeholderCount: plan.placeholders,
     clockSlot: plan.builder.clockSlot,
-    initPlans: [...plan.builder.initPlans],
+    initPlans: optimizedInitPlans,
     catalogVersion: catalog.version,
     volatile: plan.state.volatile,
     hasRowLocking: plan.builder.rowLocking !== undefined,

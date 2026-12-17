@@ -3,7 +3,7 @@
 import { MAX_BLOB_BYTES } from "../../access/space.js";
 import type { Rel } from "../../ir/ir.js";
 import type { Grant } from "../../memory/governor.js";
-import type { PhysicalType } from "../../types.js";
+import { samePhysicalType, type PhysicalType } from "../../types.js";
 import { BATCH_ROWS, type Batch, type FlatVector, type Vector } from "../../vector/vector.js";
 import { ColumnStore } from "../column-store.js";
 import type { CompileContext } from "../kernels/compile.js";
@@ -46,14 +46,20 @@ export function restoredMinimum(rel: AggregateRel, input: readonly PhysicalType[
         n +
         externalCallMinimum(call) +
         (externalCallDistinct(call) && call.args[0]
-          ? 2 * sortMinimumBytes([call.args[0].type, NUMBER])
+          ? (call.fn === "count" ? 1 : 2) * sortMinimumBytes([call.args[0].type, NUMBER])
           : 0),
       0,
     )
   );
 }
 export function restoredLoans(rel: AggregateRel): number {
-  return 2 + rel.aggregates.reduce((n, call) => n + 1 + 2 * Number(externalCallDistinct(call)), 0);
+  return (
+    2 +
+    rel.aggregates.reduce(
+      (n, call) => n + 1 + (externalCallDistinct(call) ? (call.fn === "count" ? 1 : 2) : 0),
+      0,
+    )
+  );
 }
 interface RestoreContext {
   readonly sharedStep?: boolean;
@@ -160,7 +166,7 @@ export class RestoredAggregateOperator {
         saved = phase.checkpoint.calls[i];
       if (!call || !saved) throw new Error("Missing restoration call metadata");
       this.#calls.push(new ExternalCall(call, this, slot, saved));
-      slot += 1 + 2 * Number(externalCallDistinct(call));
+      slot += 1 + (externalCallDistinct(call) ? (call.fn === "count" ? 1 : 2) : 0);
     }
     const sorted: Operator = {
       push: (batch) => {
@@ -275,6 +281,135 @@ export class RestoredAggregateOperator {
       for await (const record of this.#read(this.phase.checkpoint.records())) {
         await this.pace();
         await this.#room();
+        const len = record.length ?? 1;
+        if (record.kind === "member") {
+          const arg = this.rel.aggregates[record.call]?.args[0];
+          const memberCol = record.columns[this.rel.groupBy.length];
+          const directInputType =
+            arg?.op === "column" && !this.rel.groupBy.includes(arg.index)
+              ? this.context.input[arg.index]
+              : undefined;
+          const directCol =
+            arg?.op === "column" &&
+            memberCol !== undefined &&
+            directInputType !== undefined &&
+            samePhysicalType(directInputType, memberCol.type)
+              ? arg.index
+              : -1;
+          if (directCol >= 0 && memberCol !== undefined) {
+            const columns = this.#nulls.map((v) => (v.length === len ? v : { ...v, length: len }));
+            for (let i = 0; i < this.rel.groupBy.length; i++) {
+              const input = this.rel.groupBy[i],
+                value = record.columns[i];
+              if (input === undefined || !value) throw new Error("Missing saved group key");
+              columns[input] = value;
+            }
+            columns[directCol] = memberCol;
+            this.#offsets[1] = 0;
+            this.#tag[0] = 2;
+            this.#call[0] = record.call;
+            for (let r = 0; r < len; r++) this.#ordinal[r] = this.#memberOrdinal++;
+            await this.#push(columns, len, null);
+            continue;
+          }
+          // Fallback for expression/group-key-overlapping DISTINCT members: 1-row encoded payload.
+          for (let r = 0; r < len; r++) {
+            await this.pace();
+            await this.#room();
+            const columns = this.#nulls.map((v) => (v.length === 1 ? v : { ...v, length: 1 }));
+            const sliceOne = (col: FlatVector): FlatVector =>
+              len === 1 ? col : { ...col, length: 1 };
+            if (len === 1) {
+              for (let i = 0; i < this.rel.groupBy.length; i++) {
+                const input = this.rel.groupBy[i],
+                  value = record.columns[i];
+                if (input === undefined || !value) throw new Error("Missing saved group key");
+                columns[input] = sliceOne(value);
+              }
+              const payload = record.columns.slice(this.rel.groupBy.length);
+              let encoded = this.#pages.encode(
+                { queryId: this.shared.queryId, run: 0, partition: 0, sequence: 0 },
+                payload,
+                1,
+              );
+              if (!encoded) {
+                await this.#room();
+                encoded = this.#pages.encode(
+                  { queryId: this.shared.queryId, run: 0, partition: 0, sequence: 0 },
+                  payload,
+                  1,
+                );
+              }
+              if (!encoded) throw new Error("Saved fields exceeded restoration step");
+              this.#payload = {
+                ...this.#payload,
+                data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
+              };
+              this.#offsets[1] = encoded.length;
+              this.#tag[0] = 1;
+              this.#call[0] = record.call;
+              this.#ordinal[0] = this.#memberOrdinal++;
+              await this.#push(columns, 1, null);
+              this.#payload = {
+                ...this.#payload,
+                data: { layout: "varlen", offsets: this.#offsets, bytes: new Uint8Array(0) },
+              };
+              this.#pages.shrinkIf(true);
+              this.#pool.settle();
+            } else {
+              // Extract single row r using a temporary 1-row ColumnStore copy.
+              const tmp = new ColumnStore(
+                record.columns.map((c) => c.type),
+                this.#pool,
+                { chunkRows: 1, targetBytes: Infinity },
+              );
+              try {
+                if (this.#pool.withStep(() => tmp.append(record.columns, null, r, 1)) !== 1)
+                  throw new Error("Saved member row exceeded restoration step");
+                const singleCols = tmp.vectors();
+                for (let i = 0; i < this.rel.groupBy.length; i++) {
+                  const input = this.rel.groupBy[i],
+                    value = singleCols[i];
+                  if (input === undefined || !value) throw new Error("Missing saved group key");
+                  columns[input] = value;
+                }
+                const payload = singleCols.slice(this.rel.groupBy.length);
+                let encoded = this.#pages.encode(
+                  { queryId: this.shared.queryId, run: 0, partition: 0, sequence: 0 },
+                  payload,
+                  1,
+                );
+                if (!encoded) {
+                  await this.#room();
+                  encoded = this.#pages.encode(
+                    { queryId: this.shared.queryId, run: 0, partition: 0, sequence: 0 },
+                    payload,
+                    1,
+                  );
+                }
+                if (!encoded) throw new Error("Saved fields exceeded restoration step");
+                this.#payload = {
+                  ...this.#payload,
+                  data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
+                };
+                this.#offsets[1] = encoded.length;
+                this.#tag[0] = 1;
+                this.#call[0] = record.call;
+                this.#ordinal[0] = this.#memberOrdinal++;
+                await this.#push(columns, 1, null);
+                this.#payload = {
+                  ...this.#payload,
+                  data: { layout: "varlen", offsets: this.#offsets, bytes: new Uint8Array(0) },
+                };
+                this.#pages.shrinkIf(true);
+              } finally {
+                tmp.close();
+                this.#pool.settle();
+              }
+            }
+          }
+          continue;
+        }
         const columns = [...this.#nulls];
         for (let i = 0; i < this.rel.groupBy.length; i++) {
           const input = this.rel.groupBy[i],
@@ -302,9 +437,9 @@ export class RestoredAggregateOperator {
           data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
         };
         this.#offsets[1] = encoded.length;
-        this.#tag[0] = record.kind === "state" ? 0 : 1;
+        this.#tag[0] = 0;
         this.#call[0] = record.call;
-        this.#ordinal[0] = record.kind === "state" ? record.call : this.#memberOrdinal++;
+        this.#ordinal[0] = record.call;
         await this.#push(columns, 1, null);
         this.#payload = {
           ...this.#payload,
@@ -313,7 +448,7 @@ export class RestoredAggregateOperator {
         this.#pages.shrinkIf(true);
         this.#pool.settle();
       }
-      this.#tag[0] = 2;
+      this.#tag[0] = 3;
       this.#call[0] = -1;
       this.#offsets[1] = 0;
       // Earlier new-group rows precede the eviction suffix for those same groups.
@@ -379,7 +514,10 @@ export class RestoredAggregateOperator {
       return value;
     });
     const n = this.context.input.length;
-    for (let row = 0; row < batch.length; row++) {
+    const tagCol = batch.columns[n];
+    const callCol = batch.columns[n + 1];
+    let row = 0;
+    while (row < batch.length) {
       await this.pace();
       if (
         this.#started &&
@@ -390,16 +528,46 @@ export class RestoredAggregateOperator {
         await this.#capture(keyColumns, row);
         this.#started = true;
       }
-      const tag = this.#number(batch.columns[n], row),
-        call = this.#number(batch.columns[n + 1], row);
-      if (tag === 2) {
+      const tag = this.#number(tagCol, row),
+        call = this.#number(callCol, row);
+      if (tag === 3) {
         const ordinal = batch.columns[n + 2];
         if (!ordinal) throw new Error("Missing suffix ordinal");
-        for (const transition of this.#calls) await transition.add(batch, row, 1, ordinal);
+        let end = row + 1;
+        while (
+          end < batch.length &&
+          this.#number(tagCol, end) === 3 &&
+          keysEqual(this.#keyTypes, this.#keyOrder, keyColumns, row, keyColumns, end)
+        ) {
+          end++;
+        }
+        for (const transition of this.#calls) await transition.add(batch, row, end - row, ordinal);
+        row = end;
+        continue;
+      }
+      if (tag === 2) {
+        const transition = this.#calls[call];
+        const arg = this.rel.aggregates[call]?.args[0];
+        const value = arg?.op === "column" ? batch.columns[arg.index] : undefined;
+        if (!transition || !value) throw new Error("Missing direct saved membership");
+        let end = row + 1;
+        while (
+          end < batch.length &&
+          this.#number(tagCol, end) === 2 &&
+          this.#number(callCol, end) === call &&
+          keysEqual(this.#keyTypes, this.#keyOrder, keyColumns, row, keyColumns, end)
+        ) {
+          end++;
+        }
+        await transition.restoreMembers(value, row, end - row);
+        row = end;
         continue;
       }
       if (tag !== 0 && tag !== 1) throw new Error("Invalid saved record kind");
-      if (call < 0) continue; // GROUP BY / DISTINCT with no transition calls.
+      if (call < 0) {
+        row++;
+        continue; // GROUP BY / DISTINCT with no transition calls.
+      }
       const payload = batch.columns[n + 3];
       if (!payload) throw new Error("Missing saved fields");
       const [flat, slot] = slotOf(payload, row);
@@ -436,6 +604,7 @@ export class RestoredAggregateOperator {
         this.#pool.free(decoded.charged);
         if (this.#sharedStep) this.#pool.trimStep();
       }
+      row++;
     }
   }
   async #emit(restart: boolean): Promise<void> {

@@ -196,11 +196,16 @@ class Column {
   hasNulls = false;
   /** Fixed-width layouts: each chunk's value array (int64: only at the safe tier), for gathers. */
   arrays: Array<Int32Array | Float64Array | Float32Array | Uint8Array | undefined> = [];
+  readonly skipped: boolean;
+  readonly nullVec: Vector | null;
   constructor(
     readonly type: PhysicalType,
     readonly layout: Layout,
+    skipped = false,
   ) {
     this.tier = TIER_SAFE;
+    this.skipped = skipped;
+    this.nullVec = skipped ? nullConstant(type, 0) : null;
   }
 }
 
@@ -228,6 +233,8 @@ export interface ColumnStoreOptions {
   readonly targetBytes?: number;
   /** Initial bytes of a varlen chunk arena (default 16 KiB, at most chunkRows × 32). */
   readonly varlenBytes?: number;
+  /** Columns that are never read (allocated zero bytes, omitted on append, read as NULL constants). */
+  readonly skipped?: ReadonlySet<number>;
 }
 
 export class ColumnStore {
@@ -244,6 +251,7 @@ export class ColumnStore {
   readonly #varlenInitial: number;
   /** Wide decimal values held (charged per value). */
   #wideBytes = 0;
+  #chunkCount = 0;
   #closed = false;
   #draining = false;
   #transfers: Set<() => void> | null = null;
@@ -264,11 +272,18 @@ export class ColumnStore {
     this.targetBytes = options.targetBytes ?? Infinity;
     this.#charge = charge;
     this.#varlenInitial = Math.max(64, Math.min(options.varlenBytes ?? 16_384, chunkRows * 32));
-    this.#columns = types.map((type) => new Column(type, layoutOf(type)));
+    const skipped = options.skipped;
+    this.#columns = types.map(
+      (type, c) => new Column(type, layoutOf(type), skipped?.has(c) ?? false),
+    );
   }
 
   get chunkCount(): number {
-    return this.#columns[0]?.chunks.length ?? Math.ceil(this.rows / this.chunkRows);
+    return this.#columns.length === 0
+      ? this.rows === 0
+        ? 0
+        : Math.ceil(this.rows / this.chunkRows)
+      : this.#chunkCount;
   }
 
   /** The tier of column `c` (int64-family repr, or decimal coefficient tier). */
@@ -286,6 +301,18 @@ export class ColumnStore {
     if (chunk === undefined) throw new RangeError("No such chunk");
     chunk.length = Math.max(0, Math.min(this.chunkRows, this.rows - k * this.chunkRows));
     return chunk;
+  }
+
+  /** Chunk k of column c as a vector (returns a NULL constant for `skipped` columns). */
+  chunkVector(c: number, k: number): Vector {
+    const column = this.#col(c);
+    if (column.skipped && column.nullVec !== null) {
+      return {
+        ...column.nullVec,
+        length: Math.max(0, Math.min(this.chunkRows, this.rows - k * this.chunkRows)),
+      };
+    }
+    return this.chunk(c, k);
   }
 
   /** Prepare a tight whole chunk for a terminal transfer. The caller pays bounded handoff
@@ -456,9 +483,10 @@ export class ColumnStore {
 
   #addChunk(): boolean {
     let bytes = 0;
-    for (const column of this.#columns) bytes += this.#chunkBytes(column);
+    for (const column of this.#columns) if (!column.skipped) bytes += this.#chunkBytes(column);
     if (!this.#allocate(bytes)) return false;
     for (const column of this.#columns) {
+      if (column.skipped) continue;
       column.chunks.push({
         form: "flat",
         type: column.type,
@@ -470,6 +498,7 @@ export class ColumnStore {
       column.used.push(0);
       pushArray(column);
     }
+    this.#chunkCount++;
     return true;
   }
 
@@ -691,7 +720,7 @@ export class ColumnStore {
   ): number {
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
-      if (column?.layout !== "varlen") continue;
+      if (column === undefined || column.skipped || column.layout !== "varlen") continue;
       const used = column.used[k] ?? 0;
       const need = varlenNeed(c, n, done);
       if (used + need > this.targetBytes && (at > 0 || n > 1)) {
@@ -818,6 +847,7 @@ export class ColumnStore {
 
   #varlenNeedStore(source: ColumnStore, c: number, rows: Rows): number {
     const column = source.#col(c);
+    if (column.skipped) return 0;
     const shift = source.chunkShift;
     const mask = source.chunkMask;
     let bytes = 0;
@@ -846,7 +876,7 @@ export class ColumnStore {
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       const source = sources[c];
-      if (column === undefined || source === undefined) continue;
+      if (column === undefined || column.skipped || source === undefined) continue;
       const need =
         c >= split
           ? this.#tierNeedVector(column, source, null, denseFrom, n)
@@ -889,7 +919,7 @@ export class ColumnStore {
     void rows;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
-      if (column === undefined || (columns[c] ?? 0) < 0) continue;
+      if (column === undefined || column.skipped || (columns[c] ?? 0) < 0) continue;
       const need = source.#col(columns[c] ?? 0).tier;
       if (need > column.tier && !this.#upgrade(column, need)) return false;
     }
@@ -910,7 +940,7 @@ export class ColumnStore {
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       const source = sources[c];
-      if (column === undefined || source === undefined) continue;
+      if (column === undefined || column.skipped || source === undefined) continue;
       if (c >= split) writeFromSource(column, k, at, source, null, denseFrom, n, chunkRows);
       else writeFromSource(column, k, at, source, ids, from, n, chunkRows);
     }
@@ -922,7 +952,7 @@ export class ColumnStore {
     const chunkRows = this.chunkRows;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
-      if (column === undefined) continue;
+      if (column === undefined || column.skipped) continue;
       if ((columns[c] ?? 0) < 0) {
         skipRows(column, k, at, rows.count);
         continue;
@@ -965,7 +995,7 @@ export class ColumnStore {
     const k = this.chunkCount - 1;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
-      if (column === undefined) continue;
+      if (column === undefined || column.skipped) continue;
       if (newChunk) bytes += this.#chunkBytes(column);
       const source = sources[c];
       if (column.layout !== "varlen" || source === undefined) continue;
@@ -982,7 +1012,7 @@ export class ColumnStore {
     const k = this.chunkCount - 1;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
-      if (column === undefined) continue;
+      if (column === undefined || column.skipped) continue;
       if (newChunk) bytes += this.#chunkBytes(column);
       if (column.layout !== "varlen") continue;
       const length = this.#varlenNeedStore(source, columns[c] ?? 0, {
@@ -993,6 +1023,57 @@ export class ColumnStore {
       bytes += this.#arenaGrowth(column, k, newChunk, length);
     }
     return bytes;
+  }
+
+  /**
+   * Rewrites every existing chunk of varlen column `c` from `getChunk(k, offset, len)`.
+   * Used when an external dictionary capture falls back to resident flat storage.
+   * Returns false (leaving chunks unchanged) if varlen arena growth is refused by the charge.
+   */
+  backfillVarlenColumn(c: number, getChunk: (offset: number, count: number) => Vector): boolean {
+    const column = this.#col(c);
+    if (column.skipped || column.layout !== "varlen") return true;
+    const chunks = this.#chunkCount;
+    const resolved: Array<{ source: Source; count: number; need: number }> = [];
+    for (let k = 0; k < chunks; k++) {
+      const offset = k * this.chunkRows;
+      const count = Math.max(0, Math.min(this.chunkRows, this.rows - offset));
+      const vec = getChunk(offset, count);
+      const source = resolve(vec);
+      const need = this.#varlenNeedVector(source, null, 0, count);
+      resolved.push({ source, count, need });
+    }
+    // Grow any undersized chunk arenas first so a refusal leaves column state consistent.
+    for (let k = 0; k < chunks; k++) {
+      const entry = resolved[k];
+      const chunk = column.chunks[k];
+      if (entry === undefined || chunk === undefined) continue;
+      const data = chunk.data as Varlen;
+      if (entry.need <= data.bytes.length) continue;
+      const size = this.#growTo(data.bytes.length, entry.need);
+      if (!this.#allocate(size)) return false;
+      const grown = new Uint8Array(size);
+      this.#free(data.bytes.length);
+      column.chunks[k] = {
+        form: "flat",
+        type: column.type,
+        length: chunk.length,
+        validity: null,
+        data: { layout: "varlen", bytes: grown, offsets: data.offsets },
+      };
+    }
+    column.hasNulls = false;
+    for (let k = 0; k < chunks; k++) {
+      const entry = resolved[k];
+      const chunk = column.chunks[k];
+      if (entry === undefined || chunk === undefined) continue;
+      column.used[k] = 0;
+      chunk.validity = null;
+      column.bitmaps[k]?.fill(0xffff_ffff);
+      writeFromSource(column, k, 0, entry.source, null, 0, entry.count, this.chunkRows);
+      chunk.length = entry.count;
+    }
+    return true;
   }
 
   /** Drops rows past `rows`, freeing whole chunks beyond it. */
@@ -1016,6 +1097,7 @@ export class ColumnStore {
       }
     }
     this.rows = rows;
+    this.#chunkCount = keep;
     const last = keep - 1;
     if (last >= 0) {
       const at = rows - last * this.chunkRows;
@@ -1087,6 +1169,7 @@ export class ColumnStore {
     if (this.retainedBytes > 0) this.#charge.free(this.retainedBytes);
     this.retainedBytes = 0;
     this.rows = 0;
+    this.#chunkCount = 0;
   }
 }
 
@@ -2181,6 +2264,7 @@ function gatherU8(
 }
 
 /* Row copies from one vector by row id, one monomorphic kernel per array type. */
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
 function copyI32(
   src: Int32Array,
   ids: ArrayLike<number>,
@@ -2189,7 +2273,11 @@ function copyI32(
   dst: Int32Array,
   at: number,
 ): void {
-  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] ?? 0] ?? 0;
+  if (ids instanceof Uint16Array) {
+    for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
+    return;
+  }
+  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
 }
 function copyF64(
   src: Float64Array,
@@ -2199,7 +2287,11 @@ function copyF64(
   dst: Float64Array,
   at: number,
 ): void {
-  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] ?? 0] ?? 0;
+  if (ids instanceof Uint16Array) {
+    for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
+    return;
+  }
+  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
 }
 function copyF32(
   src: Float32Array,
@@ -2209,7 +2301,11 @@ function copyF32(
   dst: Float32Array,
   at: number,
 ): void {
-  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] ?? 0] ?? 0;
+  if (ids instanceof Uint16Array) {
+    for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
+    return;
+  }
+  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
 }
 function copyU8(
   src: Uint8Array,
@@ -2219,5 +2315,10 @@ function copyU8(
   dst: Uint8Array,
   at: number,
 ): void {
-  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] ?? 0] ?? 0;
+  if (ids instanceof Uint16Array) {
+    for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
+    return;
+  }
+  for (let i = 0; i < n; i++) dst[at + i] = src[ids[from + i] as number] as number;
 }
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */

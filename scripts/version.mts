@@ -25,6 +25,12 @@
  * packages/core/format-fixtures/ are keyed to.
  */
 import { assertR6ReleaseReady } from "./lib/r6-acceptance.mts";
+import {
+  extractChangelogHeading,
+  findMismatchedSiteChangelogHeadings,
+  formatUtcChangelogDate,
+  prereleaseDistTag,
+} from "./lib/release.mts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -33,6 +39,7 @@ import { fileURLToPath } from "node:url";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const versionsFile = path.join(repoRoot, "apps/site/public/versions.json");
 const changelogFile = path.join(repoRoot, "apps/site/content/docs/changelog.mdx");
+const siteSpecFile = path.join(repoRoot, "apps/site/tests/site.spec.ts");
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "peerDependencies"] as const;
 /** The package the docs describe, and the one the private manifests follow. */
@@ -187,6 +194,13 @@ function check(): number {
       problems.push(`${entry.relativePath}: version "${version ?? ""}" is not a semantic version`);
       continue;
     }
+    try {
+      prereleaseDistTag(version ?? "");
+    } catch (error) {
+      problems.push(
+        `${entry.relativePath}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     versions.set(entry.manifest.name ?? entry.relativePath, version ?? "");
   }
 
@@ -207,6 +221,18 @@ function check(): number {
     );
   }
   const major = [...majors][0] ?? 0;
+
+  const engineVersion = versions.get(ENGINE);
+  if (engineVersion !== undefined) {
+    for (const entry of packages) {
+      if (isPublished(entry)) continue;
+      if (entry.manifest.version !== undefined && entry.manifest.version !== engineVersion) {
+        problems.push(
+          `${entry.relativePath}: private manifest is on ${entry.manifest.version}, and must mirror ${ENGINE}@${engineVersion}`,
+        );
+      }
+    }
+  }
 
   for (const entry of packages) {
     for (const [name, range] of internalDependencies(entry.manifest)) {
@@ -230,7 +256,6 @@ function check(): number {
 
   // The site publishes this file, and the picker in the docs sidebar reads it. A version left
   // behind here is a reader told they are on a release that no longer exists.
-  const engineVersion = versions.get(ENGINE);
   const docsVersions = readDocsVersions();
   const documented = docsVersions.current;
   if (engineVersion !== undefined && documented.version !== engineVersion) {
@@ -253,10 +278,24 @@ function check(): number {
   // current published version also catches an adapter-only release where the engine does not
   // move and a core-version heading alone would be insufficient.
   const changelog = readFileSync(changelogFile, "utf8");
-  if (engineVersion !== undefined && !changelog.includes(`## ${engineVersion} —`)) {
+  const changelogHeading =
+    engineVersion === undefined ? null : extractChangelogHeading(changelog, engineVersion);
+  if (engineVersion !== undefined && changelogHeading === null) {
     problems.push(
-      `apps/site/content/docs/changelog.mdx: add a "## ${engineVersion} — …" release heading`,
+      `apps/site/content/docs/changelog.mdx: add a "## ${engineVersion} — ${formatUtcChangelogDate()}" release heading`,
     );
+  }
+  if (engineVersion !== undefined && changelogHeading !== null && existsSync(siteSpecFile)) {
+    const siteSpec = readFileSync(siteSpecFile, "utf8");
+    for (const mismatch of findMismatchedSiteChangelogHeadings(
+      siteSpec,
+      engineVersion,
+      changelogHeading,
+    )) {
+      problems.push(
+        `apps/site/tests/site.spec.ts: expects "${mismatch}", but apps/site/content/docs/changelog.mdx has "${changelogHeading}"`,
+      );
+    }
   }
   for (const [name, version] of versions) {
     const release = `\`${name}@${version}\``;
@@ -297,7 +336,7 @@ function check(): number {
   if (problems.length > 0) {
     console.error("The workspace's versions disagree:\n");
     for (const problem of problems) console.error(`  ${problem}`);
-    console.error("\nRun `npm run version:set` to write them, or fix the manifests by hand.");
+    console.error("\nRun `pnpm run version:set` to write them, or fix the manifests by hand.");
     return 1;
   }
 
@@ -391,7 +430,7 @@ function set(argument: string, packageName: string | undefined): number {
   if (!wholeWorkspace && target === undefined) {
     console.error(
       "Inside a major each package moves on its own, so this needs a package name (or --all):\n" +
-        `  npm run version:set -- ${argument} ${ENGINE}`,
+        `  pnpm run version:set -- ${argument} ${ENGINE}`,
     );
     return 2;
   }
@@ -468,7 +507,7 @@ function set(argument: string, packageName: string | undefined): number {
     );
   }
   console.log(
-    "Add the published versions and migration notes to apps/site/content/docs/changelog.mdx, then commit the result. After publication succeeds, the release workflow tags each published package.",
+    `Add "## ${engineVersion} — ${formatUtcChangelogDate()}" and the published versions/migration notes to apps/site/content/docs/changelog.mdx, then commit the result. After publication succeeds, the release workflow tags each published package.`,
   );
   return 0;
 }

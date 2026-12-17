@@ -1568,6 +1568,20 @@ function normalizeOne(
   out.lo = l;
 }
 
+/**
+ * Whether `v` sorts after the threshold `t` (or ties it, with `orEqual`). Exact for int32 values
+ * and for safe-integer NUMERIC coefficients of one scale.
+ */
+function sortsAfter(v: number, t: number, desc: boolean, orEqual: boolean): boolean {
+  return desc ? (orEqual ? v <= t : v < t) : orEqual ? v >= t : v > t;
+}
+
+/** `sortsAfter` for float64 in the order `normalizeOne` gives it: NaN greatest, −0 equal to 0. */
+function floatSortsAfter(v: number, t: number, desc: boolean, orEqual: boolean): boolean {
+  if (desc) return orEqual ? t !== t || v <= t : v < t || (t !== t && v === v);
+  return orEqual ? (t === t ? !(v < t) : v !== v) : t === t && !(v <= t);
+}
+
 /** Exact non-safe or special decimal value stored for a surviving `GroupedTopK` candidate. */
 interface ExactDecimal {
   readonly special: number;
@@ -1685,13 +1699,25 @@ export interface GroupedTopKPlan {
   readonly totalOut: number;
 }
 
-/**
- * Streaming per-partition bounded top-K for `ROW_NUMBER() <= k`, `RANK() <= k`, and
- * `DENSE_RANK() <= k`.
- * Maintains each partition's k-th threshold in flat typed arrays so rejected rows never copy
- * payload columns or allocate key bytes. Everything is charged; on grant refusal `add()` returns
- * false and the window falls back cleanly to `GroupTopKOperator` or `SortOperator`.
- */
+/** Per-partition thresholds and fill state of `GroupedTopK`, one slot per partition id. */
+interface TopKGroupState {
+  /** 0: not full; 1: full, non-fast threshold (NULL/special/non-safe); 2: full, fast threshold. */
+  full: Uint8Array;
+  distinct: Uint32Array;
+  threshHdr: Uint8Array;
+  threshHi: Uint32Array;
+  threshLo: Uint32Array;
+  threshI32: Int32Array;
+  threshF64: Float64Array;
+  threshScale: Int32Array;
+}
+
+/** Charged bytes of one `TopKGroupState` slot. */
+const GROUP_STATE_BYTES = 72;
+/** Charged bytes of the per-batch scratch (`gids`, `accept`, `keep`, `keepGids`). */
+const TOP_K_SCRATCH_BYTES = BATCH_ROWS * 12;
+
+/** Key arrays for `cap` candidates, charged `cap * keyRowBytes`; null when the grant refuses. */
 function allocTopKKeys(
   orderBy: readonly SortColumn[],
   keyIsDecimal: readonly boolean[],
@@ -1699,10 +1725,9 @@ function allocTopKKeys(
   charge: ByteCharge,
   keyRowBytes: number,
   copy?: (idx: number, dst: TopKKeyArrays) => void,
-): WindowOwner<TopKKeyArrays[]> | null {
-  const bytes = cap * keyRowBytes;
-  if (!charge.allocate(bytes)) return null;
-  const next: TopKKeyArrays[] = orderBy.map((o, idx) => {
+): TopKKeyArrays[] | null {
+  if (!charge.allocate(cap * keyRowBytes)) return null;
+  return orderBy.map((o, idx) => {
     const isDecimal = keyIsDecimal[idx] === true;
     const dst: TopKKeyArrays = isDecimal
       ? {
@@ -1728,13 +1753,17 @@ function allocTopKKeys(
     copy?.(idx, dst);
     return dst;
   });
-  const owner = new WindowOwner(next, charge, bytes);
-  for (const k of next) {
-    if (k.isDecimal && k.decScale !== null && k.decSafe !== null)
-      owner.own(k.hdr, k.decScale, k.decSafe);
-    else owner.own(k.hi, k.lo, k.hdr);
+}
+
+/** The buffers `allocTopKKeys` allocated for `keys` (an empty array owns nothing). */
+function topKKeyViews(keys: readonly TopKKeyArrays[]): ArrayBufferView[] {
+  const views: ArrayBufferView[] = [];
+  for (const k of keys) {
+    views.push(k.hdr, k.hi, k.lo);
+    if (k.decScale !== null) views.push(k.decScale);
+    if (k.decSafe !== null) views.push(k.decSafe);
   }
-  return owner;
+  return views;
 }
 
 function readStoredDec(k: TopKKeyArrays, rowId: number, scale: number): [number, bigint, number] {
@@ -1743,6 +1772,13 @@ function readStoredDec(k: TopKKeyArrays, rowId: number, scale: number): [number,
   return ex === undefined ? [0, 0n, scale] : [ex.special, ex.coeff, ex.scale];
 }
 
+/**
+ * Streaming per-partition bounded top-K for `ROW_NUMBER() <= k`, `RANK() <= k`, and
+ * `DENSE_RANK() <= k`.
+ * Maintains each partition's k-th threshold in flat typed arrays so rejected rows never copy
+ * payload columns or allocate key bytes. Everything is charged; on grant refusal `add()` returns
+ * false and the window falls back cleanly to `GroupTopKOperator` or `SortOperator`.
+ */
 export class GroupedTopK {
   store: ColumnStore;
   rowsIn = 0;
@@ -1752,29 +1788,28 @@ export class GroupedTopK {
   #evicted = 0;
   #lastCompactAt = 0;
   #keyCap = 0;
-  #keys: WindowOwner<TopKKeyArrays[]>;
+  #keys: TopKKeyArrays[];
   #decExactBytes = 0;
   #groupCap = 0;
-  #groupState: WindowOwner<{
-    /** 0: not full; 1: full, non-fast threshold (NULL/special/non-safe); 2: full, fast threshold. */
-    full: Uint8Array;
-    distinct: Uint32Array;
-    threshHdr: Uint8Array;
-    threshHi: Uint32Array;
-    threshLo: Uint32Array;
-    threshI32: Int32Array;
-    threshF64: Float64Array;
-    threshScale: Int32Array;
-  }>;
+  #groupState: TopKGroupState;
   readonly #pRows: number[][] = [];
   readonly #parts: PartitionMap;
-  #batchScratch: WindowOwner<{
+  readonly #batchScratch: {
     gids: Int32Array;
     accept: Uint16Array;
     keep: Uint16Array;
     keepGids: Int32Array;
-  }>;
-  #emitWork: WindowOwner<object[]> | null = null;
+  };
+  /** `planEmit`'s arrays (`ranks` is lent to result batches) and their charge. */
+  #emitWork: ArrayBufferView[] = [];
+  #emitBytes = 0;
+  /**
+   * The one owner of every buffer above: closing detaches them all in a single transfer rather
+   * than one per set. A set that is replaced is retired on its own (`#retire`), and the owner
+   * re-listed (`#reown`); the owner it replaces is dropped unreleased, its buffers all accounted
+   * for by those two.
+   */
+  #owned: WindowOwner<object>;
   #closed = false;
   readonly #storeCanGrowInChunk: boolean;
   readonly #isRank: boolean;
@@ -1846,44 +1881,36 @@ export class GroupedTopK {
       decExactScale: 0,
     }));
 
-    const scratchBytes = BATCH_ROWS * 12;
-    if (!charge.allocate(scratchBytes)) throw new RangeError("GroupedTopK scratch refused");
-    const gids = new Int32Array(BATCH_ROWS);
-    const accept = new Uint16Array(BATCH_ROWS);
-    const keep = new Uint16Array(BATCH_ROWS);
-    const keepGids = new Int32Array(BATCH_ROWS);
-    this.#batchScratch = new WindowOwner({ gids, accept, keep, keepGids }, charge, scratchBytes);
-    this.#batchScratch.own(gids, accept, keep, keepGids);
+    if (!charge.allocate(TOP_K_SCRATCH_BYTES)) throw new RangeError("GroupedTopK scratch refused");
+    this.#batchScratch = {
+      gids: new Int32Array(BATCH_ROWS),
+      accept: new Uint16Array(BATCH_ROWS),
+      keep: new Uint16Array(BATCH_ROWS),
+      keepGids: new Int32Array(BATCH_ROWS),
+    };
 
     this.store = new ColumnStore(this.#parts.storeTypes, charge);
-    this.#keys = new WindowOwner(
-      orderBy.map((o, idx) => ({
-        isDecimal: this.#keyIsDecimal[idx] === true,
-        desc: o.direction === "desc",
-        hi: new Uint32Array(0),
-        lo: new Uint32Array(0),
-        hdr: new Uint8Array(0),
-        decScale: this.#keyIsDecimal[idx] === true ? new Int32Array(0) : null,
-        decSafe: this.#keyIsDecimal[idx] === true ? new Float64Array(0) : null,
-        decExact: this.#keyIsDecimal[idx] === true ? new Map<number, ExactDecimal>() : null,
-      })),
-      charge,
-      0,
-    );
-    this.#groupState = new WindowOwner(
-      {
-        full: new Uint8Array(0),
-        distinct: new Uint32Array(0),
-        threshHdr: new Uint8Array(0),
-        threshHi: new Uint32Array(0),
-        threshLo: new Uint32Array(0),
-        threshI32: new Int32Array(0),
-        threshF64: new Float64Array(0),
-        threshScale: new Int32Array(0),
-      },
-      charge,
-      0,
-    );
+    this.#keys = orderBy.map((o, idx) => ({
+      isDecimal: this.#keyIsDecimal[idx] === true,
+      desc: o.direction === "desc",
+      hi: new Uint32Array(0),
+      lo: new Uint32Array(0),
+      hdr: new Uint8Array(0),
+      decScale: this.#keyIsDecimal[idx] === true ? new Int32Array(0) : null,
+      decSafe: this.#keyIsDecimal[idx] === true ? new Float64Array(0) : null,
+      decExact: this.#keyIsDecimal[idx] === true ? new Map<number, ExactDecimal>() : null,
+    }));
+    this.#groupState = {
+      full: new Uint8Array(0),
+      distinct: new Uint32Array(0),
+      threshHdr: new Uint8Array(0),
+      threshHi: new Uint32Array(0),
+      threshLo: new Uint32Array(0),
+      threshI32: new Int32Array(0),
+      threshF64: new Float64Array(0),
+      threshScale: new Int32Array(0),
+    };
+    this.#owned = this.#reown();
     if (this.#parts.part === null) {
       if (!this.#reserveGroups(1)) {
         this.close();
@@ -1898,12 +1925,36 @@ export class GroupedTopK {
     return this.#parts.skipped;
   }
 
+  /** Lists every current buffer, and the bytes charged for them, under a fresh owner. */
+  #reown(): WindowOwner<object> {
+    const owner = new WindowOwner<object>(
+      this.#batchScratch,
+      this.charge,
+      TOP_K_SCRATCH_BYTES +
+        this.#groupCap * GROUP_STATE_BYTES +
+        this.#keyCap * this.#keyRowBytes +
+        this.#emitBytes,
+    );
+    owner.ownAll(Object.values(this.#batchScratch));
+    owner.ownAll(Object.values(this.#groupState));
+    owner.ownAll(topKKeyViews(this.#keys));
+    owner.ownAll(this.#emitWork);
+    return (this.#owned = owner);
+  }
+
+  /** Detaches a replaced set and returns its charge; the caller then re-lists the rest. */
+  #retire(views: readonly ArrayBufferView[], bytes: number): void {
+    if (bytes === 0) return;
+    const owner = new WindowOwner<object>(views, this.charge, bytes);
+    owner.ownAll(views);
+    owner.release();
+  }
+
   #reserveGroups(needed: number): boolean {
     if (needed <= this.#groupCap) return true;
     const cap = Math.max(needed, this.#groupCap * 2, 64);
-    const bytes = cap * 72;
-    if (!this.charge.allocate(bytes)) return false;
-    const old = this.#groupState.value;
+    if (!this.charge.allocate(cap * GROUP_STATE_BYTES)) return false;
+    const old = this.#groupState;
     const g = this.#parts.groups;
     const full = new Uint8Array(cap);
     const distinct = new Uint32Array(cap);
@@ -1913,7 +1964,7 @@ export class GroupedTopK {
     const threshI32 = new Int32Array(cap);
     const threshF64 = new Float64Array(cap);
     const threshScale = new Int32Array(cap).fill(-1);
-    if (old !== null && g > 0) {
+    if (g > 0) {
       full.set(old.full.subarray(0, g));
       distinct.set(old.distinct.subarray(0, g));
       threshHdr.set(old.threshHdr.subarray(0, g));
@@ -1923,13 +1974,8 @@ export class GroupedTopK {
       threshF64.set(old.threshF64.subarray(0, g));
       threshScale.set(old.threshScale.subarray(0, g));
     }
-    this.#groupState.release();
-    this.#groupState = new WindowOwner(
-      { full, distinct, threshHdr, threshHi, threshLo, threshI32, threshF64, threshScale },
-      this.charge,
-      bytes,
-    );
-    this.#groupState.own(
+    this.#retire(Object.values(old), this.#groupCap * GROUP_STATE_BYTES);
+    this.#groupState = {
       full,
       distinct,
       threshHdr,
@@ -1938,17 +1984,18 @@ export class GroupedTopK {
       threshI32,
       threshF64,
       threshScale,
-    );
+    };
     this.#groupCap = cap;
+    this.#reown();
     return true;
   }
 
   #reserveKeys(needed: number): boolean {
     if (needed <= this.#keyCap) return true;
     const cap = Math.max(needed, this.#keyCap * 2, 1024);
-    const old = this.#keys.value ?? [];
+    const old = this.#keys;
     const stored = this.#storedRows;
-    const owner = allocTopKKeys(
+    const next = allocTopKKeys(
       this.orderBy,
       this.#keyIsDecimal,
       cap,
@@ -1973,11 +2020,16 @@ export class GroupedTopK {
         }
       },
     );
-    if (owner === null) return false;
-    this.#keys.release();
-    this.#keys = owner;
-    this.#keyCap = cap;
+    if (next === null) return false;
+    this.#replaceKeys(next, cap);
     return true;
+  }
+
+  #replaceKeys(next: TopKKeyArrays[], cap: number): void {
+    this.#retire(topKKeyViews(this.#keys), this.#keyCap * this.#keyRowBytes);
+    this.#keys = next;
+    this.#keyCap = cap;
+    this.#reown();
   }
 
   #assignPartitionIds(
@@ -2111,16 +2163,7 @@ export class GroupedTopK {
   #updateThreshold(
     g: number,
     rowId: number,
-    gs: {
-      full: Uint8Array;
-      distinct: Uint32Array;
-      threshHdr: Uint8Array;
-      threshHi: Uint32Array;
-      threshLo: Uint32Array;
-      threshI32: Int32Array;
-      threshF64: Float64Array;
-      threshScale: Int32Array;
-    },
+    gs: TopKGroupState,
     keys: readonly TopKKeyArrays[],
   ): void {
     const k0 = keys[0];
@@ -2195,9 +2238,9 @@ export class GroupedTopK {
         if (list === undefined) continue;
         for (const id of list) liveIds[pos++] = id;
       }
-      const oldKeys = this.#keys.value ?? [];
+      const oldKeys = this.#keys;
       let nextExactBytes = 0;
-      const nextKeysOwner = allocTopKKeys(
+      const nextKeys = allocTopKKeys(
         this.orderBy,
         this.#keyIsDecimal,
         cap,
@@ -2227,7 +2270,7 @@ export class GroupedTopK {
           }
         },
       );
-      if (nextKeysOwner === null) return false;
+      if (nextKeys === null) return false;
 
       const storeTypes = this.#parts.storeTypes;
       const nextStore = new ColumnStore(storeTypes, this.charge);
@@ -2237,7 +2280,7 @@ export class GroupedTopK {
         const taken = nextStore.appendFrom(this.store, cols, liveIds, done, liveCount - done);
         if (taken === 0) {
           nextStore.close();
-          nextKeysOwner.release();
+          this.charge.free(cap * this.#keyRowBytes);
           return false;
         }
         done += taken;
@@ -2253,9 +2296,7 @@ export class GroupedTopK {
       this.#decExactBytes = nextExactBytes;
       this.store.close();
       this.store = nextStore;
-      this.#keys.release();
-      this.#keys = nextKeysOwner;
-      this.#keyCap = cap;
+      this.#replaceKeys(nextKeys, cap);
       this.#storedRows = liveCount;
       this.#evicted = 0;
       this.#lastCompactAt = this.rowsIn;
@@ -2270,14 +2311,12 @@ export class GroupedTopK {
   add(batch: Batch): boolean {
     const count = batch.selection === null ? batch.length : batch.selection.count;
     if (count === 0) return true;
-    const scratch = this.#batchScratch.value;
-    if (scratch === null) throw new RangeError("GroupedTopK has been closed");
-    const { gids, accept, keep, keepGids } = scratch;
+    if (this.#closed) throw new RangeError("GroupedTopK has been closed");
+    const { gids, accept, keep, keepGids } = this.#batchScratch;
     const selIds = batch.selection?.rows ?? null;
     if (!this.#assignPartitionIds(batch.columns, selIds, count, gids)) return false;
 
-    const gs = this.#groupState.value;
-    if (gs === null) throw new RangeError("GroupedTopK group state released");
+    const gs = this.#groupState;
     const full = gs.full;
     const distinct = gs.distinct;
     const isRank = this.#isRank;
@@ -2318,9 +2357,7 @@ export class GroupedTopK {
         for (let i = 0; i < count; i++) {
           const g = gids[i] ?? 0;
           if (full[g] === 2) {
-            const v = vals[i] ?? 0;
-            const t = thresh[g] ?? 0;
-            if (desc ? (strictEq ? v <= t : v < t) : strictEq ? v >= t : v > t) {
+            if (sortsAfter(vals[i] ?? 0, thresh[g] ?? 0, desc, strictEq)) {
               batchRejected++;
               continue;
             }
@@ -2335,18 +2372,7 @@ export class GroupedTopK {
         for (let i = 0; i < count; i++) {
           const g = gids[i] ?? 0;
           if (full[g] === 2) {
-            const v = vals[i] ?? 0;
-            const t = thresh[g] ?? 0;
-            const reject = desc
-              ? strictEq
-                ? t !== t || v <= t
-                : v < t || (t !== t && v === v)
-              : strictEq
-                ? t === t
-                  ? !(v < t)
-                  : v !== v
-                : t === t && !(v <= t);
-            if (reject) {
+            if (floatSortsAfter(vals[i] ?? 0, thresh[g] ?? 0, desc, strictEq)) {
               batchRejected++;
               continue;
             }
@@ -2359,30 +2385,35 @@ export class GroupedTopK {
         denseFlat &&
         this.#key0Layout === "decimal" &&
         k0Col.data.layout === "decimal" &&
-        k0Col.data.specials === null &&
-        k0Col.data.scale !== null &&
         k0Col.data.coefficients.repr === "safe"
       ) {
-        const batchScale = k0Col.data.scale;
+        // A finite safe coefficient compares as a number against a threshold of its own scale;
+        // a special value or another scale passes to Stage 2's exact check. The scale and the
+        // special flag are per column or per row (a computed NUMERIC carries both per row).
         const vals = k0Col.data.coefficients.values;
+        const data = k0Col.data;
+        const scale = data.scale ?? 0;
+        const scales = data.scale === null ? data.scales : null;
+        const specials = data.specials;
         const thresh = gs.threshF64;
         const threshScale = gs.threshScale;
         for (let i = 0; i < count; i++) {
           const g = gids[i] ?? 0;
-          if (full[g] === 2 && threshScale[g] === batchScale) {
-            const v = vals[i] ?? 0;
-            const t = thresh[g] ?? 0;
-            if (desc ? (strictEq ? v <= t : v < t) : strictEq ? v >= t : v > t) {
-              batchRejected++;
-              continue;
-            }
+          if (
+            full[g] === 2 &&
+            threshScale[g] === (scales === null ? scale : (scales[i] ?? 0)) &&
+            (specials === null || specials[i] === 0) &&
+            sortsAfter(vals[i] ?? 0, thresh[g] ?? 0, desc, strictEq)
+          ) {
+            batchRejected++;
+            continue;
           }
           accept[accepted] = i;
           keepGids[accepted] = g;
           accepted++;
         }
       } else if (this.#key0Layout === "decimal") {
-        // Non-uniform-scale / nullable / special / wide decimal key 0: pass to Stage 2 exact check.
+        // Nullable / dictionary / selected / wide decimal key 0: pass to Stage 2's exact check.
         for (let i = 0; i < count; i++) {
           accept[accepted] = selIds === null ? i : (selIds[i] ?? 0);
           keepGids[accepted] = gids[i] ?? 0;
@@ -2447,8 +2478,7 @@ export class GroupedTopK {
     }
 
     // Stage 2: exact per-row admission against live partition lists (handles in-batch tightening).
-    const keys = this.#keys.value;
-    if (keys === null) throw new RangeError("GroupedTopK keys released");
+    const keys = this.#keys;
     const kLimit = this.k;
     const baseRow = this.#storedRows;
     let kept = 0;
@@ -2579,21 +2609,32 @@ export class GroupedTopK {
         );
       }
     } else {
-      const fastDec0 =
-        k0Vec?.form === "flat" &&
-        k0Vec.validity === null &&
+      // The live key-0 check: a partition's threshold tightens inside a batch (Stage 1 only saw
+      // the thresholds the batch began with), so a row that sorts after the current one leaves
+      // here on one comparison of raw values, before any key is normalized. It needs a flat key
+      // column whose raw value orders as its key does: int32/date, float64, or a finite safe
+      // NUMERIC coefficient of the threshold's scale. Anything else takes the exact path below.
+      const live = k0Vec?.form === "flat" ? k0Vec : null;
+      const liveData = live?.data;
+      const liveValid = live?.validity ?? null;
+      const liveI32 =
+        this.#key0Layout === "i32" && liveData?.layout === "i32" ? liveData.values : null;
+      const liveF64 =
+        this.#key0Layout === "f64" && liveData?.layout === "f64" ? liveData.values : null;
+      const liveDec =
         this.#key0Layout === "decimal" &&
-        k0Vec.data.layout === "decimal" &&
-        k0Vec.data.specials === null &&
-        k0Vec.data.scale !== null &&
-        k0Vec.data.coefficients.repr === "safe"
-          ? {
-              scale: k0Vec.data.scale,
-              vals: k0Vec.data.coefficients.values,
-              desc: this.#key0Desc,
-              strictEq: !keepTies && singleKey,
-            }
+        liveData?.layout === "decimal" &&
+        liveData.coefficients.repr === "safe"
+          ? liveData
           : null;
+      const decVals = liveDec?.coefficients.repr === "safe" ? liveDec.coefficients.values : null;
+      const decScale = liveDec?.scale ?? 0;
+      const decScales = liveDec?.scale === null ? liveDec.scales : null;
+      const decSpecials = liveDec?.specials ?? null;
+      const hasLive = liveI32 !== null || liveF64 !== null || decVals !== null;
+      const desc0 = this.#key0Desc;
+      const strictEq = !keepTies && singleKey;
+      const threshI32 = gs.threshI32;
       const threshF64 = gs.threshF64;
       const threshScale = gs.threshScale;
       for (let a = 0; a < accepted; a++) {
@@ -2613,21 +2654,21 @@ export class GroupedTopK {
           if (!keepTies && list.length >= kLimit) gs.full[g] = 1;
           continue;
         }
-        if (fastDec0 !== null && full[g] === 2 && threshScale[g] === fastDec0.scale) {
-          const v = fastDec0.vals[row] ?? 0;
-          const t = threshF64[g] ?? 0;
-          if (
-            fastDec0.desc
-              ? fastDec0.strictEq
-                ? v <= t
-                : v < t
-              : fastDec0.strictEq
-                ? v >= t
-                : v > t
-          ) {
-            batchRejected++;
-            continue;
-          }
+        if (
+          hasLive &&
+          full[g] === 2 &&
+          (liveValid === null || ((liveValid[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) &&
+          (liveI32 !== null
+            ? sortsAfter(liveI32[row] ?? 0, threshI32[g] ?? 0, desc0, strictEq)
+            : liveF64 !== null
+              ? floatSortsAfter(liveF64[row] ?? 0, threshF64[g] ?? 0, desc0, strictEq)
+              : decVals !== null &&
+                threshScale[g] === (decScales === null ? decScale : (decScales[row] ?? 0)) &&
+                (decSpecials === null || decSpecials[row] === 0) &&
+                sortsAfter(decVals[row] ?? 0, threshF64[g] ?? 0, desc0, strictEq))
+        ) {
+          batchRejected++;
+          continue;
         }
         for (let j = 0; j < orderLen; j++) {
           const o = orderBy[j];
@@ -2786,15 +2827,13 @@ export class GroupedTopK {
     const ranks = new Float64Array(totalOut);
     const starts = new Int32Array(groups + 1);
     const groupOf = new Int32Array(groups);
-    const work = (this.#emitWork = new WindowOwner(
-      [ids, ranks, starts, groupOf],
-      this.charge,
-      bytes,
-    ));
-    work.own(ids, ranks, starts, groupOf);
+    this.#retire(this.#emitWork, this.#emitBytes);
+    this.#emitWork = [ids, ranks, starts, groupOf];
+    this.#emitBytes = bytes;
+    this.#reown();
 
     const order = this.#parts.sortOrder();
-    const keys = this.#keys.value ?? [];
+    const keys = this.#keys;
     const isDenseRank = this.#isDenseRank;
     const keepTies = this.#keepTies;
     let pos = 0;
@@ -2852,17 +2891,13 @@ export class GroupedTopK {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#emitWork?.release();
-    this.#emitWork = null;
     this.store.close();
     this.#parts.close();
     if (this.#decExactBytes > 0) {
       this.charge.free(this.#decExactBytes);
       this.#decExactBytes = 0;
     }
-    this.#keys.release();
-    this.#groupState.release();
-    this.#batchScratch.release();
+    this.#owned.release();
     this.#pRows.length = 0;
   }
 }

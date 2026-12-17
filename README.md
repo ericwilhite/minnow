@@ -10,7 +10,7 @@ npm install @minnowdb/core@beta
 Visit [minnowdb.com](https://minnowdb.com) for the full documentation, a live SQL and TypeScript
 console, and browser benchmarks.
 
-> **1.0 beta & stored-format reset:** Minnow 1.0 is currently in beta (`1.0.0-beta.1`, published
+> **1.0 beta & stored-format reset:** Minnow 1.0 is currently in beta (`1.0.0-beta.2`, published
 > under npm's `@beta` dist-tag while `latest` stays on `0.x`). Opening a 0.x database name with 1.0
 > refuses immediately with `LegacyDataError` without touching your 0.x data. During the 1.0 beta,
 > the stored format may still change between beta builds; automatic on-open upgrades lock in
@@ -31,7 +31,7 @@ console, and browser benchmarks.
   WAL replay, and exactly-once write retries happen automatically when tabs close or reload.
 - **Plain JavaScript — zero Wasm ceremony.** No `.wasm` downloads, compile delays, or `COOP`/`COEP`
   response headers. Non-owner tabs load only the thin client.
-- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (128 MiB default) governs
+- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (256 MiB default) governs
   memtables, caches, query operators, and live queries — spilling large sorts, joins, aggregates,
   and windows to storage and refusing queries whose fixed operator minimum exceeds the cap instead
   of crashing tabs.
@@ -69,6 +69,7 @@ pnpm run check:fast        # static checks + diff-affected unit tests (runs on p
 pnpm run check             # full format, types, lint, build, API contract, and SQL suites
 pnpm run test:browser      # real-browser library, multi-tab, and site Playwright suites
 pnpm run test:consumer     # pack tarballs and test in a clean Vite consumer app
+pnpm run release:preflight # verify versions, API contract, tarballs, npm dry-run, and consumer smoke
 pnpm run site:dev          # docs site, live console, and browser benchmarks
 pnpm run benchmark:browser # Chromium OPFS benchmarks vs SQLite-Wasm and DuckDB-Wasm
 ```

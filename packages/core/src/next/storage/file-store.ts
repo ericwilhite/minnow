@@ -365,6 +365,8 @@ export class FileScratch implements ScratchSpace {
  * in the directory; neither file needs a resident page/offset index. Both reset per owner. */
 class FileMetadata implements MetadataStore {
   readonly #header = new Uint8Array(4);
+  readonly #smallFrame = new Uint8Array(4 + METADATA_SMALL_BYTES);
+  readonly #smallFrameView = new DataView(this.#smallFrame.buffer);
   constructor(
     readonly file: SyncFile,
     readonly index: SyncFile,
@@ -403,8 +405,15 @@ class FileMetadata implements MetadataStore {
     this.guard();
     this.#check(page, bytes, false);
     const at = page * 512;
-    if (bytes.length === METADATA_SMALL_BYTES) writeAll(this.index, bytes, at + 4);
-    else writeAll(this.file, bytes, page * METADATA_PAGE_BYTES);
+    if (bytes.length === METADATA_SMALL_BYTES) {
+      // Single 260-byte write of [4-byte length][256-byte body]: page checksums cover torn writes
+      // and owner-private metadata resets on reopen.
+      this.#smallFrameView.setUint32(0, bytes.length, true);
+      this.#smallFrame.set(bytes, 4);
+      writeAll(this.index, this.#smallFrame, at);
+      return;
+    }
+    writeAll(this.file, bytes, page * METADATA_PAGE_BYTES);
     // The body precedes the directory publication. Interrupted scratch is discarded on open.
     new DataView(this.#header.buffer).setUint32(0, bytes.length, true);
     writeAll(this.index, this.#header, at);

@@ -1,4 +1,5 @@
 import { ownedController, ownedOrNone } from "../signals.js";
+import type { PhysicalType } from "../types.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
 import { ModifySpool, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
@@ -138,6 +139,38 @@ const HANDOFF = new Error("Producer retired at aggregation phase handoff");
  */
 const DENY_ALL: ByteBudget = { allocate: () => false, free: () => undefined };
 
+/** Shared never-aborted signal for synchronous requests that do not allocate a per-request AbortController. */
+export const NEVER_ABORTED_SIGNAL: AbortSignal = ownedController().signal;
+
+const planColumnTypes = new WeakMap<PhysicalPlan, readonly PhysicalType[]>();
+function columnTypesOf(plan: PhysicalPlan): readonly PhysicalType[] {
+  let types = planColumnTypes.get(plan);
+  if (types === undefined) {
+    types = plan.columns.map((c) => c.type);
+    planColumnTypes.set(plan, types);
+  }
+  return types;
+}
+
+const EMPTY_INIT_PLANS: ReadonlyMap<number, InitPlanSlot> = new Map();
+
+/** Whether a modification input tree contains only pure batch `input` or single-row `values`
+ * sources and projections (no table/index/CTE scans, joins, subqueries, or stateful breakers).
+ * Multi-row `values` emits one row per batch, so it keeps `ModifySpool` to batch rows before
+ * writing into memtables. */
+function isPureBatchModifyInput(rel: Rel): boolean {
+  switch (rel.op) {
+    case "input":
+      return true;
+    case "values":
+      return rel.rows.length <= 1;
+    case "project":
+      return isPureBatchModifyInput(rel.input);
+    default:
+      return false;
+  }
+}
+
 /** Per-execution only: never retained by an immutable prepared plan. */
 export class QueryRuntime {
   nativeInputTargets: NativeInputTargets | null = null;
@@ -200,8 +233,10 @@ export class QueryRuntime {
       const errors: unknown[] = [];
       const aborters = scope.aborters.splice(0);
       for (const abort of aborters) {
-        const index = this.#aborters.indexOf(abort);
-        if (index >= 0) this.#aborters.splice(index, 1);
+        if (this.#aborters !== null) {
+          const index = this.#aborters.indexOf(abort);
+          if (index >= 0) this.#aborters.splice(index, 1);
+        }
         if (failed || this.#handoff || this.#aborted)
           try {
             abort(this.#aborted ? this.#reason : failed ? reason : HANDOFF);
@@ -261,24 +296,24 @@ export class QueryRuntime {
   resolveCall: CallResolver | undefined;
   readonly params: ParameterSlots = { slots: [] };
   readonly profiles = new Map<number, MutableOperatorProfile>();
-  readonly #operatorGrants = new Map<number, Grant[]>();
+  #operatorGrants: Map<number, Grant[]> | null = null;
   readonly #grants: Grant[] = [];
-  readonly #dispose: Array<() => MaybePromise<void>> = [];
-  readonly #aborters: Array<(reason: unknown) => void> = [];
+  #dispose: Array<() => MaybePromise<void>> | null = null;
+  #aborters: Array<(reason: unknown) => void> | null = null;
   #aborted = false;
   #reason: unknown;
   #closed = false;
   #peak = 0;
   #pipelines = 0;
   #wait = 0;
-  readonly #reserved = new Map<string, ReservedGrant>();
-  readonly #phaseParts = new Map<ReservedGrant, Grant>();
-  readonly #bounds = new Map<number, { readonly limit: number | null; readonly offset: number }>();
-  readonly #initPlanSlots = new Map<number, InitPlanSlot>();
-  readonly #initPlanGrants: Grant[] = [];
-  readonly #initPlanCleanups: Array<() => void> = [];
-  readonly #pendingInitPlans = new Map<number, () => Promise<void>>();
-  readonly #pendingInitSlotSet = new Set<number>();
+  #reserved: Map<string, ReservedGrant> | null = null;
+  #phaseParts: Map<ReservedGrant, Grant> | null = null;
+  #bounds: Map<number, { readonly limit: number | null; readonly offset: number }> | null = null;
+  #initPlanSlots: Map<number, InitPlanSlot> | null = null;
+  #initPlanGrants: Grant[] | null = null;
+  #initPlanCleanups: Array<() => void> | null = null;
+  #pendingInitPlans: Map<number, () => Promise<void>> | null = null;
+  #pendingInitSlotSet: Set<number> | null = null;
   #parentInitRuntime: QueryRuntime | null = null;
   #inheritedSlotMap: readonly number[] = [];
   #inheritedInitLocalSlots: readonly number[] = [];
@@ -286,17 +321,20 @@ export class QueryRuntime {
   #ownedParamSlots = false;
   #initPlanRels: Map<number, Rel> | null = null;
   #sharedInitPlanRels = false;
-  readonly #initPlanInFlight = new Map<number, Promise<void>>();
+  #initPlanInFlight: Map<number, Promise<void>> | null = null;
   #afterReservationFired = false;
   #fastReserveReq: { readonly scratchBytes: number; readonly resultBytes: number } | null = null;
+  #fastResultReserveBytes: number | null = null;
   #fastGrants: { readonly scratch: Grant; readonly result: Grant | null } | null = null;
+  #fastResultGrant: Grant | null = null;
   get hasPendingInitPlans(): boolean {
     return (
-      this.#pendingInitSlotSet.size > 0 || (this.#parentInitRuntime?.hasPendingInitPlans ?? false)
+      (this.#pendingInitSlotSet !== null && this.#pendingInitSlotSet.size > 0) ||
+      (this.#parentInitRuntime?.hasPendingInitPlans ?? false)
     );
   }
   isPendingInitPlan(slot: number): boolean {
-    if (this.#pendingInitSlotSet.has(slot)) return true;
+    if (this.#pendingInitSlotSet?.has(slot) === true) return true;
     const parent = this.#parentInitRuntime;
     if (parent === null) return false;
     const parentSlot = this.#inheritedSlotMap[slot];
@@ -322,8 +360,9 @@ export class QueryRuntime {
     }
   }
   registerPendingInitPlan(slot: number, runner: () => Promise<void>, rel?: Rel): void {
-    this.#pendingInitPlans.set(slot, runner);
-    this.#pendingInitSlotSet.add(slot);
+    (this.#pendingInitPlans ??= new Map()).set(slot, runner);
+    const pendingSet = (this.#pendingInitSlotSet ??= new Set());
+    pendingSet.add(slot);
     if (rel !== undefined) {
       if (this.#sharedInitPlanRels) {
         this.#initPlanRels = new Map(this.#initPlanRels);
@@ -331,7 +370,7 @@ export class QueryRuntime {
       }
       (this.#initPlanRels ??= new Map()).set(slot, rel);
     }
-    this.params.pendingInitSlots = this.#pendingInitSlotSet;
+    this.params.pendingInitSlots = pendingSet;
   }
   initPlanRel(slot: number): Rel | undefined {
     return this.initPlanRelEntry(slot)?.rel;
@@ -345,7 +384,7 @@ export class QueryRuntime {
     return parentSlot === undefined ? undefined : parent.initPlanRelEntry(parentSlot);
   }
   initPlanValue(slot: number): InitPlanSlot | undefined {
-    const local = this.#initPlanSlots.get(slot);
+    const local = this.#initPlanSlots?.get(slot);
     if (local !== undefined) return local;
     const parent = this.#parentInitRuntime;
     if (parent === null) return undefined;
@@ -353,16 +392,16 @@ export class QueryRuntime {
     return parentSlot === undefined ? undefined : parent.initPlanValue(parentSlot);
   }
   resolveInitPlan(slot: number): Promise<void> {
-    if (this.#initPlanSlots.has(slot)) return Promise.resolve();
-    const existing = this.#initPlanInFlight.get(slot);
+    if (this.#initPlanSlots?.has(slot) === true) return Promise.resolve();
+    const existing = this.#initPlanInFlight?.get(slot);
     if (existing !== undefined) return existing;
-    const runner = this.#pendingInitPlans.get(slot);
+    const runner = this.#pendingInitPlans?.get(slot);
     if (runner === undefined) {
       const parent = this.#parentInitRuntime;
       const parentSlot = this.#inheritedSlotMap[slot];
       if (parent !== null && parentSlot !== undefined) {
         return parent.resolveInitPlan(parentSlot).then(() => {
-          this.#pendingInitSlotSet.delete(slot);
+          this.#pendingInitSlotSet?.delete(slot);
           const resolved = parent.initPlanValue(parentSlot);
           if (resolved !== undefined) this.#writeParamSlot(slot, resolved.vector);
         });
@@ -370,31 +409,33 @@ export class QueryRuntime {
       return Promise.reject(new RangeError(`InitPlan slot ${String(slot)} is not registered`));
     }
     const work = runner().finally(() => {
-      this.#initPlanInFlight.delete(slot);
-      if (this.#initPlanSlots.has(slot)) {
-        this.#pendingInitPlans.delete(slot);
-        this.#pendingInitSlotSet.delete(slot);
+      this.#initPlanInFlight?.delete(slot);
+      if (this.#initPlanSlots?.has(slot) === true) {
+        this.#pendingInitPlans?.delete(slot);
+        this.#pendingInitSlotSet?.delete(slot);
       }
     });
-    this.#initPlanInFlight.set(slot, work);
+    (this.#initPlanInFlight ??= new Map()).set(slot, work);
     return work;
   }
   initPlanValues(): ReadonlyMap<number, InitPlanSlot> {
-    return this.#initPlanSlots;
+    return this.#initPlanSlots ?? EMPTY_INIT_PLANS;
   }
   setInitPlanValue(slot: number, value: InitPlanSlot, grant?: Grant, cleanup?: () => void): void {
-    this.#initPlanSlots.set(slot, value);
-    this.#pendingInitPlans.delete(slot);
-    this.#pendingInitSlotSet.delete(slot);
+    (this.#initPlanSlots ??= new Map()).set(slot, value);
+    this.#pendingInitPlans?.delete(slot);
+    this.#pendingInitSlotSet?.delete(slot);
     this.#writeParamSlot(slot, value.vector);
     if (grant !== undefined) {
-      this.#initPlanGrants.push(grant);
+      (this.#initPlanGrants ??= []).push(grant);
       this.#grants.push(grant);
     }
-    if (cleanup !== undefined) this.#initPlanCleanups.push(cleanup);
+    if (cleanup !== undefined) (this.#initPlanCleanups ??= []).push(cleanup);
   }
   copyInitPlanValues(source: ReadonlyMap<number, InitPlanSlot>): void {
-    for (const [slot, value] of source) this.#initPlanSlots.set(slot, value);
+    if (source.size === 0) return;
+    const target = (this.#initPlanSlots ??= new Map());
+    for (const [slot, value] of source) target.set(slot, value);
   }
   #getFtsSlotSet(): ReadonlySet<number> | null {
     if (this.#ftsSlotSet === undefined) {
@@ -415,11 +456,11 @@ export class QueryRuntime {
       if (parentSlot === parent.plan.clockSlot || ftsSlots?.has(parentSlot) === true) continue;
       initLocals.push(localSlot);
       if (parent.isPendingInitPlan(parentSlot)) {
-        this.#pendingInitSlotSet.add(localSlot);
+        (this.#pendingInitSlotSet ??= new Set()).add(localSlot);
       }
     }
     this.#inheritedInitLocalSlots = initLocals;
-    if (this.#pendingInitSlotSet.size > 0) {
+    if (this.#pendingInitSlotSet !== null && this.#pendingInitSlotSet.size > 0) {
       this.params.pendingInitSlots = this.#pendingInitSlotSet;
     }
   }
@@ -486,8 +527,31 @@ export class QueryRuntime {
       throw new TypeError("Positive result multiplicity required");
     this.#resultCopies = copies;
   }
+  /** Whether a pure batch/VALUES insert can stream directly into the table writer without ModifySpool. */
+  #directBatchInsert(): boolean {
+    const root = this.plan.root;
+    if (
+      root.op !== "modify" ||
+      root.kind !== "insert" ||
+      root.returning !== null ||
+      root.onConflict !== null ||
+      root.usesRules ||
+      root.onRepeat === "first" ||
+      this.plan.initPlans.length > 0 ||
+      !isPureBatchModifyInput(root.input)
+    )
+      return false;
+    const catalog = this.request.statement?.catalog;
+    if (catalog !== undefined) {
+      if (catalog.triggers.some((t) => t.tableId === root.tableId)) return false;
+      const table = catalog.table(root.tableId);
+      if (table?.foreignKeys.some((fk) => fk.parentTableId === root.tableId)) return false;
+    }
+    return true;
+  }
+
   /** Whether the modification's input is spooled (`ModifySpool`) before it is written. */
-  #spools(): boolean {
+  spoolsModifyInput(): boolean {
     return (
       this.modifyOutput !== null &&
       this.plan.root.op === "modify" &&
@@ -496,7 +560,8 @@ export class QueryRuntime {
       this.plan.root.kind !== "merge" &&
       this.plan.root.kind !== "truncate" &&
       !this.plan.root.usesRules &&
-      this.plan.root.onRepeat !== "first"
+      this.plan.root.onRepeat !== "first" &&
+      !this.#directBatchInsert()
     );
   }
 
@@ -504,7 +569,7 @@ export class QueryRuntime {
     // A buffered producer cannot offer a frame before its delivery handoff. Keep only
     // bounded empty-sink metadata, rather than an unused full consumer byte window.
     const spool =
-      this.#spools() && this.plan.root.op === "modify"
+      this.spoolsModifyInput() && this.plan.root.op === "modify"
         ? modifySpoolBytes(this.plan.root.input.output.length)
         : 0;
     return (
@@ -551,12 +616,12 @@ export class QueryRuntime {
     );
     const root = this.plan.root;
     let rowStep = 0;
-    if (root.op === "modify" && this.#spools()) {
+    if (root.op === "modify" && this.spoolsModifyInput()) {
       // A table column is bounded by its source read's value bound (every decoded cell); a
       // source without one, or a column no rule sizes, adds the source/parameter envelope the
       // lane had before. The bound is never dropped for the whole row.
       const row = this.#modifyResultRow?.(slots, largestInput, (id) => {
-        const bound = this.#readBounds.get(id);
+        const bound = this.#readBounds?.get(id);
         return bound === undefined ? null : sourceValueBytes(bound);
       }) ?? { known: 0, unknown: true };
       rowStep = wideRowStepBytes(row.known + (row.unknown ? step : 0), root.input.output.length);
@@ -593,13 +658,14 @@ export class QueryRuntime {
     this.#resultOwnedMinimum = owned;
   }
   retainedProgressEnvelope(): number {
+    if (this.#operatorProgress === null) return 0;
     let bytes = 0;
     for (const step of this.#operatorProgress.values()) bytes = Math.max(bytes, step);
     return bytes;
   }
   #readStep: ReadStep | null = null;
-  #operatorProgress = new Map<number, number>();
-  #readBounds = new Map<number, ReadBound>();
+  #operatorProgress: Map<number, number> | null = null;
+  #readBounds: Map<number, ReadBound> | null = null;
   #nonRetainingReads = false;
   #queryRoots: QueryRoots | undefined;
   #sharedRoots: QueryRoots | undefined;
@@ -612,7 +678,7 @@ export class QueryRuntime {
     const roots = QueryRoots.forReader(this.governor, sources, this.view.pages);
     this.#queryRoots = roots;
     // Global cleanup runs last, after phase readers, in-flight jobs and caller pins drain.
-    this.#dispose.unshift(() => {
+    (this.#dispose ??= []).unshift(() => {
       roots.close();
       this.#queryRoots = undefined;
     });
@@ -629,10 +695,18 @@ export class QueryRuntime {
   beginFastReservation(scratchBytes: number, resultBytes: number): void {
     this.#fastReserveReq = { scratchBytes, resultBytes };
   }
+  beginFastResultReservation(resultBytes: number): void {
+    this.#fastResultReserveBytes = resultBytes;
+  }
   takeFastGrants(): { readonly scratch: Grant; readonly result: Grant | null } | null {
     const grants = this.#fastGrants;
     this.#fastGrants = null;
     return grants;
+  }
+  takeFastResultGrant(): Grant | null {
+    const grant = this.#fastResultGrant;
+    this.#fastResultGrant = null;
+    return grant;
   }
   installFastResult(grant: Grant): void {
     if (this.#atomicResult === null) throw new TypeError("No deferred result grant");
@@ -655,36 +729,46 @@ export class QueryRuntime {
   readBoundary(): void {
     this.#readStep?.beforeDownstream();
   }
-  readonly #sourceRecipes = new Map<number, TableReadRecipe>();
+  #sourceRecipes: Map<number, TableReadRecipe> | null = null;
   /** The grants of live source recipes: the query holds them until it closes, across phases. */
-  readonly #recipeGrants = new Set<Grant>();
+  #recipeGrants: Set<Grant> | null = null;
   /** Sizing and execution must use the SAME retained source; never reopen after publication. */
   sourceView(): Pick<Snapshot, "table" | "pages" | "released"> {
-    if (this.#sourceRecipes.size === 0) return this.view;
+    if (this.#sourceRecipes === null || this.#sourceRecipes.size === 0) return this.view;
     const view = this.view;
+    const recipes = this.#sourceRecipes;
     return {
       pages: view.pages,
       get released() {
         return view.released;
       },
-      table: (id, options) => this.#sourceRecipes.get(id)?.table ?? view.table(id, options),
+      table: (id, options) => recipes.get(id)?.table ?? view.table(id, options),
     };
   }
   /** Exact row count of an explicitly retained source, never a pruning certificate. */
   residentSourceRows(tableId: number): number | null {
-    return this.#sourceRecipes.get(tableId)?.table.liveRowCount ?? null;
+    return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;
+  }
+  /** Segment count of an explicitly retained source, or null if not retained. */
+  residentSourceSegments(tableId: number): number | null {
+    const table = this.#sourceRecipes?.get(tableId)?.table;
+    return table === undefined ? null : (table.segmentCount ?? table.segments.length);
   }
   retryResidentSources(
     sources: ReadonlyArray<{ readonly tableId: number }>,
+    wait = true,
   ): MaybePromise<boolean> {
+    if (!wait && (!QueryRuntime.retainUpFront || this.plan.root.op === "modify")) return false;
     let changed = false;
     const remaining = sources.values();
     const install = (tableId: number, table: TableSnapshot): MaybePromise<void> => {
       this.signal.throwIfAborted();
       if (this.#closed) throw new QueryCancelledError();
       if (!table.prepareRead) return;
+      const recipeBytes = table.residentRecipeBytes?.();
+      if (!wait && recipeBytes === 0) return;
       if (this.plan.root.op !== "modify" && (table.segmentCount ?? table.segments.length) === 1) {
-        const installed = this.#retainWhole(tableId, table, true);
+        const installed = this.#retainWhole(tableId, table, wait);
         if (installed instanceof Promise)
           return installed.then((done) => {
             if (done) changed = true;
@@ -700,10 +784,14 @@ export class QueryRuntime {
         for (const segment of table.segments)
           if (segment.kind === "memory" && segment.rowCount > 0) memory++;
       }
+      if (!wait && memory === 0) return;
       // What main charged: the recipe builds no wrappers of its own; the ones a read uses are the
       // view's, built as it reads them (#82 round 4 review, P2: funding a wrapper for every stored
       // group needed 16,640 B more than main beside 64 of them).
-      const bytes = 8192 + memory * (1024 + table.columns.length * 16);
+      const bytes =
+        recipeBytes !== undefined && recipeBytes > 0
+          ? recipeBytes
+          : 8192 + memory * (1024 + table.columns.length * 16);
       const options = {
         label: `query#${String(this.request.queryId)}/source-recipe`,
         minimumBytes: bytes,
@@ -718,11 +806,11 @@ export class QueryRuntime {
             return;
           }
           this.#meter(grant, undefined);
-          this.#recipeGrants.add(grant);
-          this.#sourceRecipes.set(tableId, {
+          (this.#recipeGrants ??= new Set()).add(grant);
+          (this.#sourceRecipes ??= new Map()).set(tableId, {
             table: recipe.table,
             close: () => {
-              this.#recipeGrants.delete(grant);
+              this.#recipeGrants?.delete(grant);
               try {
                 recipe.close();
               } finally {
@@ -737,15 +825,18 @@ export class QueryRuntime {
         }
       };
       const grant = this.governor.tryAdmit(options);
-      return grant === null
-        ? this.governor.admit({ ...options, signal: this.signal }).then(bind)
-        : bind(grant);
+      if (grant !== null) {
+        bind(grant);
+        return;
+      }
+      if (!wait) return;
+      return this.governor.admit({ ...options, signal: this.signal }).then(bind);
     };
     const next = (): MaybePromise<boolean> => {
       for (let item = remaining.next(); !item.done; item = remaining.next()) {
         this.signal.throwIfAborted();
         const { tableId } = item.value;
-        if (this.#sourceRecipes.has(tableId)) continue;
+        if (this.#sourceRecipes?.has(tableId) === true) continue;
         const table = this.view.table(tableId, { budget: DENY_ALL });
         const apply = (table: TableSnapshot): MaybePromise<boolean> => {
           const work = install(tableId, table);
@@ -798,7 +889,7 @@ export class QueryRuntime {
       minimumBytes:
         (table.wholeRecipeBytes?.() ?? wholeRecipeBytes(table.columns.length)) +
         RECIPE_INSTALL_BYTES +
-        (this.#sourceRecipes.size === 0 ? RECIPE_RUNTIME_BYTES : 0),
+        ((this.#sourceRecipes?.size ?? 0) === 0 ? RECIPE_RUNTIME_BYTES : 0),
       spillable: false,
     };
     const bind = (grant: Grant): boolean => {
@@ -811,11 +902,11 @@ export class QueryRuntime {
           return false;
         }
         this.#meter(grant, undefined);
-        this.#recipeGrants.add(grant);
-        this.#sourceRecipes.set(tableId, {
+        (this.#recipeGrants ??= new Set()).add(grant);
+        (this.#sourceRecipes ??= new Map()).set(tableId, {
           table: recipe.table,
           close: () => {
-            this.#recipeGrants.delete(grant);
+            this.#recipeGrants?.delete(grant);
             try {
               recipe.close();
             } finally {
@@ -839,7 +930,7 @@ export class QueryRuntime {
   }
 
   retainSourceRow(tableId: number, locator: number): MaybePromise<boolean> {
-    if (!QueryRuntime.retainUpFront || this.#sourceRecipes.has(tableId)) return false;
+    if (!QueryRuntime.retainUpFront || this.#sourceRecipes?.has(tableId) === true) return false;
     const install = (table: TableSnapshot): MaybePromise<boolean> => {
       this.signal.throwIfAborted();
       if (this.#closed) throw new QueryCancelledError();
@@ -872,11 +963,11 @@ export class QueryRuntime {
               return false;
             }
             this.#meter(grant, undefined);
-            this.#recipeGrants.add(grant);
-            this.#sourceRecipes.set(tableId, {
+            (this.#recipeGrants ??= new Set()).add(grant);
+            (this.#sourceRecipes ??= new Map()).set(tableId, {
               table: recipe.table,
               close: () => {
-                this.#recipeGrants.delete(grant);
+                this.#recipeGrants?.delete(grant);
                 try {
                   recipe.close();
                 } finally {
@@ -921,48 +1012,51 @@ export class QueryRuntime {
         },
         caches,
       );
-    const table = this.#sourceRecipes.get(id)?.table ?? this.view.table(id, { budget });
+    const table = this.#sourceRecipes?.get(id)?.table ?? this.view.table(id, { budget });
     return table instanceof Promise ? table.then(wrap) : wrap(table);
   }
 
   sourceBounds(bounds: ReadonlyMap<number, ReadBound>): void {
-    this.#readBounds = new Map(bounds);
+    this.#readBounds = bounds.size === 0 ? null : new Map(bounds);
     this.#nonRetainingReads = bounds.size === 1 && bounds.values().next().value?.retain === false;
   }
   sourceBatchRows(id: number): number | undefined {
-    return this.#readBounds.get(id)?.batchRows;
+    return this.#readBounds?.get(id)?.batchRows;
   }
   sourceRetains(id: number): boolean {
-    return this.#readBounds.get(id)?.retain !== false;
+    return this.#readBounds?.get(id)?.retain !== false;
   }
   sourceWindow(id: number): number {
-    return this.#readBounds.get(id)?.windowBytes ?? 0;
+    return this.#readBounds?.get(id)?.windowBytes ?? 0;
   }
   sourceDomain(id: number) {
-    return this.#readBounds.get(id)?.domain;
+    return this.#readBounds?.get(id)?.domain;
+  }
+  sourceSafeFloatMask(id: number): number {
+    return this.#readBounds?.get(id)?.safeFloatMask ?? 0;
   }
   #expressionProgress = 0;
   #expressionMultiplicity = 1;
   #sourceMultiplicity = 1;
   #parameterProgress = false;
   #operatorLiteralBytes = 0;
-  readonly #operatorParameterColumns = new Map<number, number>();
-  readonly #operatorCopies = new Map<number, number>();
+  #operatorParameterColumns: Map<number, number> | null = null;
+  #operatorCopies: Map<number, number> | null = null;
   operatorParameterColumns(id: number, columns: number, copies?: number): void {
-    this.#operatorParameterColumns.set(id, columns);
-    if (copies !== undefined) this.#operatorCopies.set(id, copies);
+    (this.#operatorParameterColumns ??= new Map()).set(id, columns);
+    if (copies !== undefined) (this.#operatorCopies ??= new Map()).set(id, copies);
   }
   operatorLiteralProgress(bytes: number): void {
     this.#operatorLiteralBytes = bytes;
   }
-  #aggregateLanes = new Map<
+  #aggregateLanes: Map<
     number,
     { kind: "hybrid" | "external" | "restore"; layout: AggregateProgressLayout }
-  >();
+  > | null = null;
   #parameterSlotBytes: readonly number[] | undefined;
-  #sharedAggregateSteps = new Set<number>();
+  #sharedAggregateSteps: Set<number> | null = null;
   aggregateSharedStep(rel: OperatorIdentity): boolean {
-    return this.#sharedAggregateSteps.has(rel.id);
+    return this.#sharedAggregateSteps?.has(rel.id) === true;
   }
   /** Complete variable-output envelope; ordinary project/filter leave it at zero. */
   progressEnvelope(bytes: number, multiplicity = 1, sourceMultiplicity = multiplicity): void {
@@ -971,10 +1065,10 @@ export class QueryRuntime {
     this.#sourceMultiplicity = sourceMultiplicity;
     this.#parameterProgress = true;
   }
-  readonly #helperOnlyProgress = new Set<number>();
+  #helperOnlyProgress: Set<number> | null = null;
   /** This parent allocates fixed shares; all of its borrowers are explicit helpers. */
   helperOnlyProgress(id: number): void {
-    this.#helperOnlyProgress.add(id);
+    (this.#helperOnlyProgress ??= new Set()).add(id);
   }
   #groupKeyProgress:
     | ((
@@ -1028,8 +1122,8 @@ export class QueryRuntime {
     largestInput: number,
     slots: readonly number[] = [],
   ): number {
-    const copies = this.#operatorCopies.get(rel.id) ?? progressCopies(rel);
-    const columns = this.#columnProgress.get(rel.id)?.(slots, largestInput);
+    const copies = this.#operatorCopies?.get(rel.id) ?? progressCopies(rel);
+    const columns = this.#columnProgress?.get(rel.id)?.(slots, largestInput);
     if (columns !== undefined && columns !== null)
       return Math.ceil(
         Math.max(
@@ -1043,7 +1137,7 @@ export class QueryRuntime {
     // cover FOUR copies. A raw parameter largestSlot does not. Normalize those
     // units before applying this operator's compound bound, and never multiply
     // a checkpoint's already complete restore/replay envelope again.
-    const variableColumns = this.#operatorParameterColumns.get(rel.id) ?? 1;
+    const variableColumns = this.#operatorParameterColumns?.get(rel.id) ?? 1;
     return Math.ceil(
       Math.max(
         copies * variableColumns * this.#operatorLiteralBytes,
@@ -1057,20 +1151,20 @@ export class QueryRuntime {
       ),
     );
   }
-  readonly #columnProgress = new Map<
+  #columnProgress: Map<
     number,
     (slots: readonly number[], largest: number) => { row: number; repeated: number } | null
-  >();
+  > | null = null;
   operatorColumnProgress(
     id: number,
     bound: (slots: readonly number[], largest: number) => { row: number; repeated: number } | null,
   ): void {
-    this.#columnProgress.set(id, bound);
+    (this.#columnProgress ??= new Map()).set(id, bound);
   }
   aggregateProgress(id: number, kind: string, layout: AggregateProgressLayout): void {
     if (kind === "hybrid" || kind === "external" || kind === "restore")
-      this.#aggregateLanes.set(id, { kind, layout });
-    else this.#aggregateLanes.delete(id);
+      (this.#aggregateLanes ??= new Map()).set(id, { kind, layout });
+    else this.#aggregateLanes?.delete(id);
   }
   #laneBytes(
     rel: OperatorIdentity,
@@ -1080,9 +1174,13 @@ export class QueryRuntime {
     largest = 0,
     minimum = 0,
   ): number {
-    if (slot === undefined && rel.op === "aggregate" && this.#helperOnlyProgress.has(rel.id))
+    if (
+      slot === undefined &&
+      rel.op === "aggregate" &&
+      this.#helperOnlyProgress?.has(rel.id) === true
+    )
       return 0;
-    const recipe = this.#aggregateLanes.get(rel.id);
+    const recipe = this.#aggregateLanes?.get(rel.id);
     const ordinary = recipe
       ? aggregateLaneBytes(recipe.layout, recipe.kind, slot, baseline, slots)
       : baseline;
@@ -1091,13 +1189,13 @@ export class QueryRuntime {
       this.#groupKeyProgress?.(rel.id, slot, slots ?? [], largest, minimum, baseline) ?? 0,
     );
   }
-  readonly #stepOwners = new Set<number>();
+  #stepOwners: Set<number> | null = null;
   /** A streaming source may own progress without an extra nested helper loan. */
   operatorStepOwner(id: number): void {
-    this.#stepOwners.add(id);
+    (this.#stepOwners ??= new Set()).add(id);
   }
   operatorStep(rel: OperatorIdentity): number {
-    return this.#operatorProgress.get(rel.id) ?? 0;
+    return this.#operatorProgress?.get(rel.id) ?? 0;
   }
   /** The scoped lane, including its complete provenance recipe, was funded atomically. */
   operatorLoanBytes(rel: OperatorIdentity, slot = 0): number {
@@ -1173,14 +1271,14 @@ export class QueryRuntime {
         const minimum = entry.minimum + extraFor(entry.rel.id);
         const canBorrow =
           (entry.loanSlots ?? 0) > 0 ||
-          this.#stepOwners.has(entry.rel.id) ||
+          this.#stepOwners?.has(entry.rel.id) === true ||
           ["sort", "aggregate", "join", "window", "setOp", "modify"].includes(entry.rel.op);
         if (!canBorrow) continue;
         const progress = this.#operatorStepBytes(entry.rel, inputs, largestInput, slots);
         const lanes = Array.from({ length: entry.loanSlots ?? 0 }, (_, slot) =>
           this.#laneBytes(entry.rel, slot, progress, slots, largestInput, minimum),
         );
-        const recipe = this.#aggregateLanes.get(entry.rel.id);
+        const recipe = this.#aggregateLanes?.get(entry.rel.id);
         const shared = recipe
           ? aggregateSharedBytes(recipe.layout, recipe.kind, slots, lanes)
           : null;
@@ -1189,7 +1287,7 @@ export class QueryRuntime {
           (shared ?? lanes.reduce((sum, bytes) => sum + bytes, 0));
       }
       let result = 0;
-      if (this.plan.root.op === "modify" && this.#spools()) {
+      if (this.plan.root.op === "modify" && this.spoolsModifyInput()) {
         // The spooled row's step sits beside the window, not inside it: count both lanes as the
         // reservation admits them.
         const lanes = this.#resultLanes(inputs, largestInput, slots);
@@ -1221,6 +1319,11 @@ export class QueryRuntime {
       readonly paramExtra?: (slotBytes: readonly number[]) => number;
     }>,
   ): MaybePromise<void> {
+    if (this.#fastResultReserveBytes !== null) {
+      const resultBytes = this.#fastResultReserveBytes;
+      this.#fastResultReserveBytes = null;
+      return this.#reserveFastResult(resultBytes);
+    }
     if (this.#fastReserveReq !== null) {
       const req = this.#fastReserveReq;
       this.#fastReserveReq = null;
@@ -1297,7 +1400,7 @@ export class QueryRuntime {
     let effectiveLargest = binding.largestSlot;
     let effectiveLogical = binding.logicalBytes ?? binding.bytes;
     if (
-      this.#initPlanSlots.size > 0 ||
+      (this.#initPlanSlots !== null && this.#initPlanSlots.size > 0) ||
       (this.#parentInitRuntime !== null && this.#inheritedInitLocalSlots.length > 0)
     ) {
       const slots = effectiveSlotBytes
@@ -1311,13 +1414,15 @@ export class QueryRuntime {
         if (next > effectiveLargest) effectiveLargest = next;
       };
       let touched = false;
-      for (const [slot, entry] of this.#initPlanSlots) {
-        touched = true;
-        applySlot(slot, entry);
+      if (this.#initPlanSlots !== null) {
+        for (const [slot, entry] of this.#initPlanSlots) {
+          touched = true;
+          applySlot(slot, entry);
+        }
       }
       if (this.#parentInitRuntime !== null) {
         for (const localSlot of this.#inheritedInitLocalSlots) {
-          if (this.#initPlanSlots.has(localSlot)) continue;
+          if (this.#initPlanSlots?.has(localSlot) === true) continue;
           const parentSlot = this.#inheritedSlotMap[localSlot];
           if (parentSlot === undefined) continue;
           const entry = this.#parentInitRuntime.initPlanValue(parentSlot);
@@ -1350,7 +1455,7 @@ export class QueryRuntime {
     );
     const canBorrow = (rel: OperatorIdentity) =>
       explicitLoans.has(rel.id) ||
-      this.#stepOwners.has(rel.id) ||
+      this.#stepOwners?.has(rel.id) === true ||
       rel.op === "sort" ||
       rel.op === "aggregate" ||
       rel.op === "join" ||
@@ -1383,32 +1488,34 @@ export class QueryRuntime {
     const key = (entry: Reservation) =>
       `${entry.rel.op}#${String(entry.rel.id)}${entry.loanSlot === undefined ? "" : `/loan/${String(entry.loanSlot)}`}`;
     const sharedParts = new Map<number, number>();
-    for (const entry of entries) {
-      if (entry.loanSlot !== undefined) continue;
-      const recipe = this.#aggregateLanes.get(entry.rel.id);
-      if (!recipe) continue;
-      const baseline = this.#operatorProgress.get(entry.rel.id) ?? 0;
-      const lanes = entries
-        .filter((e) => e.rel.id === entry.rel.id && e.loanSlot !== undefined)
-        .map((e) =>
-          this.#laneBytes(
-            e.rel,
-            e.loanSlot,
-            baseline,
-            binding.slotBytes,
-            binding.largestSlot,
-            e.minimum,
-          ),
+    if (this.#aggregateLanes !== null) {
+      for (const entry of entries) {
+        if (entry.loanSlot !== undefined) continue;
+        const recipe = this.#aggregateLanes.get(entry.rel.id);
+        if (!recipe) continue;
+        const baseline = this.#operatorProgress.get(entry.rel.id) ?? 0;
+        const lanes = entries
+          .filter((e) => e.rel.id === entry.rel.id && e.loanSlot !== undefined)
+          .map((e) =>
+            this.#laneBytes(
+              e.rel,
+              e.loanSlot,
+              baseline,
+              binding.slotBytes,
+              binding.largestSlot,
+              e.minimum,
+            ),
+          );
+        const peak = aggregateSharedBytes(
+          recipe.layout,
+          recipe.kind,
+          this.#parameterSlotBytes,
+          lanes,
         );
-      const peak = aggregateSharedBytes(
-        recipe.layout,
-        recipe.kind,
-        this.#parameterSlotBytes,
-        lanes,
-      );
-      if (peak !== null) sharedParts.set(entry.rel.id, add(`${key(entry)}/step-peak`, peak));
+        if (peak !== null) sharedParts.set(entry.rel.id, add(`${key(entry)}/step-peak`, peak));
+      }
     }
-    this.#sharedAggregateSteps = new Set(sharedParts.keys());
+    this.#sharedAggregateSteps = sharedParts.size === 0 ? null : new Set(sharedParts.keys());
     const operators = entries.map((entry) => {
       const entryMinimum =
         entry.minimum +
@@ -1421,13 +1528,13 @@ export class QueryRuntime {
       // A selected-row source's minimum already funds its complete read step
       // (page/read-bounds.ts `stepCovered`): its own lane funds nothing again. The shared
       // envelope (`#operatorProgress`, `#progressBytes`) is unchanged for every other operator.
-      const covered = this.#readBounds.get(entry.rel.id)?.stepCovered === true;
+      const covered = this.#readBounds?.get(entry.rel.id)?.stepCovered === true;
       const capacity =
         !covered && canBorrow(entry.rel)
           ? this.#laneBytes(
               entry.rel,
               entry.loanSlot,
-              this.#operatorProgress.get(entry.rel.id) ?? 0,
+              this.#operatorProgress?.get(entry.rel.id) ?? 0,
               binding.slotBytes,
               binding.largestSlot,
               entryMinimum,
@@ -1509,7 +1616,7 @@ export class QueryRuntime {
           },
           true,
         );
-        this.#phaseParts.set(share, lane);
+        (this.#phaseParts ??= new Map()).set(share, lane);
         retained.add(fixed);
         retained.add(growth);
         retained.add(lane);
@@ -1535,14 +1642,14 @@ export class QueryRuntime {
       const attach = (slots: ParameterSlots) => {
         this.#ownedParamSlots = false;
         let merged: FlatVector[] | undefined;
-        if (this.#initPlanSlots.size > 0) {
+        if (this.#initPlanSlots !== null && this.#initPlanSlots.size > 0) {
           merged = [...slots.slots];
           this.#ownedParamSlots = true;
           for (const [slot, entry] of this.#initPlanSlots) merged[slot] = entry.vector;
         }
         if (this.#parentInitRuntime !== null && this.#inheritedInitLocalSlots.length > 0) {
           for (const localSlot of this.#inheritedInitLocalSlots) {
-            if (this.#initPlanSlots.has(localSlot)) continue;
+            if (this.#initPlanSlots?.has(localSlot) === true) continue;
             const parentSlot = this.#inheritedSlotMap[localSlot];
             if (parentSlot === undefined) continue;
             const entry = this.#parentInitRuntime.initPlanValue(parentSlot);
@@ -1562,11 +1669,11 @@ export class QueryRuntime {
             base,
             extra,
             lane,
-            this.#readBounds.has(entry.rel.id),
+            this.#readBounds?.has(entry.rel.id) === true,
             sharedIndex === undefined ? undefined : { index: sharedIndex, capacity },
           );
           this.#meter(share, entry.rel, false);
-          this.#reserved.set(key(entry), share);
+          (this.#reserved ??= new Map()).set(key(entry), share);
           this.dispose(() => share.close());
         }
       };
@@ -1594,9 +1701,143 @@ export class QueryRuntime {
     return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
   }
 
+  #reserveFastResult(resultBytes: number): MaybePromise<void> {
+    const prefix = `query#${String(this.request.queryId)}`;
+    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
+    if (
+      !this.isAborted &&
+      !this.#closed &&
+      Number.isSafeInteger(resultBytes) &&
+      resultBytes >= 0 &&
+      resultBytes <= this.governor.capBytes - this.governor.reserveBytes
+    ) {
+      const direct = this.governor.tryAdmit({
+        label: `${prefix}/fast-result`,
+        minimumBytes: resultBytes,
+        spillable: true,
+      });
+      if (direct !== null) {
+        this.#meter(direct);
+        this.#fastResultGrant = direct;
+        if (after === null) return;
+        this.#afterReservationFired = true;
+        return after(this.request.queryId);
+      }
+    }
+    const started = performance.now();
+    const admitted = admitWorkingSet(this.governor, {
+      label: `${prefix}/fixed-buffers`,
+      grants: [{ label: `${prefix}/fast-result`, minimumBytes: resultBytes, spillable: true }],
+      includesProgress: true,
+      signal: this.signal,
+      holdings: () => this.waitingHoldings(),
+    });
+    const install = (grants: readonly Grant[]): void => {
+      if (this.#closed || this.isAborted) {
+        for (const grant of grants) grant.close();
+        this.signal.throwIfAborted();
+        throw new TypeError("admission completed after query disposal");
+      }
+      const result = grants[0];
+      if (!result) throw new TypeError("missing fast result grant");
+      this.#meter(result);
+      this.#fastResultGrant = result;
+    };
+    const reserved =
+      admitted instanceof Promise
+        ? admitted.then((grants) => {
+            this.#wait += performance.now() - started;
+            install(grants);
+          })
+        : install(admitted);
+    if (after === null) return reserved;
+    const queryId = this.request.queryId;
+    const invokeAfter = () => {
+      this.#afterReservationFired = true;
+      return after(queryId);
+    };
+    return reserved instanceof Promise ? reserved.then(invokeAfter) : invokeAfter();
+  }
+
   #reserveFast(scratchBytes: number, resultBytes: number): MaybePromise<void> {
     const prefix = `query#${String(this.request.queryId)}`;
     const atomic = this.#atomicResult !== null;
+    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
+    if (
+      !this.isAborted &&
+      !this.#closed &&
+      Number.isSafeInteger(scratchBytes) &&
+      scratchBytes >= 0 &&
+      (!atomic || (Number.isSafeInteger(resultBytes) && resultBytes >= 0))
+    ) {
+      if (!atomic) {
+        const scratch = this.governor.tryAdmit({
+          label: `${prefix}/fast-scratch`,
+          minimumBytes: scratchBytes,
+          spillable: false,
+        });
+        if (scratch !== null) {
+          this.#meter(scratch);
+          this.#fastGrants = { scratch, result: null };
+          if (after === null) return;
+          this.#afterReservationFired = true;
+          return after(this.request.queryId);
+        }
+      } else {
+        const total = scratchBytes + resultBytes;
+        if (
+          Number.isSafeInteger(total) &&
+          total <= this.governor.capBytes - this.governor.reserveBytes
+        ) {
+          const whole = this.governor.tryAdmit({
+            label: `${prefix}/fixed-buffers`,
+            minimumBytes: total,
+            spillable: false,
+          });
+          if (whole !== null) {
+            let scratch: Grant | null;
+            let result: Grant | null;
+            let ok = false;
+            try {
+              scratch = this.governor.tryAdmit({
+                label: `${prefix}/fast-scratch`,
+                minimumBytes: 0,
+                spillable: false,
+              });
+              result =
+                scratch === null
+                  ? null
+                  : this.governor.tryAdmit({
+                      label: `${prefix}/fast-result`,
+                      minimumBytes: 0,
+                      spillable: true,
+                    });
+              if (
+                scratch !== null &&
+                result !== null &&
+                this.governor.transferCredit(whole, scratch, scratchBytes) &&
+                this.governor.transferCredit(whole, result, resultBytes) &&
+                whole.held === 0
+              ) {
+                ok = true;
+              }
+            } finally {
+              whole.close();
+            }
+            if (ok && scratch !== null && result !== null) {
+              this.#meter(scratch);
+              this.#meter(result);
+              this.#fastGrants = { scratch, result };
+              if (after === null) return;
+              this.#afterReservationFired = true;
+              return after(this.request.queryId);
+            }
+            scratch?.close();
+            result?.close();
+          }
+        }
+      }
+    }
     const grantsSpec: Array<{ label: string; minimumBytes: number; spillable: boolean }> = [
       { label: `${prefix}/fast-scratch`, minimumBytes: scratchBytes, spillable: false },
     ];
@@ -1616,7 +1857,7 @@ export class QueryRuntime {
       holdings: () => this.waitingHoldings(),
     });
     const install = (grants: readonly Grant[]): void => {
-      if (this.#closed || this.signal.aborted) {
+      if (this.#closed || this.isAborted) {
         for (const grant of grants) grant.close();
         this.signal.throwIfAborted();
         throw new TypeError("admission completed after query disposal");
@@ -1635,7 +1876,6 @@ export class QueryRuntime {
             install(grants);
           })
         : install(admitted);
-    const after = this.#afterReservationFired ? null : QueryRuntime.afterReservation;
     if (after === null) return reserved;
     const queryId = this.request.queryId;
     const invokeAfter = () => {
@@ -1652,16 +1892,49 @@ export class QueryRuntime {
    */
   static afterReservation: ((queryId: number) => Promise<void>) | null = null;
 
+  #signal: AbortSignal | null;
+  #signalFactory: (() => AbortSignal) | null;
+  #abortedCheck: (() => boolean) | null;
+
+  get signal(): AbortSignal {
+    let sig = this.#signal;
+    if (sig === null) {
+      if (this.#signalFactory === null) throw new TypeError("runtime signal missing");
+      sig = this.#signalFactory();
+      this.#signal = sig;
+    }
+    return sig;
+  }
+
+  get isAborted(): boolean {
+    if (this.#aborted) return true;
+    if (this.#signal !== null) return this.#signal.aborted;
+    return this.#abortedCheck?.() ?? false;
+  }
+
   constructor(
     readonly plan: PhysicalPlan,
     readonly request: ExecuteRequest,
     readonly view: Snapshot,
-    readonly signal: AbortSignal,
+    signal: AbortSignal | { readonly signal: () => AbortSignal; readonly aborted: () => boolean },
     readonly nativeParameters: NativeParameterBinding | null = null,
     /** Where this runtime admits memory: the request's governor, or a QueryExecution's
      * preparation facade over it (exec/preparation.ts). `request.governor` stays the caller's. */
     readonly governor: MemoryGovernor = request.governor,
   ) {
+    if (typeof (signal as AbortSignal).aborted === "boolean") {
+      this.#signal = signal as AbortSignal;
+      this.#signalFactory = null;
+      this.#abortedCheck = null;
+    } else {
+      const lazy = signal as {
+        readonly signal: () => AbortSignal;
+        readonly aborted: () => boolean;
+      };
+      this.#signal = null;
+      this.#signalFactory = lazy.signal;
+      this.#abortedCheck = lazy.aborted;
+    }
     if (nativeParameters && !nativeParameters.matches(plan))
       throw new TypeError("Native parameter binding belongs to another plan");
     // No owned parameter buffers exist until reserve() admits inputs and operators atomically.
@@ -1676,7 +1949,7 @@ export class QueryRuntime {
     readonly limit: number | null;
     readonly offset: number;
   } {
-    const prior = this.#bounds.get(rel.id);
+    const prior = this.#bounds?.get(rel.id);
     if (prior !== undefined) return prior;
     if (
       (this.nativeParameters?.placeholderCount ?? this.request.parameters.length) !==
@@ -1706,7 +1979,7 @@ export class QueryRuntime {
     if (!Number.isSafeInteger(offset) || (limit !== null && !Number.isSafeInteger(limit)))
       throw new TypeError("invalid LIMIT/OFFSET constant");
     const values = { limit, offset };
-    this.#bounds.set(rel.id, values);
+    (this.#bounds ??= new Map()).set(rel.id, values);
     return values;
   }
 
@@ -1758,7 +2031,7 @@ export class QueryRuntime {
 
   /** Independent loan owner installed by the atomic plan reservation. */
   loan(rel: OperatorIdentity, slot: number): Grant {
-    const grant = this.#reserved.get(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
+    const grant = this.#reserved?.get(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
     if (grant === undefined) throw new TypeError("Missing reserved operator loan slot");
     return grant;
   }
@@ -1770,9 +2043,9 @@ export class QueryRuntime {
     rel?: OperatorIdentity,
   ): MaybePromise<Grant> {
     this.signal.throwIfAborted();
-    const reserved = this.#reserved.get(label);
+    const reserved = this.#reserved?.get(label);
     if (reserved !== undefined) {
-      this.#reserved.delete(label);
+      this.#reserved?.delete(label);
       if (rel !== undefined) {
         const profile = this.profile(rel);
         profile.peakHeldBytes = Math.max(profile.peakHeldBytes, reserved.held);
@@ -1832,35 +2105,37 @@ export class QueryRuntime {
 
   dispose(cleanup: () => MaybePromise<void>): void {
     if (this.#closed) throw new TypeError("resource installed after query disposal");
+    const dispose = (this.#dispose ??= []);
     if (!this.#scope) {
-      this.#dispose.push(cleanup);
+      dispose.push(cleanup);
       return;
     }
     let live = true;
     const once = () => {
       if (!live) return;
       live = false;
-      const index = this.#dispose.indexOf(once);
-      if (index >= 0) this.#dispose.splice(index, 1);
+      const index = dispose.indexOf(once);
+      if (index >= 0) dispose.splice(index, 1);
       return cleanup();
     };
-    this.#dispose.push(once);
+    dispose.push(once);
     this.#scope.jobs.push(once);
   }
 
   onAbort(abort: (reason: unknown) => void): void {
     if (this.#aborted) abort(this.#reason);
-    else if (!this.#scope) this.#aborters.push(abort);
+    else if (!this.#scope) (this.#aborters ??= []).push(abort);
     else {
+      const aborters = (this.#aborters ??= []);
       let live = true;
       const once = (reason: unknown) => {
         if (!live) return;
         live = false;
-        const index = this.#aborters.indexOf(once);
-        if (index >= 0) this.#aborters.splice(index, 1);
+        const index = aborters.indexOf(once);
+        if (index >= 0) aborters.splice(index, 1);
         abort(reason);
       };
-      this.#aborters.push(once);
+      aborters.push(once);
       this.#scope.aborters.push(once);
     }
   }
@@ -1869,6 +2144,7 @@ export class QueryRuntime {
     if (this.#aborted) return;
     this.#aborted = true;
     this.#reason = reason;
+    if (this.#aborters === null || this.#aborters.length === 0) return;
     // An abort must still reach every resource if one operator's cleanup itself fails.
     for (const abort of this.#aborters.splice(0)) {
       try {
@@ -1903,7 +2179,7 @@ export class QueryRuntime {
     try {
       if (!(target instanceof ReservedGrant))
         throw new Error("Phase result has no native reservation");
-      const lane = this.#phaseParts.get(target);
+      const lane = this.#phaseParts?.get(target);
       if (!lane) throw new Error("Missing native phase result parts");
       target.parkIdle(this.governor, idleCredit, lane);
       this.params.slots = [];
@@ -1913,8 +2189,8 @@ export class QueryRuntime {
       this.#readBytes = 0;
       this.#progressBytes = 0;
       this.#savedProgressBytes = 0;
-      this.#reserved.clear();
-      this.#phaseParts.clear();
+      this.#reserved?.clear();
+      this.#phaseParts?.clear();
       // Peak statistics are scalar now. Do not retain closed grant wrappers, their
       // metering closures and per-phase arrays for every later restore admission.
       this.#grants.length = 0;
@@ -1926,14 +2202,20 @@ export class QueryRuntime {
       // waiting). A table a later phase reads again (an EXCEPT's other input) keeps its recipe:
       // that read was sized over the retained source, which a publication meanwhile must not
       // replace.
-      for (const [tableId, recipe] of this.#sourceRecipes)
-        if (!tablesRead.has(tableId)) {
-          recipe.close();
-          this.#sourceRecipes.delete(tableId);
-        }
-      for (const grant of this.#recipeGrants) this.#grants.push(grant);
-      for (const grant of this.#initPlanGrants) this.#grants.push(grant);
-      this.#operatorGrants.clear();
+      if (this.#sourceRecipes !== null) {
+        for (const [tableId, recipe] of this.#sourceRecipes)
+          if (!tablesRead.has(tableId)) {
+            recipe.close();
+            this.#sourceRecipes.delete(tableId);
+          }
+      }
+      if (this.#recipeGrants !== null) {
+        for (const grant of this.#recipeGrants) this.#grants.push(grant);
+      }
+      if (this.#initPlanGrants !== null) {
+        for (const grant of this.#initPlanGrants) this.#grants.push(grant);
+      }
+      this.#operatorGrants?.clear();
     } catch (error) {
       target.close();
       throw error;
@@ -1973,22 +2255,29 @@ export class QueryRuntime {
     if (this.#closed) return;
     this.#closed = true;
     this.#fastReserveReq = null;
+    this.#fastResultReserveBytes = null;
     if (this.#fastGrants !== null) {
       this.#fastGrants.scratch.close();
       this.#fastGrants.result?.close();
       this.#fastGrants = null;
     }
-    this.#bounds.clear();
+    if (this.#fastResultGrant !== null) {
+      this.#fastResultGrant.close();
+      this.#fastResultGrant = null;
+    }
+    this.#bounds?.clear();
     this.nativeInputTargets = null;
     this.params.slots = [];
     this.#ownedParamSlots = false;
     const closeInitPlans = () => {
-      for (const cleanup of this.#initPlanCleanups.splice(0).reverse()) cleanup();
-      for (const grant of this.#initPlanGrants.splice(0).reverse()) grant.close();
-      this.#initPlanSlots.clear();
-      this.#pendingInitPlans.clear();
-      this.#pendingInitSlotSet.clear();
-      this.#initPlanInFlight.clear();
+      if (this.#initPlanCleanups !== null)
+        for (const cleanup of this.#initPlanCleanups.splice(0).reverse()) cleanup();
+      if (this.#initPlanGrants !== null)
+        for (const grant of this.#initPlanGrants.splice(0).reverse()) grant.close();
+      this.#initPlanSlots?.clear();
+      this.#pendingInitPlans?.clear();
+      this.#pendingInitSlotSet?.clear();
+      this.#initPlanInFlight?.clear();
       this.#parentInitRuntime = null;
       this.#inheritedSlotMap = [];
       this.#inheritedInitLocalSlots = [];
@@ -1998,26 +2287,28 @@ export class QueryRuntime {
       let first: unknown,
         failed = false;
       try {
-        for (const recipe of this.#sourceRecipes.values()) {
-          try {
-            recipe.close();
-          } catch (error) {
-            if (!failed) {
-              first = error;
-              failed = true;
+        if (this.#sourceRecipes !== null) {
+          for (const recipe of this.#sourceRecipes.values()) {
+            try {
+              recipe.close();
+            } catch (error) {
+              if (!failed) {
+                first = error;
+                failed = true;
+              }
             }
           }
+          this.#sourceRecipes.clear();
         }
-        this.#sourceRecipes.clear();
       } finally {
         closeInitPlans();
       }
       if (failed) throw first;
     };
     if (
-      this.#sourceRecipes.size === 0 &&
-      this.#initPlanGrants.length === 0 &&
-      this.#initPlanCleanups.length === 0
+      (this.#sourceRecipes === null || this.#sourceRecipes.size === 0) &&
+      (this.#initPlanGrants === null || this.#initPlanGrants.length === 0) &&
+      (this.#initPlanCleanups === null || this.#initPlanCleanups.length === 0)
     )
       return this.#releaseResources();
     const fail = (error: unknown): never => {
@@ -2037,6 +2328,10 @@ export class QueryRuntime {
     closeSources();
   }
   #releaseResources(): MaybePromise<void> {
+    if (this.#dispose === null || this.#dispose.length === 0) {
+      if (this.#aborters !== null) this.#aborters.length = 0;
+      return this.#readStep?.busy ? this.#readStep.closed : undefined;
+    }
     const jobs = this.#dispose.splice(0).reverse();
     let first: unknown;
     let failed = false;
@@ -2061,7 +2356,7 @@ export class QueryRuntime {
         }
       }
       if (failed) throw first;
-      this.#aborters.length = 0;
+      if (this.#aborters !== null) this.#aborters.length = 0;
     };
     return this.#readStep?.busy ? this.#readStep.closed.then(() => run(0)) : run(0);
   }
@@ -2094,10 +2389,11 @@ export class QueryRuntime {
     const profile = rel === undefined ? undefined : this.profile(rel);
     let operatorGrants: Grant[] | undefined;
     if (profile !== undefined) {
-      operatorGrants = this.#operatorGrants.get(profile.relId);
+      const map = (this.#operatorGrants ??= new Map<number, Grant[]>());
+      operatorGrants = map.get(profile.relId);
       if (operatorGrants === undefined) {
         operatorGrants = [];
-        this.#operatorGrants.set(profile.relId, operatorGrants);
+        map.set(profile.relId, operatorGrants);
       }
       operatorGrants.push(grant);
     }
@@ -2112,9 +2408,12 @@ export class QueryRuntime {
         if (opTotal > profile.peakHeldBytes) profile.peakHeldBytes = opTotal;
       }
     };
-    const allocate = grant.allocate.bind(grant),
-      grow = grant.tryGrow.bind(grant),
-      borrow = grant.borrow.bind(grant);
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoked with original receiver via .call().
+    const allocate = grant.allocate;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoked with original receiver via .call().
+    const grow = grant.tryGrow;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoked with original receiver via .call().
+    const borrow = grant.borrow;
     const optionalGrowth = account && this.#growthSlack > 0 && grant.label.endsWith("/growth");
     grant.allocate = (bytes) => {
       if (
@@ -2124,19 +2423,20 @@ export class QueryRuntime {
       )
         return false;
       const before = grant.held;
-      const ok = allocate(bytes);
+      const ok = allocate.call(grant, bytes);
       if (grant.held !== before) observe();
       return ok;
     };
     grant.tryGrow = (bytes) => {
       if (optionalGrowth && this.#growthSlack > 0 && bytes > this.#growthRoom()) return false;
       const before = grant.held;
-      const ok = grow(bytes);
+      const ok = grow.call(grant, bytes);
       if (grant.held !== before) observe();
       return ok;
     };
     if (optionalGrowth && grant.reclaimRoom !== undefined) {
-      const reclaim = grant.reclaimRoom.bind(grant);
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoked with original receiver via .call().
+      const reclaim = grant.reclaimRoom;
       grant.reclaimRoom = (bytes, signal) => {
         const free = Math.max(0, grant.held - grant.allocated - grant.loaned);
         const needed = Math.max(0, bytes - free);
@@ -2146,12 +2446,12 @@ export class QueryRuntime {
           needed <= this.governor.capBytes - this.governor.reserveBytes - this.governor.usedBytes
         )
           return Promise.resolve(false);
-        return reclaim(bytes, signal);
+        return reclaim.call(grant, bytes, signal);
       };
     }
     grant.borrow = (bytes, signal) => {
       const start = performance.now();
-      return borrow(bytes, signal).then((loan) => {
+      return borrow.call(grant, bytes, signal).then((loan) => {
         if (account) this.#wait += performance.now() - start;
         observe();
         return loan;
@@ -2187,7 +2487,9 @@ export class QueryExecution implements Execution {
   readonly results: ResultChannel;
   readonly delivered: Promise<void>;
   readonly executed: Promise<ExecutionSummary>;
-  readonly #controller = ownedController();
+  #controller: AbortController | null = null;
+  #aborted = false;
+  #abortReason: unknown;
   readonly #resolve: (summary: ExecutionSummary) => void;
   readonly #reject: (reason: unknown) => void;
   #state: ExecutionState = "running";
@@ -2246,14 +2548,27 @@ export class QueryExecution implements Execution {
       windowBytes,
       onCancel: (reason) => this.cancel(reason),
     });
-    const onAbort = () => this.cancel(request.signal?.reason);
+    const watchSignal =
+      request.signal !== undefined && request.signal !== NEVER_ABORTED_SIGNAL
+        ? (ownedOrNone(request.signal) ?? null)
+        : null;
+    const onAbort = watchSignal === null ? null : () => this.cancel(request.signal?.reason);
     this.delivered = this.results.delivered.then(
-      async () => {
+      () => {
         this.#delivered = true;
-        await this.#modifySpool?.close();
-        await this.#runtime?.modification?.close?.();
-        this.#result?.close();
-        ownedOrNone(request.signal)?.removeEventListener("abort", onAbort);
+        if (this.#modifySpool === null && this.#runtime?.modification === null) {
+          this.#result?.close();
+          if (watchSignal !== null && onAbort !== null)
+            watchSignal.removeEventListener("abort", onAbort);
+          return;
+        }
+        return (async () => {
+          await this.#modifySpool?.close();
+          await this.#runtime?.modification?.close?.();
+          this.#result?.close();
+          if (watchSignal !== null && onAbort !== null)
+            watchSignal.removeEventListener("abort", onAbort);
+        })();
       },
       async (error: unknown) => {
         this.#delivered = true;
@@ -2265,7 +2580,8 @@ export class QueryExecution implements Execution {
         await this.#modifySpool?.close();
         await this.#runtime?.modification?.close?.();
         this.#result?.close();
-        ownedOrNone(request.signal)?.removeEventListener("abort", onAbort);
+        if (watchSignal !== null && onAbort !== null)
+          watchSignal.removeEventListener("abort", onAbort);
         throw error;
       },
     );
@@ -2285,7 +2601,7 @@ export class QueryExecution implements Execution {
       };
       const outerSignal = statement.waitSignal ?? null;
       statement.waitHoldings = own;
-      statement.waitSignal = this.#controller.signal;
+      statement.waitSignal = this.#signal();
       const restore = () => {
         if (statement.waitHoldings !== own) return;
         statement.waitHoldings = outer;
@@ -2293,10 +2609,11 @@ export class QueryExecution implements Execution {
       };
       void this.executed.then(restore, restore);
     }
-    ownedOrNone(request.signal)?.addEventListener("abort", onAbort, { once: true });
+    if (watchSignal !== null && onAbort !== null)
+      watchSignal.addEventListener("abort", onAbort, { once: true });
     try {
       if (request.signal?.aborted === true) this.cancel(request.signal.reason);
-      this.#controller.signal.throwIfAborted();
+      if (this.#aborted) throw this.#abortReason;
       if (view.catalog.version !== plan.catalogVersion)
         throw new PlanStaleError(plan.catalogVersion, view.catalog.version);
       this.#runtime = this.#newRuntime();
@@ -2316,7 +2633,7 @@ export class QueryExecution implements Execution {
       if (grant === null) {
         this.#async = true;
         const launch = request.governor
-          .admit({ ...options, signal: this.#controller.signal })
+          .admit({ ...options, signal: this.#signal() })
           .then(
             (g) => this.#start(g, program),
             (error: unknown) => this.#fail(error),
@@ -2339,13 +2656,34 @@ export class QueryExecution implements Execution {
     return fence;
   }
 
+  #ensureController(): AbortController {
+    let controller = this.#controller;
+    if (controller === null) {
+      controller = ownedController();
+      if (this.#aborted) controller.abort(this.#abortReason);
+      this.#controller = controller;
+    }
+    return controller;
+  }
+
+  #signal(): AbortSignal {
+    return this.#ensureController().signal;
+  }
+
+  #abortSignal(reason: unknown): void {
+    if (this.#aborted) return;
+    this.#aborted = true;
+    this.#abortReason = reason;
+    this.#controller?.abort(reason);
+  }
+
   async #retire(): Promise<void> {
     await launches.get(this)?.catch(() => undefined);
     // A queued launch can install its program after settled() was first requested.
     await producers.get(this)?.catch(() => undefined);
     await this.executed.catch(() => undefined);
     await this.delivered.catch(() => undefined);
-    await sizingSettled(this.#controller.signal);
+    if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     launches.delete(this);
     producers.delete(this);
   }
@@ -2364,13 +2702,13 @@ export class QueryExecution implements Execution {
   cancel(reason?: unknown): void {
     if (this.#delivered) return;
     const error = new QueryCancelledError(reason);
-    if (this.#controller.signal.aborted) {
+    if (this.#aborted) {
       this.#sink?.discard(error);
       this.results.cancel(reason);
       return;
     }
     this.#cancelled = true;
-    this.#controller.abort(error);
+    this.#abortSignal(error);
     this.#runtime?.abort(error);
     this.#sink?.discard(error);
     this.results.cancel(reason);
@@ -2378,9 +2716,9 @@ export class QueryExecution implements Execution {
   }
 
   #start(grant: Grant, program: Program): void {
-    if (this.#controller.signal.aborted) {
+    if (this.#aborted) {
       grant.close();
-      this.#fail(this.#controller.signal.reason);
+      this.#fail(this.#abortReason);
       return;
     }
     this.#result = grant;
@@ -2393,7 +2731,7 @@ export class QueryExecution implements Execution {
       if (unused > 0) grant.release(unused);
     });
     this.#sink = new ResultSink(
-      this.plan.columns.map((c) => c.type),
+      columnTypesOf(this.plan),
       grant,
       this.results,
       Math.max(runtime.view.observedLsn, runtime.sequenceLsn),
@@ -2424,7 +2762,7 @@ export class QueryExecution implements Execution {
       this.plan,
       this.request,
       view,
-      this.#controller.signal,
+      { signal: () => this.#signal(), aborted: () => this.#aborted },
       null,
       this.#preparation ?? this.request.governor,
     );
@@ -2486,9 +2824,9 @@ export class QueryExecution implements Execution {
     checkRetries(`query#${String(this.request.queryId)} preparation`, this.#restarts);
     runtime.abort(RESTART);
     await runtime.close();
-    await sizingSettled(this.#controller.signal);
+    if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
-    await preparation.regrow(error, this.#controller.signal, () => this.#beside(view));
+    await preparation.regrow(error, this.#signal(), () => this.#beside(view));
     const fresh = this.#newRuntime();
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
@@ -2521,12 +2859,13 @@ export class QueryExecution implements Execution {
     });
     runtime.modifyOutput = (writer) => {
       if (this.plan.root.op !== "modify") throw new TypeError("Missing modification root");
+      if (!runtime.spoolsModifyInput()) return writer;
       this.#modifySpool = new ModifySpool(
         this.plan.root.input.output.map((column) => column.type),
         grant,
         this.request.spill,
         this.request.queryId,
-        this.#controller.signal,
+        this.#signal(),
       );
       runtime.modification = { spool: this.#modifySpool, writer };
       return this.#modifySpool;
@@ -2543,12 +2882,7 @@ export class QueryExecution implements Execution {
         cause: error,
       });
     const modification = this.#runtime?.modification;
-    if (
-      !this.request.statement ||
-      !modification ||
-      !rowValueError(error) ||
-      this.#controller.signal.aborted
-    ) {
+    if (!this.request.statement || !modification || !rowValueError(error) || this.#aborted) {
       this.#fail(error);
       return;
     }
@@ -2568,25 +2902,22 @@ export class QueryExecution implements Execution {
 
   #finish(): void {
     if (this.#settling) return;
-    if (this.#controller.signal.aborted) {
-      this.#fail(this.#controller.signal.reason);
+    if (this.#aborted) {
+      this.#fail(this.#abortReason);
       return;
     }
     this.#settling = true;
     const complete = () => {
-      if (this.request.statement === null && this.#controller.signal.aborted) {
+      if (this.request.statement === null && this.#aborted) {
         this.#settling = false;
-        this.#fail(this.#controller.signal.reason);
+        this.#fail(this.#abortReason);
         return;
       }
       const runtime = this.#runtime;
       if (runtime === null || this.#sink === null) throw new TypeError("execution runtime missing");
       // A successful statement end is the DML completion point. Cancellation after it
       // discards delivery, but must not report rollback of an already ended statement.
-      if (
-        !runtime.modification?.returned &&
-        (this.request.statement === null || !this.#controller.signal.aborted)
-      )
+      if (!runtime.modification?.returned && (this.request.statement === null || !this.#aborted))
         this.#sink.complete();
       this.#summary = {
         rowCount:
@@ -2608,7 +2939,7 @@ export class QueryExecution implements Execution {
         this.request.statement === null
           ? close()
           : Promise.resolve(close()).then(() => {
-              this.#controller.signal.throwIfAborted();
+              if (this.#aborted) throw this.#abortReason;
               const modification = this.#runtime?.modification;
               const write = modification
                 ? modification.spool.drain(modification.writer)
@@ -2623,7 +2954,7 @@ export class QueryExecution implements Execution {
                     throw error;
                   }
                 })
-                .then(() => this.request.statement?.end(this.#controller.signal))
+                .then(() => this.request.statement?.end(this.#signal()))
                 .finally(() => this.request.rowRules?.close());
             });
       if (cleanup instanceof Promise) {
@@ -2648,12 +2979,7 @@ export class QueryExecution implements Execution {
     const returned = this.#runtime?.modification?.returned;
     const sink = this.#sink;
     if (this.#state !== "executed" || this.#draining || !returned || !sink) return;
-    if (
-      this.request.returning === "atCommit" &&
-      !this.#committed &&
-      !this.#controller.signal.aborted
-    )
-      return;
+    if (this.request.returning === "atCommit" && !this.#committed && !this.#aborted) return;
     this.#draining = true;
     void returned
       .drain(sink)
@@ -2667,12 +2993,12 @@ export class QueryExecution implements Execution {
   #fail(reason: unknown): void {
     if (this.#settling) return;
     this.#settling = true;
-    const raw: unknown = this.#controller.signal.aborted ? this.#controller.signal.reason : reason;
+    const raw: unknown = this.#aborted ? this.#abortReason : reason;
     const error =
       raw instanceof WindowError
         ? new ExecutionError(raw.message, "MINNOW_WINDOW_ERROR", raw.code, { cause: raw })
         : raw;
-    if (!this.#controller.signal.aborted) this.#controller.abort(error);
+    if (!this.#aborted) this.#abortSignal(error);
     // No preparation credit outlives the execution.
     this.#preparation?.close();
     this.#runtime?.abort(error);

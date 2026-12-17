@@ -7,6 +7,41 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
+## 1.0.0-beta.2 — December 17, 2026
+
+Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.2`,
+`@minnowdb/react@1.0.0-beta.2`.
+
+Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` stays on `0.x` until
+`1.0.0` GA).
+
+- **OLAP planner, aggregation, join, and sort optimizations (`@minnowdb/core`):** Added lowering
+  common subexpression elimination (CSE) for repeated pure unconditional scalar expressions,
+  uniqueness and functional-dependency aggregate pushdown, dead aggregate pruning, and
+  semi/anti/mark `DISTINCT` elimination. Accelerated hash joins (left-deep star lookups, branch-free
+  pre-gather residual filtering, packed build chains, budget-based build text dictionaries, lazy
+  spill pool allocation, and direct/fused probes), grouped aggregation (single-pass
+  `PrimitiveDistinct`, `CalendarMonthIndex`, grouped top-K thresholds for computed `NUMERIC` keys,
+  fast `EXTRACT`/`DATE_TRUNC`/safe-int64 temporal and uniform-scale decimal kernels, and direct
+  columnar result decoding), sorting (dynamically sized `SortDictionary`, specialized small-sort
+  merge kernels, and O(1) upward `Float64Keys` growth), and single-pass FTS scan scoring.
+- **Storage, write-path, and memory governor improvements (`@minnowdb/core`):** Raised the default
+  `memoryLimitBytes` governor cap to 256 MiB, added a governed OPFS scratch writeback cache and
+  memory-scaled IndexedDB scratch cache, batched multi-table flush/recycle publications with lazy
+  staging and bounded idle-ack deferral, bypassed `ModifySpool` on pure batch inserts, vectorized
+  client-side columnar packing and single-pass row-object transpose, added fast paths for resident
+  memory reads and float page decode/encode, and improved post-flush idle writer credit reclamation.
+- **Correctness and resiliency fixes (`@minnowdb/core`):** Preserved leading U+FEFF bytes across
+  UTF-8 decoding (`ignoreBOM: true`), recovered IndexedDB force-close read handles, preserved
+  autocommit write reconnect resends, fixed large `COUNT(DISTINCT)` spill hangs, hardened spill
+  hole reuse and write-failure preservation, tightened `TableScan` dual-predicate budgets, and
+  accelerated live query row diffing and unkeyed version advancement.
+- **React concurrent hook hardening (`@minnowdb/react`):** Cut live query update latency, removed
+  render-phase side effects from hooks, tightened live-store binding lifecycle across remounts, and
+  hardened Suspense error propagation.
+- **No stored-format changes from `1.0.0-beta.1`:** Databases written by `1.0.0-beta.1` open
+  directly without migration. The 1.0 beta notice still applies until `1.0.0` GA.
+
 ## 1.0.0-beta.1 — December 16, 2026
 
 Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.1`,
@@ -20,7 +55,7 @@ Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` st
   with a single elected owner worker + SharedWorker broker, WAL + dual checksummed root and
   log-header slots across OPFS (default) and IndexedDB (automatic fallback), lock-free MVCC
   concurrent reads across and within tabs, automatic failover with an on-disk exactly-once request
-  ledger, and a single `memoryLimitBytes` governor (128 MiB default) with automatic disk spilling
+  ledger, and a single `memoryLimitBytes` governor (256 MiB default) with automatic disk spilling
   for sorts, joins, aggregates, and windows.
 - **Synchronous OLTP point reads, UTF-8 `LIKE`, and OLAP execution:** Primary-key and
   secondary-index lookups, small `IN` sets, bounded index ranges with `LIMIT`, and keyed `COUNT(*)`
@@ -36,9 +71,10 @@ Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` st
   integers or timestamps, and `@minnowdb/kysely` (`resultDecoding`) and `@minnowdb/export`
   (CSV/NDJSON streaming) use matching fast paths.
 - **Governed IndexedDB spill cache & streamlined writes:** On IndexedDB, spill data goes through a
-  governed in-memory writeback cache (up to 4 MiB per store, charged to `memoryLimitBytes`) and
-  reaches IndexedDB in batches, alongside streamlined bulk updates, WAL commit streaming, and page
-  encoding.
+  governed in-memory writeback cache (scaling from 4 MiB up to 16 MiB with `memoryLimitBytes`) and
+  reaches IndexedDB in batches, alongside client-side columnar packing for row-object batch writes,
+  prompt post-flush idle writer credit reclamation, streamlined bulk updates, WAL commit streaming,
+  and page encoding.
 - **Expanded PostgreSQL 18.3 SQL parity (336 supported matrix forms, 59 explicitly unsupported):**
   Added full `MERGE INTO`, `TRUNCATE TABLE`, `CREATE TABLE ... AS SELECT`, transactional DDL,
   `ALTER TABLE ... ALTER COLUMN`, keyless SQL `UPDATE`/`DELETE`, `VARCHAR(n)` length enforcement,

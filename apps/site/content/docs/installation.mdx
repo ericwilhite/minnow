@@ -39,7 +39,7 @@ Minnow runs in modern browsers (Chrome, Edge, Firefox, and Safari). It needs:
 Minnow does **not** require `SharedArrayBuffer`, `COOP`/`COEP` headers, or WebAssembly. It is a browser database — there is no Node.js runtime build, though `MemoryBackend` runs cleanly in Node-based test runners like Vitest.
 
 <Callout title="Minnow 1.0 beta & stored format">
-  Minnow 1.0 is currently in beta (`1.0.0-beta.1`, published under the npm `@beta` tag while
+  Minnow 1.0 is currently in beta (`1.0.0-beta.2`, published under the npm `@beta` tag while
   `latest` stays on `0.x`). Opening a 0.x database name with 1.0 refuses immediately with
   `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching your 0.x data. During the 1.0 beta, the
   stored format may still change between beta builds; automatic on-open upgrades lock in starting

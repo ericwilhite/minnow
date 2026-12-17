@@ -1,4 +1,5 @@
 import { compileFastPoint, tryFastPoint } from "./fast-point.js";
+import { resultFrameMetadataBytes } from "./result-sink.js";
 import { MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
 import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./batch-input.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
@@ -35,7 +36,12 @@ import {
   returningMetadata,
   MODIFY_ROWS,
 } from "./modify-returning.js";
-import { ModifySpool, modifySpoolBytes } from "./modify-spool.js";
+import {
+  MODIFY_SPOOL_BATCH_BYTES,
+  MODIFY_SPOOL_RETURN_BATCH_BYTES,
+  ModifySpool,
+  modifySpoolBytes,
+} from "./modify-spool.js";
 import { Charge, Pool } from "./spill-pool.js";
 import { FtsPlan, configurePlanFtsArena } from "./fts-plan.js";
 import {
@@ -223,7 +229,7 @@ import {
   type AdmittedIndexRead,
   type WindowSegments,
 } from "./key-order.js";
-import { holdsAcrossAdmission } from "./preparation.js";
+import { holdsAcrossAdmission, PreparationGovernor } from "./preparation.js";
 import {
   WindowOperator,
   windowMinimumBytes,
@@ -445,6 +451,59 @@ export function measureCompilerBuffers<T>(
   return Math.ceil(first + ((second - first) * (capacity - 32)) / 32);
 }
 
+class BoundedGrant implements Grant {
+  readonly #target: Grant;
+  readonly #minimum: number;
+  constructor(target: Grant, minimum: number) {
+    this.#target = target;
+    this.#minimum = minimum;
+  }
+  get label(): string {
+    return this.#target.label;
+  }
+  get spillable(): boolean {
+    return this.#target.spillable;
+  }
+  get held(): number {
+    return this.#target.held;
+  }
+  get allocated(): number {
+    return this.#target.allocated;
+  }
+  get loaned(): number {
+    return this.#target.loaned;
+  }
+  allocate(bytes: number): boolean {
+    return this.#target.allocated + bytes <= this.#minimum && this.#target.allocate(bytes);
+  }
+  free(bytes: number): void {
+    this.#target.free(bytes);
+  }
+  tryGrow(bytes: number): boolean {
+    return this.#target.tryGrow(bytes);
+  }
+  makeRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+    if (this.#target.makeRoom === undefined) return Promise.resolve(false);
+    return this.#target.makeRoom(bytes, signal);
+  }
+  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+    if (this.#target.reclaimRoom === undefined) return Promise.resolve(false);
+    return this.#target.reclaimRoom(bytes, signal);
+  }
+  release(bytes: number): void {
+    this.#target.release(bytes);
+  }
+  borrow(bytes: number, signal?: AbortSignal): ReturnType<Grant["borrow"]> {
+    return this.#target.borrow(bytes, signal);
+  }
+  onReclaimRequest(callback: (bytes: number) => unknown): void {
+    this.#target.onReclaimRequest(callback);
+  }
+  close(): void {
+    this.#target.close();
+  }
+}
+
 function instantiate<T>(
   runtime: QueryRuntime,
   rel: OperatorIdentity,
@@ -459,20 +518,9 @@ function instantiate<T>(
     runtime.admit(`${rel.op}#${String(rel.id)}`, Math.max(4096, minimum), true, rel),
     (grant) => {
       if (bounded) {
-        const underlying = grant;
         // This complete workspace was admitted atomically. No hash resize may silently
         // depend on shared headroom; a bad certificate is an accounting defect.
-        grant = new Proxy(underlying, {
-          get(target, key) {
-            if (key === "allocate")
-              return (bytes: number) =>
-                target.allocated + bytes <= minimum && target.allocate(bytes);
-            const value: unknown = Reflect.get(target, key, target);
-            return typeof value === "function"
-              ? (value as (...args: unknown[]) => unknown).bind(target)
-              : value;
-          },
-        });
+        grant = new BoundedGrant(grant, minimum);
       }
       const resources = new Resources(grant, capacity);
       configurePlanFtsArena(runtime, resources.arena);
@@ -702,14 +750,89 @@ function condition(
     projected.selection = batch.selection;
     try {
       const vector = compiled.evaluate(projected, batch.selection);
-      const n = batch.selection?.count ?? batch.length;
+      const sel = batch.selection;
+      const n = sel !== null ? sel.count : batch.length;
+      const target = out.rows;
       let count = 0;
-      for (let k = 0; k < n; k++) {
-        const row = batch.selection?.rows[k] ?? k;
-        const [flat, at] = slotOf(vector, row);
-        const valid = isValidSlot(flat, at);
-        if (unknown ? !valid : valid && flat.data.layout === "bool" && flat.data.values[at] === 1)
-          out.rows[count++] = row;
+      if (vector.form === "flat") {
+        const validity = vector.validity;
+        if (unknown) {
+          if (validity !== null) {
+            if (sel === null) {
+              for (let i = 0; i < n; i++) {
+                if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) target[count++] = i;
+              }
+            } else {
+              const src = sel.rows;
+              for (let k = 0; k < n; k++) {
+                const i = src[k] ?? 0;
+                if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) target[count++] = i;
+              }
+            }
+          }
+        } else if (vector.data.layout === "bool") {
+          const values = vector.data.values;
+          if (sel === null) {
+            if (validity === null) {
+              for (let i = 0; i < n; i++) {
+                target[count] = i;
+                count += values[i] === 1 ? 1 : 0;
+              }
+            } else {
+              for (let i = 0; i < n; i++) {
+                if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) {
+                  target[count] = i;
+                  count += values[i] === 1 ? 1 : 0;
+                }
+              }
+            }
+          } else {
+            const src = sel.rows;
+            if (validity === null) {
+              for (let k = 0; k < n; k++) {
+                const i = src[k] ?? 0;
+                target[count] = i;
+                count += values[i] === 1 ? 1 : 0;
+              }
+            } else {
+              for (let k = 0; k < n; k++) {
+                const i = src[k] ?? 0;
+                if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) {
+                  target[count] = i;
+                  count += values[i] === 1 ? 1 : 0;
+                }
+              }
+            }
+          }
+        }
+      } else if (vector.form === "constant") {
+        const valid = vector.value.validity === null || ((vector.value.validity[0] ?? 0) & 1) !== 0;
+        const keep = unknown
+          ? !valid
+          : valid && vector.value.data.layout === "bool" && vector.value.data.values[0] === 1;
+        if (keep) {
+          if (sel === null) {
+            for (let i = 0; i < n; i++) target[count++] = i;
+          } else {
+            const src = sel.rows;
+            for (let k = 0; k < n; k++) target[count++] = src[k] ?? 0;
+          }
+        }
+      } else {
+        const dict = vector.dictionary;
+        const dictVal = dict.validity;
+        const vecVal = vector.validity;
+        const codes = vector.codes;
+        const boolValues = dict.data.layout === "bool" ? dict.data.values : null;
+        for (let k = 0; k < n; k++) {
+          const row = sel !== null ? (sel.rows[k] ?? 0) : k;
+          const code = codes[row] ?? 0;
+          const valid =
+            (vecVal === null || ((vecVal[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) &&
+            (dictVal === null || ((dictVal[code >>> 5] ?? 0) & (1 << (code & 31))) !== 0);
+          if (unknown ? !valid : valid && boolValues !== null && boolValues[code] === 1)
+            target[count++] = row;
+        }
       }
       out.count = count;
       return out;
@@ -746,6 +869,8 @@ function condition(
     }
   };
   return {
+    expr,
+    leftColumns: left,
     filter: (batch, out) => select(batch, out, false),
     unknown: (batch, out) => select(batch, out, true),
   };
@@ -889,6 +1014,75 @@ function domainSource(rel: Extract<Rel, { op: "aggregate" }>) {
   return column === undefined ? null : { scan: source, column };
 }
 
+interface SafeFloatAvgRef {
+  readonly aggIndex: number;
+  readonly scanId: number;
+  readonly scanColIndex: number;
+}
+
+/**
+ * Traces direct float64 AVG arguments through row-preserving/row-reducing operators (`project`,
+ * `filter`) back to a base `scan` column index (< 31). Never crosses joins, unions, or expressions.
+ */
+function traceSafeFloatAvgs(
+  rel: Extract<Rel, { op: "aggregate" }>,
+): readonly SafeFloatAvgRef[] | null {
+  let refs: SafeFloatAvgRef[] | null = null;
+  for (let k = 0; k < rel.aggregates.length; k++) {
+    const call = rel.aggregates[k];
+    if (
+      call?.fn !== "avg" ||
+      call.distinct ||
+      call.filter !== null ||
+      call.orderBy.length > 0 ||
+      call.args.length !== 1
+    )
+      continue;
+    const arg = call.args[0];
+    if (arg?.op !== "column" || arg.type.kind !== "float64") continue;
+    let index = arg.index;
+    let source: Rel = rel.input;
+    let ok = true;
+    for (;;) {
+      if (source.op === "filter") {
+        source = source.input;
+        continue;
+      }
+      if (source.op === "project") {
+        const expr: ScalarExpr | undefined = source.exprs[index];
+        if (expr?.op !== "column") {
+          ok = false;
+          break;
+        }
+        index = expr.index;
+        source = source.input;
+        continue;
+      }
+      break;
+    }
+    if (!ok || source.op !== "scan" || index < 0 || index >= 31 || index >= source.columns.length)
+      continue;
+    refs ??= [];
+    refs.push({ aggIndex: k, scanId: source.id, scanColIndex: index });
+  }
+  return refs;
+}
+
+function resolveSafeFloatAvgs(
+  refs: readonly SafeFloatAvgRef[] | null,
+  runtime: { sourceSafeFloatMask(id: number): number },
+): ReadonlySet<number> | undefined {
+  if (refs === null) return undefined;
+  let set: Set<number> | undefined;
+  for (const ref of refs) {
+    if ((runtime.sourceSafeFloatMask(ref.scanId) & (1 << ref.scanColIndex)) !== 0) {
+      set ??= new Set();
+      set.add(ref.aggIndex);
+    }
+  }
+  return set;
+}
+
 export interface CompileOptions {
   /** False retains logical aggregate key copies for admission regression controls. */
   readonly aggregateInputPacking?: boolean;
@@ -984,10 +1178,63 @@ export function compileModificationInput(plan: PhysicalPlan): Program {
   if (plan.root.op !== "modify") throw new TypeError("Expected complete modification input");
   return compileRecipe(plan, {}, true);
 }
+interface FastConstantPlan {
+  readonly batch: Batch;
+  readonly resultBytes: number;
+}
+
+/**
+ * Compiles a zero-table, single-row pure-literal query (e.g. `SELECT 1`) into a single-grant
+ * fast path that skips generic source sizing, `ReadStep`, `StepLoans`, and `Driver` setup while
+ * preserving full governor admission, profiling, and cancellation invariants.
+ */
+function compileFastConstant(plan: PhysicalPlan): FastConstantPlan | null {
+  if (
+    plan.placeholderCount !== 0 ||
+    plan.clockSlot !== null ||
+    plan.initPlans.length !== 0 ||
+    (plan.ftsParameters?.length ?? 0) !== 0
+  )
+    return null;
+  let exprs: readonly ScalarExpr[];
+  if (plan.root.op === "values") {
+    if (plan.root.rows.length !== 1) return null;
+    const row = plan.root.rows[0];
+    if (row === undefined) return null;
+    exprs = row;
+  } else if (plan.root.op === "project" && plan.root.input.op === "values") {
+    if (plan.root.input.rows.length !== 1) return null;
+    const inner = plan.root.input.rows[0];
+    if (!inner?.every((e) => e.op === "literal")) return null;
+    exprs = plan.root.exprs;
+  } else {
+    return null;
+  }
+  const cols = exprs.length;
+  if (cols !== plan.columns.length || cols > 32) return null;
+  const vectors: Vector[] = new Array<Vector>(cols);
+  let varlenBytes = 0;
+  for (let i = 0; i < cols; i++) {
+    const expr = exprs[i];
+    if (expr?.op !== "literal") return null;
+    const vec = expr.value;
+    if (vec.length !== 1) return null;
+    if (vec.data.layout === "decimal" && vec.data.coefficients.repr === "wide") return null;
+    if (vec.data.layout === "varlen") {
+      varlenBytes += vec.data.bytes.byteLength;
+      if (varlenBytes > 4096) return null;
+    }
+    vectors[i] = vec;
+  }
+  const resultBytes = Math.max(4096, resultFrameMetadataBytes(cols) + cols * 256 + varlenBytes * 2);
+  return { batch: { length: 1, columns: vectors, selection: null }, resultBytes };
+}
+
 function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: boolean): Program {
   if (options.aggregateInputPacking !== false)
     plan = { ...plan, root: packAggregateInputs(plan.root) };
   const fastPoint = inputOnly ? null : compileFastPoint(plan);
+  const fastConstant = inputOnly || fastPoint !== null ? null : compileFastConstant(plan);
   const windowBounds =
     options.windowTopK === false || plan.volatile
       ? new Map<number, number>()
@@ -1080,9 +1327,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
    * parent projection, or a parent inner join that passes on its own demand plus its keys.
    */
   const joinOutputDemand = new Map<number, ReadonlySet<number>>();
-  /** Whether an inner join's demand can narrow what it gathers and what its inputs supply. */
+  /** Whether an inner/cross/left join's demand can narrow what it gathers and what its inputs supply. */
   const prunable = (join: Extract<Rel, { op: "join" }>): boolean =>
-    (join.kind === "inner" || join.kind === "cross") &&
+    (join.kind === "inner" || join.kind === "cross" || join.kind === "left") &&
     join.residual === null &&
     (join.filter ?? null) === null;
   /**
@@ -1119,6 +1366,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const indexFetchOwners = new Set<number>();
   /** Dynamic `= ANY(...)` lookups whose optional sizing pass already proved selectivity overflow. */
   const arrayLookupOverflows = new WeakMap<QueryRuntime, Map<number, number>>();
+  const arrayLookupLocators = new WeakMap<QueryRuntime, Map<number, Float64Array>>();
+  const isPureArrayLookup = (rel: IndexRel, runtime: QueryRuntime): boolean =>
+    rel.op === "keyLookup" &&
+    rel.arrayKeys !== undefined &&
+    (rel.keys[0]?.length ?? 0) === 0 &&
+    rel.arrayKeys.type.kind === "array" &&
+    (rel.arrayKeys.op === "literal" ||
+      (rel.arrayKeys.op === "param" &&
+        !runtime.params.pendingInitSlots?.has(rel.arrayKeys.slot) &&
+        rel.arrayKeys.slot < plan.parameters.length));
   /** Point and range lookups whose fetch is sized over only the segments their keys name. */
   const lookupSizing = new Map<
     number,
@@ -1521,12 +1778,21 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               },
               (operator) => operator.abort(undefined),
             );
-          const baseMinimum =
+          const hasReturning = rel.returning !== null;
+          const poolBase =
             compiler +
             modifySpoolBytes(rel.input.output.length) +
-            modifySpoolBytes(rel.output.length);
-          const minimum = (runtime: QueryRuntime) =>
-            baseMinimum + (runtime.request.rowRules?.minimumBytes() ?? 0);
+            (hasReturning ? modifySpoolBytes(rel.output.length) : 0);
+          // Keep spill write-batch credit on `grant` outside `Pool` so bounded modify grants
+          // (`#readBounds.has(rel.id)`) fund `ModifySpool`'s write batch without relying on
+          // unbounded `extra` growth. Without RETURNING this reuses the 256 KiB previously
+          // reserved for the unused `returned` spool (zero net minimum increase).
+          const spillBatchBytes = hasReturning
+            ? MODIFY_SPOOL_BATCH_BYTES + MODIFY_SPOOL_RETURN_BATCH_BYTES
+            : MODIFY_SPOOL_BATCH_BYTES;
+          const poolMinimum = (runtime: QueryRuntime) =>
+            poolBase + (runtime.request.rowRules?.minimumBytes() ?? 0);
+          const minimum = (runtime: QueryRuntime) => poolMinimum(runtime) + spillBatchBytes;
           compoundColumns.set(
             rel.id,
             Math.max(variableColumns(types(rel.input)), variableColumns(types(rel))),
@@ -1565,7 +1831,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   const idle = grant.held - grant.allocated - grant.loaned;
                   if (idle > 0) grant.release(idle);
                 });
-                const pool = new Pool(new Charge(grant), minimum(runtime));
+                const pool = new Pool(new Charge(grant), poolMinimum(runtime));
                 const input = new ModifySpool(
                   types(rel.input),
                   grant,
@@ -1579,15 +1845,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     (runtime.request.rowRules?.progressCopies() ?? 0) /
                       Math.max(1, variableColumns(types(rel.input))),
                 );
-                const returned = new ModifySpool(
-                  types(rel),
-                  grant,
-                  runtime.request.spill,
-                  runtime.request.queryId,
-                  runtime.signal,
-                  pool,
-                  2,
-                );
+                const returned = hasReturning
+                  ? new ModifySpool(
+                      types(rel),
+                      grant,
+                      runtime.request.spill,
+                      runtime.request.queryId,
+                      runtime.signal,
+                      pool,
+                      2,
+                    )
+                  : null;
                 const arena = new OutputArena(pool, MODIFY_ROWS);
                 const rowHost = new RowExpressionHost(arena, {
                   signal: runtime.signal,
@@ -1621,7 +1889,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                           statement,
                           table,
                           context,
-                          rel.returning === null ? _downstream : returned,
+                          returned ?? _downstream,
                           pool,
                           grant,
                           runtime.request.reads,
@@ -1649,7 +1917,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                             statement,
                             table,
                             context,
-                            rel.returning === null ? _downstream : returned,
+                            returned ?? _downstream,
                             runtime.signal,
                             runtime.counts,
                             runtime.request.rowRules,
@@ -1662,7 +1930,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   return (async () => {
                     try {
                       await input.close();
-                      await returned.close();
+                      await returned?.close();
                     } finally {
                       arena.close();
                       try {
@@ -1688,7 +1956,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   (closed ??= (async () => {
                     try {
                       await retireInput();
-                      await returned.close();
+                      await returned?.close();
                     } finally {
                       try {
                         await runtime.request.rowRules?.close();
@@ -1703,7 +1971,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 runtime.modification = {
                   spool: input,
                   writer,
-                  ...(rel.returning === null ? {} : { returned }),
+                  ...(returned === null ? {} : { returned }),
                   retireInput,
                   close,
                 };
@@ -1730,7 +1998,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             push(batch, transfer) {
               runtime.signal.throwIfAborted();
               const kind = rel.kind as "insert" | "update" | "delete";
-              const count = writer[kind](batch, null);
+              let count: MaybePromise<number>;
+              try {
+                count = writer[kind](batch, null);
+              } catch (error) {
+                transfer?.release();
+                throw error;
+              }
               const record = (n: number) => {
                 runtime.counts[
                   kind === "insert" ? "inserted" : kind === "update" ? "updated" : "deleted"
@@ -1738,18 +2012,31 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 transfer?.release();
               };
               if (count instanceof Promise) {
-                pending = count.then(record);
+                const inflight = count.then(
+                  (n) => {
+                    if (pending === inflight) pending = null;
+                    record(n);
+                  },
+                  (error: unknown) => {
+                    if (pending === inflight) pending = null;
+                    transfer?.release();
+                    throw error;
+                  },
+                );
+                pending = inflight;
                 return "blocked";
               }
               record(count);
               return "ready";
             },
             ready: () => pending ?? Promise.resolve(),
-            finish: () => downstream.finish(),
+            finish: () =>
+              pending !== null ? pending.then(() => downstream.finish()) : downstream.finish(),
             abort: (reason) => downstream.abort(reason),
           };
           const spool = runtime.modifyOutput?.(sink);
           if (!spool) throw new TypeError("Missing modification input spool");
+          if (spool === sink) runtime.dispose(() => pending?.catch(() => undefined));
           return child(runtime, spool, stops);
         };
       }
@@ -1902,28 +2189,32 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           fixed(sort, sortMinimum, rel.id);
           optionalIndexSorts.set(sort.id, needsSort);
         }
-        return (runtime, downstream, stops, rowsNeeded) =>
-          stops.some((stop) => stop())
-            ? downstream.finish()
-            : runIndexAccess(
-                runtime,
-                rel,
-                counted(runtime, rel, downstream),
-                minimum(runtime.sizingBytes, runtime),
-                keyIdentity,
-                keyMinimum(runtime.sizingBytes, runtime),
-                () => keyBudget(runtime),
-                trackLocators(runtime),
-                needsSort(runtime) ? sort : null,
-                sortMinimum,
-                () => stops.some((stop) => stop()),
-                stops.length > 0,
-                rowsNeeded,
-                dynamicArrayLookup
-                  ? Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024)
-                  : indexFetchTarget(runtime.sizingBytes),
-                arrayLookupOverflows.get(runtime)?.get(rel.id),
-              );
+        return (runtime, downstream, stops, rowsNeeded) => {
+          if (stops.some((stop) => stop())) return downstream.finish();
+          const locatorMap = arrayLookupLocators.get(runtime);
+          const preprobedLocators = locatorMap?.get(rel.id);
+          if (preprobedLocators !== undefined) locatorMap?.delete(rel.id);
+          return runIndexAccess(
+            runtime,
+            rel,
+            counted(runtime, rel, downstream),
+            minimum(runtime.sizingBytes, runtime),
+            keyIdentity,
+            keyMinimum(runtime.sizingBytes, runtime),
+            () => keyBudget(runtime),
+            trackLocators(runtime),
+            needsSort(runtime) ? sort : null,
+            sortMinimum,
+            () => stops.some((stop) => stop()),
+            stops.length > 0,
+            rowsNeeded,
+            dynamicArrayLookup
+              ? Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024)
+              : indexFetchTarget(runtime.sizingBytes),
+            arrayLookupOverflows.get(runtime)?.get(rel.id),
+            preprobedLocators,
+          );
+        };
       }
       case "recursive": {
         validateRecursive(rel);
@@ -2257,7 +2548,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         fixed(
           rel,
           (_cap, runtime) =>
-            kernelBytes +
+            kernelBytes * 2 +
             filterCache.literalBytes * 2 +
             sourceTarget(runtime, rel.tableId, input) +
             BATCH_ROWS * 16,
@@ -2273,7 +2564,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             runtime,
             rel,
             input,
-            kernelBytes + arrayCache + target + BATCH_ROWS * 16,
+            kernelBytes * 2 + arrayCache + target + BATCH_ROWS * 16,
             BATCH_ROWS,
             (context, grant) => ({ context, grant }),
             ({ context, grant }) =>
@@ -3050,6 +3341,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           supportsDomainCountSum(aggregate, { input }, outputOptions)
             ? domainSource(rel)
             : null;
+        const safeFloatAvgRefs =
+          rel.op === "aggregate" && aggregate.groupingSets === null
+            ? traceSafeFloatAvgs(aggregate)
+            : null;
         if (domain !== null) {
           const source = readSources.get(domain.scan.id);
           if (source === undefined) throw new TypeError("Missing domain scan recipe");
@@ -3177,8 +3472,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               strategy.minimum,
               BATCH_ROWS,
               (context, grant) => {
-                const target = counted(runtime, rel, downstream),
-                  config = { signal: runtime.signal, ...outputOptions };
+                const target = counted(runtime, rel, downstream);
+                const safeFloatAvgs = resolveSafeFloatAvgs(safeFloatAvgRefs, runtime);
+                const config = {
+                  signal: runtime.signal,
+                  ...outputOptions,
+                  ...(safeFloatAvgs === undefined ? {} : { safeFloatAvgs }),
+                };
                 const selected = starChoices.get(runtime);
                 if (selected?.shape.aggregate.id === rel.id) {
                   // Equality IDs have no lexical order. The original parent sort/top-N sees
@@ -3249,7 +3549,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         : {}),
                     },
                     target,
-                    outputOptions,
+                    safeFloatAvgs === undefined
+                      ? outputOptions
+                      : { ...outputOptions, safeFloatAvgs },
                   );
                 }
                 if (strategy.kind === "external")
@@ -3318,12 +3620,31 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                             a = scanRecipes.get(lookup.shape.a.scan.id),
                             b = scanRecipes.get(lookup.shape.b.scan.id);
                           if (!c || !facts || !a || !b) throw new Error("Missing star scan");
-                          // Keep the native source barriers and drain every B prefix before next().
-                          await c(runtime, lookups.dimension(2), []);
-                          await facts(runtime, lookups.fact(), []);
-                          await a(runtime, lookups.dimension(0), []);
-                          await lookups.linkFacts();
-                          await b(runtime, lookups.probe(operator), []);
+                          if (lookup.shape.order === "left-deep") {
+                            await b(runtime, lookups.dimension(1), []);
+                            let runFacts = lookups.hasDimensionRows(1);
+                            if (runFacts) {
+                              await a(runtime, lookups.dimension(0), []);
+                              runFacts = lookups.hasDimensionRows(0);
+                            }
+                            if (runFacts) {
+                              await c(runtime, lookups.dimension(2), []);
+                              runFacts = lookups.hasDimensionRows(2);
+                            }
+                            const probeOp = lookups.probe(operator);
+                            if (runFacts) {
+                              await facts(runtime, probeOp, []);
+                            } else {
+                              await probeOp.finish();
+                            }
+                          } else {
+                            // Keep the native source barriers and drain every B prefix before next().
+                            await c(runtime, lookups.dimension(2), []);
+                            await facts(runtime, lookups.fact(), []);
+                            await a(runtime, lookups.dimension(0), []);
+                            await lookups.linkFacts();
+                            await b(runtime, lookups.probe(operator), []);
+                          }
                         } finally {
                           lookups.close();
                         }
@@ -3400,9 +3721,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             minimum,
             BATCH_ROWS,
             (context, grant) => {
+              const safeFloatAvgs = resolveSafeFloatAvgs(safeFloatAvgRefs, runtime);
               const config = {
                 signal: runtime.signal,
                 ...outputOptions,
+                ...(safeFloatAvgs === undefined ? {} : { safeFloatAvgs }),
               };
               const certificate =
                 domain === null ? undefined : runtime.sourceDomain(domain.scan.id);
@@ -4300,6 +4623,38 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       : compileRecipe(plan, { ...options, lateSort: false, domainCountSum: false }, inputOnly);
   const resultLayout = outputCopyLayout(plan.root);
   const resultCopies = hasInputSizedJson ? 1 : (resultLayout?.variableCopies ?? 1);
+  // Precompute max plan-owned varlen literal bytes per enclosing Rel id once at compile time so
+  // repeated executions never walk the immutable plan object graph.
+  const planVarlenLiterals: Array<{ readonly id: number; readonly bytes: number }> = [];
+  {
+    const maxByRel = new Map<number, number>();
+    const inspectedByRel = new Map<number, Set<object>>();
+    const inspectCompile = (value: unknown, relId: number): void => {
+      if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) return;
+      let nextRelId = relId;
+      if ("op" in value && "id" in value && typeof value.id === "number") nextRelId = value.id;
+      let seen = inspectedByRel.get(nextRelId);
+      if (seen === undefined) {
+        seen = new Set();
+        inspectedByRel.set(nextRelId, seen);
+      }
+      if (seen.has(value)) return;
+      seen.add(value);
+      if ("form" in value && value.form === "flat" && "data" in value) {
+        const data = (value as { data: { layout: string; bytes?: Uint8Array } }).data;
+        if (data.layout === "varlen") {
+          const len = data.bytes?.byteLength ?? 0;
+          if (len > (maxByRel.get(nextRelId) ?? 0)) maxByRel.set(nextRelId, len);
+        }
+        return;
+      }
+      for (const child of Object.values(value)) inspectCompile(child, nextRelId);
+    };
+    inspectCompile(plan.root, plan.root.id);
+    for (const [id, bytes] of maxByRel) {
+      if (bytes > 0) planVarlenLiterals.push({ id, bytes });
+    }
+  }
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
     // LIMIT zero never opens its input. Keep capability checks at prepare, but do not reserve
@@ -4537,6 +4892,36 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     const jsonGroups = [...jsonAggregateRecipes.values()].filter(
       (p) => p.loans > 1 && active.has(p.rel.id),
     );
+    const pairAllowance = (kind: string | undefined) =>
+      kind === "json" ? 48 : kind === "array" ? 64 : 0;
+    const semanticAggregates = new Map<
+      number,
+      {
+        readonly rel: Extract<Rel, { op: "aggregate" }>;
+        readonly input: readonly PhysicalType[];
+        readonly keyColumns: readonly number[];
+      }
+    >();
+    for (const [id, planner] of aggregatePlanners) {
+      if (!active.has(id)) continue;
+      const keyColumns = planner.rel.groupBy.filter(
+        (key) => pairAllowance(planner.input[key]?.kind) > 0,
+      );
+      if (keyColumns.length === 0) continue;
+      semanticAggregates.set(id, { rel: planner.rel, input: planner.input, keyColumns });
+      for (const key of keyColumns) {
+        columnInputBytes(planner.rel.input, key, {
+          parameter: () => 0,
+          source(logical, column) {
+            const source = sourceOf(logical);
+            const columns = jsonGroupSources.get(source) ?? new Set<number>();
+            columns.add(column);
+            jsonGroupSources.set(source, columns);
+            return 0;
+          },
+        });
+      }
+    }
     for (const planner of jsonGroups) {
       const consumers = Array.from({ length: planner.loans }, (_, slot) =>
         jsonGroupConsumer(planner.rel, slot),
@@ -4573,8 +4958,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           },
         });
     for (const planner of jsonGroups) runtime.helperOnlyProgress(planner.rel.id);
-    const pairAllowance = (kind: string | undefined) =>
-      kind === "json" ? 48 : kind === "array" ? 64 : 0;
     let opaqueConsumerStep = 0;
     runtime.groupKeyProgress((id, loanSlot, slots, largest, minimum, ordinary) => {
       if (indexFetchOwners.has(id))
@@ -4707,12 +5090,23 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       // a group boundary. Only the host lane funds that workspace, once.
       // Most plans/borrowers have no semantic grouping workspace. Avoid walking all
       // source bounds or building size closures on their ordinary admission path.
+      const semanticAgg = loanSlot === 1 ? semanticAggregates.get(id) : undefined;
+      const semanticAggChoice = semanticAgg
+        ? aggregateChoices.get(runtime)?.get(id)?.kind
+        : undefined;
+      const needsSemanticAggSort =
+        semanticAgg !== undefined &&
+        semanticActive.has(id) &&
+        (semanticAggChoice === "hybrid" ||
+          semanticAggChoice === "restore" ||
+          semanticAggChoice === "external");
       if (loanSlot === undefined) {
         if (minimum === 0 || !semanticActive.has(id) || !structuralSorts.has(id)) return 0;
       } else if (
-        !semanticActive.has(id) ||
-        jsonFrontier.get(runtime) !== id ||
-        !jsonGroups.some((p) => p.rel.id === id)
+        !needsSemanticAggSort &&
+        (!semanticActive.has(id) ||
+          jsonFrontier.get(runtime) !== id ||
+          !jsonGroups.some((p) => p.rel.id === id))
       )
         return 0;
       let fallback = Math.max(largest, jsonConstants);
@@ -4729,6 +5123,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             : undefined;
         },
       };
+      if (needsSemanticAggSort) {
+        // Restored/external DISTINCT & GROUP BY internal sorts decode JSONB/ARRAY keys in compare
+        // mode; fund their two-page operand workspace on loanSlot 1.
+        let semantic = 0;
+        for (const key of semanticAgg.keyColumns) {
+          const allowance = pairAllowance(semanticAgg.input[key]?.kind);
+          if (allowance > 0) {
+            semantic +=
+              allowance * (columnInputBytes(semanticAgg.rel.input, key, sizes) ?? fallback) + 80;
+          }
+        }
+        return semantic > 0 ? ordinary + semantic : 0;
+      }
       if (loanSlot === undefined) {
         const sort = structuralSorts.get(id);
         if (!sort || !semanticActive.has(id) || minimum === 0) return 0;
@@ -4825,34 +5232,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       // and owned parameter copies are added by the runtime's admitted progress rule.
       // Plan-owned literals can exceed the stored inline threshold. Their already-built
       // vectors give an exact byte bound without re-encoding or copying their payloads.
-      let literalBytes = LARGE_VALUE_BYTES;
       let operatorLiteralBytes = 0;
-      let jsonLiteralBytes = 0;
-      const inspected = new Set<object>();
-      const inspect = (value: unknown): void => {
-        if (
-          value === null ||
-          typeof value !== "object" ||
-          ArrayBuffer.isView(value) ||
-          inspected.has(value)
-        )
-          return;
-        // An unopened zero-limit subtree contributes no buffers to its live sibling.
-        if ("op" in value && "id" in value && typeof value.id === "number" && !active.has(value.id))
-          return;
-        inspected.add(value);
-        if ("form" in value && value.form === "flat" && "data" in value) {
-          const data = (value as { data: { layout: string; bytes?: Uint8Array } }).data;
-          if (data.layout === "varlen") {
-            operatorLiteralBytes = Math.max(operatorLiteralBytes, data.bytes?.byteLength ?? 0);
-            literalBytes = Math.max(literalBytes, operatorLiteralBytes);
-            jsonLiteralBytes = Math.max(jsonLiteralBytes, data.bytes?.byteLength ?? 0);
-          }
-          return;
+      for (const entry of planVarlenLiterals) {
+        if (active.has(entry.id) && entry.bytes > operatorLiteralBytes) {
+          operatorLiteralBytes = entry.bytes;
         }
-        for (const child of Object.values(value)) inspect(child);
-      };
-      inspect(plan.root);
+      }
+      const literalBytes = Math.max(LARGE_VALUE_BYTES, operatorLiteralBytes);
+      const jsonLiteralBytes = operatorLiteralBytes;
       if (hasCompoundProgress) runtime.operatorLiteralProgress(operatorLiteralBytes);
       let inline = 0,
         sourceMultiplicity = 1,
@@ -5576,6 +5963,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         let ftsSourceBytes = fts.declared;
         bounds.clear();
         arrayLookupOverflows.delete(runtime);
+        arrayLookupLocators.delete(runtime);
         // Each lookup's segment list stays held (charged, a preparation admission) through every
         // sizing of its source in this pass, so none of them sizes the whole table.
         const held: Array<{ release(): void }> = [];
@@ -5597,11 +5985,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           sourcesOf.set(source.tableId, (sourcesOf.get(source.tableId) ?? 0) + 1);
         try {
           for (const source of sources) {
-            const sizeMain = (found?: WindowSegments) =>
+            const lookup = lookupSizing.get(source.id);
+            const sizeMain = (found?: WindowSegments, selectedArrayLookup = false) =>
               boundSource(
                 runtime.sourceView(),
                 {
                   ...source,
+                  ...(selectedArrayLookup && found?.locators !== undefined
+                    ? { batchRows: 1 as const, selectedRow: true as const }
+                    : {}),
                   windowBytes: windows ? source.windowBytes : 0,
                   ...(singleRows && boundedScans.has(source.id) ? { batchRows: 1 as const } : {}),
                   ...(runtime.request.outputBuffers && source.windowBytes > 0
@@ -5628,7 +6020,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             // preparation admissions: one that would wait while the list is held releases the whole
             // attempt and prepares again with a credit covering both (exec/preparation.ts). Without
             // the facade (a native body's prepaid shares) the source is sized whole.
-            const lookup = lookupSizing.get(source.id);
             const found =
               lookup === undefined ||
               !holdsAcrossAdmission(runtime.governor) ||
@@ -5652,9 +6043,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       },
                     ),
                   );
+            const pureArrayLookup = lookup !== undefined && isPureArrayLookup(lookup.rel, runtime);
             if (found !== null) {
               held.push(found);
               named.set(source.id, found);
+              if (pureArrayLookup && found.locators !== undefined && found.locators.length <= 64) {
+                let map = arrayLookupLocators.get(runtime);
+                if (map === undefined) {
+                  map = new Map();
+                  arrayLookupLocators.set(runtime, map);
+                }
+                map.set(source.id, Float64Array.from(found.locators));
+              }
               // A read's selected rows in one memtable chunk: retain that chunk up front, so the
               // read never funds the metadata of a publication it would not read (run.ts
               // `retainSourceRow`). Modifications keep the writer's own memtables unborrowed.
@@ -5686,7 +6086,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               }
             }
             const segments = selection(found ?? undefined);
-            const bound: ReadBound = yield* readValue(sizeMain(found ?? undefined));
+            const bound: ReadBound = yield* readValue(
+              sizeMain(found ?? undefined, pureArrayLookup),
+            );
             bounds.set(source.id, bound);
             if (bound.batchRows === 1) {
               if (boundedColumns === null) {
@@ -5902,9 +6304,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         // smaller optional source recipes before queuing behind retained storage.
         // This pressure bound selects alternatives only: admission still waits
         // cancellably for temporary holders, and refusal uses the whole cap.
+        const creditBytes =
+          runtime.governor instanceof PreparationGovernor
+            ? runtime.governor.preparationCreditBytes
+            : 0;
         const producerRoom = Math.max(
           0,
-          runtime.request.governor.capBytes - runtime.request.governor.usedBytes,
+          runtime.request.governor.capBytes - runtime.request.governor.usedBytes + creditBytes,
         );
         const overCap = minimum > Math.min(runtime.sizingBytes, producerRoom);
         if (windows && overCap && [...bounds.values()].some((bound) => bound.windowBytes > 0)) {
@@ -5944,8 +6350,41 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           overCap &&
           !(fallback !== null && aggregatePlanners.size === 0) &&
           (yield* readValue(runtime.retryResidentSources(sources)))
-        )
+        ) {
+          // Retaining resident memory sources drops the publication envelope; retry full batches
+          // before staying on single-row fallback (if full batches still exceed cap, singleRows
+          // is re-enabled on the next iteration and retryResidentSources returns false).
+          singleRows = false;
           continue;
+        }
+        // Opportunistically retain unretained memory segments even when the initial minimum
+        // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
+        // growth headroom for joins and aggregates immediately after bulk loads, without
+        // waiting on credit (`wait = false`, `tryAdmit` only).
+        if (
+          !overCap &&
+          plan.root.op !== "modify" &&
+          entries.some(
+            (entry) =>
+              entry.rel.op === "aggregate" ||
+              entry.rel.op === "sort" ||
+              entry.rel.op === "window" ||
+              (entry.rel.op === "join" &&
+                "algorithm" in entry.rel &&
+                entry.rel.algorithm === "hash"),
+          )
+        ) {
+          const unretained = sources.filter(
+            (source) => bounds.get(source.id)?.unretainedMemory === true,
+          );
+          if (
+            unretained.length > 0 &&
+            (yield* readValue(runtime.retryResidentSources(unretained, false)))
+          ) {
+            singleRows = false;
+            continue;
+          }
+        }
         break;
       }
       // The optional recipe must fit what admission can ever grant this statement
@@ -5979,6 +6418,35 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         genericProgram(runtime, sink),
       );
       if (fast !== false) return fast;
+    }
+    if (
+      fastConstant !== null &&
+      resultCopies === 1 &&
+      runtime.needsAtomicResult &&
+      runtime.request.parameters.length === 0 &&
+      !runtime.isAborted
+    ) {
+      runtime.beginFastResultReservation(fastConstant.resultBytes);
+      return then(runtime.reserve([]), () => {
+        if (runtime.isAborted) {
+          runtime.takeFastResultGrant()?.close();
+          runtime.signal.throwIfAborted();
+        }
+        const grant = runtime.takeFastResultGrant();
+        if (grant === null) return genericProgram(runtime, sink);
+        runtime.installFastResult(grant);
+        runtime.pipeline();
+        const rootProfile = runtime.profile(plan.root);
+        rootProfile.rowsOut += 1;
+        rootProfile.batchesOut += 1;
+        if (plan.root.op === "project") {
+          const inputProfile = runtime.profile(plan.root.input);
+          inputProfile.rowsOut += 1;
+          inputProfile.batchesOut += 1;
+        }
+        const pushed = sink.push(fastConstant.batch);
+        return pushed === "blocked" ? sink.ready().then(() => sink.finish()) : sink.finish();
+      });
     }
     if (resultCopies > 1 || compiledInitPlans.length > 0 || runtime.hasPendingInitPlans)
       return genericProgram(runtime, sink);
@@ -6025,8 +6493,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         return genericProgram(runtime, sink);
       const reader = runtime.view.index(scan.tableId, index.id),
         direction = shape.descending ? "desc" : "asc";
+      const residentSegments = runtime.residentSourceSegments(scan.tableId);
       const resident =
-        residentRows !== null && bounds.limit === 1
+        residentRows !== null &&
+        (residentRows <= BATCH_ROWS || (residentSegments !== null && residentSegments > 1)) &&
+        bounds.limit === 1
           ? (reader.prepareResidentRange?.({ lower: null, upper: null }, direction) ?? null)
           : null;
       if (resident) runtime.dispose(() => resident.close());

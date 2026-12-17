@@ -17,11 +17,17 @@ import { MemoryAdmissionError } from "../memory/governor.js";
 import { ChunkReader, DECODE_MEMO_BYTES, PageBudgetError } from "../page/reader.js";
 import { MAX_VALUE_BYTES } from "./large-value.js";
 import { MAX_BLOB_BYTES, MAX_READ_BYTES } from "../storage/extents.js";
-import { BATCH_ROWS, dataBytes } from "../vector/vector.js";
+import { BATCH_ROWS as SHARED_BATCH_ROWS, dataBytes } from "../vector/vector.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { INT32_MAX, type PhysicalType } from "../types.js";
 import { clockFor, pauseIfDue } from "../task.js";
 import { Int32DomainCertificate, type Int32Domain } from "./domain-certificate.js";
+import { groupAggregateMinimum } from "./group-aggregate.js";
+
+// Module-local copies of imported bindings read inside per-row loops. A local binding is a
+// plain constant load; an imported one is a live-binding read on every iteration, which V8 does
+// not hoist out of the loop (and is a getter call under SSR-style module transforms).
+const BATCH_ROWS = SHARED_BATCH_ROWS;
 
 interface Snapshot {
   readonly pages: SpaceReader;
@@ -145,12 +151,22 @@ export interface ReadBound {
   readonly windowBytes: number;
   readonly domain?: Int32Domain;
   /**
+   * Whole-scan safe-float64 certificate bitmask (bit c < 31): every non-empty segment is a stored
+   * group, total scanned rows <= 2^26, and column c has chunk.type.kind === "float64" with every
+   * non-null value finite and |v| <= 1e120 (< 2^400). Proves AVG(float64) cannot overflow Sx or Sxx.
+   */
+  readonly safeFloatMask?: number;
+  /**
    * A selected-row source (`ReadSource.selectedRow`): `bytes` already funds the complete read
    * step of any row it reads (sized from those rows, never a byte target), so the source's own
    * progress lane funds nothing beyond it. `progress` keeps its meaning (four copies of the
    * largest value) for every other operator's envelope.
    */
   readonly stepCovered?: true;
+  /** True when sizing encountered an unretained memory segment and reserved its publication envelope. */
+  readonly unretainedMemory?: true;
+  /** The batch byte target that `bytes` was sized for. */
+  readonly targetBytes?: number;
 }
 
 /** A sizing pass cannot grow or hold a partial reservation while awaiting a bigger one. */
@@ -241,6 +257,46 @@ export function scratchMinimum(
   return admitted instanceof Promise ? admitted.then(first) : first(admitted);
 }
 
+const SAFE_FLOAT_MAX_ABS = 1e120;
+const SAFE_FLOAT_MAX_ROWS = 1 << 26;
+
+interface CachedGroupBound {
+  readonly maxBytes: number;
+  readonly io: number;
+  readonly largestValue: number;
+  readonly valueBytes: number;
+  readonly minSizingCap: number;
+  readonly safeFloatMask: number;
+  readonly rowCount: number;
+}
+
+const MAX_CACHED_GROUP_BOUNDS = 4096;
+const groupBoundCaches = new WeakMap<SpaceReader, Map<string, CachedGroupBound>>();
+
+function groupBoundCacheFor(pages: SpaceReader): Map<string, CachedGroupBound> {
+  let cache = groupBoundCaches.get(pages);
+  if (cache === undefined) {
+    cache = new Map();
+    groupBoundCaches.set(pages, cache);
+  }
+  return cache;
+}
+
+function groupBoundKey(
+  tableId: number,
+  root: BlobRef,
+  rows: number,
+  windowBytes: number,
+  target: number,
+  batchRows: number,
+  single: boolean,
+  bitmapBytes: number,
+  columnsKey: string,
+  typesKey: string,
+): string {
+  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}`;
+}
+
 export function boundSource(
   view: Snapshot,
   source: ReadSource,
@@ -251,10 +307,121 @@ export function boundSource(
   prefixRows = BATCH_ROWS,
   caches?: QueryRoots,
 ): MaybePromise<ReadBound> {
+  signal.throwIfAborted();
+  const directoryCache = directoryCacheFor(view.pages);
+  const single = source.singleValueBound === true;
+  if (single && source.columns.length !== 1)
+    throw new TypeError("Single-value sizing needs one column");
+  let floatColsMask = 0;
+  for (let c = 0; c < source.types.length && c < 31; c++) {
+    if (source.types[c]?.kind === "float64") floatColsMask |= 1 << c;
+  }
+  const allFloatMask =
+    source.rows === null && source.segments === undefined && !source.selectedRow
+      ? floatColsMask
+      : 0;
+  const typesKey = source.types.map((t) => t.kind).join(",");
+  const cacheEligibleBase =
+    directoryCache !== undefined &&
+    !single &&
+    source.segments === undefined &&
+    !source.selectedRow &&
+    source.locators === undefined &&
+    source.domainColumn === undefined;
+  let preloadedTable: ReturnType<Snapshot["table"]> | undefined;
+  if (cacheEligibleBase) {
+    preloadedTable = view.table(source.tableId, { budget: NO_ALLOCATION });
+    if (!(preloadedTable instanceof Promise)) {
+      const table = preloadedTable;
+      const fullColumns =
+        source.columns.length === table.columns.length &&
+        source.columns.every((id, k) => id === table.columns[k]?.id);
+      const retain = !(source.retain === false && fullColumns);
+      if (retain) {
+        const windowBytes = fullColumns ? source.windowBytes : 0;
+        const lazy = table as {
+          readonly segmentAt?: (index: number) => (typeof table.segments)[number] | undefined;
+          readonly segmentCount?: number;
+        };
+        const visits = lazy.segmentCount ?? table.segments.length;
+        const groupBounds = groupBoundCacheFor(view.pages);
+        const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+        const columnsKey = source.columns.join(",");
+        const batchRowsKey = source.batchRows ?? 0;
+        let maximum = 0;
+        let io = 0;
+        let largestValue = 0;
+        let valueBytes = 0;
+        let safeFloatMask = allFloatMask;
+        let totalRows = 0;
+        let remaining = source.rows;
+        let allHit = true;
+        for (let at = 0; at < visits; at++) {
+          if (remaining === 0) break;
+          const segment = lazy.segmentAt === undefined ? table.segments[at] : lazy.segmentAt(at);
+          if (segment === undefined || segment.rowCount === 0) continue;
+          const live = segment.liveRowCount;
+          const rows =
+            live === segment.rowCount
+              ? Math.min(segment.rowCount, remaining ?? segment.rowCount)
+              : segment.rowCount;
+          if (remaining !== null)
+            remaining = live === undefined ? null : Math.max(0, remaining - live);
+          if (segment.kind !== "group") {
+            allHit = false;
+            break;
+          }
+          const bitmapBytes = segment.group.deletions?.length ?? 0;
+          const key = groupBoundKey(
+            source.tableId,
+            segment.group.root,
+            rows,
+            windowBytes,
+            target,
+            batchRowsKey,
+            single,
+            bitmapBytes,
+            columnsKey,
+            typesKey,
+          );
+          const hit = groupBounds.get(key);
+          if (
+            hit === undefined ||
+            hit.minSizingCap > availableRoom ||
+            hit.minSizingCap > governor.capBytes ||
+            view.pages.peek(segment.group.root) === null
+          ) {
+            allHit = false;
+            break;
+          }
+          if (hit.maxBytes > maximum) maximum = hit.maxBytes;
+          if (hit.io > io) io = hit.io;
+          if (hit.largestValue > largestValue) largestValue = hit.largestValue;
+          if (hit.valueBytes > valueBytes) valueBytes = hit.valueBytes;
+          safeFloatMask &= hit.safeFloatMask;
+          totalRows += hit.rowCount;
+        }
+        if (allHit) {
+          if (totalRows > SAFE_FLOAT_MAX_ROWS) safeFloatMask = 0;
+          return {
+            ...(source.batchRows === undefined ? {} : { batchRows: source.batchRows }),
+            bytes: maximum,
+            io,
+            progress: Math.max(65536, 4 * largestValue),
+            valueBytes,
+            windowBytes,
+            targetBytes: target,
+            ...(safeFloatMask !== 0 ? { safeFloatMask } : {}),
+          };
+        }
+      }
+    }
+  }
   return trackSizing(signal, run(size()));
   function* size(): ReadJob<ReadBound> {
-    const directoryCache = directoryCacheFor(view.pages);
-    const table = yield* readValue(view.table(source.tableId, { budget: NO_ALLOCATION }));
+    const table = yield* readValue(
+      preloadedTable ?? view.table(source.tableId, { budget: NO_ALLOCATION }),
+    );
     const certificate = new Int32DomainCertificate(
       source.domainColumn,
       table.liveRowCount,
@@ -265,6 +432,10 @@ export function boundSource(
       source.columns.every((id, k) => id === table.columns[k]?.id);
     const windowBytes = fullColumns ? source.windowBytes : 0;
     const retention = source.retain === false && fullColumns ? { retain: false } : {};
+    const cacheEligible = cacheEligibleBase && retention.retain !== false;
+    const groupBounds = cacheEligible ? groupBoundCacheFor(view.pages) : null;
+    const columnsKey = cacheEligible ? source.columns.join(",") : "";
+    const batchRowsKey = source.batchRows ?? 0;
     const sizingPages: SpaceReader =
       retention.retain === false
         ? {
@@ -287,10 +458,9 @@ export function boundSource(
       io = 0,
       largestValue = 0,
       valueBytes = 0,
+      safeFloatMask = allFloatMask,
+      totalRows = 0,
       remaining = source.rows;
-    const single = source.singleValueBound === true;
-    if (single && source.columns.length !== 1)
-      throw new TypeError("Single-value sizing needs one column");
     // Only the segments the source lists, when it lists them (a key read's, in ascending order):
     // the others are never touched, so a view that builds its segment wrappers on demand (a point
     // read's recipe, write/view.ts `prepareRead`) builds none for them (#82 round 3: every key read
@@ -317,6 +487,7 @@ export function boundSource(
         : undefined;
     const visits =
       listed === undefined ? (lazy.segmentCount ?? table.segments.length) : listed.length;
+    let unretainedMemory = false;
     for (let at = 0; at < visits; at++) {
       signal.throwIfAborted();
       if (remaining === 0) break;
@@ -334,6 +505,7 @@ export function boundSource(
           : segment.rowCount;
       if (remaining !== null) remaining = live === undefined ? null : Math.max(0, remaining - live);
       if (segment.kind === "memory") {
+        safeFloatMask = 0;
         if (segment.liveRowCount !== 0) certificate.unknown();
         if (segment.readHint !== undefined && source.columns.length > 0) {
           let capacity = Math.min(governor.capBytes, 65536);
@@ -450,6 +622,7 @@ export function boundSource(
               grant.close();
             }
             if (!retry) {
+              if (source.locators === undefined && resident > 0) unretainedMemory = true;
               // B5's union of all measured prefixes bounds a short complete source,
               // including shifted starts. A LIMIT covering only part of the physical
               // source cannot certify that union: retain the byte-target floor there.
@@ -515,6 +688,41 @@ export function boundSource(
         if (pause) yield pause;
         continue;
       }
+      const segBitmapBytes = segment.group.deletions?.length ?? 0;
+      const segCacheKey =
+        groupBounds !== null
+          ? groupBoundKey(
+              source.tableId,
+              segment.group.root,
+              rows,
+              windowBytes,
+              target,
+              batchRowsKey,
+              single,
+              segBitmapBytes,
+              columnsKey,
+              typesKey,
+            )
+          : null;
+      if (segCacheKey !== null && groupBounds !== null) {
+        const hit = groupBounds.get(segCacheKey);
+        const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+        if (
+          hit !== undefined &&
+          hit.minSizingCap <= availableRoom &&
+          hit.minSizingCap <= governor.capBytes &&
+          view.pages.peek(segment.group.root) !== null
+        ) {
+          if (hit.maxBytes > maximum) maximum = hit.maxBytes;
+          if (hit.io > io) io = hit.io;
+          if (hit.largestValue > largestValue) largestValue = hit.largestValue;
+          if (hit.valueBytes > valueBytes) valueBytes = hit.valueBytes;
+          safeFloatMask &= hit.safeFloatMask;
+          totalRows += hit.rowCount;
+          continue;
+        }
+      }
+      let segSafeFloatMask: number;
       let capacity = Math.min(
         governor.capBytes,
         Math.max(65536, parseCharge(segment.group.root.length) + segment.group.root.length),
@@ -546,15 +754,20 @@ export function boundSource(
           (yield* readValue(scratchMinimum(governor, "read-step/sizing", capacity, signal)));
         const budget = new SizingBudget(grant, immediate === null ? capacity : preferred);
         const readers: ChunkReader[] = [];
-        const bitmapBytes = segment.group.deletions?.length ?? 0;
+        const bitmapBytes = segBitmapBytes;
         let root: import("../format/reachable.js").Held<ScanRootFacts> | null = null;
         let retry = false,
           required = capacity;
+        let segMax = 0,
+          segIo: number,
+          segLargestValue = 0,
+          segValueBytes = 0;
+        segSafeFloatMask = 0;
         try {
-          io = Math.max(io, Math.min(MAX_READ_BYTES, segment.group.root.length));
-          // The scan reads this group's deletion bitmap through its own budget (write/view.ts
-          // deletions()): its bytes belong to the same bound as the group's other reads.
-          io = Math.max(io, Math.min(MAX_READ_BYTES, bitmapBytes));
+          const rootIo = Math.min(MAX_READ_BYTES, segment.group.root.length);
+          const delIo = Math.min(MAX_READ_BYTES, bitmapBytes);
+          segIo = Math.max(rootIo, delIo);
+          io = Math.max(io, segIo);
           root = yield* readValue(
             retention.retain === false || caches === undefined
               ? metadata.groupRoot(segment.group.root, budget)
@@ -573,6 +786,25 @@ export function boundSource(
           };
           if (source.domainColumn !== undefined && segment.liveRowCount !== 0)
             certificate.stored(segment.rowCount, findChunk(source.domainColumn, 0));
+          if (floatColsMask !== 0) {
+            for (let c = 0; c < source.columns.length && c < 31; c++) {
+              if ((floatColsMask & (1 << c)) === 0) continue;
+              const colId = source.columns[c];
+              if (colId === undefined) continue;
+              const ch = findChunk(colId, c);
+              if (ch?.type.kind !== "float64") continue;
+              const stats = ch.statistics;
+              if (
+                stats.nullCount === segment.rowCount ||
+                (typeof stats.min === "number" &&
+                  typeof stats.max === "number" &&
+                  Math.abs(stats.min) <= SAFE_FLOAT_MAX_ABS &&
+                  Math.abs(stats.max) <= SAFE_FLOAT_MAX_ABS)
+              ) {
+                segSafeFloatMask |= 1 << c;
+              }
+            }
+          }
           let stored = 0;
           if (!source.selectedRow && windowBytes !== 0) {
             for (let c = 0; c < source.columns.length; c++) {
@@ -605,7 +837,12 @@ export function boundSource(
             encodedBytes = new Float64Array(windows);
           let directories = parseCharge(segment.group.root.length),
             dictionaries = 0,
-            largestOpen = segment.group.root.length;
+            largestOpen = segment.group.root.length,
+            groupSummaryBytes = 0,
+            groupSummaryIo = 0;
+          const canSummarizeGroup =
+            (segment.group.deletions === null || segment.group.deletions === undefined) &&
+            (segment.liveRowCount === undefined || segment.liveRowCount === segment.rowCount);
           // Encoded reads and parsed holders stay within this admitted sizing attempt.
           // On release, only the owner cache may fund idle retention. Peeked pages are
           // charged to `budget` by `ChunkReader.#loadCached` before installation, so
@@ -637,6 +874,10 @@ export function boundSource(
                 throw new TypeError("read bound column");
               const chunk = findChunk(column, c);
               if (!chunk) continue;
+              if (canSummarizeGroup && chunk.aggregateSummary !== null) {
+                groupSummaryBytes += groupAggregateMinimum(chunk);
+                groupSummaryIo += chunk.aggregateSummary.length;
+              }
               const isVarlenKind =
                 type.kind === "text" ||
                 type.kind === "bytes" ||
@@ -718,13 +959,18 @@ export function boundSource(
                           try {
                             directories += dirSize;
                             largestOpen = Math.max(largestOpen, chunk.directory.length);
-                            io = Math.max(io, Math.min(MAX_READ_BYTES, chunk.directory.length));
+                            const dirIo = Math.min(MAX_READ_BYTES, chunk.directory.length);
+                            segIo = Math.max(segIo, dirIo);
+                            io = Math.max(io, dirIo);
                             if (dictionary !== null) {
                               const dictionaryBytes =
                                 2 * dictionary.length + 4 * dictionary.rowCount + 1024;
                               dictionaries += dictionaryBytes;
+                              segValueBytes = Math.max(segValueBytes, dictionaryBytes);
                               valueBytes = Math.max(valueBytes, dictionaryBytes);
-                              io = Math.max(io, Math.min(MAX_READ_BYTES, dictionary.length));
+                              const dictIo = Math.min(MAX_READ_BYTES, dictionary.length);
+                              segIo = Math.max(segIo, dictIo);
+                              io = Math.max(io, dictIo);
                             }
                             let selectedHeld = 0,
                               selectedEncoded = 0;
@@ -739,7 +985,10 @@ export function boundSource(
                               if (page === undefined || page.firstRow >= rows) break;
                               const encoded = page.length;
                               const lane = isWide64 ? 8 * page.rowCount : 0;
-                              io = Math.max(io, Math.min(MAX_READ_BYTES, encoded));
+                              const pageIo = Math.min(MAX_READ_BYTES, encoded);
+                              segIo = Math.max(segIo, pageIo);
+                              io = Math.max(io, pageIo);
+                              segValueBytes = Math.max(segValueBytes, encoded);
                               valueBytes = Math.max(valueBytes, encoded);
                               if (source.selectedRow) {
                                 selectedHeld = Math.max(
@@ -800,7 +1049,9 @@ export function boundSource(
               readers.push(reader);
               directories += budget.allocated - before;
               largestOpen = Math.max(largestOpen, chunk.directory.length);
-              io = Math.max(io, Math.min(MAX_READ_BYTES, chunk.directory.length));
+              const slowDirIo = Math.min(MAX_READ_BYTES, chunk.directory.length);
+              segIo = Math.max(segIo, slowDirIo);
+              io = Math.max(io, slowDirIo);
               const dictionary = reader.directory.dictionary;
               if (dictionary) {
                 const beforeDictionary = budget.allocated;
@@ -814,22 +1065,26 @@ export function boundSource(
                 dictionaries += dictionaryBytes;
                 if (single && decoded?.data.layout === "varlen") {
                   for (let row = 0; row < decoded.length; row++) {
-                    valueBytes = Math.max(
-                      valueBytes,
-                      (decoded.data.offsets[row + 1] ?? 0) - (decoded.data.offsets[row] ?? 0),
-                    );
+                    const rowLen =
+                      (decoded.data.offsets[row + 1] ?? 0) - (decoded.data.offsets[row] ?? 0);
+                    segValueBytes = Math.max(segValueBytes, rowLen);
+                    valueBytes = Math.max(valueBytes, rowLen);
                     if ((row & 1023) === 0) {
                       const pause = pauseIfDue(task);
                       if (pause) yield pause;
                     }
                   }
-                } else
-                  valueBytes = Math.max(
-                    valueBytes,
+                } else {
+                  const dictVal = Math.max(
                     dictionaryBytes,
                     decoded?.data.layout === "varlen" ? decoded.data.bytes.byteLength : 0,
                   );
-                io = Math.max(io, Math.min(MAX_READ_BYTES, dictionary.length));
+                  segValueBytes = Math.max(segValueBytes, dictVal);
+                  valueBytes = Math.max(valueBytes, dictVal);
+                }
+                const slowDictIo = Math.min(MAX_READ_BYTES, dictionary.length);
+                segIo = Math.max(segIo, slowDictIo);
+                io = Math.max(io, slowDictIo);
               }
               let selectedHeld = 0,
                 selectedEncoded = 0,
@@ -855,7 +1110,9 @@ export function boundSource(
                     : 0;
                 const first = Math.floor(page.firstRow / span),
                   last = Math.floor((Math.min(rows, page.firstRow + page.rowCount) - 1) / span);
-                io = Math.max(io, Math.min(MAX_READ_BYTES, encoded));
+                const slowPageIo = Math.min(MAX_READ_BYTES, encoded);
+                segIo = Math.max(segIo, slowPageIo);
+                io = Math.max(io, slowPageIo);
                 if (page.largeRegion || page.encoding & PageEncoding.gzip || singleVarlen) {
                   const beforePage = budget.allocated;
                   yield* readValue(reader.load([pageIndex]));
@@ -866,16 +1123,21 @@ export function boundSource(
                       // Every code on a validated dictionary page indexes the already-measured
                       // dictionary, so only non-dictionary pages need per-row width inspection.
                       if (dictionary === null || (page.encoding & PageEncoding.dictionary) === 0) {
-                        valueBytes = Math.max(
-                          valueBytes,
-                          reader.maxVarlenRowBytes(pageIndex, page.firstRow, stop),
-                        );
+                        const rowMax = reader.maxVarlenRowBytes(pageIndex, page.firstRow, stop);
+                        segValueBytes = Math.max(segValueBytes, rowMax);
+                        valueBytes = Math.max(valueBytes, rowMax);
                       }
-                    } else
-                      valueBytes = Math.max(valueBytes, reader.varlenBytes(page.firstRow, stop));
+                    } else {
+                      const vb = reader.varlenBytes(page.firstRow, stop);
+                      segValueBytes = Math.max(segValueBytes, vb);
+                      valueBytes = Math.max(valueBytes, vb);
+                    }
                   }
                 }
-                if (!page.largeRegion && !singleVarlen) valueBytes = Math.max(valueBytes, raw);
+                if (!page.largeRegion && !singleVarlen) {
+                  segValueBytes = Math.max(segValueBytes, raw);
+                  valueBytes = Math.max(valueBytes, raw);
+                }
                 for (let w = first; w <= last; w++) {
                   if (source.selectedRow) {
                     selectedHeld = Math.max(selectedHeld, encoded + raw + lane + 1024);
@@ -903,17 +1165,25 @@ export function boundSource(
                     } else large = reader.largeValueBytes(from, to);
                     if (source.selectedRow) selectedValues = Math.max(selectedValues, large);
                     else values[w] = (values[w] ?? 0) + large;
+                    segLargestValue = Math.max(segLargestValue, large);
                     largestValue = Math.max(largestValue, large);
                     if (single) {
                       for (let row = from; row < to; row++) {
-                        valueBytes = Math.max(valueBytes, reader.largeValueBytes(row, row + 1));
+                        const lv = reader.largeValueBytes(row, row + 1);
+                        segValueBytes = Math.max(segValueBytes, lv);
+                        valueBytes = Math.max(valueBytes, lv);
                         if ((row & 1023) === 0) {
                           const pause = pauseIfDue(task);
                           if (pause) yield pause;
                         }
                       }
-                    } else valueBytes = Math.max(valueBytes, large);
-                    io = Math.max(io, Math.min(MAX_READ_BYTES, large));
+                    } else {
+                      segValueBytes = Math.max(segValueBytes, large);
+                      valueBytes = Math.max(valueBytes, large);
+                    }
+                    const largeIo = Math.min(MAX_READ_BYTES, large);
+                    segIo = Math.max(segIo, largeIo);
+                    io = Math.max(io, largeIo);
                   }
                 }
                 reader.release([pageIndex]);
@@ -948,21 +1218,54 @@ export function boundSource(
             );
             const output = 2 * fixed + (variableOutput ? target : 0);
             for (let w = 0; w < windows; w++) {
-              largestValue = Math.max(largestValue, values[w] ?? 0);
-              io = Math.max(io, Math.min(MAX_READ_BYTES, (encodedBytes[w] ?? 0) + dictionaries));
-              maximum = Math.max(
-                maximum,
+              const v = values[w] ?? 0;
+              segLargestValue = Math.max(segLargestValue, v);
+              largestValue = Math.max(largestValue, v);
+              const wIo = Math.min(MAX_READ_BYTES, (encodedBytes[w] ?? 0) + dictionaries);
+              segIo = Math.max(segIo, wIo);
+              io = Math.max(io, wIo);
+              const wMax =
                 directories +
-                  dictionaries +
-                  largestOpen +
-                  (held[w] ?? 0) +
-                  4 * (values[w] ?? 0) +
-                  output +
-                  bitmapBytes,
-              );
+                dictionaries +
+                largestOpen +
+                (held[w] ?? 0) +
+                4 * v +
+                output +
+                bitmapBytes;
+              segMax = Math.max(segMax, wMax);
+              maximum = Math.max(maximum, wMax);
+            }
+            if (groupSummaryBytes > 0) {
+              // Ensure deletion-free stored groups with MAGS1 summaries have enough TableScan
+              // memory and ReadStep I/O credit to read all column summary blobs in one coalesced batch.
+              const summaryNeed =
+                parseCharge(segment.group.root.length) +
+                segment.group.root.length +
+                groupSummaryBytes +
+                4096;
+              segMax = Math.max(segMax, summaryNeed);
+              maximum = Math.max(maximum, summaryNeed);
+              const summaryIo = Math.min(MAX_READ_BYTES, groupSummaryIo);
+              segIo = Math.max(segIo, summaryIo);
+              io = Math.max(io, summaryIo);
             }
           } finally {
             budget.free(arrayBytes);
+          }
+          if (segCacheKey !== null && groupBounds !== null) {
+            if (groupBounds.size >= MAX_CACHED_GROUP_BOUNDS) {
+              const firstKey = groupBounds.keys().next().value;
+              if (firstKey !== undefined) groupBounds.delete(firstKey);
+            }
+            groupBounds.set(segCacheKey, {
+              maxBytes: segMax,
+              io: segIo,
+              largestValue: segLargestValue,
+              valueBytes: segValueBytes,
+              minSizingCap: Math.max(capacity, budget.required),
+              safeFloatMask: segSafeFloatMask,
+              rowCount: segment.rowCount,
+            });
           }
         } catch (error) {
           if (!(
@@ -978,7 +1281,11 @@ export function boundSource(
           root?.release();
           grant.close();
         }
-        if (!retry) break;
+        if (!retry) {
+          safeFloatMask &= segSafeFloatMask;
+          totalRows += segment.rowCount;
+          break;
+        }
         if (capacity === governor.capBytes)
           throw new MemoryAdmissionError(
             "read-step/sizing",
@@ -989,6 +1296,7 @@ export function boundSource(
       }
     }
     const domain = certificate.result();
+    if (totalRows > SAFE_FLOAT_MAX_ROWS) safeFloatMask = 0;
     return {
       ...(source.batchRows === undefined ? {} : { batchRows: source.batchRows }),
       bytes: maximum,
@@ -996,9 +1304,12 @@ export function boundSource(
       progress: Math.max(65536, 4 * largestValue),
       valueBytes,
       windowBytes,
+      targetBytes: target,
       ...retention,
       ...(domain === undefined ? {} : { domain }),
+      ...(safeFloatMask !== 0 ? { safeFloatMask } : {}),
       ...(source.selectedRow === true ? { stepCovered: true as const } : {}),
+      ...(unretainedMemory ? { unretainedMemory: true as const } : {}),
     };
   }
 }

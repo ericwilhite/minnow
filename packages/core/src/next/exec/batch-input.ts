@@ -71,7 +71,7 @@ import { flatOf, OutputArena } from "./kernels/vectors.js";
 
 const UNCONSTRAINED_NUMERIC: PhysicalType = { kind: "decimal", precision: null, scale: null };
 const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
-const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 const utf8Encoder = new TextEncoder();
 
 const TIME_PATTERN = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/u;
@@ -816,7 +816,7 @@ function columnStringAt(col: BatchInputColumn, row: number, colIndex: number): s
     }
     throw new ParameterBindError(`string value expected`, colIndex, "22023");
   }
-  throw new ParameterBindError(`incompatible input column kind ${col.kind}`, colIndex, "22023");
+  throw new ParameterBindError(`string value expected`, colIndex, "22023");
 }
 
 function columnValueAt(col: BatchInputColumn, row: number): ParameterValue {
@@ -831,6 +831,8 @@ function columnValueAt(col: BatchInputColumn, row: number): ParameterValue {
       return col.values[row] ?? 0;
     case "i64":
       return col.values[row] ?? 0n;
+    case "date_ms":
+      return new Date(col.values[row] ?? 0);
     case "utf8": {
       const start = col.offsets[row] ?? 0;
       const end = col.offsets[row + 1] ?? 0;
@@ -963,23 +965,68 @@ export class BatchInputSource implements BatchSource {
     const maxRows = Math.min(BATCH_ROWS, totalRows - start);
 
     // Choose a byte-bounded row count for this batch.
+    // Pre-accumulate fixed-width column bounds once per batch so typed numeric/bool/temporal
+    // columns do not dispatch estimateCellBytes per cell in the inner loop.
+    let fixedRowBytes = 16;
+    const varCols: Array<{ readonly type: PhysicalType; readonly col: BatchInputColumn }> = [];
+    for (let c = 0; c < width; c++) {
+      const type = this.#types[c];
+      const col = this.#input.columns[c];
+      if (type === undefined || col === undefined)
+        throw new TypeError("Missing batch input column");
+      switch (type.kind) {
+        case "bool":
+          fixedRowBytes += col.kind !== "values" && col.validity === null ? 2 : 8;
+          break;
+        case "int32":
+        case "float32":
+        case "date":
+          fixedRowBytes += 8;
+          break;
+        case "int64":
+        case "float64":
+        case "time":
+        case "timestamp":
+          fixedRowBytes += 12;
+          break;
+        case "uuid":
+        case "interval":
+          fixedRowBytes += 20;
+          break;
+        default:
+          varCols.push({ type, col });
+          break;
+      }
+    }
+
     let count = 0;
     let estimated = 0;
-    for (let r = 0; r < maxRows; r++) {
-      let rowBytes = 16;
-      for (let c = 0; c < width; c++) {
-        const type = this.#types[c];
-        const col = this.#input.columns[c];
-        if (type === undefined || col === undefined)
-          throw new TypeError("Missing batch input column");
-        rowBytes += estimateCellBytes(type, col, start + r);
-      }
-      if (count > 0 && estimated + rowBytes > targetBytes) break;
-      estimated += rowBytes;
-      count++;
-      if ((r & 63) === 63) {
-        this.#signal.throwIfAborted();
-        if (slice.due()) await runSliced(yieldOnce(), slice, () => this.#signal.throwIfAborted());
+    if (varCols.length === 0) {
+      count = Math.max(1, Math.min(maxRows, Math.floor(targetBytes / fixedRowBytes)));
+      estimated = count * fixedRowBytes;
+    } else {
+      const varLen = varCols.length;
+      for (let r = 0; r < maxRows; r++) {
+        let rowBytes = fixedRowBytes;
+        const rowIndex = start + r;
+        for (let i = 0; i < varLen; i++) {
+          const entry = varCols[i];
+          if (entry === undefined) continue;
+          const col = entry.col;
+          const type = entry.type;
+          if (col.kind === "utf8" && (type.kind === "text" || type.kind === "enum")) {
+            rowBytes += 12 + ((col.offsets[rowIndex + 1] ?? 0) - (col.offsets[rowIndex] ?? 0));
+          } else {
+            rowBytes += estimateCellBytes(type, col, rowIndex);
+          }
+        }
+        if (count > 0 && estimated + rowBytes > targetBytes) break;
+        estimated += rowBytes;
+        count++;
+        if ((r & 63) === 63) {
+          this.#signal.throwIfAborted();
+          if (slice.due()) await runSliced(yieldOnce(), slice, () => this.#signal.throwIfAborted());
+        }
       }
     }
 
@@ -1069,9 +1116,15 @@ export class BatchInputSource implements BatchSource {
         await this.#requireCharge(count);
         const values = new Uint8Array(count);
         if (col.kind === "bool") {
-          for (let i = 0; i < count; i++) {
-            if (!validAt(i)) continue;
-            values[i] = (col.values[start + i] ?? 0) !== 0 ? 1 : 0;
+          if (validity === null) {
+            for (let i = 0; i < count; i++) {
+              values[i] = (col.values[start + i] ?? 0) !== 0 ? 1 : 0;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              if (!validAt(i)) continue;
+              values[i] = (col.values[start + i] ?? 0) !== 0 ? 1 : 0;
+            }
           }
         } else if (col.kind === "values") {
           for (let i = 0; i < count; i++) {
@@ -1082,7 +1135,7 @@ export class BatchInputSource implements BatchSource {
             values[i] = v ? 1 : 0;
           }
         } else {
-          throw new ParameterBindError(`bool value expected (got ${col.kind})`, colIndex, "22023");
+          throw new ParameterBindError("bool value expected", colIndex, "22023");
         }
         return { form: "flat", type, length: count, validity, data: { layout: "bool", values } };
       }
@@ -1171,11 +1224,27 @@ export class BatchInputSource implements BatchSource {
       case "float32": {
         await this.#requireCharge(count * 4);
         const values = new Float32Array(count);
-        for (let i = 0; i < count; i++) {
-          if (!validAt(i)) continue;
-          const v = columnValueAt(col, start + i);
-          if (v === null) continue;
-          values[i] = parseFloatValue(type, v, colIndex);
+        if (col.kind === "i32") {
+          for (let i = 0; i < count; i++) {
+            if (!validAt(i)) continue;
+            const v = col.values[start + i] ?? 0;
+            const rounded = Math.fround(v);
+            values[i] = rounded === v ? rounded : parseFloatValue(type, v, colIndex);
+          }
+        } else if (col.kind === "f64") {
+          for (let i = 0; i < count; i++) {
+            if (!validAt(i)) continue;
+            const v = col.values[start + i] ?? 0;
+            const rounded = Math.fround(v);
+            values[i] = rounded === v ? rounded : parseFloatValue(type, v, colIndex);
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            if (!validAt(i)) continue;
+            const v = columnValueAt(col, start + i);
+            if (v === null) continue;
+            values[i] = parseFloatValue(type, v, colIndex);
+          }
         }
         return { form: "flat", type, length: count, validity, data: { layout: "f32", values } };
       }
@@ -1223,6 +1292,55 @@ export class BatchInputSource implements BatchSource {
 
       case "timestamp": {
         await this.#requireCharge(count * 8);
+        if (col.kind === "date_ms") {
+          // Fast zero-BigInt path for finite Date epochs within safe microsecond range (~1716..2223).
+          const src = col.values;
+          const safe = new Float64Array(count);
+          let allSafe = true;
+          /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+          if (validity === null) {
+            for (let i = 0; i < count; i++) {
+              const ms = src[start + i] as number;
+              if (!(ms >= -8_000_000_000_000 && ms <= 8_000_000_000_000)) {
+                allSafe = false;
+                break;
+              }
+              safe[i] = (ms - 946_684_800_000) * 1000;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              if (!validAt(i)) continue;
+              const ms = src[start + i] as number;
+              if (!(ms >= -8_000_000_000_000 && ms <= 8_000_000_000_000)) {
+                allSafe = false;
+                break;
+              }
+              safe[i] = (ms - 946_684_800_000) * 1000;
+            }
+          }
+          /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+          if (allSafe) {
+            return {
+              form: "flat",
+              type,
+              length: count,
+              validity,
+              data: { layout: "int64", values: { repr: "safe", values: safe } },
+            };
+          }
+          const values = new BigInt64Array(count);
+          for (let i = 0; i < count; i++) {
+            if (!validAt(i)) continue;
+            values[i] = parseTimestampValue(new Date(src[start + i] ?? 0), type.zoned, colIndex);
+          }
+          return {
+            form: "flat",
+            type,
+            length: count,
+            validity,
+            data: { layout: "int64", values: { repr: "int64", values } },
+          };
+        }
         const values = new BigInt64Array(count);
         for (let i = 0; i < count; i++) {
           if (!validAt(i)) continue;
@@ -1316,6 +1434,20 @@ export class BatchInputSource implements BatchSource {
       await this.#requireCharge((count + 1) * 4 + totalBytes);
       const offsets = new Int32Array(count + 1);
       const bytes = new Uint8Array(totalBytes);
+      if (validity === null) {
+        checkUtf8NoNul(col.bytes, baseOffset, endOffset, colIndex);
+        if (totalBytes > 0) bytes.set(col.bytes.subarray(baseOffset, endOffset), 0);
+        for (let i = 0; i <= count; i++) {
+          offsets[i] = (col.offsets[start + i] ?? baseOffset) - baseOffset;
+        }
+        return {
+          form: "flat",
+          type,
+          length: count,
+          validity,
+          data: { layout: "varlen", bytes, offsets },
+        };
+      }
       let cursor = 0;
       for (let i = 0; i < count; i++) {
         offsets[i] = cursor;

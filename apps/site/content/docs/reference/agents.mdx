@@ -16,11 +16,11 @@ Every page on this site is also published as plain Markdown so coding agents and
 Paste this block into your repository's `AGENTS.md` or cursor/assistant rules so AI tools write idiomatic Minnow 1.0 code on the first try:
 
 ```md
-# MinnowDB 1.0 Beta Rules (`1.0.0-beta.1`)
+# MinnowDB 1.0 Beta Rules (`1.0.0-beta.2`)
 
 ## Version, Install & Storage Policy
 
-- Minnow 1.0 is currently in beta (`1.0.0-beta.1`). Install packages with the `@beta` dist-tag: `npm install @minnowdb/core@beta` (and `@minnowdb/kysely@beta`, `@minnowdb/react@beta`, `@minnowdb/devtools@beta`, `@minnowdb/export@beta`). npm `latest` remains on `0.x` until `1.0.0` GA.
+- Minnow 1.0 is currently in beta (`1.0.0-beta.2`). Install packages with the `@beta` dist-tag: `npm install @minnowdb/core@beta` (and `@minnowdb/kysely@beta`, `@minnowdb/react@beta`, `@minnowdb/devtools@beta`, `@minnowdb/export@beta`). npm `latest` remains on `0.x` until `1.0.0` GA.
 - Opening a 0.x database name with 1.0 refuses immediately with `LegacyDataError` (`MINNOW_LEGACY_DATA`) without mutating the 0.x store. During the 1.0 beta, the stored format may still change between beta builds; automatic on-open upgrades lock in starting with `1.0.0` GA.
 
 ## Environment & Setup
@@ -51,7 +51,7 @@ Paste this block into your repository's `AGENTS.md` or cursor/assistant rules so
 
 ## Memory, Live Queries, Snapshots & Companion Packages
 
-- One `memoryLimitBytes` cap (128 MiB default) governs the engine; large sorts, joins, aggregates, and windows spill to disk automatically. Pass `{ signal: AbortSignal }` to cancel long queries (rejects with `CancelledError`, SQLSTATE `57014`).
+- One `memoryLimitBytes` cap (256 MiB default) governs the engine; large sorts, joins, aggregates, and windows spill to disk automatically. Pass `{ signal: AbortSignal }` to cancel long queries (rejects with `CancelledError`, SQLSTATE `57014`).
 - Live queries: `const store = db.liveQuery(sql, params, { key: "col_name" })` (`key` is a column property name, not a callback) or `createKyselyLiveQueries({ driver: db, db: kysely })` (`live(q)`, `live.changes(q, { key })`, `live.window(q, { key, limit, offset })`). Pass stores to `useLiveQuery`, `useSuspenseLiveQuery`, or `useLiveSelector(store, { select, isEqual? })` from `@minnowdb/react`. Always call `store.close()` when unmounting non-deduped dynamic subscriptions; when `dedupe: true` or `idleTimeoutMs` is set on `createKyselyLiveQueries`, unsubscribe on unmount instead and let `idleTimeoutMs` or `live.close()` own teardown (calling `store.close()` closes the shared store for all active subscribers).
 - Streaming exports: `streamCsv` and `streamNdjson` from `@minnowdb/export`.
 - Devtools: `mountMinnowDevtools(db, { mode: "launcher" | "inline", defaultOpen, theme })` (cleanup with `devtools.destroy()`) or `defineMinnowDevtools()` for `<minnow-devtools>`.

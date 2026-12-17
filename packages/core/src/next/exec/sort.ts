@@ -92,6 +92,7 @@ import { Charge, Pool, SpillIo } from "./spill-pool.js";
 
 type MaybePromise<T> = T | Promise<T>;
 
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 const BYTES: PhysicalType = { kind: "bytes" };
 const INT: PhysicalType = { kind: "int32", bits: 32 };
 const BIGINT: PhysicalType = { kind: "int64" };
@@ -607,11 +608,16 @@ class Sorter {
   }
 
   #newStore(): ColumnStore {
-    return new ColumnStore(
-      this.storeTypes,
-      this.charge,
-      this.context.chunkRows === undefined ? undefined : { chunkRows: this.context.chunkRows },
-    );
+    if (this.context.chunkRows !== undefined) {
+      return new ColumnStore(this.storeTypes, this.charge, { chunkRows: this.context.chunkRows });
+    }
+    const keep = this.spec.keep;
+    if (keep !== null && keep > 0 && keep <= 256 && this.spec.partition === 0) {
+      let rows = 32;
+      while (rows < keep * 2 && rows < BATCH_ROWS) rows <<= 1;
+      return new ColumnStore(this.storeTypes, this.charge, { chunkRows: rows, varlenBytes: 512 });
+    }
+    return new ColumnStore(this.storeTypes, this.charge);
   }
 
   get keyColumn(): number {
@@ -1876,7 +1882,6 @@ class Sorter {
     const store = this.store;
     const n = store.rows;
     const ranks: Array<Int32Array | null> = [];
-    const decoder = new TextDecoder();
     for (let k = 0; k < this.spec.keys.length; k++) {
       const set = this.#sets[k];
       const key = this.spec.keys[k];
@@ -1888,7 +1893,7 @@ class Sorter {
       try {
         const strings: string[] = [];
         for (let id = 0; id < set.size; id++) {
-          const value = decoder.decode(set.bytes(id));
+          const value = UTF8_DECODER.decode(set.bytes(id));
           const bytes = stringBytes(value);
           if (!this.charge.allocate(bytes)) return null;
           charged += bytes;
@@ -2556,10 +2561,28 @@ class Emitter {
     readonly downstream: Operator,
     withRowNumber: boolean,
   ) {
-    this.out = new ColumnStore(sorter.spec.types, sorter.pool, {
+    let outOptions: { targetBytes: number; chunkRows?: number; varlenBytes?: number } = {
       targetBytes: BATCH_TARGET_BYTES,
-      ...(sorter.context.chunkRows === undefined ? {} : { chunkRows: sorter.context.chunkRows }),
-    });
+    };
+    if (sorter.context.chunkRows !== undefined) {
+      outOptions = { targetBytes: BATCH_TARGET_BYTES, chunkRows: sorter.context.chunkRows };
+    } else if (
+      sorter.spec.keep !== null &&
+      sorter.spec.keep > 0 &&
+      sorter.spec.keep < BATCH_ROWS &&
+      sorter.spec.partition === 0
+    ) {
+      // Size the output store from the statically known keep bound (LIMIT + OFFSET), never from
+      // `sorter.store.rows` which is still 0 when `Emitter` is constructed before input arrives.
+      let chunkRows = 16;
+      while (chunkRows < sorter.spec.keep && chunkRows < BATCH_ROWS) chunkRows <<= 1;
+      outOptions = {
+        targetBytes: BATCH_TARGET_BYTES,
+        chunkRows,
+        varlenBytes: chunkRows <= 64 ? 256 : chunkRows <= 512 ? 2048 : 16_384,
+      };
+    }
+    this.out = new ColumnStore(sorter.spec.types, sorter.pool, outOptions);
     this.rowNumbers = withRowNumber ? new Float64Array(BATCH_ROWS) : null;
     this.#rowNumber =
       this.rowNumbers === null

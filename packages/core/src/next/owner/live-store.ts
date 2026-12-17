@@ -16,8 +16,11 @@ import { payloadBytes } from "./frame.js";
 import { NativeLiveState, type NativeLiveSnapshot } from "../live/state.js";
 import {
   LiveRows,
+  applyLiveRowsMeasured,
   sameLiveValue,
   liveValueBytes,
+  measureLiveRows,
+  cloneLiveValue,
   type LiveKeyOf,
   type RowsSnapshot,
 } from "../live/rows.js";
@@ -103,8 +106,11 @@ export class NativeLiveStore<R extends object = Row> {
   #resuming = false;
   #closing: Promise<void> | null = null;
   #idle: ReturnType<typeof setTimeout> | null = null;
+  #stopScheduled = false;
   #work: Promise<void> = Promise.resolve();
   #retained = 0;
+  #unkeyedRowsBytes = 128;
+  #unkeyedRowBytes: readonly number[] = [];
   #source = 0;
   #diagnostic = 0;
   #sql: string;
@@ -193,17 +199,30 @@ export class NativeLiveStore<R extends object = Row> {
     const cell = this.#state.getSnapshot();
     if (this.#cell !== cell) {
       this.#cell = cell;
-      this.#snapshot =
-        cell.status === "ready" && this.#details !== null
-          ? Object.freeze({
-              ...cell,
-              changes: this.#details.changes,
-              patch: this.#details.patch,
-              keyChanges: this.#details.keyChanges,
-            })
-          : cell;
-      if (cell.status === "ready" && this.#result !== null)
-        this.#snapshot = Object.freeze({ ...this.#snapshot, result: this.#result });
+      if (cell.status === "ready") {
+        if (this.#details !== null && this.#result !== null) {
+          this.#snapshot = Object.freeze({
+            ...cell,
+            changes: this.#details.changes,
+            patch: this.#details.patch,
+            keyChanges: this.#details.keyChanges,
+            result: this.#result,
+          });
+        } else if (this.#details !== null) {
+          this.#snapshot = Object.freeze({
+            ...cell,
+            changes: this.#details.changes,
+            patch: this.#details.patch,
+            keyChanges: this.#details.keyChanges,
+          });
+        } else if (this.#result !== null) {
+          this.#snapshot = Object.freeze({ ...cell, result: this.#result });
+        } else {
+          this.#snapshot = cell;
+        }
+      } else {
+        this.#snapshot = cell;
+      }
     }
     return this.#snapshot ?? cell;
   };
@@ -214,6 +233,7 @@ export class NativeLiveStore<R extends object = Row> {
     });
     if (this.#idle !== null) clearTimeout(this.#idle);
     this.#idle = null;
+    this.#stopScheduled = false;
     this.#listeners++;
     try {
       this.#start();
@@ -227,10 +247,23 @@ export class NativeLiveStore<R extends object = Row> {
       if (!active) return;
       active = false;
       stop();
-      if (--this.#listeners === 0) this.#stop();
+      if (--this.#listeners === 0) this.#scheduleStop();
     };
   };
+  #scheduleStop(): void {
+    // Defer teardown by one microtask so synchronous unsubscribe+resubscribe cycles (such as
+    // React 18/19 StrictMode double-mount or fast list re-keying) reuse the active server
+    // subscription without cancelling and re-executing the query.
+    if (this.#stopScheduled || this.#closed) return;
+    this.#stopScheduled = true;
+    queueMicrotask(() => {
+      if (!this.#stopScheduled) return;
+      this.#stopScheduled = false;
+      if (!this.#closed && this.#listeners === 0 && this.#wait === null) this.#stop();
+    });
+  }
   #stop(): void {
+    this.#stopScheduled = false;
     if (this.#idle !== null) clearTimeout(this.#idle);
     this.#idle = null;
     this.#token++;
@@ -267,6 +300,8 @@ export class NativeLiveStore<R extends object = Row> {
       diagnostic = this.#diagnostic;
     this.#keyed = null;
     this.#retained = 0;
+    this.#unkeyedRowsBytes = 128;
+    this.#unkeyedRowBytes = [];
     this.#diagnostic = 0;
     this.#details = null;
     this.#result = null;
@@ -334,11 +369,9 @@ export class NativeLiveStore<R extends object = Row> {
           const token = this.#token,
             signal = controller.signal;
           this.#working = true;
-          const work = Promise.resolve()
-            .then(() => this.#accept(result, token, signal, delivery))
-            .finally(() => {
-              this.#working = false;
-            });
+          const work = this.#accept(result, token, signal, delivery).finally(() => {
+            this.#working = false;
+          });
           this.#work = work.catch(() => undefined);
           return work;
         },
@@ -398,10 +431,9 @@ export class NativeLiveStore<R extends object = Row> {
       if (!this.#current(token, signal)) return;
       if (this.#options.maxRows !== undefined && rows.length > this.#options.maxRows)
         throw new RangeError("Live query exceeded its window limit");
+      const measured = measureLiveRows(rows, decode === undefined);
       const required =
-        4096 +
-        6 * liveValueBytes(rows) +
-        (this.#keyed === null ? 6 * liveValueBytes(this.#state.getSnapshot().rows) : 0);
+        4096 + 6 * measured.total + (this.#keyed === null ? 6 * this.#unkeyedRowsBytes : 0);
       if (required > bytes) {
         if (!this.#allocate(required - bytes))
           throw new MemoryAdmissionError("live transformed rows", required, 0);
@@ -455,7 +487,14 @@ export class NativeLiveStore<R extends object = Row> {
       };
       if (this.#keyed !== null) {
         let previous = this.#keyed.getSnapshot();
-        const reconciled = this.#keyed.apply(rows, version, { reset, keyChanges: changes });
+        const columns =
+          decode === undefined ? result.columns.map((column) => column.name) : undefined;
+        const reconciled = applyLiveRowsMeasured(this.#keyed, rows, version, {
+          reset,
+          keyChanges: changes,
+          measured,
+          ...(columns === undefined ? {} : { columns }),
+        });
         const unchanged = reconciled === previous;
         previous = null;
         if (unchanged) {
@@ -481,17 +520,46 @@ export class NativeLiveStore<R extends object = Row> {
         retained = true;
         this.#state.ready(this.#details.rows, version, this.#details.reset, true);
       } else {
-        const previous = this.#state.getSnapshot().rows;
-        const owned = Object.freeze(
-          rows.map((row, i) => {
-            const old = previous[i];
-            return old !== undefined && sameLiveValue(old, row) ? old : structuredClone(row);
-          }),
-        );
+        const previousSnap = this.#state.getSnapshot();
+        const previous = previousSnap.rows;
+        const prevRowBytes = this.#unkeyedRowBytes;
+        const len = rows.length;
+        const ownedArr = new Array<R>(len);
+        const nextRowBytes = new Array<number>(len);
+        let nextRowsBytes = 128;
+        let allSame = len === previous.length;
+        for (let i = 0; i < len; i++) {
+          const row = rows[i];
+          if (row === undefined) throw new TypeError("Sparse live result");
+          const old = previous[i];
+          if (old !== undefined && sameLiveValue(old, row)) {
+            ownedArr[i] = old;
+            const rb = prevRowBytes[i] ?? measured.perRow[i] ?? 0;
+            nextRowBytes[i] = rb;
+            nextRowsBytes += 40 + rb;
+          } else {
+            allSame = false;
+            ownedArr[i] = cloneLiveValue(row);
+            const rb = measured.perRow[i] ?? 0;
+            nextRowBytes[i] = rb;
+            nextRowsBytes += 40 + rb;
+          }
+        }
         if (!this.#current(token, signal)) return;
+        const versionChanged = previousSnap.status === "ready" && previousSnap.version !== version;
+        if (allSame && !delivery.reset && previousSnap.status === "ready" && !versionChanged) {
+          // Keep the committed snapshot, rows, and result strictly identical when neither projected
+          // rows nor the committed version changed, so `getSnapshot()` never mutates silently
+          // without notifying listeners.
+          if (this.#current(token)) this.#settle();
+          return;
+        }
+        const owned = allSame && !delivery.reset ? previous : Object.freeze(ownedArr);
         install();
+        this.#unkeyedRowsBytes = nextRowsBytes;
+        this.#unkeyedRowBytes = nextRowBytes;
         retained = true;
-        this.#state.ready(owned, version, delivery.reset);
+        this.#state.ready(owned, version, delivery.reset, versionChanged);
       }
       if (this.#current(token)) this.#settle();
     } finally {
@@ -614,6 +682,8 @@ export class NativeLiveStore<R extends object = Row> {
       this.#options = {};
       this.#replacement = null;
       this.#retained = 0;
+      this.#unkeyedRowsBytes = 128;
+      this.#unkeyedRowBytes = [];
       this.#details = null;
       this.#result = null;
       this.#state.close();

@@ -524,7 +524,6 @@ benchmarkTest(
     await page.getByRole("checkbox", { name: /^Minnow\d+(?:\.\d+)? [KM]iB/ }).uncheck();
     await page.getByRole("checkbox", { name: /Minnow \(OPFS\)/ }).uncheck();
     await page.getByRole("checkbox", { name: /SQLite/ }).uncheck();
-    await page.getByRole("checkbox", { name: /Writes/ }).uncheck();
     await page.getByRole("checkbox", { name: /Live queries/ }).uncheck();
     await page.getByRole("button", { name: "1×" }).click();
     await page.getByRole("button", { name: "Run", exact: true }).click();
@@ -533,7 +532,8 @@ benchmarkTest(
     await expect
       .poll(
         async () =>
-          (await page.getByRole("heading", { name: "Reads" }).count()) > 0
+          (await page.getByRole("heading", { name: "Reads" }).count()) > 0 &&
+          (await page.getByRole("heading", { name: "Writes" }).count()) > 0
             ? "done"
             : (await failure.count()) > 0
               ? await failure.innerText()
@@ -542,6 +542,16 @@ benchmarkTest(
       )
       .toBe("done");
 
+    await expect(
+      page.getByText(
+        "DuckDB-Wasm: 10 expected, 10 attempted, 10 supported, 10 verified, 0 failed.",
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        "DuckDB-Wasm: 21 expected, 21 attempted, 21 supported, 21 verified, 0 failed.",
+      ),
+    ).toBeVisible();
     await expect(page.getByText("agreed with the independent oracle")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Storage" })).toBeVisible();
     await expect(page.locator("body")).toContainText("DuckDB-Wasm");
@@ -606,9 +616,9 @@ test("every docs page is published as markdown, with indexes above it", async ({
   expect(changelog.ok()).toBe(true);
   const releases = await changelog.text();
   expect(releases).toContain("# Changelog");
-  expect(releases).toContain("## 1.0.0-beta.1 — December 16, 2026");
+  expect(releases).toContain("## 1.0.0-beta.2 — December 17, 2026");
   expect(releases).toContain("## 0.5.0 — August 26, 2026");
-  expect(releases).toContain("`@minnowdb/core@1.0.0-beta.1`");
+  expect(releases).toContain("`@minnowdb/core@1.0.0-beta.2`");
 
   const postgresProfile = await request.get("/postgres-feature-profile.json");
   expect(postgresProfile.ok()).toBe(true);
@@ -753,4 +763,70 @@ test("a link to a file the site serves opens the file", async ({ page }) => {
   await page.goBack();
   await page.getByRole("link", { name: "PostgreSQL compatibility" }).first().click();
   await expect(page).toHaveURL(/\/docs\/sql\/feature-matrix\/$/);
+});
+
+test("the transactions docs page runs the live single-tab concurrency demo with failover", async ({
+  page,
+}) => {
+  await page.goto("/docs/engine/transactions/");
+  const demo = page.locator('[data-minnow-concurrency-demo="single-tab"]');
+  await expect(demo).toBeVisible();
+
+  await demo.getByRole("button", { name: "Start live concurrency demo" }).click();
+  await expect(demo.getByRole("button", { name: /Run concurrent burst/ })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(demo.getByText("$4,000 / $4,000 ✓")).toBeVisible();
+
+  await demo.getByRole("button", { name: /Run concurrent burst/ }).click();
+  await expect(demo.getByText("60/60 exact ($4,000)")).toBeVisible({ timeout: 30_000 });
+  await expect(demo.getByText("$4,000 / $4,000 ✓")).toBeVisible();
+
+  await demo.getByRole("button", { name: /Hold open tx \+ read lock-free/ }).click();
+  await expect(demo.getByText(/exact snapshot total \$4,000/)).toBeVisible({ timeout: 30_000 });
+
+  await demo.getByRole("button", { name: /Crash owner worker/ }).click();
+  await expect(demo.getByText(/Failover complete in/)).toBeVisible({ timeout: 30_000 });
+  await expect(demo.getByText("$4,000 / $4,000 ✓")).toBeVisible();
+});
+
+test("the concurrency benchmark runs single-tab and real multi-tab stress with owner failover", async ({
+  browserName,
+  context,
+  page,
+}) => {
+  await page.goto("/benchmarks/concurrency/");
+  await expect(page.locator("h1")).toHaveText("Concurrency & Resiliency Stress Benchmark");
+
+  // 1. Single-tab multi-client mode with automatic owner crash mid-run.
+  await page.getByRole("button", { name: "2", exact: true }).first().click();
+  await page.getByRole("button", { name: "3 s", exact: true }).click();
+  await page.getByRole("button", { name: "Run stress benchmark" }).click();
+
+  const results = page.locator('[data-concurrency-results="ready"]');
+  await expect(results).toBeVisible({ timeout: 60_000 });
+  await expect(results.getByText("ALL PASSED")).toBeVisible();
+  await expect(results.getByText("0 lost commits · 0 torn reads")).toBeVisible();
+  await expect(results.getByRole("heading", { name: "Owner failover resiliency" })).toBeVisible();
+
+  // 2. Real multi-tab mode with a companion tab over BroadcastChannel + SharedWorker.
+  if (browserName === "chromium") {
+    await page.getByRole("button", { name: /Real Multi-Tab/ }).click();
+    const companionUrl = await page.getByLabel("Companion tab URL").inputValue();
+    expect(companionUrl).toContain("mode=companion");
+
+    const companion = await context.newPage();
+    await companion.goto(companionUrl);
+    await expect(companion.locator('[data-concurrency-companion="active"]')).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByText("Connected browser tabs: 2")).toBeVisible({ timeout: 15_000 });
+
+    await page.getByRole("button", { name: "Run stress benchmark" }).click();
+    await expect(results.getByText(/Multi-tab.*2 tabs/)).toBeVisible({ timeout: 60_000 });
+    await expect(results.getByText("ALL PASSED")).toBeVisible();
+    await expect(results.getByText("0 lost commits · 0 torn reads")).toBeVisible();
+
+    await companion.close();
+  }
 });

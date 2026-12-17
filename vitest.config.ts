@@ -23,6 +23,42 @@ const reachUnions = "packages/**/*.reach.test.ts";
  */
 const coveragePart = process.env.MINNOW_COVERAGE_PART === "1";
 
+/**
+ * Single source of truth for per-package coverage ratchets. Also read when
+ * `MINNOW_COVERAGE_PACKAGES` narrows a PR coverage check to modified companion packages
+ * (`scripts/check-package-coverage.mts`) so PRs enforce the exact same floors as `main`.
+ */
+const packageCoverageThresholds: Record<
+  string,
+  { statements: number; branches: number; functions: number; lines: number }
+> = {
+  "packages/core/src/**": { statements: 87, branches: 78, functions: 91, lines: 89 },
+  "packages/devtools/src/**": { statements: 50, branches: 48, functions: 47, lines: 51 },
+  "packages/export/src/**": { statements: 91, branches: 81, functions: 99, lines: 97 },
+  "packages/kysely/src/**": { statements: 93, branches: 84, functions: 99, lines: 95 },
+  "packages/react/src/**": { statements: 70, branches: 49, functions: 59, lines: 79 },
+};
+
+const coveragePackagesRaw = (process.env.MINNOW_COVERAGE_PACKAGES ?? "").trim();
+const scopedCoveragePackages =
+  coveragePackagesRaw === ""
+    ? null
+    : coveragePackagesRaw
+        .split(",")
+        .map((pkg) => pkg.trim())
+        .filter((pkg) => pkg.length > 0);
+
+if (scopedCoveragePackages !== null) {
+  for (const pkg of scopedCoveragePackages) {
+    const key = `packages/${pkg}/src/**`;
+    if (!(key in packageCoverageThresholds)) {
+      throw new Error(
+        `MINNOW_COVERAGE_PACKAGES contains unknown package "${pkg}" (no threshold for "${key}")`,
+      );
+    }
+  }
+}
+
 export default defineConfig({
   // The site's own modules import each other through the `@/` alias its tsconfig declares, so a
   // test of one of them resolves the same way the browser build does.
@@ -162,7 +198,10 @@ export default defineConfig({
       reportOnFailure: true,
       // Only the shipped library. The site is covered by its own browser runner, and measuring
       // it here would average a docs app into the engine's numbers.
-      include: ["packages/*/src/**/*.ts"],
+      include:
+        scopedCoveragePackages === null
+          ? ["packages/*/src/**/*.ts"]
+          : scopedCoveragePackages.map((pkg) => `packages/${pkg}/src/**/*.ts`),
       // Test code moved out of *.test.ts files only so their cases can run in parallel files, and
       // the split campaigns' reach union, stay out of the measured code, as test code always was.
       exclude: [
@@ -191,17 +230,20 @@ export default defineConfig({
        */
       thresholds: coveragePart
         ? {}
-        : {
-            statements: 82,
-            branches: 75,
-            functions: 84,
-            lines: 84,
-            "packages/core/src/**": { statements: 87, branches: 78, functions: 91, lines: 89 },
-            "packages/devtools/src/**": { statements: 50, branches: 48, functions: 47, lines: 51 },
-            "packages/export/src/**": { statements: 91, branches: 81, functions: 99, lines: 97 },
-            "packages/kysely/src/**": { statements: 93, branches: 84, functions: 99, lines: 95 },
-            "packages/react/src/**": { statements: 70, branches: 49, functions: 59, lines: 79 },
-          },
+        : scopedCoveragePackages !== null
+          ? Object.fromEntries(
+              scopedCoveragePackages.map((pkg) => {
+                const key = `packages/${pkg}/src/**`;
+                return [key, packageCoverageThresholds[key]];
+              }),
+            )
+          : {
+              statements: 82,
+              branches: 75,
+              functions: 84,
+              lines: 84,
+              ...packageCoverageThresholds,
+            },
     },
   },
 });

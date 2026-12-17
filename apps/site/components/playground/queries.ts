@@ -64,7 +64,7 @@ LIMIT 10`,
     sql: `SELECT s.name AS store,
        s.city,
        s.country,
-       COUNT(DISTINCT o.order_id) AS orders,
+       COUNT(*) AS orders,
        ROUND(SUM(o.total)::NUMERIC, 2) AS revenue,
        ROUND((SUM(o.total) / s.floor_sqm)::NUMERIC, 2) AS revenue_per_sqm
 FROM stores s
@@ -97,7 +97,7 @@ ORDER BY revenue DESC`,
        SUM(CASE WHEN o.order_id IS NULL THEN 1 ELSE 0 END) AS never_ordered,
        ROUND(100.0 * SUM(CASE WHEN o.order_id IS NULL THEN 1 ELSE 0 END) / COUNT(*), 1) AS pct
 FROM customers c
-LEFT JOIN (SELECT DISTINCT customer_id, order_id FROM orders) AS o
+LEFT JOIN orders AS o
   ON o.customer_id = c.customer_id
 GROUP BY c.country
 HAVING COUNT(*) > 200
@@ -108,9 +108,9 @@ ORDER BY pct DESC`,
     label: "What gets returned",
     note: "Return rate per category, joining three tables and dividing two aggregates.",
     sql: `SELECT p.category,
-       COUNT(DISTINCT r.return_id) AS returns,
-       COUNT(DISTINCT i.order_item_id) AS lines_sold,
-       ROUND(100.0 * COUNT(DISTINCT r.return_id) / COUNT(DISTINCT i.order_item_id), 2) AS return_rate,
+       COUNT(r.return_id) AS returns,
+       COUNT(*) AS lines_sold,
+       ROUND(100.0 * COUNT(r.return_id) / COUNT(*), 2) AS return_rate,
        ROUND(SUM(COALESCE(r.refund_amount, 0))::NUMERIC, 2) AS refunded
 FROM order_items i
 JOIN products p ON p.product_id = i.product_id
