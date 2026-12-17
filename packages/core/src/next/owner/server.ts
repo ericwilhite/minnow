@@ -1,4 +1,6 @@
 import { ownedController, ownedSignal } from "../signals.js";
+import { NEVER_ABORTED_SIGNAL } from "../exec/run.js";
+import { postOwnedMessage } from "./local-port.js";
 import type { LiveHandle } from "../live/runtime.js";
 import {
   SnapshotConnection,
@@ -146,7 +148,8 @@ export interface OwnerServerStats {
 
 /** A running request's controls. */
 interface Running {
-  readonly abort: AbortController;
+  /** Lazily omitted for `runNow` continued runs (cancelled through `run.results.cancel`). */
+  readonly abort: AbortController | null;
   readonly session: number | null;
   live: boolean;
   /** `cancel { close: true }` was asked: end with `done { closedEarly }`. */
@@ -160,11 +163,16 @@ interface Running {
   readonly cursor?: boolean;
 }
 
+interface PostedFrame {
+  readonly sequence: number;
+  release(): void;
+}
+
 interface Stream {
   readonly results: ResultStream;
   readonly session: number | null;
-  /** Posted, unreleased, in sequence order. */
-  readonly posted: ResultFrame[];
+  /** Posted, unreleased, in sequence order (retains no payload buffers). */
+  readonly posted: PostedFrame[];
   finished: boolean;
   live: boolean;
   lastActivityMs: number;
@@ -544,7 +552,7 @@ class Connection {
         seq,
         running.run?.reachedCommit === true ? "unknown" : "none",
       );
-      if (running.run?.reachedCommit !== true) running.abort.abort(running.lost);
+      if (running.run?.reachedCommit !== true) this.#abortRunning(running, running.lost);
     }
     for (const [seq, stream] of this.#streams) {
       for (const frame of stream.posted.splice(0)) frame.release();
@@ -658,10 +666,22 @@ class Connection {
    * where cloning is cheaper (ruling R22.1). Explicit exports always transfer; either way
    * frame credits stay charged until released, independently of export buffer returns.
    */
-  post(message: OwnerMessage, transfer: ArrayBuffer[] = [], recycling = false): void {
+  post(
+    message: OwnerMessage,
+    transfer: ArrayBuffer[] = [],
+    recycling = false,
+    owned = false,
+  ): void {
     if (this.#state === "closed") return;
     this.#lastPostAt = this.#server.now();
-    this.#port.postMessage(message, recycling ? transfer : transferFor(transfer));
+    const list = recycling ? transfer : transferFor(transfer);
+    if (owned) postOwnedMessage(this.#port, message, list);
+    else this.#port.postMessage(message, list);
+  }
+
+  #abortRunning(running: Running, reason: unknown): void {
+    if (running.abort !== null) running.abort.abort(reason);
+    else running.run?.results.cancel(reason);
   }
 
   /**
@@ -1084,12 +1104,12 @@ class Connection {
       void this.#serveOne(request, null);
       return;
     }
-    const kind = this.#classify(slot, request);
-    if (kind === "read" && this.#bypasses(slot)) {
-      this.#serveBeside(slot, request);
+    const classified = this.#classify(slot, request);
+    if (classified.kind === "read" && this.#bypasses(slot)) {
+      this.#serveBeside(slot, request, classified.planned);
       return;
     }
-    const blocks = kind !== "dml";
+    const blocks = classified.kind !== "dml";
     if (blocks) slot.blocking++;
     const unblock = (): void => {
       if (blocks) slot.blocking--;
@@ -1137,27 +1157,34 @@ class Connection {
    * function: no sequence, lock or session effect), "other" for everything else, including a
    * statement that does not plan yet (it may depend on DDL queued ahead of it).
    */
-  #classify(slot: SessionSlot, request: Request): "dml" | "read" | "other" {
-    if (request.retry) return "other";
+  #classify(
+    slot: SessionSlot,
+    request: Request,
+  ): { readonly kind: "dml" | "read" | "other"; readonly planned: PlannedStatement | null } {
+    if (request.retry) return { kind: "other", planned: null };
     if (request.t === "write")
-      return (slot.engine?.transaction ?? "idle") === "idle" ? "dml" : "other";
-    if (request.t !== "statement" || request.scopedTransaction === true) return "other";
+      return {
+        kind: (slot.engine?.transaction ?? "idle") === "idle" ? "dml" : "other",
+        planned: null,
+      };
+    if (request.t !== "statement" || request.scopedTransaction === true)
+      return { kind: "other", planned: null };
     let planned: PlannedStatement;
     try {
       planned = this.#planStatement(this.#engineSession(slot), request.text, request.prepared);
     } catch {
-      return "other";
+      return { kind: "other", planned: null };
     }
-    if (planned.controlsTransaction) return "other";
-    if (planned.kind === "modify") return "dml";
+    if (planned.controlsTransaction) return { kind: "other", planned: null };
+    if (planned.kind === "modify") return { kind: "dml", planned: null };
     const lowered = planned.lowered;
     return planned.kind === "query" &&
       request.queryOnly === true &&
       lowered.kind === "query" &&
       lowered.plan.hasRowLocking !== true &&
       !lowered.plan.volatile
-      ? "read"
-      : "other";
+      ? { kind: "read", planned }
+      : { kind: "other", planned: null };
   }
 
   /**
@@ -1180,7 +1207,11 @@ class Connection {
   }
 
   /** Serves a bypassing read beside its session's queue; drain and close still wait for it. */
-  #serveBeside(slot: SessionSlot, request: Request): void {
+  #serveBeside(
+    slot: SessionSlot,
+    request: Request,
+    preplanned: PlannedStatement | null = null,
+  ): void {
     slot.pending++;
     slot.timer.start();
     const entry: { promise?: Promise<void> } = {};
@@ -1193,7 +1224,7 @@ class Connection {
     };
     let result: void | Promise<void>;
     try {
-      result = this.#serveOne(request, slot);
+      result = this.#serveOne(request, slot, preplanned);
     } catch {
       result = undefined;
     }
@@ -1231,7 +1262,11 @@ class Connection {
   }
 
   /** Admits and serves one request; returns a promise only if it continues asynchronously. */
-  #serveOne(request: Request, slot: SessionSlot | null): void | Promise<void> {
+  #serveOne(
+    request: Request,
+    slot: SessionSlot | null,
+    preplanned: PlannedStatement | null = null,
+  ): void | Promise<void> {
     // A queued request may have arrived before replacement. Check again at execution.
     if (this.#refuseReplaced(request)) return;
     if (!this.#server.replacementAllows(this, request))
@@ -1245,24 +1280,28 @@ class Connection {
     // The text whose lowering threw, if planning failed there (not on a protocol error).
     const lowering: { text: string | null } = { text: null };
     if (request.t === "statement" && session !== null) {
-      try {
-        const plan = this.#planStatement(session, request.text, request.prepared, lowering);
-        if (
-          request.scopedTransaction === true &&
-          (plan.control === "begin" || plan.control === "commit" || plan.control === "rollback")
-        )
-          throw new TypeError(
-            "A callback transaction owns its BEGIN, COMMIT and ROLLBACK boundary",
-          );
-        if (request.queryOnly === true && plan.kind !== "query")
-          throw new TypeError(
-            "query() and cursor() accept SELECT statements; use execute() for other statements",
-          );
-        // Kept only once accepted: a refused BEGIN, COMMIT or ROLLBACK never ran, so its control
-        // tag must not choose the ledger scope, the retry answer or the recorded action.
-        planned = plan;
-      } catch (error) {
-        planError = error;
+      if (preplanned !== null && preplanned.catalogVersion === session.catalogVersion) {
+        planned = preplanned;
+      } else {
+        try {
+          const plan = this.#planStatement(session, request.text, request.prepared, lowering);
+          if (
+            request.scopedTransaction === true &&
+            (plan.control === "begin" || plan.control === "commit" || plan.control === "rollback")
+          )
+            throw new TypeError(
+              "A callback transaction owns its BEGIN, COMMIT and ROLLBACK boundary",
+            );
+          if (request.queryOnly === true && plan.kind !== "query")
+            throw new TypeError(
+              "query() and cursor() accept SELECT statements; use execute() for other statements",
+            );
+          // Kept only once accepted: a refused BEGIN, COMMIT or ROLLBACK never ran, so its control
+          // tag must not choose the ledger scope, the retry answer or the recorded action.
+          planned = plan;
+        } catch (error) {
+          planError = error;
+        }
       }
     }
     const before = session?.transaction ?? "idle";
@@ -1511,7 +1550,58 @@ class Connection {
   ): void | Promise<void> {
     const server = this.#server;
     const engine = server.engine;
-    const abort = ownedController();
+    // Synchronous point-read fast path: avoids per-request AbortController, Running record,
+    // #running Map churn, and timer checks when `runNow` completes inside this task (ruling R6).
+    let continuedFromNow: Run | null = null;
+    if (
+      request.t === "statement" &&
+      planned !== null &&
+      planned.pointRead &&
+      session !== null &&
+      request.result.recycle !== true
+    ) {
+      const syncContext = this.#context(request, NEVER_ABORTED_SIGNAL, false);
+      try {
+        const now = session.runNow(planned, request.params, syncContext);
+        if (now !== null && "frames" in now) {
+          this.#answerSync(request, planned, now, session, before);
+          server.synchronous++;
+          return;
+        }
+        if (now !== null) continuedFromNow = now.continued;
+      } catch (error) {
+        this.#finishLedger(request, planned, before, session, null, true, error);
+        this.post({
+          t: "error",
+          seq: request.seq,
+          error: toWireError(error),
+        });
+        if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
+        return;
+      }
+    }
+    if (request.t === "prepare") {
+      try {
+        this.#prepare(request, session);
+      } catch (error) {
+        this.#finishLedger(request, planned, before, session, null, true, error);
+        this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+        if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
+      }
+      return;
+    }
+    if (request.t === "subscribe") {
+      try {
+        engine.ledger.settle(this.clientId, request.seq);
+        this.#subscribeLive(request);
+      } catch (error) {
+        this.#finishLedger(request, planned, before, session, null, true, error);
+        this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+        if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
+      }
+      return;
+    }
+    const abort = continuedFromNow !== null ? null : ownedController();
     const running: Running = {
       abort,
       session: slot?.id ?? null,
@@ -1548,129 +1638,126 @@ class Connection {
     };
 
     // The commit identity goes to every run that may commit; the composition decides.
-    const context = this.#context(request, abort.signal, true);
-    let run: Run | SyncRun | null = null;
+    const signal = abort !== null ? abort.signal : NEVER_ABORTED_SIGNAL;
+    const context = this.#context(request, signal, true);
+    let run: Run | SyncRun | null = continuedFromNow;
     const inSession = (): EngineSession => {
       if (session === null) throw new ProtocolError(`${request.t} needs a session`);
       return session;
     };
     try {
-      switch (request.t) {
-        case "statement": {
-          if (planned === null) throw new ProtocolError("A statement without a plan");
-          if (request.result.recycle === true && planned.kind !== "query")
-            throw new TypeError("Streaming export requires a query");
-          const statement = planned;
-          if (statement.pointRead && session !== null) {
-            const now = session.runNow(statement, request.params, context);
-            if (now !== null && "frames" in now) {
-              this.#answerSync(request, statement, now, session, before);
-              finish();
-              server.synchronous++;
-              return;
+      if (run === null)
+        switch (request.t) {
+          case "statement": {
+            if (planned === null) throw new ProtocolError("A statement without a plan");
+            if (request.result.recycle === true && planned.kind !== "query")
+              throw new TypeError("Streaming export requires a query");
+            const statement = planned;
+            if (statement.pointRead && session !== null) {
+              const now = session.runNow(statement, request.params, context);
+              if (now !== null && "frames" in now) {
+                this.#answerSync(request, statement, now, session, before);
+                finish();
+                server.synchronous++;
+                return;
+              }
+              if (now !== null) run = now.continued;
             }
-            if (now !== null) run = now.continued;
+            run ??= inSession().run(statement, request.params, context);
+            break;
           }
-          run ??= inSession().run(statement, request.params, context);
-          break;
-        }
-        case "begin":
-          run = this.#beginRun(inSession(), request.readOnly, abort.signal);
-          break;
-        case "commit":
-          run = inSession().commit(context);
-          break;
-        case "rollback":
-          inSession().rollback();
-          run = {
-            results: emptyStreamLike(),
-            done: Promise.resolve({ command: "ROLLBACK", rowCount: null, counts: null, lsn: null }),
-            reachedCommit: false,
-            commits: false,
-          };
-          break;
-        case "write":
-          run = inSession().write(
-            {
-              table: request.table,
-              op: request.op,
-              names: request.names,
-              columns: request.columns,
-              rowCount: request.rowCount,
-              ignoreConflicts: request.ignoreConflicts,
-              ...(request.conflictWhere === undefined
-                ? {}
-                : { conflictWhere: request.conflictWhere }),
-              returning: request.returning,
-            },
-            context,
-          );
-          break;
-        case "prepare":
-          this.#prepare(request, session);
-          finish();
-          return;
-        case "admin":
-          this.#releaseInspection(request.seq);
-          goAsync();
-          return engine
-            .admin(request.op, request.args, context, session ?? undefined)
-            .then(
-              (value) => {
-                engine.ledger.settle(this.clientId, request.seq);
-                const owned = value instanceof OwnedAdminReply ? value : null;
-                // Admission may have completed before cancellation or connection teardown,
-                // while its promise handler is still queued. Never resurrect that ownership.
-                if (
-                  owned !== null &&
-                  (this.#state === "closed" || running.cancelled || abort.signal.aborted)
-                ) {
-                  owned.close();
+          case "begin":
+            run = this.#beginRun(inSession(), request.readOnly, signal);
+            break;
+          case "commit":
+            run = inSession().commit(context);
+            break;
+          case "rollback":
+            inSession().rollback();
+            run = {
+              results: emptyStreamLike(),
+              done: Promise.resolve({
+                command: "ROLLBACK",
+                rowCount: null,
+                counts: null,
+                lsn: null,
+              }),
+              reachedCommit: false,
+              commits: false,
+            };
+            break;
+          case "write":
+            run = inSession().write(
+              {
+                table: request.table,
+                op: request.op,
+                names: request.names,
+                columns: request.columns,
+                rowCount: request.rowCount,
+                ignoreConflicts: request.ignoreConflicts,
+                ...(request.conflictWhere === undefined
+                  ? {}
+                  : { conflictWhere: request.conflictWhere }),
+                returning: request.returning,
+              },
+              context,
+            );
+            break;
+          case "admin":
+            this.#releaseInspection(request.seq);
+            goAsync();
+            return engine
+              .admin(request.op, request.args, context, session ?? undefined)
+              .then(
+                (value) => {
+                  engine.ledger.settle(this.clientId, request.seq);
+                  const owned = value instanceof OwnedAdminReply ? value : null;
+                  // Admission may have completed before cancellation or connection teardown,
+                  // while its promise handler is still queued. Never resurrect that ownership.
+                  if (
+                    owned !== null &&
+                    (this.#state === "closed" || running.cancelled || signal.aborted)
+                  ) {
+                    owned.close();
+                    this.post({
+                      t: "error",
+                      seq: request.seq,
+                      error: toWireError(this.#mapError(new CancelledError(), running)),
+                    });
+                    return;
+                  }
+                  if (owned !== null) {
+                    this.#inspectionReplies.set(request.seq, {
+                      reply: owned,
+                      live: running.live,
+                      postedAt: server.now(),
+                    });
+                    this.#sweepIfNeeded();
+                    this.#watchIfNeeded();
+                  }
+                  try {
+                    this.post({
+                      t: "value",
+                      seq: request.seq,
+                      value: owned === null ? value : owned.value,
+                    });
+                  } catch (error) {
+                    this.#releaseInspection(request.seq);
+                    throw error;
+                  }
+                },
+                (error: unknown) => {
+                  engine.ledger.settle(this.clientId, request.seq);
                   this.post({
                     t: "error",
                     seq: request.seq,
-                    error: toWireError(this.#mapError(new CancelledError(), running)),
+                    error: toWireError(this.#mapError(error, running)),
                   });
-                  return;
-                }
-                if (owned !== null) {
-                  this.#inspectionReplies.set(request.seq, {
-                    reply: owned,
-                    live: running.live,
-                    postedAt: server.now(),
-                  });
-                  this.#sweepIfNeeded();
-                  this.#watchIfNeeded();
-                }
-                try {
-                  this.post({
-                    t: "value",
-                    seq: request.seq,
-                    value: owned === null ? value : owned.value,
-                  });
-                } catch (error) {
-                  this.#releaseInspection(request.seq);
-                  throw error;
-                }
-              },
-              (error: unknown) => {
-                engine.ledger.settle(this.clientId, request.seq);
-                this.post({
-                  t: "error",
-                  seq: request.seq,
-                  error: toWireError(this.#mapError(error, running)),
-                });
-                if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
-              },
-            )
-            .finally(finish);
-        case "subscribe": {
-          engine.ledger.settle(this.clientId, request.seq);
-          this.#subscribeLive(request);
-          finish();
-          return;
+                  if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
+                },
+              )
+              .finally(finish);
         }
-      }
     } catch (error) {
       this.#finishLedger(request, planned, before, session, null, true, error);
       this.post({
@@ -1862,35 +1949,36 @@ class Connection {
     if (!request.result.wantRows) for (const frame of run.frames) frame.release();
     const transfer: ArrayBuffer[] = [];
     const payloads: FramePayload[] = [];
+    const posted: PostedFrame[] = [];
     for (const frame of frames) {
       payloads.push(frame.payload);
-      for (const buffer of frame.transfer) transfer.push(buffer);
+      posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
+      for (const b of frame.transfer) transfer.push(b);
     }
-    if (frames.length > 0)
+    if (posted.length > 0)
       this.#streams.set(request.seq, {
         results: noStream,
         session: request.session,
-        posted: [...frames],
+        posted,
         finished: true,
         live: request.live || this.#livenessHeld,
         lastActivityMs: this.#server.now(),
       });
     const summary = this.#summary(run.outcome, session, false);
-    this.post(
-      {
-        t: "done",
-        seq: request.seq,
-        columns: this.#columnsFor(request, run.columns, planned.catalogVersion, session),
-        ...(planned.catalogVersion !== summary.catalogVersion
-          ? { columnsCatalogVersion: planned.catalogVersion }
-          : {}),
-        frames: payloads,
-        ...this.#frameReturns(request, frames),
-        summary,
-      },
-      transfer,
-      request.result.recycle === true,
-    );
+    const columns = this.#columnsFor(request, run.columns, planned.catalogVersion, session);
+    const recycle = request.result.recycle === true;
+    const message: OwnerMessage = {
+      t: "done",
+      seq: request.seq,
+      columns,
+      ...(planned.catalogVersion !== summary.catalogVersion
+        ? { columnsCatalogVersion: planned.catalogVersion }
+        : {}),
+      frames: payloads,
+      ...this.#frameReturns(request, frames),
+      summary,
+    };
+    this.post(message, transfer, recycle, !recycle && columns === null && summary.counts === null);
     this.#sweepIfNeeded();
   }
 
@@ -1940,6 +2028,7 @@ class Connection {
         ? null
         : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? -1, session);
       columnsSent = true;
+      const recycle = "result" in request && request.result.recycle === true;
       this.post(
         {
           t: "rows",
@@ -1949,9 +2038,11 @@ class Connection {
           ...this.#frameReturns(request, pending),
         },
         transfer,
-        "result" in request && request.result.recycle === true,
+        recycle,
+        !recycle && columns === null,
       );
-      for (const frame of pending) stream.posted.push(frame);
+      for (const frame of pending)
+        stream.posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
       stream.lastActivityMs = this.#server.now();
       pending = [];
       pendingBytes = 0;
@@ -2138,20 +2229,23 @@ class Connection {
     }
     const transfer: ArrayBuffer[] = [];
     for (const frame of frames) for (const buffer of frame.transfer) transfer.push(buffer);
-    for (const frame of frames) stream.posted.push(frame);
+    for (const frame of frames)
+      stream.posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
     if (stream.posted.length === 0) this.#streams.delete(request.seq);
     // A finished stream with frames outstanding stays watched (live) or swept (not live).
     this.#sweepIfNeeded();
     this.#watchIfNeeded();
     const summary = this.#summary(outcome, session, closedEarly);
     const plannedCatalog = planned?.catalogVersion ?? -1;
+    const columns = columnsSent
+      ? null
+      : this.#columnsFor(request, columnsMeta, plannedCatalog, session);
+    const recycle = "result" in request && request.result.recycle === true;
     this.post(
       {
         t: "done",
         seq: request.seq,
-        columns: columnsSent
-          ? null
-          : this.#columnsFor(request, columnsMeta, plannedCatalog, session),
+        columns,
         ...(plannedCatalog !== summary.catalogVersion
           ? { columnsCatalogVersion: plannedCatalog }
           : {}),
@@ -2160,13 +2254,17 @@ class Connection {
         summary,
       },
       transfer,
-      "result" in request && request.result.recycle === true,
+      recycle,
+      !recycle && columns === null && summary.counts === null,
     );
   }
 
   #mapError(error: unknown, running: Running): unknown {
     if (running.lost !== null) return running.lost;
-    if (running.cancelled && (error instanceof QueryCancelledError || running.abort.signal.aborted))
+    if (
+      running.cancelled &&
+      (error instanceof QueryCancelledError || running.abort?.signal.aborted === true)
+    )
       return new CancelledError();
     return error;
   }
@@ -2287,7 +2385,7 @@ class Connection {
       this.#watchIfNeeded();
       return;
     }
-    running.abort.abort(new CancelledError());
+    this.#abortRunning(running, new CancelledError());
     this.#streams.get(target)?.results.cancel(new CancelledError());
   }
 
@@ -2305,7 +2403,7 @@ class Connection {
     const stream = this.#streams.get(target);
     if (stream === undefined) return;
     stream.lastActivityMs = this.#server.now();
-    while (stream.posted.length > 0 && (stream.posted[0]?.payload.sequence ?? Infinity) <= through)
+    while (stream.posted.length > 0 && (stream.posted[0]?.sequence ?? Infinity) <= through)
       stream.posted.shift()?.release();
     if (stream.session !== null) this.#sessions.get(stream.session)?.timer.touch();
     if (stream.finished && stream.posted.length === 0) {
@@ -2407,23 +2505,31 @@ class Connection {
     }
   }
 
-  #sweepIfNeeded(): void {
-    const limit = this.#server.options.abandonedStreamMs ?? ABANDONED_STREAM_MS;
-    const hasNonLive =
-      (this.#snapshots?.active === true && !this.#livenessHeld) ||
-      [...this.#streams.values()].some((stream) => !stream.live && stream.posted.length > 0) ||
-      [...this.#inspectionReplies.values()].some((reply) => !reply.live);
-    if (hasNonLive && this.#sweepTimer === null) {
-      this.#sweepTimer = setInterval(
-        () => {
-          this.#sweep(limit);
-        },
-        Math.max(1, limit / 2),
-      );
-    } else if (!hasNonLive && this.#sweepTimer !== null) {
-      clearInterval(this.#sweepTimer);
-      this.#sweepTimer = null;
+  #hasNonLiveResources(): boolean {
+    if (this.#snapshots?.active === true && !this.#livenessHeld) return true;
+    if (this.#streams.size > 0) {
+      for (const stream of this.#streams.values()) {
+        if (!stream.live && stream.posted.length > 0) return true;
+      }
     }
+    if (this.#inspectionReplies.size > 0) {
+      for (const reply of this.#inspectionReplies.values()) {
+        if (!reply.live) return true;
+      }
+    }
+    return false;
+  }
+
+  #sweepIfNeeded(): void {
+    if (this.#sweepTimer !== null) return;
+    if (!this.#hasNonLiveResources()) return;
+    const limit = this.#server.options.abandonedStreamMs ?? ABANDONED_STREAM_MS;
+    this.#sweepTimer = setInterval(
+      () => {
+        this.#sweep(limit);
+      },
+      Math.max(1, limit / 2),
+    );
   }
 
   #sweep(limit: number): void {
@@ -2456,11 +2562,14 @@ class Connection {
       stream.results.cancel(lost);
       if (before) {
         running.lost = lost;
-        running.abort.abort(running.lost);
+        this.#abortRunning(running, running.lost);
       }
       if (stream.finished) this.#streams.delete(seq);
     }
-    this.#sweepIfNeeded();
+    if (!this.#hasNonLiveResources() && this.#sweepTimer !== null) {
+      clearInterval(this.#sweepTimer);
+      this.#sweepTimer = null;
+    }
   }
 
   // ---- ending ----
@@ -2492,7 +2601,7 @@ class Connection {
     for (const running of this.#running.values()) {
       if (running.run?.reachedCommit === true) continue;
       running.lost = new SessionLostError("transaction");
-      running.abort.abort(running.lost);
+      this.#abortRunning(running, running.lost);
     }
     for (const [seq, stream] of this.#streams) {
       for (const frame of stream.posted.splice(0)) frame.release();

@@ -195,6 +195,8 @@ const ROW_LOCK_COMMANDS: Readonly<Record<Exclude<LoweredRowLocking, "none">, str
   noKeyUpdate: "SELECT FOR NO KEY UPDATE",
   update: "SELECT FOR UPDATE",
 };
+const EMPTY_PIN_OPTIONS: Readonly<{ atLeastLsn?: number }> = {};
+
 const DEFAULT_TRANSACTION_MODES: AppliedTransactionModes = {
   readOnly: false,
   isolation: "repeatable read",
@@ -979,6 +981,20 @@ function controlOf(lowered: LoweredStatement): PlannedStatement["control"] {
   return "other";
 }
 
+function isSyncEligibleQuery(lowered: LoweredStatement): boolean {
+  if (lowered.kind !== "query") return false;
+  if (lowered.pointRead) return true;
+  if (
+    lowered.plan.volatile ||
+    lowered.reads.length !== 0 ||
+    lowered.plan.initPlans.length !== 0 ||
+    lowered.plan.hasRowLocking === true
+  )
+    return false;
+  const root = lowered.plan.root;
+  return root.op === "values" || (root.op === "project" && root.input.op === "values");
+}
+
 function toPlanned(lowered: LoweredStatement): PlannedStatement {
   const columns =
     lowered.kind === "query" || lowered.kind === "modify"
@@ -995,7 +1011,7 @@ function toPlanned(lowered: LoweredStatement): PlannedStatement {
     control: controlOf(lowered),
     catalogVersion: lowered.catalogVersion,
     lowered,
-    pointRead: lowered.kind === "query" && lowered.pointRead,
+    pointRead: isSyncEligibleQuery(lowered),
   };
 }
 
@@ -1193,7 +1209,7 @@ class ComposedSession implements EngineSession {
   }
 
   #pinOptions() {
-    return this.#lastCommitLsn === null ? {} : { atLeastLsn: this.#lastCommitLsn };
+    return this.#lastCommitLsn === null ? EMPTY_PIN_OPTIONS : { atLeastLsn: this.#lastCommitLsn };
   }
 
   #rules(catalog: () => CatalogView) {
@@ -1226,25 +1242,50 @@ class ComposedSession implements EngineSession {
   ): Execution {
     const prepared = this.#engine.prepare(plan);
     const options = this.#engine.options;
+    const statementTime =
+      plan.clockSlot === null && plan.initPlans.length === 0 ? 0n : this.#statementTime();
+    const sequences =
+      context.queryOnly === true
+        ? this.#readSequences
+        : guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal);
+    if (target.statement === null) {
+      return prepared.execute({
+        parameters: params,
+        statementTime,
+        reads: options.reads,
+        governor: options.governor,
+        spill: options.spill,
+        queryId: this.#engine.nextQueryId(),
+        sequences,
+        sequenceSession: this.sequences,
+        signal: context.signal,
+        resultWindowBytes: context.windowBytes,
+        resultFrameRows: context.frameRows,
+        ...(context.outputBuffers !== undefined ? { outputBuffers: context.outputBuffers } : {}),
+        returning,
+        snapshot: target.snapshot,
+        statement: null,
+        ...(target.writerHoldings !== undefined ? { writerHoldings: target.writerHoldings } : {}),
+      });
+    }
     return prepared.execute({
       parameters: params,
-      ...(input === undefined ? {} : { input }),
-      statementTime: this.#statementTime(),
+      ...(input !== undefined ? { input } : {}),
+      statementTime,
       reads: options.reads,
       governor: options.governor,
       spill: options.spill,
       queryId: this.#engine.nextQueryId(),
-      sequences:
-        context.queryOnly === true
-          ? this.#readSequences
-          : guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
+      sequences,
       sequenceSession: this.sequences,
       signal: context.signal,
       resultWindowBytes: context.windowBytes,
       resultFrameRows: context.frameRows,
-      ...(context.outputBuffers ? { outputBuffers: context.outputBuffers } : {}),
+      ...(context.outputBuffers !== undefined ? { outputBuffers: context.outputBuffers } : {}),
       returning,
-      ...target,
+      snapshot: null,
+      statement: target.statement,
+      ...(target.rowRules !== undefined ? { rowRules: target.rowRules } : {}),
     });
   }
 
@@ -1321,7 +1362,7 @@ class ComposedSession implements EngineSession {
     context: RunContext,
   ): SyncRun | { readonly continued: Run } | null {
     const lowered = statement.lowered;
-    if (lowered.kind !== "query" || !lowered.pointRead) return null;
+    if (lowered.kind !== "query" || !statement.pointRead) return null;
     const refused = this.#guard(statement);
     if (refused !== null) {
       this.fail();
@@ -1351,11 +1392,12 @@ class ComposedSession implements EngineSession {
       throw error;
     }
     const summary = execution.summary;
-    if (
-      execution.state === "executed" &&
-      summary !== null &&
-      this.#engine.durable(summary.requiresLsn) === null
-    ) {
+    const durability =
+      execution.state === "executed" && summary !== null
+        ? this.#engine.durable(summary.requiresLsn)
+        : null;
+    if (durability !== null) durability.catch(() => undefined);
+    if (execution.state === "executed" && summary !== null && durability === null) {
       const frames: ResultFrame[] = [];
       for (let frame = execution.results.poll(); frame !== null; frame = execution.results.poll()) {
         if (frame === undefined) throw new TypeError("An executed query left a frame pending");

@@ -1,4 +1,5 @@
 import { compileFastPoint, tryFastPoint } from "./fast-point.js";
+import { resultFrameMetadataBytes } from "./result-sink.js";
 import { MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
 import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./batch-input.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
@@ -1170,10 +1171,63 @@ export function compileModificationInput(plan: PhysicalPlan): Program {
   if (plan.root.op !== "modify") throw new TypeError("Expected complete modification input");
   return compileRecipe(plan, {}, true);
 }
+interface FastConstantPlan {
+  readonly batch: Batch;
+  readonly resultBytes: number;
+}
+
+/**
+ * Compiles a zero-table, single-row pure-literal query (e.g. `SELECT 1`) into a single-grant
+ * fast path that skips generic source sizing, `ReadStep`, `StepLoans`, and `Driver` setup while
+ * preserving full governor admission, profiling, and cancellation invariants.
+ */
+function compileFastConstant(plan: PhysicalPlan): FastConstantPlan | null {
+  if (
+    plan.placeholderCount !== 0 ||
+    plan.clockSlot !== null ||
+    plan.initPlans.length !== 0 ||
+    (plan.ftsParameters?.length ?? 0) !== 0
+  )
+    return null;
+  let exprs: readonly ScalarExpr[];
+  if (plan.root.op === "values") {
+    if (plan.root.rows.length !== 1) return null;
+    const row = plan.root.rows[0];
+    if (row === undefined) return null;
+    exprs = row;
+  } else if (plan.root.op === "project" && plan.root.input.op === "values") {
+    if (plan.root.input.rows.length !== 1) return null;
+    const inner = plan.root.input.rows[0];
+    if (!inner?.every((e) => e.op === "literal")) return null;
+    exprs = plan.root.exprs;
+  } else {
+    return null;
+  }
+  const cols = exprs.length;
+  if (cols !== plan.columns.length || cols > 32) return null;
+  const vectors: Vector[] = new Array<Vector>(cols);
+  let varlenBytes = 0;
+  for (let i = 0; i < cols; i++) {
+    const expr = exprs[i];
+    if (expr?.op !== "literal") return null;
+    const vec = expr.value;
+    if (vec.length !== 1) return null;
+    if (vec.data.layout === "decimal" && vec.data.coefficients.repr === "wide") return null;
+    if (vec.data.layout === "varlen") {
+      varlenBytes += vec.data.bytes.byteLength;
+      if (varlenBytes > 4096) return null;
+    }
+    vectors[i] = vec;
+  }
+  const resultBytes = Math.max(4096, resultFrameMetadataBytes(cols) + cols * 256 + varlenBytes * 2);
+  return { batch: { length: 1, columns: vectors, selection: null }, resultBytes };
+}
+
 function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: boolean): Program {
   if (options.aggregateInputPacking !== false)
     plan = { ...plan, root: packAggregateInputs(plan.root) };
   const fastPoint = inputOnly ? null : compileFastPoint(plan);
+  const fastConstant = inputOnly || fastPoint !== null ? null : compileFastConstant(plan);
   const windowBounds =
     options.windowTopK === false || plan.volatile
       ? new Map<number, number>()
@@ -1916,7 +1970,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             push(batch, transfer) {
               runtime.signal.throwIfAborted();
               const kind = rel.kind as "insert" | "update" | "delete";
-              const count = writer[kind](batch, null);
+              let count: MaybePromise<number>;
+              try {
+                count = writer[kind](batch, null);
+              } catch (error) {
+                transfer?.release();
+                throw error;
+              }
               const record = (n: number) => {
                 runtime.counts[
                   kind === "insert" ? "inserted" : kind === "update" ? "updated" : "deleted"
@@ -1924,18 +1984,31 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 transfer?.release();
               };
               if (count instanceof Promise) {
-                pending = count.then(record);
+                const inflight = count.then(
+                  (n) => {
+                    if (pending === inflight) pending = null;
+                    record(n);
+                  },
+                  (error: unknown) => {
+                    if (pending === inflight) pending = null;
+                    transfer?.release();
+                    throw error;
+                  },
+                );
+                pending = inflight;
                 return "blocked";
               }
               record(count);
               return "ready";
             },
             ready: () => pending ?? Promise.resolve(),
-            finish: () => downstream.finish(),
+            finish: () =>
+              pending !== null ? pending.then(() => downstream.finish()) : downstream.finish(),
             abort: (reason) => downstream.abort(reason),
           };
           const spool = runtime.modifyOutput?.(sink);
           if (!spool) throw new TypeError("Missing modification input spool");
+          if (spool === sink) runtime.dispose(() => pending?.catch(() => undefined));
           return child(runtime, spool, stops);
         };
       }
@@ -6228,6 +6301,31 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         genericProgram(runtime, sink),
       );
       if (fast !== false) return fast;
+    }
+    if (
+      fastConstant !== null &&
+      resultCopies === 1 &&
+      runtime.needsAtomicResult &&
+      runtime.request.parameters.length === 0 &&
+      !runtime.isAborted
+    ) {
+      runtime.beginFastResultReservation(fastConstant.resultBytes);
+      return then(runtime.reserve([]), () => {
+        const grant = runtime.takeFastResultGrant();
+        if (grant === null) return genericProgram(runtime, sink);
+        runtime.installFastResult(grant);
+        runtime.pipeline();
+        const rootProfile = runtime.profile(plan.root);
+        rootProfile.rowsOut += 1;
+        rootProfile.batchesOut += 1;
+        if (plan.root.op === "project") {
+          const inputProfile = runtime.profile(plan.root.input);
+          inputProfile.rowsOut += 1;
+          inputProfile.batchesOut += 1;
+        }
+        const pushed = sink.push(fastConstant.batch);
+        return pushed === "blocked" ? sink.ready().then(() => sink.finish()) : sink.finish();
+      });
     }
     if (resultCopies > 1 || compiledInitPlans.length > 0 || runtime.hasPendingInitPlans)
       return genericProgram(runtime, sink);
