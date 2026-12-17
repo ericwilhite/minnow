@@ -348,11 +348,7 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
       expect.any(Uint8Array),
       expect.objectContaining({ name: "bw_arrow", create: false }),
     );
-    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual([
-      "BEGIN TRANSACTION",
-      "COMMIT",
-      "CHECKPOINT",
-    ]);
+    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual(["BEGIN TRANSACTION", "COMMIT"]);
 
     fake.query.mockClear();
     fake.insertArrowFromIPCStream.mockClear();
@@ -371,7 +367,7 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
     expect(upsertSql[1]).toContain("ON CONFLICT");
     expect(upsertSql[2]).toBe('DROP TABLE IF EXISTS "__duckdb_upsert_stg_1"');
     expect(upsertSql[3]).toBe("COMMIT");
-    expect(upsertSql[4]).toBe("CHECKPOINT");
+    expect(upsertSql).toHaveLength(4);
 
     fake.query.mockClear();
     fake.insertArrowFromIPCStream.mockClear();
@@ -386,7 +382,7 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
     expect(updateSql[1]).toContain('UPDATE "bw_arrow" SET "payload_num"');
     expect(updateSql[2]).toBe('DROP TABLE IF EXISTS "__duckdb_update_stg_2"');
     expect(updateSql[3]).toBe("COMMIT");
-    expect(updateSql[4]).toBe("CHECKPOINT");
+    expect(updateSql).toHaveLength(4);
 
     // A write error must issue ROLLBACK and must not COMMIT or CHECKPOINT.
     fake.query.mockClear();
@@ -401,7 +397,7 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
     await session.close();
   });
 
-  it("checkpoints durable writes in openWriteSession", async () => {
+  it("commits writes to the OPFS WAL and checkpoints on session close", async () => {
     stubWorker();
     stubOpfs(new Map([["mdb-dataset-audit.duckdb", 8192]]));
     const session = await duckdbDriver.openWriteSession(makeRecord());
@@ -419,12 +415,10 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
     });
     fake.query.mockClear();
     await apply();
-    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual([
-      "BEGIN TRANSACTION",
-      "COMMIT",
-      "CHECKPOINT",
-    ]);
+    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual(["BEGIN TRANSACTION", "COMMIT"]);
+    fake.query.mockClear();
     await session.close();
+    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual(["CHECKPOINT"]);
     expect(fake.workerTerminated).toHaveBeenCalledOnce();
   });
 
@@ -481,11 +475,7 @@ describe("DuckDB-Wasm durable OPFS lifecycle", () => {
     );
     expect(preparedQuery).toHaveBeenCalledWith(1, 1.5, "g1-row-1", ts.toISOString());
     expect(preparedClose).toHaveBeenCalledOnce();
-    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual([
-      "BEGIN TRANSACTION",
-      "COMMIT",
-      "CHECKPOINT",
-    ]);
+    expect(fake.query.mock.calls.map(([sql]) => sql)).toEqual(["BEGIN TRANSACTION", "COMMIT"]);
 
     await session.close();
     expect(files.has("mdb-dataset-audit.duckdb.wal")).toBe(false);

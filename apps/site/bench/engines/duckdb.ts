@@ -31,7 +31,7 @@ import type {
 
 export const DUCKDB_REQUIRED_PACKAGE_VERSION = "1.32.0";
 export const DUCKDB_PERSISTENCE_LABEL =
-  "OPFS · persistent DuckDB database file (CHECKPOINT verified on reopen; flushed on close)";
+  "OPFS · persistent DuckDB file + WAL (CHECKPOINT on load/close; flushed on close)";
 
 const BATCH_ROWS = 50_000;
 const SQL_DIRECT_ROW_LIMIT = 100;
@@ -485,10 +485,10 @@ export const duckdbDriver: EngineDriver = {
         await instance.connection.query("ROLLBACK").catch(() => undefined);
         throw error;
       }
-      // DuckDB-Wasm 1.32.0's OPFS runtime leaves syncFile() as a no-op (flush() runs only in
-      // closeFile/dropFile). CHECKPOINT writes the transaction through to the OPFS database file;
-      // final OS-level flush happens when the session closes.
-      await instance.connection.query("CHECKPOINT");
+      // Commits land in DuckDB's OPFS WAL (`opfs://...duckdb.wal`) without forcing a full-DB
+      // CHECKPOINT on every single write, keeping writes apples-to-apples with WAL/journal commits
+      // in Minnow and SQLite. `close()` checkpoints the WAL into the `.duckdb` file and flushes.
+      // Note: DuckDB-Wasm 1.32.0 leaves `syncFile()` as a no-op, so OS-level flush runs on close.
     };
 
     return {

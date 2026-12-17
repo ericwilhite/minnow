@@ -1,6 +1,7 @@
 import { MinnowDatabase, type Result } from "@minnowdb/core";
 import type { StorageBackend } from "@minnowdb/core/storage/contracts";
 import { chooseBackend, deleteDatabase as deleteMinnowDatabase } from "@minnowdb/core/storage/auto";
+import librarySizes from "../../components/bench/library-sizes.json";
 import { commerceEntities, generateEntityBatch } from "../benchmark";
 import type { DatasetRecord, EngineId, EngineMaterialization } from "../protocol";
 import { canonicalizeRow, createSecondaryIndexes, createTableSql, normalizeRows } from "./shared";
@@ -25,12 +26,64 @@ export interface MinnowStorageBackend {
   id: EngineId;
   persistence: string;
   openBackend(record: DatasetRecord): Promise<StorageBackend>;
+  /** Actual persisted bytes on disk (OPFS files or IndexedDB object stores) for this dataset. */
+  storedBytes?(storageName: string): Promise<number>;
   deleteDataset(materialization: EngineMaterialization): Promise<void>;
 }
 
-async function estimatedStoredBytes(database: MinnowDatabase): Promise<number> {
-  const stats = await database.storageStats();
-  return stats.logBytes + (stats.retainedBytes ?? 0);
+const MINNOW_VERSION =
+  librarySizes.engines.find((entry) => entry.id === "minnow")?.version ?? "1.0.0";
+
+function recordByteLength(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (value instanceof ArrayBuffer) return value.byteLength;
+  if (ArrayBuffer.isView(value)) return value.byteLength;
+  if (typeof value === "string") return value.length;
+  if (value !== null && typeof value === "object") {
+    const length = (value as { length?: unknown }).length;
+    if (typeof length === "number") return length;
+    return JSON.stringify(value).length;
+  }
+  return 0;
+}
+
+/**
+ * Sums the actual persisted payload bytes inside Minnow's IndexedDB database (`minnow-core:<name>`):
+ * `data-index`, `log-index`, and `spill-index` hold the exact byte length of every stored extent,
+ * WAL record, and spill range; `roots` and `meta` hold the root slots and header metadata.
+ */
+async function measureIndexedDbStoredBytes(storageName: string): Promise<number> {
+  if (typeof globalThis.indexedDB === "undefined") return 0;
+  const dbName = `minnow-core:${storageName}`;
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = globalThis.indexedDB.open(dbName);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error(`Failed to open ${dbName}`));
+  });
+  try {
+    const storeNames = Array.from(db.objectStoreNames).filter(
+      (name) =>
+        name === "data-index" ||
+        name === "log-index" ||
+        name === "spill-index" ||
+        name === "roots" ||
+        name === "meta",
+    );
+    if (storeNames.length === 0) return 0;
+    const tx = db.transaction(storeNames, "readonly");
+    let total = 0;
+    for (const storeName of storeNames) {
+      const values = await new Promise<unknown[]>((resolve, reject) => {
+        const req = tx.objectStore(storeName).getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error ?? new Error(`Failed to read ${storeName}`));
+      });
+      for (const value of values) total += recordByteLength(value);
+    }
+    return total;
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -89,13 +142,43 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
             context.report(`MinnowDatabase · ${entity.name}`, completedRows);
           }
         }
-        dataStoredBytes = await estimatedStoredBytes(database);
-        indexMs =
-          record.secondaryIndexes === "foreign-keys"
-            ? await createSecondaryIndexes(entities, (sql) => database.execute(sql))
-            : 0;
-        indexStoredBytes = Math.max(0, (await estimatedStoredBytes(database)) - dataStoredBytes);
+        const measureStored = async (openDb: MinnowDatabase | null): Promise<number> => {
+          if (backend.storedBytes !== undefined) return backend.storedBytes(name);
+          if (openDb === null) return 0;
+          const stats = await openDb.storageStats();
+          return stats.logBytes + (stats.retainedBytes ?? 0);
+        };
+        let preIndexBytes: number | null = null;
+        if (record.secondaryIndexes === "foreign-keys") {
+          // Close before measuring pre-index bytes so the split between table data and secondary
+          // indexes uses the same physical on-disk byte accounting as the final `storedBytes`.
+          if (backend.storedBytes !== undefined) {
+            await database.close();
+            preIndexBytes = await measureStored(null);
+            store = await backend.openBackend(record);
+            database = await MinnowDatabase.open({
+              backend: store,
+              durability: record.durability,
+            });
+          } else {
+            preIndexBytes = await measureStored(database);
+          }
+          indexMs = await createSecondaryIndexes(entities, (sql) => database.execute(sql));
+        } else {
+          indexMs = 0;
+        }
+        const fallbackStoredBytes =
+          backend.storedBytes === undefined ? await measureStored(database) : 0;
         await database.close();
+
+        const storedBytes =
+          backend.storedBytes !== undefined ? await measureStored(null) : fallbackStoredBytes;
+        dataStoredBytes =
+          record.secondaryIndexes === "foreign-keys" ? (preIndexBytes ?? storedBytes) : storedBytes;
+        indexStoredBytes =
+          record.secondaryIndexes === "foreign-keys"
+            ? Math.max(0, storedBytes - dataStoredBytes)
+            : 0;
 
         store = await backend.openBackend(record);
         database = await MinnowDatabase.open({
@@ -111,12 +194,11 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
             `MinnowDatabase verification failed: expected ${String(orderRows)} orders, found ${String(found)}`,
           );
         }
-        const storedBytes = await estimatedStoredBytes(database);
         return {
           engine: backend.id,
           status: "ready",
           storageName: name,
-          version: "workspace",
+          version: MINNOW_VERSION,
           persistence: backend.persistence,
           dataStoredBytes,
           indexStoredBytes,
@@ -292,5 +374,6 @@ export const minnowDriver: EngineDriver = createMinnowDriver({
     }
     return chosen.backend;
   },
+  storedBytes: (storageName) => measureIndexedDbStoredBytes(storageName),
   deleteDataset: (materialization) => deleteMinnowDatabase(materialization.storageName),
 });

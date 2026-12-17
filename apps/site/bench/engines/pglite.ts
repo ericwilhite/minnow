@@ -1,5 +1,6 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { loadPglite } from "./vendored";
+import librarySizes from "../../components/bench/library-sizes.json";
 import { withBenchmarkCleanup } from "../cleanup";
 import { commerceEntities, generateEntityBatch } from "../benchmark";
 import type { DatasetRecord, EngineMaterialization } from "../protocol";
@@ -22,6 +23,8 @@ import type {
 } from "./session";
 
 const BATCH_ROWS = 50_000;
+const PGLITE_VERSION =
+  librarySizes.engines.find((entry) => entry.id === "pglite")?.version ?? "0.5.5";
 
 function dataDirName(record: DatasetRecord): string {
   return `mdb-dataset-${record.id}`;
@@ -202,7 +205,7 @@ export const pgliteDriver: EngineDriver = {
           engine: "pglite",
           status: "ready",
           storageName: await observedIndexedDbName(name),
-          version: "0.5.x",
+          version: PGLITE_VERSION,
           persistence:
             record.durability === "relaxed"
               ? "IndexedDB VFS · persistent PostgreSQL data directory · relaxed flush on reads, strict on writes"

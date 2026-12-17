@@ -277,8 +277,8 @@ export function WriteResults({
         Only the engine&rsquo;s own call is timed — reshaping rows into the form each API wants is
         the harness&rsquo;s cost, not the engine&rsquo;s.{" "}
         {durability === "relaxed"
-          ? "Durability: Minnow ran in relaxed mode; PGlite flushes IDBFS strictly; SQLite OPFS uses its default synchronous mode; DuckDB commits with CHECKPOINT on OPFS (its browser syncFile() is a no-op)."
-          : "Durability: Minnow ran in strict mode (WAL flush per commit); PGlite flushes IDBFS strictly; SQLite OPFS uses its default synchronous mode; DuckDB commits with CHECKPOINT on OPFS (its browser syncFile() is a no-op)."}
+          ? "Durability: Minnow ran in relaxed mode; PGlite flushes IDBFS strictly; SQLite OPFS uses its default synchronous mode (xSync per commit); DuckDB commits to its OPFS WAL and checkpoints on close (its browser syncFile() is a no-op)."
+          : "Durability: Minnow ran in strict mode (WAL flush per commit); PGlite flushes IDBFS strictly; SQLite OPFS uses its default synchronous mode (xSync per commit); DuckDB commits to its OPFS WAL and checkpoints on close (its browser syncFile() is a no-op)."}
       </p>
       <Coverage result={result} />
       {WORKLOADS.map((workload) => (
@@ -334,8 +334,8 @@ export function LiveResults({
       <h3 className="text-xl font-semibold">Live queries</h3>
       <p className="mt-1 text-sm text-fd-muted-foreground">
         Median of {result.sampleCount} commits per case, after one untimed warm-up: from issuing the
-        write through the worker client until the last affected subscription&rsquo;s{" "}
-        <code>onChange</code> has fired with its rows rebuilt on this side of the channel.{" "}
+        write until the last affected subscription&rsquo;s <code>onChange</code> has fired with its
+        rebuilt snapshot rows.{" "}
         {result.passed && hasCoverage(result)
           ? "Every affected subscription fired exactly once per commit and none of the others did."
           : "Expected coverage is incomplete, unavailable in this saved run, or includes failed subscription cases."}

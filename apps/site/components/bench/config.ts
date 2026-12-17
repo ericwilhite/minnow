@@ -83,7 +83,7 @@ export const ENGINES: readonly EngineChoice[] = [
     id: "duckdb",
     engine: "duckdb",
     label: "DuckDB-Wasm",
-    note: "DuckDB compiled to WebAssembly, writing through to an OPFS database file (opfs://, CHECKPOINT verified across close/reopen, flushed on close; no in-memory fallback).",
+    note: "DuckDB compiled to WebAssembly, persisting through an OPFS database file + WAL (opfs://, CHECKPOINT verified across close/reopen, flushed on close; no in-memory fallback).",
     ...duckdbSize,
   },
 ];
@@ -159,7 +159,7 @@ export const SUITES: readonly SuiteChoice[] = [
   {
     id: "live",
     label: "Live queries",
-    note: "1 to 100 subscriptions registered through the worker client, then one commit: the time until every affected subscription has been notified, with its rows in hand. Minnow only in this harness; PGlite’s live-query extension is not measured.",
+    note: "1 to 100 subscriptions registered via liveQuery(), then one commit: the time until every affected subscription has been notified with its updated rows. Minnow only in this harness; PGlite’s live-query extension is not measured.",
     needsDataset: true,
   },
   {
@@ -188,11 +188,11 @@ export const SCALES: readonly ScaleChoice[] = [1, 2, 5, 10].map((scale) => ({
 
 /** Rough stored bytes per engine at a scale, for the warning before a run starts. */
 const BASE_BYTES_PER_ROW: Record<EngineId, number> = {
-  minnow: 19,
-  "minnow-opfs": 20,
-  sqlite: 60,
+  minnow: 45,
+  "minnow-opfs": 41,
+  sqlite: 63,
   pglite: 150,
-  duckdb: 35,
+  duckdb: 78,
 };
 
 const INDEX_BYTES_PER_ROW: Record<EngineId, number> = {
