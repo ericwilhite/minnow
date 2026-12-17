@@ -50,6 +50,7 @@ import {
 } from "./vectors.js";
 import { MAX_SAFE } from "../../vector/int64.js";
 import { UnsupportedPlanError } from "../errors.js";
+import { SCRATCH, compare as compareLimbs, int64Words, scaleUp } from "./limbs.js";
 
 export type CompareOp = "=" | "<>" | "<" | "<=" | ">" | ">=";
 
@@ -88,6 +89,24 @@ function specialRank(special: number): number {
   return special === 3 ? -1 : special === 0 ? 0 : special === 2 ? 1 : 2;
 }
 
+const TWO32 = 4294967296;
+
+let cachedInt64A: BigInt64Array | null = null;
+let cachedWordsA: Uint32Array = new Uint32Array(0);
+let cachedInt64B: BigInt64Array | null = null;
+let cachedWordsB: Uint32Array = new Uint32Array(0);
+
+function wordsOfInt64(arr: BigInt64Array): Uint32Array {
+  if (arr === cachedInt64A) return cachedWordsA;
+  if (arr === cachedInt64B) return cachedWordsB;
+  const view = int64Words(arr);
+  cachedInt64B = cachedInt64A;
+  cachedWordsB = cachedWordsA;
+  cachedInt64A = arr;
+  cachedWordsA = view;
+  return view;
+}
+
 function decimalSlotOrder(ld: DecimalData, li: number, rd: DecimalData, ri: number): number {
   const xs = specialAt(ld, li);
   const ys = specialAt(rd, ri);
@@ -111,6 +130,54 @@ function decimalSlotOrder(ld: DecimalData, li: number, rd: DecimalData, ri: numb
       if (Math.abs(ax) <= MAX_SAFE && Math.abs(ay) <= MAX_SAFE)
         return ax < ay ? -1 : ax > ay ? 1 : 0;
     }
+  }
+  if ((lc.repr === "int64" || lc.repr === "safe") && (rc.repr === "int64" || rc.repr === "safe")) {
+    let loX: number;
+    let hiX: number;
+    if (lc.repr === "int64") {
+      const lw = wordsOfInt64(lc.values);
+      loX = lw[li * 2] ?? 0;
+      hiX = (lw[li * 2 + 1] ?? 0) | 0;
+    } else {
+      const x = lc.values[li] ?? 0;
+      hiX = Math.floor(x / TWO32);
+      loX = x - hiX * TWO32;
+    }
+    let loY: number;
+    let hiY: number;
+    if (rc.repr === "int64") {
+      const rw = wordsOfInt64(rc.values);
+      loY = rw[ri * 2] ?? 0;
+      hiY = (rw[ri * 2 + 1] ?? 0) | 0;
+    } else {
+      const y = rc.values[ri] ?? 0;
+      hiY = Math.floor(y / TWO32);
+      loY = y - hiY * TWO32;
+    }
+    if (sx === sy) {
+      if (hiX !== hiY) return hiX < hiY ? -1 : 1;
+      return loX < loY ? -1 : loX > loY ? 1 : 0;
+    }
+    const signX = hiX < 0 ? -1 : hiX === 0 && loX === 0 ? 0 : 1;
+    const signY = hiY < 0 ? -1 : hiY === 0 && loY === 0 ? 0 : 1;
+    if (signX !== signY) return signX < signY ? -1 : 1;
+    if (signX === 0) return 0;
+    const extX = hiX < 0 ? 0xffff_ffff : 0;
+    SCRATCH[0] = loX;
+    SCRATCH[1] = hiX >>> 0;
+    SCRATCH[2] = extX;
+    SCRATCH[3] = extX;
+    const extY = hiY < 0 ? 0xffff_ffff : 0;
+    SCRATCH[4] = loY;
+    SCRATCH[5] = hiY >>> 0;
+    SCRATCH[6] = extY;
+    SCRATCH[7] = extY;
+    if (sx < sy ? scaleUp(SCRATCH, 0, sy - sx) : scaleUp(SCRATCH, 1, sx - sy)) {
+      return compareLimbs(SCRATCH, 0, SCRATCH, 1);
+    }
+  }
+  if (lc.repr === "int128" && rc.repr === "int128" && sx === sy) {
+    return compareLimbs(lc.limbs, li, rc.limbs, ri);
   }
   return decimalOrder(coefficientAt(ld, li), sx, coefficientAt(rd, ri), sy);
 }
@@ -488,16 +555,36 @@ class CompareNode implements Compiled {
     }
     if (a.layout === "decimal") {
       const bd = b as DecimalData;
-      if (
-        a.scale !== null &&
-        a.scale === bd.scale &&
-        a.coefficients.repr === "safe" &&
-        bd.coefficients.repr === "safe" &&
-        a.specials === null &&
-        bd.specials === null
-      ) {
-        numberLoop(op, a.coefficients.values, as, bd.coefficients.values, bs, active, count, out);
-        return;
+      if (a.scale !== null && a.scale === bd.scale && a.specials === null && bd.specials === null) {
+        if (a.coefficients.repr === "safe" && bd.coefficients.repr === "safe") {
+          numberLoop(op, a.coefficients.values, as, bd.coefficients.values, bs, active, count, out);
+          return;
+        }
+        if (a.coefficients.repr === "int64" && bd.coefficients.repr === "int64") {
+          const lw = wordsOfInt64(a.coefficients.values);
+          const rw = wordsOfInt64(bd.coefficients.values);
+          for (let k = 0; k < count; k++) {
+            const i = active[k] ?? 0;
+            if (!validAt(validity, i)) {
+              out[i] = 0;
+              continue;
+            }
+            const li = i * as * 2;
+            const ri = i * bs * 2;
+            const hiX = (lw[li + 1] ?? 0) | 0;
+            const hiY = (rw[ri + 1] ?? 0) | 0;
+            let ord: number;
+            if (hiX !== hiY) {
+              ord = hiX < hiY ? -1 : 1;
+            } else {
+              const loX = lw[li] ?? 0;
+              const loY = rw[ri] ?? 0;
+              ord = loX < loY ? -1 : loX > loY ? 1 : 0;
+            }
+            out[i] = result[ord + 1] ?? 0;
+          }
+          return;
+        }
       }
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;

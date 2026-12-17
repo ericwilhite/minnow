@@ -291,11 +291,24 @@ function extractCalendarField(
   return [BigInt(n), 0, 0];
 }
 
+const MAX_SAFE_BIG = 9_007_199_254_740_991n;
+
+interface Int128ExtractBuffers {
+  readonly output: FlatVector;
+  readonly limbs: Uint32Array;
+  readonly scales: Uint16Array;
+  readonly specials: Uint8Array;
+}
+
 class TemporalExtract implements Compiled {
-  readonly #output: FlatVector;
-  readonly #limbs: Uint32Array | null;
-  readonly #scales: Uint16Array | null;
-  readonly #specials: Uint8Array | null;
+  readonly #capacity: number;
+  readonly #floatOutput: FlatVector | null;
+  readonly #safeOutput: FlatVector | null;
+  #int128Output: FlatVector | null = null;
+  #limbs: Uint32Array | null = null;
+  #scales: Uint16Array | null = null;
+  #specials: Uint8Array | null = null;
+  readonly #safeCoeffs: Float64Array | null;
   readonly #floats: Float64Array | null;
   readonly #validity: Uint32Array;
   constructor(
@@ -305,47 +318,100 @@ class TemporalExtract implements Compiled {
     arena: OutputArena,
   ) {
     const floating = type.kind === "float64";
-    arena.take(arena.capacity * (floating ? 8 : 19) + 4096);
-    const limbs = floating ? null : new Uint32Array(arena.capacity * 4);
-    const scales = floating ? null : new Uint16Array(arena.capacity);
-    const specials = floating ? null : new Uint8Array(arena.capacity);
-    const floats = floating ? new Float64Array(arena.capacity) : null;
-    this.#limbs = limbs;
-    this.#scales = scales;
-    this.#specials = specials;
-    this.#floats = floats;
+    this.#capacity = arena.capacity;
+    arena.take(arena.capacity * (floating ? 8 : 27) + 4096);
     this.#validity = arena.validity();
-    this.#output = {
-      form: "flat",
-      type,
-      length: 0,
-      validity: this.#validity,
-      data:
-        floats !== null
-          ? { layout: "f64", values: floats }
-          : {
-              layout: "decimal",
-              scale: null,
-              scales: scales ?? new Uint16Array(0),
-              coefficients: { repr: "int128", limbs: limbs ?? new Uint32Array(0) },
-              specials: specials ?? new Uint8Array(0),
-            },
+    if (floating) {
+      const floats = new Float64Array(arena.capacity);
+      this.#floats = floats;
+      this.#safeCoeffs = null;
+      this.#floatOutput = {
+        form: "flat",
+        type,
+        length: 0,
+        validity: this.#validity,
+        data: { layout: "f64", values: floats },
+      };
+      this.#safeOutput = null;
+    } else {
+      const safeCoeffs = new Float64Array(arena.capacity);
+      this.#floats = null;
+      this.#safeCoeffs = safeCoeffs;
+      this.#floatOutput = null;
+      this.#safeOutput = {
+        form: "flat",
+        type,
+        length: 0,
+        validity: this.#validity,
+        data: {
+          layout: "decimal",
+          scale: 0,
+          scales: null,
+          coefficients: { repr: "safe", values: safeCoeffs },
+          specials: null,
+        },
+      };
+    }
+  }
+  #ensureInt128(): Int128ExtractBuffers {
+    if (
+      this.#int128Output === null ||
+      this.#limbs === null ||
+      this.#scales === null ||
+      this.#specials === null
+    ) {
+      const limbs = new Uint32Array(this.#capacity * 4);
+      const scales = new Uint16Array(this.#capacity);
+      const specials = new Uint8Array(this.#capacity);
+      this.#limbs = limbs;
+      this.#scales = scales;
+      this.#specials = specials;
+      this.#int128Output = {
+        form: "flat",
+        type: this.type,
+        length: 0,
+        validity: this.#validity,
+        data: {
+          layout: "decimal",
+          scale: null,
+          scales,
+          coefficients: { repr: "int128", limbs },
+          specials,
+        },
+      };
+    }
+    return {
+      output: this.#int128Output,
+      limbs: this.#limbs,
+      scales: this.#scales,
+      specials: this.#specials,
     };
+  }
+  #allNullOutput(length: number): FlatVector {
+    this.#validity.fill(0);
+    if (this.#floatOutput !== null) {
+      this.#floatOutput.length = length;
+      this.#floatOutput.validity = this.#validity;
+      return this.#floatOutput;
+    }
+    this.#safeCoeffs?.fill(0, 0, length);
+    const out = this.#safeOutput;
+    if (out === null) throw new TypeError("TemporalExtract: missing safe output");
+    out.length = length;
+    out.validity = this.#validity;
+    return out;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const fieldV = this.field.evaluate(batch, rows);
     const inputV = this.input.evaluate(batch, rows);
     const fd = flatOf(fieldV).data as VarlenData;
     const id = flatOf(inputV).data;
-    this.#validity.fill(0);
-    if (this.#specials !== null) this.#specials.fill(0);
     const active = rowsIn(rows);
     const count = countIn(rows, batch.length);
     const inputType = this.input.type;
     const constField = fieldV.form === "constant";
     if (constField && !isValidSlot(fieldV, 0)) {
-      this.#output.length = batch.length;
-      return this.#output;
+      return this.#allNullOutput(batch.length);
     }
     // PostgreSQL STRICT semantics: parse the constant unit lazily only once at least one active
     // row has a non-NULL input, so all-NULL inputs return NULL instead of throwing unit errors.
@@ -367,8 +433,7 @@ class TemporalExtract implements Compiled {
         }
       }
       if (!hasNonNullInput) {
-        this.#output.length = batch.length;
-        return this.#output;
+        return this.#allNullOutput(batch.length);
       }
       constUnit = parseExtractField(fd, 0, inputType);
     }
@@ -389,17 +454,22 @@ class TemporalExtract implements Compiled {
       const validity = inputV.validity;
       const outValidity = this.#validity;
       const floats = this.#floats;
-      const limbs = this.#limbs;
-      const scales = this.#scales;
-      const specials = this.#specials;
+      const safeCoeffs = this.#safeCoeffs;
       const isDate = id.layout === "i32";
       const safeVals = isDate ? id.values : (id.values as { readonly values: Float64Array }).values;
       const dense = rows === null && validity === null;
+      if (validity !== null) outValidity.fill(0);
       let slow = false;
       for (let k = 0; k < count; k++) {
         const row = dense ? k : (active[k] ?? 0);
-        if (!dense && validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0)
+        if (
+          !dense &&
+          validity !== null &&
+          (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0
+        ) {
+          if (safeCoeffs !== null) safeCoeffs[row] = 0;
           continue;
+        }
         let days: number;
         if (isDate) {
           const raw = safeVals[row] ?? 0;
@@ -447,58 +517,110 @@ class TemporalExtract implements Compiled {
         }
         if (floats !== null) {
           floats[row] = n;
-        } else if (limbs !== null && scales !== null && specials !== null) {
-          const o = row * 4;
-          const ext = n < 0 ? 0xffff_ffff : 0;
-          limbs[o] = n >>> 0;
-          limbs[o + 1] = ext;
-          limbs[o + 2] = ext;
-          limbs[o + 3] = ext;
-          scales[row] = 0;
-          specials[row] = 0;
+        } else if (safeCoeffs !== null) {
+          safeCoeffs[row] = n + 0;
+        }
+        if (validity !== null) {
+          outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
+        }
+      }
+      if (!slow) {
+        const out = this.#floatOutput ?? this.#safeOutput;
+        if (out === null) throw new TypeError("TemporalExtract: missing output");
+        out.length = batch.length;
+        out.validity = validity === null ? null : outValidity;
+        return out;
+      }
+    }
+
+    const outValidity = this.#validity;
+    outValidity.fill(0);
+    const floats = this.#floats;
+    if (floats !== null && this.#floatOutput !== null) {
+      for (let k = 0; k < count; k++) {
+        const row = active[k] ?? 0;
+        if (!isValidSlot(fieldV, row) || !isValidSlot(inputV, row)) continue;
+        const unit = constUnit ?? parseExtractField(fd, slotIndex(fieldV, row), inputType);
+        const ii = slotIndex(inputV, row);
+        const rawDays = id.layout === "i32" ? (id.values[ii] ?? 0) : 0;
+        const rawMicros = id.layout === "int64" ? int64At(id.values, ii) : 0n;
+        const extracted = extractCalendarField(unit, inputType, rawDays, rawMicros);
+        if (extracted === null) continue;
+        const [coeff, scale, special] = extracted;
+        if (special === 2) floats[row] = Infinity;
+        else if (special === 3) floats[row] = -Infinity;
+        else if (scale === 0) floats[row] = Number(coeff);
+        else {
+          const factor = 10n ** BigInt(scale);
+          floats[row] = Number(coeff / factor) + Number(coeff % factor) / 10 ** scale;
         }
         outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
       }
-      if (!slow) {
-        this.#output.length = batch.length;
-        return this.#output;
-      }
-      this.#validity.fill(0);
-      if (this.#specials !== null) this.#specials.fill(0);
+      this.#floatOutput.length = batch.length;
+      this.#floatOutput.validity = outValidity;
+      return this.#floatOutput;
     }
 
+    const safeCoeffs = this.#safeCoeffs;
+    const safeOutput = this.#safeOutput;
+    if (safeCoeffs === null || safeOutput === null)
+      throw new TypeError("TemporalExtract: missing decimal output");
+    let wide: Int128ExtractBuffers | null = null;
     for (let k = 0; k < count; k++) {
       const row = active[k] ?? 0;
-      if (!isValidSlot(fieldV, row) || !isValidSlot(inputV, row)) continue;
+      if (!isValidSlot(fieldV, row) || !isValidSlot(inputV, row)) {
+        if (wide === null) safeCoeffs[row] = 0;
+        continue;
+      }
       const unit = constUnit ?? parseExtractField(fd, slotIndex(fieldV, row), inputType);
       const ii = slotIndex(inputV, row);
       const rawDays = id.layout === "i32" ? (id.values[ii] ?? 0) : 0;
       const rawMicros = id.layout === "int64" ? int64At(id.values, ii) : 0n;
       const extracted = extractCalendarField(unit, inputType, rawDays, rawMicros);
-      if (extracted === null) continue;
+      if (extracted === null) {
+        if (wide === null) safeCoeffs[row] = 0;
+        continue;
+      }
       const [coeff, scale, special] = extracted;
-      if (this.#floats !== null) {
-        if (special === 2) this.#floats[row] = Infinity;
-        else if (special === 3) this.#floats[row] = -Infinity;
-        else if (scale === 0) this.#floats[row] = Number(coeff);
-        else {
-          const factor = 10n ** BigInt(scale);
-          this.#floats[row] = Number(coeff / factor) + Number(coeff % factor) / 10 ** scale;
+      if (
+        wide === null &&
+        special === 0 &&
+        scale === 0 &&
+        coeff >= -MAX_SAFE_BIG &&
+        coeff <= MAX_SAFE_BIG
+      ) {
+        safeCoeffs[row] = Number(coeff) + 0;
+      } else {
+        if (wide === null) {
+          wide = this.#ensureInt128();
+          wide.specials.fill(0);
+          for (let p = 0; p < k; p++) {
+            const prevRow = active[p] ?? 0;
+            if ((((outValidity[prevRow >>> 5] ?? 0) >>> (prevRow & 31)) & 1) === 0) continue;
+            setInt128(wide.limbs, prevRow, BigInt(safeCoeffs[prevRow] ?? 0));
+            wide.scales[prevRow] = 0;
+            wide.specials[prevRow] = 0;
+          }
         }
-      } else if (this.#specials !== null && this.#limbs !== null && this.#scales !== null) {
-        this.#specials[row] = special;
+        wide.specials[row] = special;
         if (special === 0) {
-          setInt128(this.#limbs, row, coeff);
-          this.#scales[row] = scale;
+          setInt128(wide.limbs, row, coeff);
+          wide.scales[row] = scale;
         } else {
-          setInt128(this.#limbs, row, 0n);
-          this.#scales[row] = 0;
+          setInt128(wide.limbs, row, 0n);
+          wide.scales[row] = 0;
         }
       }
-      this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) | (1 << (row & 31));
     }
-    this.#output.length = batch.length;
-    return this.#output;
+    if (wide === null) {
+      safeOutput.length = batch.length;
+      safeOutput.validity = outValidity;
+      return safeOutput;
+    }
+    wide.output.length = batch.length;
+    wide.output.validity = outValidity;
+    return wide.output;
   }
 }
 

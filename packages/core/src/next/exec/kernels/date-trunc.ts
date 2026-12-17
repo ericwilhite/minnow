@@ -124,19 +124,47 @@ function truncate(value: bigint, unit: Unit): bigint {
   return result;
 }
 
+let lastBucketStart = NaN;
+let lastBucketEnd = NaN;
+
 /**
- * Exact safe-integer truncation for a finite safe timestamp (µs in ±MAX_SAFE).
- * Returns `NaN` if the truncated result leaves ±MAX_SAFE so the caller promotes to BigInt64Array.
+ * Computes the exact safe-integer bucket `[start, end)` containing `value` for `unit`,
+ * writing `[lastBucketStart, lastBucketEnd]` without allocation.
+ * Returns `false` if the truncated result leaves ±MAX_SAFE so the caller promotes to BigInt64Array.
+ * When the upper bound leaves ±MAX_SAFE, `lastBucketEnd` is `MAX_SAFE + 1` (exact 2^53) so every
+ * remaining safe input `<= MAX_SAFE` in the final bucket still hits the cache.
  */
-function truncateSafe(value: number, unit: Unit): number {
+function truncateBucketSafe(value: number, unit: Unit): boolean {
   const width = WIDTH_NUM[unit];
   if (width !== undefined) {
-    if (width === 1) return value;
+    if (width === 1) {
+      lastBucketStart = value;
+      lastBucketEnd = value + 1;
+      return true;
+    }
     const rem = value % width;
-    if (rem >= 0) return value - rem;
-    const base = value - rem;
-    if (base < -MAX_SAFE + width) return NaN;
-    return base - width;
+    let start: number;
+    if (rem >= 0) {
+      start = value - rem;
+    } else {
+      const base = value - rem;
+      if (base < -MAX_SAFE + width) return false;
+      start = base - width;
+    }
+    lastBucketStart = start;
+    lastBucketEnd = start <= MAX_SAFE - width ? start + width : MAX_SAFE + 1;
+    return true;
+  }
+  if (unit === "month" && value >= FAST_MONTH_MIN_MICROS && value < FAST_MONTH_MAX_MICROS) {
+    let days = Math.floor(value / MICROS_PER_DAY_NUM);
+    if (days * MICROS_PER_DAY_NUM > value) days -= 1;
+    const d = days - FAST_MONTH_MIN_DAYS;
+    const qrem = d - ((d / 1461) | 0) * 1461;
+    const truncDays = days - (QUAD_DAY_MINUS_1[qrem] ?? 0);
+    const endDays = days + (QUAD_MONTH_REMAIN[qrem] ?? 0);
+    lastBucketStart = truncDays * MICROS_PER_DAY_NUM;
+    lastBucketEnd = endDays * MICROS_PER_DAY_NUM;
+    return true;
   }
   const rem = value % MICROS_PER_DAY_NUM;
   let dayStart: number;
@@ -144,12 +172,14 @@ function truncateSafe(value: number, unit: Unit): number {
     dayStart = value - rem;
   } else {
     const base = value - rem;
-    if (base < -MAX_SAFE + MICROS_PER_DAY_NUM) return NaN;
+    if (base < -MAX_SAFE + MICROS_PER_DAY_NUM) return false;
     dayStart = base - MICROS_PER_DAY_NUM;
   }
   let days = dayStart / MICROS_PER_DAY_NUM;
+  let endDays: number;
   if (unit === "week") {
     days -= (((days + 5) % 7) + 7) % 7;
+    endDays = days + 7;
   } else {
     // Inline Hinnant civil_from_days without allocating a tuple.
     const z = days + EPOCH_SHIFT;
@@ -160,37 +190,48 @@ function truncateSafe(value: number, unit: Unit): number {
     );
     const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
     const mp = Math.floor((5 * doy + 2) / 153);
+    let month = mp < 10 ? mp + 3 : mp - 9;
+    let year = yoe + era * 400 + (month <= 2 ? 1 : 0);
     if (unit === "month") {
       const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
       days -= day - 1;
+      endDays = month === 12 ? daysFromCivil(year + 1, 1, 1) : daysFromCivil(year, month + 1, 1);
     } else {
-      let month = mp < 10 ? mp + 3 : mp - 9;
-      let year = yoe + era * 400 + (month <= 2 ? 1 : 0);
       switch (unit) {
         case "millennium":
           year = Math.floor((year - 1) / 1000) * 1000 + 1;
           month = 1;
+          endDays = daysFromCivil(year + 1000, 1, 1);
           break;
         case "century":
           year = Math.floor((year - 1) / 100) * 100 + 1;
           month = 1;
+          endDays = daysFromCivil(year + 100, 1, 1);
           break;
         case "decade":
           year = Math.floor(year / 10) * 10;
           month = 1;
+          endDays = daysFromCivil(year + 10, 1, 1);
           break;
         case "year":
           month = 1;
+          endDays = daysFromCivil(year + 1, 1, 1);
           break;
         case "quarter":
           month = Math.floor((month - 1) / 3) * 3 + 1;
+          endDays =
+            month === 10 ? daysFromCivil(year + 1, 1, 1) : daysFromCivil(year, month + 3, 1);
           break;
+        default:
+          return false;
       }
       days = daysFromCivil(year, month, 1);
     }
   }
-  if (days < -MAX_SAFE_DAYS || days > MAX_SAFE_DAYS) return NaN;
-  return days * MICROS_PER_DAY_NUM;
+  if (days < -MAX_SAFE_DAYS || days > MAX_SAFE_DAYS) return false;
+  lastBucketStart = days * MICROS_PER_DAY_NUM;
+  lastBucketEnd = endDays <= MAX_SAFE_DAYS ? endDays * MICROS_PER_DAY_NUM : MAX_SAFE + 1;
+  return true;
 }
 
 function parseUnitToken(
@@ -330,58 +371,82 @@ class DateTrunc implements Compiled {
                 continue;
               }
               /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
-              const rem = v % MICROS_PER_DAY_NUM;
-              let dayStart: number;
-              if (rem >= 0) {
-                dayStart = v - rem;
-              } else {
-                const base = v - rem;
-                if (base < -MAX_SAFE + MICROS_PER_DAY_NUM) {
-                  promoted = true;
-                  break;
-                }
-                dayStart = base - MICROS_PER_DAY_NUM;
-              }
-              const days = dayStart / MICROS_PER_DAY_NUM;
-              const z = days + EPOCH_SHIFT;
-              const era = Math.floor(z / 146_097);
-              const doe = z - era * 146_097;
-              const yoe = Math.floor(
-                (doe -
-                  Math.floor(doe / 1460) +
-                  Math.floor(doe / 36_524) -
-                  Math.floor(doe / 146_096)) /
-                  365,
-              );
-              const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
-              const mp = Math.floor((5 * doy + 2) / 153);
-              const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
-              const truncDays = days - (day - 1);
-              if (truncDays < -MAX_SAFE_DAYS || truncDays > MAX_SAFE_DAYS) {
+              if (!truncateBucketSafe(v, constUnit)) {
                 promoted = true;
                 break;
               }
-              out[row] = truncDays * MICROS_PER_DAY_NUM;
+              cachedStart = lastBucketStart;
+              cachedEnd = lastBucketEnd;
+              out[row] = cachedStart;
             }
+          } else if (constUnit === "microsecond") {
+            for (let row = 0; row < count; row++) out[row] = src[row] ?? 0;
           } else {
+            let cachedStart = NaN;
+            let cachedEnd = NaN;
             for (let row = 0; row < count; row++) {
-              const r = truncateSafe(src[row] ?? 0, constUnit);
-              if (r !== r) {
+              const v = src[row] ?? 0;
+              if (v >= cachedStart && v < cachedEnd) {
+                out[row] = cachedStart;
+                continue;
+              }
+              if (!truncateBucketSafe(v, constUnit)) {
                 promoted = true;
                 break;
               }
-              out[row] = r;
+              cachedStart = lastBucketStart;
+              cachedEnd = lastBucketEnd;
+              out[row] = cachedStart;
             }
           }
-        } else {
+        } else if (constUnit === "month" && stride === 1) {
+          let cachedStart = NaN;
+          let cachedEnd = NaN;
+          /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
           for (let k = 0; k < count; k++) {
-            const row = active[k] ?? 0;
-            const r = truncateSafe(src[row * stride] ?? 0, constUnit);
-            if (r !== r) {
+            const row = active[k] as number;
+            const v = src[row] as number;
+            if (v >= cachedStart && v < cachedEnd) {
+              out[row] = cachedStart;
+              continue;
+            }
+            if (v >= FAST_MONTH_MIN_MICROS && v < FAST_MONTH_MAX_MICROS) {
+              let days = Math.floor(v / MICROS_PER_DAY_NUM);
+              if (days * MICROS_PER_DAY_NUM > v) days -= 1;
+              const d = days - FAST_MONTH_MIN_DAYS;
+              const qrem = d - ((d / 1461) | 0) * 1461;
+              const truncDays = days - (QUAD_DAY_MINUS_1[qrem] as number);
+              cachedStart = truncDays * MICROS_PER_DAY_NUM;
+              cachedEnd = (days + (QUAD_MONTH_REMAIN[qrem] as number)) * MICROS_PER_DAY_NUM;
+              out[row] = cachedStart;
+              continue;
+            }
+            /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+            if (!truncateBucketSafe(v, constUnit)) {
               promoted = true;
               break;
             }
-            out[row] = r;
+            cachedStart = lastBucketStart;
+            cachedEnd = lastBucketEnd;
+            out[row] = cachedStart;
+          }
+        } else {
+          let cachedStart = NaN;
+          let cachedEnd = NaN;
+          for (let k = 0; k < count; k++) {
+            const row = active[k] ?? 0;
+            const v = src[row * stride] ?? 0;
+            if (v >= cachedStart && v < cachedEnd) {
+              out[row] = cachedStart;
+              continue;
+            }
+            if (!truncateBucketSafe(v, constUnit)) {
+              promoted = true;
+              break;
+            }
+            cachedStart = lastBucketStart;
+            cachedEnd = lastBucketEnd;
+            out[row] = cachedStart;
           }
         }
         if (!promoted) {
@@ -392,16 +457,24 @@ class DateTrunc implements Compiled {
       } else {
         const validity = this.#validity;
         validity.fill(0);
+        let cachedStart = NaN;
+        let cachedEnd = NaN;
         for (let k = 0; k < count; k++) {
           const row = active[k] ?? 0;
           const vSlot = row * stride;
           if (((inVal[vSlot >>> 5] ?? 0) & (1 << (vSlot & 31))) === 0) continue;
-          const r = truncateSafe(src[vSlot] ?? 0, constUnit);
-          if (r !== r) {
-            promoted = true;
-            break;
+          const v = src[vSlot] ?? 0;
+          if (v >= cachedStart && v < cachedEnd) {
+            out[row] = cachedStart;
+          } else {
+            if (!truncateBucketSafe(v, constUnit)) {
+              promoted = true;
+              break;
+            }
+            cachedStart = lastBucketStart;
+            cachedEnd = lastBucketEnd;
+            out[row] = cachedStart;
           }
-          out[row] = r;
           validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
         }
         if (!promoted) {

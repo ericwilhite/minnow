@@ -1030,8 +1030,11 @@ class DecimalNode extends BinaryNode {
     const pairKeys = this.#pairKeys;
     if (order === null || ends === null || pairKeys === null) return null;
     const op = this.#op;
+    let fitsSafe = true;
     let fits = true;
     let anySpecial = false;
+    let uniformScale = -1;
+    let isUniform = true;
     let start = 0;
     for (let p = 0; p < pairs; p++) {
       const end = ends[p] ?? 0;
@@ -1040,6 +1043,10 @@ class DecimalNode extends BinaryNode {
       const sb = key & 0x3fff;
       const scale = op === MUL ? sa + sb : Math.max(sa, sb);
       if (scale > NUMERIC_MAX_SCALE) return null;
+      if (end > start) {
+        if (uniformScale === -1) uniformScale = scale;
+        else if (uniformScale !== scale) isUniform = false;
+      }
       const da = op === MUL ? 0 : scale - sa;
       const db = op === MUL ? 0 : scale - sb;
       for (let k = start; k < end; k++) {
@@ -1056,6 +1063,7 @@ class DecimalNode extends BinaryNode {
         if (xs !== 0 || ys !== 0) {
           specials[i] = special(op, xs, ys, sign(SCRATCH, 0), sign(SCRATCH, 1));
           anySpecial = true;
+          fitsSafe = false;
           setNumber(out, i, 0);
           continue;
         }
@@ -1067,9 +1075,23 @@ class DecimalNode extends BinaryNode {
             scaleUp(SCRATCH, 1, db) &&
             addTo(out, i, SCRATCH, 0, SCRATCH, 1, op === SUB);
         if (!ok) return null;
-        if (fits && !fitsInt64(out, i)) fits = false;
+        if (fitsSafe && !fitsSafeLimb(out, i)) fitsSafe = false;
+        if (!fitsSafe && fits && !fitsInt64(out, i)) fits = false;
       }
       start = end;
+    }
+    if (fitsSafe && !anySpecial) {
+      const safe = this.#safeCoefficients;
+      for (let k = 0; k < count; k++) {
+        const i = rows[k] ?? 0;
+        if (!validAt(validity, i)) {
+          safe[i] = 0;
+          continue;
+        }
+        const o = i * 4;
+        safe[i] = ((out[o + 1] ?? 0) | 0) * LIMB_TWO32 + (out[o] ?? 0);
+      }
+      return isUniform ? this.#uniform(uniformScale < 0 ? 0 : uniformScale) : this.#perSlot;
     }
     if (fits) {
       const words = this.#ensureInt64Words();
@@ -1151,6 +1173,20 @@ class DecimalNode extends BinaryNode {
 }
 
 const EMPTY_WORDS = new Uint32Array(0);
+const LIMB_TWO32 = 4294967296;
+
+/** Whether 128-bit two's-complement limb `t[at]` fits in ±(2^53 − 1) (exact JS safe integer). */
+function fitsSafeLimb(t: Uint32Array, at: number): boolean {
+  const o = at * 4;
+  const w2 = t[o + 2] ?? 0;
+  const w3 = t[o + 3] ?? 0;
+  const w1 = t[o + 1] ?? 0;
+  if (w3 === 0 && w2 === 0) return w1 >>> 21 === 0;
+  if (w3 === 0xffff_ffff && w2 === 0xffff_ffff) {
+    return w1 > 0xffe0_0000 || (w1 === 0xffe0_0000 && (t[o] ?? 0) !== 0);
+  }
+  return false;
+}
 
 /** c / 10^digits rounded half away from zero. */
 function roundHalfAway(c: bigint, digits: number): bigint {

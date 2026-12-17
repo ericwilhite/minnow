@@ -744,14 +744,89 @@ function condition(
     projected.selection = batch.selection;
     try {
       const vector = compiled.evaluate(projected, batch.selection);
-      const n = batch.selection?.count ?? batch.length;
+      const sel = batch.selection;
+      const n = sel !== null ? sel.count : batch.length;
+      const target = out.rows;
       let count = 0;
-      for (let k = 0; k < n; k++) {
-        const row = batch.selection?.rows[k] ?? k;
-        const [flat, at] = slotOf(vector, row);
-        const valid = isValidSlot(flat, at);
-        if (unknown ? !valid : valid && flat.data.layout === "bool" && flat.data.values[at] === 1)
-          out.rows[count++] = row;
+      if (vector.form === "flat") {
+        const validity = vector.validity;
+        if (unknown) {
+          if (validity !== null) {
+            if (sel === null) {
+              for (let i = 0; i < n; i++) {
+                if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) target[count++] = i;
+              }
+            } else {
+              const src = sel.rows;
+              for (let k = 0; k < n; k++) {
+                const i = src[k] ?? 0;
+                if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) target[count++] = i;
+              }
+            }
+          }
+        } else if (vector.data.layout === "bool") {
+          const values = vector.data.values;
+          if (sel === null) {
+            if (validity === null) {
+              for (let i = 0; i < n; i++) {
+                target[count] = i;
+                count += values[i] ?? 0;
+              }
+            } else {
+              for (let i = 0; i < n; i++) {
+                if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) {
+                  target[count] = i;
+                  count += values[i] ?? 0;
+                }
+              }
+            }
+          } else {
+            const src = sel.rows;
+            if (validity === null) {
+              for (let k = 0; k < n; k++) {
+                const i = src[k] ?? 0;
+                target[count] = i;
+                count += values[i] ?? 0;
+              }
+            } else {
+              for (let k = 0; k < n; k++) {
+                const i = src[k] ?? 0;
+                if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) {
+                  target[count] = i;
+                  count += values[i] ?? 0;
+                }
+              }
+            }
+          }
+        }
+      } else if (vector.form === "constant") {
+        const valid = vector.value.validity === null || ((vector.value.validity[0] ?? 0) & 1) !== 0;
+        const keep = unknown
+          ? !valid
+          : valid && vector.value.data.layout === "bool" && vector.value.data.values[0] === 1;
+        if (keep) {
+          if (sel === null) {
+            for (let i = 0; i < n; i++) target[count++] = i;
+          } else {
+            const src = sel.rows;
+            for (let k = 0; k < n; k++) target[count++] = src[k] ?? 0;
+          }
+        }
+      } else {
+        const dict = vector.dictionary;
+        const dictVal = dict.validity;
+        const vecVal = vector.validity;
+        const codes = vector.codes;
+        const boolValues = dict.data.layout === "bool" ? dict.data.values : null;
+        for (let k = 0; k < n; k++) {
+          const row = sel !== null ? (sel.rows[k] ?? 0) : k;
+          const code = codes[row] ?? 0;
+          const valid =
+            (vecVal === null || ((vecVal[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) &&
+            (dictVal === null || ((dictVal[code >>> 5] ?? 0) & (1 << (code & 31))) !== 0);
+          if (unknown ? !valid : valid && boolValues !== null && boolValues[code] === 1)
+            target[count++] = row;
+        }
       }
       out.count = count;
       return out;
