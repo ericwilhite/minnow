@@ -7,28 +7,38 @@
  *   NULLs, pre-1970/pre-1904/post-2100 dates, leap days, and wide fallback
  * - Monomorphic flat/constant/dictionary bool loops in join residual filters (3-valued logic)
  */
+import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { seedsFor } from "../../../testing/seeds.js";
 import { MinnowDatabase } from "../../owner/database.js";
 import { MemoryBackend } from "../../storage/memory-store.js";
 import {
+  DATE_NEG_INFINITY,
   DATE_POS_INFINITY,
+  TIMESTAMP_NEG_INFINITY,
   TIMESTAMP_POS_INFINITY,
+  civilFromDays,
   daysFromCivil,
   formatTimestamp,
 } from "../../temporal.js";
-import type { DecimalData, FlatVector, Selection } from "../../vector/vector.js";
+import type { DecimalData, FlatVector, Selection, Vector } from "../../vector/vector.js";
+import { accumulatorFor } from "../agg/states.js";
+import { DivisionByZeroError } from "../errors.js";
+import { IDENTITY } from "./vectors.js";
 import {
   BOOL,
   DATE,
+  I32,
   TS,
+  UNCHARGED,
   batchOf,
   bigints,
   call,
   cmp,
   col,
   compileFor,
+  constant,
   decimal,
   decimals,
   dictionary,
@@ -787,6 +797,626 @@ describe("SQL integration: EXTRACT cohort math, DATE_TRUNC memoization, and join
         true,
         null,
         false,
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+});
+
+describe("Constant (stride-0) decimal uniform-scale fast path & agg parity", () => {
+  const ALL_ARITH = ["add", "sub", "mul", "div", "mod"] as const;
+
+  function makeConstLiteral(
+    v: DecimalValue,
+    tier: "safe" | "int64" | "int128",
+    useScaleForm: boolean,
+  ): FlatVector {
+    const s = Array.isArray(v) ? (v[1] as number) : 0;
+    return decimals(DEC, [v], tier, useScaleForm ? s : null);
+  }
+
+  function evalOrError(
+    expr: Parameters<typeof evaluate>[0],
+    batch: Parameters<typeof evaluate>[1],
+  ): { ok: true; values: unknown[] } | { ok: false; kind: string } {
+    try {
+      return { ok: true, values: evaluate(expr, batch) };
+    } catch (e) {
+      return { ok: false, kind: e instanceof DivisionByZeroError ? "22012" : String(e) };
+    }
+  }
+
+  const edgeCoeff = fc.oneof(
+    fc.constantFrom(
+      0n,
+      1n,
+      -1n,
+      12n,
+      -12n,
+      100n,
+      MAX_SAFE_BIG,
+      -MAX_SAFE_BIG,
+      MAX_SAFE_BIG + 1n,
+      -(MAX_SAFE_BIG + 1n),
+      MAX_SAFE_BIG / 10n,
+      MAX_SAFE_BIG / 10n + 1n,
+      -(MAX_SAFE_BIG / 10n + 1n),
+      INT64_MAX,
+      INT64_MIN,
+    ),
+    fc.bigInt({ min: -1_000_000n, max: 1_000_000n }),
+    fc.bigInt({ min: -MAX_SAFE_BIG, max: MAX_SAFE_BIG }),
+  );
+
+  const anyDecVal: fc.Arbitrary<DecimalValue> = fc.oneof(
+    { weight: 1, arbitrary: fc.constant<DecimalValue>(null) },
+    { weight: 1, arbitrary: fc.constantFrom<DecimalValue>("NaN", "Infinity", "-Infinity") },
+    { weight: 6, arbitrary: fc.tuple(edgeCoeff, fc.integer({ min: 0, max: 18 })) },
+  );
+
+  it.each(SEEDS)(
+    "scales-form and scale-form decimal constants produce identical results & scales across +, -, *, /, %, and all 6 comparisons (seed %i)",
+    (seed) => {
+      fc.assert(
+        fc.property(
+          fc.array(anyDecVal, { minLength: 1, maxLength: 12 }),
+          anyDecVal,
+          fc.boolean(),
+          fc.boolean(),
+          fc.boolean(),
+          (colVals, litVal, forceUniformCol, constOnLeft, useSelection) => {
+            const colScale = forceUniformCol ? uniformScaleOf(colVals) : null;
+            const colTiers = tierChoices(colVals);
+            const litTiers = tierChoices([litVal]);
+            const colTier = colTiers[0] ?? "int128";
+            const litTier = litTiers[0] ?? "int128";
+
+            const colVec = decimals(DEC, colVals, colTier, colScale);
+            const litScaleForm = makeConstLiteral(litVal, litTier, true);
+            const litScalesForm = makeConstLiteral(litVal, litTier, false);
+
+            // Confirm test actually exercises both forms when finite.
+            if (Array.isArray(litVal)) {
+              expect((litScaleForm.data as DecimalData).scale).toBe(litVal[1]);
+              expect((litScalesForm.data as DecimalData).scale).toBeNull();
+              expect((litScalesForm.data as DecimalData).scales?.[0]).toBe(litVal[1]);
+            }
+
+            const sel: Selection | null =
+              useSelection && colVals.length >= 2
+                ? {
+                    rows: Uint16Array.from(
+                      Array.from({ length: colVals.length }, (_, i) => i).filter(
+                        (i) => i % 2 === 0,
+                      ),
+                    ),
+                    count: Math.ceil(colVals.length / 2),
+                  }
+                : null;
+            const batch = batchOf([colVec], sel);
+
+            for (const op of ALL_ARITH) {
+              const exprScale = constOnLeft
+                ? call(op, DEC, lit(litScaleForm), col(0, DEC))
+                : call(op, DEC, col(0, DEC), lit(litScaleForm));
+              const exprScales = constOnLeft
+                ? call(op, DEC, lit(litScalesForm), col(0, DEC))
+                : call(op, DEC, col(0, DEC), lit(litScalesForm));
+              expect(
+                evalOrError(exprScales, batch),
+                `${op} constOnLeft=${String(constOnLeft)}`,
+              ).toEqual(evalOrError(exprScale, batch));
+            }
+
+            for (const op of CMP_OPS) {
+              const exprScale = constOnLeft
+                ? cmp(op, lit(litScaleForm), col(0, DEC))
+                : cmp(op, col(0, DEC), lit(litScaleForm));
+              const exprScales = constOnLeft
+                ? cmp(op, lit(litScalesForm), col(0, DEC))
+                : cmp(op, col(0, DEC), lit(litScalesForm));
+              const activeIndices =
+                sel === null
+                  ? Array.from({ length: colVals.length }, (_, i) => i)
+                  : Array.from(sel.rows.subarray(0, sel.count));
+              const expectedCmp = activeIndices.map((idx) =>
+                constOnLeft
+                  ? refCompare(op, litVal, colVals[idx] ?? null)
+                  : refCompare(op, colVals[idx] ?? null, litVal),
+              );
+              const resScales = evaluate(exprScales, batch);
+              const resScale = evaluate(exprScale, batch);
+              expect(resScales, `cmp ${op} constOnLeft=${String(constOnLeft)} vs scale`).toEqual(
+                resScale,
+              );
+              expect(resScales, `cmp ${op} constOnLeft=${String(constOnLeft)} vs ref`).toEqual(
+                expectedCmp,
+              );
+            }
+          },
+        ),
+        { seed, numRuns: 200 },
+      );
+    },
+  );
+
+  it("emits uniform safe scale for uniform-column op scales-form constant and preserves -0, scale rules, and MUL > 16383", () => {
+    const colVec = decimals(
+      DEC,
+      [
+        [-5n, 1],
+        [10n, 1],
+        [0n, 1],
+      ],
+      "safe",
+      1,
+    );
+    const constTwoScale = decimals(DEC, [[200n, 2]], "safe", null); // 2.00 in scales form
+    const constZero = decimals(DEC, [[0n, 0]], "safe", null); // 0 in scales form
+
+    // 1.0 + 2.00 -> uniform scale 2, safe tier.
+    const compiledAdd = compileFor(call("add", DEC, col(0, DEC), lit(constTwoScale)), [DEC]);
+    const addOut = compiledAdd.evaluate(batchOf([colVec]), null) as FlatVector;
+    const addData = addOut.data as DecimalData;
+    expect(addData.scale).toBe(2);
+    expect(addData.scales).toBeNull();
+    expect(addData.coefficients.repr).toBe("safe");
+    expect([0, 1, 2].map((i) => valueAt(addOut, i))).toEqual([
+      [150n, 2],
+      [300n, 2],
+      [200n, 2],
+    ]);
+
+    // 1.50 * 2.0 (scale 2 * scales-form scale 1 -> uniform scale 3).
+    const col150 = decimals(DEC, [[150n, 2]], "safe", 2);
+    const const20 = decimals(DEC, [[20n, 1]], "safe", null);
+    const compiledMul = compileFor(call("mul", DEC, col(0, DEC), lit(const20)), [DEC]);
+    const mulOut = compiledMul.evaluate(batchOf([col150]), null) as FlatVector;
+    const mulData = mulOut.data as DecimalData;
+    expect(mulData.scale).toBe(3);
+    expect(mulData.scales).toBeNull();
+    expect(mulData.coefficients.repr).toBe("safe");
+    expect(valueAt(mulOut, 0)).toEqual([3000n, 3]);
+
+    // (-5) * 0 -> +0 (never -0).
+    const compiledZero = compileFor(call("mul", DEC, col(0, DEC), lit(constZero)), [DEC]);
+    const zeroOut = compiledZero.evaluate(batchOf([colVec]), null) as FlatVector;
+    const zeroData = zeroOut.data as DecimalData;
+    expect(zeroData.scale).toBe(1);
+    expect(zeroData.coefficients.repr).toBe("safe");
+    if (zeroData.coefficients.repr === "safe") {
+      expect(Object.is(zeroData.coefficients.values[0], 0)).toBe(true);
+    }
+
+    // MUL with scale sum > 16,383 falls back identically for scales-form vs scale-form.
+    const hiCol = decimals(DEC, [[12345n, 10_000]], "safe", 10_000);
+    const hiLitScales = decimals(DEC, [[6789n, 7_000]], "safe", null);
+    const hiLitScale = decimals(DEC, [[6789n, 7_000]], "safe", 7_000);
+    expect(evaluate(call("mul", DEC, col(0, DEC), lit(hiLitScales)), batchOf([hiCol]))).toEqual(
+      evaluate(call("mul", DEC, col(0, DEC), lit(hiLitScale)), batchOf([hiCol])),
+    );
+
+    // Mixed-scale compare where column scaling overflows MAX_SAFE on some rows and succeeds on others.
+    const bigColVals: DecimalValue[] = [
+      [MAX_SAFE_BIG, 0],
+      [-MAX_SAFE_BIG, 0],
+      [100n, 0],
+      [150n, 0],
+      null,
+    ];
+    const bigCol = decimals(DEC, bigColVals, "safe", 0);
+    const litScale2Val: DecimalValue = [15000n, 2]; // 150.00
+    const litScale2 = decimals(DEC, [litScale2Val], "safe", null);
+    const litScale2Ref = decimals(DEC, [litScale2Val], "safe", 2);
+    for (const op of CMP_OPS) {
+      const colLeftRef = bigColVals.map((v) => refCompare(op, v, litScale2Val));
+      const litLeftRef = bigColVals.map((v) => refCompare(op, litScale2Val, v));
+      expect(evaluate(cmp(op, col(0, DEC), lit(litScale2)), batchOf([bigCol]))).toEqual(colLeftRef);
+      expect(evaluate(cmp(op, col(0, DEC), lit(litScale2Ref)), batchOf([bigCol]))).toEqual(
+        colLeftRef,
+      );
+      expect(evaluate(cmp(op, lit(litScale2), col(0, DEC)), batchOf([bigCol]))).toEqual(litLeftRef);
+      expect(evaluate(cmp(op, lit(litScale2Ref), col(0, DEC)), batchOf([bigCol]))).toEqual(
+        litLeftRef,
+      );
+    }
+  });
+
+  it("matches DecimalSumAccumulator and MinMaxAccumulator across scale-form, scales-form, and constant decimals", () => {
+    const gids = Int32Array.of(0, 1, 0, 1, 0);
+    const flatVals: DecimalValue[] = [[1050n, 2], [2025n, 2], null, [3075n, 2], [-50n, 2]];
+    const vecScale = decimals(DEC, flatVals, "safe", 2);
+    const vecScales = decimals(DEC, flatVals, "safe", null);
+    const constScale = constant(decimals(DEC, [[125n, 2]], "safe", 2), 5);
+    const constScales = constant(decimals(DEC, [[125n, 2]], "safe", null), 5);
+
+    for (const fn of ["sum", "avg", "min", "max"] as const) {
+      for (const scalar of [true, false]) {
+        const run = (vecs: readonly Vector[]): unknown[] => {
+          const acc = accumulatorFor(fn, DEC, DEC, UNCHARGED);
+          acc.grow(scalar ? 1 : 2);
+          for (const v of vecs) acc.update(v, gids, IDENTITY, 5, scalar);
+          const out = acc.emit(0, scalar ? 1 : 2);
+          const res = Array.from({ length: out.length }, (_, i) => valueAt(out, i));
+          acc.close();
+          return res;
+        };
+        expect(run([vecScales, constScales]), `${fn} scalar=${String(scalar)}`).toEqual(
+          run([vecScale, constScale]),
+        );
+      }
+    }
+  });
+});
+
+describe("EXTRACT day-table boundaries, exhaustive 1900-2100 verification, and PGlite parity", () => {
+  it("matches civilFromDays for every single day from 1900-01-01 through 2100-12-31 (73,414 days) and never emits -0", () => {
+    const startDay = daysFromCivil(1900, 1, 1);
+    const endDay = daysFromCivil(2100, 12, 31);
+    expect(startDay).toBe(-36_524);
+    expect(endDay).toBe(36_889);
+    expect(endDay - startDay + 1).toBe(73_414);
+
+    const fields = ["year", "month", "day", "quarter", "dow", "isodow"] as const;
+    const compiledByField = fields.map((f) =>
+      compileFor(call("extract", DEC, lit(texts([f])), col(0, DATE)), [DATE], { slots: [] }, 2048),
+    );
+
+    const chunk = 2048;
+    const dayBuf = new Int32Array(chunk);
+    for (let d = startDay; d <= endDay; d += chunk) {
+      const len = Math.min(chunk, endDay - d + 1);
+      for (let i = 0; i < len; i++) dayBuf[i] = d + i;
+      const dateVec: FlatVector = {
+        form: "flat",
+        type: DATE,
+        length: len,
+        validity: null,
+        data: { layout: "i32", values: dayBuf },
+      };
+      const batch = batchOf([dateVec]);
+      const outs = compiledByField.map((c) => c.evaluate(batch, null) as FlatVector);
+      const arrs = outs.map(
+        (o) => ((o.data as DecimalData).coefficients as { values: Float64Array }).values,
+      );
+      for (let i = 0; i < len; i++) {
+        const day = d + i;
+        const [y, m, dom] = civilFromDays(day);
+        const q = Math.floor((m - 1) / 3) + 1;
+        const dow = (((day + 6) % 7) + 7) % 7;
+        const isodow = dow === 0 ? 7 : dow;
+        if (
+          arrs[0]?.[i] !== y ||
+          arrs[1]?.[i] !== m ||
+          arrs[2]?.[i] !== dom ||
+          arrs[3]?.[i] !== q ||
+          !Object.is(arrs[4]?.[i], dow) ||
+          arrs[5]?.[i] !== isodow
+        ) {
+          throw new Error(
+            `Mismatch at day ${String(day)}: got [${String(arrs[0]?.[i])}, ${String(arrs[1]?.[i])}, ${String(arrs[2]?.[i])}, q=${String(arrs[3]?.[i])}, dow=${String(arrs[4]?.[i])}, isodow=${String(arrs[5]?.[i])}], expected [${String(y)}, ${String(m)}, ${String(dom)}, q=${String(q)}, dow=${String(dow)}, isodow=${String(isodow)}]`,
+          );
+        }
+      }
+    }
+  });
+
+  it("floors negative timestamps to whole days at microsecond boundaries around 1900, 1970, 2000, and 2100", () => {
+    const tsCases: Array<readonly [number, number, number, number, number]> = [
+      // [micros, year, month, day, quarter]
+      [-36_524 * 86_400_000_000 - 1, 1899, 12, 31, 4],
+      [-36_524 * 86_400_000_000, 1900, 1, 1, 1],
+      [-10_957 * 86_400_000_000 - 1, 1969, 12, 31, 4],
+      [-10_957 * 86_400_000_000, 1970, 1, 1, 1],
+      [-86_400_000_001, 1999, 12, 30, 4],
+      [-86_400_000_000, 1999, 12, 31, 4],
+      [-1, 1999, 12, 31, 4],
+      [0, 2000, 1, 1, 1],
+      [36_890 * 86_400_000_000 - 1, 2100, 12, 31, 4],
+      [36_890 * 86_400_000_000, 2101, 1, 1, 1],
+    ];
+    const tsVec = numbers(
+      TS,
+      tsCases.map((c) => c[0]),
+    );
+    const batch = batchOf([tsVec]);
+    expect(evaluate(call("extract", DEC, lit(texts(["year"])), col(0, TS)), batch)).toEqual(
+      tsCases.map((c) => [BigInt(c[1]), 0]),
+    );
+    expect(evaluate(call("extract", DEC, lit(texts(["month"])), col(0, TS)), batch)).toEqual(
+      tsCases.map((c) => [BigInt(c[2]), 0]),
+    );
+    expect(evaluate(call("extract", DEC, lit(texts(["day"])), col(0, TS)), batch)).toEqual(
+      tsCases.map((c) => [BigInt(c[3]), 0]),
+    );
+    expect(evaluate(call("extract", DEC, lit(texts(["quarter"])), col(0, TS)), batch)).toEqual(
+      tsCases.map((c) => [BigInt(c[4]), 0]),
+    );
+
+    // Direct infinity sentinel check for DATE and TIMESTAMP (-Infinity as well as +Infinity).
+    const infDates = numbers(DATE, [
+      DATE_NEG_INFINITY,
+      DATE_POS_INFINITY,
+      daysFromCivil(1900, 1, 1),
+    ]);
+    expect(
+      evaluate(call("extract", DEC, lit(texts(["year"])), col(0, DATE)), batchOf([infDates])),
+    ).toEqual(["-Infinity", "Infinity", [1900n, 0]]);
+    expect(
+      evaluate(call("extract", DEC, lit(texts(["month"])), col(0, DATE)), batchOf([infDates])),
+    ).toEqual([null, null, [1n, 0]]);
+
+    const infTs = bigints(TS, [TIMESTAMP_NEG_INFINITY, TIMESTAMP_POS_INFINITY, -1n]);
+    expect(
+      evaluate(call("extract", DEC, lit(texts(["year"])), col(0, TS)), batchOf([infTs])),
+    ).toEqual(["-Infinity", "Infinity", [1999n, 0]]);
+  });
+
+  describe("PGlite differential on EXTRACT boundary dates and timestamps", () => {
+    let pg: PGlite;
+    let db: MinnowDatabase;
+
+    beforeAll(async () => {
+      pg = new PGlite();
+      await pg.exec("SET TIME ZONE 'UTC'");
+      db = await MinnowDatabase.open({ backend: new MemoryBackend(), durability: "relaxed" });
+      const ddl = `
+        CREATE TABLE boundary_dates (
+          id INT PRIMARY KEY,
+          d DATE,
+          ts TIMESTAMP,
+          tm TIME
+        )
+      `;
+      await pg.exec(ddl);
+      await db.execute(ddl);
+      const inserts = `
+        INSERT INTO boundary_dates VALUES
+          (1,  DATE '1899-12-31', TIMESTAMP '1899-12-31 23:59:59.999999', TIME '00:00:00'),
+          (2,  DATE '1900-01-01', TIMESTAMP '1900-01-01 00:00:00.000000', TIME '12:34:56'),
+          (3,  DATE '1900-02-28', TIMESTAMP '1900-02-28 23:59:59.999999', TIME '23:59:59.999999'),
+          (4,  DATE '1900-03-01', TIMESTAMP '1900-03-01 00:00:00.000000', NULL),
+          (5,  DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59.999999', TIME '01:02:03'),
+          (6,  DATE '1970-01-01', TIMESTAMP '1970-01-01 00:00:00.000000', TIME '04:05:06'),
+          (7,  DATE '1999-12-31', TIMESTAMP '1999-12-31 23:59:59.999999', TIME '07:08:09'),
+          (8,  DATE '2000-02-29', TIMESTAMP '2000-02-29 12:00:00.000000', TIME '10:11:12'),
+          (9,  DATE '2099-12-31', TIMESTAMP '2099-12-31 23:59:59.999999', TIME '13:14:15'),
+          (10, DATE '2100-01-01', TIMESTAMP '2100-01-01 00:00:00.000000', TIME '16:17:18'),
+          (11, DATE '2100-02-28', TIMESTAMP '2100-02-28 23:59:59.999999', TIME '19:20:21'),
+          (12, DATE '2100-03-01', TIMESTAMP '2100-03-01 00:00:00.000000', TIME '22:23:24'),
+          (13, DATE '2100-12-31', TIMESTAMP '2100-12-31 23:59:59.999999', TIME '00:00:01'),
+          (14, DATE '2101-01-01', TIMESTAMP '2101-01-01 00:00:00.000000', TIME '00:00:02'),
+          (15, CAST('0001-12-31 BC' AS DATE), CAST('0001-12-31 23:59:59 BC' AS TIMESTAMP), TIME '00:00:03'),
+          (16, CAST('0044-03-15 BC' AS DATE), CAST('0044-03-15 12:00:00 BC' AS TIMESTAMP), TIME '00:00:04'),
+          (17, DATE '0001-01-01', TIMESTAMP '0001-01-01 00:00:00', TIME '00:00:05'),
+          (18, CAST('infinity' AS DATE), CAST('infinity' AS TIMESTAMP), TIME '00:00:06'),
+          (19, CAST('-infinity' AS DATE), CAST('-infinity' AS TIMESTAMP), TIME '00:00:07'),
+          (20, NULL, NULL, NULL)
+      `;
+      await pg.exec(inserts);
+      await db.execute(inserts);
+    });
+
+    afterAll(async () => {
+      await db.close();
+      await pg.close();
+    });
+
+    it("matches PGlite on year, month, day, quarter, dow, isodow over DATE, TIMESTAMP, and NULLs/infinities/BC", async () => {
+      const units = ["year", "month", "day", "quarter", "dow", "isodow"] as const;
+      for (const unit of units) {
+        const sql = `
+          SELECT id,
+                 CAST(EXTRACT(${unit} FROM d) AS TEXT) AS ed,
+                 CAST(EXTRACT(${unit} FROM ts) AS TEXT) AS ets,
+                 CAST(DATE_PART('${unit}', d) AS TEXT) AS pd,
+                 CAST(DATE_PART('${unit}', ts) AS TEXT) AS pts
+          FROM boundary_dates
+          ORDER BY id
+        `;
+        const pgRows = (await pg.query(sql)).rows;
+        const minnowRows = (await db.query(sql)).rows();
+        expect(minnowRows, `EXTRACT/DATE_PART ${unit}`).toEqual(pgRows);
+      }
+
+      // TIME must continue to work on time-only fields without hitting date/timestamp path.
+      const timeSql = `
+        SELECT id,
+               CAST(EXTRACT(hour FROM tm) AS TEXT) AS h,
+               CAST(EXTRACT(minute FROM tm) AS TEXT) AS m
+        FROM boundary_dates
+        ORDER BY id
+      `;
+      expect((await db.query(timeSql)).rows()).toEqual((await pg.query(timeSql)).rows);
+    });
+  });
+});
+
+describe("AND/OR flat-bool fast path (3-valued logic, non-0/1 guard, short-circuiting)", () => {
+  type Tri = boolean | null;
+
+  function refAnd(vals: readonly Tri[]): Tri {
+    let sawNull = false;
+    for (const v of vals) {
+      if (v === false) return false;
+      if (v === null) sawNull = true;
+    }
+    return sawNull ? null : true;
+  }
+
+  function refOr(vals: readonly Tri[]): Tri {
+    let sawNull = false;
+    for (const v of vals) {
+      if (v === true) return true;
+      if (v === null) sawNull = true;
+    }
+    return sawNull ? null : false;
+  }
+
+  function rawBoolVector(rawBytes: readonly number[], nulls: readonly boolean[]): FlatVector {
+    const anyNull = nulls.some(Boolean);
+    const validity = anyNull ? new Uint32Array((rawBytes.length + 31) >>> 5) : null;
+    if (validity !== null) {
+      for (let i = 0; i < rawBytes.length; i++) {
+        if (!nulls[i]) validity[i >>> 5] = (validity[i >>> 5] ?? 0) | (1 << (i & 31));
+      }
+    }
+    return {
+      form: "flat",
+      type: BOOL,
+      length: rawBytes.length,
+      validity,
+      data: { layout: "bool", values: Uint8Array.from(rawBytes) },
+    };
+  }
+
+  it.each(SEEDS)(
+    "matches 3-valued SQL AND/OR across flat (with non-0/1 bytes), nullable, constant, dictionary, and selected inputs (seed %i)",
+    (seed) => {
+      const byteArb = fc.constantFrom(0, 1, 2, 255);
+      const colFormArb = fc.constantFrom("flat", "const", "dict");
+      fc.assert(
+        fc.property(
+          fc.boolean(),
+          fc.integer({ min: 1, max: 16 }),
+          fc.array(colFormArb, { minLength: 2, maxLength: 4 }),
+          fc.boolean(),
+          fc.array(fc.tuple(byteArb, fc.boolean()), { minLength: 64, maxLength: 64 }),
+          (isAnd, len, forms, useSelection, pool) => {
+            const cols: Vector[] = [];
+            const logicalCols: Tri[][] = [];
+            let cursor = 0;
+            for (const form of forms) {
+              if (form === "const") {
+                const [b, isNull] = pool[cursor++ % pool.length] ?? [0, false];
+                const single = rawBoolVector([b], [isNull]);
+                cols.push(constant(single, len));
+                const tri: Tri = isNull ? null : b === 1;
+                logicalCols.push(Array.from({ length: len }, () => tri));
+              } else if (form === "dict") {
+                const entries = rawBoolVector([0, 1, 2], [false, false, false]);
+                const codes: Array<number | null> = [];
+                const logical: Tri[] = [];
+                for (let r = 0; r < len; r++) {
+                  const [b, isNull] = pool[cursor++ % pool.length] ?? [0, false];
+                  if (isNull) {
+                    codes.push(null);
+                    logical.push(null);
+                  } else {
+                    const code = b === 1 ? 1 : b === 2 ? 2 : 0;
+                    codes.push(code);
+                    logical.push(code === 1);
+                  }
+                }
+                cols.push(dictionary(entries, codes));
+                logicalCols.push(logical);
+              } else {
+                const rawBytes: number[] = [];
+                const nulls: boolean[] = [];
+                const logical: Tri[] = [];
+                for (let r = 0; r < len; r++) {
+                  const [b, isNull] = pool[cursor++ % pool.length] ?? [0, false];
+                  rawBytes.push(b);
+                  nulls.push(isNull);
+                  logical.push(isNull ? null : b === 1);
+                }
+                cols.push(rawBoolVector(rawBytes, nulls));
+                logicalCols.push(logical);
+              }
+            }
+
+            const sel: Selection | null =
+              useSelection && len >= 2
+                ? {
+                    rows: Uint16Array.from(
+                      Array.from({ length: len }, (_, i) => i).filter((i) => i % 2 === 1),
+                    ),
+                    count: Math.floor(len / 2),
+                  }
+                : null;
+            const activeRows =
+              sel === null
+                ? Array.from({ length: len }, (_, i) => i)
+                : Array.from(sel.rows.subarray(0, sel.count));
+
+            const expr = {
+              op: isAnd ? ("and" as const) : ("or" as const),
+              args: cols.map((_, idx) => col(idx, BOOL)),
+              type: BOOL,
+            };
+            const actual = evaluate(expr, batchOf(cols, sel));
+            const expected = activeRows.map((r) => {
+              const rowVals = logicalCols.map((c) => c[r] ?? null);
+              return isAnd ? refAnd(rowVals) : refOr(rowVals);
+            });
+            expect(actual).toEqual(expected);
+          },
+        ),
+        { seed, numRuns: 300 },
+      );
+    },
+  );
+
+  it("treats non-0/1 flat bool bytes as false (=== 1 guard) and short-circuits division by zero in AND/OR", async () => {
+    // Non-0/1 guard on dense flat bool without validity and with validity.
+    const rawA = rawBoolVector([0, 1, 2, 255], [false, false, false, false]);
+    const rawB = rawBoolVector([1, 1, 1, 1], [false, false, false, false]);
+    expect(
+      evaluate(
+        { op: "and", args: [col(0, BOOL), col(1, BOOL)], type: BOOL },
+        batchOf([rawA, rawB]),
+      ),
+    ).toEqual([false, true, false, false]);
+    expect(
+      evaluate({ op: "or", args: [col(0, BOOL), col(1, BOOL)], type: BOOL }, batchOf([rawA, rawA])),
+    ).toEqual([false, true, false, false]);
+
+    // Kernel-level short-circuiting: x <> 0 AND 10 / x > 1 (and x = 0 OR 10 / x > 1).
+    const xCol = numbers(I32, [0, 2, null, 5, 0, 20]);
+    const zero = lit(numbers(I32, [0]));
+    const ten = lit(numbers(I32, [10]));
+    const one = lit(numbers(I32, [1]));
+    const divExpr = call("div", I32, ten, col(0, I32));
+
+    const andExpr = {
+      op: "and" as const,
+      args: [cmp("<>", col(0, I32), zero), cmp(">", divExpr, one)],
+      type: BOOL,
+    };
+    expect(evaluate(andExpr, batchOf([xCol]))).toEqual([false, true, null, true, false, false]);
+
+    const orExpr = {
+      op: "or" as const,
+      args: [cmp("=", col(0, I32), zero), cmp(">", divExpr, one)],
+      type: BOOL,
+    };
+    expect(evaluate(orExpr, batchOf([xCol]))).toEqual([true, true, null, true, true, false]);
+
+    // End-to-end SQL short-circuiting.
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend(), durability: "relaxed" });
+    try {
+      await db.execute("CREATE TABLE sc (id INT PRIMARY KEY, x INT)");
+      await db.execute("INSERT INTO sc VALUES (1, 0), (2, 2), (3, NULL), (4, 5), (5, 20)");
+      const andRows = (
+        await db.query("SELECT id, (x <> 0 AND 10 / x > 1) AS ok FROM sc ORDER BY id")
+      ).rows();
+      expect(andRows).toEqual([
+        { id: 1, ok: false },
+        { id: 2, ok: true },
+        { id: 3, ok: null },
+        { id: 4, ok: true },
+        { id: 5, ok: false },
+      ]);
+      const orRows = (
+        await db.query("SELECT id, (x = 0 OR 10 / x > 1) AS ok FROM sc ORDER BY id")
+      ).rows();
+      expect(orRows).toEqual([
+        { id: 1, ok: true },
+        { id: 2, ok: true },
+        { id: 3, ok: null },
+        { id: 4, ok: true },
+        { id: 5, ok: false },
       ]);
     } finally {
       await db.close();

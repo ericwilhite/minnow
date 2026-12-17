@@ -218,7 +218,111 @@ function slotOrder(l: FlatVector, i: number, r: FlatVector, j: number): number {
   }
 }
 
+/** Uniform scale of a decimal operand: `d.scale`, or slot 0's scale for a stride-0 constant. */
+function uniformScale(d: DecimalData, stride: number): number | null {
+  return d.scale ?? (stride === 0 ? (d.scales?.[0] ?? 0) : null);
+}
+
 const OP_CODES: Record<CompareOp, number> = { "=": 0, "<>": 1, "<": 2, "<=": 3, ">": 4, ">=": 5 };
+/** Op code for swapped operands: =↔=, <>↔<>, <↔>, <=↔>=. */
+const FLIP_OP = Uint8Array.of(0, 1, 4, 5, 2, 3);
+const RESULT_BY_CODE: readonly Uint8Array[] = [
+  RESULT["="],
+  RESULT["<>"],
+  RESULT["<"],
+  RESULT["<="],
+  RESULT[">"],
+  RESULT[">="],
+];
+
+/**
+ * Compares `(x[i·xs] * factor) op y[i·ys]` for safe uniform-scale decimals with no specials.
+ * Any row whose scaled left value leaves ±MAX_SAFE falls back cleanly to `decimalSlotOrder`.
+ */
+function scaledDecimalLoop(
+  op: number,
+  xd: DecimalData,
+  x: Float64Array,
+  xs: number,
+  yd: DecimalData,
+  y: Float64Array,
+  ys: number,
+  factor: number,
+  rows: Uint16Array,
+  count: number,
+  out: Uint8Array,
+  validity: Validity | null,
+): void {
+  const dense = rows === IDENTITY;
+  const result = RESULT_BY_CODE[op] ?? RESULT["="];
+  switch (op) {
+    case 0:
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (rows[k] ?? 0);
+        const p = (x[i * xs] ?? 0) * factor;
+        if (p <= MAX_SAFE && p >= -MAX_SAFE) out[i] = +(p === (y[i * ys] ?? 0));
+        else
+          out[i] = validAt(validity, i)
+            ? (result[decimalSlotOrder(xd, i * xs, yd, i * ys) + 1] ?? 0)
+            : 0;
+      }
+      break;
+    case 1:
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (rows[k] ?? 0);
+        const p = (x[i * xs] ?? 0) * factor;
+        if (p <= MAX_SAFE && p >= -MAX_SAFE) out[i] = +(p !== (y[i * ys] ?? 0));
+        else
+          out[i] = validAt(validity, i)
+            ? (result[decimalSlotOrder(xd, i * xs, yd, i * ys) + 1] ?? 0)
+            : 0;
+      }
+      break;
+    case 2:
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (rows[k] ?? 0);
+        const p = (x[i * xs] ?? 0) * factor;
+        if (p <= MAX_SAFE && p >= -MAX_SAFE) out[i] = +(p < (y[i * ys] ?? 0));
+        else
+          out[i] = validAt(validity, i)
+            ? (result[decimalSlotOrder(xd, i * xs, yd, i * ys) + 1] ?? 0)
+            : 0;
+      }
+      break;
+    case 3:
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (rows[k] ?? 0);
+        const p = (x[i * xs] ?? 0) * factor;
+        if (p <= MAX_SAFE && p >= -MAX_SAFE) out[i] = +(p <= (y[i * ys] ?? 0));
+        else
+          out[i] = validAt(validity, i)
+            ? (result[decimalSlotOrder(xd, i * xs, yd, i * ys) + 1] ?? 0)
+            : 0;
+      }
+      break;
+    case 4:
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (rows[k] ?? 0);
+        const p = (x[i * xs] ?? 0) * factor;
+        if (p <= MAX_SAFE && p >= -MAX_SAFE) out[i] = +(p > (y[i * ys] ?? 0));
+        else
+          out[i] = validAt(validity, i)
+            ? (result[decimalSlotOrder(xd, i * xs, yd, i * ys) + 1] ?? 0)
+            : 0;
+      }
+      break;
+    default:
+      for (let k = 0; k < count; k++) {
+        const i = dense ? k : (rows[k] ?? 0);
+        const p = (x[i * xs] ?? 0) * factor;
+        if (p <= MAX_SAFE && p >= -MAX_SAFE) out[i] = +(p >= (y[i * ys] ?? 0));
+        else
+          out[i] = validAt(validity, i)
+            ? (result[decimalSlotOrder(xd, i * xs, yd, i * ys) + 1] ?? 0)
+            : 0;
+      }
+  }
+}
 
 /**
  * `out[i] = x[i·as] op y[i·bs]` for the computed rows, branch-free (`+(p < q)` compiles to a set
@@ -235,8 +339,13 @@ function numberLoop(
   count: number,
   out: Uint8Array,
 ): boolean {
-  if (rows === IDENTITY && as === 1)
-    return bs === 0 ? denseConstant(op, x, y[0] ?? 0, count, out) : denseFlat(op, x, y, count, out);
+  if (rows === IDENTITY) {
+    if (as === 1)
+      return bs === 0
+        ? denseConstant(op, x, y[0] ?? 0, count, out)
+        : denseFlat(op, x, y, count, out);
+    if (bs === 1) return denseConstant(FLIP_OP[op] ?? op, y, x[0] ?? 0, count, out);
+  }
   let nan = 0;
   switch (op) {
     case 0:
@@ -419,6 +528,8 @@ class CompareNode implements Compiled {
   readonly #out: FlatVector;
   readonly #validity: Validity;
   readonly #null = nullConstant(BOOL);
+  /** Scratch 1-element buffer for rescaling a constant safe decimal without per-batch allocation. */
+  readonly #constScalar = new Float64Array(1);
   /** Per-dictionary-entry results against a constant, keyed by dictionary id. */
   #entryId = -1;
   #entryConstant: FlatVector | null = null;
@@ -550,35 +661,91 @@ class CompareNode implements Compiled {
     }
     if (a.layout === "decimal") {
       const bd = b as DecimalData;
-      if (a.scale !== null && a.scale === bd.scale && a.specials === null && bd.specials === null) {
-        if (a.coefficients.repr === "safe" && bd.coefficients.repr === "safe") {
-          numberLoop(op, a.coefficients.values, as, bd.coefficients.values, bs, active, count, out);
-          return;
-        }
-        if (a.coefficients.repr === "int64" && bd.coefficients.repr === "int64") {
-          const lw = wordsOfInt64(a.coefficients.values);
-          const rw = wordsOfInt64(bd.coefficients.values);
-          for (let k = 0; k < count; k++) {
-            const i = active[k] ?? 0;
-            if (!validAt(validity, i)) {
-              out[i] = 0;
-              continue;
-            }
-            const li = i * as * 2;
-            const ri = i * bs * 2;
-            const hiX = (lw[li + 1] ?? 0) | 0;
-            const hiY = (rw[ri + 1] ?? 0) | 0;
-            let ord: number;
-            if (hiX !== hiY) {
-              ord = hiX < hiY ? -1 : 1;
-            } else {
-              const loX = lw[li] ?? 0;
-              const loY = rw[ri] ?? 0;
-              ord = loX < loY ? -1 : loX > loY ? 1 : 0;
-            }
-            out[i] = result[ord + 1] ?? 0;
+      const ls = uniformScale(a, as);
+      const rs = uniformScale(bd, bs);
+      if (ls !== null && rs !== null && a.specials === null && bd.specials === null) {
+        if (ls === rs) {
+          if (a.coefficients.repr === "safe" && bd.coefficients.repr === "safe") {
+            numberLoop(
+              op,
+              a.coefficients.values,
+              as,
+              bd.coefficients.values,
+              bs,
+              active,
+              count,
+              out,
+            );
+            return;
           }
-          return;
+          if (a.coefficients.repr === "int64" && bd.coefficients.repr === "int64") {
+            const lw = wordsOfInt64(a.coefficients.values);
+            const rw = wordsOfInt64(bd.coefficients.values);
+            for (let k = 0; k < count; k++) {
+              const i = active[k] ?? 0;
+              if (!validAt(validity, i)) {
+                out[i] = 0;
+                continue;
+              }
+              const li = i * as * 2;
+              const ri = i * bs * 2;
+              const hiX = (lw[li + 1] ?? 0) | 0;
+              const hiY = (rw[ri + 1] ?? 0) | 0;
+              let ord: number;
+              if (hiX !== hiY) {
+                ord = hiX < hiY ? -1 : 1;
+              } else {
+                const loX = lw[li] ?? 0;
+                const loY = rw[ri] ?? 0;
+                ord = loX < loY ? -1 : loX > loY ? 1 : 0;
+              }
+              out[i] = result[ord + 1] ?? 0;
+            }
+            return;
+          }
+        } else if (a.coefficients.repr === "safe" && bd.coefficients.repr === "safe") {
+          const d = ls < rs ? rs - ls : ls - rs;
+          if (d <= 15) {
+            const factor = POW10[d] ?? 1;
+            const ax = a.coefficients.values;
+            const by = bd.coefficients.values;
+            if (ls < rs) {
+              if (as === 0) {
+                const scaled = (ax[0] ?? 0) * factor;
+                if (scaled <= MAX_SAFE && scaled >= -MAX_SAFE) {
+                  this.#constScalar[0] = scaled;
+                  numberLoop(op, this.#constScalar, 0, by, bs, active, count, out);
+                  return;
+                }
+              } else {
+                scaledDecimalLoop(op, a, ax, as, bd, by, bs, factor, active, count, out, validity);
+                return;
+              }
+            } else if (bs === 0) {
+              const scaled = (by[0] ?? 0) * factor;
+              if (scaled <= MAX_SAFE && scaled >= -MAX_SAFE) {
+                this.#constScalar[0] = scaled;
+                numberLoop(op, ax, as, this.#constScalar, 0, active, count, out);
+                return;
+              }
+            } else {
+              scaledDecimalLoop(
+                FLIP_OP[op] ?? op,
+                bd,
+                by,
+                bs,
+                a,
+                ax,
+                as,
+                factor,
+                active,
+                count,
+                out,
+                validity,
+              );
+              return;
+            }
+          }
         }
       }
       for (let k = 0; k < count; k++) {

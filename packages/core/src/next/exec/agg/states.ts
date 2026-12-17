@@ -264,6 +264,43 @@ function validAt(validity: Validity | null, row: number): boolean {
   return validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0;
 }
 
+/** Uniform scale of a decimal batch: `data.scale`, slot 0 for a constant, or a shared per-slot scale. */
+function batchUniformScale(
+  reader: Reader,
+  data: DecimalData,
+  rows: Uint16Array,
+  count: number,
+): number | null {
+  if (data.scale !== null) return data.scale;
+  if (reader.stride === 0) return data.scales?.[0] ?? 0;
+  const scales = data.scales;
+  if (scales === null || reader.codes !== null || count === 0) return null;
+  const validity = reader.validity;
+  if (validity === null) {
+    if (rows === IDENTITY) {
+      const s0 = scales[0] ?? 0;
+      for (let i = 1; i < count; i++) {
+        if (scales[i] !== s0) return null;
+      }
+      return s0;
+    }
+    const s0 = scales[rows[0] ?? 0] ?? 0;
+    for (let k = 1; k < count; k++) {
+      if (scales[rows[k] ?? 0] !== s0) return null;
+    }
+    return s0;
+  }
+  let s0 = -1;
+  for (let k = 0; k < count; k++) {
+    const i = rows === IDENTITY ? k : (rows[k] ?? 0);
+    if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) continue;
+    const s = scales[i] ?? 0;
+    if (s0 < 0) s0 = s;
+    else if (s !== s0) return null;
+  }
+  return s0 < 0 ? null : s0;
+}
+
 /** Validity of `present[from … from + count)` (1: has a value); null when every one has. */
 /** Bytes of a validity bitmap for `count` slots. */
 const validityBytes = (count: number): number => 4 * ((count + 31) >>> 5);
@@ -2599,12 +2636,8 @@ class DecimalSumAccumulator implements Accumulator {
     const reader = readerOf(vector);
     if (reader.empty) return;
     const data = reader.flat.data as DecimalData;
-    const uniform = data.scale;
-    if (
-      uniform !== null &&
-      data.specials === null &&
-      (this.#scale === SCALE_NONE || this.#scale === uniform)
-    ) {
+    const uniform = data.specials === null ? batchUniformScale(reader, data, rows, count) : null;
+    if (uniform !== null && (this.#scale === SCALE_NONE || this.#scale === uniform)) {
       if (this.#uniformBatch(reader, data, uniform, gids, rows, count, scalar)) return;
     }
     this.#rowByRow(reader, data, gids, rows, count, scalar);
@@ -2901,8 +2934,17 @@ class DecimalSumAccumulator implements Accumulator {
     const data = vector.data as DecimalData;
     const precision = this.#precision;
     if (precision === null || precision > 12 || data.specials !== null) return null;
-    const scale = data.scale;
-    if (scale === null || (this.#scale !== SCALE_NONE && this.#scale !== scale)) return null;
+    let scale = data.scale;
+    if (scale === null) {
+      const scales = data.scales;
+      if (scales === null || count === 0) return null;
+      const s0 = scales[0] ?? 0;
+      for (let i = 1; i < count; i++) {
+        if (scales[i] !== s0) return null;
+      }
+      scale = s0;
+    }
+    if (this.#scale !== SCALE_NONE && this.#scale !== scale) return null;
     if (data.coefficients.repr !== "safe" || count > BATCH_ROWS) return null;
     this.#scale = scale;
     return data.coefficients.values;
@@ -3378,34 +3420,35 @@ class MinMaxAccumulator implements Accumulator {
       return;
     }
     const reader = readerOf(vector);
-    if (reader.empty) return;
+    if (reader.empty || count === 0) return;
     const values = this.#values;
     const has = this.#has;
     const better = this.max ? 1 : -1;
     const data = reader.flat.data;
-    if (
+    const decimalUniform =
       data.layout === "decimal" &&
       data.coefficients.repr === "safe" &&
-      data.scale !== null &&
       data.specials === null &&
       reader.codes === null &&
       reader.stride === 1 &&
       this.#has.length <= FIXED_GROUPS &&
       this.#winners.length >= this.#has.length
-    ) {
+        ? batchUniformScale(reader, data, rows, count)
+        : null;
+    if (data.layout === "decimal" && data.coefficients.repr === "safe" && decimalUniform !== null) {
       const winners = this.#winners;
       const coefficients = data.coefficients.values;
       const groups = has.length;
       if (
         (this.#decimalScaleState === 0 ||
-          (this.#decimalScaleState === 1 && this.#decimalScale === data.scale)) &&
+          (this.#decimalScaleState === 1 && this.#decimalScale === decimalUniform)) &&
         this.#numeric.length >= groups
       ) {
         // Uniform safe decimal scale across batches: track exact winning coefficients in `#numeric`
         // and write into GroupValues only when a group strictly improves (equal values at the same
         // scale are bit-identical in SQL value and display representation).
         this.#decimalScaleState = 1;
-        this.#decimalScale = data.scale;
+        this.#decimalScale = decimalUniform;
         const numeric = this.#numeric;
         winners.fill(-1, 0, groups);
         if (reader.validity === null && rows === IDENTITY && !scalar) {

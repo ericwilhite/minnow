@@ -663,6 +663,11 @@ const NEG = 3;
 const NUMERIC_MAX_SCALE = 16_383;
 /** Distinct (scale, scale) pairs a batch is partitioned into before falling back to per row. */
 
+/** Uniform scale of a decimal operand: `d.scale`, or slot 0's scale for a stride-0 constant. */
+function uniformScale(d: DecimalData, stride: number): number | null {
+  return d.scale ?? (stride === 0 ? (d.scales?.[0] ?? 0) : null);
+}
+
 function decimalVector(
   type: PhysicalType,
   scale: number | null,
@@ -838,16 +843,98 @@ class DecimalNode extends BinaryNode {
     // Out of the exact range (possibly only under a null, or in an unselected row): recompute
     // exactly in a wider tier.
     let bad = false;
-    if (ld.scale !== null && rd.scale !== null) {
-      const sa = ld.scale;
-      const sb = rd.scale;
+    const sa = uniformScale(ld, as);
+    const sb = uniformScale(rd, bs);
+    if (sa !== null && sb !== null) {
       if (op === MUL) {
         if (sa + sb > NUMERIC_MAX_SCALE) return null;
-        for (let k = 0; k < count; k++) {
-          const i = rows[k] ?? 0;
-          const v = (a[i * as] ?? 0) * (b[i * bs] ?? 0) + 0;
-          out[i] = v;
-          if (v > MAX_SAFE || v < -MAX_SAFE) bad = true;
+        if (rows === IDENTITY && as === 1 && bs === 0) {
+          const q = b[0] ?? 0;
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) * q + 0;
+            out[i] = v;
+            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+          }
+        } else if (rows === IDENTITY && as === 0 && bs === 1) {
+          const p = a[0] ?? 0;
+          for (let i = 0; i < count; i++) {
+            const v = p * (b[i] ?? 0) + 0;
+            out[i] = v;
+            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+          }
+        } else if (rows === IDENTITY && as === 1 && bs === 1) {
+          for (let i = 0; i < count; i++) {
+            const v = (a[i] ?? 0) * (b[i] ?? 0) + 0;
+            out[i] = v;
+            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const i = rows[k] ?? 0;
+            const v = (a[i * as] ?? 0) * (b[i * bs] ?? 0) + 0;
+            out[i] = v;
+            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+          }
+        }
+      } else if (sa === sb) {
+        if (rows === IDENTITY && as === 1 && bs === 1) {
+          if (op === SUB) {
+            for (let i = 0; i < count; i++) {
+              const v = (a[i] ?? 0) - (b[i] ?? 0) + 0;
+              out[i] = v;
+              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const v = (a[i] ?? 0) + (b[i] ?? 0) + 0;
+              out[i] = v;
+              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            }
+          }
+        } else if (rows === IDENTITY && as === 1 && bs === 0) {
+          const q = b[0] ?? 0;
+          if (op === SUB) {
+            for (let i = 0; i < count; i++) {
+              const v = (a[i] ?? 0) - q + 0;
+              out[i] = v;
+              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const v = (a[i] ?? 0) + q + 0;
+              out[i] = v;
+              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            }
+          }
+        } else if (rows === IDENTITY && as === 0 && bs === 1) {
+          const p = a[0] ?? 0;
+          if (op === SUB) {
+            for (let i = 0; i < count; i++) {
+              const v = p - (b[i] ?? 0) + 0;
+              out[i] = v;
+              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const v = p + (b[i] ?? 0) + 0;
+              out[i] = v;
+              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            }
+          }
+        } else if (op === SUB) {
+          for (let k = 0; k < count; k++) {
+            const i = rows[k] ?? 0;
+            const v = (a[i * as] ?? 0) - (b[i * bs] ?? 0) + 0;
+            out[i] = v;
+            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const i = rows[k] ?? 0;
+            const v = (a[i * as] ?? 0) + (b[i * bs] ?? 0) + 0;
+            out[i] = v;
+            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+          }
         }
       } else {
         const scale = Math.max(sa, sb);
@@ -861,14 +948,14 @@ class DecimalNode extends BinaryNode {
           const y = (b[i * bs] ?? 0) * fb;
           const v = x + sign * y + 0;
           out[i] = v;
-          if (
-            x > MAX_SAFE ||
-            x < -MAX_SAFE ||
-            y > MAX_SAFE ||
-            y < -MAX_SAFE ||
-            v > MAX_SAFE ||
-            v < -MAX_SAFE
-          )
+          if (!(
+            x <= MAX_SAFE &&
+            x >= -MAX_SAFE &&
+            y <= MAX_SAFE &&
+            y >= -MAX_SAFE &&
+            v <= MAX_SAFE &&
+            v >= -MAX_SAFE
+          ))
             bad = true;
         }
       }
@@ -1016,7 +1103,10 @@ class DecimalNode extends BinaryNode {
     const ld = lf.data as DecimalData;
     const rd = rf.data as DecimalData;
     if (ld.coefficients.repr === "wide" || rd.coefficients.repr === "wide") return null;
-    const pairs = this.#partition(lf, l, rf, r, rows, count);
+    const uSa = uniformScale(ld, l.form === "constant" ? 0 : 1);
+    const uSb = uniformScale(rd, r.form === "constant" ? 0 : 1);
+    const singlePair = uSa !== null && uSb !== null;
+    const pairs = count === 0 ? 0 : singlePair ? 1 : this.#partition(lf, l, rf, r, rows, count);
     const lw = this.#words(ld, false);
     const rw = this.#words(rd, true);
     // The representation is chosen once per batch, not switched on per row.
@@ -1025,27 +1115,27 @@ class DecimalNode extends BinaryNode {
     const out = this.#ensureLimbs();
     const scales = this.#scales;
     const specials = this.#ensureSpecials();
-    const order = this.#order;
-    const ends = this.#pairCounts;
-    const pairKeys = this.#pairKeys;
-    if (order === null || ends === null || pairKeys === null) return null;
+    const order = singlePair ? rows : this.#order;
+    const ends = singlePair ? null : this.#pairCounts;
+    const pairKeys = singlePair ? null : this.#pairKeys;
+    if (order === null || (!singlePair && (ends === null || pairKeys === null))) return null;
     const op = this.#op;
     let fitsSafe = true;
     let fits = true;
     let anySpecial = false;
-    let uniformScale = -1;
+    let batchScale = -1;
     let isUniform = true;
     let start = 0;
     for (let p = 0; p < pairs; p++) {
-      const end = ends[p] ?? 0;
-      const key = pairKeys[p] ?? 0;
-      const sa = key >>> 14;
-      const sb = key & 0x3fff;
+      const end = singlePair ? count : (ends?.[p] ?? 0);
+      const key = singlePair ? 0 : (pairKeys?.[p] ?? 0);
+      const sa = singlePair ? uSa : key >>> 14;
+      const sb = singlePair ? uSb : key & 0x3fff;
       const scale = op === MUL ? sa + sb : Math.max(sa, sb);
       if (scale > NUMERIC_MAX_SCALE) return null;
       if (end > start) {
-        if (uniformScale === -1) uniformScale = scale;
-        else if (uniformScale !== scale) isUniform = false;
+        if (batchScale === -1) batchScale = scale;
+        else if (batchScale !== scale) isUniform = false;
       }
       const da = op === MUL ? 0 : scale - sa;
       const db = op === MUL ? 0 : scale - sb;
@@ -1091,7 +1181,7 @@ class DecimalNode extends BinaryNode {
         const o = i * 4;
         safe[i] = ((out[o + 1] ?? 0) | 0) * LIMB_TWO32 + (out[o] ?? 0);
       }
-      return isUniform ? this.#uniform(uniformScale < 0 ? 0 : uniformScale) : this.#perSlot;
+      return isUniform ? this.#uniform(batchScale < 0 ? 0 : batchScale) : this.#perSlot;
     }
     if (fits) {
       const words = this.#ensureInt64Words();
