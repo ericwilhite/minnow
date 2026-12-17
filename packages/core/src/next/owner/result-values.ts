@@ -8,7 +8,7 @@ import { formatDate, formatSafeTimestamp, formatTimestamp } from "../temporal.js
 import { formatSqlInterval, formatSqlTime } from "../temporal-text.js";
 import type { Value } from "./api.js";
 import { ProtocolError, type WireColumnMeta } from "./protocol.js";
-const utf8 = new TextDecoder();
+const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
 export const bigAt = (values: Int64Values, row: number): bigint =>
   values.repr === "safe" ? BigInt(required(values.values[row])) : required(values.values[row]);
 export function decimalText(coefficient: bigint, scale: number): string {

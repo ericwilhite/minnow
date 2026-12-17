@@ -15394,3 +15394,21 @@ export const LOCAL_CLONE_REACH = [
   "own __proto__ key holding a primitive",
   "own __proto__ key holding an object",
 ] as const;
+
+/**
+ * Leading U+FEFF (BOM) must survive every UTF-8 decode path verbatim, matching PostgreSQL
+ * (next/testing/bom-utf8-decode.test.ts).
+ */
+export const BOM_UTF8_DECODE_REACH = [
+  "BOM result decode",
+  "ASCII after BOM",
+  "multibyte UTF-8 after BOM",
+  "multiple leading BOMs",
+  "empty after BOM",
+  "keyed live query",
+  "GROUP BY",
+  "SIMILAR TO",
+  "ORDER BY collation",
+  "json literal cast",
+  "ARRAY text and enum",
+] as const;

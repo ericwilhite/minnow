@@ -92,6 +92,7 @@ import { Charge, Pool, SpillIo } from "./spill-pool.js";
 
 type MaybePromise<T> = T | Promise<T>;
 
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 const BYTES: PhysicalType = { kind: "bytes" };
 const INT: PhysicalType = { kind: "int32", bits: 32 };
 const BIGINT: PhysicalType = { kind: "int64" };
@@ -1881,7 +1882,6 @@ class Sorter {
     const store = this.store;
     const n = store.rows;
     const ranks: Array<Int32Array | null> = [];
-    const decoder = new TextDecoder();
     for (let k = 0; k < this.spec.keys.length; k++) {
       const set = this.#sets[k];
       const key = this.spec.keys[k];
@@ -1893,7 +1893,7 @@ class Sorter {
       try {
         const strings: string[] = [];
         for (let id = 0; id < set.size; id++) {
-          const value = decoder.decode(set.bytes(id));
+          const value = UTF8_DECODER.decode(set.bytes(id));
           const bytes = stringBytes(value);
           if (!this.charge.allocate(bytes)) return null;
           charged += bytes;

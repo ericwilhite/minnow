@@ -65,6 +65,7 @@ export function ConcurrencyDemo() {
     writerB?: TrackedMinnowClient;
     reader?: TrackedMinnowClient;
   }>({});
+  const inFlightHandlesRef = useRef<Set<TrackedMinnowClient>>(new Set());
   const seqRef = useRef({ a: 0, b: 0, log: 0 });
   const liveCountRef = useRef(0);
 
@@ -117,8 +118,10 @@ export function ConcurrencyDemo() {
   const teardown = useCallback(async () => {
     const { writerA, writerB, reader } = handlesRef.current;
     handlesRef.current = {};
+    const inFlight = [...inFlightHandlesRef.current];
+    inFlightHandlesRef.current.clear();
     const unique = new Set(
-      [writerA, writerB, reader].filter(
+      [writerA, writerB, reader, ...inFlight].filter(
         (handle): handle is TrackedMinnowClient => handle !== undefined,
       ),
     );
@@ -126,15 +129,30 @@ export function ConcurrencyDemo() {
   }, []);
 
   const mountedRef = useRef(true);
+  const bootIdRef = useRef(0);
+  const bootingRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      bootIdRef.current += 1;
       void teardown();
     };
   }, [teardown]);
 
   const startDemo = useCallback(async () => {
+    if (bootingRef.current) return;
+    bootingRef.current = true;
+    const bootId = ++bootIdRef.current;
+    const isStale = (): boolean => !mountedRef.current || bootIdRef.current !== bootId;
+    const created = new Set<TrackedMinnowClient>();
+    const closeCreated = async (): Promise<void> => {
+      const toClose = [...created];
+      created.clear();
+      for (const handle of toClose) inFlightHandlesRef.current.delete(handle);
+      await Promise.all(toClose.map((handle) => handle.close().catch(() => undefined)));
+    };
+
     setBootState("booting");
     setErrorMessage(undefined);
     setBurstProof(null);
@@ -142,33 +160,39 @@ export function ConcurrencyDemo() {
     setLiveUpdates(0);
     liveCountRef.current = 0;
 
-    const isMounted = (): boolean => mountedRef.current;
-
     try {
       await teardown();
-      if (!isMounted()) return;
+      if (isStale()) return;
 
-      const makeClient = (id: ClientInfo["id"]) =>
-        connectTrackedMinnowClient({
+      const makeClient = async (id: ClientInfo["id"]): Promise<TrackedMinnowClient> => {
+        const handle = await connectTrackedMinnowClient({
           database: DEMO_DB,
           storage: "auto",
           durability: "strict",
           onStatusChange: (status) => {
-            updateClientMeta(id, { status });
+            if (!isStale()) updateClientMeta(id, { status });
           },
           onOwnerStateChange: (owner) => {
-            updateClientMeta(id, owner);
+            if (!isStale()) updateClientMeta(id, owner);
           },
         });
+        if (isStale()) {
+          await handle.close().catch(() => undefined);
+          throw new Error("Demo startup cancelled");
+        }
+        created.add(handle);
+        inFlightHandlesRef.current.add(handle);
+        return handle;
+      };
 
       const writerA = await makeClient("writer-a");
-      if (!isMounted()) {
-        await writerA.close().catch(() => undefined);
+      if (isStale()) {
+        await closeCreated();
         return;
       }
       await writerA.client.ready();
-      if (!isMounted()) {
-        await writerA.close().catch(() => undefined);
+      if (isStale()) {
+        await closeCreated();
         return;
       }
       const brokerActive = writerA.usesBroker;
@@ -178,12 +202,8 @@ export function ConcurrencyDemo() {
       let reader: TrackedMinnowClient;
       if (brokerActive) {
         [writerB, reader] = await Promise.all([makeClient("writer-b"), makeClient("reader")]);
-        if (!isMounted()) {
-          await Promise.all([
-            writerA.close().catch(() => undefined),
-            writerB.close().catch(() => undefined),
-            reader.close().catch(() => undefined),
-          ]);
+        if (isStale()) {
+          await closeCreated();
           return;
         }
         await Promise.all([writerB.client.ready(), reader.client.ready()]);
@@ -194,19 +214,19 @@ export function ConcurrencyDemo() {
         updateClientMeta("writer-b", { status: "ready", hostingOwner: false, ownerBoots: 0 });
         updateClientMeta("reader", { status: "ready", hostingOwner: false, ownerBoots: 0 });
       }
-      if (!isMounted()) {
-        await Promise.all(
-          [...new Set([writerA, writerB, reader])].map((h) => h.close().catch(() => undefined)),
-        );
+      if (isStale()) {
+        await closeCreated();
         return;
       }
-
-      handlesRef.current = { writerA, writerB, reader };
 
       await initializeLedger(writerA.client, {
         accountsCount: ACCOUNTS.length,
         initialBalance: INITIAL_BALANCE,
       });
+      if (isStale()) {
+        await closeCreated();
+        return;
+      }
       await writerA.client.transaction(async (tx) => {
         for (let i = 0; i < ACCOUNTS.length; i += 1) {
           await tx.execute("UPDATE accounts SET name = $1 WHERE account_id = $2", [
@@ -215,6 +235,13 @@ export function ConcurrencyDemo() {
           ]);
         }
       });
+      if (isStale()) {
+        await closeCreated();
+        return;
+      }
+
+      handlesRef.current = { writerA, writerB, reader };
+      for (const handle of created) inFlightHandlesRef.current.delete(handle);
 
       const accountsLive = reader.client.liveQuery(
         "SELECT account_id, name, balance, version FROM accounts ORDER BY account_id",
@@ -265,8 +292,15 @@ export function ConcurrencyDemo() {
           : "Connected single-tab worker client (SharedWorker unavailable in this browser context).",
       );
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : String(error));
-      setBootState("error");
+      bootIdRef.current += 1;
+      handlesRef.current = {};
+      await closeCreated();
+      if (mountedRef.current) {
+        setErrorMessage(error instanceof Error ? error.message : String(error));
+        setBootState("error");
+      }
+    } finally {
+      bootingRef.current = false;
     }
   }, [appendLog, teardown, updateClientMeta]);
 
@@ -511,16 +545,21 @@ export function ConcurrencyDemo() {
         </Link>
       </div>
 
-      {bootState === "idle" || bootState === "error" ? (
+      {bootState === "idle" || bootState === "error" || bootState === "booting" ? (
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
+            disabled={bootState === "booting"}
             onClick={() => void startDemo()}
-            className="rounded-lg bg-fd-primary px-4 py-2 text-sm font-medium text-fd-primary-foreground"
+            className="rounded-lg bg-fd-primary px-4 py-2 text-sm font-medium text-fd-primary-foreground disabled:opacity-50"
           >
-            Start live concurrency demo
+            {bootState === "booting" ? "Starting…" : "Start live concurrency demo"}
           </button>
-          {errorMessage !== undefined ? (
+          {bootState === "booting" ? (
+            <span className="text-sm text-fd-muted-foreground">
+              Electing owner worker and connecting 3 clients…
+            </span>
+          ) : errorMessage !== undefined ? (
             <span className="text-sm text-red-500">{errorMessage}</span>
           ) : (
             <span className="text-xs text-fd-muted-foreground">
@@ -529,10 +568,6 @@ export function ConcurrencyDemo() {
             </span>
           )}
         </div>
-      ) : bootState === "booting" ? (
-        <p className="text-sm text-fd-muted-foreground">
-          Electing owner worker and connecting 3 clients…
-        </p>
       ) : (
         <>
           <div className="grid gap-2 sm:grid-cols-3">

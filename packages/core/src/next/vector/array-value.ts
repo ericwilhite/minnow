@@ -43,6 +43,7 @@ export interface ArrayValue {
 }
 
 export const MAX_ARRAY_DIMENSIONS = DURABLE_CODECS.arrayDimensions;
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export class MalformedArrayError extends Error {
   readonly code = "MINNOW_MALFORMED_ARRAY";
@@ -174,7 +175,7 @@ function fromTwosComplement(bytes: Uint8Array): bigint {
     hex[2 * index] = alphabet.charCodeAt(byte >>> 4);
     hex[2 * index + 1] = alphabet.charCodeAt(byte & 15);
   }
-  return BigInt.asIntN(bytes.length * 8, BigInt(`0x${new TextDecoder().decode(hex)}`));
+  return BigInt.asIntN(bytes.length * 8, BigInt(`0x${UTF8_DECODER.decode(hex)}`));
 }
 
 /** PostgreSQL's MaxArraySize: the most elements an array may hold. */
@@ -266,7 +267,7 @@ function checkElement(element: PhysicalType, tag: number, item: ArrayElement): v
       return;
     case 16: {
       if (!(item instanceof Uint8Array)) return bad("not a label");
-      const label = new TextDecoder().decode(item);
+      const label = UTF8_DECODER.decode(item);
       if (element.kind === "enum" && !element.labels.includes(label))
         bad(`unknown label "${label}"`);
       return;

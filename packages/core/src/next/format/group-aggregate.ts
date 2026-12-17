@@ -19,7 +19,7 @@ export const MAX_GROUP_AGGREGATE_BYTES = CODEC.headerBytes + CODEC.payloadBytes;
 /** Complete temporary encode window, including bounded sign conversion and hex text. */
 export const GROUP_AGGREGATE_ENCODE_BYTES = parseCharge(MAX_GROUP_AGGREGATE_BYTES);
 const HEX = "0123456789abcdef";
-const text = new TextDecoder("utf-8", { fatal: true });
+const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const TWO32 = 0x100000000;
 
 export interface ExactGroupSum {

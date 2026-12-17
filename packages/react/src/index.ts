@@ -100,7 +100,10 @@ function readLiveQuery<TSnapshot>(
 
   // Record the last ready snapshot only on commit so abandoned concurrent renders never poison
   // `staleWhileRevalidate` or mounted-Suspense preservation, and never retain an `"error"` snapshot
-  // as the stale value when switching queries.
+  // as the stale value when switching queries. Clear any cached refresh error once committed in a
+  // settled state, and kick background refreshes for already-mounted Suspense queries from commit
+  // rather than render (avoiding synchronous-store update-during-render warnings and wasted work on
+  // aborted concurrent renders).
   useEffect(() => {
     if (committedReady !== undefined) {
       if (staleWhileRevalidate) {
@@ -114,8 +117,37 @@ function readLiveQuery<TSnapshot>(
     }
   }, [query, suspense, staleWhileRevalidate, committedReady]);
 
+  useEffect(() => {
+    if (status !== "loading") {
+      refreshErrors.delete(query);
+      return;
+    }
+    if (!suspense) return;
+    const mountedReady = settledForQuery.current;
+    if (mountedReady?.query !== query) return;
+    if (refreshErrors.has(query)) {
+      forceErrorRender();
+      return;
+    }
+    const refresh = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
+    if (typeof refresh !== "function") return;
+    let active = true;
+    try {
+      void refreshOnce(query as RefreshableLiveExternalStore<unknown>).catch(() => {
+        if (active && refreshErrors.has(query)) {
+          forceErrorRender();
+        }
+      });
+    } catch (error: unknown) {
+      refreshErrors.set(query, error);
+      forceErrorRender();
+    }
+    return () => {
+      active = false;
+    };
+  }, [query, suspense, status]);
+
   if (status !== "loading") {
-    refreshErrors.delete(query);
     return snapshot;
   }
   if (suspense) {
@@ -138,24 +170,11 @@ function readLiveQuery<TSnapshot>(
     }
     // Suspense applies only while the query has never produced a settled ready snapshot: on
     // reconnect, owner failover, or `store.refresh()`, keep the mounted ready snapshot visible
-    // instead of unmounting content into the fallback. If the store was closed, the background
-    // `refreshOnce()` rejection records `refreshErrors` and triggers a re-render so ErrorBoundary
-    // catches it cleanly.
+    // instead of unmounting content into the fallback. The commit effect above drives the
+    // background `refreshOnce()` and routes any terminal rejection to ErrorBoundary via
+    // `forceErrorRender()`.
     const mountedReady = settledForQuery.current;
     if (mountedReady !== null && mountedReady.query === query) {
-      const refresh = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
-      if (typeof refresh === "function") {
-        try {
-          void refreshOnce(query as RefreshableLiveExternalStore<unknown>).catch(() => {
-            if (refreshErrors.has(query)) {
-              forceErrorRender();
-            }
-          });
-        } catch (error: unknown) {
-          refreshErrors.set(query, error);
-          throw error;
-        }
-      }
       return mountedReady.snapshot;
     }
     if (staleWhileRevalidate && previousReady.current !== undefined) {

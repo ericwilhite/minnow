@@ -1,6 +1,9 @@
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it, vi } from "vitest";
-import { StoreLockedError as RootStoreLockedError } from "../storage-errors.js";
+import { SpaceFailedError, StoreLockedError as RootStoreLockedError } from "../storage-errors.js";
 import { StoreLockedError as ContractStoreLockedError } from "../storage/contract.js";
+import { openIndexedDb } from "../storage/idb-like.js";
+import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { createOpfsBackend, type OpfsDirectoryLike } from "../storage/opfs.js";
 import { installNativeOwnerWorker, type NativeWorkerScope } from "./native-worker.js";
@@ -638,4 +641,174 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
     clientPort.close();
     pagePort.close();
   });
+});
+
+describe("IndexedDB unexpected close / versionchange read-only recovery", () => {
+  (globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
+
+  function createSpyIdbFactory(): {
+    readonly factory: IDBFactory;
+    readonly opened: IDBDatabase[];
+  } {
+    const inner = new IDBFactory();
+    const opened: IDBDatabase[] = [];
+    const factory: IDBFactory = {
+      open(name: string, version?: number) {
+        const req = version === undefined ? inner.open(name) : inner.open(name, version);
+        req.addEventListener("success", () => {
+          opened.push(req.result);
+        });
+        return req;
+      },
+      deleteDatabase: (name: string) => inner.deleteDatabase(name),
+      cmp: (first: unknown, second: unknown) => inner.cmp(first, second),
+      databases: () => inner.databases(),
+    };
+    return { factory, opened };
+  }
+
+  it.each(["onclose", "onversionchange", "silent-close"] as const)(
+    "steps down and reopens cleanly on read-only SELECT after force-closed IDB connection (%s)",
+    async (mode) => {
+      const locks = makeLocks();
+      const { factory, opened } = createSpyIdbFactory();
+      const dbName = `idb-force-close-${mode}`;
+      const hosts: OwnerHost[] = [];
+
+      const startOwner: StartOwner = (init) => {
+        let resolveStopped: (reason: StepDown["reason"]) => void = () => undefined;
+        const stopped = new Promise<StepDown["reason"]>((resolve) => {
+          resolveStopped = resolve;
+        });
+        let activeHost: OwnerHost | null = null;
+        const ready = startNativeOwnerHost(
+          { ...init, t: "minnow:host" },
+          (database) =>
+            createIndexedDbBackend({
+              database: () => openIndexedDb(factory, `minnow-core:${database}`),
+              name: database,
+              locks: webLocks(locks),
+            }),
+          {},
+          {
+            locks,
+            post: (status) => {
+              if (status.t === "minnow:stopped") resolveStopped(status.reason);
+            },
+          },
+        ).then((host) => {
+          activeHost = host;
+          hosts.push(host);
+          return host.ownerId;
+        });
+        return {
+          ready,
+          stopped,
+          lifecycle: () => undefined,
+          terminate: () => {
+            void activeHost?.stop("closing", false);
+          },
+          stepDown: async (reason) => {
+            await activeHost?.stop(reason, true);
+          },
+        };
+      };
+
+      const openClient = () =>
+        connectNativeClient({
+          database: dbName,
+          locks,
+          openBroker: null,
+          startOwner,
+          context: () => ({
+            kind: "page",
+            visible: true,
+            platform: { mobile: false },
+            superseded: false,
+          }),
+          lifecycleTarget: null,
+          announcements: false,
+        });
+
+      // Seed durable data into IndexedDB extents, then close the seeding client cleanly so the
+      // test client starts with a cold PageCache and must read IndexedDB on SELECT.
+      const seeder = openClient();
+      try {
+        await seeder.ready();
+        await seeder.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)");
+        await seeder.execute("INSERT INTO items VALUES (1, $1), (2, $2)", [
+          "alpha-" + "x".repeat(4096),
+          "beta-" + "y".repeat(4096),
+        ]);
+        const snapshot = await seeder.exportSnapshot();
+        await seeder.importSnapshot(snapshot);
+      } finally {
+        await seeder.close();
+      }
+      await vi.waitFor(async () => {
+        const state = await locks.query?.();
+        expect(state?.held ?? []).toEqual([]);
+      });
+
+      const client = openClient();
+      try {
+        await client.ready();
+
+        // Force-close the active owner's IDBDatabase handle before issuing read-only SELECTs.
+        const activeDb = opened.at(-1);
+        if (activeDb === undefined) throw new Error("expected active IDBDatabase handle");
+        if (mode === "onclose") {
+          activeDb.close();
+          activeDb.onclose?.(new Event("close"));
+        } else if (mode === "onversionchange") {
+          activeDb.onversionchange?.({
+            oldVersion: activeDb.version,
+            newVersion: null,
+          } as IDBVersionChangeEvent);
+        } else {
+          activeDb.close();
+        }
+
+        const ownersBeforeRead = hosts.length;
+
+        // First read-only SELECT hits the dead IDB connection: it must surface a typed
+        // SpaceFailedError (or transparently retry after step-down) and trigger owner step-down.
+        let firstSelectResult: ReadonlyArray<{ id: number; payload: string }> | null = null;
+        try {
+          const res = await client.query<{ id: number; payload: string }>(
+            "SELECT id, payload FROM items ORDER BY id",
+          );
+          firstSelectResult = res.rows();
+        } catch (error) {
+          expect(error).toBeInstanceOf(SpaceFailedError);
+        }
+
+        // Wait for the dead owner to step down and a fresh owner to take over with a new IDB handle.
+        await vi.waitFor(
+          () => {
+            expect(hosts.length).toBeGreaterThan(ownersBeforeRead);
+            expect(client.status).toBe("ready");
+          },
+          { timeout: 10_000 },
+        );
+
+        // Subsequent read-only SELECTs must succeed cleanly and return intact durable rows.
+        const recovered = (
+          await client.query<{ id: number; payload: string }>(
+            "SELECT id, payload FROM items ORDER BY id",
+          )
+        ).rows();
+        expect(recovered).toEqual([
+          { id: 1, payload: "alpha-" + "x".repeat(4096) },
+          { id: 2, payload: "beta-" + "y".repeat(4096) },
+        ]);
+        if (firstSelectResult !== null) {
+          expect(firstSelectResult).toEqual(recovered);
+        }
+      } finally {
+        await client.close();
+      }
+    },
+    30_000,
+  );
 });

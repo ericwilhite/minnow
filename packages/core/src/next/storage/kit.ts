@@ -69,8 +69,8 @@ async function checkExtent(session: StoreSession, root: string, what: string): P
     fail(`${what}'s extent does not match its checksum`);
 }
 
-const decode = (bytes: Uint8Array | null) =>
-  bytes === null ? null : new TextDecoder().decode(bytes);
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+const decode = (bytes: Uint8Array | null) => (bytes === null ? null : UTF8_DECODER.decode(bytes));
 
 /**
  * Guarantee 1 plus the previous root (two-generation reclaim walks both): the current root is the

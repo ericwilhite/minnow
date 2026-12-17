@@ -546,9 +546,11 @@ export class NativeLiveStore<R extends object = Row> {
           }
         }
         if (!this.#current(token, signal)) return;
-        if (allSame && !delivery.reset && previousSnap.status === "ready") {
-          // Keep the committed snapshot, rows, and result strictly identical when projected rows
-          // did not change, so `getSnapshot()` never mutates silently without notifying listeners.
+        const versionChanged = previousSnap.status === "ready" && previousSnap.version !== version;
+        if (allSame && !delivery.reset && previousSnap.status === "ready" && !versionChanged) {
+          // Keep the committed snapshot, rows, and result strictly identical when neither projected
+          // rows nor the committed version changed, so `getSnapshot()` never mutates silently
+          // without notifying listeners.
           if (this.#current(token)) this.#settle();
           return;
         }
@@ -557,7 +559,7 @@ export class NativeLiveStore<R extends object = Row> {
         this.#unkeyedRowsBytes = nextRowsBytes;
         this.#unkeyedRowBytes = nextRowBytes;
         retained = true;
-        this.#state.ready(owned, version, delivery.reset);
+        this.#state.ready(owned, version, delivery.reset, versionChanged);
       }
       if (this.#current(token)) this.#settle();
     } finally {

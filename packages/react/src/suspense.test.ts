@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { Component, act, createElement, StrictMode, Suspense, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { MinnowDatabase } from "@minnowdb/core";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import {
@@ -550,6 +550,84 @@ it("routes a mounted useSuspenseLiveQuery closed-store rejection to ErrorBoundar
     expect(container.textContent).toBe("caught:Live store is closed");
     expect(fallbackRenders).toBe(0);
   } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it("kicks mounted useSuspenseLiveQuery refresh from commit without render-phase side effects or warnings in StrictMode", async () => {
+  const listeners = new Set<() => void>();
+  let snapshot: Snapshot = { status: "ready", rows: [{ id: 1 }] };
+  let refreshCalls = 0;
+  let inRender = false;
+  let refreshDuringRender = false;
+
+  const store: RefreshableLiveExternalStore<Snapshot> = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    refresh: () => {
+      refreshCalls += 1;
+      if (inRender) refreshDuringRender = true;
+      // Notify listeners synchronously during refresh() — would trigger React's
+      // "Cannot update a component while rendering" warning if called during render.
+      snapshot = { status: "ready", rows: [{ id: 2 }] };
+      for (const listener of [...listeners]) listener();
+      return Promise.resolve();
+    },
+  };
+
+  function View(): ReactNode {
+    inRender = true;
+    try {
+      const current = useSuspenseLiveQuery(store);
+      return createElement("span", null, `id:${String(current.rows[0]?.id)}`);
+    } finally {
+      inRender = false;
+    }
+  }
+
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          StrictMode,
+          null,
+          createElement(
+            ErrorBoundary,
+            { children: null },
+            createElement(
+              Suspense,
+              { fallback: createElement("span", null, "loading") },
+              createElement(View),
+            ),
+          ),
+        ),
+      );
+    });
+    expect(container.textContent).toBe("id:1");
+    expect(refreshCalls).toBe(0);
+
+    // Transition to loading (e.g. reconnect/failover): commit effect triggers refresh() once
+    // and synchronous store notification updates cleanly to id:2 with zero console.error warnings.
+    await act(async () => {
+      snapshot = { status: "loading", rows: [] };
+      for (const listener of [...listeners]) listener();
+    });
+    expect(container.textContent).toBe("id:2");
+    expect(refreshDuringRender).toBe(false);
+    expect(refreshCalls).toBe(1);
+    expect(errorSpy).not.toHaveBeenCalled();
+  } finally {
+    errorSpy.mockRestore();
     await act(async () => root.unmount());
     container.remove();
   }

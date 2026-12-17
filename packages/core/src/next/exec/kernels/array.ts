@@ -37,7 +37,7 @@ import {
   type OutputArena,
 } from "./vectors.js";
 
-const UTF8_DECODER = new TextDecoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 const MICROS_PER_DAY = 86_400_000_000n;
 
 function dateDaysToTimestampMicros(days: number): bigint {

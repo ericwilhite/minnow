@@ -17,6 +17,8 @@ import {
   type OutputArena,
 } from "./vectors.js";
 
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+
 function invalidEscape(): never {
   throw new ExecutionError(
     "LIKE pattern must not end with escape character",
@@ -410,7 +412,6 @@ export function compileLike(
   const out = arena.flat({ kind: "bool" });
   const unicode = collation !== "C" && collation !== "POSIX";
   if (mode === "similar") {
-    const decoder = new TextDecoder();
     let cachedPattern: string | undefined;
     let cachedRegex: PosixRegex | undefined;
     return {
@@ -440,14 +441,14 @@ export function compileLike(
           }
           const ai = slotIndex(a, row),
             bi = slotIndex(b, row);
-          const patStr = decoder.decode(
+          const patStr = UTF8_DECODER.decode(
             bv.data.bytes.subarray(bv.data.offsets[bi] ?? 0, bv.data.offsets[bi + 1] ?? 0),
           );
           if (cachedRegex === undefined || cachedPattern !== patStr) {
             cachedRegex = compileSimilarTo(patStr, esc);
             cachedPattern = patStr;
           }
-          const srcStr = decoder.decode(
+          const srcStr = UTF8_DECODER.decode(
             av.data.bytes.subarray(av.data.offsets[ai] ?? 0, av.data.offsets[ai + 1] ?? 0),
           );
           const matched = cachedRegex.test(srcStr);
