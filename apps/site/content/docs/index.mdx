@@ -57,7 +57,7 @@ console.log(result.rows());
 - **Fast local analytics and point lookups.** Data is stored in compressed columns, queries read only the columns they need, and secondary indexes speed up selective filters and sorted views.
 - **Lock-free concurrent reads across tabs.** A single elected worker owns storage while every tab reads from MVCC snapshots without waiting behind writes or other queries. Failover and recovery happen automatically when a tab closes or reloads.
 - **Plain JavaScript — zero Wasm ceremony.** No `.wasm` downloads, no compile pause, and no `COOP`/`COEP` response headers.
-- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (128 MiB by default) covers the whole engine. Large sorts, joins, and window functions spill cleanly to storage instead of crashing the tab.
+- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (256 MiB by default) covers the whole engine. Large sorts, joins, and window functions spill cleanly to storage instead of crashing the tab.
 - **Reactive and type-safe.** Subscribe to SQL queries with `liveQuery()`, plug straight into `@minnowdb/react` hooks, or build type-safe queries with `@minnowdb/kysely`.
 
 ## Two ways to query

@@ -3,7 +3,7 @@
  * `reindex()` suite (`browser-tests/next-owner-resiliency-integrity.spec.ts`).
  *
  * Deliberately omits `memoryLimitBytes` so the worker exercises `DEFAULT_MEMORY_LIMIT_BYTES`
- * (128 MiB) end-to-end unless the client explicitly supplies an override.
+ * (256 MiB) end-to-end unless the client explicitly supplies an override.
  */
 import {
   chooseBackend,

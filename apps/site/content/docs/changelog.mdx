@@ -20,7 +20,7 @@ Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` st
   with a single elected owner worker + SharedWorker broker, WAL + dual checksummed root and
   log-header slots across OPFS (default) and IndexedDB (automatic fallback), lock-free MVCC
   concurrent reads across and within tabs, automatic failover with an on-disk exactly-once request
-  ledger, and a single `memoryLimitBytes` governor (128 MiB default) with automatic disk spilling
+  ledger, and a single `memoryLimitBytes` governor (256 MiB default) with automatic disk spilling
   for sorts, joins, aggregates, and windows.
 - **Synchronous OLTP point reads, UTF-8 `LIKE`, and OLAP execution:** Primary-key and
   secondary-index lookups, small `IN` sets, bounded index ranges with `LIMIT`, and keyed `COUNT(*)`
@@ -36,9 +36,10 @@ Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` st
   integers or timestamps, and `@minnowdb/kysely` (`resultDecoding`) and `@minnowdb/export`
   (CSV/NDJSON streaming) use matching fast paths.
 - **Governed IndexedDB spill cache & streamlined writes:** On IndexedDB, spill data goes through a
-  governed in-memory writeback cache (up to 4 MiB per store, charged to `memoryLimitBytes`) and
-  reaches IndexedDB in batches, alongside streamlined bulk updates, WAL commit streaming, and page
-  encoding.
+  governed in-memory writeback cache (scaling from 4 MiB up to 16 MiB with `memoryLimitBytes`) and
+  reaches IndexedDB in batches, alongside client-side columnar packing for row-object batch writes,
+  prompt post-flush idle writer credit reclamation, streamlined bulk updates, WAL commit streaming,
+  and page encoding.
 - **Expanded PostgreSQL 18.3 SQL parity (336 supported matrix forms, 59 explicitly unsupported):**
   Added full `MERGE INTO`, `TRUNCATE TABLE`, `CREATE TABLE ... AS SELECT`, transactional DDL,
   `ALTER TABLE ... ALTER COLUMN`, keyless SQL `UPDATE`/`DELETE`, `VARCHAR(n)` length enforcement,

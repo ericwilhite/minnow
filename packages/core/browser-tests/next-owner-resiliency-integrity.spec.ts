@@ -6,7 +6,7 @@ import { requireWorkerOpfs, test } from "./fixtures.js";
  * suite for MinnowDB 1.0 (`next/`) over real Web Workers and multiple tabs on BOTH OPFS and
  * IndexedDB:
  *
- * 1. Live `checkIntegrity()` & `memoryStats()` (default 128 MiB cap with omitted
+ * 1. Live `checkIntegrity()` & `memoryStats()` (default 256 MiB cap with omitted
  *    `memoryLimitBytes`) under concurrent multi-tab load, plus flushed `NUMERIC(20,2) > 2^53`
  *    `DELETE ... RETURNING` / `UPDATE` durability across close + reopen.
  * 2. Real OPFS & IndexedDB corruption self-healing (oversized torn root slot fallback +
@@ -20,7 +20,7 @@ import { requireWorkerOpfs, test } from "./fixtures.js";
  */
 type Run = typeof import("../browser/next-owner/resiliency-integrity-run.js");
 const RUN = "/packages/core/browser/next-owner/resiliency-integrity-run.ts";
-const DEFAULT_CAP_BYTES = 128 * 1024 * 1024;
+const DEFAULT_CAP_BYTES = 256 * 1024 * 1024;
 
 interface UnhandledCollector {
   readonly pageErrors: string[];
@@ -98,7 +98,7 @@ async function waitForFlushIdle(page: Page, timeoutMs = 15_000): Promise<void> {
 test.describe.configure({ timeout: 120_000 });
 
 for (const store of ["opfs", "indexeddb"] as const) {
-  test(`live checkIntegrity(), default 128 MiB memoryStats(), and flushed NUMERIC(20,2) > 2^53 DML under multi-tab load (${store})`, async ({
+  test(`live checkIntegrity(), default 256 MiB memoryStats(), and flushed NUMERIC(20,2) > 2^53 DML under multi-tab load (${store})`, async ({
     page,
     context,
   }) => {
@@ -113,7 +113,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
     await call(a, "wipe", name);
 
     try {
-      // Boot with OMITTED `memoryLimitBytes` to verify `DEFAULT_MEMORY_LIMIT_BYTES` (128 MiB).
+      // Boot with OMITTED `memoryLimitBytes` to verify `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB).
       const openA = await call(a, "open", name, { store, broker: true });
       expect(openA, JSON.stringify(openA)).toMatchObject({ ok: true, hosting: true });
 

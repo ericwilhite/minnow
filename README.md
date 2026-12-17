@@ -31,7 +31,7 @@ console, and browser benchmarks.
   WAL replay, and exactly-once write retries happen automatically when tabs close or reload.
 - **Plain JavaScript — zero Wasm ceremony.** No `.wasm` downloads, compile delays, or `COOP`/`COEP`
   response headers. Non-owner tabs load only the thin client.
-- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (128 MiB default) governs
+- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (256 MiB default) governs
   memtables, caches, query operators, and live queries — spilling large sorts, joins, aggregates,
   and windows to storage and refusing queries whose fixed operator minimum exceeds the cap instead
   of crashing tabs.

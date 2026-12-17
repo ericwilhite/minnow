@@ -51,12 +51,12 @@ import {
   type OwnerHostInit,
   type OwnerHostDeps,
 } from "./host.js";
-/** Reviewed public default owner memory cap (128 MiB). Never an unbounded/null fallback. */
-export const DEFAULT_MEMORY_LIMIT_BYTES = 128 * 1024 * 1024;
+/** Reviewed public default owner memory cap (256 MiB). Never an unbounded/null fallback. */
+export const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 
 export interface NativeBootOptions {
   readonly backend: StorageBackend;
-  /** Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (128 MiB). */
+  /** Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB). */
   readonly memoryLimitBytes?: number;
   readonly durability?: "strict" | "relaxed";
   /** Optional IndexedDB backend configuration threaded to `chooseBackend` / backend factories. */
@@ -410,7 +410,8 @@ async function openResources(
       return watchSession(
         await openBackendSession(backend, lease, {
           memory,
-          registerCache: (cache) => governor.registerCache(cache),
+          registerCache: (cache) =>
+            Object.assign(governor.registerCache(cache), { capBytes: governor.capBytes }),
         }),
         scheduleHealthCheck,
       );
