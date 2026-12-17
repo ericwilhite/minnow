@@ -83,12 +83,17 @@ import {
   hashInt128,
   type EncodedPage,
 } from "./encode.js";
-import { chunkTagOf, STAT_PREFIX_BYTES, UnsupportedPageLayoutError, ValueTag } from "./format.js";
+import {
+  chunkTagOf,
+  STAT_PREFIX_BYTES,
+  UnsupportedPageLayoutError,
+  ValueTag as sharedValueTag,
+} from "./format.js";
 import { gzipPage } from "./gzip.js";
 import { DistinctSketch, hashBytes, hashInt64, mix32 } from "./sketch.js";
 import {
   encodePointer,
-  LARGE_VALUE_BYTES,
+  LARGE_VALUE_BYTES as SHARED_LARGE_VALUE_BYTES,
   MAX_VALUE_BYTES,
   VALUE_PART_BYTES,
 } from "./large-value.js";
@@ -96,6 +101,12 @@ import { int128At, setInt128 } from "../vector/int128.js";
 import { encodeSortKey } from "../keys/key-encoding.js";
 import { AggregateFold } from "./aggregate-fold.js";
 import { tryEncodeGroupAggregate } from "../format/group-aggregate.js";
+
+// Module-local copies of imported bindings read inside per-row loops. A local binding is a
+// plain constant load; an imported one is a live-binding read on every iteration, which V8 does
+// not hoist out of the loop (and is a getter call under SSR-style module transforms).
+const ValueTag = sharedValueTag;
+const LARGE_VALUE_BYTES = SHARED_LARGE_VALUE_BYTES;
 
 export interface WriterColumn {
   readonly columnId: number;

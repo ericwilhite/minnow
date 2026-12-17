@@ -7,7 +7,7 @@
 import { xxHash32 } from "../hash/xxhash32.js";
 import { pauseIfDue, type TaskWork } from "../task.js";
 import {
-  METADATA_PAGE_BYTES,
+  METADATA_PAGE_BYTES as SHARED_METADATA_PAGE_BYTES,
   METADATA_SMALL_BYTES,
   StoreCorruptionError,
   type MetadataStore,
@@ -18,6 +18,11 @@ import {
   type CacheMemory,
   type OpenSpaceOptions,
 } from "./extents.js";
+
+// Module-local copies of imported bindings read inside per-row loops. A local binding is a
+// plain constant load; an imported one is a live-binding read on every iteration, which V8 does
+// not hoist out of the loop (and is a getter call under SSR-style module transforms).
+const METADATA_PAGE_BYTES = SHARED_METADATA_PAGE_BYTES;
 
 export const METADATA_WORKSPACE_BYTES = 512 * 1024;
 /** Eight direct-mapped compact control pages, including buffer/view/header allowance. */

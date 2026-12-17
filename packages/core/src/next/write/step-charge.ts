@@ -25,7 +25,7 @@ import {
   isNullAt,
   MEMORY_CHUNK_ROWS,
   newChunkBytes,
-  sourceSlot,
+  sourceSlot as sharedSourceSlot,
   type ColumnChunk,
 } from "./columns.js";
 import { indexMaximumKeyBytes } from "./index-limits.js";
@@ -45,6 +45,11 @@ function freshDeltaBytes(t: Pick<StepTable, "replay">): number {
 }
 import { MEMTABLE_BYTES, type Memtable } from "./memtable.js";
 import { MemtableMemoryError, need } from "./bytes.js";
+
+// Module-local copies of imported bindings read inside per-row loops. A local binding is a
+// plain constant load; an imported one is a live-binding read on every iteration, which V8 does
+// not hoist out of the loop (and is a getter call under SSR-style module transforms).
+const sourceSlot: typeof sharedSourceSlot = sharedSourceSlot;
 
 /** Per-row undo an insert of a table with full-text columns keeps (write/transaction.ts). */
 export const FTS_ROW_UNDO_BYTES = 32;

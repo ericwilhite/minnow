@@ -49,7 +49,7 @@ import type { ByteBudget, SpaceReader } from "../access/space.js";
 import type { ExtentBuilder, ExtentWriter, ReadLease } from "../storage/extents.js";
 import { compareBytes } from "../vector/varlen.js";
 import { taskClock, yieldTask } from "../exec/pipeline.js";
-import { charged, need } from "./bytes.js";
+import { charged, need as sharedNeed } from "./bytes.js";
 import { RunRangeInput, rangeRunBytes } from "./range-input.js";
 import { runKeyBytes } from "./overflow-keys.js";
 import {
@@ -60,6 +60,11 @@ import {
   runRef,
   type RunReader,
 } from "./runs.js";
+
+// Module-local copies of imported bindings read inside per-row loops. A local binding is a
+// plain constant load; an imported one is a live-binding read on every iteration, which V8 does
+// not hoist out of the loop (and is a getter call under SSR-style module transforms).
+const need = sharedNeed;
 
 export { yieldTask, YIELD_INTERVAL_MS } from "../exec/pipeline.js";
 

@@ -17,11 +17,16 @@ import { MemoryAdmissionError } from "../memory/governor.js";
 import { ChunkReader, DECODE_MEMO_BYTES, PageBudgetError } from "../page/reader.js";
 import { MAX_VALUE_BYTES } from "./large-value.js";
 import { MAX_BLOB_BYTES, MAX_READ_BYTES } from "../storage/extents.js";
-import { BATCH_ROWS, dataBytes } from "../vector/vector.js";
+import { BATCH_ROWS as SHARED_BATCH_ROWS, dataBytes } from "../vector/vector.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { INT32_MAX, type PhysicalType } from "../types.js";
 import { clockFor, pauseIfDue } from "../task.js";
 import { Int32DomainCertificate, type Int32Domain } from "./domain-certificate.js";
+
+// Module-local copies of imported bindings read inside per-row loops. A local binding is a
+// plain constant load; an imported one is a live-binding read on every iteration, which V8 does
+// not hoist out of the loop (and is a getter call under SSR-style module transforms).
+const BATCH_ROWS = SHARED_BATCH_ROWS;
 
 interface Snapshot {
   readonly pages: SpaceReader;

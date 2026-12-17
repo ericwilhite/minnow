@@ -23,7 +23,7 @@ import { StoreCorruptionError } from "../storage/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { INT128_MAX, INT128_MIN, int128At, setInt128 } from "../vector/int128.js";
-import { MAX_SAFE } from "../vector/int64.js";
+import { MAX_SAFE as SHARED_MAX_SAFE } from "../vector/int64.js";
 import type { FlatVector, Int64Values, Validity, Vector, VectorData } from "../vector/vector.js";
 import { DecimalSpecial } from "../vector/vector.js";
 import {
@@ -32,8 +32,8 @@ import {
   type ByteSink,
   charged,
   copyRange,
-  need,
-  UNCHARGED,
+  need as sharedNeed,
+  UNCHARGED as SHARED_UNCHARGED,
   type Charge,
 } from "./bytes.js";
 
@@ -76,7 +76,19 @@ export function isNullAt(vector: Vector, row: number): boolean {
 type DecimalData = Extract<VectorData, { layout: "decimal" }>;
 
 /** One column's slots for one chunk of rows. */
-import { LARGE_VALUE_BYTES, partCount, pointerBytes } from "../page/large-value.js";
+import {
+  LARGE_VALUE_BYTES as SHARED_LARGE_VALUE_BYTES,
+  partCount,
+  pointerBytes,
+} from "../page/large-value.js";
+
+// Module-local copies of imported bindings read inside per-row loops. A local binding is a
+// plain constant load; an imported one is a live-binding read on every iteration, which V8 does
+// not hoist out of the loop (and is a getter call under SSR-style module transforms).
+const UNCHARGED = SHARED_UNCHARGED;
+const need = sharedNeed;
+const LARGE_VALUE_BYTES = SHARED_LARGE_VALUE_BYTES;
+const MAX_SAFE = SHARED_MAX_SAFE;
 
 export class ColumnChunk {
   readonly type: PhysicalType;

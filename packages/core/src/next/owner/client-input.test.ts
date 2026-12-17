@@ -637,4 +637,310 @@ describe("writeColumns client-side columnar packing", () => {
       await owner.close();
     }
   });
+
+  it("single-pass transpose handles NULL prefixes across multiple validity words for every column type", () => {
+    const n = COLUMNAR_PACK_THRESHOLD + 45;
+    const firstNonNull = 37; // crosses 32-bit validity word boundary before first non-null
+    const rows = Array.from({ length: n }, (_, i) => {
+      if (i < firstNonNull) {
+        return {
+          i32: null,
+          f64: null,
+          i64: null,
+          flag: null,
+          when: null,
+          text: null,
+          allNull: null,
+        };
+      }
+      const isNull = i % 13 === 0;
+      return {
+        i32: isNull ? null : i - 100,
+        f64: isNull ? null : i === firstNonNull ? -0 : i * 0.5,
+        i64: isNull ? null : BigInt(i) * 10_000_000_000n,
+        flag: isNull ? null : i % 2 === 0,
+        when: isNull ? null : new Date(1_700_000_000_000 + i * 1000),
+        text: isNull ? null : i === firstNonNull ? "\uFEFFprefixed" : `v-${String(i)}-é`,
+        allNull: null,
+      };
+    });
+
+    const out = writeColumns(rows);
+    expect(out.columns.map((c) => c.kind)).toEqual([
+      "i32",
+      "f64",
+      "i64",
+      "bool",
+      "date_ms",
+      "utf8",
+      "values",
+    ]);
+
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    const isValid = (v: Uint32Array | null, idx: number): boolean =>
+      v === null || (((v[idx >>> 5] ?? 0) >>> (idx & 31)) & 1) !== 0;
+
+    for (let c = 0; c < 6; c++) {
+      const col = out.columns[c];
+      if (!col || col.kind === "values") throw new Error("expected packed column");
+      expect(col.validity).not.toBeNull();
+      for (let i = 0; i < n; i++) {
+        const expectedValid = i >= firstNonNull && i % 13 !== 0;
+        expect(isValid(col.validity, i)).toBe(expectedValid);
+      }
+    }
+
+    const f64Col = out.columns[1];
+    if (f64Col?.kind !== "f64") throw new Error("expected f64");
+    expect(Object.is(f64Col.values[firstNonNull], -0)).toBe(true);
+
+    const utf8Col = out.columns[5];
+    if (utf8Col?.kind !== "utf8") throw new Error("expected utf8");
+    for (let i = 0; i < firstNonNull; i++) {
+      expect(utf8Col.offsets[i]).toBe(0);
+      expect(utf8Col.offsets[i + 1]).toBe(0);
+    }
+    expect(
+      decoder.decode(
+        utf8Col.bytes.subarray(utf8Col.offsets[firstNonNull], utf8Col.offsets[firstNonNull + 1]),
+      ),
+    ).toBe("\uFEFFprefixed");
+
+    // Transfer list contains every fresh buffer and no duplicates.
+    expect(new Set(out.transfer).size).toBe(out.transfer.length);
+    // 5 scalar cols * 2 (values + validity) + 1 utf8 * 3 (bytes + offsets + validity) = 13 buffers.
+    expect(out.transfer).toHaveLength(13);
+  });
+
+  it("single-pass transpose promotes i32 to f64 mid-batch without transferring discarded i32 buffers", () => {
+    const n = COLUMNAR_PACK_THRESHOLD + 12;
+    const specials = [
+      -0,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      3.25,
+      2 ** 31,
+      -(2 ** 31) - 1,
+    ];
+    for (const special of specials) {
+      const rows = Array.from({ length: n }, (_, i) => ({
+        keepI32: i,
+        promoted: i === 5 ? null : i === n - 3 ? special : i * 2,
+        keepText: `row-${String(i)}`,
+      }));
+      const out = writeColumns(rows);
+      expect(out.columns.map((c) => c.kind)).toEqual(["i32", "f64", "utf8"]);
+      const i32Col = out.columns[0];
+      const f64Col = out.columns[1];
+      const utf8Col = out.columns[2];
+      if (i32Col?.kind !== "i32" || f64Col?.kind !== "f64" || utf8Col?.kind !== "utf8") {
+        throw new Error("unexpected column kinds");
+      }
+      expect(f64Col.validity).not.toBeNull();
+      expect(((f64Col.validity?.[0] ?? 0) >>> 5) & 1).toBe(0);
+      expect(f64Col.values[4]).toBe(8);
+      expect(f64Col.values[6]).toBe(12);
+      const val = f64Col.values[n - 3];
+      if (Number.isNaN(special)) expect(Number.isNaN(val)).toBe(true);
+      else expect(Object.is(val, special)).toBe(true);
+      // 1 (i32) + 2 (f64 + validity) + 2 (utf8 bytes + offsets) = 5 buffers (discarded i32 excluded).
+      expect(out.transfer).toHaveLength(5);
+      expect(new Set(out.transfer)).toEqual(
+        new Set([
+          i32Col.values.buffer,
+          f64Col.values.buffer,
+          f64Col.validity?.buffer,
+          utf8Col.bytes.buffer,
+          utf8Col.offsets.buffer,
+        ]),
+      );
+    }
+  });
+
+  it("single-pass transpose demotes mixed columns independently while keeping sibling columns packed", () => {
+    const n = COLUMNAR_PACK_THRESHOLD + 8;
+    class SubDate extends Date {}
+    const rows = Array.from({ length: n }, (_, i) => ({
+      stayI32: i,
+      demoteI32: i === 2 ? null : i === n - 2 ? "str" : i,
+      demoteF64: i === 3 ? null : i === n - 2 ? true : i + 0.5,
+      demoteBool: i === 4 ? null : i === n - 2 ? 1 : i % 2 === 0,
+      demoteI64: i === 5 ? null : i === n - 2 ? 10n ** 30n : BigInt(i),
+      demoteInvalidDate:
+        i === 6
+          ? null
+          : i === n - 2
+            ? new Date(Number.NaN)
+            : new Date(1_700_000_000_000 + i * 1000),
+      demoteSubDate:
+        i === n - 1 ? new SubDate(1_700_000_000_000) : new Date(1_700_000_000_000 + i * 1000),
+      demoteUtf8Bom:
+        i === 0 ? "\uFEFFbom-keep" : i === 7 ? null : i === n - 2 ? 99 : `s${String(i)}`,
+      firstInvalidDate: i === 0 ? new Date(Number.NaN) : new Date(1_700_000_000_000 + i * 1000),
+      stayDate: new Date(1_700_000_000_000 + i * 1000),
+    }));
+
+    const out = writeColumns(rows);
+    expect(out.columns.map((c) => c.kind)).toEqual([
+      "i32",
+      "values",
+      "values",
+      "values",
+      "values",
+      "values",
+      "values",
+      "values",
+      "values",
+      "date_ms",
+    ]);
+
+    const demoteI32 = out.columns[1];
+    const demoteUtf8 = out.columns[7];
+    const demoteDate = out.columns[5];
+    if (
+      demoteI32?.kind !== "values" ||
+      demoteUtf8?.kind !== "values" ||
+      demoteDate?.kind !== "values"
+    ) {
+      throw new Error("expected demoted values columns");
+    }
+    expect(demoteI32.values[2]).toBeNull();
+    expect(demoteI32.values[n - 2]).toBe("str");
+    expect(demoteI32.values[n - 1]).toBe(n - 1);
+    expect(demoteUtf8.values[0]).toBe("\uFEFFbom-keep");
+    expect(demoteUtf8.values[7]).toBeNull();
+    expect(demoteUtf8.values[n - 2]).toBe(99);
+    expect(demoteDate.values[6]).toBeNull();
+    expect(demoteDate.values[0]).toEqual(new Date(1_700_000_000_000));
+    expect(Number.isNaN((demoteDate.values[n - 2] as Date).getTime())).toBe(true);
+    // Only stayI32 + stayDate buffers transferred.
+    expect(out.transfer).toHaveLength(2);
+  });
+
+  it("single-pass transpose preserves exact error precedence, getter single-read on partial reorder, and sparse/proto edge cases", () => {
+    const n = COLUMNAR_PACK_THRESHOLD;
+
+    // Shape mismatch later in batch beats undefined in column 0 or column 1 on row 0.
+    expect(() =>
+      writeColumns(
+        Array.from({ length: n }, (_, i) =>
+          i === 0
+            ? { a: 1, b: undefined as unknown as number }
+            : i === n - 1
+              ? { a: 1, b: 2, extra: 3 }
+              : { a: i, b: i * 2 },
+        ),
+      ),
+    ).toThrow("same columns");
+
+    // Shape mismatch later in batch beats undefined in a middle row.
+    expect(() =>
+      writeColumns(
+        Array.from({ length: n }, (_, i) =>
+          i === 10
+            ? { a: 10, b: undefined as unknown as number }
+            : i === n - 1
+              ? { a: 1 }
+              : { a: i, b: i * 2 },
+        ),
+      ),
+    ).toThrow("same columns");
+
+    // Shape mismatch on the SAME row beats an earlier undefined key on that row.
+    expect(() =>
+      writeColumns(
+        Array.from({ length: n }, (_, i) =>
+          i === 5
+            ? ({ a: undefined, extra: 2 } as unknown as { a: number; b: number })
+            : { a: i, b: i * 2 },
+        ),
+      ),
+    ).toThrow("same columns");
+    expect(() =>
+      writeColumns(
+        Array.from({ length: n }, (_, i) =>
+          i === 5 ? ({ a: undefined } as unknown as { a: number; b: number }) : { a: i, b: i * 2 },
+        ),
+      ),
+    ).toThrow("same columns");
+
+    // Undefined cell on a valid-shape batch throws the exact undefined-cell error.
+    expect(() =>
+      writeColumns(
+        Array.from({ length: n }, (_, i) => ({
+          a: i,
+          b: i === 25 ? (undefined as unknown as number) : i * 2,
+        })),
+      ),
+    ).toThrow("cannot be undefined");
+
+    // Sparse array hole throws TypeError.
+    const sparse = new Array<{ a: number; b: number }>(n);
+    for (let i = 0; i < n; i++) {
+      if (i !== 12) sparse[i] = { a: i, b: i * 2 };
+    }
+    expect(() => writeColumns(sparse)).toThrow(TypeError);
+
+    // Partially reordered keys with getters read every getter at most once.
+    const reads = { a: 0, b: 0, c: 0 };
+    const reorderRows = Array.from({ length: n }, (_, i) => {
+      if (i === 5) {
+        const obj: Record<string, number> = {};
+        Object.defineProperty(obj, "a", {
+          enumerable: true,
+          get() {
+            reads.a++;
+            return 100;
+          },
+        });
+        Object.defineProperty(obj, "c", {
+          enumerable: true,
+          get() {
+            reads.c++;
+            return 300;
+          },
+        });
+        Object.defineProperty(obj, "b", {
+          enumerable: true,
+          get() {
+            reads.b++;
+            return 200;
+          },
+        });
+        return obj;
+      }
+      return { a: i, b: i * 2, c: i * 3 };
+    });
+    const reorderOut = writeColumns(reorderRows);
+    expect(reads).toEqual({ a: 1, b: 1, c: 1 });
+    expect(reorderOut.columns.map((col) => col.kind)).toEqual(["i32", "i32", "i32"]);
+    if (
+      reorderOut.columns[0]?.kind !== "i32" ||
+      reorderOut.columns[1]?.kind !== "i32" ||
+      reorderOut.columns[2]?.kind !== "i32"
+    ) {
+      throw new Error("expected i32");
+    }
+    expect([
+      reorderOut.columns[0].values[5],
+      reorderOut.columns[1].values[5],
+      reorderOut.columns[2].values[5],
+    ]).toEqual([100, 200, 300]);
+
+    // Enumerable Object.prototype property fallback still validates and packs cleanly.
+    Object.defineProperty(Object.prototype, "__minnowSinglePassTestProp__", {
+      value: 1,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    let protoOut: ReturnType<typeof writeColumns>;
+    try {
+      protoOut = writeColumns(Array.from({ length: n }, (_, i) => ({ a: i, b: `s${String(i)}` })));
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "__minnowSinglePassTestProp__");
+    }
+    expect(protoOut.columns.map((c) => c.kind)).toEqual(["i32", "utf8"]);
+  });
 });
