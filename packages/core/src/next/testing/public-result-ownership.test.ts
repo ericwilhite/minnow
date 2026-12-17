@@ -70,8 +70,11 @@ for (const seed of seedsFor("next-public-result-ownership", [0xb760, 0xb761]))
             for (let i = 0; i < count; i++)
               await db.execute("INSERT INTO t VALUES($1,$2)", [BigInt(i + 1), "x".repeat(width)]);
             await owner.core.harness.path.recycleLog();
+            await owner.core.harness.path.quiesce();
+            await (owner.core.harness.space as unknown as { settled(): Promise<void> }).settled();
             await db.query(query, params);
             await owner.client.send({ t: "admin", op: "catalog", args: [] }).promise;
+            await (owner.core.harness.space as unknown as { settled(): Promise<void> }).settled();
             const baseline = governor.usedBytes;
             probe = true;
             const result = await db.query(query, params);
