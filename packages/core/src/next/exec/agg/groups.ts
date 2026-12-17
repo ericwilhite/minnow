@@ -2251,15 +2251,28 @@ class ByteKeys implements KeyColumn {
   }
 
   growthBytes(key: Vector, rows: number): number {
-    const extra = key.form === "dictionary" ? Math.max(rows, key.dictionary.length + 1) : rows;
-    const groups = this.count + extra;
+    if (key.form === "dictionary") {
+      const sameId = this.#dictionaryId === key.dictionaryId;
+      const dictLen = key.dictionary.length;
+      const remainingEntries = sameId ? Math.max(0, dictLen - this.#translatedCount) : dictLen;
+      const mayAddNull = this.#nullId < 0 && key.validity !== null ? 1 : 0;
+      const extra = Math.min(rows, remainingEntries + mayAddNull);
+      const transGrowth = arrayGrowth(this.#translation.length, dictLen, 4, true);
+      if (extra === 0) return transGrowth;
+      const groups = this.count + extra;
+      const addedPayload = remainingEntries > 0 ? payloadBytes(key) : 0;
+      return (
+        arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
+        arrayGrowth(this.#hashes.length, groups, 4, true) +
+        this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + addedPayload) +
+        transGrowth
+      );
+    }
+    const groups = this.count + rows;
     return (
       arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
       arrayGrowth(this.#hashes.length, groups, 4, true) +
-      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + payloadBytes(key)) +
-      (key.form === "dictionary"
-        ? arrayGrowth(this.#translation.length, key.dictionary.length, 4, true)
-        : 0)
+      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + payloadBytes(key))
     );
   }
 

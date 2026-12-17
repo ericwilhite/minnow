@@ -13,12 +13,25 @@ import { describe, expect, it } from "vitest";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { GroupTable } from "../exec/agg/groups.js";
+import { ColumnStore } from "../exec/column-store.js";
 import { HashJoin, hashJoinMinimumBytes, type HashJoinSpec } from "../exec/join.js";
+import { BuildTextDict } from "../exec/join-text-dict.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
-import { F64, I64, TEXT, numbers, texts } from "../exec/kernels/test-support.js";
+import {
+  F64,
+  I32,
+  I64,
+  TEXT,
+  decimal,
+  decimals,
+  numbers,
+  texts,
+  valueAt,
+} from "../exec/kernels/test-support.js";
 import { newDictionaryId, type Batch, type DictionaryVector } from "../vector/vector.js";
 import type { Operator, PushResult } from "../exec/pipeline.js";
+import { Slice } from "../exec/slices.js";
 
 function memoryCharge() {
   let held = 0;
@@ -774,5 +787,595 @@ describe("OLAP execution optimizations", () => {
     } finally {
       await db.close();
     }
+  });
+
+  it("emits distinct DictionaryVectors for high-cardinality (>1,000, >64 KiB) build text across single- and multi-chunk joins and per-column fallback", async () => {
+    const td = new TextDecoder();
+    const DEC = decimal(12, 2);
+
+    const inspectJoin = async (opts: {
+      kind: "inner" | "left" | "full";
+      buildBatches: readonly Batch[];
+      probeBatches: readonly Batch[];
+      withSlowDecimal: boolean;
+      capBytes?: number;
+    }) => {
+      const gov = new Governor(opts.capBytes ?? 64 << 20);
+      const spill = new MemorySpillService();
+      const buildTypes = opts.withSlowDecimal ? [I32, TEXT, TEXT, DEC] : [I32, TEXT, TEXT];
+      const spec: HashJoinSpec = {
+        kind: opts.kind,
+        probeTypes: [I32, F64],
+        buildTypes,
+        probeKeys: [0],
+        buildKeys: [0],
+        nullSafe: [false],
+        residual: null,
+        publishes: [],
+      };
+      const grant = await gov.admit({
+        label: "high-card-dict-join",
+        minimumBytes: hashJoinMinimumBytes(spec),
+        spillable: true,
+      });
+
+      const catForms = new Set<string>();
+      const nameForms = new Set<string>();
+      const rows: Array<{
+        probeKey: number | null;
+        amt: number | null;
+        cat: string | null;
+        name: string | null;
+        dec: string | null;
+      }> = [];
+
+      const sink: Operator = {
+        push(batch: Batch): PushResult {
+          const sel = batch.selection;
+          const count = sel === null ? batch.length : sel.count;
+          const pkCol = batch.columns[0];
+          const amtCol = batch.columns[1];
+          const catCol = batch.columns[3];
+          const nameCol = batch.columns[4];
+          const decCol = opts.withSlowDecimal ? batch.columns[5] : undefined;
+          if (!pkCol || !amtCol || !catCol || !nameCol) return "ready";
+          if (count > 0) {
+            catForms.add(catCol.form);
+            nameForms.add(nameCol.form);
+          }
+          // Enforce vector/vector.ts dictionary invariants whenever a DictionaryVector is emitted.
+          for (const col of [catCol, nameCol]) {
+            if (col.form === "dictionary") {
+              expect(col.dictionary.validity).toBeNull();
+              expect(col.dictionary.data.layout).toBe("varlen");
+              if (col.dictionary.data.layout === "varlen") {
+                const seen = new Set<string>();
+                for (let d = 0; d < col.dictionary.length; d++) {
+                  const s = col.dictionary.data.offsets[d] ?? 0;
+                  const e = col.dictionary.data.offsets[d + 1] ?? 0;
+                  const str = td.decode(col.dictionary.data.bytes.subarray(s, e));
+                  expect(seen.has(str)).toBe(false);
+                  seen.add(str);
+                }
+              }
+            }
+          }
+          for (let k = 0; k < count; k++) {
+            const row = sel === null ? k : (sel.rows[k] ?? 0);
+            const decVal = decCol ? valueAt(decCol, row) : null;
+            rows.push({
+              probeKey: valueAt(pkCol, row) as number | null,
+              amt: valueAt(amtCol, row) as number | null,
+              cat: valueAt(catCol, row) as string | null,
+              name: valueAt(nameCol, row) as string | null,
+              dec:
+                decVal === null
+                  ? null
+                  : Array.isArray(decVal)
+                    ? `${String(decVal[0])}/${String(decVal[1])}`
+                    : typeof decVal === "string" ||
+                        typeof decVal === "number" ||
+                        typeof decVal === "bigint"
+                      ? String(decVal)
+                      : JSON.stringify(decVal),
+            });
+          }
+          return "ready";
+        },
+        ready: () => Promise.resolve(),
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+
+      const join = new HashJoin(spec, { grant, spill, queryId: 1 });
+      try {
+        for (const b of opts.buildBatches) {
+          if (join.build.push(b) === "blocked") await join.build.ready();
+        }
+        await join.build.finish();
+        const probe = join.probe(sink);
+        for (const p of opts.probeBatches) {
+          if (probe.push(p) === "blocked") await probe.ready();
+        }
+        await probe.finish();
+      } finally {
+        await join.closed;
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+      return { catForms, nameForms, rows };
+    };
+
+    // 1. Single-chunk high-cardinality (1,200 distinct > 64 KiB) + slow NUMERIC sibling column:
+    //    Per-column fallback must keep BOTH text columns as DictionaryVectors in aligned & outer paths.
+    const singleN = 1200;
+    const singleIds = Array.from({ length: singleN }, (_, i) => i + 1);
+    const singleCats = singleIds.map((id) => `cat_${String(id % 10)}`);
+    const singleNames = singleIds.map(
+      (id) => `HighCardinalityProductName_${String(id).padStart(4, "0")}_LongDescriptorPayload_XYZ`,
+    );
+    const singleDecs = singleIds.map((id) =>
+      id % 7 === 0 ? null : ([BigInt(id * 100 + 5), 2] as const),
+    );
+
+    const probeMixed: Batch[] = [
+      {
+        length: 2048,
+        columns: [
+          numbers(
+            I32,
+            Array.from({ length: 2048 }, (_, i) => (i % 1300) + 1),
+          ),
+          numbers(
+            F64,
+            Array.from({ length: 2048 }, (_, i) => i * 1.5),
+          ),
+        ],
+        selection: null,
+      },
+    ];
+
+    for (const kind of ["inner", "left"] as const) {
+      const res = await inspectJoin({
+        kind,
+        withSlowDecimal: true,
+        buildBatches: [
+          {
+            length: singleN,
+            columns: [
+              numbers(I32, singleIds),
+              texts(singleCats),
+              texts(singleNames),
+              decimals(DEC, singleDecs),
+            ],
+            selection: null,
+          },
+        ],
+        probeBatches: probeMixed,
+      });
+      expect(res.catForms).toEqual(new Set(["dictionary"]));
+      expect(res.nameForms).toEqual(new Set(["dictionary"]));
+      if (kind === "inner") {
+        expect(res.rows.length).toBeGreaterThan(1800);
+        for (const r of res.rows) {
+          expect(r.name).toBe(singleNames[(r.probeKey ?? 1) - 1]);
+          expect(r.cat).toBe(singleCats[(r.probeKey ?? 1) - 1]);
+        }
+      } else {
+        expect(res.rows.length).toBe(2048);
+        const unmatched = res.rows.filter((r) => (r.probeKey ?? 0) > singleN);
+        expect(unmatched.length).toBeGreaterThan(0);
+        for (const r of unmatched) {
+          expect(r.cat).toBeNull();
+          expect(r.name).toBeNull();
+          expect(r.dec).toBeNull();
+        }
+      }
+    }
+
+    // 2. Multi-chunk build (2,600 rows across 2 chunks, >150 KiB) with duplicates, NULLs, empty strings,
+    //    duplicate build keys (exercises #pairBatch!), and slow NUMERIC sibling column.
+    const multiN = 2600;
+    const multiBuild: Batch[] = [];
+    for (let s = 0; s < multiN; s += 1300) {
+      const count = Math.min(1300, multiN - s);
+      const ids = Array.from({ length: count }, (_, i) => ((s + i) % 2400) + 1); // keys 1..200 duplicated!
+      const cats = Array.from({ length: count }, (_, i) =>
+        (s + i) % 19 === 0 ? null : `cat_${String((s + i) % 8)}`,
+      );
+      const names = Array.from({ length: count }, (_, i) => {
+        const idx = s + i;
+        if (idx % 23 === 0) return null;
+        if (idx % 29 === 0) return "";
+        if (idx % 17 === 0) return "SharedDuplicateLabel_AcrossBothChunks_0001";
+        return `MultiChunkItem_${String(idx).padStart(4, "0")}_PaddingForOver64KiBBytes`;
+      });
+      const decs = Array.from({ length: count }, (_, i) => [BigInt((s + i) * 10), 2] as const);
+      multiBuild.push({
+        length: count,
+        columns: [numbers(I32, ids), texts(cats), texts(names), decimals(DEC, decs)],
+        selection: null,
+      });
+    }
+
+    const multiProbe: Batch[] = [
+      {
+        length: 600,
+        columns: [
+          numbers(
+            I32,
+            Array.from({ length: 600 }, (_, i) => (i % 2500) + 1),
+          ),
+          numbers(
+            F64,
+            Array.from({ length: 600 }, (_, i) => i),
+          ),
+        ],
+        selection: null,
+      },
+    ];
+
+    const pairRes = await inspectJoin({
+      kind: "full",
+      withSlowDecimal: true,
+      buildBatches: multiBuild,
+      probeBatches: multiProbe,
+    });
+    // Both aligned/pair matched probe rows and unmatched FULL build rows emit DictionaryVector.
+    expect(pairRes.catForms).toEqual(new Set(["dictionary"]));
+    expect(pairRes.nameForms).toEqual(new Set(["dictionary"]));
+    expect(pairRes.rows.some((r) => r.name === "")).toBe(true);
+    expect(pairRes.rows.some((r) => r.name === null && r.probeKey !== null)).toBe(true);
+    expect(pairRes.rows.some((r) => r.probeKey === null && r.name !== null)).toBe(true);
+
+    // 3. Charge refusal in BuildTextDict.buildStoreDictJob must unwind cleanly to 0 held bytes.
+    const storeCharge = memoryCharge();
+    const store = new ColumnStore([TEXT], storeCharge);
+    try {
+      store.append([texts(singleNames)], null, 0, singleN);
+      let held = 0;
+      const tightCharge = {
+        allocate(bytes: number) {
+          if (held + bytes > 4096) return false;
+          held += bytes;
+          return true;
+        },
+        free(bytes: number) {
+          held -= bytes;
+        },
+      };
+      const gen = BuildTextDict.buildStoreDictJob(store, 0, TEXT, tightCharge, new Slice(Infinity));
+      let step = gen.next();
+      while (!step.done) step = gen.next();
+      expect(step.value).toBeNull();
+      expect(held).toBe(0);
+    } finally {
+      store.close();
+    }
+    expect(storeCharge.held).toBe(0);
+  });
+
+  it("matches exact SQL semantics for high-cardinality (>1,200, >64 KiB) text join + GROUP BY, ORDER BY, outer joins, and mixed non-fast columns", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend(), durability: "relaxed" });
+    try {
+      await db.execute(
+        "CREATE TABLE products (id INT PRIMARY KEY, cat TEXT, name TEXT, meta JSONB, price NUMERIC(10, 2))",
+      );
+      await db.execute("CREATE TABLE sales (id INT PRIMARY KEY, product_id INT, qty INT)");
+
+      // 2,500 products (>2,048 rows => 2 chunks, >150 KiB product names), including NULLs,
+      // empty strings, and duplicate names across distinct IDs.
+      const nProd = 2500;
+      const pIds = Array.from({ length: nProd }, (_, i) => i + 1);
+      const pCats = pIds.map((id) => (id % 50 === 0 ? null : `cat_${String(id % 12)}`));
+      const pNames = pIds.map((id) => {
+        if (id === 10 || id === 2100) return null;
+        if (id === 20 || id === 2200) return "";
+        if (id === 30 || id === 2300) return "Duplicate_Product_Name_Shared_Across_Chunks";
+        return `Product_${String(id).padStart(4, "0")}_DetailedCatalogTitle_0123456789ABCDEF`;
+      });
+      const pMeta = pIds.map((id) => (id % 15 === 0 ? null : JSON.stringify({ sku: id })));
+      const pPrice = pIds.map((id) => `${String(10 + (id % 90))}.50`);
+      await db.insert("products", {
+        columns: { id: pIds, cat: pCats, name: pNames, meta: pMeta, price: pPrice },
+      });
+
+      // 12,000 sales rows (multi-batch output) covering every product 1..2400, plus unmatched and NULL product_ids.
+      const nSales = 12_000;
+      const sIds = Array.from({ length: nSales }, (_, i) => i + 1);
+      const sPids = sIds.map((id) => {
+        if (id <= 2400) return id; // guarantees every product 1..2400 matches at least once
+        if (id % 100 === 0) return null;
+        if (id % 97 === 0) return 999_999; // unmatched probe row
+        return ((id * 17) % 2400) + 1; // leaves products 2401..2500 unmatched on build side
+      });
+      const sQtys = sIds.map((id) => (id % 4) + 1);
+      await db.insert("sales", { columns: { id: sIds, product_id: sPids, qty: sQtys } });
+
+      // Compute expected aggregates in JS for exact verification.
+      const expectedByKey = new Map<
+        string,
+        { cat: string | null; name: string | null; qty: number; rows: number }
+      >();
+      let innerCount = 0;
+      let leftUnmatchedQty = 0;
+      for (let i = 0; i < nSales; i++) {
+        const pid = sPids[i] ?? null;
+        const qty = sQtys[i] ?? 0;
+        if (pid !== null && pid >= 1 && pid <= nProd) {
+          innerCount++;
+          const cat = pCats[pid - 1] ?? null;
+          const name = pNames[pid - 1] ?? null;
+          const key = `${cat ?? "\0NULL"}\u0001${name ?? "\0NULL"}`;
+          const entry = expectedByKey.get(key);
+          if (entry) {
+            entry.qty += qty;
+            entry.rows++;
+          } else {
+            expectedByKey.set(key, { cat, name, qty, rows: 1 });
+          }
+        } else {
+          leftUnmatchedQty += qty;
+        }
+      }
+
+      // 1. INNER JOIN + GROUP BY (high-card name + low-card cat) + ORDER BY
+      const innerGrouped = (
+        await db.query(`
+          SELECT p.cat, p.name, SUM(s.qty) AS total_qty, COUNT(*) AS cnt
+          FROM sales s
+          INNER JOIN products p ON p.id = s.product_id
+          GROUP BY p.cat, p.name
+          ORDER BY total_qty DESC, p.name ASC NULLS FIRST, p.cat ASC NULLS FIRST
+        `)
+      ).rows();
+      expect(innerGrouped.length).toBe(expectedByKey.size);
+      const totalInnerRows = innerGrouped.reduce((acc, r) => acc + Number(r.cnt), 0);
+      expect(totalInnerRows).toBe(innerCount);
+      // Verify duplicate name across chunks merged into a single group when category matches,
+      // and empty string / NULL stayed distinct groups.
+      const emptyGroup = innerGrouped.find((r) => r.name === "");
+      expect(emptyGroup).toBeDefined();
+      const nullNameGroup = innerGrouped.find((r) => r.name === null);
+      expect(nullNameGroup).toBeDefined();
+
+      // 2. LEFT JOIN + GROUP BY verifying unmatched probe NULLs + mixed JSONB/NUMERIC selection
+      const leftSummary = (
+        await db.query(`
+          SELECT
+            COUNT(*) AS total_rows,
+            SUM(CASE WHEN p.id IS NULL THEN s.qty ELSE 0 END) AS unmatched_qty,
+            COUNT(p.name) AS non_null_names,
+            COUNT(p.meta) AS non_null_meta
+          FROM sales s
+          LEFT JOIN products p ON p.id = s.product_id
+        `)
+      ).rows();
+      expect(Number(leftSummary[0]?.total_rows)).toBe(nSales);
+      expect(Number(leftSummary[0]?.unmatched_qty)).toBe(leftUnmatchedQty);
+
+      // 3. RIGHT JOIN & FULL JOIN verifying unmatched build rows (2401..2500) + ORDER BY
+      const rightUnmatched = (
+        await db.query(`
+          SELECT p.id, p.name, p.price
+          FROM sales s
+          RIGHT JOIN products p ON p.id = s.product_id
+          WHERE s.id IS NULL
+          ORDER BY p.id
+        `)
+      ).rows();
+      expect(rightUnmatched).toHaveLength(100);
+      expect(rightUnmatched[0]?.id).toBe(2401);
+      expect(rightUnmatched[0]?.name).toBe(pNames[2400]);
+      expect(rightUnmatched[99]?.id).toBe(2500);
+
+      const fullCounts = (
+        await db.query(`
+          SELECT
+            COUNT(*) AS total_rows,
+            SUM(CASE WHEN s.id IS NULL THEN 1 ELSE 0 END) AS build_only,
+            SUM(CASE WHEN p.id IS NULL THEN 1 ELSE 0 END) AS probe_only
+          FROM sales s
+          FULL OUTER JOIN products p ON p.id = s.product_id
+        `)
+      ).rows();
+      expect(Number(fullCounts[0]?.build_only)).toBe(100);
+      expect(Number(fullCounts[0]?.probe_only)).toBe(nSales - innerCount);
+      expect(Number(fullCounts[0]?.total_rows)).toBe(nSales + 100);
+
+      // 4. Self-comparison over emitted DictionaryVector (`LAG(name) = name` / equality across rows)
+      //    Guards against non-distinct dictionary entries breaking code-equality shortcuts.
+      const dupCheck = (
+        await db.query(`
+          SELECT p.name, COUNT(DISTINCT p.id) AS distinct_ids
+          FROM sales s
+          JOIN products p ON p.id = s.product_id
+          WHERE p.name = 'Duplicate_Product_Name_Shared_Across_Chunks'
+          GROUP BY p.name
+        `)
+      ).rows();
+      expect(dupCheck).toEqual([
+        { name: "Duplicate_Product_Name_Shared_Across_Chunks", distinct_ids: 2 },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("admits deep multi-way joins under 128 MiB via lazy spill pool and spills cleanly under tight caps", async () => {
+    // 1. Fixed-width hash join minimum is well below 512 KiB (no upfront 16-partition spill pool).
+    const fixedMin = hashJoinMinimumBytes({
+      kind: "inner",
+      probeTypes: [I32, I32],
+      buildTypes: [I32, I32],
+      probeKeys: [0],
+      buildKeys: [0],
+      nullSafe: [false],
+      residual: null,
+      publishes: [],
+    });
+    expect(fixedMin).toBeLessThan(512 * 1024);
+
+    // 2. Deep 25-way hash join under default 128 MiB cap (exceeds previous ~17-join ceiling).
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      durability: "relaxed",
+      memoryLimitBytes: 128 * 1024 * 1024,
+    });
+    try {
+      await db.execute("CREATE TABLE dim (id INT PRIMARY KEY, label TEXT, v INT)");
+      await db.execute("INSERT INTO dim VALUES (1, 'one', 10), (2, 'two', 20), (3, 'three', 30)");
+      const joins: string[] = [];
+      for (let i = 1; i <= 25; i++) {
+        joins.push(`JOIN dim d${String(i)} ON d${String(i - 1)}.id = d${String(i)}.id`);
+      }
+      const rows = (
+        await db.query(
+          `SELECT d0.id, d0.label AS l0, d12.label AS l12, d25.label AS l25, d25.v FROM dim d0 ${joins.join(" ")} ORDER BY d0.id`,
+        )
+      ).rows();
+      expect(rows).toEqual([
+        { id: 1, l0: "one", l12: "one", l25: "one", v: 10 },
+        { id: 2, l0: "two", l12: "two", l25: "two", v: 20 },
+        { id: 3, l0: "three", l12: "three", l25: "three", v: 30 },
+      ]);
+    } finally {
+      await db.close();
+    }
+
+    // 3. Forced spill at minimum grant (slack = 0) with high-cardinality build text + slow NUMERIC.
+    const DEC = decimal(10, 2);
+    const spec: HashJoinSpec = {
+      kind: "left",
+      probeTypes: [I32, TEXT],
+      buildTypes: [I32, TEXT, DEC],
+      probeKeys: [0],
+      buildKeys: [0],
+      nullSafe: [false],
+      residual: null,
+      publishes: [],
+    };
+    const min = hashJoinMinimumBytes(spec);
+    const gov = new Governor(min + 1024 * 1024);
+    const spill = new MemorySpillService();
+    const grant = await gov.admit({ label: "tight-spill", minimumBytes: min, spillable: true });
+    let outCount = 0;
+    let matchedCount = 0;
+    const sink: Operator = {
+      push(batch: Batch): PushResult {
+        const sel = batch.selection;
+        const count = sel === null ? batch.length : sel.count;
+        const bText = batch.columns[3];
+        outCount += count;
+        if (bText) {
+          for (let k = 0; k < count; k++) {
+            const row = sel === null ? k : (sel.rows[k] ?? 0);
+            if (valueAt(bText, row) !== null) matchedCount++;
+          }
+        }
+        return "ready";
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const join = new HashJoin(spec, { grant, spill, queryId: 2 });
+    try {
+      // ~3.2 MiB of build text across 4 batches forces multiple spill partitions under 1.28 MiB grant.
+      for (let b = 0; b < 4; b++) {
+        const ids = Array.from({ length: 1000 }, (_, i) => b * 1000 + i + 1);
+        const vals = ids.map((id) => `SpillRow_${String(id).padStart(5, "0")}_${"x".repeat(750)}`);
+        const decs = ids.map((id) => [BigInt(id * 100), 2] as const);
+        const batch: Batch = {
+          length: 1000,
+          columns: [numbers(I32, ids), texts(vals), decimals(DEC, decs)],
+          selection: null,
+        };
+        if (join.build.push(batch) === "blocked") await join.build.ready();
+      }
+      await join.build.finish();
+      const probe = join.probe(sink);
+      const pIds = Array.from({ length: 1200 }, (_, i) => (i < 1000 ? i * 4 + 1 : 99_000 + i));
+      const pVals = pIds.map((id) => `probe_${String(id)}`);
+      if (
+        probe.push({
+          length: 1200,
+          columns: [numbers(I32, pIds), texts(pVals)],
+          selection: null,
+        }) === "blocked"
+      ) {
+        await probe.ready();
+      }
+      await probe.finish();
+      expect(join.profile.spilledBytes).toBeGreaterThan(0);
+      expect(outCount).toBe(1200);
+      expect(matchedCount).toBe(1000);
+    } finally {
+      await join.closed;
+      grant.close();
+    }
+    expect(gov.usedBytes).toBe(0);
+    expect(spill.bytesInUse).toBe(0);
+  });
+
+  it("avoids charging repeated dictionary payload growth in ByteKeys after a high-cardinality dictionary is translated", () => {
+    const charge = memoryCharge();
+    const table = new GroupTable([TEXT], charge, 2048);
+    try {
+      const nDict = 1500;
+      const entries = texts(
+        Array.from(
+          { length: nDict },
+          (_, i) => `DictEntry_${String(i).padStart(4, "0")}_${"a".repeat(60)}`,
+        ),
+      );
+      const dictId = newDictionaryId();
+      const makeBatchVec = (offset: number, len: number, withNull = false): DictionaryVector => {
+        const codes = new Int32Array(len);
+        for (let i = 0; i < len; i++) codes[i] = (offset + i) % nDict;
+        let validity: Uint32Array | null = null;
+        if (withNull) {
+          validity = new Uint32Array((len + 31) >>> 5).fill(0xffff_ffff);
+          validity[0] = (validity[0] ?? 0) & ~1;
+        }
+        return {
+          form: "dictionary",
+          type: TEXT,
+          length: len,
+          validity,
+          dictionary: entries,
+          dictionaryId: dictId,
+          codes,
+        };
+      };
+
+      const v1 = makeBatchVec(0, 1500);
+      const beforeFirst = table.growthBytes([v1], 1500);
+      expect(beforeFirst).toBeGreaterThan(100_000);
+
+      const gids = new Int32Array(1500);
+      table.assign([v1], 1500, null, gids);
+      expect(table.groupCount).toBe(nDict);
+
+      // Once all 1,500 dictionary entries are translated, subsequent batches with the same
+      // dictionaryId and no NULLs require zero byte-arena or slot growth (only base 4096).
+      const v2 = makeBatchVec(500, 2048);
+      const afterFull = table.growthBytes([v2], 2048);
+      expect(afterFull).toBe(4096);
+
+      // A subsequent batch introducing NULLs still accounts for adding the 1 NULL group cleanly.
+      const vNull = makeBatchVec(0, 16, true);
+      const withNullGrowth = table.growthBytes([vNull], 16);
+      expect(withNullGrowth).toBeGreaterThanOrEqual(4096);
+      const gidsNull = new Int32Array(16);
+      table.assign([vNull], 16, null, gidsNull);
+      expect(table.groupCount).toBe(nDict + 1);
+      // After NULL is also interned, growth returns to base 4096.
+      expect(table.growthBytes([vNull], 16)).toBe(4096);
+    } finally {
+      table.close();
+    }
+    expect(charge.held).toBe(0);
   });
 });

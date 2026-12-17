@@ -35,6 +35,8 @@ const DICT_MASK = DICT_SLOTS - 1;
 export const MAX_JOIN_DICT_BYTES = 32 * 1024;
 /** Resident build-side row limit for attempting build-side text dictionary encoding. */
 export const MAX_BUILD_DICT_ROWS = 32_768;
+/** Maximum total UTF-8 bytes in a high-cardinality build-store-backed text dictionary. */
+export const MAX_STORE_DICT_BYTES = 2 * 1024 * 1024;
 
 const EMPTY_I32 = new Int32Array(0);
 const EMPTY_U32 = new Uint32Array(0);
@@ -95,13 +97,15 @@ function bytesMatchView(
 
 /**
  * Immutable text dictionary built once over a resident build column of `ColumnStore`.
- * Maps each build row to its dictionary code (`-1` for NULL) and gathers output batches as
+ * Maps each build row to its dictionary code (`-1` for NULL), or uses identity row-ID codes when
+ * `rowToCode === null` (every build row is non-null and distinct), and gathers output batches as
  * `DictionaryVector` with one stable `dictionaryId`.
  */
 export class BuildTextDict {
   readonly id: number;
   readonly vector: FlatVector;
-  readonly rowToCode: Int32Array;
+  /** Maps build row ID → dictionary code (`-1` for NULL), or `null` for identity (`code === row`). */
+  readonly rowToCode: Int32Array | null;
   readonly hasNulls: boolean;
   readonly #type: PhysicalType;
   readonly #charge: ByteCharge;
@@ -112,7 +116,7 @@ export class BuildTextDict {
   private constructor(
     type: PhysicalType,
     vector: FlatVector,
-    rowToCode: Int32Array,
+    rowToCode: Int32Array | null,
     hasNulls: boolean,
     outCodes: Int32Array,
     outValidity: Uint32Array,
@@ -279,10 +283,251 @@ export class BuildTextDict {
     );
   }
 
+  /**
+   * Builds a high-cardinality `BuildTextDict` over resident column `column` of `store` when
+   * `buildJob` exceeded its small-dedup thresholds (`MAX_JOIN_DICT_ENTRIES` / `MAX_JOIN_DICT_BYTES`).
+   *
+   * - Single-chunk non-null distinct columns reference the immutable build chunk's varlen buffers
+   *   directly with identity codes (`rowToCode === null`), copying zero UTF-8 bytes and charging
+   *   only the output scratch (`outCodes` + `outValidity`).
+   * - Multi-chunk columns or columns containing duplicates/NULLs deduplicate once into a single
+   *   non-null distinct `FlatVector` (preserving the `vector/vector.ts` dictionary contract),
+   *   using identity codes whenever every row is distinct and non-null.
+   * - Returns `null` with zero bytes retained if `store` exceeds `MAX_BUILD_DICT_ROWS` or
+   *   `MAX_STORE_DICT_BYTES`, or if `charge` refuses.
+   */
+  static *buildStoreDictJob(
+    store: ColumnStore,
+    column: number,
+    type: PhysicalType,
+    charge: ByteCharge,
+    slice: Slice,
+  ): SlicedJob<BuildTextDict | null> {
+    const rows = store.rows;
+    if (rows === 0 || rows > MAX_BUILD_DICT_ROWS || type.kind !== "text") return null;
+
+    const chunkCount = store.chunkCount;
+    let totalBytes = 0;
+    for (let k = 0; k < chunkCount; k++) {
+      totalBytes += store.varlenUsed(column, k);
+      if (totalBytes > MAX_STORE_DICT_BYTES) return null;
+    }
+
+    let slotCount = 16;
+    while (slotCount < rows * 2) slotCount *= 2;
+    const slotMask = slotCount - 1;
+    const slotBytes = slotCount * 4;
+    const outBytes = BATCH_ROWS * 4 + VALIDITY_WORDS * 4;
+
+    // Fast path: single-chunk non-null column with all distinct values borrows the immutable
+    // resident build chunk's varlen buffers with zero string/offset copies and identity codes.
+    if (chunkCount === 1 && !store.hasNulls(column)) {
+      const chunk0 = store.chunk(column, 0);
+      if (chunk0.data.layout !== "varlen") return null;
+      let fastCharged = slotBytes + outBytes;
+      if (!charge.allocate(fastCharged)) return null;
+      const srcBytes = chunk0.data.bytes;
+      const srcView = new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
+      const srcOffsets = chunk0.data.offsets;
+      const slots = new Int32Array(slotCount).fill(-1);
+      let duplicate = false;
+      for (let i = 0; i < rows; i++) {
+        const from = srcOffsets[i] ?? 0;
+        const to = srcOffsets[i + 1] ?? 0;
+        const vLen = to - from;
+        let s = hashWordSlice(srcBytes, srcView, from, to) & slotMask;
+        for (;;) {
+          const cand = slots[s] ?? -1;
+          if (cand < 0) {
+            slots[s] = i;
+            break;
+          }
+          const cStart = srcOffsets[cand] ?? 0;
+          const cEnd = srcOffsets[cand + 1] ?? 0;
+          if (
+            cEnd - cStart === vLen &&
+            bytesMatchView(srcBytes, srcView, cStart, srcBytes, srcView, from, vLen)
+          ) {
+            duplicate = true;
+            break;
+          }
+          s = (s + 1) & slotMask;
+        }
+        if (duplicate) break;
+      }
+      if (!duplicate) {
+        charge.free(slotBytes);
+        fastCharged -= slotBytes;
+        const vector: FlatVector = {
+          form: "flat",
+          type,
+          length: rows,
+          validity: null,
+          data: chunk0.data,
+        };
+        const outCodes = new Int32Array(BATCH_ROWS);
+        const outValidity = new Uint32Array(VALIDITY_WORDS);
+        return new BuildTextDict(
+          type,
+          vector,
+          null,
+          false,
+          outCodes,
+          outValidity,
+          charge,
+          fastCharged,
+        );
+      }
+      charge.free(fastCharged);
+    }
+
+    // General path: multi-chunk resident store, or single chunk with NULLs/duplicates.
+    // Deduplicate once into a single contiguous non-null distinct FlatVector.
+    const rowBytes = rows * 4;
+    const offBytes = (rows + 1) * 4;
+    const bufCap = totalBytes;
+    let charged = rowBytes + slotBytes + offBytes + outBytes + bufCap;
+    if (!charge.allocate(charged)) return null;
+
+    const cleanup = (): null => {
+      if (charged > 0) {
+        charge.free(charged);
+        charged = 0;
+      }
+      return null;
+    };
+
+    const rowToCode = new Int32Array(rows);
+    const slots = new Int32Array(slotCount).fill(-1);
+    const offsets = new Int32Array(rows + 1);
+    const bytes = new Uint8Array(bufCap);
+    const dictView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let size = 0;
+    let used = 0;
+    let hasNulls = false;
+    let identity = true;
+
+    const chunkRows = store.chunkRows;
+    for (let k = 0; k < chunkCount; k++) {
+      const vec = store.chunk(column, k);
+      if (vec.data.layout !== "varlen") return cleanup();
+      const srcBytes = vec.data.bytes;
+      const srcView = new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
+      const srcOffsets = vec.data.offsets;
+      const validity = vec.validity;
+      const len = vec.length;
+      const base = k * chunkRows;
+
+      for (let i = 0; i < len; i++) {
+        if (validity !== null && ((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
+          rowToCode[base + i] = -1;
+          hasNulls = true;
+          identity = false;
+          continue;
+        }
+        const from = srcOffsets[i] ?? 0;
+        const to = srcOffsets[i + 1] ?? 0;
+        const vLen = to - from;
+        let s = hashWordSlice(srcBytes, srcView, from, to) & slotMask;
+        let code: number;
+        for (;;) {
+          const cand = slots[s] ?? -1;
+          if (cand < 0) {
+            if (used + vLen > bufCap) return cleanup();
+            code = size++;
+            slots[s] = code;
+            let b = 0;
+            for (; b + 4 <= vLen; b += 4)
+              dictView.setInt32(used + b, srcView.getInt32(from + b, true), true);
+            for (; b < vLen; b++) bytes[used + b] = srcBytes[from + b] ?? 0;
+            used += vLen;
+            offsets[size] = used;
+            break;
+          }
+          const cStart = offsets[cand] ?? 0;
+          const cEnd = offsets[cand + 1] ?? 0;
+          if (
+            cEnd - cStart === vLen &&
+            bytesMatchView(bytes, dictView, cStart, srcBytes, srcView, from, vLen)
+          ) {
+            code = cand;
+            identity = false;
+            break;
+          }
+          s = (s + 1) & slotMask;
+        }
+        rowToCode[base + i] = code;
+      }
+      if (k + 1 < chunkCount && slice.due()) yield;
+    }
+
+    // Release temporary hash slots now that build is finished.
+    charge.free(slotBytes);
+    charged -= slotBytes;
+
+    if (size === 0) return cleanup();
+
+    let finalRowToCode: Int32Array | null = rowToCode;
+    if (identity) {
+      charge.free(rowBytes);
+      charged -= rowBytes;
+      finalRowToCode = null;
+    }
+
+    let finalBytes = bytes;
+    let finalOffsets = offsets;
+    const tightBytesLen = used;
+    const tightOffLen = (size + 1) * 4;
+    if (tightBytesLen < bufCap && charge.allocate(tightBytesLen)) {
+      finalBytes = bytes.slice(0, tightBytesLen);
+      charge.free(bufCap);
+      charged = charged - bufCap + tightBytesLen;
+    }
+    if (tightOffLen < offBytes && charge.allocate(tightOffLen)) {
+      finalOffsets = offsets.slice(0, size + 1);
+      charge.free(offBytes);
+      charged = charged - offBytes + tightOffLen;
+    }
+
+    const vector: FlatVector = {
+      form: "flat",
+      type,
+      length: size,
+      validity: null,
+      data: { layout: "varlen", bytes: finalBytes, offsets: finalOffsets },
+    };
+    const outCodes = new Int32Array(BATCH_ROWS);
+    const outValidity = new Uint32Array(VALIDITY_WORDS);
+    return new BuildTextDict(
+      type,
+      vector,
+      finalRowToCode,
+      hasNulls,
+      outCodes,
+      outValidity,
+      charge,
+      charged,
+    );
+  }
+
   /** Gathers `count` build rows from `pairBuild[0 .. count)` into a `DictionaryVector`. */
   gatherPairs(pairBuild: Int32Array, count: number): DictionaryVector {
     const rowToCode = this.rowToCode;
     const outCodes = this.#outCodes;
+    if (rowToCode === null) {
+      for (let i = 0; i < count; i++) {
+        outCodes[i] = pairBuild[i] ?? 0;
+      }
+      return {
+        form: "dictionary",
+        type: this.#type,
+        length: count,
+        validity: null,
+        codes: outCodes,
+        dictionary: this.vector,
+        dictionaryId: this.id,
+      };
+    }
     if (!this.hasNulls) {
       for (let i = 0; i < count; i++) {
         outCodes[i] = rowToCode[pairBuild[i] ?? 0] ?? 0;
@@ -338,6 +583,75 @@ export class BuildTextDict {
   ): DictionaryVector {
     const rowToCode = this.rowToCode;
     const outCodes = this.#outCodes;
+    if (rowToCode === null) {
+      if (!outer) {
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+        if (allMatched) {
+          for (let k = 0; k < count; k++) outCodes[k] = (heads[k] as number) - 1;
+        } else if (rows === null) {
+          for (let k = 0; k < count; k++) {
+            const head = heads[k] as number;
+            if (head !== 0) outCodes[k] = head - 1;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const head = heads[k] as number;
+            if (head !== 0) outCodes[rows[k] as number] = head - 1;
+          }
+        }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+        return {
+          form: "dictionary",
+          type: this.#type,
+          length: batchLength,
+          validity: null,
+          codes: outCodes,
+          dictionary: this.vector,
+          dictionaryId: this.id,
+        };
+      }
+      const outValidity = this.#outValidity;
+      let anyNull = false;
+      if (rows === null) {
+        for (let k = 0; k < count; k++) {
+          const head = heads[k] ?? 0;
+          if (head === 0) {
+            if (!anyNull) {
+              outValidity.fill(0xffff_ffff);
+              anyNull = true;
+            }
+            outValidity[k >>> 5] = (outValidity[k >>> 5] ?? 0) & ~(1 << (k & 31));
+            outCodes[k] = 0;
+          } else {
+            outCodes[k] = head - 1;
+          }
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const head = heads[k] ?? 0;
+          const row = rows[k] ?? 0;
+          if (head === 0) {
+            if (!anyNull) {
+              outValidity.fill(0xffff_ffff);
+              anyNull = true;
+            }
+            outValidity[row >>> 5] = (outValidity[row >>> 5] ?? 0) & ~(1 << (row & 31));
+            outCodes[row] = 0;
+          } else {
+            outCodes[row] = head - 1;
+          }
+        }
+      }
+      return {
+        form: "dictionary",
+        type: this.#type,
+        length: batchLength,
+        validity: anyNull ? outValidity : null,
+        codes: outCodes,
+        dictionary: this.vector,
+        dictionaryId: this.id,
+      };
+    }
     if (!outer && !this.hasNulls) {
       /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
       if (allMatched) {
@@ -415,7 +729,21 @@ export class BuildTextDict {
 
   /** Returns a `DictionaryVector` view over build rows `[offset, offset + count)`. */
   chunkVector(offset: number, count: number): DictionaryVector {
-    const codes = this.rowToCode.subarray(offset, offset + count);
+    const rowToCode = this.rowToCode;
+    if (rowToCode === null) {
+      const codes = new Int32Array(count);
+      for (let i = 0; i < count; i++) codes[i] = offset + i;
+      return {
+        form: "dictionary",
+        type: this.#type,
+        length: count,
+        validity: null,
+        codes,
+        dictionary: this.vector,
+        dictionaryId: this.id,
+      };
+    }
+    const codes = rowToCode.subarray(offset, offset + count);
     if (!this.hasNulls) {
       return {
         form: "dictionary",

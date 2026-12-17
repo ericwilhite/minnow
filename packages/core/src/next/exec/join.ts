@@ -90,7 +90,7 @@ import { joinKeyPageBytes } from "./join-key-size.js";
 import type { JoinKind } from "../ir/ir.js";
 import type { Grant } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
-import type { PhysicalType } from "../types.js";
+import { layoutOf, type PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import {
   BATCH_ROWS,
@@ -126,7 +126,7 @@ import {
   levelHash,
 } from "./join-keys.js";
 import { PageWriter, SpillFiles, SpilledRun, type DecodedPage } from "./spill-pages.js";
-import { ColumnStore, nullConstant } from "./column-store.js";
+import { ColumnStore, columnStoreFixedBytes, nullConstant } from "./column-store.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { JoinTable, chunkKeys } from "./join-table.js";
 import { BuildDictCapture, BuildTextDict, ProbeTextDict } from "./join-text-dict.js";
@@ -310,29 +310,97 @@ function stagingRows(types: readonly PhysicalType[]): number {
   return rows;
 }
 
-/** Bytes one staging store of `types` holds before its varlen arenas grow. */
+/** Exact initial chunk bytes one staging store of `types` holds before its varlen arenas grow. */
 function stagingBytes(types: readonly PhysicalType[]): number {
-  return stagingRows(types) * (rowBytes(types) + 8) + STAGING_VARLEN_BYTES * types.length + 64;
+  return columnStoreFixedBytes(types, stagingRows(types), STAGING_VARLEN_BYTES) + 64;
 }
 
-/** One output chunk of `types` (rows at their estimate, an initial arena per column). */
+/** Exact initial chunk bytes one output store of `types` holds before its varlen arenas grow. */
 function outputBytes(types: readonly PhysicalType[]): number {
-  return BATCH_ROWS * (rowBytes(types) + 8) + 16 * 1024 * types.length + 1024;
+  return types.length === 0 ? 0 : columnStoreFixedBytes(types, BATCH_ROWS, 16 * 1024) + 1024;
+}
+
+function hasVarlen(types: readonly PhysicalType[]): boolean {
+  for (const type of types) {
+    if (layoutOf(type) === "varlen") return true;
+  }
+  return false;
 }
 
 /**
- * The pool: every transient buffer of the join (partition staging at its target, one page in
- * flight, the page encoder, the three output chunks) so a spill step never needs memory the
- * grant may refuse.
+ * Pool floor when the build side has live varlen columns: guarantees a near-reserve (1 MiB - 1)
+ * build row and a coexisting near-reserve spill page fit within `minimum + 1 MiB reserve`
+ * (governor rules 3-5, join-reserve-boundary law).
  */
-function poolBytes(spec: HashJoinSpec): number {
-  const side = Math.max(stagingBytes(spec.buildTypes), stagingBytes(spec.probeTypes));
+const VARLEN_BUILD_POOL_FLOOR = (1 << 20) + 192 * 1024;
+
+/** Active output chunk bytes actually allocated by `spec` (pruned/unused columns & kinds skipped). */
+function outputPoolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: number): number {
+  const conditioned = spec.residual !== null || (spec.filter ?? null) !== null;
+  const unused = new Set(spec.unusedBuild ?? []);
+  const keyCols = new Set(spec.buildKeys);
+  const droppedBuild = new Set<number>();
+  for (const c of unused) if (!keyCols.has(c)) droppedBuild.add(c);
+  const reuse = spec.buildTypes.map(() => -1);
+  spec.buildKeys.forEach((column, i) => {
+    if (spec.kind === "mark" && conditioned && i >= correlated) return;
+    const part = layout.parts[i];
+    if (part === "w1" || part === "w2i" || part === "w4" || part === "raw")
+      if ((reuse[column] ?? -1) < 0) reuse[column] = spec.probeKeys[i] ?? -1;
+  });
+  const gatherTypes = spec.buildTypes.filter((_, c) => (reuse[c] ?? -1) < 0 && !unused.has(c));
+  const neededByBuild = new Set<number>();
+  for (let c = 0; c < spec.buildTypes.length; c++) {
+    const p = reuse[c] ?? -1;
+    if (p >= 0 && !unused.has(c)) neededByBuild.add(p);
+  }
+  const unusedProbe = new Set<number>();
+  for (const c of spec.unusedProbe ?? []) if (!neededByBuild.has(c)) unusedProbe.add(c);
+  const probeGatherTypes = spec.probeTypes.filter((_, c) => !unusedProbe.has(c));
+
+  const needsProbeOut =
+    (spec.kind !== "semi" && spec.kind !== "anti" && spec.kind !== "mark") || conditioned;
+  const needsBuildPart = (spec.kind !== "semi" && spec.kind !== "anti") || spec.residual !== null;
+  const needsBuildOut = spec.kind === "left" || spec.kind === "right" || spec.kind === "full";
+  const liveBuildTypes =
+    droppedBuild.size > 0
+      ? spec.buildTypes.filter((_, c) => !droppedBuild.has(c))
+      : spec.buildTypes;
+  const markCompatBytes =
+    spec.kind === "mark" ? Math.max(0, layout.types.length - correlated) * 1024 : 0;
+
   return (
-    2 * POOL_PAGE_BYTES +
-    FANOUT * (side + STAGING_TARGET_BYTES) +
-    outputBytes(spec.probeTypes) +
-    2 * outputBytes(spec.buildTypes)
+    (needsProbeOut ? outputBytes(probeGatherTypes) : 0) +
+    (needsBuildPart ? outputBytes(gatherTypes) : 0) +
+    (needsBuildOut ? outputBytes(liveBuildTypes) : 0) +
+    markCompatBytes
   );
+}
+
+/**
+ * The upfront pool: active output chunks, one page in flight, and one active staging store.
+ * Multi-partition staging overflows lazily into the grant when spilling with free memory and
+ * flushes open staging partitions on demand under tight caps instead of admitting all 16
+ * staging partitions up front.
+ */
+function poolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: number): number {
+  const unused = new Set(spec.unusedBuild ?? []);
+  const keyCols = new Set(spec.buildKeys);
+  const liveBuildTypes = spec.buildTypes.filter((_, c) => !unused.has(c) || keyCols.has(c));
+  const side = Math.max(stagingBytes(liveBuildTypes), stagingBytes(spec.probeTypes));
+  const markGroupExtra =
+    spec.kind === "mark" && correlated > 0
+      ? KeyScratch.bytes(
+          new KeyLayout(layout.types.slice(0, correlated), layout.nullSafe.slice(0, correlated)),
+          BATCH_ROWS,
+        )
+      : 0;
+  const needed =
+    POOL_PAGE_BYTES +
+    (side + STAGING_TARGET_BYTES) +
+    outputPoolBytes(spec, layout, correlated) +
+    markGroupExtra;
+  return hasVarlen(liveBuildTypes) ? Math.max(needed, VARLEN_BUILD_POOL_FLOOR) : needed;
 }
 
 /** Shared scratch arrays (charged once). */
@@ -350,7 +418,8 @@ export function hashJoinMinimumBytes(declared: HashJoinSpec): number {
     .map((c) => spec.probeTypes[c])
     .filter((type): type is PhysicalType => type !== undefined);
   const layout = new KeyLayout(keyTypes, spec.nullSafe);
-  return KeyScratch.bytes(layout, BATCH_ROWS) + SCRATCH_BYTES + poolBytes(spec);
+  const correlated = spec.kind === "mark" ? (spec.correlated ?? 0) : spec.probeKeys.length;
+  return KeyScratch.bytes(layout, BATCH_ROWS) + SCRATCH_BYTES + poolBytes(spec, layout, correlated);
 }
 
 /** Validates immutable join metadata without allocating a hash table, pool or batch buffer. */
@@ -544,6 +613,8 @@ class Shared {
   readonly compat: Array<CompatScratch | undefined> = [];
   /** Largest encoded key page in each live run; scalar metadata, never row payload. */
   readonly keyPages = new WeakMap<SpilledRun, number>();
+  /** Active output chunk bytes used to size chunk-mode replay headroom. */
+  readonly outputKeepBytes: number;
 
   constructor(
     readonly spec: HashJoinSpec,
@@ -561,7 +632,13 @@ class Shared {
     this.charge = new Charge(context.grant);
     if (!this.charge.allocate(SCRATCH_BYTES))
       throw new RangeError("A join's minimum must be admitted before it is built");
-    this.pool = new Pool(this.charge, poolBytes(spec));
+    this.outputKeepBytes = outputPoolBytes(spec, this.layout, this.correlated);
+    const poolSize = poolBytes(spec, this.layout, this.correlated);
+    const outputTarget = Math.min(
+      BATCH_TARGET_BYTES,
+      Math.max(64 * 1024, Math.floor(poolSize / 3)),
+    );
+    this.pool = new Pool(this.charge, poolSize);
     this.files = new SpillFiles(context.spill, context.queryId, this.charge);
     this.pages = new PageWriter(this.pool, 16 * 1024);
     this.io = new SpillIo(
@@ -599,8 +676,8 @@ class Shared {
       spec.buildTypes,
       this.pool,
       droppedBuild.size > 0
-        ? { targetBytes: BATCH_TARGET_BYTES, skipped: droppedBuild }
-        : { targetBytes: BATCH_TARGET_BYTES },
+        ? { targetBytes: outputTarget, skipped: droppedBuild }
+        : { targetBytes: outputTarget },
     );
     this.markOut = {
       form: "flat",
@@ -640,7 +717,7 @@ class Shared {
     this.buildPart = new ColumnStore(
       this.gatherColumns.map((c) => columnOf(spec.buildTypes, c)),
       this.pool,
-      { targetBytes: BATCH_TARGET_BYTES },
+      { targetBytes: outputTarget },
     );
     // Prune unread probe columns that no used build column reuses as its key vector.
     const neededByBuild = new Set<number>();
@@ -657,7 +734,7 @@ class Shared {
     this.probeOut = new ColumnStore(
       this.probeGatherColumns.map((c) => columnOf(spec.probeTypes, c)),
       this.pool,
-      { targetBytes: BATCH_TARGET_BYTES },
+      { targetBytes: outputTarget },
     );
     this.probeDicts = this.probeGatherColumns.map((c) => {
       const type = columnOf(spec.probeTypes, c);
@@ -877,6 +954,14 @@ class Level {
   #dictExclusive: Uint8Array | null = null;
   /** True iff every column in `shared.gatherColumns` has a `buildFast` or `buildDicts` accelerator. */
   allBuildFast = false;
+  /** True iff at least one column in `shared.gatherColumns` has a `buildFast` or `buildDicts` accelerator. */
+  anyBuildFast = false;
+  /** True iff at least one column in `shared.gatherColumns` uses `buildFast` (needs a `buildPart` chunk). */
+  hasBuildFastCol = false;
+  /** Per-gather-column map for `ColumnStore.appendFrom`: `-1` skips accelerated columns. */
+  slowGatherColumns: number[] = [];
+  /** Per-build-column map for outer `ColumnStore.appendFrom`: `-1` skips accelerated columns. */
+  slowBuildColumns: number[] = [];
 
   constructor(
     readonly shared: Shared,
@@ -1195,6 +1280,56 @@ class Level {
     );
   }
 
+  /**
+   * Ensures staging partition `keepPartition` on `side` has room in `shared.pool` or via lazy
+   * overflow into `shared.charge`. Under tight caps where lazy overflow is refused, flushes and
+   * closes other open staging partitions on demand so spilling stays bounded without holding all
+   * `FANOUT` staging stores simultaneously.
+   */
+  async #ensureStagingRoom(side: "build" | "probe", keepPartition: number): Promise<void> {
+    const shared = this.shared;
+    const parts = this.parts;
+    if (parts === null) return;
+    const list = side === "build" ? parts.buildStaging : parts.probeStaging;
+    const existing = list[keepPartition];
+    const types = side === "build" ? shared.buildTypes : shared.spec.probeTypes;
+    const needed =
+      existing !== null && existing !== undefined
+        ? STAGING_TARGET_BYTES
+        : stagingBytes(types) + STAGING_TARGET_BYTES;
+    if (shared.pool.room >= needed) return;
+    let hasOther = false;
+    for (let q = 0; q < parts.fanout; q++) {
+      if (q !== keepPartition && list[q] !== null && list[q] !== undefined) {
+        hasOther = true;
+        break;
+      }
+    }
+    if (!hasOther) return;
+    // Probe whether lazy overflow into the grant is available; if so, keep open staging stores
+    // buffered for larger spill page batching.
+    const probeBytes = Math.min(needed, stagingBytes(types));
+    if (!shared.pool.owes && shared.charge.allocate(probeBytes)) {
+      shared.charge.free(probeBytes);
+      return;
+    }
+    const runs = side === "build" ? parts.build : parts.probe;
+    const runTag = side === "build" ? this.level : 0x1000 | this.level;
+    for (let q = 0; q < parts.fanout; q++) {
+      if (q === keepPartition) continue;
+      const other = list[q];
+      const run = runs[q];
+      if (other === null || other === undefined || run === undefined) continue;
+      shared.checkAborted();
+      const paced = shared.pace();
+      if (paced !== null) await paced;
+      await shared.flush(other, run, { run: runTag, partition: q });
+      other.close();
+      list[q] = null;
+      if (shared.pool.room >= needed) return;
+    }
+  }
+
   /** Routes build rows to partition staging stores, flushing full ones to spill pages. */
   async #route(
     vectors: readonly Vector[],
@@ -1218,7 +1353,8 @@ class Level {
         const start = counts[p] ?? 0;
         const end = counts[p + 1] ?? 0;
         const run = parts.build[p];
-        if (end > start && run !== undefined)
+        if (end > start && run !== undefined) {
+          await this.#ensureStagingRoom("build", p);
           await shared.stage(
             this.#staging("build", p),
             run,
@@ -1228,12 +1364,13 @@ class Level {
             start,
             end - start,
           );
+        }
       }
     }
   }
 
   /** Stages probe rows `rows[start … start + count)` of a spilled partition p. */
-  stageProbe(
+  async stageProbe(
     p: number,
     columns: readonly Vector[],
     rows: ArrayLike<number>,
@@ -1243,6 +1380,7 @@ class Level {
     const parts = this.parts;
     const run = parts?.probe[p];
     if (run === undefined) throw new RangeError("No such partition");
+    await this.#ensureStagingRoom("probe", p);
     return this.shared.stage(
       this.#staging("probe", p),
       run,
@@ -1356,6 +1494,41 @@ class Level {
     return shared.kind !== "mark" || (yield* this.#buildGroups(slice));
   }
 
+  #syncGatherMasks(): void {
+    const shared = this.shared;
+    const gather = shared.gatherColumns;
+    const n = gather.length;
+    const slowGather = new Array<number>(n);
+    const slowBuild = shared.buildColumns.slice();
+    let allFast = true;
+    let anyFast = false;
+    let anyFlatFast = false;
+    for (let j = 0; j < n; j++) {
+      const col = gather[j] ?? 0;
+      const dict = this.buildDicts[j] ?? null;
+      const fast = this.buildFast[j] ?? null;
+      if (dict !== null || fast !== null) {
+        slowGather[j] = -1;
+        anyFast = true;
+        if (fast !== null) anyFlatFast = true;
+        if (
+          dict !== null ||
+          (fast !== null && (fast.layout !== "int64" || shared.buildOut.tier(col) === 0))
+        ) {
+          slowBuild[col] = -1;
+        }
+      } else {
+        slowGather[j] = col;
+        allFast = false;
+      }
+    }
+    this.allBuildFast = allFast;
+    this.anyBuildFast = anyFast;
+    this.hasBuildFastCol = anyFlatFast;
+    this.slowGatherColumns = slowGather;
+    this.slowBuildColumns = slowBuild;
+  }
+
   *#buildAccelerators(slice: Slice): SlicedJob<boolean> {
     const shared = this.shared;
     const gather = shared.gatherColumns;
@@ -1363,23 +1536,16 @@ class Level {
     this.buildFast = new Array<BuildFastCol | null>(n).fill(null);
     this.buildDicts = new Array<BuildTextDict | null>(n).fill(null);
     if (n === 0) {
-      this.allBuildFast = true;
+      this.#syncGatherMasks();
       return true;
     }
     const store = this.store;
     const chunkCount = store.chunkCount;
     const allowDict = this.parts === null && store.rows > 0 && shared.kind !== "mark";
-    let allFast = true;
-    if (allowDict) {
-      // BuildTextDict only on non-spilled level 0 resident builds so spilled sub-joins keep full budget.
-    }
     for (let j = 0; j < n; j++) {
       const col = gather[j] ?? 0;
       const type = shared.spec.buildTypes[col];
-      if (type === undefined) {
-        allFast = false;
-        continue;
-      }
+      if (type === undefined) continue;
       if (!store.hasNulls(col) && chunkCount > 0 && shared.buildPart.tier(j) === 0) {
         const fast = extractBuildFastCol(
           store,
@@ -1417,26 +1583,20 @@ class Level {
           this.buildDicts[j] = dict;
           continue;
         }
-      }
-      allFast = false;
-    }
-    // If any gather column lacks a fast/dict accelerator, `#emitAligned`/`#emitPairs` fall back
-    // to `ColumnStore.appendFrom(level.store, ...)`. Ensure any exclusive dict columns are
-    // materialized in `store` so every fallback path sees complete data.
-    if (!allFast && this.#dictExclusive !== null) {
-      for (let j = 0; j < n; j++) {
-        if (this.#dictExclusive[j] !== 1) continue;
-        const dict = this.buildDicts[j];
-        const col = gather[j] ?? -1;
-        if (dict !== null && dict !== undefined && col >= 0) {
-          if (!store.backfillVarlenColumn(col, (off, len) => dict.chunkVector(off, len))) {
-            return false;
-          }
-          this.#dictExclusive[j] = 0;
+        const storeDict = yield* BuildTextDict.buildStoreDictJob(
+          store,
+          col,
+          type,
+          this.#tableCharge,
+          slice,
+        );
+        if (storeDict !== null) {
+          this.buildDicts[j] = storeDict;
+          continue;
         }
       }
     }
-    this.allBuildFast = allFast;
+    this.#syncGatherMasks();
     return true;
   }
 
@@ -1449,7 +1609,6 @@ class Level {
         dict.close();
         this.buildDicts[j] = null;
         if (this.#dictExclusive !== null) this.#dictExclusive[j] = 0;
-        this.allBuildFast = false;
         freed = true;
       }
     }
@@ -1469,6 +1628,7 @@ class Level {
       this.#flatFastBytes = 0;
       freed = true;
     }
+    if (freed) this.#syncGatherMasks();
     return freed;
   }
 
@@ -1477,6 +1637,10 @@ class Level {
     this.buildFast = [];
     this.buildDicts = [];
     this.allBuildFast = false;
+    this.anyBuildFast = false;
+    this.hasBuildFastCol = false;
+    this.slowGatherColumns = [];
+    this.slowBuildColumns = [];
     this.matched = null;
     this.groups?.close();
     this.groups = null;
@@ -2430,7 +2594,41 @@ class Prober {
     }
 
     aligned.fill(-1, 0, batch.length);
-    if (identity && matched === null && chunk === null) {
+    let anyMiss = false;
+    const outerValidity = shared.markValidity;
+    if (outer && level.anyBuildFast) {
+      if (identity && matched === null) {
+        for (let k = 0; k < count; k++) {
+          const head = heads[k] ?? 0;
+          if (head !== 0) {
+            aligned[k] = head - 1;
+          } else {
+            if (!anyMiss) {
+              outerValidity.fill(0xffff_ffff);
+              anyMiss = true;
+            }
+            outerValidity[k >>> 5] = (outerValidity[k >>> 5] ?? 0) & ~(1 << (k & 31));
+          }
+          out.rows[out.count++] = k;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const row = identity ? k : (resident.rows[k] ?? 0);
+          const head = heads[k] ?? 0;
+          if (head !== 0) {
+            aligned[row] = head - 1;
+            if (matched !== null) matched[head - 1] = 1;
+          } else {
+            if (!anyMiss) {
+              outerValidity.fill(0xffff_ffff);
+              anyMiss = true;
+            }
+            outerValidity[row >>> 5] = (outerValidity[row >>> 5] ?? 0) & ~(1 << (row & 31));
+          }
+          out.rows[out.count++] = row;
+        }
+      }
+    } else if (identity && matched === null && chunk === null) {
       if (outer) {
         for (let k = 0; k < count; k++) {
           const head = heads[k] ?? 0;
@@ -2458,10 +2656,16 @@ class Prober {
         } else if (outer) out.rows[out.count++] = row;
       }
     }
-    // Matched-only outputs reuse probe key vectors; outer ones need nulls, so gather everything.
+    if (!outer && out.count === 0) return DONE;
+    // Matched-only outputs reuse probe key vectors; outer ones need nulls, so gather non-fast cols.
     const store = outer ? shared.buildOut : shared.buildPart;
     shared.reset(store);
-    const gathered = store.appendFrom(level.store, columns, aligned, 0, batch.length);
+    const slowCols = level.anyBuildFast
+      ? outer
+        ? level.slowBuildColumns
+        : level.slowGatherColumns
+      : columns;
+    const gathered = store.appendFrom(level.store, slowCols, aligned, 0, batch.length);
     if (gathered < batch.length) {
       // Too many build bytes for one aligned batch: emit as pairs instead.
       shared.reset(store);
@@ -2475,11 +2679,15 @@ class Prober {
     const buildCols = outer
       ? shared.buildColumns.map((c) => store.chunkVector(c, 0))
       : shared.matchedBuildColumns(batch.columns, batch.length);
-    if (level.hasExclusiveDict) {
+    if (level.anyBuildFast) {
       const rowsArg = identity ? null : resident.rows;
       const allMatched = !outer && identity && out.count === batch.length;
-      for (const [col, j] of shared.dictCaptureCols) {
-        if (!level.isExclusiveDict(j)) continue;
+      const chunkShift = level.store.chunkShift;
+      const chunkMask = level.store.chunkMask;
+      const gather = shared.gatherColumns;
+      const outerVal = outer && anyMiss ? outerValidity : null;
+      for (let j = 0; j < gather.length; j++) {
+        const col = gather[j] ?? 0;
         const dict = level.buildDicts[j];
         if (dict !== null && dict !== undefined) {
           buildCols[col] = dict.gatherAligned(
@@ -2490,6 +2698,24 @@ class Prober {
             outer,
             allMatched,
           );
+          continue;
+        }
+        const fast = level.buildFast[j];
+        if (fast !== null && fast !== undefined && (!outer || level.slowBuildColumns[col] === -1)) {
+          const dst = outer ? shared.buildOut.chunk(col, 0) : shared.buildPart.chunk(j, 0);
+          gatherBuildFastAligned(
+            fast,
+            dst,
+            heads,
+            rowsArg,
+            count,
+            batch.length,
+            outerVal,
+            chunkShift,
+            chunkMask,
+            allMatched,
+          );
+          buildCols[col] = dst;
         }
       }
     }
@@ -3513,51 +3739,139 @@ class Prober {
 
     shared.reset(probeOut);
     shared.reset(buildOut);
-    const probeSource =
-      shared.unusedProbe.size === 0
-        ? batch.columns
-        : shared.probeGatherColumns.map((c) => columnOf(batch.columns, c));
-    let taken = borrowProbe
-      ? 1
-      : probeSource.length === 0
-        ? n
-        : probeOut.append(probeSource, shared.pairProbe, 0, n);
-    const borrowBuildFallback =
-      shared.gatherColumns.length > 0 &&
-      taken === 1 &&
-      level.store.rows === 1 &&
-      shared.pairBuild[0] === 0;
-    const built = borrowBuildFallback
-      ? 1
-      : shared.gatherColumns.length === 0
-        ? taken
-        : buildOut.appendFrom(level.store, shared.gatherColumns, shared.pairBuild, 0, taken);
-    if (built < taken) {
-      if (probeSource.length > 0) probeOut.truncate(built);
-      taken = built;
+    const allowProbeDict = level.level === 0 && level.parts === null;
+    let fastProbeDictCols: Array<
+      readonly [number, number, Extract<Vector, { form: "dictionary" }>]
+    > | null = null;
+    let probeSource: readonly Vector[];
+    if (borrowProbe) {
+      probeSource = batch.columns;
+    } else {
+      const probeGather = shared.probeGatherColumns;
+      let builtSource: Vector[] | null = null;
+      if (allowProbeDict) {
+        for (let j = 0; j < probeGather.length; j++) {
+          const c = probeGather[j] ?? 0;
+          const src = columnOf(batch.columns, c);
+          const dict = shared.probeDicts[j];
+          if (
+            dict !== null &&
+            dict !== undefined &&
+            src.form === "dictionary" &&
+            dict.ensureOutCodes() !== null
+          ) {
+            fastProbeDictCols ??= [];
+            fastProbeDictCols.push([c, j, src]);
+            builtSource ??=
+              shared.unusedProbe.size === 0
+                ? batch.columns.slice()
+                : probeGather.map((pc) => columnOf(batch.columns, pc));
+            const nulls = shared.probeNulls[c];
+            if (nulls !== undefined) builtSource[j] = withLength(nulls, batch.length);
+          }
+        }
+      }
+      probeSource =
+        builtSource ??
+        (shared.unusedProbe.size === 0
+          ? batch.columns
+          : probeGather.map((c) => columnOf(batch.columns, c)));
+    }
+    const skipBuildAppend = level.allBuildFast && !level.hasBuildFastCol;
+    const buildAppendCols = level.anyBuildFast ? level.slowGatherColumns : shared.gatherColumns;
+    let limit = n;
+    let taken: number;
+    let borrowBuildFallback: boolean;
+    for (;;) {
+      taken = borrowProbe
+        ? 1
+        : probeSource.length === 0
+          ? limit
+          : probeOut.append(probeSource, shared.pairProbe, 0, limit);
+      borrowBuildFallback =
+        shared.gatherColumns.length > 0 &&
+        taken === 1 &&
+        level.store.rows === 1 &&
+        shared.pairBuild[0] === 0;
+      const built = borrowBuildFallback
+        ? 1
+        : shared.gatherColumns.length === 0 || skipBuildAppend
+          ? taken
+          : buildOut.appendFrom(level.store, buildAppendCols, shared.pairBuild, 0, taken);
+      if (built > 0 || taken <= 1 || borrowProbe) {
+        if (built < taken) {
+          if (!borrowProbe && probeSource.length > 0) probeOut.truncate(built);
+          taken = built;
+        }
+        break;
+      }
+      // Probe output filled the pool before build output could take even one row: shrink and halve.
+      probeOut.reset(true);
+      buildOut.reset(true);
+      limit = Math.max(1, taken >> 1);
     }
     if (taken === 0) {
-      // One output pair is one bounded step: room for exactly that row on both sides.
+      // One output pair is one bounded step: shrink arenas and ask for room for row 0 on both sides.
+      probeOut.reset(true);
+      buildOut.reset(true);
       this.#carry = n;
       return shared.need(
         (borrowProbe || probeSource.length === 0
           ? 0
           : probeOut.appendNeed(probeSource, shared.pairProbe[0] ?? 0)) +
-          (shared.gatherColumns.length === 0
+          (shared.gatherColumns.length === 0 || skipBuildAppend
             ? 0
             : buildOut.appendFromNeed(level.store, shared.gatherColumns, shared.pairBuild[0] ?? 0)),
       );
     }
-    const probeColumns = borrowProbe ? batch.columns : shared.matchedProbeColumns(taken);
-    const buildCols = borrowBuildFallback
-      ? shared.buildColumns.map((c) => level.chunkVector(c, 0))
-      : shared.matchedBuildColumns(probeColumns, taken);
-    if (!borrowBuildFallback && level.hasExclusiveDict) {
-      for (const [col, j] of shared.dictCaptureCols) {
-        if (!level.isExclusiveDict(j)) continue;
+    let probeColumns: readonly Vector[];
+    if (borrowProbe) {
+      probeColumns = batch.columns;
+    } else {
+      const mutableProbe = shared.matchedProbeColumns(taken);
+      if (fastProbeDictCols !== null) {
+        for (const [c, j, src] of fastProbeDictCols) {
+          const dict = shared.probeDicts[j];
+          const gathered = dict?.gatherPairs(src, shared.pairProbe, taken) ?? null;
+          if (gathered !== null) mutableProbe[c] = gathered;
+        }
+      }
+      probeColumns = mutableProbe;
+    }
+    let buildCols: Vector[];
+    if (borrowBuildFallback) {
+      buildCols = shared.buildColumns.map((c) => level.chunkVector(c, 0));
+    } else if (skipBuildAppend) {
+      buildCols = shared.buildColumns.map((c) => {
+        if (shared.unused.has(c)) {
+          const nulls = shared.buildNulls[c];
+          if (nulls === undefined) throw new RangeError("Unused build column out of range");
+          return withLength(nulls, taken);
+        }
+        const p = shared.reuse[c] ?? -1;
+        return p >= 0
+          ? columnOf(probeColumns, p)
+          : withLength(columnOf(shared.buildNulls, c), taken);
+      });
+    } else {
+      buildCols = shared.matchedBuildColumns(probeColumns, taken);
+    }
+    if (!borrowBuildFallback && level.anyBuildFast) {
+      const chunkShift = level.store.chunkShift;
+      const chunkMask = level.store.chunkMask;
+      const gather = shared.gatherColumns;
+      for (let j = 0; j < gather.length; j++) {
+        const col = gather[j] ?? 0;
         const dict = level.buildDicts[j];
         if (dict !== null && dict !== undefined) {
           buildCols[col] = dict.gatherPairs(shared.pairBuild, taken);
+          continue;
+        }
+        const fast = level.buildFast[j];
+        if (fast !== null && fast !== undefined) {
+          const dst = buildOut.chunk(j, 0);
+          gatherBuildFastPairs(fast, dst, shared.pairBuild, taken, chunkShift, chunkMask);
+          buildCols[col] = dst;
         }
       }
     }
@@ -5682,7 +5996,12 @@ export class HashJoin {
       const ref = probe.pages[i];
       if (!ref) throw new Error("Missing probe spill page");
       await shared.need(
-        (chunk === null ? 2 : 1) * ref.length + (shared.keyPages.get(probe) ?? 0) + 64 * 1024,
+        ref.length +
+          (chunk === null && level.parts !== null
+            ? Math.min(ref.length, STAGING_TARGET_BYTES)
+            : 0) +
+          (shared.keyPages.get(probe) ?? 0) +
+          64 * 1024,
       );
       const page = await shared.readPage(probe, i);
       try {
@@ -5752,7 +6071,15 @@ export class HashJoin {
         // flight and the output chunks' growth.
         const keyPage = shared.keyPages.get(probe) ?? 0;
         const probeStep = probePage + keyPage;
-        const keep = 2 * POOL_PAGE_BYTES + Math.max(probePage, keyPage) + 3 * STAGING_TARGET_BYTES;
+        const outputReserve = Math.min(
+          POOL_PAGE_BYTES,
+          Math.max(64 * 1024, shared.outputKeepBytes),
+        );
+        const keep = Math.max(probePage, keyPage) + probePage + outputReserve;
+        // For a single-row chunk (`borrowBuild`), an oversized (> 64 KiB) 1-row probe page is also
+        // borrowed (`borrowProbe`), so replay needs only `probeStep` without multi-row output growth.
+        const singleRowReplay =
+          probePage > STAGING_TARGET_BYTES ? probeStep : Math.max(probeStep, keep);
         // Only a reserved single-row load may use replay headroom temporarily.
         let loadingFirst = false;
         const chunkCharge: ByteCharge = {
@@ -5804,7 +6131,7 @@ export class HashJoin {
                   JoinTable.estimateBytes(shared.layout, 1) +
                   encodedKey +
                   encodedGroup +
-                  Math.max(bytes.charged, encodedKey + encodedGroup, probeStep, keep) +
+                  Math.max(bytes.charged, encodedKey + encodedGroup, singleRowReplay) +
                   groupBytes +
                   64 * 1024;
                 taken = 0;
@@ -5858,7 +6185,7 @@ export class HashJoin {
                 JoinTable.estimateBytes(shared.layout, 1) +
                   key +
                   groupKey +
-                  Math.max(key + groupKey, probeStep, keep) +
+                  Math.max(key + groupKey, singleRowReplay) +
                   groupBytes +
                   64 * 1024,
               );
@@ -5970,10 +6297,15 @@ export class HashJoin {
     const store = level.store;
     if (store.rows === 1) {
       if (matched[0] !== 1) {
-        const columns = [
-          ...shared.probeNulls.map((vector) => withLength(vector, 1)),
-          ...shared.buildColumns.map((c) => store.chunk(c, 0)),
-        ];
+        const buildCols: Vector[] = shared.buildColumns.map((c) => level.chunkVector(c, 0));
+        if (level.anyBuildFast) {
+          for (let j = 0; j < shared.gatherColumns.length; j++) {
+            const col = shared.gatherColumns[j] ?? 0;
+            const dict = level.buildDicts[j];
+            if (dict !== null && dict !== undefined) buildCols[col] = dict.chunkVector(0, 1);
+          }
+        }
+        const columns = [...shared.probeNulls.map((vector) => withLength(vector, 1)), ...buildCols];
         if (shared.emit({ length: 1, columns, selection: null }) === BLOCKED) {
           await shared.waitDownstream();
           shared.checkAborted();
@@ -5981,23 +6313,65 @@ export class HashJoin {
       }
       return;
     }
+    let hasUnmatchedDict = false;
+    let hasUnmatchedSlow = false;
+    const unmatchedCols = shared.buildColumns.slice();
+    if (level.anyBuildFast) {
+      for (let j = 0; j < shared.gatherColumns.length; j++) {
+        const col = shared.gatherColumns[j] ?? 0;
+        if (level.buildDicts[j] !== null && level.buildDicts[j] !== undefined) {
+          unmatchedCols[col] = -1;
+          hasUnmatchedDict = true;
+        }
+      }
+    }
+    for (const c of unmatchedCols) {
+      if (c >= 0) {
+        hasUnmatchedSlow = true;
+        break;
+      }
+    }
     const ids = shared.pairBuild;
     let n = 0;
     const flush = async () => {
       let at = 0;
       while (at < n) {
-        shared.reset(shared.buildOut);
-        const taken = shared.buildOut.appendFrom(store, shared.buildColumns, ids, at, n - at);
-        if (taken === 0) {
-          // One unmatched build row is one bounded step.
-          await shared.need(
-            shared.buildOut.appendFromNeed(store, shared.buildColumns, ids[at] ?? 0),
-          );
-          continue;
+        let taken: number;
+        if (hasUnmatchedSlow) {
+          shared.reset(shared.buildOut);
+          taken = shared.buildOut.appendFrom(store, unmatchedCols, ids, at, n - at);
+          if (taken === 0) {
+            // One unmatched build row is one bounded step.
+            await shared.need(
+              shared.buildOut.appendFromNeed(store, shared.buildColumns, ids[at] ?? 0),
+            );
+            continue;
+          }
+        } else {
+          taken = n - at;
+        }
+        const buildCols: Vector[] = shared.buildColumns.map((c) => {
+          if ((unmatchedCols[c] ?? -1) < 0) {
+            const nulls = shared.buildNulls[c];
+            return nulls !== undefined
+              ? withLength(nulls, taken)
+              : shared.buildOut.chunkVector(c, 0);
+          }
+          return shared.buildOut.chunkVector(c, 0);
+        });
+        if (hasUnmatchedDict) {
+          const sliceIds = at === 0 ? ids : ids.subarray(at, at + taken);
+          for (let j = 0; j < shared.gatherColumns.length; j++) {
+            const col = shared.gatherColumns[j] ?? 0;
+            const dict = level.buildDicts[j];
+            if (dict !== null && dict !== undefined) {
+              buildCols[col] = dict.gatherPairs(sliceIds, taken);
+            }
+          }
         }
         const columns = [
           ...shared.probeNulls.map((vector) => withLength(vector, taken)),
-          ...shared.buildColumns.map((c) => shared.buildOut.chunkVector(c, 0)),
+          ...buildCols,
         ];
         if (shared.emit({ length: taken, columns, selection: null }) === BLOCKED) {
           await shared.waitDownstream();
