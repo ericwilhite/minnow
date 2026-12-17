@@ -2859,8 +2859,9 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
           throw new TypeError(`Batch write column ${String(i)} validity length mismatch`);
         break;
       case "f64":
+      case "date_ms":
         if (!(col.values instanceof Float64Array) || col.values.length !== rows)
-          throw new TypeError(`Batch write column ${String(i)} f64 buffer length mismatch`);
+          throw new TypeError(`Batch write column ${String(i)} ${col.kind} buffer length mismatch`);
         if (
           col.validity !== null &&
           (!(col.validity instanceof Uint32Array) || col.validity.length < validityWords)

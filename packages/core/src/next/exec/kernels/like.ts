@@ -334,34 +334,36 @@ function evalDenseContainsFlat(
 
   const skip = plan.skip;
   if (skip !== null) {
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
     const last = nLen - 1;
-    const bLast = needle[last] ?? 0;
-    const b0 = needle[0] ?? 0;
+    const bLast = needle[last] as number;
+    const b0 = needle[0] as number;
     let pos = bufStart + last;
     let rowIdx = 0;
     while (pos < bufEnd) {
-      const b = bytes[pos] ?? 0;
+      const b = bytes[pos] as number;
       if (b === bLast) {
         const start = pos - last;
-        if (bytes[start] === b0) {
+        if ((bytes[start] as number) === b0) {
           let k = last - 1;
-          while (k > 0 && bytes[start + k] === needle[k]) k--;
+          while (k > 0 && (bytes[start + k] as number) === (needle[k] as number)) k--;
           if (k === 0) {
             rowIdx = advanceRow(rowIdx, start);
-            const rowEnd = offsets[rowIdx + 1] ?? 0;
-            if (start >= (offsets[rowIdx] ?? 0) && pos < rowEnd) {
+            const rowEnd = offsets[rowIdx + 1] as number;
+            if (start >= (offsets[rowIdx] as number) && pos < rowEnd) {
               out[rowIdx] = hitVal;
               rowIdx++;
               if (rowIdx >= count) break;
-              const nextStart = (offsets[rowIdx] ?? bufEnd) + last;
+              const nextStart = (offsets[rowIdx] as number) + last;
               pos = nextStart > pos ? nextStart : pos + 1;
               continue;
             }
           }
         }
       }
-      pos += skip[b] ?? nLen;
+      pos += skip[b] as number;
     }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     return;
   }
 
@@ -377,14 +379,19 @@ function evalDenseContainsFlat(
     const hit = bytes.indexOf(anchorByte, pos);
     if (hit === -1 || hit > maxAnchor) break;
     const start = hit - anchorOff;
-    if (bytes[start] === b0 && bytes[start + nLen - 1] === bLast) {
+    if (
+      bytes[start] === b0 &&
+      bytes[start + nLen - 1] === bLast &&
+      (nLen <= 2 || bytesEqualAt(bytes, start + 1, needle, 1, nLen - 2))
+    ) {
       rowIdx = advanceRow(rowIdx, start);
       const rowEnd = offsets[rowIdx + 1] ?? 0;
       if (start >= (offsets[rowIdx] ?? 0) && start + nLen <= rowEnd) {
         out[rowIdx] = hitVal;
         rowIdx++;
         if (rowIdx >= count) break;
-        pos = (offsets[rowIdx] ?? bufEnd) + anchorOff;
+        const nextPos = (offsets[rowIdx] ?? bufEnd) + anchorOff;
+        pos = nextPos > hit + 1 ? nextPos : hit + 1;
         continue;
       }
     }

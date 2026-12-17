@@ -106,8 +106,14 @@ describe("writeColumns client-side columnar packing", () => {
     expect(out.columns[2]?.kind).toBe("values");
     expect(out.columns[3]?.kind).toBe("values");
     expect(out.columns[4]?.kind).toBe("values");
-    expect(out.columns[5]?.kind).toBe("values");
+    expect(out.columns[5]?.kind).toBe("date_ms");
     expect(out.columns[6]?.kind).toBe("values");
+
+    // Invalid Date or mixed Date/string falls back to values without losing errors.
+    const invalidDateRows = Array.from({ length: n }, (_, i) => ({
+      d: i === n - 1 ? new Date(Number.NaN) : new Date(1_700_000_000_000 + i * 1000),
+    }));
+    expect(writeColumns(invalidDateRows).columns[0]?.kind).toBe("values");
 
     const hugeCol = out.columns[4];
     if (hugeCol?.kind !== "values") throw new Error("expected values");
@@ -324,7 +330,7 @@ describe("writeColumns client-side columnar packing", () => {
       "bool",
       "utf8",
       "values",
-      "values",
+      "date_ms",
       "values",
       "values",
       "values",
@@ -345,8 +351,8 @@ describe("writeColumns client-side columnar packing", () => {
         expect(transferSet.has(col.validity.buffer as ArrayBuffer)).toBe(true);
       }
     }
-    // 5 packed columns: i32 (2), f64 (2), i64 (2), bool (2), utf8 (3) = 11 fresh buffers.
-    expect(out.transfer).toHaveLength(11);
+    // 6 packed columns: i32 (2), f64 (2), i64 (2), bool (2), utf8 (3), date_ms (1) = 12 fresh buffers.
+    expect(out.transfer).toHaveLength(12);
 
     // Below threshold stays in `values` form with empty transfer list.
     const small = writeColumns({

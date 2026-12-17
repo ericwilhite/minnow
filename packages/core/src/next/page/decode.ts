@@ -17,7 +17,7 @@
  */
 import { requireHeader, CONDITIONAL_FORMAT } from "../durable-format.js";
 import type { PageEntry } from "../format/manifest.js";
-import { PageEncoding } from "../format/manifest.js";
+import { PageEncoding as IMPORTED_PageEncoding } from "../format/manifest.js";
 import type { FlatVector, Int64Values, Validity, VectorData } from "../vector/vector.js";
 import { copyBits, countBits, fillBits, gatherBits, unpackBools } from "./bits.js";
 import { NUMERIC_MAX_SCALE } from "../types.js";
@@ -34,8 +34,11 @@ import {
   PageFlag,
   plainWidth,
   validityBytes,
-  ValueTag,
+  ValueTag as IMPORTED_ValueTag,
 } from "./format.js";
+
+const PageEncoding = IMPORTED_PageEncoding;
+const ValueTag = IMPORTED_ValueTag;
 
 type Rows = Uint16Array | Uint32Array | Int32Array;
 type Unsigned = Uint8Array | Uint16Array | Uint32Array;

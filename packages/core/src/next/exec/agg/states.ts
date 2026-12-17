@@ -37,11 +37,11 @@ import {
   groupAggregateCoefficient,
   type GroupAggregateRecord,
 } from "../../page/group-aggregate.js";
-import { MAX_SAFE } from "../../vector/int64.js";
+import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
 import { compareBytes } from "../../vector/varlen.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import {
-  BATCH_ROWS,
+  BATCH_ROWS as IMPORTED_BATCH_ROWS,
   type FlatVector,
   type Int64Values,
   type Validity,
@@ -71,7 +71,7 @@ import {
   specialAt,
   type DecimalData,
 } from "../kernels/numeric.js";
-import { IDENTITY, flatOf } from "../kernels/vectors.js";
+import { IDENTITY as IMPORTED_IDENTITY, flatOf } from "../kernels/vectors.js";
 import { Charged, grownCapacity } from "./groups.js";
 import { bigintBytes } from "../../memory/governor.js";
 import { GroupValues } from "./values.js";
@@ -80,12 +80,18 @@ import type { StateRow, StateReader } from "./state-row.js";
 import type { RankColumn } from "./group-top-n.js";
 
 import {
-  PageEncoding,
+  PageEncoding as IMPORTED_PageEncoding,
   type PageEntry,
   type EncodedPageCheck,
   type EncodedPageKernel,
 } from "../../page/consume.js";
-import { ValueTag } from "../../page/format.js";
+import { ValueTag as IMPORTED_ValueTag } from "../../page/format.js";
+
+const MAX_SAFE = IMPORTED_MAX_SAFE;
+const BATCH_ROWS = IMPORTED_BATCH_ROWS;
+const IDENTITY = IMPORTED_IDENTITY;
+const PageEncoding = IMPORTED_PageEncoding;
+const ValueTag = IMPORTED_ValueTag;
 import { countPageRows } from "./page-count.js";
 import {
   sumDec64For8Page,

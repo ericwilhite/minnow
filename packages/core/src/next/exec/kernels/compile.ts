@@ -650,8 +650,12 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       if (input === undefined) throw new TypeError("numeric ROUND/TRUNC needs an input");
       return compileNumericRound(expr.type, input, digits ?? null, arena, expr.fn === "trunc");
     }
-    case "coalesce":
-      return compileCoalesce(expr.type, args, arena);
+    case "coalesce": {
+      const second = expr.args[1];
+      const constSecond =
+        expr.args.length === 2 && second !== undefined && isRowIndependent(second);
+      return compileCoalesce(expr.type, args, arena, constSecond);
+    }
     case "nullif": {
       const [a, b] = args;
       if (a === undefined || b === undefined) throw new TypeError("nullif takes two arguments");
@@ -727,4 +731,10 @@ export function selectTrue(
   }
   out.count = kept;
   return out;
+}
+
+function isRowIndependent(expr: ScalarExpr): boolean {
+  if (expr.op === "literal" || expr.op === "param") return true;
+  if (expr.op === "cast") return isRowIndependent(expr.input);
+  return false;
 }

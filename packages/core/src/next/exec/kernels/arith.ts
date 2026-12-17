@@ -21,7 +21,7 @@
  */
 import type { PhysicalType } from "../../types.js";
 import { INT32_MAX, INT32_MIN, INT16_MAX, INT16_MIN, INT64_MAX, INT64_MIN } from "../../types.js";
-import { MAX_SAFE } from "../../vector/int64.js";
+import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
 import type {
   Batch,
   FlatVector,
@@ -66,7 +66,7 @@ import {
   type DecimalData,
 } from "./numeric.js";
 import {
-  IDENTITY,
+  IDENTITY as IMPORTED_IDENTITY,
   combineValidity,
   flatOf,
   slotIndex,
@@ -80,6 +80,9 @@ import {
 } from "./vectors.js";
 
 export type ArithOp = "add" | "sub" | "mul" | "div" | "mod";
+const MAX_SAFE = IMPORTED_MAX_SAFE;
+const NEG_MAX_SAFE = -MAX_SAFE;
+const IDENTITY = IMPORTED_IDENTITY;
 const MOD = 4;
 const OPS: Record<ArithOp, number> = { add: ADD, sub: SUB, mul: MUL, div: DIV, mod: MOD };
 
@@ -516,87 +519,89 @@ class FloatNode extends BinaryNode {
     if (!this.#real && rows === IDENTITY && (as === 1 || bs === 1)) {
       let ok = true;
       const op = this.#op;
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
       if (as === 1 && bs === 1) {
         if (op === MUL) {
           for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) * (b[i] ?? 0);
+            const v = (a[i] as number) * (b[i] as number);
             out[i] = v;
             if (v === 0 || v - v !== 0) ok = false;
           }
         } else if (op === ADD) {
           for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) + (b[i] ?? 0);
+            const v = (a[i] as number) + (b[i] as number);
             out[i] = v;
             if (v - v !== 0) ok = false;
           }
         } else if (op === SUB) {
           for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) - (b[i] ?? 0);
+            const v = (a[i] as number) - (b[i] as number);
             out[i] = v;
             if (v - v !== 0) ok = false;
           }
         } else {
           for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) / (b[i] ?? 0);
+            const v = (a[i] as number) / (b[i] as number);
             out[i] = v;
             if (v === 0 || v - v !== 0) ok = false;
           }
         }
       } else if (as === 0 && bs === 1) {
-        const p = a[0] ?? 0;
+        const p = a[0] as number;
         if (op === SUB) {
           for (let i = 0; i < count; i++) {
-            const v = p - (b[i] ?? 0);
+            const v = p - (b[i] as number);
             out[i] = v;
             if (v - v !== 0) ok = false;
           }
         } else if (op === ADD) {
           for (let i = 0; i < count; i++) {
-            const v = p + (b[i] ?? 0);
+            const v = p + (b[i] as number);
             out[i] = v;
             if (v - v !== 0) ok = false;
           }
         } else if (op === MUL) {
           for (let i = 0; i < count; i++) {
-            const v = p * (b[i] ?? 0);
+            const v = p * (b[i] as number);
             out[i] = v;
             if (v === 0 || v - v !== 0) ok = false;
           }
         } else {
           for (let i = 0; i < count; i++) {
-            const v = p / (b[i] ?? 0);
+            const v = p / (b[i] as number);
             out[i] = v;
             if (v === 0 || v - v !== 0) ok = false;
           }
         }
       } else {
-        const q = b[0] ?? 0;
+        const q = b[0] as number;
         if (op === MUL) {
           for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) * q;
+            const v = (a[i] as number) * q;
             out[i] = v;
             if (v === 0 || v - v !== 0) ok = false;
           }
         } else if (op === ADD) {
           for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) + q;
+            const v = (a[i] as number) + q;
             out[i] = v;
             if (v - v !== 0) ok = false;
           }
         } else if (op === SUB) {
           for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) - q;
+            const v = (a[i] as number) - q;
             out[i] = v;
             if (v - v !== 0) ok = false;
           }
         } else {
           for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) / q;
+            const v = (a[i] as number) / q;
             out[i] = v;
             if (v === 0 || v - v !== 0) ok = false;
           }
         }
       }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
       bad = !ok;
     } else {
       let m = floatLoop(this.#op, a, as, b, bs, rows, count, out);
@@ -667,6 +672,113 @@ const NUMERIC_MAX_SCALE = 16_383;
 function uniformScale(d: DecimalData, stride: number): number | null {
   return d.scale ?? (stride === 0 ? (d.scales?.[0] ?? 0) : null);
 }
+
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+function decimalSafeMulScalar(
+  a: Float64Array,
+  q: number,
+  out: Float64Array,
+  count: number,
+): boolean {
+  let bad = false;
+  for (let i = 0; i < count; i++) {
+    const v = (a[i] as number) * q + 0;
+    out[i] = v;
+    if (v > MAX_SAFE || v < NEG_MAX_SAFE) bad = true;
+  }
+  return bad;
+}
+
+function decimalSafeMulDense(
+  a: Float64Array,
+  b: Float64Array,
+  out: Float64Array,
+  count: number,
+): boolean {
+  let bad = false;
+  for (let i = 0; i < count; i++) {
+    const v = (a[i] as number) * (b[i] as number) + 0;
+    out[i] = v;
+    if (v > MAX_SAFE || v < NEG_MAX_SAFE) bad = true;
+  }
+  return bad;
+}
+
+function decimalSafeAddDense(
+  a: Float64Array,
+  b: Float64Array,
+  out: Float64Array,
+  count: number,
+): boolean {
+  let bad = false;
+  for (let i = 0; i < count; i++) {
+    const v = (a[i] as number) + (b[i] as number) + 0;
+    out[i] = v;
+    if (v > MAX_SAFE || v < NEG_MAX_SAFE) bad = true;
+  }
+  return bad;
+}
+
+function decimalSafeSubDense(
+  a: Float64Array,
+  b: Float64Array,
+  out: Float64Array,
+  count: number,
+): boolean {
+  let bad = false;
+  for (let i = 0; i < count; i++) {
+    const v = (a[i] as number) - (b[i] as number) + 0;
+    out[i] = v;
+    if (v > MAX_SAFE || v < NEG_MAX_SAFE) bad = true;
+  }
+  return bad;
+}
+
+function decimalSafeAddScalar(
+  a: Float64Array,
+  q: number,
+  out: Float64Array,
+  count: number,
+): boolean {
+  let bad = false;
+  for (let i = 0; i < count; i++) {
+    const v = (a[i] as number) + q + 0;
+    out[i] = v;
+    if (v > MAX_SAFE || v < NEG_MAX_SAFE) bad = true;
+  }
+  return bad;
+}
+
+function decimalSafeSubScalar(
+  a: Float64Array,
+  q: number,
+  out: Float64Array,
+  count: number,
+): boolean {
+  let bad = false;
+  for (let i = 0; i < count; i++) {
+    const v = (a[i] as number) - q + 0;
+    out[i] = v;
+    if (v > MAX_SAFE || v < NEG_MAX_SAFE) bad = true;
+  }
+  return bad;
+}
+
+function decimalSafeSubFromScalar(
+  p: number,
+  b: Float64Array,
+  out: Float64Array,
+  count: number,
+): boolean {
+  let bad = false;
+  for (let i = 0; i < count; i++) {
+    const v = p - (b[i] as number) + 0;
+    out[i] = v;
+    if (v > MAX_SAFE || v < NEG_MAX_SAFE) bad = true;
+  }
+  return bad;
+}
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 
 function decimalVector(
   type: PhysicalType,
@@ -846,94 +958,52 @@ class DecimalNode extends BinaryNode {
     const sa = uniformScale(ld, as);
     const sb = uniformScale(rd, bs);
     if (sa !== null && sb !== null) {
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
       if (op === MUL) {
         if (sa + sb > NUMERIC_MAX_SCALE) return null;
         if (rows === IDENTITY && as === 1 && bs === 0) {
-          const q = b[0] ?? 0;
-          for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) * q + 0;
-            out[i] = v;
-            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-          }
+          bad = decimalSafeMulScalar(a, b[0] as number, out, count);
         } else if (rows === IDENTITY && as === 0 && bs === 1) {
-          const p = a[0] ?? 0;
-          for (let i = 0; i < count; i++) {
-            const v = p * (b[i] ?? 0) + 0;
-            out[i] = v;
-            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-          }
+          bad = decimalSafeMulScalar(b, a[0] as number, out, count);
         } else if (rows === IDENTITY && as === 1 && bs === 1) {
-          for (let i = 0; i < count; i++) {
-            const v = (a[i] ?? 0) * (b[i] ?? 0) + 0;
-            out[i] = v;
-            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-          }
+          bad = decimalSafeMulDense(a, b, out, count);
         } else {
           for (let k = 0; k < count; k++) {
-            const i = rows[k] ?? 0;
-            const v = (a[i * as] ?? 0) * (b[i * bs] ?? 0) + 0;
+            const i = rows[k] as number;
+            const v = (a[i * as] as number) * (b[i * bs] as number) + 0;
             out[i] = v;
-            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            if (v > MAX_SAFE || v < -MAX_SAFE) bad = true;
           }
         }
       } else if (sa === sb) {
         if (rows === IDENTITY && as === 1 && bs === 1) {
-          if (op === SUB) {
-            for (let i = 0; i < count; i++) {
-              const v = (a[i] ?? 0) - (b[i] ?? 0) + 0;
-              out[i] = v;
-              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-            }
-          } else {
-            for (let i = 0; i < count; i++) {
-              const v = (a[i] ?? 0) + (b[i] ?? 0) + 0;
-              out[i] = v;
-              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-            }
-          }
+          bad =
+            op === SUB
+              ? decimalSafeSubDense(a, b, out, count)
+              : decimalSafeAddDense(a, b, out, count);
         } else if (rows === IDENTITY && as === 1 && bs === 0) {
-          const q = b[0] ?? 0;
-          if (op === SUB) {
-            for (let i = 0; i < count; i++) {
-              const v = (a[i] ?? 0) - q + 0;
-              out[i] = v;
-              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-            }
-          } else {
-            for (let i = 0; i < count; i++) {
-              const v = (a[i] ?? 0) + q + 0;
-              out[i] = v;
-              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-            }
-          }
+          bad =
+            op === SUB
+              ? decimalSafeSubScalar(a, b[0] as number, out, count)
+              : decimalSafeAddScalar(a, b[0] as number, out, count);
         } else if (rows === IDENTITY && as === 0 && bs === 1) {
-          const p = a[0] ?? 0;
-          if (op === SUB) {
-            for (let i = 0; i < count; i++) {
-              const v = p - (b[i] ?? 0) + 0;
-              out[i] = v;
-              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-            }
-          } else {
-            for (let i = 0; i < count; i++) {
-              const v = p + (b[i] ?? 0) + 0;
-              out[i] = v;
-              if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
-            }
-          }
+          bad =
+            op === SUB
+              ? decimalSafeSubFromScalar(a[0] as number, b, out, count)
+              : decimalSafeAddScalar(b, a[0] as number, out, count);
         } else if (op === SUB) {
           for (let k = 0; k < count; k++) {
-            const i = rows[k] ?? 0;
-            const v = (a[i * as] ?? 0) - (b[i * bs] ?? 0) + 0;
+            const i = rows[k] as number;
+            const v = (a[i * as] as number) - (b[i * bs] as number) + 0;
             out[i] = v;
-            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            if (v > MAX_SAFE || v < -MAX_SAFE) bad = true;
           }
         } else {
           for (let k = 0; k < count; k++) {
-            const i = rows[k] ?? 0;
-            const v = (a[i * as] ?? 0) + (b[i * bs] ?? 0) + 0;
+            const i = rows[k] as number;
+            const v = (a[i * as] as number) + (b[i * bs] as number) + 0;
             out[i] = v;
-            if (!(v <= MAX_SAFE && v >= -MAX_SAFE)) bad = true;
+            if (v > MAX_SAFE || v < -MAX_SAFE) bad = true;
           }
         }
       } else {
@@ -943,22 +1013,23 @@ class DecimalNode extends BinaryNode {
         const fb = POW10[scale - sb] ?? 1;
         const sign = op === SUB ? -1 : 1;
         for (let k = 0; k < count; k++) {
-          const i = rows[k] ?? 0;
-          const x = (a[i * as] ?? 0) * fa;
-          const y = (b[i * bs] ?? 0) * fb;
+          const i = rows[k] as number;
+          const x = (a[i * as] as number) * fa;
+          const y = (b[i * bs] as number) * fb;
           const v = x + sign * y + 0;
           out[i] = v;
-          if (!(
-            x <= MAX_SAFE &&
-            x >= -MAX_SAFE &&
-            y <= MAX_SAFE &&
-            y >= -MAX_SAFE &&
-            v <= MAX_SAFE &&
-            v >= -MAX_SAFE
-          ))
+          if (
+            x > MAX_SAFE ||
+            x < -MAX_SAFE ||
+            y > MAX_SAFE ||
+            y < -MAX_SAFE ||
+            v > MAX_SAFE ||
+            v < -MAX_SAFE
+          )
             bad = true;
         }
       }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
       if (bad) return null;
       return this.#uniform(op === MUL ? sa + sb : Math.max(sa, sb));
     }

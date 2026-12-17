@@ -831,6 +831,8 @@ function columnValueAt(col: BatchInputColumn, row: number): ParameterValue {
       return col.values[row] ?? 0;
     case "i64":
       return col.values[row] ?? 0n;
+    case "date_ms":
+      return new Date(col.values[row] ?? 0);
     case "utf8": {
       const start = col.offsets[row] ?? 0;
       const end = col.offsets[row + 1] ?? 0;
@@ -1290,6 +1292,55 @@ export class BatchInputSource implements BatchSource {
 
       case "timestamp": {
         await this.#requireCharge(count * 8);
+        if (col.kind === "date_ms") {
+          // Fast zero-BigInt path for finite Date epochs within safe microsecond range (~1716..2223).
+          const src = col.values;
+          const safe = new Float64Array(count);
+          let allSafe = true;
+          /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+          if (validity === null) {
+            for (let i = 0; i < count; i++) {
+              const ms = src[start + i] as number;
+              if (!(ms >= -8_000_000_000_000 && ms <= 8_000_000_000_000)) {
+                allSafe = false;
+                break;
+              }
+              safe[i] = (ms - 946_684_800_000) * 1000;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              if (!validAt(i)) continue;
+              const ms = src[start + i] as number;
+              if (!(ms >= -8_000_000_000_000 && ms <= 8_000_000_000_000)) {
+                allSafe = false;
+                break;
+              }
+              safe[i] = (ms - 946_684_800_000) * 1000;
+            }
+          }
+          /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+          if (allSafe) {
+            return {
+              form: "flat",
+              type,
+              length: count,
+              validity,
+              data: { layout: "int64", values: { repr: "safe", values: safe } },
+            };
+          }
+          const values = new BigInt64Array(count);
+          for (let i = 0; i < count; i++) {
+            if (!validAt(i)) continue;
+            values[i] = parseTimestampValue(new Date(src[start + i] ?? 0), type.zoned, colIndex);
+          }
+          return {
+            form: "flat",
+            type,
+            length: count,
+            validity,
+            data: { layout: "int64", values: { repr: "int64", values } },
+          };
+        }
         const values = new BigInt64Array(count);
         for (let i = 0; i < count; i++) {
           if (!validAt(i)) continue;

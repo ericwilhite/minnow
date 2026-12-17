@@ -7,9 +7,16 @@ import type { MaybePromise } from "../../access/key-index.js";
 import type { Grant } from "../../memory/governor.js";
 import type { Rel } from "../../ir/ir.js";
 import type { SpillService } from "../../spill/contract.js";
-import { BATCH_ROWS, type Batch, type Selection } from "../../vector/vector.js";
+import {
+  BATCH_ROWS as IMPORTED_BATCH_ROWS,
+  type Batch,
+  type Selection,
+} from "../../vector/vector.js";
 import type { CompileContext } from "../kernels/compile.js";
-import { OutputArena, IDENTITY } from "../kernels/vectors.js";
+import { OutputArena, IDENTITY as IMPORTED_IDENTITY } from "../kernels/vectors.js";
+
+const BATCH_ROWS = IMPORTED_BATCH_ROWS;
+const IDENTITY = IMPORTED_IDENTITY;
 import {
   afterYield,
   yieldTask,

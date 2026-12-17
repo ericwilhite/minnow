@@ -37,6 +37,52 @@ export function hashKey(bytes: Uint8Array, start: number, end: number, out: KeyH
   if (start < 0 || end > bytes.length || start > end)
     throw new RangeError("Key hash range is outside the input");
   const length = end - start;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (length === 5) {
+    let a = (P5 + 5) | 0;
+    let b = (KEY_BLOOM_SEED + P5 + 5) | 0;
+    const w0 =
+      (bytes[start] as number) |
+      ((bytes[start + 1] as number) << 8) |
+      ((bytes[start + 2] as number) << 16) |
+      ((bytes[start + 3] as number) << 24);
+    const l0 = Math.imul(w0, P3);
+    a = Math.imul(((a + l0) << 17) | ((a + l0) >>> 15), P4);
+    b = Math.imul(((b + l0) << 17) | ((b + l0) >>> 15), P4);
+    const lb = Math.imul(bytes[start + 4] as number, P5);
+    a = Math.imul(((a + lb) << 11) | ((a + lb) >>> 21), P1);
+    b = Math.imul(((b + lb) << 11) | ((b + lb) >>> 21), P1);
+    out.first = finish(a);
+    out.second = finish(b);
+    return;
+  }
+  if (length === 9) {
+    let a = (P5 + 9) | 0;
+    let b = (KEY_BLOOM_SEED + P5 + 9) | 0;
+    const w0 =
+      (bytes[start] as number) |
+      ((bytes[start + 1] as number) << 8) |
+      ((bytes[start + 2] as number) << 16) |
+      ((bytes[start + 3] as number) << 24);
+    const l0 = Math.imul(w0, P3);
+    a = Math.imul(((a + l0) << 17) | ((a + l0) >>> 15), P4);
+    b = Math.imul(((b + l0) << 17) | ((b + l0) >>> 15), P4);
+    const w1 =
+      (bytes[start + 4] as number) |
+      ((bytes[start + 5] as number) << 8) |
+      ((bytes[start + 6] as number) << 16) |
+      ((bytes[start + 7] as number) << 24);
+    const l1 = Math.imul(w1, P3);
+    a = Math.imul(((a + l1) << 17) | ((a + l1) >>> 15), P4);
+    b = Math.imul(((b + l1) << 17) | ((b + l1) >>> 15), P4);
+    const lb = Math.imul(bytes[start + 8] as number, P5);
+    a = Math.imul(((a + lb) << 11) | ((a + lb) >>> 21), P1);
+    b = Math.imul(((b + lb) << 11) | ((b + lb) >>> 21), P1);
+    out.first = finish(a);
+    out.second = finish(b);
+    return;
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   let at = start;
   let a = P5 | 0;
   let b = (KEY_BLOOM_SEED + P5) | 0;

@@ -118,10 +118,22 @@ class JunctionNode implements Compiled {
         const vals = value.data.values;
         const val = value.validity;
         if (val === null) {
+          /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+          if (argIdx === this.args.length - 1 && !anyNull) {
+            if (dense) {
+              for (let i = 0; i < srcCount; i++) outVals[i] = vals[i] as number;
+            } else {
+              for (let k = 0; k < srcCount; k++) {
+                const i = srcRows[k] as number;
+                outVals[i] = vals[i] as number;
+              }
+            }
+            return out.publish(batch.length, false);
+          }
           if (isAnd) {
             if (dense) {
               for (let i = 0; i < srcCount; i++) {
-                if (vals[i] === 1) {
+                if ((vals[i] as number) === 1) {
                   nextRows[nextCount++] = i;
                 } else {
                   outVals[i] = 0;
@@ -129,8 +141,8 @@ class JunctionNode implements Compiled {
               }
             } else if (!anyNull) {
               for (let k = 0; k < srcCount; k++) {
-                const i = srcRows[k] ?? 0;
-                if (vals[i] === 1) {
+                const i = srcRows[k] as number;
+                if ((vals[i] as number) === 1) {
                   nextRows[nextCount++] = i;
                 } else {
                   outVals[i] = 0;
@@ -138,18 +150,18 @@ class JunctionNode implements Compiled {
               }
             } else {
               for (let k = 0; k < srcCount; k++) {
-                const i = srcRows[k] ?? 0;
-                if (vals[i] === 1) {
+                const i = srcRows[k] as number;
+                if ((vals[i] as number) === 1) {
                   nextRows[nextCount++] = i;
                 } else {
                   outVals[i] = 0;
-                  outValidity[i >>> 5] = (outValidity[i >>> 5] ?? 0) | (1 << (i & 31));
+                  outValidity[i >>> 5] = (outValidity[i >>> 5] as number) | (1 << (i & 31));
                 }
               }
             }
           } else if (dense) {
             for (let i = 0; i < srcCount; i++) {
-              if (vals[i] === 1) {
+              if ((vals[i] as number) === 1) {
                 outVals[i] = 1;
               } else {
                 nextRows[nextCount++] = i;
@@ -157,8 +169,8 @@ class JunctionNode implements Compiled {
             }
           } else if (!anyNull) {
             for (let k = 0; k < srcCount; k++) {
-              const i = srcRows[k] ?? 0;
-              if (vals[i] === 1) {
+              const i = srcRows[k] as number;
+              if ((vals[i] as number) === 1) {
                 outVals[i] = 1;
               } else {
                 nextRows[nextCount++] = i;
@@ -166,15 +178,16 @@ class JunctionNode implements Compiled {
             }
           } else {
             for (let k = 0; k < srcCount; k++) {
-              const i = srcRows[k] ?? 0;
-              if (vals[i] === 1) {
+              const i = srcRows[k] as number;
+              if ((vals[i] as number) === 1) {
                 outVals[i] = 1;
-                outValidity[i >>> 5] = (outValidity[i >>> 5] ?? 0) | (1 << (i & 31));
+                outValidity[i >>> 5] = (outValidity[i >>> 5] as number) | (1 << (i & 31));
               } else {
                 nextRows[nextCount++] = i;
               }
             }
           }
+          /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
         } else if (isAnd) {
           for (let k = 0; k < srcCount; k++) {
             const i = dense ? k : (srcRows[k] ?? 0);
@@ -320,12 +333,48 @@ class TestNode implements Compiled {
     const [ifFalse, ifTrue, ifNull] = [this.holds[1], this.holds[0], this.holds[2]];
     if (this.arg.type.kind !== "bool") {
       // IS [NOT] NULL over any type: validity only.
-      for (let k = 0; k < count; k++) {
-        const i = active[k] ?? 0;
-        const valid =
-          value.form === "constant" ? validAt(value.value.validity, 0) : validAt(value.validity, i);
-        values[i] = (valid ? ifTrue : ifNull) ? 1 : 0;
+      const tVal = ifTrue ? 1 : 0;
+      const nVal = ifNull ? 1 : 0;
+      if (value.form === "constant") {
+        const fill = validAt(value.value.validity, 0) ? tVal : nVal;
+        if (rows === null) values.fill(fill, 0, batch.length);
+        else for (let k = 0; k < count; k++) values[active[k] ?? 0] = fill;
+        return this.#out.publish(batch.length, false);
       }
+      const val = value.validity;
+      if (val === null) {
+        if (rows === null) values.fill(tVal, 0, batch.length);
+        else for (let k = 0; k < count; k++) values[active[k] ?? 0] = tVal;
+        return this.#out.publish(batch.length, false);
+      }
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      if (rows === null) {
+        const len = batch.length;
+        const fullWords = len >>> 5;
+        for (let w = 0; w < fullWords; w++) {
+          const word = val[w] as number;
+          const base = w << 5;
+          if (word === 0xffffffff) {
+            values.fill(tVal, base, base + 32);
+          } else if (word === 0) {
+            values.fill(nVal, base, base + 32);
+          } else {
+            for (let b = 0; b < 32; b++) values[base + b] = (word >>> b) & 1 ? tVal : nVal;
+          }
+        }
+        const tail = len & 31;
+        if (tail > 0) {
+          const word = val[fullWords] as number;
+          const base = fullWords << 5;
+          for (let b = 0; b < tail; b++) values[base + b] = (word >>> b) & 1 ? tVal : nVal;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const i = active[k] as number;
+          values[i] = ((val[i >>> 5] as number) >>> (i & 31)) & 1 ? tVal : nVal;
+        }
+      }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     } else
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;

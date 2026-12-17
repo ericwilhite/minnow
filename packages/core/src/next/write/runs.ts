@@ -1164,38 +1164,40 @@ export function encodeBloom(
   out[4] = BLOOM_HASHES;
   // (h1 + p·h2) mod bits, stepped: (h1 mod bits) + p·(h2 mod bits), wrapping at bits. Exactly
   // the same bits (every term is an integer below 2^35), without a double modulo per probe.
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   for (let k = 0; k < count; k += 2) {
-    let bit = (hashes[k] ?? 0) % bits;
-    const step = (hashes[k + 1] ?? 0) % bits;
+    let bit = (hashes[k] as number) % bits;
+    const step = (hashes[k + 1] as number) % bits;
     // Seven fixed stored probes, unrolled to remove the inner loop's counter and branch.
     // The size, seeds, arithmetic and probe order are unchanged (a stored-format contract).
     let idx = 5 + (bit >>> 3);
-    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
+    out[idx] = (out[idx] as number) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
     idx = 5 + (bit >>> 3);
-    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
+    out[idx] = (out[idx] as number) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
     idx = 5 + (bit >>> 3);
-    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
+    out[idx] = (out[idx] as number) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
     idx = 5 + (bit >>> 3);
-    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
+    out[idx] = (out[idx] as number) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
     idx = 5 + (bit >>> 3);
-    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
+    out[idx] = (out[idx] as number) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
     idx = 5 + (bit >>> 3);
-    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
+    out[idx] = (out[idx] as number) | (1 << (bit & 7));
     bit += step;
     if (bit >= bits) bit -= bits;
     idx = 5 + (bit >>> 3);
-    out[idx] = (out[idx] ?? 0) | (1 << (bit & 7));
+    out[idx] = (out[idx] as number) | (1 << (bit & 7));
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   return out;
 }
 

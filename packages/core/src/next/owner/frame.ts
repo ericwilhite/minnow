@@ -46,6 +46,12 @@ export type WireInputColumn =
   | { readonly kind: "i32"; readonly values: Int32Array; readonly validity: Uint32Array | null }
   | { readonly kind: "f64"; readonly values: Float64Array; readonly validity: Uint32Array | null }
   | {
+      readonly kind: "date_ms";
+      /** JS `Date.prototype.getTime()` finite epoch milliseconds. */
+      readonly values: Float64Array;
+      readonly validity: Uint32Array | null;
+    }
+  | {
       readonly kind: "i64";
       readonly values: BigInt64Array;
       readonly validity: Uint32Array | null;

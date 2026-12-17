@@ -72,7 +72,29 @@ function scanDirectRangeI32(iv: Int32Array, len: number, min: number, max: numbe
 }
 
 function scanDirectRangeF64(fv: Float64Array, len: number, min: number, max: number): boolean {
-  for (let i = 0; i < len; i++) {
+  let i = 0;
+  // Fast SMI/int32 loop when current bounds fit signed 32-bit integers (the common ID case).
+  if (min === Infinity || ((min | 0) === min && (max | 0) === max)) {
+    let imin = min === Infinity ? 0x7fffffff : min | 0;
+    let imax = max === -Infinity ? -0x80000000 : max | 0;
+    for (; i < len; i++) {
+      const value = fv[i] as number;
+      const iv = value | 0;
+      if (iv !== value) break;
+      if (iv < imin) imin = iv;
+      if (iv > imax) imax = iv;
+    }
+    if (i > 0) {
+      min = min === Infinity ? imin : imin < min ? imin : min;
+      max = max === -Infinity ? imax : imax > max ? imax : max;
+    }
+    if (i === len) {
+      RANGE_OUT[0] = min;
+      RANGE_OUT[1] = max;
+      return true;
+    }
+  }
+  for (; i < len; i++) {
     const value = fv[i] as number;
     if ((value | 0) !== value && !Number.isSafeInteger(value)) return false;
     if (value < min) min = value;
@@ -2350,7 +2372,7 @@ function lookupDirectFloatHeads(
         const idx = iv - min;
         const head = iv === v && idx >>> 0 < limit ? (table[idx] as number) : 0;
         heads[k] = head;
-        matched += head !== 0 ? 1 : 0;
+        matched += (head | -head) >>> 31;
       }
     } else {
       for (let k = 0; k < count; k++) {
@@ -2359,7 +2381,7 @@ function lookupDirectFloatHeads(
         const idx = iv - min;
         const head = iv === v && idx >>> 0 < limit ? (table[idx] as number) : 0;
         heads[k] = head;
-        matched += head !== 0 ? 1 : 0;
+        matched += (head | -head) >>> 31;
       }
     }
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */

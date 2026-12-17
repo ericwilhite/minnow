@@ -155,17 +155,6 @@ function truncateBucketSafe(value: number, unit: Unit): boolean {
     lastBucketEnd = start <= MAX_SAFE - width ? start + width : MAX_SAFE + 1;
     return true;
   }
-  if (unit === "month" && value >= FAST_MONTH_MIN_MICROS && value < FAST_MONTH_MAX_MICROS) {
-    let days = Math.floor(value / MICROS_PER_DAY_NUM);
-    if (days * MICROS_PER_DAY_NUM > value) days -= 1;
-    const d = days - FAST_MONTH_MIN_DAYS;
-    const qrem = d - ((d / 1461) | 0) * 1461;
-    const truncDays = days - (QUAD_DAY_MINUS_1[qrem] ?? 0);
-    const endDays = days + (QUAD_MONTH_REMAIN[qrem] ?? 0);
-    lastBucketStart = truncDays * MICROS_PER_DAY_NUM;
-    lastBucketEnd = endDays * MICROS_PER_DAY_NUM;
-    return true;
-  }
   const rem = value % MICROS_PER_DAY_NUM;
   let dayStart: number;
   if (rem >= 0) {
@@ -255,23 +244,35 @@ function parseUnitToken(
  */
 const FAST_MONTH_MIN_DAYS = -35_064; // 1904-01-01 (-24 * 1461)
 const FAST_MONTH_MAX_DAYS = 36_525; // 2100-01-01 (25 * 1461)
+const FAST_MONTH_DAYS_LEN = FAST_MONTH_MAX_DAYS - FAST_MONTH_MIN_DAYS;
 const FAST_MONTH_MIN_MICROS = FAST_MONTH_MIN_DAYS * MICROS_PER_DAY_NUM;
 const FAST_MONTH_MAX_MICROS = FAST_MONTH_MAX_DAYS * MICROS_PER_DAY_NUM;
-const QUAD_DAY_MINUS_1 = new Uint8Array(1461);
-const QUAD_MONTH_REMAIN = new Uint8Array(1461);
-{
+const INV_MICROS_PER_DAY = 1 / MICROS_PER_DAY_NUM;
+
+let monthStartMicrosCache: Float64Array | null = null;
+
+/**
+ * Lazy exact month-start timestamp (µs since 2000-01-01) for every day in 1904-01-01 .. 2099-12-31.
+ * Avoids both float division by 1461 and cache-miss boundary recomputation on unsorted timestamps;
+ * multi-year datasets touch only a few KiB (L1-resident).
+ */
+function getMonthStartMicros(): Float64Array {
+  if (monthStartMicrosCache !== null) return monthStartMicrosCache;
+  const table = new Float64Array(FAST_MONTH_DAYS_LEN);
   const monthLens = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   let idx = 0;
-  for (let y = 0; y < 4; y++) {
+  for (let year = 1904; year < 2100; year++) {
+    const leap = (year & 3) === 0;
     for (let m = 0; m < 12; m++) {
-      const len = m === 1 && y === 0 ? 29 : (monthLens[m] ?? 30);
+      const len = m === 1 && leap ? 29 : (monthLens[m] ?? 30);
+      const startMicros = (FAST_MONTH_MIN_DAYS + idx) * MICROS_PER_DAY_NUM;
       for (let d = 0; d < len; d++) {
-        QUAD_DAY_MINUS_1[idx] = d;
-        QUAD_MONTH_REMAIN[idx] = len - d;
-        idx++;
+        table[idx++] = startMicros;
       }
     }
   }
+  monthStartMicrosCache = table;
+  return table;
 }
 
 class DateTrunc implements Compiled {
@@ -350,24 +351,16 @@ class DateTrunc implements Compiled {
       if (inVal === null) {
         if (selection === null && stride === 1) {
           if (constUnit === "month") {
-            let cachedStart = NaN;
-            let cachedEnd = NaN;
+            const monthTable = getMonthStartMicros();
             /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
             for (let row = 0; row < count; row++) {
               const v = src[row] as number;
-              if (v >= cachedStart && v < cachedEnd) {
-                out[row] = cachedStart;
-                continue;
-              }
               if (v >= FAST_MONTH_MIN_MICROS && v < FAST_MONTH_MAX_MICROS) {
-                let days = Math.floor(v / MICROS_PER_DAY_NUM);
-                if (days * MICROS_PER_DAY_NUM > v) days -= 1;
-                const d = days - FAST_MONTH_MIN_DAYS;
-                const qrem = d - ((d / 1461) | 0) * 1461;
-                const truncDays = days - (QUAD_DAY_MINUS_1[qrem] as number);
-                cachedStart = truncDays * MICROS_PER_DAY_NUM;
-                cachedEnd = (days + (QUAD_MONTH_REMAIN[qrem] as number)) * MICROS_PER_DAY_NUM;
-                out[row] = cachedStart;
+                let days = Math.floor(v * INV_MICROS_PER_DAY);
+                const dayStart = days * MICROS_PER_DAY_NUM;
+                if (dayStart > v) days -= 1;
+                else if (dayStart + MICROS_PER_DAY_NUM <= v) days += 1;
+                out[row] = monthTable[days - FAST_MONTH_MIN_DAYS] as number;
                 continue;
               }
               /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
@@ -375,9 +368,7 @@ class DateTrunc implements Compiled {
                 promoted = true;
                 break;
               }
-              cachedStart = lastBucketStart;
-              cachedEnd = lastBucketEnd;
-              out[row] = cachedStart;
+              out[row] = lastBucketStart;
             }
           } else if (constUnit === "microsecond") {
             for (let row = 0; row < count; row++) out[row] = src[row] ?? 0;
@@ -400,25 +391,17 @@ class DateTrunc implements Compiled {
             }
           }
         } else if (constUnit === "month" && stride === 1) {
-          let cachedStart = NaN;
-          let cachedEnd = NaN;
+          const monthTable = getMonthStartMicros();
           /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
           for (let k = 0; k < count; k++) {
             const row = active[k] as number;
             const v = src[row] as number;
-            if (v >= cachedStart && v < cachedEnd) {
-              out[row] = cachedStart;
-              continue;
-            }
             if (v >= FAST_MONTH_MIN_MICROS && v < FAST_MONTH_MAX_MICROS) {
-              let days = Math.floor(v / MICROS_PER_DAY_NUM);
-              if (days * MICROS_PER_DAY_NUM > v) days -= 1;
-              const d = days - FAST_MONTH_MIN_DAYS;
-              const qrem = d - ((d / 1461) | 0) * 1461;
-              const truncDays = days - (QUAD_DAY_MINUS_1[qrem] as number);
-              cachedStart = truncDays * MICROS_PER_DAY_NUM;
-              cachedEnd = (days + (QUAD_MONTH_REMAIN[qrem] as number)) * MICROS_PER_DAY_NUM;
-              out[row] = cachedStart;
+              let days = Math.floor(v * INV_MICROS_PER_DAY);
+              const dayStart = days * MICROS_PER_DAY_NUM;
+              if (dayStart > v) days -= 1;
+              else if (dayStart + MICROS_PER_DAY_NUM <= v) days += 1;
+              out[row] = monthTable[days - FAST_MONTH_MIN_DAYS] as number;
               continue;
             }
             /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
@@ -426,9 +409,7 @@ class DateTrunc implements Compiled {
               promoted = true;
               break;
             }
-            cachedStart = lastBucketStart;
-            cachedEnd = lastBucketEnd;
-            out[row] = cachedStart;
+            out[row] = lastBucketStart;
           }
         } else {
           let cachedStart = NaN;

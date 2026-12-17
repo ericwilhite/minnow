@@ -397,6 +397,73 @@ function packRowBoolColumn(
   return { kind: "bool", values: u8, validity };
 }
 
+function packRowDateColumn(
+  rows: ReadonlyArray<Readonly<Record<string, Param>>>,
+  name: string,
+  firstIndex: number,
+  firstValue: Date,
+  validateNames: readonly string[] | null,
+  colCount: number,
+  objProtoHasEnum: boolean,
+  transfer: Set<ArrayBuffer>,
+): WireInputColumn {
+  const rowCount = rows.length;
+  const firstMs = firstValue.getTime();
+  if (!Number.isFinite(firstMs)) {
+    const values = new Array<Param>(rowCount);
+    for (let i = 0; i < firstIndex; i++) values[i] = null;
+    values[firstIndex] = firstValue;
+    return finishRowValuesColumn(
+      rows,
+      name,
+      values,
+      firstIndex + 1,
+      validateNames,
+      colCount,
+      objProtoHasEnum,
+    );
+  }
+  let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
+  const f64 = new Float64Array(rowCount);
+  f64[firstIndex] = firstMs;
+  if (validity !== null) {
+    validity[firstIndex >>> 5] = (validity[firstIndex >>> 5] ?? 0) | (1 << (firstIndex & 31));
+  }
+  for (let r = firstIndex + 1; r < rowCount; r++) {
+    const val =
+      validateNames === null
+        ? readRowCell(rows[r], name)
+        : readValidatedRowCell(rows, r, name, validateNames, colCount, objProtoHasEnum);
+    if (val === null) {
+      validity ??= allocateValidityPrefix(rowCount, r);
+      continue;
+    }
+    if (val instanceof Date && Object.getPrototypeOf(val) === Date.prototype) {
+      const ms = val.getTime();
+      if (Number.isFinite(ms)) {
+        if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
+        f64[r] = ms;
+        continue;
+      }
+    }
+    const values = new Array<Param>(rowCount);
+    for (let i = 0; i < r; i++) values[i] = isBitValid(validity, i) ? new Date(f64[i] ?? 0) : null;
+    values[r] = val;
+    return finishRowValuesColumn(
+      rows,
+      name,
+      values,
+      r + 1,
+      validateNames,
+      colCount,
+      objProtoHasEnum,
+    );
+  }
+  if (validity !== null) addTransfer(transfer, validity.buffer);
+  addTransfer(transfer, f64.buffer);
+  return { kind: "date_ms", values: f64, validity };
+}
+
 function packRowBigIntColumn(
   rows: ReadonlyArray<Readonly<Record<string, Param>>>,
   name: string,
@@ -671,7 +738,19 @@ function packRowColumn(
         transfer,
       );
     }
-    // Complex value (Date, Uint8Array, Array, etc.): keep plain values array.
+    if (val instanceof Date && Object.getPrototypeOf(val) === Date.prototype) {
+      return packRowDateColumn(
+        rows,
+        name,
+        r,
+        val,
+        validateNames,
+        colCount,
+        objProtoHasEnum,
+        transfer,
+      );
+    }
+    // Complex value (Uint8Array, Array, etc.): keep plain values array.
     const values = new Array<Param>(rowCount);
     for (let i = 0; i < r; i++) values[i] = null;
     values[r] = val;
@@ -899,6 +978,42 @@ function packArrayStringColumn(
   }
 }
 
+function packArrayDateColumn(
+  column: readonly Param[],
+  firstIndex: number,
+  firstValue: Date,
+  transfer: Set<ArrayBuffer>,
+): WireInputColumn {
+  const firstMs = firstValue.getTime();
+  if (!Number.isFinite(firstMs)) return { kind: "values", values: column };
+  const rowCount = column.length;
+  let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
+  const f64 = new Float64Array(rowCount);
+  f64[firstIndex] = firstMs;
+  if (validity !== null) {
+    validity[firstIndex >>> 5] = (validity[firstIndex >>> 5] ?? 0) | (1 << (firstIndex & 31));
+  }
+  for (let r = firstIndex + 1; r < rowCount; r++) {
+    const val = column[r];
+    if (val === null) {
+      validity ??= allocateValidityPrefix(rowCount, r);
+      continue;
+    }
+    if (val instanceof Date && Object.getPrototypeOf(val) === Date.prototype) {
+      const ms = val.getTime();
+      if (Number.isFinite(ms)) {
+        if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
+        f64[r] = ms;
+        continue;
+      }
+    }
+    return { kind: "values", values: column };
+  }
+  if (validity !== null) addTransfer(transfer, validity.buffer);
+  addTransfer(transfer, f64.buffer);
+  return { kind: "date_ms", values: f64, validity };
+}
+
 function packArrayColumn(column: readonly Param[], transfer: Set<ArrayBuffer>): WireInputColumn {
   const rowCount = column.length;
   for (let r = 0; r < rowCount; r++) {
@@ -908,7 +1023,10 @@ function packArrayColumn(column: readonly Param[], transfer: Set<ArrayBuffer>): 
     if (typeof val === "string") return packArrayStringColumn(column, r, val, transfer);
     if (typeof val === "boolean") return packArrayBoolColumn(column, r, val, transfer);
     if (typeof val === "bigint") return packArrayBigIntColumn(column, r, val, transfer);
-    // Complex value (Date, Uint8Array, Array, undefined, etc.): keep plain values array.
+    if (val instanceof Date && Object.getPrototypeOf(val) === Date.prototype) {
+      return packArrayDateColumn(column, r, val, transfer);
+    }
+    // Complex value (Uint8Array, Array, undefined, etc.): keep plain values array.
     return { kind: "values", values: column };
   }
   // All cells are null: stay in `values` form so BYTEA / ARRAY / BOOL targets accept NULLs.

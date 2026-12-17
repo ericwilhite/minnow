@@ -4,8 +4,11 @@
 import {
   FtsStatsAccumulator,
   bm25DocumentScore,
+  compileAsciiFtsQuery,
+  scanAsciiUtf8Cell,
   tokenize,
   termMatches,
+  type AsciiFtsQuery,
   type FtsQueryTerm,
 } from "../full-text.js";
 import type { FtsScanCall } from "../ir/ir.js";
@@ -13,7 +16,7 @@ import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type Vector } from "../vector/vector.js";
 import { compileExpr, type CompileContext } from "./kernels/compile.js";
 import { ftsWorkspace, queryTerms, queryText } from "./kernels/fts.js";
-import { countIn, rowsIn } from "./kernels/vectors.js";
+import { countIn, flatOf, isValidSlot, rowsIn, slotIndex } from "./kernels/vectors.js";
 import { ftsValue, FTS_WORKSPACE_BYTES } from "./fts-value.js";
 import { pushAndWait, type Operator, type PushResult, type Transfer } from "./pipeline.js";
 import { SortOperator, sortMinimumBytes, type SortContext } from "./sort.js";
@@ -37,6 +40,9 @@ export function ftsScanMinimum(
 interface CorpusCall {
   columns: readonly number[];
   terms: readonly FtsQueryTerm[];
+  ascii: AsciiFtsQuery | null;
+  freqScratch: Int32Array;
+  maskScratch: Int32Array;
   counts: FtsStatsAccumulator;
 }
 
@@ -64,7 +70,14 @@ export class FtsScanOperator implements Operator {
     context.arena.take(calls.length * 8192);
     this.#calls = calls.map((call) => {
       const terms = queryTerms(queryText(compileExpr(call.query, context).evaluate(EMPTY, null)));
-      return { columns: call.columns, terms, counts: new FtsStatsAccumulator(terms) };
+      return {
+        columns: call.columns,
+        terms,
+        ascii: compileAsciiFtsQuery(terms),
+        freqScratch: new Int32Array(terms.length),
+        maskScratch: new Int32Array(1),
+        counts: new FtsStatsAccumulator(terms),
+      };
     });
     this.#outputs = calls.map(() => context.arena.flat({ kind: "float64" }));
     this.#ordinal = context.arena.flat(ORDINAL).vector;
@@ -109,6 +122,33 @@ export class FtsScanOperator implements Operator {
     void job.finally(() => this.#jobs.delete(job)).catch(() => undefined);
     return job;
   }
+  /** Evaluates one document synchronously when pure ASCII text, avoiding generator overhead. */
+  #documentSync(batch: Batch, row: number, call: CorpusCall): number {
+    const ascii = call.ascii;
+    if (ascii === null) return -1;
+    const freqs = call.freqScratch;
+    freqs.fill(0);
+    const maskOut = call.maskScratch;
+    maskOut[0] = 0;
+    let length = 0;
+    let any = false;
+    for (const colIdx of call.columns) {
+      const input = batch.columns[colIdx];
+      if (!input) throw new RangeError("FTS input column vanished");
+      if (input.type.kind !== "text") return -1;
+      if (!isValidSlot(input, row)) continue;
+      const data = flatOf(input).data;
+      if (data.layout !== "varlen") return -1;
+      const slot = slotIndex(input, row);
+      const start = data.offsets[slot] ?? 0;
+      const end = data.offsets[slot + 1] ?? 0;
+      const cellLen = scanAsciiUtf8Cell(data.bytes, start, end, ascii, freqs, maskOut);
+      if (cellLen < 0) return -1;
+      any = true;
+      length += cellLen;
+    }
+    return any ? length : -2;
+  }
   *#document(
     batch: Batch,
     row: number,
@@ -133,7 +173,7 @@ export class FtsScanOperator implements Operator {
             if (!query) throw new Error("FTS query term vanished");
             if (termMatches(token, query)) frequencies[term] = (frequencies[term] ?? 0) + 1;
           }
-          if ((t & 63) === 0 && this.#slice.due()) yield;
+          if ((t & 63) === 63 && this.#slice.due()) yield;
         }
       }
       if (this.#slice.due()) yield;
@@ -143,14 +183,26 @@ export class FtsScanOperator implements Operator {
   *#collectRows(batch: Batch): SlicedJob<void> {
     const rows = rowsIn(batch.selection),
       count = countIn(batch.selection, batch.length);
-    for (let i = 0; i < count; i++)
+    for (let i = 0; i < count; i++) {
+      const row = rows[i] ?? 0;
       for (const call of this.#calls) {
-        const doc = yield* this.#document(batch, rows[i] ?? 0, call);
+        const fastLen = this.#documentSync(batch, row, call);
+        if (fastLen >= 0) {
+          call.counts.addDocumentCounts(call.maskScratch[0] ?? 0, fastLen);
+          continue;
+        }
+        if (fastLen === -2) {
+          call.counts.addDocumentCounts(0, 0);
+          continue;
+        }
+        const doc = yield* this.#document(batch, row, call);
         let mask = 0;
         for (let term = 0; term < doc.frequencies.length; term++)
           if (doc.frequencies[term]) mask |= 1 << term;
         call.counts.addDocumentCounts(mask, doc.length);
       }
+      if ((i & 63) === 63 && this.#slice.due()) yield;
+    }
   }
   async #collect(batch: Batch): Promise<void> {
     await runSliced(this.#collectRows(batch), this.#slice, () => this.#check());
@@ -178,16 +230,22 @@ export class FtsScanOperator implements Operator {
       out.vector.validity = out.validity;
       out.vector.length = batch.length;
       if (out.vector.data.layout !== "f64") throw new TypeError("Expected BM25 output");
+      const outVals = out.vector.data.values;
+      const stats = call.counts.stats;
+      const freqs = call.freqScratch;
       for (let row = 0; row < batch.length; row++) {
-        const doc = yield* this.#document(batch, row, call);
-        if (doc.any) {
+        const fastLen = this.#documentSync(batch, row, call);
+        if (fastLen >= 0) {
           out.validity[row >>> 5] = (out.validity[row >>> 5] ?? 0) | (1 << (row & 31));
-          out.vector.data.values[row] = bm25DocumentScore(
-            doc.frequencies,
-            doc.length,
-            call.counts.stats,
-          );
+          outVals[row] = bm25DocumentScore(freqs, fastLen, stats);
+        } else if (fastLen === -1) {
+          const doc = yield* this.#document(batch, row, call);
+          if (doc.any) {
+            out.validity[row >>> 5] = (out.validity[row >>> 5] ?? 0) | (1 << (row & 31));
+            outVals[row] = bm25DocumentScore(doc.frequencies, doc.length, stats);
+          }
         }
+        if ((row & 63) === 63 && this.#slice.due()) yield;
       }
     }
   }

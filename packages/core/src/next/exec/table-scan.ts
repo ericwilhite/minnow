@@ -197,9 +197,15 @@ function at<T>(xs: readonly T[], i: number): T {
  * Check every position: endpoints alone would accept a selection with interior gaps/duplicates.
  */
 function specForRows(rows: Uint16Array, count: number): DecodeSpec {
-  const from = rows[0] ?? 0;
-  for (let k = 1; k < count; k++) if (rows[k] !== from + k) return { rows, count };
-  return count === 0 ? { rows, count } : { from, to: from + count };
+  if (count === 0) return { rows, count };
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  const from = rows[0] as number;
+  if ((rows[count - 1] as number) !== from + count - 1) return { rows, count };
+  for (let k = 1; k < count - 1; k++) {
+    if ((rows[k] as number) !== from + k) return { rows, count };
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  return { from, to: from + count };
 }
 
 /** At or above this share of a range's positions selected, decode the range densely (B2's 40 %). */
@@ -2578,27 +2584,65 @@ export class TableScan implements BatchSource {
       this.stats.denseBatches += 1;
       return { batch: this.#withLocators(batch, group, (k) => from + k) };
     }
-    this.#ensurePending(group);
     const hasFilter =
       !group.pendingFiltered && (this.#residual !== null || group.deferred.length > 0);
+    if (group.pendingAll && !hasFilter) {
+      const pendingFrom = group.pendingFrom;
+      let take = Math.min(count, wanted);
+      let takeSpec: DecodeSpec = { from: pendingFrom, to: pendingFrom + take };
+      yield* this.#loadPages(group, takeSpec);
+      for (;;) {
+        if (take <= 1) break;
+        const bytes = this.#bytesFor(group, takeSpec);
+        if (bytes <= this.#target) break;
+        take = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
+        takeSpec = { from: pendingFrom, to: pendingFrom + take };
+      }
+      while (!(yield* this.#prepay(group, takeSpec))) {
+        take = Math.max(1, Math.floor(take / 2));
+        takeSpec = { from: pendingFrom, to: pendingFrom + take };
+      }
+      if (take < count) this.stats.splits += 1;
+      group.pendingFrom = pendingFrom + take;
+      group.pendingCount = count - take;
+      if (group.pendingCount === 0) {
+        group.pendingAll = false;
+        group.pendingFiltered = false;
+      }
+      yield* this.#decode(group, takeSpec, all, columns, owned, true);
+      this.stats.gatherBatches += 1;
+      return {
+        batch: this.#withLocators(
+          { length: take, columns, selection: null },
+          group,
+          (k) => pendingFrom + k,
+        ),
+      };
+    }
+    this.#ensurePending(group);
     let take = !hasFilter ? Math.min(count, wanted) : count;
-    yield* this.#loadPages(group, specForRows(positions, take));
+    let takeSpec = specForRows(positions, take);
+    yield* this.#loadPages(group, takeSpec);
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
     // grant (halving until it holds the prefix's working set, or one row under a loan).
     for (;;) {
       if (take <= 1) break;
-      const bytes = this.#bytesFor(group, specForRows(positions, take));
+      const bytes = this.#bytesFor(group, takeSpec);
       if (bytes <= this.#target) break;
       take = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
+      takeSpec = specForRows(positions, take);
     }
-    while (!(yield* this.#prepay(group, specForRows(positions, take))))
+    while (!(yield* this.#prepay(group, takeSpec))) {
       take = Math.max(1, Math.floor(take / 2));
+      takeSpec = specForRows(positions, take);
+    }
     if (take < count) this.stats.splits += 1;
     // The taken positions move to `#survivors` before `pending` is shifted (below).
     const survivors = this.#survivors;
     survivors.set(positions.subarray(0, take));
     let kept = take;
     let consumed = take;
+    let keptSpec: DecodeSpec | null = null;
     if (hasFilter) {
       // Deferred + residual columns first, for the candidates; the rest only for the survivors.
       const first = all.filter(
@@ -2607,7 +2651,9 @@ export class TableScan implements BatchSource {
           group.deferred.some((p) => at(this.#pushed, p).column === c),
       );
       const probe: Vector[] = all.map(() => this.#placeholder);
-      yield* this.#decode(group, specForRows(survivors, take), first, probe, undefined, true);
+      const survTakeSpec: DecodeSpec =
+        "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
+      yield* this.#decode(group, survTakeSpec, first, probe, undefined, true);
       let rows: Selection | null =
         group.deferred.length > 0 ? this.#applyDeferred(group, probe, take, null) : null;
       if (this.#residual !== null && (rows === null || rows.count > 0)) {
@@ -2621,14 +2667,17 @@ export class TableScan implements BatchSource {
       } else {
         kept = Math.min(take, wanted);
         consumed = kept;
+        if (kept === take) keptSpec = survTakeSpec;
       }
+    } else {
+      keptSpec = "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
     }
     // Consume the taken positions; keep the rest for the next batch.
     positions.copyWithin(0, consumed, count);
     group.pendingCount = count - consumed;
     if (group.pendingCount === 0) group.pendingFiltered = false;
     if (kept === 0) return null;
-    yield* this.#decode(group, specForRows(survivors, kept), all, columns, owned, true);
+    yield* this.#decode(group, keptSpec ?? specForRows(survivors, kept), all, columns, owned, true);
     this.stats.gatherBatches += 1;
     return {
       batch: this.#withLocators(
@@ -2720,27 +2769,79 @@ export class TableScan implements BatchSource {
       this.stats.denseBatches += 1;
       return { batch: this.#withLocators(batch, group, (k) => from + k) };
     }
-    this.#ensurePending(group);
     const hasFilter =
       !group.pendingFiltered && (this.#residual !== null || group.deferred.length > 0);
+    if (group.pendingAll && !hasFilter) {
+      const pendingFrom = group.pendingFrom;
+      let take = Math.min(count, wanted);
+      let takeSpec: DecodeSpec = { from: pendingFrom, to: pendingFrom + take };
+      yield* this.#loadPages(group, takeSpec);
+      for (;;) {
+        if (take <= 1) break;
+        const bytes = this.#bytesFor(group, takeSpec);
+        if (bytes <= this.#target) break;
+        take = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
+        takeSpec = { from: pendingFrom, to: pendingFrom + take };
+      }
+      while (!(yield* this.#prepay(group, takeSpec))) {
+        take = Math.max(1, Math.floor(take / 2));
+        takeSpec = { from: pendingFrom, to: pendingFrom + take };
+      }
+      if (take < count) this.stats.splits += 1;
+      group.pendingFrom = pendingFrom + take;
+      group.pendingCount = count - take;
+      if (group.pendingCount === 0) {
+        group.pendingAll = false;
+        group.pendingFiltered = false;
+      }
+      if (this.#options.pageConsumer !== undefined) {
+        let consumeRows: Uint16Array;
+        if (pendingFrom + take <= LOCATOR_POSITIONS) {
+          consumeRows = denseRowsView(pendingFrom, pendingFrom + take);
+        } else {
+          consumeRows = this.#survivors;
+          for (let k = 0; k < take; k++) consumeRows[k] = pendingFrom + k;
+        }
+        if (this.#consumePages(group, consumeRows, take, pendingFrom, pendingFrom + take)) {
+          this.stats.gatherBatches++;
+          return null;
+        }
+      }
+      const columns: Vector[] = new Array<Vector>(this.#defs.length);
+      yield* this.#decode(group, takeSpec, all, columns, owned, true);
+      this.stats.gatherBatches += 1;
+      return {
+        batch: this.#withLocators(
+          { length: take, columns, selection: null },
+          group,
+          (k) => pendingFrom + k,
+        ),
+      };
+    }
+    this.#ensurePending(group);
     let take = !hasFilter ? Math.min(count, wanted) : count;
-    yield* this.#loadPages(group, specForRows(positions, take));
+    let takeSpec = specForRows(positions, take);
+    yield* this.#loadPages(group, takeSpec);
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
     // grant (halving until it holds the prefix's working set, or one row under a loan).
     for (;;) {
       if (take <= 1) break;
-      const bytes = this.#bytesFor(group, specForRows(positions, take));
+      const bytes = this.#bytesFor(group, takeSpec);
       if (bytes <= this.#target) break;
       take = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
+      takeSpec = specForRows(positions, take);
     }
-    while (!(yield* this.#prepay(group, specForRows(positions, take))))
+    while (!(yield* this.#prepay(group, takeSpec))) {
       take = Math.max(1, Math.floor(take / 2));
+      takeSpec = specForRows(positions, take);
+    }
     if (take < count) this.stats.splits += 1;
     // The taken positions move to `#survivors` before `pending` is shifted (below).
     const survivors = this.#survivors;
     survivors.set(positions.subarray(0, take));
     let kept = take;
     let consumed = take;
+    let keptSpec: DecodeSpec | null = null;
     if (hasFilter) {
       // Deferred + residual columns first, for the candidates; the rest only for the survivors.
       const first = all.filter(
@@ -2749,7 +2850,9 @@ export class TableScan implements BatchSource {
           group.deferred.some((p) => at(this.#pushed, p).column === c),
       );
       const probe: Vector[] = all.map(() => this.#placeholder);
-      yield* this.#decode(group, specForRows(survivors, take), first, probe, undefined, true);
+      const survTakeSpec: DecodeSpec =
+        "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
+      yield* this.#decode(group, survTakeSpec, first, probe, undefined, true);
       let rows: Selection | null =
         group.deferred.length > 0 ? this.#applyDeferred(group, probe, take, null) : null;
       if (this.#residual !== null && (rows === null || rows.count > 0)) {
@@ -2763,7 +2866,10 @@ export class TableScan implements BatchSource {
       } else {
         kept = Math.min(take, wanted);
         consumed = kept;
+        if (kept === take) keptSpec = survTakeSpec;
       }
+    } else {
+      keptSpec = "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
     }
     // Consume the taken positions; keep the rest for the next batch.
     positions.copyWithin(0, consumed, count);
@@ -2775,7 +2881,7 @@ export class TableScan implements BatchSource {
       return null;
     }
     const columns: Vector[] = new Array<Vector>(this.#defs.length);
-    yield* this.#decode(group, specForRows(survivors, kept), all, columns, owned, true);
+    yield* this.#decode(group, keptSpec ?? specForRows(survivors, kept), all, columns, owned, true);
     this.stats.gatherBatches += 1;
     return {
       batch: this.#withLocators(

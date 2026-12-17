@@ -1322,9 +1322,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
    * parent projection, or a parent inner join that passes on its own demand plus its keys.
    */
   const joinOutputDemand = new Map<number, ReadonlySet<number>>();
-  /** Whether an inner join's demand can narrow what it gathers and what its inputs supply. */
+  /** Whether an inner/cross/left join's demand can narrow what it gathers and what its inputs supply. */
   const prunable = (join: Extract<Rel, { op: "join" }>): boolean =>
-    (join.kind === "inner" || join.kind === "cross") &&
+    (join.kind === "inner" || join.kind === "cross" || join.kind === "left") &&
     join.residual === null &&
     (join.filter ?? null) === null;
   /**

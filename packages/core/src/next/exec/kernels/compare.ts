@@ -37,7 +37,7 @@ import {
   type DecimalData,
 } from "./numeric.js";
 import {
-  IDENTITY,
+  IDENTITY as IMPORTED_IDENTITY,
   combineValidity,
   flatOf,
   slotIndex,
@@ -48,11 +48,13 @@ import {
   type Compiled,
   type OutputArena,
 } from "./vectors.js";
-import { MAX_SAFE } from "../../vector/int64.js";
+import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { SCRATCH, compare as compareLimbs, int64Words, scaleUp } from "./limbs.js";
 
 export type CompareOp = "=" | "<>" | "<" | "<=" | ">" | ">=";
+const MAX_SAFE = IMPORTED_MAX_SAFE;
+const IDENTITY = IMPORTED_IDENTITY;
 
 /** RESULT[op][order + 1]: the comparison's truth for order −1, 0, 1. */
 const RESULT: Record<CompareOp, Uint8Array> = {

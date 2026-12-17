@@ -93,7 +93,7 @@ import type { SpillService } from "../spill/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import {
-  BATCH_ROWS,
+  BATCH_ROWS as IMPORTED_BATCH_ROWS,
   BATCH_TARGET_BYTES,
   type Batch,
   type FlatVector,
@@ -111,6 +111,8 @@ import {
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
 import { DeferredInitPlanError } from "./kernels/compile.js";
 import { JoinRuntimeFilter, kindPublishes } from "./join-filter.js";
+
+const BATCH_ROWS = IMPORTED_BATCH_ROWS;
 import {
   KEY_STEP_BYTES,
   KeyLayout,
@@ -466,8 +468,12 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
     );
   const unused = spec.unusedBuild ?? [];
   if (unused.length > 0) {
-    if (spec.kind !== "inner" || spec.residual !== null || (spec.filter ?? null) !== null)
-      throw new TypeError("Only an inner join without a residual may omit build columns");
+    if (
+      (spec.kind !== "inner" && spec.kind !== "left") ||
+      spec.residual !== null ||
+      (spec.filter ?? null) !== null
+    )
+      throw new TypeError("Only an inner or left join without a residual may omit build columns");
     if (
       new Set(unused).size !== unused.length ||
       unused.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.buildTypes.length)
@@ -476,8 +482,12 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
   }
   const unusedProbe = spec.unusedProbe ?? [];
   if (unusedProbe.length > 0) {
-    if (spec.kind !== "inner" || spec.residual !== null || (spec.filter ?? null) !== null)
-      throw new TypeError("Only an inner join without a residual may omit probe columns");
+    if (
+      (spec.kind !== "inner" && spec.kind !== "left") ||
+      spec.residual !== null ||
+      (spec.filter ?? null) !== null
+    )
+      throw new TypeError("Only an inner or left join without a residual may omit probe columns");
     if (
       new Set(unusedProbe).size !== unusedProbe.length ||
       unusedProbe.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.probeTypes.length)
@@ -1532,6 +1542,9 @@ class Level {
     const n = gather.length;
     const slowGather = new Array<number>(n);
     const slowBuild = shared.buildColumns.slice();
+    for (let c = 0; c < slowBuild.length; c++) {
+      if (shared.unused.has(c)) slowBuild[c] = -1;
+    }
     let allFast = true;
     let anyFast = false;
     let anyFlatFast = false;
@@ -2416,7 +2429,7 @@ class Prober {
       outer &&
       shared.layout.nullSafeMask === 0 &&
       level.allBuildFast &&
-      canReuseOuterKeys(batch.columns, shared.reuse, buildLen)
+      canReuseOuterKeys(batch.columns, shared.reuse, shared.unused, buildLen)
     ) {
       const outerValidity = shared.markValidity;
       const directMatched = this.#directMatched;
@@ -2715,7 +2728,9 @@ class Prober {
       ? outer
         ? level.slowBuildColumns
         : level.slowGatherColumns
-      : columns;
+      : outer && shared.unused.size > 0
+        ? level.slowBuildColumns
+        : columns;
     const gathered = store.appendFrom(level.store, slowCols, aligned, 0, batch.length);
     if (gathered < batch.length) {
       // Too many build bytes for one aligned batch: emit as pairs instead.
@@ -2728,7 +2743,11 @@ class Prober {
       return DONE;
     }
     const buildCols = outer
-      ? shared.buildColumns.map((c) => store.chunkVector(c, 0))
+      ? shared.buildColumns.map((c) =>
+          shared.unused.has(c)
+            ? withLength(columnOf(shared.buildNulls, c), batch.length)
+            : store.chunkVector(c, 0),
+        )
       : shared.matchedBuildColumns(batch.columns, batch.length);
     if (level.anyBuildFast) {
       const rowsArg = identity ? null : resident.rows;
@@ -2833,23 +2852,75 @@ class Prober {
             b0.validities === null
           ) {
             for (;;) {
-              fillFilteredChain1PB(
-                t0.cmp,
-                t0.floating,
-                p0.values,
-                b0.single,
-                b0.chunks,
-                heads,
-                next,
-                pairProbe,
-                pairBuild,
-                pk,
-                chain,
-                n,
-                count,
-                chunkShift,
-                chunkMask,
-              );
+              if (t0.floating && p0.values instanceof Float64Array) {
+                if (b0.single !== null && b0.single instanceof Float64Array) {
+                  fillFilteredChain1PB_F64(
+                    t0.cmp,
+                    p0.values,
+                    b0.single,
+                    heads,
+                    next,
+                    pairProbe,
+                    pairBuild,
+                    pk,
+                    chain,
+                    n,
+                    count,
+                  );
+                } else if (b0.layout === "f64") {
+                  fillFilteredChain1PB_F64Chunks(
+                    t0.cmp,
+                    p0.values,
+                    b0.chunks as readonly Float64Array[],
+                    heads,
+                    next,
+                    pairProbe,
+                    pairBuild,
+                    pk,
+                    chain,
+                    n,
+                    count,
+                    chunkShift,
+                    chunkMask,
+                  );
+                } else {
+                  fillFilteredChain1PB(
+                    t0.cmp,
+                    t0.floating,
+                    p0.values,
+                    b0.single,
+                    b0.chunks,
+                    heads,
+                    next,
+                    pairProbe,
+                    pairBuild,
+                    pk,
+                    chain,
+                    n,
+                    count,
+                    chunkShift,
+                    chunkMask,
+                  );
+                }
+              } else {
+                fillFilteredChain1PB(
+                  t0.cmp,
+                  t0.floating,
+                  p0.values,
+                  b0.single,
+                  b0.chunks,
+                  heads,
+                  next,
+                  pairProbe,
+                  pairBuild,
+                  pk,
+                  chain,
+                  n,
+                  count,
+                  chunkShift,
+                  chunkMask,
+                );
+              }
               pk = CHAIN_CURSOR.pk;
               chain = CHAIN_CURSOR.chain;
               n = CHAIN_CURSOR.n;
@@ -3202,10 +3273,10 @@ class Prober {
       // chunk lookup across build columns (e.g. S_m2m, S_fact_fact, S_q10).
       if (
         n === 0 &&
-        shared.kind === "inner" &&
+        (shared.kind === "inner" || shared.kind === "left") &&
         shared.spec.residual === null &&
         level.matched === null &&
-        !shared.trackRowState &&
+        (shared.kind === "left" || !shared.trackRowState) &&
         level.allBuildFast &&
         level.level === 0 &&
         level.parts === null &&
@@ -3217,16 +3288,17 @@ class Prober {
         const fusedStep = this.#emitChainedFast(batch, level, heads, next, count);
         if (fusedStep !== null) return fusedStep;
       }
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
       while (chain !== 0 && n < BATCH_ROWS) {
         const bRow = chain - 1;
         pairProbe[n] = pk;
         pairBuild[n] = bRow;
         n++;
-        chain = next[bRow] ?? 0;
+        chain = next[bRow] as number;
         if (chain === 0) pk++;
       }
       while (n < BATCH_ROWS && pk < count) {
-        let cur = heads[pk] ?? 0;
+        let cur = heads[pk] as number;
         if (cur === 0) {
           pk++;
           continue;
@@ -3236,7 +3308,7 @@ class Prober {
           pairProbe[n] = pk;
           pairBuild[n] = bRow;
           n++;
-          cur = next[bRow] ?? 0;
+          cur = next[bRow] as number;
         } while (cur !== 0 && n < BATCH_ROWS);
         if (cur !== 0) {
           chain = cur;
@@ -3244,6 +3316,7 @@ class Prober {
         }
         pk++;
       }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     } else {
       while (chain !== 0 && n < BATCH_ROWS) {
         const bRow = chain - 1;
@@ -3388,10 +3461,17 @@ class Prober {
       const pk = CHAIN_CURSOR.pk;
       const chain = CHAIN_CURSOR.chain;
       const n = CHAIN_CURSOR.n;
+      const wasStart = this.#pk === 0 && this.#chain === 0;
+      if (shared.kind === "left" && wasStart) {
+        const state = shared.rowState;
+        for (let k = 0; k < count; k++) {
+          if ((heads[k] ?? 0) !== 0) state[k] = TRUE_CLASS;
+        }
+      }
       this.#pk = pk;
       this.#chain = chain;
       if (n === 0) {
-        this.#phase = 9;
+        this.#phase = shared.kind === "left" ? 5 : 9;
         return DONE;
       }
       pDstI32.length = n;
@@ -3437,7 +3517,7 @@ class Prober {
         }
         outCols[probeWidth + c] = bDst0;
       }
-      if (pk >= count && chain === 0) this.#phase = 9;
+      if (pk >= count && chain === 0) this.#phase = shared.kind === "left" ? 5 : 9;
       return shared.emit({ length: n, columns: outCols, selection: null });
     }
 
@@ -3756,10 +3836,17 @@ class Prober {
     const pk = CHAIN_CURSOR.pk;
     const chain = CHAIN_CURSOR.chain;
     const n = CHAIN_CURSOR.n;
+    const wasStart = this.#pk === 0 && this.#chain === 0;
+    if (shared.kind === "left" && wasStart) {
+      const state = shared.rowState;
+      for (let k = 0; k < count; k++) {
+        if ((heads[k] ?? 0) !== 0) state[k] = TRUE_CLASS;
+      }
+    }
     this.#pk = pk;
     this.#chain = chain;
     if (n === 0) {
-      this.#phase = 9;
+      this.#phase = shared.kind === "left" ? 5 : 9;
       return DONE;
     }
     bDst0.length = n;
@@ -3798,7 +3885,7 @@ class Prober {
       outCols[probeWidth + c] = gIdx === 0 ? bDst0 : (bDst1 ?? bDst0);
       gIdx++;
     }
-    if (pk >= count && chain === 0) this.#phase = 9;
+    if (pk >= count && chain === 0) this.#phase = shared.kind === "left" ? 5 : 9;
     return shared.emit({ length: n, columns: outCols, selection: null });
   }
 
@@ -4480,14 +4567,16 @@ function extractBuildFastCol(
     return null;
   const arr0 = fastArrayOf(first);
   if (arr0 === null) return null;
-  if (chunkCount === 1) return { layout, single: arr0, chunks: [arr0], ownedBytes: 0 };
+  if (chunkCount === 1) {
+    return { layout, single: arr0, chunks: [arr0], ownedBytes: 0 };
+  }
   const chunks: FastArray[] = [arr0];
   for (let k = 1; k < chunkCount; k++) {
     const arr = fastArrayOf(store.chunk(col, k));
     if (arr === null) return null;
     chunks.push(arr);
   }
-  if (flattenCharge !== null && (layout === "i32" || layout === "f64")) {
+  if (flattenCharge !== null && (layout === "i32" || layout === "f64" || layout === "int64")) {
     const rows = store.rows;
     const bytes = rows * (layout === "i32" ? 4 : 8);
     if (flattenCharge.allocate(bytes)) {
@@ -5192,6 +5281,610 @@ function filterPair1PB(
     }
   }
   /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+}
+
+/**
+ * Monomorphic Float64Array single-buffer fused chain-walk + comparison pre-filter.
+ * Hoists `x === x` outside the inner chain loop and uses negated IEEE-754 comparisons
+ * (`!(x >= y)` for `<`, `!(x > y)` for `<=`) so all 6 PostgreSQL NaN-ordered float
+ * operators execute in a single floating-point compare per chain node.
+ */
+function fillFilteredChain1PB_F64(
+  cmp: PreFilterCmp,
+  pArr: Float64Array,
+  bSingle: Float64Array,
+  heads: Int32Array,
+  next: Int32Array,
+  pairProbe: Uint16Array,
+  pairBuild: Int32Array,
+  pk: number,
+  chain: number,
+  n: number,
+  count: number,
+): void {
+  let budget = 65_536;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (chain !== 0 && n < BATCH_ROWS) {
+    const x = pArr[pk] as number;
+    while (chain !== 0 && n < BATCH_ROWS && budget > 0) {
+      budget--;
+      const b = chain - 1;
+      if (evalFloatCmp(cmp, x, bSingle[b] as number)) {
+        pairProbe[n] = pk;
+        pairBuild[n] = b;
+        n++;
+      }
+      chain = next[b] as number;
+    }
+    if (chain === 0) pk++;
+    if (budget === 0) {
+      CHAIN_CURSOR.pk = pk;
+      CHAIN_CURSOR.chain = chain;
+      CHAIN_CURSOR.n = n;
+      return;
+    }
+  }
+  switch (cmp) {
+    case "<":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            if (!(x >= (bSingle[b] as number))) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            cur = next[cur - 1] as number;
+          } while (cur !== 0 && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case "<=":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            if (!(x > (bSingle[b] as number))) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = bSingle[b] as number;
+            if (y !== y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case ">":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x > (bSingle[b] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = bSingle[b] as number;
+            if (y === y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case ">=":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x >= (bSingle[b] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n++;
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case "=":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x === (bSingle[b] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = bSingle[b] as number;
+            if (y !== y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case "<>":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x !== (bSingle[b] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = bSingle[b] as number;
+            if (y === y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  CHAIN_CURSOR.pk = pk;
+  CHAIN_CURSOR.chain = chain;
+  CHAIN_CURSOR.n = n;
+}
+
+/**
+ * Monomorphic Float64Array multi-chunk fused chain-walk + comparison pre-filter.
+ * Caches the active build chunk so adjacent chain nodes in the same 4096-row chunk skip the
+ * `bChunks` array lookup, and hoists `x === x` outside the inner chain loop.
+ */
+function fillFilteredChain1PB_F64Chunks(
+  cmp: PreFilterCmp,
+  pArr: Float64Array,
+  bChunks: readonly Float64Array[],
+  heads: Int32Array,
+  next: Int32Array,
+  pairProbe: Uint16Array,
+  pairBuild: Int32Array,
+  pk: number,
+  chain: number,
+  n: number,
+  count: number,
+  chunkShift: number,
+  chunkMask: number,
+): void {
+  let budget = 65_536;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  let cIdx = -1;
+  let cArr = bChunks[0] as Float64Array;
+  if (chain !== 0 && n < BATCH_ROWS) {
+    const x = pArr[pk] as number;
+    while (chain !== 0 && n < BATCH_ROWS && budget > 0) {
+      budget--;
+      const b = chain - 1;
+      const ci = b >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        cArr = bChunks[ci] as Float64Array;
+      }
+      if (evalFloatCmp(cmp, x, cArr[b & chunkMask] as number)) {
+        pairProbe[n] = pk;
+        pairBuild[n] = b;
+        n++;
+      }
+      chain = next[b] as number;
+    }
+    if (chain === 0) pk++;
+    if (budget === 0) {
+      CHAIN_CURSOR.pk = pk;
+      CHAIN_CURSOR.chain = chain;
+      CHAIN_CURSOR.n = n;
+      return;
+    }
+  }
+  switch (cmp) {
+    case "<":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            if (!(x >= (cArr[b & chunkMask] as number))) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            cur = next[cur - 1] as number;
+          } while (cur !== 0 && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case "<=":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            if (!(x > (cArr[b & chunkMask] as number))) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            const y = cArr[b & chunkMask] as number;
+            if (y !== y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case ">":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            if (x > (cArr[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            const y = cArr[b & chunkMask] as number;
+            if (y === y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case ">=":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            if (x >= (cArr[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n++;
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case "=":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            if (x === (cArr[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            const y = cArr[b & chunkMask] as number;
+            if (y !== y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+    case "<>":
+      while (n < BATCH_ROWS && pk < count && budget > 0) {
+        let cur = heads[pk] as number;
+        if (cur === 0) {
+          pk++;
+          continue;
+        }
+        const x = pArr[pk] as number;
+        if (x === x) {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            if (x !== (cArr[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        } else {
+          do {
+            budget--;
+            const b = cur - 1;
+            const ci = b >>> chunkShift;
+            if (ci !== cIdx) {
+              cIdx = ci;
+              cArr = bChunks[ci] as Float64Array;
+            }
+            const y = cArr[b & chunkMask] as number;
+            if (y === y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+        }
+        if (cur !== 0) {
+          chain = cur;
+          break;
+        }
+        pk++;
+      }
+      break;
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  CHAIN_CURSOR.pk = pk;
+  CHAIN_CURSOR.chain = chain;
+  CHAIN_CURSOR.n = n;
 }
 
 function fillFilteredChain1PB(
@@ -6046,9 +6739,11 @@ function filterPairsPre(
 function canReuseOuterKeys(
   probeColumns: readonly Vector[],
   reuse: readonly number[],
+  unused: ReadonlySet<number>,
   buildLen: number,
 ): boolean {
   for (let c = 0; c < buildLen; c++) {
+    if (unused.has(c)) continue;
     const p = reuse[c] ?? -1;
     if (p < 0) continue;
     const col = probeColumns[p];
@@ -6261,30 +6956,43 @@ function chainGather1I32Chunks(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  let cIdx = -1;
+  let c0 = chunks0[0] as Int32Array;
   if (chain !== 0) {
-    const pv = ps[pk] ?? 0;
+    const pv = ps[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
+      const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Int32Array;
+      }
       pd[n] = pv;
-      bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+      bd0[n] = c0[bRow & chunkMask] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pv = ps[pk] ?? 0;
+    const pv = ps[pk] as number;
     do {
       const bRow = cur - 1;
+      const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Int32Array;
+      }
       pd[n] = pv;
-      bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+      bd0[n] = c0[bRow & chunkMask] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6292,6 +7000,7 @@ function chainGather1I32Chunks(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6309,30 +7018,31 @@ function chainGather1F64Single(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (chain !== 0) {
-    const pv = ps[pk] ?? 0;
+    const pv = ps[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
       pd[n] = pv;
-      bd0[n] = s0[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pv = ps[pk] ?? 0;
+    const pv = ps[pk] as number;
     do {
       const bRow = cur - 1;
       pd[n] = pv;
-      bd0[n] = s0[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6340,6 +7050,7 @@ function chainGather1F64Single(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6359,30 +7070,43 @@ function chainGather1F64Chunks(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  let cIdx = -1;
+  let c0 = chunks0[0] as Float64Array;
   if (chain !== 0) {
-    const pv = ps[pk] ?? 0;
+    const pv = ps[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
+      const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Float64Array;
+      }
       pd[n] = pv;
-      bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+      bd0[n] = c0[bRow & chunkMask] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pv = ps[pk] ?? 0;
+    const pv = ps[pk] as number;
     do {
       const bRow = cur - 1;
+      const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Float64Array;
+      }
       pd[n] = pv;
-      bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+      bd0[n] = c0[bRow & chunkMask] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6390,6 +7114,7 @@ function chainGather1F64Chunks(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6409,34 +7134,35 @@ function chainGatherI32DictF64Single(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (chain !== 0) {
-    const pv = pI32[pk] ?? 0;
-    const pc = pCodes[pk] ?? 0;
+    const pv = pI32[pk] as number;
+    const pc = pCodes[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
       outI32[n] = pv;
       outCodes[n] = pc;
-      bd0[n] = s0[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pv = pI32[pk] ?? 0;
-    const pc = pCodes[pk] ?? 0;
+    const pv = pI32[pk] as number;
+    const pc = pCodes[pk] as number;
     do {
       const bRow = cur - 1;
       outI32[n] = pv;
       outCodes[n] = pc;
-      bd0[n] = s0[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6444,6 +7170,7 @@ function chainGatherI32DictF64Single(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6465,34 +7192,47 @@ function chainGatherI32DictF64Chunks(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  let cIdx = -1;
+  let c0 = chunks0[0] as Float64Array;
   if (chain !== 0) {
-    const pv = pI32[pk] ?? 0;
-    const pc = pCodes[pk] ?? 0;
+    const pv = pI32[pk] as number;
+    const pc = pCodes[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
+      const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Float64Array;
+      }
       outI32[n] = pv;
       outCodes[n] = pc;
-      bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+      bd0[n] = c0[bRow & chunkMask] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pv = pI32[pk] ?? 0;
-    const pc = pCodes[pk] ?? 0;
+    const pv = pI32[pk] as number;
+    const pc = pCodes[pk] as number;
     do {
       const bRow = cur - 1;
+      const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Float64Array;
+      }
       outI32[n] = pv;
       outCodes[n] = pc;
-      bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+      bd0[n] = c0[bRow & chunkMask] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6500,6 +7240,7 @@ function chainGatherI32DictF64Chunks(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6517,30 +7258,31 @@ function chainGatherDictF64Single(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (chain !== 0) {
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
       outCodes[n] = pc;
-      bd0[n] = s0[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     do {
       const bRow = cur - 1;
       outCodes[n] = pc;
-      bd0[n] = s0[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6548,6 +7290,7 @@ function chainGatherDictF64Single(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6567,30 +7310,43 @@ function chainGatherDictF64Chunks(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  let cIdx = -1;
+  let c0 = chunks0[0] as Float64Array;
   if (chain !== 0) {
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
+      const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Float64Array;
+      }
       outCodes[n] = pc;
-      bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+      bd0[n] = c0[bRow & chunkMask] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     do {
       const bRow = cur - 1;
+      const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Float64Array;
+      }
       outCodes[n] = pc;
-      bd0[n] = chunks0[bRow >>> chunkShift]?.[bRow & chunkMask] ?? 0;
+      bd0[n] = c0[bRow & chunkMask] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6598,6 +7354,7 @@ function chainGatherDictF64Chunks(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6617,32 +7374,33 @@ function chainGatherDictI32F64Single(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (chain !== 0) {
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
       outCodes[n] = pc;
-      bd0[n] = s0[bRow] ?? 0;
-      bd1[n] = s1[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
+      bd1[n] = s1[bRow] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     do {
       const bRow = cur - 1;
       outCodes[n] = pc;
-      bd0[n] = s0[bRow] ?? 0;
-      bd1[n] = s1[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
+      bd1[n] = s1[bRow] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6650,6 +7408,7 @@ function chainGatherDictI32F64Single(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6671,36 +7430,50 @@ function chainGatherDictI32F64Chunks(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  let cIdx = -1;
+  let c0 = chunks0[0] as Int32Array;
+  let c1 = chunks1[0] as Float64Array;
   if (chain !== 0) {
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
       const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Int32Array;
+        c1 = chunks1[ci] as Float64Array;
+      }
       const bi = bRow & chunkMask;
       outCodes[n] = pc;
-      bd0[n] = chunks0[ci]?.[bi] ?? 0;
-      bd1[n] = chunks1[ci]?.[bi] ?? 0;
+      bd0[n] = c0[bi] as number;
+      bd1[n] = c1[bi] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     do {
       const bRow = cur - 1;
       const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Int32Array;
+        c1 = chunks1[ci] as Float64Array;
+      }
       const bi = bRow & chunkMask;
       outCodes[n] = pc;
-      bd0[n] = chunks0[ci]?.[bi] ?? 0;
-      bd1[n] = chunks1[ci]?.[bi] ?? 0;
+      bd0[n] = c0[bi] as number;
+      bd1[n] = c1[bi] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6708,6 +7481,7 @@ function chainGatherDictI32F64Chunks(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6727,32 +7501,33 @@ function chainGatherDictF64F64Single(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (chain !== 0) {
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
       outCodes[n] = pc;
-      bd0[n] = s0[bRow] ?? 0;
-      bd1[n] = s1[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
+      bd1[n] = s1[bRow] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     do {
       const bRow = cur - 1;
       outCodes[n] = pc;
-      bd0[n] = s0[bRow] ?? 0;
-      bd1[n] = s1[bRow] ?? 0;
+      bd0[n] = s0[bRow] as number;
+      bd1[n] = s1[bRow] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6760,6 +7535,7 @@ function chainGatherDictF64F64Single(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
@@ -6781,36 +7557,50 @@ function chainGatherDictF64F64Chunks(
   let pk = CHAIN_CURSOR.pk;
   let chain = CHAIN_CURSOR.chain;
   let n = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  let cIdx = -1;
+  let c0 = chunks0[0] as Float64Array;
+  let c1 = chunks1[0] as Float64Array;
   if (chain !== 0) {
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     while (chain !== 0 && n < BATCH_ROWS) {
       const bRow = chain - 1;
       const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Float64Array;
+        c1 = chunks1[ci] as Float64Array;
+      }
       const bi = bRow & chunkMask;
       outCodes[n] = pc;
-      bd0[n] = chunks0[ci]?.[bi] ?? 0;
-      bd1[n] = chunks1[ci]?.[bi] ?? 0;
+      bd0[n] = c0[bi] as number;
+      bd1[n] = c1[bi] as number;
       n++;
-      chain = next[bRow] ?? 0;
+      chain = next[bRow] as number;
     }
     if (chain === 0) pk++;
   }
   while (n < BATCH_ROWS && pk < count) {
-    let cur = heads[pk] ?? 0;
+    let cur = heads[pk] as number;
     if (cur === 0) {
       pk++;
       continue;
     }
-    const pc = pCodes[pk] ?? 0;
+    const pc = pCodes[pk] as number;
     do {
       const bRow = cur - 1;
       const ci = bRow >>> chunkShift;
+      if (ci !== cIdx) {
+        cIdx = ci;
+        c0 = chunks0[ci] as Float64Array;
+        c1 = chunks1[ci] as Float64Array;
+      }
       const bi = bRow & chunkMask;
       outCodes[n] = pc;
-      bd0[n] = chunks0[ci]?.[bi] ?? 0;
-      bd1[n] = chunks1[ci]?.[bi] ?? 0;
+      bd0[n] = c0[bi] as number;
+      bd1[n] = c1[bi] as number;
       n++;
-      cur = next[bRow] ?? 0;
+      cur = next[bRow] as number;
     } while (cur !== 0 && n < BATCH_ROWS);
     if (cur !== 0) {
       chain = cur;
@@ -6818,6 +7608,7 @@ function chainGatherDictF64F64Chunks(
     }
     pk++;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;

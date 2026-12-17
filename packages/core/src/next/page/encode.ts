@@ -38,7 +38,14 @@ import {
   scaledFloatSafe,
   ValueTag,
 } from "./format.js";
-import { DistinctSketch, hashBytes, hashFloat, hashInt64, mix32 } from "./sketch.js";
+import {
+  DistinctSketch,
+  SKETCH_PRECISION,
+  hashBytes,
+  hashFloat,
+  hashInt64,
+  mix32,
+} from "./sketch.js";
 
 export interface EncodedPage {
   /** The page bytes; a view of the encoder's scratch, valid until its next page. */
@@ -666,12 +673,16 @@ export function encodeFloatPage(
   let firstRow = -1;
   let allInt32NonNegZero = validity === null && wide;
   if (validity === null && wide) {
-    const firstVal = values[0] ?? 0;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    const regs = sketch.registers;
+    const shift = 32 - SKETCH_PRECISION;
+    const sentinel = 1 << (SKETCH_PRECISION - 1);
+    const firstVal = values[0] as number;
     first = firstVal;
     firstRow = 0;
-    const firstLo = words[0] ?? 0;
-    const firstHi = words[1] ?? 0;
-    if ((firstVal | 0) !== firstVal || (firstVal === 0 && 1 / firstVal < 0)) {
+    const firstLo = words[0] as number;
+    const firstHi = words[1] as number;
+    if ((firstVal | 0) !== firstVal || (firstLo === 0 && firstHi === 0x8000_0000)) {
       allInt32NonNegZero = false;
     }
     if (firstVal !== firstVal) {
@@ -684,26 +695,46 @@ export function encodeFloatPage(
       sketch.add(firstVal === 0 ? ZERO_FLOAT_HASH : hashInt64(firstLo, firstHi));
     }
     for (let row = 1; row < rows; row++) {
-      const value = values[row] ?? 0;
+      const value = values[row] as number;
       const w = row << 1;
-      const lo = words[w] ?? 0;
-      const hi = words[w + 1] ?? 0;
+      const lo = words[w] as number;
+      const hi = words[w + 1] as number;
       if (constant && (lo !== firstLo || hi !== firstHi)) {
         constant = false;
       }
-      if (allInt32NonNegZero && ((value | 0) !== value || (value === 0 && 1 / value < 0))) {
+      if (allInt32NonNegZero && ((value | 0) !== value || (lo === 0 && hi === 0x8000_0000))) {
         allInt32NonNegZero = false;
       }
+      let h: number;
       if (value !== value) {
         sawNaN = true;
-        sketch.add(NAN_FLOAT_HASH);
+        h = NAN_FLOAT_HASH;
       } else {
         sawNumber = true;
         if (value < min) min = value;
         if (value > max) max = value;
-        sketch.add(value === 0 ? ZERO_FLOAT_HASH : hashInt64(lo, hi));
+        if (value === 0) {
+          h = ZERO_FLOAT_HASH;
+        } else {
+          let m = lo | 0;
+          m ^= m >>> 16;
+          m = Math.imul(m, 0x85eb_ca6b);
+          m ^= m >>> 13;
+          m = Math.imul(m, 0xc2b2_ae35);
+          m ^= m >>> 16;
+          h = (m ^ Math.imul(hi | 0, 0x9e37_79b1) ^ 0x2545_f491) | 0;
+          h ^= h >>> 16;
+          h = Math.imul(h, 0x85eb_ca6b);
+          h ^= h >>> 13;
+          h = Math.imul(h, 0xc2b2_ae35);
+          h ^= h >>> 16;
+        }
       }
+      const idx = h >>> shift;
+      const rank = Math.clz32((h << SKETCH_PRECISION) | sentinel) + 1;
+      if (rank > (regs[idx] as number)) regs[idx] = rank;
     }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   } else if (wide) {
     let firstLo = 0;
     let firstHi = 0;
@@ -858,16 +889,18 @@ function writeUnpatchedScaledFloat(
   header(buffer, PageEncoding.scaledFloat, ValueTag.f64, flags, width, rows, exponent);
   new Float64Array(buffer, start, 1)[0] = min;
   const at = start + 8;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (width === 1) {
     const out = new Uint8Array(buffer, at, rows);
-    for (let row = 0; row < rows; row++) out[row] = (source[row] ?? min) - min;
+    for (let row = 0; row < rows; row++) out[row] = (source[row] as number) - min;
   } else if (width === 2) {
     const out = new Uint16Array(buffer, at, rows);
-    for (let row = 0; row < rows; row++) out[row] = (source[row] ?? min) - min;
+    for (let row = 0; row < rows; row++) out[row] = (source[row] as number) - min;
   } else if (width === 4) {
     const out = new Uint32Array(buffer, at, rows);
-    for (let row = 0; row < rows; row++) out[row] = (source[row] ?? min) - min;
+    for (let row = 0; row < rows; row++) out[row] = (source[row] as number) - min;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   return finish(buffer, length, PageEncoding.scaledFloat, rows, 0, low, high);
 }
 

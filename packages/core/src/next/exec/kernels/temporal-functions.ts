@@ -378,6 +378,24 @@ function fastUnitCode(unit: TemporalField): number {
   }
 }
 
+const US_PER_DAY = 86_400_000_000;
+const INV_US_PER_DAY = 1 / US_PER_DAY;
+
+function isAllValidBits(validity: Uint32Array, count: number): boolean {
+  const full = count >>> 5;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  for (let w = 0; w < full; w++) {
+    if ((validity[w] as number) !== 0xffff_ffff) return false;
+  }
+  const rem = count & 31;
+  if (rem !== 0) {
+    const mask = ((1 << rem) >>> 0) - 1;
+    if (((validity[full] as number) & mask) !== mask) return false;
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  return true;
+}
+
 /** Dense non-null safe timestamp extraction into `outArr`; false if any value leaves ±8e15 µs. */
 function extractDenseTimestamp(
   unitCode: number,
@@ -385,20 +403,29 @@ function extractDenseTimestamp(
   count: number,
   outArr: Float64Array,
 ): boolean {
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (unitCode === UNIT_DOW) {
     for (let i = 0; i < count; i++) {
-      const raw = vals[i] ?? 0;
+      const raw = vals[i] as number;
       if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
-      const r = (Math.floor(raw / 86_400_000_000) + 6) % 7;
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
+      const r = (days + 6) % 7;
       outArr[i] = r < 0 ? r + 7 : r + 0;
     }
     return true;
   }
   if (unitCode === UNIT_ISODOW) {
     for (let i = 0; i < count; i++) {
-      const raw = vals[i] ?? 0;
+      const raw = vals[i] as number;
       if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
-      const r = (Math.floor(raw / 86_400_000_000) + 5) % 7;
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
+      const r = (days + 5) % 7;
       outArr[i] = (r < 0 ? r + 7 : r) + 1;
     }
     return true;
@@ -406,53 +433,66 @@ function extractDenseTimestamp(
   const table = getDayTable();
   if (unitCode === UNIT_YEAR) {
     for (let i = 0; i < count; i++) {
-      const raw = vals[i] ?? 0;
+      const raw = vals[i] as number;
       if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
-      const days = Math.floor(raw / 86_400_000_000);
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
       const idx = days + DAY_TABLE_OFFSET;
       outArr[i] =
-        idx >= 0 && idx < DAY_TABLE_LEN
-          ? (table[idx] ?? 0) >>> 12
+        idx >>> 0 < DAY_TABLE_LEN
+          ? (table[idx] as number) >>> 12
           : extractCalendarSlowInt(days, UNIT_YEAR);
     }
     return true;
   }
   if (unitCode === UNIT_MONTH) {
     for (let i = 0; i < count; i++) {
-      const raw = vals[i] ?? 0;
+      const raw = vals[i] as number;
       if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
-      const days = Math.floor(raw / 86_400_000_000);
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
       const idx = days + DAY_TABLE_OFFSET;
       outArr[i] =
-        idx >= 0 && idx < DAY_TABLE_LEN
-          ? ((table[idx] ?? 0) >>> 5) & 15
+        idx >>> 0 < DAY_TABLE_LEN
+          ? ((table[idx] as number) >>> 5) & 15
           : extractCalendarSlowInt(days, UNIT_MONTH);
     }
     return true;
   }
   if (unitCode === UNIT_DAY) {
     for (let i = 0; i < count; i++) {
-      const raw = vals[i] ?? 0;
+      const raw = vals[i] as number;
       if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
-      const days = Math.floor(raw / 86_400_000_000);
+      let days = Math.floor(raw * INV_US_PER_DAY);
+      const dayStart = days * US_PER_DAY;
+      if (dayStart > raw) days -= 1;
+      else if (dayStart + US_PER_DAY <= raw) days += 1;
       const idx = days + DAY_TABLE_OFFSET;
       outArr[i] =
-        idx >= 0 && idx < DAY_TABLE_LEN
-          ? (table[idx] ?? 0) & 31
+        idx >>> 0 < DAY_TABLE_LEN
+          ? (table[idx] as number) & 31
           : extractCalendarSlowInt(days, UNIT_DAY);
     }
     return true;
   }
   for (let i = 0; i < count; i++) {
-    const raw = vals[i] ?? 0;
+    const raw = vals[i] as number;
     if (!(raw <= 8_000_000_000_000_000 && raw >= -8_000_000_000_000_000)) return false;
-    const days = Math.floor(raw / 86_400_000_000);
+    let days = Math.floor(raw * INV_US_PER_DAY);
+    const dayStart = days * US_PER_DAY;
+    if (dayStart > raw) days -= 1;
+    else if (dayStart + US_PER_DAY <= raw) days += 1;
     const idx = days + DAY_TABLE_OFFSET;
     outArr[i] =
-      idx >= 0 && idx < DAY_TABLE_LEN
-        ? ((table[idx] ?? 0) >>> 9) & 7
+      idx >>> 0 < DAY_TABLE_LEN
+        ? ((table[idx] as number) >>> 9) & 7
         : extractCalendarSlowInt(days, UNIT_QUARTER);
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   return true;
 }
 
@@ -684,12 +724,13 @@ class TemporalExtract implements Compiled {
         (id.layout === "i32" && inputType.kind === "date"))
     ) {
       const validity = inputV.validity;
+      const allValid = validity === null || (rows === null && isAllValidBits(validity, count));
       const outValidity = this.#validity;
       const outArr = this.#floats ?? this.#safeCoeffs;
       if (outArr === null) throw new TypeError("TemporalExtract: missing output buffer");
       const isDate = id.layout === "i32";
       let ok = true;
-      if (rows === null && validity === null) {
+      if (rows === null && allValid) {
         ok = isDate
           ? extractDenseDate(unitCode, id.values, count, outArr)
           : extractDenseTimestamp(
@@ -725,7 +766,10 @@ class TemporalExtract implements Compiled {
               ok = false;
               break;
             }
-            days = Math.floor(raw / 86_400_000_000);
+            days = Math.floor(raw * INV_US_PER_DAY);
+            const dayStart = days * US_PER_DAY;
+            if (dayStart > raw) days -= 1;
+            else if (dayStart + US_PER_DAY <= raw) days += 1;
           }
           let n: number;
           if (unitCode === UNIT_DOW) {
@@ -760,7 +804,7 @@ class TemporalExtract implements Compiled {
         const out = this.#floatOutput ?? this.#safeOutput;
         if (out === null) throw new TypeError("TemporalExtract: missing output");
         out.length = batch.length;
-        out.validity = validity === null ? null : outValidity;
+        out.validity = allValid ? null : outValidity;
         return out;
       }
     }
